@@ -321,6 +321,9 @@ pub use source_candidates::{
     KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
 };
 pub(crate) use system_schema::validate_system_schema_registries;
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+pub use system_schema::FailSystemSchemaCheckpoint;
 pub use system_schema::{
     engine_system_schema_expected_version, SchemaMigration, SchemaMigrationApplyReport,
     SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration,

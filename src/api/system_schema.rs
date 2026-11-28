@@ -52,6 +52,12 @@ pub struct SchemaMigrationApplyReport {
     /// also run the canonical row checkpoint inside that commit (#1942); this
     /// flag does not report that one.
     pub checkpointed: bool,
+    /// Why the post-schema checkpoint failed, when it ran after the
+    /// migrations had already committed. The migrations and their records
+    /// are then durable (`registries` shows them applied), `checkpointed` is
+    /// false, and the next apply retries the checkpoint. A host must not treat
+    /// this as a failed apply.
+    pub checkpoint_error: Option<HawDBError>,
     /// Time queued in the runtime governor's maintenance admission. The
     /// database write access is never held during it.
     pub admission_wait: std::time::Duration,
@@ -80,6 +86,8 @@ impl SchemaMigrationApplyReport {
 pub(crate) struct SchemaMigrationApplyOutcome {
     pub(crate) reports: Vec<SystemSchemaUpgradeReport>,
     pub(crate) checkpointed: bool,
+    /// The post-schema checkpoint failed after the migrations committed.
+    pub(crate) checkpoint_error: Option<HawDBError>,
 }
 
 /// A registry's pending suffix, verified before any write.
@@ -349,9 +357,14 @@ impl Database {
         &mut self,
         registries: &[SchemaMigrationRegistry],
     ) -> Result<Vec<SchemaMigrationReport>> {
-        Ok(self
-            .apply_schema_migration_registries_with_outcome(registries, None)?
-            .reports)
+        let outcome = self.apply_schema_migration_registries_with_outcome(registries, None)?;
+        // `Database` callers keep the historical contract: a failed
+        // post-schema checkpoint is returned as the error (the migrations
+        // are committed and the next apply retries the checkpoint).
+        if let Some(error) = outcome.checkpoint_error {
+            return Err(error);
+        }
+        Ok(outcome.reports)
     }
 
     /// [`Self::apply_schema_migration_registries`], also reporting whether the
@@ -384,6 +397,9 @@ impl Database {
         let application_outcome =
             self.apply_system_schema_registries_inner(&application, shadow_admission_bytes)?;
         let checkpointed = engine_outcome.checkpointed || application_outcome.checkpointed;
+        let checkpoint_error = engine_outcome
+            .checkpoint_error
+            .or(application_outcome.checkpoint_error);
         let mut application_reports = application_outcome.reports.into_iter();
         let reports = registries
             .iter()
@@ -399,7 +415,8 @@ impl Database {
             .collect();
         Ok(SchemaMigrationApplyOutcome {
             reports,
-            checkpointed,
+            checkpointed: checkpointed && checkpoint_error.is_none(),
+            checkpoint_error,
         })
     }
 
@@ -520,18 +537,27 @@ impl Database {
         // now, before the host's first write, so that write does not scan the
         // label. The check also runs when nothing is pending, so a checkpoint
         // that failed after an earlier commit is retried on the next apply.
-        let checkpointed =
+        let checkpoint_due =
             !self.config.read_only && self.registry_graph_indexes_await_checkpoint(registries)?;
-        if checkpointed {
-            // The migration is already recorded; a failure here propagates
-            // unchanged and the next apply retries the checkpoint.
-            match shadow_admission_bytes {
+        let mut checkpoint_error = None;
+        if checkpoint_due {
+            // The migrations are already recorded. A failure here is reported
+            // beside them, not as a failed apply; the next apply retries it.
+            #[cfg(any(test, feature = "test-support", debug_assertions))]
+            let injected = fail_system_schema_checkpoint_hook();
+            #[cfg(not(any(test, feature = "test-support", debug_assertions)))]
+            let injected = Ok(());
+            let result = injected.and_then(|()| match shadow_admission_bytes {
                 Some(bytes) => self.checkpoint_with_shadow_admission(
                     crate::store::ColumnarShadowAdmission::pre_admitted(bytes),
-                )?,
-                None => self.checkpoint()?,
+                ),
+                None => self.checkpoint(),
+            });
+            if let Err(error) = result {
+                checkpoint_error = Some(error);
             }
         }
+        let checkpointed = checkpoint_due && checkpoint_error.is_none();
 
         let commit_epoch_after = self.commit_epoch()?;
         let reports = plans
@@ -560,6 +586,7 @@ impl Database {
         Ok(SchemaMigrationApplyOutcome {
             reports,
             checkpointed,
+            checkpoint_error,
         })
     }
 
@@ -708,4 +735,46 @@ mod facade_tests {
             |value| value;
         let _: fn(SchemaMigrationReport) -> hawdb_relational::SchemaMigrationReport = |value| value;
     }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+thread_local! {
+    static FAIL_SYSTEM_SCHEMA_CHECKPOINT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// While alive, the next `count` post-schema checkpoints on this thread fail
+/// before running, so tests can observe a checkpoint failure that follows
+/// committed migrations (#2046).
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+#[must_use]
+pub struct FailSystemSchemaCheckpoint(());
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+impl FailSystemSchemaCheckpoint {
+    pub fn arm(count: u32) -> Self {
+        FAIL_SYSTEM_SCHEMA_CHECKPOINT.with(|left| left.set(count));
+        Self(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+impl Drop for FailSystemSchemaCheckpoint {
+    fn drop(&mut self) {
+        FAIL_SYSTEM_SCHEMA_CHECKPOINT.with(|left| left.set(0));
+    }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+fn fail_system_schema_checkpoint_hook() -> Result<()> {
+    FAIL_SYSTEM_SCHEMA_CHECKPOINT.with(|left| {
+        if left.get() == 0 {
+            return Ok(());
+        }
+        left.set(left.get() - 1);
+        Err(HawDBError::Execution(
+            "injected post-schema checkpoint failure".to_string(),
+        ))
+    })
 }

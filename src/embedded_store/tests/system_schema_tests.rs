@@ -755,3 +755,41 @@ fn failing_migration_rolls_back_the_whole_batch() {
     assert_eq!(unserved(&handle), Vec::new());
     assert_eq!(count_k3(&handle).unwrap(), NODES / 8 + 1);
 }
+
+/// A post-schema checkpoint that fails after the migrations committed is not
+/// a failed apply: the call returns `Ok` with the migrations applied,
+/// `checkpointed == false` and the typed failure, and the next call publishes
+/// the projection.
+#[test]
+fn checkpoint_failure_after_commit_is_reported_and_retried() {
+    let root = seeded("system_schema_handle_checkpoint_failure");
+    let handle = open(
+        &root,
+        GraphMode::WritableCutover,
+        StorageResidencyMode::OutOfCore,
+    );
+    let report = {
+        let _fail = crate::api::FailSystemSchemaCheckpoint::arm(1);
+        apply(&handle, &RuntimeTaskContext::default()).unwrap()
+    };
+    assert_eq!(applied(&report), [1, 2], "{report:?}");
+    assert!(report.applied_any());
+    assert!(!report.checkpointed, "{report:?}");
+    assert!(
+        matches!(&report.checkpoint_error, Some(HawDBError::Execution(message)) if message.contains("injected")),
+        "{report:?}"
+    );
+    assert_eq!(installed(&handle), 2);
+    assert!(audit_table_exists(&handle));
+    assert!(
+        !unserved(&handle).is_empty(),
+        "the projection is not published yet"
+    );
+
+    let retry = apply(&handle, &RuntimeTaskContext::default()).unwrap();
+    assert!(applied(&retry).is_empty(), "{retry:?}");
+    assert!(retry.checkpointed, "{retry:?}");
+    assert_eq!(retry.checkpoint_error, None);
+    assert_eq!(unserved(&handle), Vec::new());
+    assert!(uses_key_index(&handle));
+}

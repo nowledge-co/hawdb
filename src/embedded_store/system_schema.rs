@@ -58,6 +58,11 @@ impl EmbeddedStoreHandle {
     /// Any failing migration step rolls the whole batch back: no DDL and no
     /// migration record is published, the error is returned and the handle
     /// stays usable, so a later call applies every pending migration again.
+    /// This covers the migrations only. If the post-schema checkpoint fails
+    /// after they committed, the call returns `Ok` with the migrations shown
+    /// applied, `checkpointed == false` and the typed failure in
+    /// [`SchemaMigrationApplyReport::checkpoint_error`]; the next call retries
+    /// the checkpoint.
     /// One apply runs per handle (shared by its clones) at a time. A call
     /// made while another is in progress returns
     /// `HawDBError::BranchBusy { resource: "system schema apply in progress" }`
@@ -128,6 +133,7 @@ impl EmbeddedStoreHandle {
         Ok(SchemaMigrationApplyReport {
             registries: outcome.reports,
             checkpointed: outcome.checkpointed,
+            checkpoint_error: outcome.checkpoint_error,
             admission_wait,
             write_lock_wait,
             write_lock_held,

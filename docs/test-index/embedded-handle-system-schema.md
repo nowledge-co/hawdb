@@ -31,3 +31,10 @@ no table, no index, no record, same commit epoch, handle usable, and a corrected
 registry later applies every migration. Background maintenance is disabled in
 the fixtures so only the apply's own checkpoint can build the projection. No
 sleeps beyond 30 ms admission deadlines; no new lane, profile or timeout.
+
+`checkpoint_failure_after_commit_is_reported_and_retried` pins that a
+post-schema checkpoint failing after the migrations committed (injected via
+`FailSystemSchemaCheckpoint`) returns `Ok` with the migrations applied,
+`checkpointed == false` and a typed `checkpoint_error`, and that the next
+apply publishes the projection. `Database::apply_system_schema_registries`
+keeps returning that failure as its error.
