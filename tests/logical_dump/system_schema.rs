@@ -308,7 +308,7 @@ fn same_format_round_trip_restores_installed_and_pending_migrations() {
         let destination = temp.path().join(name);
         match supplied {
             None => Database::import_logical_dump_with_options(&dump, &destination, &small_pages()),
-            Some(registry) => Database::import_logical_dump_with_system_schema(
+            Some(registry) => Database::import_logical_dump_with_schema_migrations(
                 &dump,
                 &destination,
                 &small_pages(),
@@ -383,7 +383,7 @@ fn host_registries_decide_whether_restored_records_are_trusted() {
             "more than once",
         ),
     ] {
-        let error = Database::import_logical_dump_with_system_schema(
+        let error = Database::import_logical_dump_with_schema_migrations(
             dump,
             &destination,
             &small_pages(),
@@ -558,7 +558,7 @@ fn forged_or_corrupt_ledgers_are_refused_before_anything_is_written() {
     assert_not_published(&destination);
 
     // The destination is still usable: the intact dump imports there.
-    Database::import_logical_dump_with_system_schema(
+    Database::import_logical_dump_with_schema_migrations(
         &dump,
         &destination,
         &small_pages(),
