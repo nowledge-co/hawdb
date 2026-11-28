@@ -108,8 +108,28 @@ create_exception!(
     "Release held views and retry; the source has not advanced."
 );
 
-/// Maps a [`HawDBError`] onto the matching Python exception.
+/// Maps a [`HawDBError`] onto the matching Python exception and attaches
+/// the engine's stable `code` (`HawDBError::code()`) to every one, plus
+/// `retryable` (`HawDBError::is_retryable()`) where the arm did not already
+/// set it: busy and retryable admission refusals mean nothing was applied
+/// and the whole call or transaction can be retried.
 pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
+    let exception = format_hawdb_error_typed(error);
+    Python::attach(|py| {
+        let value = exception.value(py);
+        let attributes = value.setattr("code", error.code()).and_then(|()| {
+            if value.hasattr("retryable")? {
+                Ok(())
+            } else {
+                value.setattr("retryable", error.is_retryable())
+            }
+        });
+        let _ = attributes;
+    });
+    exception
+}
+
+fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
     let message = error.to_string();
     match error {
         HawDBError::Parse(_) => ParseError::new_err(message),
