@@ -210,3 +210,58 @@ mod tests {
         assert_eq!(report.canonical_artifact_bytes(), 140);
     }
 }
+
+/// Current occupancy and limits of the in-memory write overlays a commit is
+/// admitted into, for hosts that page large writes or schedule checkpoints.
+///
+/// A commit whose changes would push an overlay past its limit is refused
+/// before its WAL append (or waits for a checkpoint drain when background
+/// maintenance runs); only a checkpoint folds an overlay back into the
+/// canonical base and empties it. A limit is `None` when that overlay is not
+/// serving (for example the graph delta of a resident store, or the relational
+/// overlays before any relational live view exists) or the store is not
+/// durable. Usage and limits are read from one snapshot.
+///
+/// Every limit is an `Option`: `Some` is the admission limit of an overlay
+/// that is serving, `None` means that overlay does not exist right now, so
+/// a host must skip it rather than treat it as unlimited. The struct is
+/// `#[non_exhaustive]`: later releases may add fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveOverlayReport {
+    /// Whether the store keeps its canonical base out of core.
+    pub out_of_core: bool,
+    /// Relational row overlay: changed row versions held in memory.
+    pub row_entries: u64,
+    /// Limit for [`Self::row_entries`].
+    pub max_row_entries: Option<u64>,
+    /// Relational row overlay: resident bytes of those versions.
+    pub row_resident_bytes: u64,
+    /// Limit for [`Self::row_resident_bytes`].
+    pub max_row_resident_bytes: Option<u64>,
+    /// Row versions sealed by the previous drain that the next checkpoint
+    /// also captures; they count against the row limits at checkpoint time.
+    pub row_recovery_delta_entries: u64,
+    /// Resident bytes of [`Self::row_recovery_delta_entries`].
+    pub row_recovery_delta_resident_bytes: u64,
+    /// Relational index overlay: changed index entries held in memory. The
+    /// index overlay exists (and has limits) only while a relational index
+    /// live view serves; otherwise index changes are not admitted against it
+    /// and both index limits are `None`.
+    pub index_entries: u64,
+    /// Limit for [`Self::index_entries`].
+    pub max_index_entries: Option<u64>,
+    /// Relational index overlay: encoded bytes of those entries.
+    pub index_encoded_bytes: u64,
+    /// Limit for [`Self::index_encoded_bytes`].
+    pub max_index_encoded_bytes: Option<u64>,
+    /// Out-of-core graph delta: estimated resident bytes of graph changes
+    /// not yet folded into the canonical base (0 for a resident store).
+    pub graph_delta_bytes: u64,
+    /// Limit for [`Self::graph_delta_bytes`].
+    pub max_graph_delta_bytes: Option<u64>,
+    /// WAL bytes written since the last checkpoint.
+    pub wal_bytes: u64,
+    /// Configured WAL byte limit.
+    pub max_wal_bytes: Option<u64>,
+}

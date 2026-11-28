@@ -140,6 +140,7 @@ mod kuzu_string_cast;
 mod label_lifecycle;
 mod list_functions;
 mod list_literals;
+mod live_overlay_report;
 mod load_csv;
 mod logical_record_bytes;
 mod materialized_views;

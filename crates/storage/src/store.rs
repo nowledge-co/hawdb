@@ -1380,7 +1380,7 @@ pub use hawdb_storage::relational::{
 pub use hawdb_storage::{
     relational_index_view::RelationalIndexStorageResidencyReport,
     residency::{
-        OptimizerStatisticsMaintenanceReport, OptimizerStatisticsPath,
+        LiveOverlayReport, OptimizerStatisticsMaintenanceReport, OptimizerStatisticsPath,
         OptimizerStatisticsRecomputeCounts, RelationalRowStorageResidencyReport,
         StorageResidencyReport, UnservedGraphPropertyIndex,
     },

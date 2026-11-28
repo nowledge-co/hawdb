@@ -87,6 +87,30 @@ impl<S> DatabasePublicationOwner<S> {
         })
     }
 
+    /// [`Self::read`] without waiting: `Ok(None)` while a writer holds or is
+    /// queued for the state, so callers that must not stall behind a long
+    /// write can report busy instead.
+    pub(crate) fn try_read(&self) -> Result<Option<DatabasePublicationReadGuard<'_, S>>> {
+        #[cfg(any(test, feature = "qualification"))]
+        let started = Instant::now();
+        let admission = match self.admission.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+        };
+        let state = match self.state.try_read() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+        };
+        drop(admission);
+        Ok(Some(DatabasePublicationReadGuard {
+            state,
+            #[cfg(any(test, feature = "qualification"))]
+            timing: LockTiming::acquired(&self.metrics.read, started),
+        }))
+    }
+
     pub(crate) fn write(&self) -> Result<DatabasePublicationWriteGuard<'_, S>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();

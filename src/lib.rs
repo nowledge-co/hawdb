@@ -659,7 +659,7 @@ pub use store::{
     DerivedArtifactHealthState, DerivedArtifactKind, DerivedArtifactRebuildOptions,
     DerivedArtifactRepairPlan, DerivedArtifactRepairReport,
     DistinctValueStatisticsConsistencyReport, DurabilityPolicy, FileSegmentRangeReader,
-    GraphIndexReadMetricsSnapshot, KernelWriteBatch, MutationSummary,
+    GraphIndexReadMetricsSnapshot, KernelWriteBatch, LiveOverlayReport, MutationSummary,
     OptimizerStatisticsMaintenanceReport, OptimizerStatisticsPath,
     OptimizerStatisticsRecomputeCounts, OptimizerStatisticsRefreshOptions,
     OptimizerStatisticsRefreshReport, OrderedAdjacencyEntry, PersistentGraphIndexClass,
