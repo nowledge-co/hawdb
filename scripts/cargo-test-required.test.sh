@@ -44,15 +44,18 @@ check_result() {
   fi
 }
 
-printf 'test result: ok. 3 passed; 0 failed; 0 ignored; 12 filtered out\n' > "$fixture/output"
+summary() {
+  printf '\nrunning %s tests\n\ntest result: %s. %s passed; %s failed; %s ignored; 0 measured; 9 filtered out\n' "$@"
+}
+summary 3 ok 3 0 0 > "$fixture/output"
 check_result 0 0
 printf '%s\n' test --locked -p hawdb-search --lib 'filter with spaces' -- --nocapture \
   > "$fixture/expected-arguments"
 cmp "$fixture/expected-arguments" "$fixture/arguments"
 
-printf 'test result: ok. 0 passed; 0 failed; 0 ignored; 100 filtered out\n' > "$fixture/output"
+summary 0 ok 0 0 0 > "$fixture/output"
 check_result 1 0
-printf 'test result: ok. 0 passed; 0 failed; 3 ignored; 100 filtered out\n' > "$fixture/output"
+summary 3 ok 0 0 3 > "$fixture/output"
 check_result 1 0
 printf 'Finished without a libtest result\n' > "$fixture/output"
 check_result 1 0
@@ -60,11 +63,31 @@ printf 'error: compilation failed\n' > "$fixture/output"
 check_result 42 42
 
 # One passing binary must not conceal a later binary's failure.
-printf '%s\n' 'test result: ok. 3 passed; 0 failed;' \
-  'test result: FAILED. 0 passed; 1 failed;' > "$fixture/output"
+{ summary 3 ok 3 0 0; summary 1 FAILED 0 1 0; } > "$fixture/output"
 check_result 42 42
-printf '%s\n' 'test result: ok. 0 passed; 0 failed;' \
-  'test result: ok. 12 passed; 0 failed;' > "$fixture/output"
+{ summary 0 ok 0 0 0; summary 12 ok 12 0 0; } > "$fixture/output"
 check_result 0 0
+
+# A zero-exit binary that stops printing mid-run is incomplete (#2060), even
+# after an earlier complete binary.
+{ summary 3 ok 3 0 0; printf '\nrunning 26 tests\ntest a ... ok\ntest b ... '; } > "$fixture/output"
+check_result 1 0
+{ summary 3 ok 2 0 0; } > "$fixture/output"
+check_result 1 0
+
+# The unrequired wrapper accepts a complete empty selection but not truncation,
+# and forwards a leading +toolchain before the cargo subcommand.
+checked="$(dirname "$runner")/cargo-test-checked.sh"
+summary 0 ok 0 0 0 > "$fixture/output"
+PATH="$fixture/bin:$PATH" HAWDB_CARGO_TEST_FIXTURE="$fixture" HAWDB_CARGO_TEST_STATUS=0 \
+  bash "$checked" +nightly -p hawdb-search >/dev/null
+printf '%s\n' +nightly test -p hawdb-search > "$fixture/expected-arguments"
+cmp "$fixture/expected-arguments" "$fixture/arguments"
+printf '\nrunning 2 tests\ntest a ... ok\n' > "$fixture/output"
+if PATH="$fixture/bin:$PATH" HAWDB_CARGO_TEST_FIXTURE="$fixture" HAWDB_CARGO_TEST_STATUS=0 \
+  bash "$checked" -p hawdb-search >/dev/null; then
+  echo "checked Cargo wrapper accepted truncated output" >&2
+  exit 1
+fi
 
 echo "required Cargo test selection checks passed"

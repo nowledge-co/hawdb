@@ -21,6 +21,7 @@ mkdir -p "$results"
 results="$(cd "$results" && pwd -P)"
 # Git Bash must not turn //pkg:target into a Windows/UNC pathname.
 export MSYS2_ARG_CONV_EXCL='*'
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 native_path() {
   if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
@@ -73,30 +74,37 @@ rust_case() {
   copy_selection_outputs "$name" "$target" "$profile"
   if [[ "$status" != 0 ]]; then return "$status"; fi
   test -s "$results/$name.bep.json"
-  if [[ "$expected" == positive ]]; then
-    if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$results/$name.txt"; then
+  # Check the preserved test.log (Bazel's own record of the test output) with
+  # the shared libtest completeness checker: every top-level `running N tests`
+  # block needs a passing `test result:` that accounts for all N tests (#2060).
+  local log="$results/testlogs/$name/test.log" count_option
+  if [[ ! -f "$log" ]]; then log="$results/$name.txt"; fi
+  if [[ "$expected" == positive ]]; then count_option=(--require-passed); else count_option=(--expect-passed "$expected"); fi
+  if ! python3 "$(native_path "$script_dir/check-rust-test-summaries.py")" files "${count_option[@]}" \
+    "$(native_path "$log")" 2>&1 | tee "$results/$name.summary-check.txt"; then
+    if [[ "$expected" == positive ]]; then
       echo "ERROR: $name: Bazel returned success without a complete positive Rust test summary" >&2
       # Preserve the failed gate even if a direct replay succeeds. Capture the
       # native child status outside Bazel's Windows test launcher.
       if [[ "$name" == retained-ffi ]]; then
         local binary_root
         if binary_root="$("$BAZEL" info "--//:windows_native_profile=$profile" bazel-bin 2>>"$results/testlogs-location-error.txt")"; then
-          python3 "$(native_path "$(dirname "${BASH_SOURCE[0]}")/diagnose-retained-ffi.py")" \
+          python3 "$(native_path "$script_dir/diagnose-retained-ffi.py")" \
             "$(native_path "$binary_root/bindings/ffi/hawdb_ffi_tests.exe")" \
             "$(native_path "$results/retained-ffi-diagnostic")" || true
         fi
       fi
-      return 1
+    else
+      echo "ERROR: $name: Bazel returned success without a complete Rust test summary of exactly $expected passed tests" >&2
     fi
-  else
-    grep -Eq "^test result: ok\\. $expected passed; 0 failed; 0 ignored;" "$results/$name.txt"
+    return 1
   fi
 }
 
 root=//:hawdb_unit_test_binary
 storage=//crates/storage:hawdb_storage_tests
 search=//crates/search:hawdb_search_tests
-recovery_selector="$(native_path "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/vector_recovery_cases.py")"
+recovery_selector="$(native_path "$script_dir/vector_recovery_cases.py")"
 case "$shard" in
   transactions)
     rust_case serializable-transactions "$root" facade_all positive 1 ::serializable::
