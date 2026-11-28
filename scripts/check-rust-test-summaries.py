@@ -50,8 +50,11 @@ Cached Bazel results are still checked when their test.log is available
 locally: a cached PASSED result may have been produced by a run that never
 applied this check (another job sharing the cache, or a run from before this
 check existed), and re-reading a log is cheap. A cached result whose log is
-not available locally is reported and skipped, or fails with
---require-cached-logs.
+not available locally fails: a truncated run that exited 0 is a cached PASS
+that would otherwise be skipped forever. With a remote cache, download the
+logs (e.g. --remote_download_regex='.*/test\.log$'). Only local/offline use
+should pass --allow-missing-cached-logs, which reports and skips them; the
+final line counts how many were skipped.
 """
 
 import argparse
@@ -408,6 +411,7 @@ def command_bazel(args):
 
     errors = []
     totals = {}
+    skipped_cached = 0
     for result in sorted(results, key=lambda r: (r["label"], r["run"], r["shard"], r["attempt"])):
         name = result["label"]
         if result.get("shard", 1) > 1 or any(
@@ -423,7 +427,8 @@ def command_bazel(args):
         path = uri_path(result["log"]) if result["log"] else None
         if path is None or not path.is_file():
             message = f"{name}: test.log not available locally ({result['log'] or result.get('missing')})"
-            if result["cached"] and not args.require_cached_logs:
+            if result["cached"] and args.allow_missing_cached_logs:
+                skipped_cached += 1
                 print(f"SKIP {message}; cached result")
                 continue
             errors.append(message)
@@ -444,7 +449,8 @@ def command_bazel(args):
     missing = labels - {r["label"] for r in results}
     for label in sorted(missing):
         print(f"WARN {label}: Rust test target has no test result in this invocation")
-    print(f"checked {sum(1 for _ in totals)} Rust test target run(s), {len(errors)} error(s)")
+    print(f"checked {sum(1 for _ in totals)} Rust test target run(s), {len(errors)} error(s), "
+          f"{skipped_cached} cached result(s) skipped without a local test.log")
     return 1 if errors else 0
 
 
@@ -485,8 +491,11 @@ def main(argv=None):
     bazel.add_argument("--rust-target", action="append", default=[], metavar="LABEL")
     bazel.add_argument("--rust-targets-file", action="append", default=[], metavar="FILE",
                        help="labels, one per line (bazel query output is accepted)")
+    bazel.add_argument("--allow-missing-cached-logs", action="store_true",
+                       help="SKIP (instead of FAIL) cached results whose test.log is not "
+                            "available locally; for local/offline use only")
     bazel.add_argument("--require-cached-logs", action="store_true",
-                       help="fail cached results whose test.log is not available locally")
+                       help="deprecated no-op: missing cached logs fail by default")
 
     args = parser.parse_args(argv)
     return {"run": command_run, "files": command_files, "dir": command_dir,

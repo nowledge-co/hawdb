@@ -374,10 +374,16 @@ class BazelTests(unittest.TestCase):
         self.events = []
         self.target("//pkg:remote", "rust_test")
         self.result("//pkg:remote", None, cached=True)
+        # A cached PASS without a local log fails by default (#2060: a
+        # truncated exit-0 run is cached as PASSED) ...
         status, output = self.check()
+        self.assertEqual(status, 1)
+        self.assertIn("FAIL //pkg:remote", output)
+        # ... and is skipped, and counted, only when explicitly allowed.
+        status, output = self.check("--allow-missing-cached-logs")
         self.assertEqual(status, 0)
         self.assertIn("SKIP //pkg:remote", output)
-        self.assertEqual(self.check("--require-cached-logs")[0], 1)
+        self.assertIn("1 cached result(s) skipped", output)
         self.events = []
         self.target("//pkg:uncached", "rust_test")
         self.result("//pkg:uncached", None)
