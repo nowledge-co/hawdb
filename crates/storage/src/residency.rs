@@ -221,7 +221,13 @@ mod tests {
 /// serving (for example the graph delta of a resident store, or the relational
 /// overlays before any relational live view exists) or the store is not
 /// durable. Usage and limits are read from one snapshot.
+///
+/// Every limit is an `Option`: `Some` is the admission limit of an overlay
+/// that is serving, `None` means that overlay does not exist right now, so
+/// a host must skip it rather than treat it as unlimited. The struct is
+/// `#[non_exhaustive]`: later releases may add fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LiveOverlayReport {
     /// Whether the store keeps its canonical base out of core.
     pub out_of_core: bool,

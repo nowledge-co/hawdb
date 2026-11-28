@@ -8070,6 +8070,7 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
 mod catch_up_admission_tests;
 mod externally_owned_search_kinds_tests;
 mod initial_import_checkpoint_tests;
+mod live_overlay_report_tests;
 mod missing_search_projection_tests;
 mod object_reclamation_tests;
 mod qualified_search_epoch_tests;

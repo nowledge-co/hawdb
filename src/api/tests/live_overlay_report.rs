@@ -64,17 +64,12 @@ fn relational_overlays_grow_within_default_limits_and_drain_on_checkpoint() {
         report.max_row_resident_bytes,
         Some(crate::DEFAULT_MAX_RELATIONAL_ROW_CHANGE_BYTES as u64)
     );
-    // The index overlay has a limit only while a relational index live view
-    // serves the table; when it does, the limit is the public default.
-    if let Some(max) = report.max_index_entries {
-        assert_eq!(max, crate::DEFAULT_MAX_RELATIONAL_INDEX_CHANGES as u64);
-        assert_eq!(
-            report.max_index_encoded_bytes,
-            Some(crate::DEFAULT_MAX_RELATIONAL_INDEX_CHANGE_BYTES as u64)
-        );
-    } else {
-        assert_eq!(report.index_entries, 0, "{report:?}");
-    }
+    // The default `RelationalIndexMode::Materialized` keeps relational
+    // indexes resident and publishes no persistent index generation, so no
+    // index overlay serves and it reports no limit.
+    assert_eq!(report.max_index_entries, None, "{report:?}");
+    assert_eq!(report.max_index_encoded_bytes, None, "{report:?}");
+    assert_eq!(report.index_entries, 0, "{report:?}");
     assert!(report.row_entries <= report.max_row_entries.unwrap());
     assert!(report.wal_bytes > 0);
     db.checkpoint().unwrap();
@@ -123,6 +118,51 @@ fn resident_store_reports_no_graph_delta_limit() {
     assert!(!report.out_of_core);
     assert_eq!(report.graph_delta_bytes, 0);
     assert_eq!(report.max_graph_delta_bytes, None);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// With persistent relational index generations (`DemandPaged`), the index
+/// overlay serves after a checkpoint publishes one: its limits are the public
+/// defaults, inserts occupy it and a checkpoint drains it.
+#[test]
+fn index_overlay_serves_with_persistent_relational_indexes() {
+    let path = unique_test_dir("live_overlay_index_demand_paged");
+    let config = DatabaseConfig {
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        relational_index_mode: hawdb_storage::config::RelationalIndexMode::DemandPaged,
+        ..DatabaseConfig::default()
+    };
+    let mut db = Database::open_with_config(&path, config).unwrap();
+    db.query_sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    db.query_sql("CREATE INDEX docs_body ON docs (body)")
+        .unwrap();
+    for id in 0..20 {
+        db.query_sql(&format!("INSERT INTO docs VALUES ({id}, 'seed {id}')"))
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    for id in 20..220 {
+        db.query_sql(&format!("INSERT INTO docs VALUES ({id}, 'body {id}')"))
+            .unwrap();
+    }
+    let report = db.live_overlay_report().unwrap();
+    assert_eq!(
+        report.max_index_entries,
+        Some(crate::DEFAULT_MAX_RELATIONAL_INDEX_CHANGES as u64),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.max_index_encoded_bytes,
+        Some(crate::DEFAULT_MAX_RELATIONAL_INDEX_CHANGE_BYTES as u64)
+    );
+    assert!(report.index_entries > 0, "{report:?}");
+    assert!(report.index_encoded_bytes > 0, "{report:?}");
+    db.checkpoint().unwrap();
+    let drained = db.live_overlay_report().unwrap();
+    assert_eq!(drained.index_entries, 0, "{drained:?}");
+    assert_eq!(drained.index_encoded_bytes, 0, "{drained:?}");
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
