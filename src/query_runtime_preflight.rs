@@ -101,6 +101,7 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)
+        | HawDBError::StoragePermissionDenied { .. }
         | HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..
@@ -151,6 +152,8 @@ fn error_class(error: &HawDBError) -> &'static str {
         | HawDBError::SystemSchemaUpgradeRequired { .. }
         | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+        // A variant added later is classified as storage until it is listed.
+        _ => "storage",
     }
 }
 

@@ -425,6 +425,7 @@ impl ExpectedErrorClass {
             HawDBError::FileDescriptors(_) => Self::FileDescriptors,
             HawDBError::UnsupportedStorageFormat(_)
             | HawDBError::Storage(_)
+            | HawDBError::StoragePermissionDenied { .. }
             | HawDBError::Constraint {
                 surface: RelationalErrorSurface::Storage,
                 ..
@@ -474,6 +475,8 @@ impl ExpectedErrorClass {
             | HawDBError::SystemSchemaUpgradeRequired { .. }
             | HawDBError::SearchProductionQualificationRefused { .. } => Self::Execution,
             HawDBError::CapabilityUnavailable { .. } => Self::CapabilityUnavailable,
+            // A variant added later is classified as storage until it is listed.
+            _ => Self::Storage,
         }
     }
 }

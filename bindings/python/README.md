@@ -555,6 +555,13 @@ path it took: `StorageError` from an autocommit statement and
 `ExecutionError` from a statement inside a transaction. Test `kind` rather
 than the message.
 
+An OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
+`EROFS`), including a writable open whose graph root or search projection
+directory is not writable, raises `StorageError` with
+`kind == "storage_permission_denied"`, `path` (the refused file or directory,
+or `None`) and `retryable == False`. The same call succeeds once access is
+restored.
+
 A resident search snapshot that disagrees with its published projection
 raises `StorageError` with `kind == "search_projection_mismatch"`,
 `projection` (the directory, or `None`) and `retryable == False`. Reopening

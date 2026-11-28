@@ -33,6 +33,8 @@
 //! applied) also carry `"retryable": true`; the key is absent otherwise.
 //! A busy or admission refusal may repeat the same call; a transaction
 //! conflict must roll back and rerun the whole transaction.
+//! A `storage_permission_denied` error also carries `"path"` when the engine
+//! knew which file or directory was refused.
 //! Hosts must ignore keys they do not know. A failed statement leaves the
 //! database handle usable. Passing NULL for an out parameter discards that
 //! output.
@@ -171,6 +173,9 @@ struct FfiError {
     /// unchanged; see `HawDBError::is_retryable`.
     retryable: bool,
     resource_budget: Option<serde_json::Value>,
+    /// The file or directory a `storage_permission_denied` refusal
+    /// addressed, when the engine knew it.
+    path: Option<String>,
 }
 
 impl FfiError {
@@ -182,6 +187,7 @@ impl FfiError {
             message: message.into(),
             retryable: false,
             resource_budget: None,
+            path: None,
         }
     }
 
@@ -192,6 +198,7 @@ impl FfiError {
             message: message.into(),
             retryable: false,
             resource_budget: None,
+            path: None,
         }
     }
 
@@ -202,6 +209,7 @@ impl FfiError {
             message: message.into(),
             retryable: false,
             resource_budget: None,
+            path: None,
         }
     }
 
@@ -211,6 +219,7 @@ impl FfiError {
             message: "hawdb: panic while executing statement".to_string(),
             retryable: false,
             resource_budget: None,
+            path: None,
         }
     }
 
@@ -232,6 +241,10 @@ impl FfiError {
                 EmbeddedQueryError::Database(inner) => resource_budget_json(inner),
                 _ => None,
             },
+            path: match error {
+                EmbeddedQueryError::Database(inner) => error_path(inner),
+                _ => None,
+            },
         }
     }
 
@@ -241,7 +254,17 @@ impl FfiError {
             message: error.to_string(),
             retryable: error.is_retryable(),
             resource_budget: resource_budget_json(error),
+            path: error_path(error),
         }
+    }
+}
+
+fn error_path(error: &HawDBError) -> Option<String> {
+    match error {
+        HawDBError::StoragePermissionDenied {
+            path: Some(path), ..
+        } => Some(path.display().to_string()),
+        _ => None,
     }
 }
 
@@ -313,6 +336,9 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
     }
     if let Some(budget) = error.resource_budget {
         payload["resource_budget"] = budget;
+    }
+    if let Some(path) = error.path {
+        payload["path"] = json!(path);
     }
     unsafe { set_buffer(err_out, payload) };
 }

@@ -569,6 +569,7 @@ impl OpenOptions {
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let path = path.as_ref();
         self.open_with_context(path, &context_for_path(path)?)
+            .map_err(|error| hawdb_core::error::with_permission_denied_path(error, path))
     }
 
     pub(crate) fn open_with_context(
@@ -833,6 +834,19 @@ enum NamespaceOperation {
 /// Dispatch native namespace mutation and its fault-model observation together.
 /// Descriptor admission remains with the caller and precedes both paths.
 fn namespace_io<T>(
+    operation: NamespaceOperation,
+    path: &Path,
+    destination: Option<&Path>,
+    native: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    // A refused namespace change names the entry it addressed: the
+    // destination of a two-path operation, else the path (#2054).
+    namespace_io_unlabelled(operation, path, destination, native).map_err(|error| {
+        hawdb_core::error::with_permission_denied_path(error, destination.unwrap_or(path))
+    })
+}
+
+fn namespace_io_unlabelled<T>(
     operation: NamespaceOperation,
     path: &Path,
     destination: Option<&Path>,
@@ -1134,5 +1148,57 @@ pub fn remove_dir_all_with_batch_size(
             }
         }
     }
+    Ok(())
+}
+
+/// Refuse up front when the process may not create, rename or remove entries
+/// in `directory`: the directory, or its nearest existing ancestor when it is
+/// absent and would be created. Checks permission only (`faccessat` with the
+/// effective IDs); creates nothing. A refusal is `PermissionDenied` carrying
+/// the checked path (#2054). Other platforms report success and leave the
+/// refusal to the first write.
+pub fn ensure_directory_writable(directory: &Path) -> io::Result<()> {
+    let mut probe = directory;
+    loop {
+        match std::fs::metadata(probe) {
+            // A path that is not a directory is left to the open itself.
+            Ok(metadata) if !metadata.is_dir() => return Ok(()),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => return Ok(()),
+            },
+            Err(error) => {
+                return Err(hawdb_core::error::with_permission_denied_path(error, probe));
+            }
+        }
+    }
+    directory_access(probe)
+        .map_err(|error| hawdb_core::error::with_permission_denied_path(error, probe))
+}
+
+#[cfg(unix)]
+fn directory_access(directory: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let status = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn directory_access(_directory: &Path) -> io::Result<()> {
     Ok(())
 }

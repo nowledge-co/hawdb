@@ -83,6 +83,7 @@ impl QueryBridge {
                     HawDBError::Parse(_) => "parse",
                     HawDBError::Semantic(_) => "semantic",
                     HawDBError::Storage(_) => "storage",
+                    HawDBError::StoragePermissionDenied { .. } => "storage_permission_denied",
                     HawDBError::Constraint { .. } => "constraint",
                     HawDBError::Schema { .. } => "schema",
                     HawDBError::ProjectionBusy => "projection_busy",
@@ -139,6 +140,8 @@ impl QueryBridge {
                     | HawDBError::TransactionRetryRequired(_) => "transaction_conflict",
                     HawDBError::AppendSequenceExhausted { .. } => "append_sequence_exhausted",
                     HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+                    // A variant added later reports its stable code.
+                    other => other.code(),
                 };
                 error_response(kind, &error.to_string())
             }

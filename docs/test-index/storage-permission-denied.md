@@ -1,0 +1,24 @@
+# Storage permission refusals are typed and refused at writable open (#2054)
+
+Owner: embedded_store::tests::writable_open_permission_tests; hawdb_core::error::permission_denied_tests; hawdb_ffi::error_tests::storage_permission_denied_carries_its_path
+Lane: `//:hawdb_unit_general_tests` (existing required native general lane)
+Replay: `cargo test --locked -p hawdb --lib writable_open_permission`; `cargo test --locked -p hawdb-core permission_denied`; `(cd bindings/ffi && cargo test --locked storage_permission_denied)`
+
+An OS refusal for permission or a read-only mount (`EACCES`, `EPERM`, `EROFS`)
+anywhere in a storage error's cause chain becomes
+`HawDBError::StoragePermissionDenied` (code `storage_permission_denied`, not
+retryable), never a generic `Storage` string. `hawdb_storage::file_io` opens and
+namespace operations (create, rename, link, remove) attach the path they
+addressed (for a rename, the destination); the FFI error JSON carries it as
+`path`. A writable `EmbeddedStore` open checks, before opening the graph,
+that it may write the graph root and the maintained search projection directory
+(or its nearest existing ancestor when absent), and refuses with that path.
+Read-only and qualified out-of-core opens are not checked. The embedded tests
+cover: an unwritable search directory (only the directory's mode changes)
+refusing a writable open while a `ShadowReadOnly` open still serves, and a
+writable open succeeding once access is restored; an absent search directory
+under an unwritable parent (nothing is created); an unwritable graph root; and
+a mid-run search checkpoint into an unwritable directory returning the typed
+refusal with the directory path, graph writes still succeeding, and the same
+batch succeeding once access returns. The open-check cases fail without the
+check. Unix only; skipped for euid 0.

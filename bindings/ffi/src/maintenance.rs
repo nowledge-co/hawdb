@@ -58,6 +58,7 @@ fn ensure_no_transaction(database: &HawDBEmbedded) -> Result<(), FfiError> {
                 .to_string(),
             retryable: false,
             resource_budget: None,
+            path: None,
         });
     }
     Ok(())
