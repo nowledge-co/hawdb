@@ -108,8 +108,31 @@ create_exception!(
     "Release held views and retry; the source has not advanced."
 );
 
-/// Maps a [`HawDBError`] onto the matching Python exception.
+/// Maps a [`HawDBError`] onto the matching Python exception and attaches
+/// the engine's stable `code` (`HawDBError::code()`) and `retryable`
+/// (`HawDBError::is_retryable()`) where the arm did not already set them.
+/// Arms that already set `code` keep it: a runtime admission refusal reports
+/// its reason (for example `memory_saturated`) there. `retryable` means
+/// nothing was applied; transaction conflicts must rerun the whole
+/// transaction, busy errors may repeat the same call.
 pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
+    let exception = format_hawdb_error_typed(error);
+    Python::attach(|py| {
+        let value = exception.value(py);
+        let attributes = (|| -> PyResult<()> {
+            if !value.hasattr("code")? {
+                value.setattr("code", error.code())?;
+            }
+            if !value.hasattr("retryable")? {
+                value.setattr("retryable", error.is_retryable())?;
+            }
+            Ok(())
+        })();
+        attributes.err().unwrap_or(exception)
+    })
+}
+
+fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
     let message = error.to_string();
     match error {
         HawDBError::Parse(_) => ParseError::new_err(message),

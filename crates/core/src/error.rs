@@ -997,3 +997,182 @@ mod runtime_io_wave_tests {
         ));
     }
 }
+
+impl HawDBError {
+    /// A stable, machine-readable code for this error, in `snake_case`.
+    ///
+    /// Codes are public API: hosts may branch on them and persist them, and
+    /// they do not change when a variant is renamed in Rust. They equal the
+    /// `kind` the C ABI (`hawdb-ffi`) has always reported for these errors.
+    /// A runtime admission refusal additionally carries its reason in
+    /// [`RuntimeAdmissionRefusal::code`].
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Parse(..) => "parse",
+            Self::Semantic(..) => "semantic",
+            Self::Storage(..) => "storage",
+            Self::Constraint { .. } => "constraint",
+            Self::Schema { .. } => "schema",
+            Self::FileDescriptors(..) => "file_descriptors",
+            Self::StorageIntegrity(..) => "storage_integrity",
+            Self::WalRecoveryIo { .. } => "wal_recovery_io",
+            Self::UnsupportedStorageFormat(..) => "unsupported_storage_format",
+            Self::PublishOutcomeUnknown { .. } => "publish_outcome_unknown",
+            Self::ProjectionBusy => "projection_busy",
+            Self::SearchProjectionMismatch { .. } => "search_projection_mismatch",
+            Self::SearchProjectionRebuildRefused { .. } => "search_projection_rebuild_refused",
+            Self::SearchProjectionEpochAdvanceRefused { .. } => {
+                "search_projection_epoch_advance_refused"
+            }
+            Self::SearchProjectionPrefixBehindSource { .. } => {
+                "search_projection_prefix_behind_source"
+            }
+            Self::SearchProjectionBatchBudgetExceeded { .. } => {
+                "search_projection_batch_budget_exceeded"
+            }
+            Self::SearchProductionQualificationGraphEpochMismatch { .. } => {
+                "search_production_qualification_graph_epoch_mismatch"
+            }
+            Self::SearchProductionQualificationRefused { .. } => {
+                "search_production_qualification_refused"
+            }
+            Self::SearchProjectionOwnershipMismatch { .. } => {
+                "search_projection_ownership_mismatch"
+            }
+            Self::SearchProjectionOwnershipMarkerCorrupt { .. } => {
+                "search_projection_ownership_marker_corrupt"
+            }
+            Self::Execution(..) => "execution",
+            Self::ResourceBudgetExceeded(..) => "resource_budget_exceeded",
+            Self::ReadBudgetExceeded(..) => "read_budget_exceeded",
+            Self::WalRecordLimitExceeded(..) => "wal_record_limit_exceeded",
+            Self::RuntimeAdmissionRefused(..) => "runtime_admission_refused",
+            Self::RuntimeIoWaveReservationExceeded { .. } => "runtime_io_wave_reservation_exceeded",
+            Self::RuntimeTaskStopped(..) => "runtime_task_stopped",
+            Self::GraphExpansionCandidateLimitExceeded { .. } => {
+                "graph_expansion_candidate_limit_exceeded"
+            }
+            Self::GraphExpansionPayloadLimitExceeded { .. } => {
+                "graph_expansion_payload_limit_exceeded"
+            }
+            Self::TransactionConflict { .. } => "transaction_conflict",
+            Self::TransactionRetryRequired(..) => "transaction_retry_required",
+            Self::TransactionReadDependencyRefused { .. } => "transaction_read_dependency_refused",
+            Self::AppendSequenceExhausted { .. } => "append_sequence_exhausted",
+            Self::CapabilityUnavailable { .. } => "capability_unavailable",
+            Self::SystemSchemaUpgradeRequired { .. } => "system_schema_upgrade_required",
+            Self::ReadOnly { .. } => "read_only",
+            Self::BranchCommandUnsupported { .. } => "branch_command_unsupported",
+            Self::BranchBusy { .. } => "branch_busy",
+            Self::BranchEvidenceBudgetExceeded { .. } => "branch_evidence_budget_exceeded",
+            Self::BranchReclamationBlocked { .. } => "branch_reclamation_blocked",
+        }
+    }
+
+    /// Whether retrying the whole statement or transaction can succeed
+    /// without any change by the caller.
+    ///
+    /// True for:
+    /// - [`HawDBError::BranchBusy`]: a capacity or lease refusal (automatic
+    ///   checkpoint capacity, live-overlay headroom, branch or catalog
+    ///   leases, an apply already in progress). It is returned before the
+    ///   operation applied anything.
+    /// - [`HawDBError::ProjectionBusy`]: another operation runs on the same
+    ///   search consumer; returned before any side effect.
+    /// - [`HawDBError::RuntimeAdmissionRefused`] when the refusal itself is
+    ///   retryable (transient pressure; nothing ran).
+    /// - [`HawDBError::TransactionConflict`] and
+    ///   [`HawDBError::TransactionRetryRequired`]: retry the complete
+    ///   transaction, never only the failed statement.
+    ///
+    /// Retry with backoff. Everything else is not retryable as is.
+    ///
+    /// # Scope of the retry
+    /// - `BranchBusy`, `ProjectionBusy` and a retryable admission refusal:
+    ///   repeat the same call unchanged. Inside an explicit transaction the
+    ///   refused statement applied nothing, so the transaction may retry
+    ///   that statement.
+    /// - `TransactionConflict` and `TransactionRetryRequired`: roll back and
+    ///   rerun the **whole transaction** from its beginning, re-reading what
+    ///   it read. Retrying only the failed statement is wrong.
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::BranchBusy { .. }
+            | Self::ProjectionBusy
+            | Self::TransactionConflict { .. }
+            | Self::TransactionRetryRequired(_) => true,
+            Self::RuntimeAdmissionRefused(refusal) => refusal.retryable,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    fn admission(retryable: bool) -> HawDBError {
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
+            code: "memory_tight",
+            requested: 2,
+            available: 1,
+            retryable,
+            waited: None,
+        })
+    }
+
+    /// Codes are public API: this table may only grow.
+    #[test]
+    fn codes_are_stable() {
+        let cases = [
+            (
+                HawDBError::BranchBusy {
+                    resource: "automatic checkpoint capacity",
+                },
+                "branch_busy",
+                true,
+            ),
+            (HawDBError::ProjectionBusy, "projection_busy", true),
+            (admission(true), "runtime_admission_refused", true),
+            (admission(false), "runtime_admission_refused", false),
+            (
+                HawDBError::TransactionConflict {
+                    read_epoch: 1,
+                    committed_epoch: 2,
+                    key: "k".into(),
+                },
+                "transaction_conflict",
+                true,
+            ),
+            (
+                HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled),
+                "runtime_task_stopped",
+                false,
+            ),
+            (
+                HawDBError::ReadOnly { operation: "write" },
+                "read_only",
+                false,
+            ),
+            (
+                HawDBError::SystemSchemaUpgradeRequired {
+                    owner: "app".into(),
+                    installed_version: 1,
+                    expected_version: 2,
+                },
+                "system_schema_upgrade_required",
+                false,
+            ),
+            (HawDBError::Execution("x".into()), "execution", false),
+            (
+                HawDBError::StorageIntegrity("x".into()),
+                "storage_integrity",
+                false,
+            ),
+        ];
+        for (error, code, retryable) in cases {
+            assert_eq!(error.code(), code, "{error:?}");
+            assert_eq!(error.is_retryable(), retryable, "{error:?}");
+        }
+    }
+}

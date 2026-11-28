@@ -56,6 +56,7 @@ fn ensure_no_transaction(database: &HawDBEmbedded) -> Result<(), FfiError> {
             kind: "transaction_open".to_string(),
             message: "hawdb: commit or roll back the open transaction before maintenance"
                 .to_string(),
+            retryable: false,
             resource_budget: None,
         });
     }

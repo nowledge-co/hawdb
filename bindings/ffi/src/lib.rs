@@ -26,8 +26,14 @@
 //! may hop OS threads between calls. Every buffer the library writes is
 //! heap-allocated and must be released exactly once with
 //! [`hawdb_buffer_free`]. On failure a query fills `err_out` with a JSON
-//! object `{"kind": "<engine error kind>", "message": "<text>"}` carrying
-//! the same error kind the engine reports; a failed statement leaves the
+//! object `{"kind": "<engine error code>", "message": "<text>"}`. `kind` is
+//! the engine's stable `HawDBError::code()` (or a contract kind such as
+//! `invalid_argument`). Retryable errors (`HawDBError::is_retryable()`: busy,
+//! a retryable admission refusal, a transaction conflict; nothing was
+//! applied) also carry `"retryable": true`; the key is absent otherwise.
+//! A busy or admission refusal may repeat the same call; a transaction
+//! conflict must roll back and rerun the whole transaction.
+//! Hosts must ignore keys they do not know. A failed statement leaves the
 //! database handle usable. Passing NULL for an out parameter discards that
 //! output.
 
@@ -161,6 +167,9 @@ pub struct HawdbBuffer {
 struct FfiError {
     kind: String,
     message: String,
+    /// Whether retrying the whole call (or transaction) can succeed
+    /// unchanged; see `HawDBError::is_retryable`.
+    retryable: bool,
     resource_budget: Option<serde_json::Value>,
 }
 
@@ -171,6 +180,7 @@ impl FfiError {
         Self {
             kind: "invalid_argument".to_string(),
             message: message.into(),
+            retryable: false,
             resource_budget: None,
         }
     }
@@ -180,6 +190,7 @@ impl FfiError {
         Self {
             kind: "no_transaction".to_string(),
             message: message.into(),
+            retryable: false,
             resource_budget: None,
         }
     }
@@ -189,6 +200,7 @@ impl FfiError {
         Self {
             kind: "transaction_open".to_string(),
             message: message.into(),
+            retryable: false,
             resource_budget: None,
         }
     }
@@ -197,6 +209,7 @@ impl FfiError {
         Self {
             kind: "panic".to_string(),
             message: "hawdb: panic while executing statement".to_string(),
+            retryable: false,
             resource_budget: None,
         }
     }
@@ -204,14 +217,17 @@ impl FfiError {
     /// A query error carrying the engine's own kind: the `HawDBError`
     /// variant for database failures, `admission` or `stopped` otherwise.
     fn query(error: &EmbeddedQueryError) -> Self {
-        let kind = match error {
-            EmbeddedQueryError::Database(inner) => variant_name(inner),
-            EmbeddedQueryError::Admission(_) => "admission".to_string(),
-            EmbeddedQueryError::Stopped(_) => "stopped".to_string(),
+        let (kind, retryable) = match error {
+            EmbeddedQueryError::Database(inner) => (inner.code().to_string(), inner.is_retryable()),
+            EmbeddedQueryError::Admission(admission) => {
+                ("admission".to_string(), admission.is_retryable())
+            }
+            EmbeddedQueryError::Stopped(_) => ("stopped".to_string(), false),
         };
         Self {
             kind,
             message: error.to_string(),
+            retryable,
             resource_budget: match error {
                 EmbeddedQueryError::Database(inner) => resource_budget_json(inner),
                 _ => None,
@@ -221,8 +237,9 @@ impl FfiError {
 
     fn open(error: &HawDBError) -> Self {
         Self {
-            kind: variant_name(error),
+            kind: error.code().to_string(),
             message: error.to_string(),
+            retryable: error.is_retryable(),
             resource_budget: resource_budget_json(error),
         }
     }
@@ -242,26 +259,6 @@ fn resource_budget_json(error: &HawDBError) -> Option<serde_json::Value> {
         "budget": budget.budget,
         "budget_option": budget.budget_option,
     }))
-}
-
-/// Extract the enum variant name of an error as snake_case, e.g.
-/// `CapabilityUnavailable` -> `capability_unavailable`. Derived from the
-/// `Debug` representation so it stays in sync with the engine's taxonomy.
-fn variant_name(error: &impl std::fmt::Debug) -> String {
-    let text = format!("{error:?}");
-    let end = text.find(['(', ' ', '{']).unwrap_or(text.len());
-    let mut snake = String::with_capacity(end + 4);
-    for (index, ch) in text[..end].chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if index > 0 {
-                snake.push('_');
-            }
-            snake.push(ch.to_ascii_lowercase());
-        } else {
-            snake.push(ch);
-        }
-    }
-    snake
 }
 
 /// Write `text` into `*out` as a heap-allocated buffer. A NULL `out`
@@ -309,6 +306,11 @@ unsafe fn clear_buffer(out: *mut HawdbBuffer) {
 /// `err_out` must be NULL or point to writable [`HawdbBuffer`] storage.
 unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
     let mut payload = json!({ "kind": error.kind, "message": error.message });
+    // Additive: only retryable errors carry the key, so every other error
+    // keeps its existing shape. Absent means not retryable.
+    if error.retryable {
+        payload["retryable"] = json!(true);
+    }
     if let Some(budget) = error.resource_budget {
         payload["resource_budget"] = budget;
     }
