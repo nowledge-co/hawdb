@@ -602,6 +602,11 @@ impl EmbeddedStoreHandle {
             .storage_residency_report()
     }
 
+    /// [`crate::Database::live_overlay_report`] through the shared handle.
+    pub fn live_overlay_report(&self) -> Result<crate::LiveOverlayReport> {
+        self.read_store()?.graph.database().live_overlay_report()
+    }
+
     /// Returns storage debt through the admitted embedded facade, with the
     /// same reader-epoch semantics as [`crate::Database::storage_pressure_snapshot`].
     ///

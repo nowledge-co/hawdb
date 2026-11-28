@@ -335,6 +335,34 @@ impl GraphStore {
         })
     }
 
+    /// Occupancy and limits of the in-memory write overlays (relational row
+    /// and index overlays, the out-of-core graph delta, the WAL). All zero
+    /// with no limits for a store that is not durable.
+    pub fn live_overlay_report(&self) -> hawdb_storage::residency::LiveOverlayReport {
+        let mut report = hawdb_storage::residency::LiveOverlayReport {
+            out_of_core: self.canonical_base_out_of_core,
+            ..Default::default()
+        };
+        if let Some(debt) = self.checkpoint_debt_snapshot() {
+            let live = debt.relational_live;
+            report.row_entries = live.row_entries;
+            report.max_row_entries = live.max_row_entries;
+            report.row_resident_bytes = live.row_resident_bytes;
+            report.max_row_resident_bytes = live.max_row_resident_bytes;
+            report.row_recovery_delta_entries = live.row_recovery_delta_entries;
+            report.row_recovery_delta_resident_bytes = live.row_recovery_delta_resident_bytes;
+            report.index_entries = live.index_entries;
+            report.max_index_entries = live.max_index_entries;
+            report.index_encoded_bytes = live.index_encoded_bytes;
+            report.max_index_encoded_bytes = live.max_index_encoded_bytes;
+            report.graph_delta_bytes = debt.delta_bytes;
+            report.max_graph_delta_bytes = debt.max_delta_bytes;
+            report.wal_bytes = debt.wal_bytes;
+            report.max_wal_bytes = debt.max_wal_bytes;
+        }
+        report
+    }
+
     fn relational_live_overlay_debt(&self) -> RelationalLiveOverlayDebt {
         let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         let mut debt = RelationalLiveOverlayDebt::default();

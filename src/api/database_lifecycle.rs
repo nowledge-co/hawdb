@@ -591,6 +591,14 @@ impl Database {
             .cloned())
     }
 
+    /// Occupancy and limits of the in-memory write overlays a commit is
+    /// admitted into (relational row and index overlays, out-of-core graph
+    /// delta, WAL). Hosts that page large writes size pages and schedule
+    /// checkpoints from it instead of hardcoding the defaults.
+    pub fn live_overlay_report(&self) -> Result<crate::store::LiveOverlayReport> {
+        Ok(self.runtime.get()?.store.live_overlay_report())
+    }
+
     pub fn storage_pressure_snapshot(&self) -> Result<StoragePressureSnapshot> {
         Ok({
             let oldest_reader_epoch = self
