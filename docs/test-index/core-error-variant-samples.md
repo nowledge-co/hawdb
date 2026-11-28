@@ -1,6 +1,6 @@
 # Every HawDBError variant is sampled for error-code tests (#2056)
 
-Owner: hawdb_core::error::code_tests; hawdb_ffi::error_tests::ffi_kind_equals_the_engine_code
+Owner: hawdb_core::error::code_tests; hawdb_ffi::error_tests::ffi_kind_equals_the_engine_code; hawdb_python::errors::tests::every_engine_error_variant_reports_its_stable_code_in_python; hawdb_moonbit::lifecycle_tests::engine_errors_report_the_stable_code_not_the_variant_name
 Lane: `//:hawdb_unit_general_tests` (existing required native general lane)
 Replay: `cargo test --locked -p hawdb-core code_tests`; `(cd bindings/ffi && cargo test --locked ffi_kind_equals_the_engine_code)`
 
@@ -21,3 +21,11 @@ checks `kind == code()` and that `retryable: true` is present exactly when
 variant in `variant_ordinal` order, built from those samples so it cannot omit
 a variant; `all_codes_lists_every_variant_code_once_in_variant_order` checks it.
 Hosts compare it against the codes they classify explicitly.
+
+The Python binding test converts every sample and requires a mapped exception
+subclass (never the base `Error` fallback), `code == code()` (except a runtime
+admission refusal, whose `code` is the refused resource's reason), any `kind`
+equal to `code()`, and `retryable == is_retryable()` (except WAL recovery I/O,
+which Python has reported as retryable since #1318: retry the open). The
+MoonBit native shim test checks `kind == code()` for every sample on both
+error paths.

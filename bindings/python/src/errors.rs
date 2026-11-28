@@ -558,6 +558,55 @@ mod tests {
     use super::*;
     use hawdb::{ResourceBudgetKind, ResourceBudgetScope};
 
+    /// Every engine error variant (#2056) reaches Python as a mapped subclass,
+    /// never the base `Error` fallback, with `code` equal to the engine's
+    /// stable `code()`, `retryable` equal to `is_retryable()`, and a `kind`
+    /// attribute, where one is set, equal to `code()`. Documented exceptions:
+    /// a runtime admission refusal's `code` is the refused resource's reason
+    /// code, and WAL recovery I/O is `retryable` (retry the open).
+    #[test]
+    fn every_engine_error_variant_reports_its_stable_code_in_python() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut mismatches = Vec::new();
+            for error in hawdb::error::every_variant_sample() {
+                let exception = format_hawdb_error(&error);
+                let value = exception.value(py);
+                if exception.get_type(py).is(py.get_type::<Error>()) {
+                    mismatches.push(format!("{}: raised as the base Error", error.code()));
+                }
+                let code = value.getattr("code").unwrap().extract::<String>().unwrap();
+                let expected_code = match &error {
+                    HawDBError::RuntimeAdmissionRefused(refusal) => refusal.code.to_string(),
+                    _ => error.code().to_string(),
+                };
+                if code != expected_code {
+                    mismatches.push(format!("{}: code {code}", error.code()));
+                }
+                if value.hasattr("kind").unwrap() {
+                    let kind = value.getattr("kind").unwrap().extract::<String>().unwrap();
+                    if kind != error.code() {
+                        mismatches.push(format!("{}: kind {kind}", error.code()));
+                    }
+                }
+                let retryable = value
+                    .getattr("retryable")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap();
+                // Python has reported WAL recovery I/O as retryable since #1318
+                // ("retain evidence and retry open"); the engine flag means
+                // "the same call may succeed unchanged". Kept as is (#2056).
+                let expected_retryable =
+                    matches!(error, HawDBError::WalRecoveryIo { .. }) || error.is_retryable();
+                if retryable != expected_retryable {
+                    mismatches.push(format!("{}: retryable {retryable}", error.code()));
+                }
+            }
+            assert!(mismatches.is_empty(), "{mismatches:#?}");
+        });
+    }
+
     #[test]
     fn unsupported_storage_format_is_not_a_python_integrity_error() {
         Python::initialize();
