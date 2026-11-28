@@ -19,7 +19,9 @@
 # Usage:
 #   run-bazel-test-checked.sh [--require-passed] <bazel test arguments and targets>
 # --require-passed requires at least one passed test per Rust target (summed
-# over shards). BAZEL selects the Bazel executable; RUST_TEST_BEP keeps the
+# over shards). Besides rust_test targets (from the BEP), the sh_test wrappers
+# of Rust binaries listed in rust-test-sh-wrappers.txt are checked; keep that
+# list current with check-rust-test-sh-wrappers.sh. BAZEL selects the Bazel executable; RUST_TEST_BEP keeps the
 # build event file at the given path.
 set -euo pipefail
 
@@ -43,4 +45,6 @@ if [[ "$status" != 0 ]]; then exit "$status"; fi
 python="${PYTHON:-python3}"
 if ! command -v "$python" >/dev/null 2>&1; then python=python; fi
 "$python" "$(native_path "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/check-rust-test-summaries.py")" \
-  bazel --bep "$(native_path "$bep")" "${checker_options[@]}"
+  bazel --bep "$(native_path "$bep")" \
+  --rust-targets-file "$(native_path "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rust-test-sh-wrappers.txt")" \
+  "${checker_options[@]}"

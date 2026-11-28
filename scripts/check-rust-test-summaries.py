@@ -395,6 +395,8 @@ def command_bazel(args):
     if args.bep:
         bep_labels, results = bep_results(args.bep, set(args.rust_kind))
         labels = bep_labels | explicit
+        # Listed wrappers that this invocation did not build are not missing.
+        expected = bep_labels | (explicit & {r["label"] for r in results})
         results = [r for r in results if r["label"] in labels]
         if args.testlogs:
             seen = {r["label"] for r in results}
@@ -405,6 +407,7 @@ def command_bazel(args):
             print("bazel: --testlogs needs --rust-target or --rust-targets-file", file=sys.stderr)
             return 64
         results = testlogs_results(args.testlogs, labels)
+        expected = labels
     else:
         print("bazel: needs --bep or --testlogs", file=sys.stderr)
         return 64
@@ -446,7 +449,7 @@ def command_bazel(args):
         require_counts(errors, label + (f" run {run}" if run > 1 else ""), passed, ignored, args)
         for error in errors[before:]:
             print(f"FAIL {error}", flush=True)
-    missing = labels - {r["label"] for r in results}
+    missing = expected - {r["label"] for r in results}
     for label in sorted(missing):
         print(f"WARN {label}: Rust test target has no test result in this invocation")
     print(f"checked {sum(1 for _ in totals)} Rust test target run(s), {len(errors)} error(s), "

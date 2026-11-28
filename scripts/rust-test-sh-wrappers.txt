@@ -1,7 +1,7 @@
 # sh_test targets that wrap a Rust libtest binary (rust_test) and so must print complete
 # libtest summaries. rust_test targets themselves are identified from the BEP.
 # Regenerate with:
-#   bazel query 'kind("sh_test", rdeps(//..., kind("rust_test", //...), 1))'
+#   scripts/check-rust-test-sh-wrappers.sh --write   (checked in CI)
 # For: scripts/check-rust-test-summaries.py bazel --bep F --rust-targets-file <this file>
 //:hawdb_acl_capability_tests
 //:hawdb_mvcc_joined_reads_minimal_tests

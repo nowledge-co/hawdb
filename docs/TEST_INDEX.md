@@ -29,8 +29,11 @@ may interleave, be garbled or never finish without failing the run.
 Cargo steps use `scripts/cargo-test-checked.sh` or, for selections that must
 execute a passing test, `scripts/cargo-test-required.sh`; GitHub Bazel steps
 use `scripts/run-bazel-test-checked.sh`, which checks the `test.log` of each
-`rust_test` result in the step's build event file (each shard separately;
-cached results are still checked when their log is local). The Windows
+`rust_test` result in the step's build event file plus the `sh_test`
+wrappers of Rust binaries listed in `scripts/rust-test-sh-wrappers.txt` (each
+shard separately; cached results are still checked, and a cached result
+without a local `test.log` fails). `scripts/check-rust-test-sh-wrappers.sh`
+keeps that list equal to `bazel query` in the Native Bindings Linux job. The Windows
 native shards check the preserved `test.log` with the same checker, keeping
 their positive and exact-count selections and the retained FFI diagnostics.
 `python3 scripts/check-rust-test-summaries.py dir <testlogs>` checks existing

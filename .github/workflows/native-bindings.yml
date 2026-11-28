@@ -61,6 +61,8 @@ on:
       - "scripts/check-rust-test-summaries.test.py"
       - "scripts/cargo-test-checked.sh"
       - "scripts/run-bazel-test-checked.sh"
+      - "scripts/check-rust-test-sh-wrappers.sh"
+      - "scripts/rust-test-sh-wrappers.txt"
       - "scripts/diagnose-retained-ffi.py"
       - "scripts/diagnose-retained-ffi.test.py"
       - "scripts/vector_recovery_cases.py"
@@ -99,6 +101,8 @@ on:
       - "scripts/check-rust-test-summaries.test.py"
       - "scripts/cargo-test-checked.sh"
       - "scripts/run-bazel-test-checked.sh"
+      - "scripts/check-rust-test-sh-wrappers.sh"
+      - "scripts/rust-test-sh-wrappers.txt"
       - "scripts/diagnose-retained-ffi.py"
       - "scripts/diagnose-retained-ffi.test.py"
       - "scripts/vector_recovery_cases.py"
@@ -198,6 +202,10 @@ jobs:
           bun install --frozen-lockfile
           bun run typecheck
           bun test
+
+      - name: Check the Rust sh_test wrapper list is current
+        if: runner.os == 'Linux'
+        run: bash scripts/check-rust-test-sh-wrappers.sh
 
       - name: Test original generation spool ownership
         run: >-
