@@ -2,7 +2,7 @@
 # Copyright 2026 Nowledge
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reject Rust (libtest) test output that is incomplete.
+r"""Reject Rust (libtest) test output that is incomplete.
 
 A test process can stop printing and still exit 0 (#2060), so a zero exit
 status alone does not qualify a Rust test run. Every top-level libtest block
