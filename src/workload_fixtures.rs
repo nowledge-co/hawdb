@@ -724,6 +724,7 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         crate::HawDBError::Storage(_)
         | crate::HawDBError::StoragePermissionDenied { .. }
+        | crate::HawDBError::LiveOverlayLimitExceeded { .. }
         | crate::HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..

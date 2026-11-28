@@ -58,6 +58,55 @@ pub enum RelationalRowPageLiveError {
         tables: Vec<String>,
     },
     Invalidated(String),
+    /// [`Self::Admission`] for a commit that exceeds the overlay limits even
+    /// when the overlay is empty. Displays exactly like `Admission` (#2057).
+    AdmissionLimit(Box<RelationalLiveOverlayLimitRefusal>),
+    /// [`Self::Invalidated`] for a commit whose capture alone exceeds the
+    /// capture limits. Displays exactly like `Invalidated` (#2057).
+    InvalidatedLimit(Box<RelationalLiveOverlayLimitRefusal>),
+}
+
+impl RelationalRowPageLiveError {
+    /// The typed limit when the overlay limits refused the commit (#2057).
+    pub fn live_overlay_limit(&self) -> Option<hawdb_core::error::LiveOverlayLimitError> {
+        match self {
+            Self::Headroom(shortfall) => Some(shortfall.limit()),
+            Self::AdmissionLimit(refusal) | Self::InvalidatedLimit(refusal) => {
+                Some(refusal.limit.clone())
+            }
+            Self::Admission(_)
+            | Self::Corrupt(_)
+            | Self::RequiresCheckpoint { .. }
+            | Self::Invalidated(_) => None,
+        }
+    }
+
+    pub(crate) fn invalidated(
+        reason: String,
+        limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
+    ) -> Self {
+        match limit {
+            Some(limit) => Self::InvalidatedLimit(Box::new(RelationalLiveOverlayLimitRefusal {
+                limit: *limit,
+                message: reason,
+            })),
+            None => Self::Invalidated(reason),
+        }
+    }
+}
+
+/// A commit the live overlay limits refused, with the diagnostic it has
+/// always reported (#2057). Displays as `message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationalLiveOverlayLimitRefusal {
+    pub limit: hawdb_core::error::LiveOverlayLimitError,
+    pub message: String,
+}
+
+impl fmt::Display for RelationalLiveOverlayLimitRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
 }
 
 /// Which bounded relational live overlay a commit is admitted into.
@@ -67,6 +116,15 @@ pub enum RelationalLiveOverlayKind {
     Row,
     /// Authoritative index overlay: entries and encoded bytes.
     Index,
+}
+
+impl From<RelationalLiveOverlayKind> for hawdb_core::error::LiveOverlayKind {
+    fn from(kind: RelationalLiveOverlayKind) -> Self {
+        match kind {
+            RelationalLiveOverlayKind::Row => Self::Row,
+            RelationalLiveOverlayKind::Index => Self::Index,
+        }
+    }
 }
 
 impl fmt::Display for RelationalLiveOverlayKind {
@@ -95,6 +153,19 @@ pub struct RelationalLiveOverlayShortfall {
 }
 
 impl RelationalLiveOverlayShortfall {
+    /// The retained-overlay limit this shortfall reports (#2057).
+    pub fn limit(&self) -> hawdb_core::error::LiveOverlayLimitError {
+        hawdb_core::error::LiveOverlayLimitError::retained(
+            self.overlay.into(),
+            self.commit_entries,
+            self.commit_bytes,
+            self.retained_entries,
+            self.retained_bytes,
+            self.max_entries,
+            self.max_bytes,
+        )
+    }
+
     /// Classifies an admission that does not fit: `Ok(Some)` when an empty
     /// overlay would hold the commit, `Err` when no drain can make room.
     pub fn classify(
@@ -102,17 +173,26 @@ impl RelationalLiveOverlayShortfall {
         commit: (usize, usize),
         retained: (usize, usize),
         limits: (usize, usize),
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, RelationalLiveOverlayLimitRefusal> {
         let unit = match overlay {
             RelationalLiveOverlayKind::Row => "resident",
             RelationalLiveOverlayKind::Index => "encoded",
         };
         if commit.0 > limits.0 || commit.1 > limits.1 {
-            return Err(format!(
-                "a single commit adds {} entries/{} {unit} bytes to the live {overlay} overlay, \
-                 exceeding its limits {}/{} even when empty; split it into smaller commits",
-                commit.0, commit.1, limits.0, limits.1
-            ));
+            return Err(RelationalLiveOverlayLimitRefusal {
+                limit: hawdb_core::error::LiveOverlayLimitError::single_commit(
+                    overlay.into(),
+                    Some(commit.0),
+                    Some(commit.1),
+                    limits.0,
+                    limits.1,
+                ),
+                message: format!(
+                    "a single commit adds {} entries/{} {unit} bytes to the live {overlay} overlay, \
+                     exceeding its limits {}/{} even when empty; split it into smaller commits",
+                    commit.0, commit.1, limits.0, limits.1
+                ),
+            });
         }
         let fits = |(retained, commit, limit): (usize, usize, usize)| {
             retained
@@ -164,6 +244,12 @@ impl fmt::Display for RelationalRowPageLiveError {
                     "relational row live-view admission failed: {message}"
                 )
             }
+            Self::AdmissionLimit(refusal) => {
+                write!(
+                    formatter,
+                    "relational row live-view admission failed: {refusal}"
+                )
+            }
             Self::Headroom(shortfall) => {
                 write!(
                     formatter,
@@ -180,6 +266,9 @@ impl fmt::Display for RelationalRowPageLiveError {
             ),
             Self::Invalidated(message) => {
                 write!(formatter, "relational row live view invalidated: {message}")
+            }
+            Self::InvalidatedLimit(refusal) => {
+                write!(formatter, "relational row live view invalidated: {refusal}")
             }
         }
     }
@@ -350,8 +439,8 @@ impl RelationalRowPageLiveOverlay {
             RelationalRowChangeCapture::RequiresCheckpoint { tables, .. } => {
                 return Err(RelationalRowPageLiveError::RequiresCheckpoint { tables });
             }
-            RelationalRowChangeCapture::Invalidated { reason } => {
-                return Err(RelationalRowPageLiveError::Invalidated(reason));
+            RelationalRowChangeCapture::Invalidated { reason, limit } => {
+                return Err(RelationalRowPageLiveError::invalidated(reason, limit));
             }
         };
         let capture_resident_bytes = validate_capture(&changes, declared_bytes)?;
@@ -387,7 +476,7 @@ impl RelationalRowPageLiveOverlay {
                         "live row overlay would retain {entry_count} entries/{resident_bytes} resident bytes, exceeding limits {}/{}",
                         limits.max_entries, limits.max_bytes
                     )),
-                    Err(message) => RelationalRowPageLiveError::Admission(message),
+                    Err(refusal) => RelationalRowPageLiveError::AdmissionLimit(Box::new(refusal)),
                 },
             );
         }
@@ -1411,12 +1500,32 @@ mod tests {
             max_bytes: NonZeroUsize::new(encoded_bytes).unwrap(),
         };
         // A commit the empty overlay cannot hold is never deferred to a drain.
-        assert!(matches!(
-            RelationalRowPageLiveOverlay::empty().append(2, capture(changes), limits),
-            Err(RelationalRowPageLiveError::Admission(reason))
-                if reason.contains(&format!("a single commit adds 1 entries/{resident_bytes} resident bytes"))
-                    && reason.contains(&format!("limits 1/{encoded_bytes} even when empty"))
-        ));
+        let error = RelationalRowPageLiveOverlay::empty()
+            .append(2, capture(changes), limits)
+            .unwrap_err();
+        let RelationalRowPageLiveError::AdmissionLimit(refusal) = &error else {
+            panic!("expected a typed never-fits refusal: {error:?}");
+        };
+        assert!(refusal.message.contains(&format!(
+            "a single commit adds 1 entries/{resident_bytes} resident bytes"
+        )));
+        assert!(refusal
+            .message
+            .contains(&format!("limits 1/{encoded_bytes} even when empty")));
+        // Typed for embedders, and displayed exactly as the untyped refusal.
+        let limit = hawdb_core::error::LiveOverlayLimitError::single_commit(
+            hawdb_core::error::LiveOverlayKind::Row,
+            Some(1),
+            Some(resident_bytes),
+            1,
+            encoded_bytes,
+        );
+        assert_eq!(refusal.limit, limit);
+        assert_eq!(error.live_overlay_limit(), Some(limit));
+        assert_eq!(
+            error.to_string(),
+            RelationalRowPageLiveError::Admission(refusal.message.clone()).to_string()
+        );
     }
 
     #[test]
@@ -1456,6 +1565,19 @@ mod tests {
         assert!(error
             .to_string()
             .contains("live row overlay would retain 2 entries"));
+        // Typed for embedders: retained, so a drain makes room (#2057).
+        assert_eq!(
+            error.live_overlay_limit(),
+            Some(hawdb_core::error::LiveOverlayLimitError::retained(
+                hawdb_core::error::LiveOverlayKind::Row,
+                1,
+                second_bytes,
+                1,
+                overlay.resident_bytes,
+                1,
+                4096,
+            ))
+        );
         assert_eq!(overlay.entry_count, 1);
         assert_eq!(overlay.batch_count, 1);
         assert_eq!(

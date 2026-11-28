@@ -484,7 +484,7 @@ fn publication_error(error: RelationalError) -> RelationalOverflowPublicationErr
             RelationalOverflowPublicationError::FileDescriptors(error)
         }
         RelationalError::Stopped(reason) => RelationalOverflowPublicationError::Stopped(reason),
-        RelationalError::Admission(message) => {
+        RelationalError::Admission(message) | RelationalError::LiveOverlayLimit { message, .. } => {
             RelationalOverflowPublicationError::Admission(message)
         }
         RelationalError::Durability(message) => {

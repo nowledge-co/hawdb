@@ -259,6 +259,25 @@ pub enum HawDBError {
         path: Option<std::path::PathBuf>,
         message: String,
     },
+    /// A commit the bounded relational live overlay (row or index) could not
+    /// hold, refused before WAL append: nothing was written (#2057). `limit`
+    /// says which overlay refused and why:
+    /// [`LiveOverlayLimitError::single_commit`] means the commit alone
+    /// exceeds the limits and must be split; otherwise the overlay's retained
+    /// entries left no room and a checkpoint that drains it makes room.
+    ///
+    /// Not retryable as-is: a single-commit refusal needs a smaller commit,
+    /// and a retained refusal needs a drain the engine could not perform
+    /// itself (refusals it can drain come back as retryable
+    /// [`HawDBError::BranchBusy`] instead). HawDB does not mark the store
+    /// poisoned for it.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed.
+    LiveOverlayLimitExceeded {
+        limit: Box<LiveOverlayLimitError>,
+        message: String,
+    },
     /// A registered Search target is retained by another native operation.
     ProjectionBusy,
     /// A search projection's resident snapshot disagrees with the immutable
@@ -474,7 +493,10 @@ impl Display for HawDBError {
         match self {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
-            HawDBError::Storage(message) => write!(f, "storage error: {message}"),
+            HawDBError::Storage(message)
+            | HawDBError::LiveOverlayLimitExceeded { message, .. } => {
+                write!(f, "storage error: {message}")
+            }
             HawDBError::StoragePermissionDenied {
                 reason,
                 path: Some(path),
@@ -751,6 +773,11 @@ impl HawDBError {
                 path,
                 message: error.to_string(),
             }
+        } else if let Some(limit) = find_live_overlay_limit(&error) {
+            Self::LiveOverlayLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
         } else if let Some(kind) = find_relational_error_kind(&error) {
             Self::relational(kind, RelationalErrorSurface::Storage, error.to_string())
         } else {
@@ -767,6 +794,10 @@ impl HawDBError {
     ) -> Self {
         match Self::from_storage_error(error) {
             Self::Storage(message) => Self::Storage(format!("{context}: {message}")),
+            Self::LiveOverlayLimitExceeded { limit, message } => Self::LiveOverlayLimitExceeded {
+                limit,
+                message: format!("{context}: {message}"),
+            },
             Self::Constraint {
                 surface: surface @ RelationalErrorSurface::Storage,
                 message,
@@ -888,6 +919,134 @@ impl StoragePermissionReason {
             _ => None,
         }
     }
+}
+
+/// Which bounded relational live overlay refused a commit (#2057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LiveOverlayKind {
+    /// The canonical relational row overlay.
+    Row,
+    /// The relational index overlay.
+    Index,
+}
+
+impl LiveOverlayKind {
+    /// A stable `snake_case` name, as reported by the bindings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::Index => "index",
+        }
+    }
+}
+
+/// A commit the bounded relational live overlay could not hold, carried by
+/// [`HawDBError::LiveOverlayLimitExceeded`] (#2057).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveOverlayLimitError {
+    /// The overlay that refused the commit.
+    pub overlay: LiveOverlayKind,
+    /// `true`: no drain can make room because the commit alone exceeds the
+    /// limits; split it. `false`: the overlay already holds `retained_*`; a
+    /// checkpoint that drains it makes room, then the same commit may
+    /// succeed.
+    pub single_commit: bool,
+    /// Entries the commit adds. A lower bound for refusals raised while the
+    /// commit was still being captured; `None` when unknown.
+    pub commit_entries: Option<usize>,
+    /// Encoded bytes the commit adds, with the same caveats as
+    /// `commit_entries`.
+    pub commit_bytes: Option<usize>,
+    /// Entries the overlay already holds (retained refusals only).
+    pub retained_entries: Option<usize>,
+    /// Encoded bytes the overlay already holds (retained refusals only).
+    pub retained_bytes: Option<usize>,
+    /// The entry limit that refused the commit.
+    pub max_entries: usize,
+    /// The encoded-byte limit that refused the commit.
+    pub max_bytes: usize,
+}
+
+impl LiveOverlayLimitError {
+    /// A commit that exceeds the limits on its own, even into an empty
+    /// overlay.
+    pub const fn single_commit(
+        overlay: LiveOverlayKind,
+        commit_entries: Option<usize>,
+        commit_bytes: Option<usize>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            overlay,
+            single_commit: true,
+            commit_entries,
+            commit_bytes,
+            retained_entries: None,
+            retained_bytes: None,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    /// A commit that fits an empty overlay but not beside what it retains.
+    pub const fn retained(
+        overlay: LiveOverlayKind,
+        commit_entries: usize,
+        commit_bytes: usize,
+        retained_entries: usize,
+        retained_bytes: usize,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            overlay,
+            single_commit: false,
+            commit_entries: Some(commit_entries),
+            commit_bytes: Some(commit_bytes),
+            retained_entries: Some(retained_entries),
+            retained_bytes: Some(retained_bytes),
+            max_entries,
+            max_bytes,
+        }
+    }
+}
+
+/// Describes the refusal; [`HawDBError::LiveOverlayLimitExceeded`] keeps its
+/// own message. As an error source anywhere in a cause chain it makes
+/// [`HawDBError::from_storage_error`] report that variant.
+impl Display for LiveOverlayLimitError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "live {} overlay limit {}/{} refused a commit",
+            self.overlay.as_str(),
+            self.max_entries,
+            self.max_bytes
+        )?;
+        if self.single_commit {
+            f.write_str(" that exceeds it alone; split the commit")
+        } else {
+            f.write_str(" beside its retained entries; a checkpoint must drain it first")
+        }
+    }
+}
+
+impl std::error::Error for LiveOverlayLimitError {}
+
+fn find_live_overlay_limit(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<LiveOverlayLimitError> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(limit) = error.downcast_ref::<LiveOverlayLimitError>() {
+            return Some(limit.clone());
+        }
+        current = error.source();
+    }
+    None
 }
 
 /// Whether the OS refused an operation for permission or a read-only mount.
@@ -1164,6 +1323,7 @@ impl HawDBError {
             Self::Semantic(..) => "semantic",
             Self::Storage(..) => "storage",
             Self::StoragePermissionDenied { .. } => "storage_permission_denied",
+            Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
             Self::Constraint { .. } => "constraint",
             Self::Schema { .. } => "schema",
             Self::FileDescriptors(..) => "file_descriptors",
@@ -1304,6 +1464,16 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         HawDBError::StoragePermissionDenied {
             reason: StoragePermissionReason::PermissionDenied,
             path: Some("/sample".into()),
+            message: "sample".into(),
+        },
+        HawDBError::LiveOverlayLimitExceeded {
+            limit: Box::new(LiveOverlayLimitError::single_commit(
+                LiveOverlayKind::Row,
+                Some(3),
+                Some(30),
+                2,
+                20,
+            )),
             message: "sample".into(),
         },
         HawDBError::ProjectionBusy,
@@ -1454,7 +1624,7 @@ impl HawDBError {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 41;
+const VARIANT_COUNT: usize = 42;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -1505,6 +1675,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::BranchBusy { .. } => 38,
         HawDBError::BranchEvidenceBudgetExceeded { .. } => 39,
         HawDBError::BranchReclamationBlocked { .. } => 40,
+        HawDBError::LiveOverlayLimitExceeded { .. } => 41,
     }
 }
 
@@ -1579,6 +1750,22 @@ mod code_tests {
                 "storage_permission_denied",
                 false,
             ),
+            (
+                HawDBError::LiveOverlayLimitExceeded {
+                    limit: Box::new(LiveOverlayLimitError::retained(
+                        LiveOverlayKind::Index,
+                        1,
+                        10,
+                        2,
+                        20,
+                        2,
+                        20,
+                    )),
+                    message: "x".into(),
+                },
+                "live_overlay_limit_exceeded",
+                false,
+            ),
         ];
         for (error, code, retryable) in cases {
             assert_eq!(error.code(), code, "{error:?}");
@@ -1631,6 +1818,68 @@ mod code_tests {
             }
         }
         assert_eq!(codes.len(), VARIANT_COUNT);
+    }
+}
+
+#[cfg(test)]
+mod live_overlay_limit_tests {
+    use super::*;
+
+    fn limit() -> LiveOverlayLimitError {
+        LiveOverlayLimitError::single_commit(LiveOverlayKind::Index, None, None, 1, 8)
+    }
+
+    /// Hosts that still parse the text see exactly the untyped refusal.
+    #[test]
+    fn displays_exactly_as_the_storage_error_it_replaces() {
+        let message = "authoritative relational index could not stage commit 7: full";
+        let typed = HawDBError::LiveOverlayLimitExceeded {
+            limit: Box::new(limit()),
+            message: message.into(),
+        };
+        assert_eq!(
+            typed.to_string(),
+            HawDBError::Storage(message.into()).to_string()
+        );
+        assert_eq!(typed.to_string(), format!("storage error: {message}"));
+        assert!(!typed.is_retryable());
+        assert_eq!(LiveOverlayKind::Row.as_str(), "row");
+        assert_eq!(LiveOverlayKind::Index.as_str(), "index");
+    }
+
+    #[derive(Debug)]
+    struct Wrapper(LiveOverlayLimitError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str("relational admission failed: capture unavailable")
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// A limit anywhere in the cause chain is typed, with the message the
+    /// untyped conversion would have produced, context included.
+    #[test]
+    fn a_limit_in_the_cause_chain_is_typed_with_the_untyped_message() {
+        let error = HawDBError::from_storage_error(Wrapper(limit()));
+        assert_eq!(
+            error,
+            HawDBError::LiveOverlayLimitExceeded {
+                limit: Box::new(limit()),
+                message: "relational admission failed: capture unavailable".into(),
+            }
+        );
+        let error = HawDBError::from_storage_error_with_context(Wrapper(limit()), "commit 3");
+        assert_eq!(
+            error.to_string(),
+            "storage error: commit 3: relational admission failed: capture unavailable"
+        );
+        assert!(matches!(error, HawDBError::LiveOverlayLimitExceeded { .. }));
     }
 }
 

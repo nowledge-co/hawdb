@@ -332,10 +332,10 @@ impl RelationalRowPageState {
                     None => return unavailable(commit_tables, None, None),
                 }
             }
-            Some(RelationalRowChangeCapture::Invalidated { reason }) => {
+            Some(RelationalRowChangeCapture::Invalidated { reason, limit }) => {
                 return unavailable(
                     commit_tables,
-                    Some(RelationalRowPageLiveError::Invalidated(reason)),
+                    Some(RelationalRowPageLiveError::invalidated(reason, limit)),
                     None,
                 );
             }

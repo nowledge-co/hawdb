@@ -1120,11 +1120,16 @@ impl GraphStore {
                 }
                 RelationalRowPageLiveError::Admission(_)
                 | RelationalRowPageLiveError::Headroom(_)
-                | RelationalRowPageLiveError::Invalidated(_) => {
-                    Err(crate::error::HawDBError::Storage(format!(
-                        "canonical relational row view rejected commit {next_epoch} before WAL append: {}",
-                        unavailable.error
-                    )))
+                | RelationalRowPageLiveError::Invalidated(_)
+                | RelationalRowPageLiveError::AdmissionLimit(_)
+                | RelationalRowPageLiveError::InvalidatedLimit(_) => {
+                    Err(super::live_overlay_limit_or_storage(
+                        unavailable.error.live_overlay_limit().map(Box::new),
+                        format!(
+                            "canonical relational row view rejected commit {next_epoch} before WAL append: {}",
+                            unavailable.error
+                        ),
+                    ))
                 }
                 RelationalRowPageLiveError::RequiresCheckpoint { .. } => unreachable!(),
             },

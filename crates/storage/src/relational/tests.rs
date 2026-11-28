@@ -2044,10 +2044,28 @@ fn authoritative_constraint_staging_fails_closed_before_publication() {
         },
         &TestConstraintIndex::from_state(&state),
     );
-    assert!(matches!(
-        capture_failure,
-        Err(RelationalError::Admission(message)) if message.contains("capture limits")
-    ));
+    // Typed for embedders, displayed like the admission it was (#2057).
+    let Err(error @ RelationalError::LiveOverlayLimit { .. }) = capture_failure else {
+        panic!("expected a typed capture-limit refusal: {capture_failure:?}");
+    };
+    let RelationalError::LiveOverlayLimit { message, limit } = &error else {
+        unreachable!()
+    };
+    assert!(message.contains("capture limits"), "{message}");
+    assert_eq!(
+        **limit,
+        hawdb_core::error::LiveOverlayLimitError::single_commit(
+            hawdb_core::error::LiveOverlayKind::Index,
+            None,
+            None,
+            1,
+            1024,
+        )
+    );
+    assert_eq!(
+        error.to_string(),
+        RelationalError::Admission(message.clone()).to_string()
+    );
 
     let ddl_failure = state.stage_transaction_with_authoritative_index(
         RelationalTransaction {
@@ -5783,7 +5801,7 @@ fn schema_changing_relational_wal_invalidates_incremental_index_capture() {
     assert!(state.table_schema("documents").is_some());
     assert!(matches!(
         capture,
-        RelationalIndexChangeCapture::Invalidated { reason }
+        RelationalIndexChangeCapture::Invalidated { reason, limit: None }
             if reason.contains("schema-changing WAL")
     ));
 }
@@ -5903,11 +5921,20 @@ fn relational_row_change_capture_limit_invalidates_without_rejecting_canonical_s
         .expect("canonical state remains valid when shadow capture is invalidated");
 
     assert_eq!(next.row_count("documents"), 2);
-    assert!(matches!(
-        capture,
-        RelationalRowChangeCapture::Invalidated { reason }
-            if reason.contains("max_entries=1")
-    ));
+    let RelationalRowChangeCapture::Invalidated {
+        reason,
+        limit: Some(limit),
+    } = capture
+    else {
+        panic!("expected a typed capture-limit invalidation: {capture:?}");
+    };
+    assert!(reason.contains("max_entries=1"), "{reason}");
+    // The commit alone exceeds the capture limits: split it (#2057).
+    assert_eq!(limit.overlay, hawdb_core::error::LiveOverlayKind::Row);
+    assert!(limit.single_commit);
+    assert_eq!((limit.max_entries, limit.max_bytes), (1, 1024 * 1024));
+    assert!(limit.commit_entries.is_some_and(|entries| entries > 1));
+    assert_eq!((limit.retained_entries, limit.retained_bytes), (None, None));
 }
 
 #[test]

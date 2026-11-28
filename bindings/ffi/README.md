@@ -62,6 +62,18 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   directory is not writable, is `storage_permission_denied` (not retryable
   as-is; it carries `"reason"`, `permission_denied` or `read_only_filesystem`,
   and `"path"` when the refused file or directory is known);
+  a commit the bounded relational live overlay (row or index) cannot hold is
+  `live_overlay_limit_exceeded`, refused before WAL append with nothing
+  written (not retryable as-is; the message is unchanged from the `storage`
+  error it used to be). It carries a `"live_overlay_limit"` object:
+  `overlay` (`row` or `index`), `single_commit` (`true`: the commit alone
+  exceeds the limits, so split it; `false`: the overlay's retained entries
+  left no room, so a checkpoint that drains it makes room for the same
+  commit), `commit_entries`/`commit_bytes` (what the commit adds; a lower
+  bound when capture stopped at the limit, `null` when unknown),
+  `retained_entries`/`retained_bytes` (what the overlay holds; `null` for a
+  single commit) and `max_entries`/`max_bytes`. Refusals the engine can drain
+  itself come back as retryable `branch_busy` instead;
   a resident search snapshot that disagrees with its published projection is
   `search_projection_mismatch` (not retryable: rebuild the search projection
   from the graph, see

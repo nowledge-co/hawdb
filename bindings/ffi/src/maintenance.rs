@@ -59,6 +59,7 @@ fn ensure_no_transaction(database: &HawDBEmbedded) -> Result<(), FfiError> {
             retryable: false,
             resource_budget: None,
             storage_permission: None,
+            live_overlay_limit: None,
         });
     }
     Ok(())

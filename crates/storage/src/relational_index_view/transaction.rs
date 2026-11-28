@@ -58,7 +58,7 @@ impl RelationalTransactionIndexOverlay {
                 changes,
                 encoded_bytes,
             } => (changes, encoded_bytes),
-            RelationalIndexChangeCapture::Invalidated { reason } => {
+            RelationalIndexChangeCapture::Invalidated { reason, .. } => {
                 return Err(RelationalError::Admission(format!(
                     "authoritative transaction index overlay is unavailable: {reason}"
                 )));
@@ -934,7 +934,9 @@ pub(super) fn relational_read_error(error: RelationalError) -> RelationalIndexSh
             RelationalIndexShadowError::FileDescriptors(error)
         }
         RelationalError::Stopped(reason) => RelationalIndexShadowError::Stopped(reason),
-        RelationalError::Admission(message) => RelationalIndexShadowError::Admission(message),
+        RelationalError::Admission(message) | RelationalError::LiveOverlayLimit { message, .. } => {
+            RelationalIndexShadowError::Admission(message)
+        }
         RelationalError::Durability(message) => RelationalIndexShadowError::Durability(message),
         RelationalError::Corruption(message)
         | RelationalError::Schema(message)

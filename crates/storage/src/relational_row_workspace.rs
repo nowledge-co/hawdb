@@ -653,7 +653,9 @@ fn map_sparse_live_state_to_demand_error(
             RelationalRowPageDemandReadError::FileDescriptors(error)
         }
         RelationalError::Stopped(reason) => RelationalRowPageDemandReadError::Stopped(reason),
-        RelationalError::Admission(message) => RelationalRowPageDemandReadError::Admission(message),
+        RelationalError::Admission(message) | RelationalError::LiveOverlayLimit { message, .. } => {
+            RelationalRowPageDemandReadError::Admission(message)
+        }
         RelationalError::Durability(message) => {
             RelationalRowPageDemandReadError::Durability(message)
         }

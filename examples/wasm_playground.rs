@@ -84,6 +84,7 @@ impl QueryBridge {
                     HawDBError::Semantic(_) => "semantic",
                     HawDBError::Storage(_) => "storage",
                     HawDBError::StoragePermissionDenied { .. } => "storage_permission_denied",
+                    HawDBError::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
                     HawDBError::Constraint { .. } => "constraint",
                     HawDBError::Schema { .. } => "schema",
                     HawDBError::ProjectionBusy => "projection_busy",

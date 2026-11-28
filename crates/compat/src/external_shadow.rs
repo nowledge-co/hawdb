@@ -512,6 +512,21 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         HawDBError::Semantic(message) => json_error("semantic", message),
         HawDBError::Storage(message) => json_error("storage", message),
         error @ HawDBError::StoragePermissionDenied { .. } => json_error("storage", error),
+        HawDBError::LiveOverlayLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "live_overlay_limit_exceeded",
+                "overlay": limit.overlay.as_str(),
+                "single_commit": limit.single_commit,
+                "commit_entries": limit.commit_entries,
+                "commit_bytes": limit.commit_bytes,
+                "retained_entries": limit.retained_entries,
+                "retained_bytes": limit.retained_bytes,
+                "max_entries": limit.max_entries,
+                "max_bytes": limit.max_bytes,
+            });
+            response
+        }
         HawDBError::ProjectionBusy => json_error("storage", "search projection operation is busy"),
         HawDBError::SearchProjectionMismatch { message, .. } => json_error("storage", message),
         HawDBError::StorageIntegrity(message) => json_error("storage", message),

@@ -79,6 +79,10 @@ fn map_transaction_row_live_error(error: RelationalRowPageLiveError) -> Relation
     match error {
         RelationalRowPageLiveError::Admission(message)
         | RelationalRowPageLiveError::Invalidated(message) => RelationalError::Admission(message),
+        RelationalRowPageLiveError::AdmissionLimit(refusal)
+        | RelationalRowPageLiveError::InvalidatedLimit(refusal) => {
+            RelationalError::Admission(refusal.message)
+        }
         RelationalRowPageLiveError::Headroom(shortfall) => {
             RelationalError::Admission(shortfall.to_string())
         }

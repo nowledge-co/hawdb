@@ -151,13 +151,13 @@ pub use row_page::{
     relational_row_delta_manifest_generation_file, relational_row_delta_run_file,
     relational_row_page_artifact_file, relational_row_page_manifest_generation_file,
     relational_row_page_root_descriptor_file, relational_row_page_root_key_file,
-    ImmutableRelationalRowPage, RelationalLiveOverlayKind, RelationalLiveOverlayShortfall,
-    RelationalProjectedField, RelationalProjectedFieldRef, RelationalProjectedRow,
-    RelationalProjectedRowRef, RelationalProjectedRowView, RelationalRowDeltaBaseBinding,
-    RelationalRowDeltaBuilder, RelationalRowDeltaConfig, RelationalRowDeltaError,
-    RelationalRowDeltaGeneration, RelationalRowDeltaManifest, RelationalRowDeltaPublicationPhase,
-    RelationalRowDeltaReadReport, RelationalRowDeltaReader, RelationalRowDeltaReport,
-    RelationalRowDeltaTableMetadata, RelationalRowLiveUnavailable,
+    ImmutableRelationalRowPage, RelationalLiveOverlayKind, RelationalLiveOverlayLimitRefusal,
+    RelationalLiveOverlayShortfall, RelationalProjectedField, RelationalProjectedFieldRef,
+    RelationalProjectedRow, RelationalProjectedRowRef, RelationalProjectedRowView,
+    RelationalRowDeltaBaseBinding, RelationalRowDeltaBuilder, RelationalRowDeltaConfig,
+    RelationalRowDeltaError, RelationalRowDeltaGeneration, RelationalRowDeltaManifest,
+    RelationalRowDeltaPublicationPhase, RelationalRowDeltaReadReport, RelationalRowDeltaReader,
+    RelationalRowDeltaReport, RelationalRowDeltaTableMetadata, RelationalRowLiveUnavailable,
     RelationalRowPageArtifactMetadata, RelationalRowPageBootstrap,
     RelationalRowPageBootstrapReport, RelationalRowPageCheckpointError,
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
@@ -1304,6 +1304,8 @@ pub enum RelationalIndexChangeCapture {
     },
     Invalidated {
         reason: String,
+        /// Set when the commit alone exceeds the capture limits (#2057).
+        limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
     },
 }
 
@@ -1929,6 +1931,8 @@ pub enum RelationalRowChangeCapture {
     },
     Invalidated {
         reason: String,
+        /// Set when the commit alone exceeds the capture limits (#2057).
+        limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
     },
 }
 
@@ -1943,9 +1947,18 @@ impl RelationalIndexChangeCapture {
     fn changes(&self) -> Result<&[RelationalIndexChange], RelationalError> {
         match self {
             Self::Captured { changes, .. } => Ok(changes),
-            Self::Invalidated { reason } => Err(RelationalError::Admission(format!(
-                "authoritative relational index change capture is unavailable: {reason}"
-            ))),
+            Self::Invalidated { reason, limit } => {
+                let message = format!(
+                    "authoritative relational index change capture is unavailable: {reason}"
+                );
+                Err(match limit {
+                    Some(limit) => RelationalError::LiveOverlayLimit {
+                        message,
+                        limit: limit.clone(),
+                    },
+                    None => RelationalError::Admission(message),
+                })
+            }
         }
     }
 }
@@ -5415,7 +5428,7 @@ impl RelationalState {
                     tables.join(",")
                 )));
             }
-            RelationalRowChangeCapture::Invalidated { reason } => {
+            RelationalRowChangeCapture::Invalidated { reason, .. } => {
                 return Err(RelationalError::Admission(format!(
                     "relational live preparation row capture is unavailable: {reason}"
                 )));
@@ -6791,6 +6804,14 @@ impl Default for RelationalStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelationalError {
     Admission(String),
+    /// [`Self::Admission`] for a commit the bounded live overlay or its
+    /// capture limits cannot hold. Displays exactly like `Admission`; the
+    /// limit is the error source, so `HawDBError::from_storage_error`
+    /// reports `LiveOverlayLimitExceeded` (#2057).
+    LiveOverlayLimit {
+        message: String,
+        limit: Box<hawdb_core::error::LiveOverlayLimitError>,
+    },
     /// The caller's runtime task was cancelled or passed its deadline.
     Stopped(hawdb_core::RuntimeCancellationReason),
     Schema(String),
@@ -6804,7 +6825,9 @@ pub enum RelationalError {
 impl fmt::Display for RelationalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Admission(message) => write!(formatter, "relational admission failed: {message}"),
+            Self::Admission(message) | Self::LiveOverlayLimit { message, .. } => {
+                write!(formatter, "relational admission failed: {message}")
+            }
             Self::Stopped(reason) => write!(formatter, "runtime task stopped: {reason}"),
             Self::Schema(message) => write!(formatter, "relational schema error: {message}"),
             Self::Constraint(message) => {
@@ -6833,6 +6856,7 @@ impl std::error::Error for RelationalError {
             Self::Stopped(reason) => Some(reason),
             Self::Constraint(_) => Some(&hawdb_core::RelationalErrorKind::Constraint),
             Self::Schema(_) => Some(&hawdb_core::RelationalErrorKind::Schema),
+            Self::LiveOverlayLimit { limit, .. } => Some(limit.as_ref()),
             _ => None,
         }
     }
@@ -10001,6 +10025,7 @@ fn capture_relational_index_changes_with_allocations(
 ) -> Result<RelationalIndexChangeCapture, RelationalError> {
     if !full_index_rebuild.is_empty() {
         return Ok(RelationalIndexChangeCapture::Invalidated {
+            limit: None,
             reason: format!(
                 "schema-changing WAL requires new index roots for tables {}",
                 full_index_rebuild
@@ -10021,6 +10046,7 @@ fn capture_relational_index_changes_with_allocations(
             .or_else(|| previous.schemas.get(table))
         else {
             return Ok(RelationalIndexChangeCapture::Invalidated {
+                limit: None,
                 reason: format!("changed table {table} has no relational schema"),
             });
         };
@@ -10090,6 +10116,7 @@ fn capture_relational_index_changes_with_allocations(
                     }
                     Err(error) => {
                         return Ok(RelationalIndexChangeCapture::Invalidated {
+                            limit: None,
                             reason: error.to_string(),
                         })
                     }
@@ -10105,6 +10132,7 @@ fn capture_relational_index_changes_with_allocations(
                     }
                     Err(error) => {
                         return Ok(RelationalIndexChangeCapture::Invalidated {
+                            limit: None,
                             reason: error.to_string(),
                         })
                     }
@@ -10185,6 +10213,7 @@ fn capture_relational_index_changes_with_allocations(
                         }
                         Err(error) => {
                             return Ok(RelationalIndexChangeCapture::Invalidated {
+                                limit: None,
                                 reason: error.to_string(),
                             })
                         }
@@ -10505,6 +10534,15 @@ fn row_capture_limit_invalidated(
              a single commit changes at least {entries} rows/{bytes} encoded bytes, so split it into smaller commits",
             limits.max_entries, limits.max_bytes
         ),
+        limit: Some(Box::new(
+            hawdb_core::error::LiveOverlayLimitError::single_commit(
+                hawdb_core::error::LiveOverlayKind::Row,
+                Some(entries),
+                Some(bytes),
+                limits.max_entries.get(),
+                limits.max_bytes.get(),
+            ),
+        )),
     }
 }
 
@@ -10557,6 +10595,15 @@ fn capture_limit_invalidated(
             "relational index WAL delta cannot be encoded within capture limits: max_entries={}, max_bytes={}",
             limits.max_entries, limits.max_bytes
         ),
+        limit: Some(Box::new(
+            hawdb_core::error::LiveOverlayLimitError::single_commit(
+                hawdb_core::error::LiveOverlayKind::Index,
+                None,
+                None,
+                limits.max_entries.get(),
+                limits.max_bytes.get(),
+            ),
+        )),
     }
 }
 

@@ -410,3 +410,76 @@ fn storage_permission_denied_carries_its_path() {
     assert!(without_path.get("path").is_none(), "{without_path}");
     assert_eq!(without_path["reason"], "permission_denied");
 }
+
+#[test]
+fn live_overlay_limit_exceeded_carries_its_limit() {
+    let message = "canonical relational row view rejected commit 9 before WAL append: full";
+    let retained = HawDBError::LiveOverlayLimitExceeded {
+        limit: Box::new(hawdb::LiveOverlayLimitError::retained(
+            hawdb::LiveOverlayKind::Row,
+            3,
+            30,
+            4,
+            40,
+            5,
+            50,
+        )),
+        message: message.into(),
+    };
+    for delivered_error in [
+        delivered(FfiError::open(&retained)),
+        delivered(FfiError::query(&EmbeddedQueryError::Database(
+            retained.clone(),
+        ))),
+    ] {
+        assert_eq!(delivered_error["kind"], "live_overlay_limit_exceeded");
+        // The message is unchanged from the untyped `storage` refusal.
+        assert_eq!(
+            delivered_error["message"],
+            format!("storage error: {message}")
+        );
+        assert!(
+            delivered_error.get("retryable").is_none(),
+            "{delivered_error}"
+        );
+        assert_eq!(
+            delivered_error["live_overlay_limit"],
+            json!({
+                "overlay": "row",
+                "single_commit": false,
+                "commit_entries": 3,
+                "commit_bytes": 30,
+                "retained_entries": 4,
+                "retained_bytes": 40,
+                "max_entries": 5,
+                "max_bytes": 50,
+            })
+        );
+    }
+    let single = delivered(FfiError::open(&HawDBError::LiveOverlayLimitExceeded {
+        limit: Box::new(hawdb::LiveOverlayLimitError::single_commit(
+            hawdb::LiveOverlayKind::Index,
+            None,
+            None,
+            7,
+            70,
+        )),
+        message: "x".into(),
+    }));
+    assert_eq!(
+        single["live_overlay_limit"],
+        json!({
+            "overlay": "index",
+            "single_commit": true,
+            "commit_entries": null,
+            "commit_bytes": null,
+            "retained_entries": null,
+            "retained_bytes": null,
+            "max_entries": 7,
+            "max_bytes": 70,
+        })
+    );
+    // Other errors keep their shape.
+    let storage = delivered(FfiError::open(&HawDBError::Storage("x".into())));
+    assert!(storage.get("live_overlay_limit").is_none(), "{storage}");
+}
