@@ -1,4 +1,4 @@
-# Runtime system schema registry apply through the embedded handle (Mem index rollout)
+# Runtime schema migration registry apply through the embedded handle (Mem index rollout)
 
 Owner: embedded_store::tests::system_schema_tests
 Lane: `//:hawdb_unit_general_tests` (existing required native general lane)
@@ -13,7 +13,7 @@ versions 1 and 2, runs the post-schema checkpoint (`checkpointed`) and leaves
 reopen; re-applying is a no-op (nothing applied, no checkpoint, same commit
 epoch). Resident durable and in-memory stores apply without a checkpoint. A
 read-only handle returns the report when nothing is pending and
-`HawDBError::ReadOnly { operation: "apply_system_schema_registry" }` when a
+`HawDBError::ReadOnly { operation: "apply_schema_migration_registry" }` when a
 migration is pending, writing nothing (reopened writable, it is still pending).
 On a one-CPU governor a held CPU slot makes the default context refuse at once
 and a bounded admission wait end with `RuntimeAdmissionRefused` carrying the
@@ -22,7 +22,7 @@ time queued; cancelled, expired and queued-past-deadline contexts return
 admission holds neither the store guard nor the exclusive database lease (a
 writer on another thread takes the write access and commits meanwhile). Two
 threads applying the same registry apply it exactly once; the other skips it
-or gets the immediate, typed `BranchBusy { resource: "system schema apply in
+or gets the immediate, typed `BranchBusy { resource: "schema migration apply in
 progress" }` (never a lock-timeout `Execution` error), and a call made while
 another holds the per-handle apply guard is refused with it without queueing. Readers on other threads keep succeeding
 with the same result while the registry applies. A migration that fails at execution
@@ -36,5 +36,5 @@ sleeps beyond 30 ms admission deadlines; no new lane, profile or timeout.
 post-schema checkpoint failing after the migrations committed (injected via
 `FailSystemSchemaCheckpoint`) returns `Ok` with the migrations applied,
 `checkpointed == false` and a typed `checkpoint_error`, and that the next
-apply publishes the projection. `Database::apply_system_schema_registries`
+apply publishes the projection. `Database::apply_schema_migration_registries`
 keeps returning that failure as its error.

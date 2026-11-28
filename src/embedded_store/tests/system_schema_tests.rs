@@ -1,7 +1,7 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Applying a system schema registry to an open store through the shared
+//! Applying a schema migration registry to an open store through the shared
 //! handle: maintenance admission first, then the exclusive write access, one
 //! all-or-nothing batch, the post-schema checkpoint on out-of-core stores
 //! (#2030) and a typed refusal on read-only handles.
@@ -355,7 +355,7 @@ fn read_only_handle_refuses_a_pending_migration_and_writes_nothing() {
             matches!(
                 error,
                 HawDBError::ReadOnly {
-                    operation: "apply_system_schema_registry"
+                    operation: "apply_schema_migration_registry"
                 }
             ),
             "{error:?}"
@@ -558,7 +558,7 @@ fn concurrent_applies_build_the_index_once() {
                 assert_eq!(report.registries[0].previous_version, 2);
             }
             Err(HawDBError::BranchBusy {
-                resource: "system schema apply in progress",
+                resource: "schema migration apply in progress",
             }) => {}
             Err(error) => panic!("unexpected error {error:?}"),
         }
@@ -606,7 +606,7 @@ fn apply_in_progress_refuses_a_second_call_immediately() {
         matches!(
             error,
             HawDBError::BranchBusy {
-                resource: "system schema apply in progress"
+                resource: "schema migration apply in progress"
             }
         ),
         "{error:?}"

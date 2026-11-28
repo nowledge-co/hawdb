@@ -31,7 +31,7 @@ pub use hawdb_relational::{
 use hawdb_storage::relational::RelationalState;
 
 /// The outcome of applying system schema registries through
-/// [`crate::EmbeddedStoreHandle::apply_system_schema_registry_context`] or
+/// [`crate::EmbeddedStoreHandle::apply_schema_migration_registry_context`] or
 /// [`crate::EmbeddedStoreHandle::apply_system_schema_registries_context`] on
 /// an already-open database.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Applying system schema registries to an open store through the shared
+//! Applying schema migration registries to an open store through the shared
 //! handle, under maintenance admission.
 
 use super::*;
@@ -9,15 +9,15 @@ use crate::{SchemaMigrationApplyReport, SchemaMigrationRegistry};
 
 /// The `operation` of the [`HawDBError::ReadOnly`] a read-only handle returns
 /// when a registry has pending migrations.
-const APPLY_OPERATION: &str = "apply_system_schema_registry";
+const APPLY_OPERATION: &str = "apply_schema_migration_registry";
 
 /// The `resource` of the [`HawDBError::BranchBusy`] a call returns while
-/// another system schema apply runs on the same handle.
-pub(super) const APPLY_IN_PROGRESS: &str = "system schema apply in progress";
+/// another schema migration apply runs on the same handle.
+pub(super) const APPLY_IN_PROGRESS: &str = "schema migration apply in progress";
 
 impl EmbeddedStoreHandle {
-    /// Applies one system schema registry to this already-open database, as
-    /// [`crate::Database::apply_system_schema_registry`] does at open time;
+    /// Applies one schema migration registry to this already-open database, as
+    /// [`crate::Database::apply_schema_migration_registry`] does at open time;
     /// see [`Self::apply_schema_migration_registries_context`].
     pub fn apply_schema_migration_registry_context(
         &self,
@@ -27,9 +27,9 @@ impl EmbeddedStoreHandle {
         self.apply_schema_migration_registries_context(std::slice::from_ref(registry), task_context)
     }
 
-    /// Applies system schema registries (for example Cypher `CREATE INDEX`
+    /// Applies schema migration registries (for example Cypher `CREATE INDEX`
     /// migrations) to this already-open database from any thread, with the
-    /// semantics of [`crate::Database::apply_system_schema_registries`]: the
+    /// semantics of [`crate::Database::apply_schema_migration_registries`]: the
     /// engine registry first, then every pending application migration in
     /// one transaction, applied migrations skipped after checksum
     /// verification, and the post-schema checkpoint that publishes the
@@ -65,7 +65,7 @@ impl EmbeddedStoreHandle {
     /// the checkpoint.
     /// One apply runs per handle (shared by its clones) at a time. A call
     /// made while another is in progress returns
-    /// `HawDBError::BranchBusy { resource: "system schema apply in progress" }`
+    /// `HawDBError::BranchBusy { resource: "schema migration apply in progress" }`
     /// at once, before admission and without taking any lock or applying
     /// anything; it is retryable, and a retry after the first call finished
     /// finds its migrations applied and skips them. An index is therefore
@@ -74,7 +74,7 @@ impl EmbeddedStoreHandle {
     /// On a read-only handle a registry with nothing pending returns its
     /// report (no migration applied, `checkpointed == false`). A registry
     /// with a pending migration returns
-    /// `HawDBError::ReadOnly { operation: "apply_system_schema_registry" }`
+    /// `HawDBError::ReadOnly { operation: "apply_schema_migration_registry" }`
     /// and writes nothing; open the store writable to apply it.
     pub fn apply_schema_migration_registries_context(
         &self,
