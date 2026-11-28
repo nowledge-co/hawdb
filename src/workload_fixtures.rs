@@ -723,6 +723,7 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::SystemSchemaUpgradeRequired { .. }
         | crate::HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         crate::HawDBError::Storage(_)
+        | crate::HawDBError::StoragePermissionDenied { .. }
         | crate::HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..
@@ -741,6 +742,8 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::BranchBusy { .. }
         | crate::HawDBError::BranchReclamationBlocked { .. } => "storage",
         crate::HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+        // A variant added later is classified as storage until it is listed.
+        _ => "storage",
     }
     .to_string()
 }

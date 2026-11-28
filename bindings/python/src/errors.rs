@@ -138,6 +138,16 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
         HawDBError::Parse(_) => ParseError::new_err(message),
         HawDBError::Semantic(_) => SemanticError::new_err(message),
         HawDBError::Storage(_) => StorageError::new_err(message),
+        HawDBError::StoragePermissionDenied { reason, path, .. } => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "storage_permission_denied")?;
+                value.setattr("reason", reason.as_str())?;
+                value.setattr("path", path.as_ref().map(|path| path.display().to_string()))
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::Constraint { surface, .. } => {
             relational_error(message, RelationalErrorKind::Constraint, *surface)
         }
@@ -478,6 +488,9 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
         HawDBError::BranchCommandUnsupported { .. }
         | HawDBError::BranchBusy { .. }
         | HawDBError::BranchReclamationBlocked { .. } => BranchError::new_err(message),
+        // A variant added later surfaces as the base error until it is mapped;
+        // `code` still carries its stable kind.
+        _ => Error::new_err(message),
     }
 }
 
