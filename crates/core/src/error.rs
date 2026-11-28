@@ -1086,6 +1086,15 @@ impl HawDBError {
     ///   transaction, never only the failed statement.
     ///
     /// Retry with backoff. Everything else is not retryable as is.
+    ///
+    /// # Scope of the retry
+    /// - `BranchBusy`, `ProjectionBusy` and a retryable admission refusal:
+    ///   repeat the same call unchanged. Inside an explicit transaction the
+    ///   refused statement applied nothing, so the transaction may retry
+    ///   that statement.
+    /// - `TransactionConflict` and `TransactionRetryRequired`: roll back and
+    ///   rerun the **whole transaction** from its beginning, re-reading what
+    ///   it read. Retrying only the failed statement is wrong.
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::BranchBusy { .. }

@@ -356,3 +356,39 @@ fn retryable_errors_say_so_and_keep_their_kind() {
     let ordinary = delivered(FfiError::open(&HawDBError::Execution("x".into())));
     assert!(ordinary.get("retryable").is_none(), "{ordinary}");
 }
+
+/// The C ABI `kind` is the engine's stable code for every error it carries,
+/// on both the direct and the embedded-query delivery paths.
+#[test]
+fn ffi_kind_equals_the_engine_code() {
+    let errors = [
+        HawDBError::BranchBusy {
+            resource: "automatic checkpoint capacity",
+        },
+        HawDBError::ProjectionBusy,
+        HawDBError::Execution("x".into()),
+        HawDBError::StorageIntegrity("x".into()),
+        HawDBError::ReadOnly { operation: "write" },
+        HawDBError::SystemSchemaUpgradeRequired {
+            owner: "app".into(),
+            installed_version: 1,
+            expected_version: 2,
+        },
+        HawDBError::TransactionConflict {
+            read_epoch: 1,
+            committed_epoch: 2,
+            key: "k".into(),
+        },
+        HawDBError::RuntimeTaskStopped(hawdb::RuntimeCancellationReason::Cancelled),
+    ];
+    for error in errors {
+        let code = error.code();
+        assert_eq!(delivered(FfiError::open(&error))["kind"], code, "{error:?}");
+        assert_eq!(
+            delivered(FfiError::query(&EmbeddedQueryError::Database(
+                error.clone()
+            )))["kind"],
+            code
+        );
+    }
+}
