@@ -1260,6 +1260,254 @@ impl HawDBError {
     }
 }
 
+/// One sample of every [`HawDBError`] variant, for tests in this and other
+/// crates that must cover each error code (#2056). Not API.
+///
+/// `variant_ordinal` below matches every variant exhaustively, and the
+/// tests require these samples to cover each of its ordinals once, so a new
+/// variant cannot be added without a sample here.
+#[doc(hidden)]
+pub fn every_variant_sample() -> Vec<HawDBError> {
+    vec![
+        HawDBError::Parse("sample".into()),
+        HawDBError::Semantic("sample".into()),
+        HawDBError::Storage("sample".into()),
+        HawDBError::Constraint {
+            surface: RelationalErrorSurface::Storage,
+            message: "sample".into(),
+        },
+        HawDBError::Schema {
+            surface: RelationalErrorSurface::Execution,
+            message: "sample".into(),
+        },
+        HawDBError::FileDescriptors(FileDescriptorError::BudgetExceeded {
+            requested: 2,
+            available: 1,
+            limit: 8,
+        }),
+        HawDBError::StorageIntegrity("sample".into()),
+        HawDBError::WalRecoveryIo {
+            operation: "read",
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+            message: "sample".into(),
+        },
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: WAL_FILE_FORMAT,
+            found: 2,
+            supported: 1,
+        }),
+        HawDBError::PublishOutcomeUnknown {
+            destination: "/sample".into(),
+            message: "sample".into(),
+        },
+        HawDBError::StoragePermissionDenied {
+            reason: StoragePermissionReason::PermissionDenied,
+            path: Some("/sample".into()),
+            message: "sample".into(),
+        },
+        HawDBError::ProjectionBusy,
+        HawDBError::SearchProjectionMismatch {
+            projection: Some("/sample".into()),
+            message: "sample".into(),
+        },
+        HawDBError::SearchProjectionRebuildRefused {
+            reason: SearchProjectionRebuildRefusal::TargetExists,
+            target: "/sample".into(),
+            message: "sample".into(),
+        },
+        HawDBError::SearchProjectionEpochAdvanceRefused {
+            reason: SearchProjectionEpochAdvanceRefusal::ProjectionChanged,
+            source_graph_commit_epoch: Some(1),
+            target_graph_commit_epoch: 2,
+            message: "sample".into(),
+        },
+        HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch: 1,
+            source_commit_epoch: 2,
+        },
+        HawDBError::SearchProjectionBatchBudgetExceeded {
+            budget: SearchProjectionBatchBudget::ChangeBatch,
+            commit_epoch: Some(1),
+            required_operations: 2,
+            limit: 1,
+        },
+        HawDBError::SearchProductionQualificationGraphEpochMismatch {
+            expected_canonical_graph_commit_epoch: 1,
+            opened_graph_commit_epoch: 2,
+        },
+        HawDBError::SearchProductionQualificationRefused {
+            blocker_codes: vec!["sample".into()],
+        },
+        HawDBError::SearchProjectionOwnershipMismatch {
+            projection: "/sample".into(),
+            recorded: vec!["node".into()],
+            requested: vec!["edge".into()],
+        },
+        HawDBError::SearchProjectionOwnershipMarkerCorrupt {
+            projection: "/sample".into(),
+            marker: "sample".into(),
+            message: "sample".into(),
+        },
+        HawDBError::Execution("sample".into()),
+        HawDBError::from(ResourceBudgetError {
+            resource: ResourceBudgetKind::MemoryBytes,
+            scope: ResourceBudgetScope::Query,
+            owner: "sample".into(),
+            memory_class: None,
+            requested: 2,
+            used: 1,
+            budget: 2,
+            budget_option: "sample",
+            message: "sample".into(),
+        }),
+        HawDBError::read_budget_exceeded(ReadBudgetResource::Rows, 1, "sample"),
+        HawDBError::WalRecordLimitExceeded(Box::new(WalRecordLimitError {
+            limit: WalRecordLimit::RecordBytes,
+            requested: 2,
+            maximum: 1,
+        })),
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
+            code: "memory_tight",
+            requested: 2,
+            available: 1,
+            retryable: true,
+            waited: None,
+        }),
+        HawDBError::RuntimeIoWaveReservationExceeded {
+            requested_slots: 2,
+            reserved_slots: 1,
+        },
+        HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled),
+        HawDBError::GraphExpansionCandidateLimitExceeded {
+            requested: 2,
+            limit: 1,
+        },
+        HawDBError::GraphExpansionPayloadLimitExceeded {
+            requested: 2,
+            limit: 1,
+        },
+        HawDBError::TransactionConflict {
+            read_epoch: 1,
+            committed_epoch: 2,
+            key: "sample".into(),
+        },
+        HawDBError::TransactionRetryRequired(Box::new(TransactionRetryError {
+            transaction_id: 1,
+            reason: TransactionRetryReason::Deadlock {
+                wait_cycle: vec![1, 2],
+            },
+            already_aborted: false,
+        })),
+        HawDBError::TransactionReadDependencyRefused {
+            reason: "sample".into(),
+        },
+        HawDBError::AppendSequenceExhausted {
+            table: "sample".into(),
+            watermark: 1,
+            requested: 2,
+        },
+        HawDBError::CapabilityUnavailable {
+            capability: RuntimeCapability::VectorSearch,
+        },
+        HawDBError::SystemSchemaUpgradeRequired {
+            owner: "sample".into(),
+            installed_version: 1,
+            expected_version: 2,
+        },
+        HawDBError::ReadOnly { operation: "write" },
+        HawDBError::BranchCommandUnsupported {
+            command: "sample",
+            context: "sample",
+        },
+        HawDBError::BranchBusy { resource: "sample" },
+        HawDBError::BranchEvidenceBudgetExceeded {
+            resource: "sample",
+            requested: 2,
+            limit: 1,
+        },
+        HawDBError::BranchReclamationBlocked {
+            branch_id: crate::Uuid::nil(),
+            catalog_revision: 1,
+            metadata_revision: 2,
+            cause: Box::new(HawDBError::Storage("sample".into())),
+        },
+    ]
+}
+
+impl HawDBError {
+    /// Every stable [`HawDBError::code`], one per variant, in variant order.
+    ///
+    /// Hosts can check that they classify each code explicitly, so a variant
+    /// added by a newer HawDB fails their test instead of falling into a
+    /// fallback arm. Built from the same per-variant samples the exhaustive
+    /// `variant_ordinal` match guards, so it cannot omit a variant (#2056).
+    pub fn all_codes() -> &'static [&'static str] {
+        static CODES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        CODES.get_or_init(|| {
+            let mut samples = every_variant_sample();
+            samples.sort_by_key(variant_ordinal);
+            assert_eq!(samples.len(), VARIANT_COUNT, "one sample per variant");
+            samples.iter().map(HawDBError::code).collect()
+        })
+    }
+}
+
+/// The number of `HawDBError` variants; see `variant_ordinal`.
+const VARIANT_COUNT: usize = 41;
+
+/// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
+/// does not relax exhaustiveness inside this crate, so this match has no
+/// wildcard arm and adding a variant fails to compile until it gets an
+/// ordinal here, a raised `VARIANT_COUNT` and a sample in
+/// `every_variant_sample` (#2056).
+/// Compiled outside tests too, so `cargo check` alone catches a missing arm.
+fn variant_ordinal(error: &HawDBError) -> usize {
+    match error {
+        HawDBError::Parse(..) => 0,
+        HawDBError::Semantic(..) => 1,
+        HawDBError::Storage(..) => 2,
+        HawDBError::Constraint { .. } => 3,
+        HawDBError::Schema { .. } => 4,
+        HawDBError::FileDescriptors(..) => 5,
+        HawDBError::StorageIntegrity(..) => 6,
+        HawDBError::WalRecoveryIo { .. } => 7,
+        HawDBError::UnsupportedStorageFormat(..) => 8,
+        HawDBError::PublishOutcomeUnknown { .. } => 9,
+        HawDBError::StoragePermissionDenied { .. } => 10,
+        HawDBError::ProjectionBusy => 11,
+        HawDBError::SearchProjectionMismatch { .. } => 12,
+        HawDBError::SearchProjectionRebuildRefused { .. } => 13,
+        HawDBError::SearchProjectionEpochAdvanceRefused { .. } => 14,
+        HawDBError::SearchProjectionPrefixBehindSource { .. } => 15,
+        HawDBError::SearchProjectionBatchBudgetExceeded { .. } => 16,
+        HawDBError::SearchProductionQualificationGraphEpochMismatch { .. } => 17,
+        HawDBError::SearchProductionQualificationRefused { .. } => 18,
+        HawDBError::SearchProjectionOwnershipMismatch { .. } => 19,
+        HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => 20,
+        HawDBError::Execution(..) => 21,
+        HawDBError::ResourceBudgetExceeded(..) => 22,
+        HawDBError::ReadBudgetExceeded(..) => 23,
+        HawDBError::WalRecordLimitExceeded(..) => 24,
+        HawDBError::RuntimeAdmissionRefused(..) => 25,
+        HawDBError::RuntimeIoWaveReservationExceeded { .. } => 26,
+        HawDBError::RuntimeTaskStopped(..) => 27,
+        HawDBError::GraphExpansionCandidateLimitExceeded { .. } => 28,
+        HawDBError::GraphExpansionPayloadLimitExceeded { .. } => 29,
+        HawDBError::TransactionConflict { .. } => 30,
+        HawDBError::TransactionRetryRequired(..) => 31,
+        HawDBError::TransactionReadDependencyRefused { .. } => 32,
+        HawDBError::AppendSequenceExhausted { .. } => 33,
+        HawDBError::CapabilityUnavailable { .. } => 34,
+        HawDBError::SystemSchemaUpgradeRequired { .. } => 35,
+        HawDBError::ReadOnly { .. } => 36,
+        HawDBError::BranchCommandUnsupported { .. } => 37,
+        HawDBError::BranchBusy { .. } => 38,
+        HawDBError::BranchEvidenceBudgetExceeded { .. } => 39,
+        HawDBError::BranchReclamationBlocked { .. } => 40,
+    }
+}
+
 #[cfg(test)]
 mod code_tests {
     use super::*;
@@ -1336,6 +1584,53 @@ mod code_tests {
             assert_eq!(error.code(), code, "{error:?}");
             assert_eq!(error.is_retryable(), retryable, "{error:?}");
         }
+    }
+
+    #[test]
+    fn every_variant_has_exactly_one_sample() {
+        let mut seen = [0usize; VARIANT_COUNT];
+        for error in every_variant_sample() {
+            let ordinal = variant_ordinal(&error);
+            assert!(ordinal < VARIANT_COUNT, "{error:?}");
+            seen[ordinal] += 1;
+        }
+        for (ordinal, count) in seen.iter().enumerate() {
+            assert_eq!(*count, 1, "variant ordinal {ordinal} has {count} samples");
+        }
+    }
+
+    #[test]
+    fn all_codes_lists_every_variant_code_once_in_variant_order() {
+        let codes = HawDBError::all_codes();
+        assert_eq!(codes.len(), VARIANT_COUNT);
+        for error in every_variant_sample() {
+            assert_eq!(codes[variant_ordinal(&error)], error.code(), "{error:?}");
+        }
+        assert!(codes.contains(&"storage_permission_denied"));
+    }
+
+    /// Every variant has its own non-empty `snake_case` code.
+    #[test]
+    fn every_variant_has_a_distinct_snake_case_code() {
+        let mut codes = std::collections::BTreeMap::new();
+        for error in every_variant_sample() {
+            let code = error.code();
+            assert!(!code.is_empty(), "{error:?}");
+            assert!(
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && !code.starts_with('_')
+                    && !code.ends_with('_')
+                    && !code.contains("__"),
+                "{code} is not snake_case: {error:?}"
+            );
+            if let Some(previous) = codes.insert(code, variant_ordinal(&error)) {
+                panic!(
+                    "{code} shared by variant ordinals {previous} and {}",
+                    variant_ordinal(&error)
+                );
+            }
+        }
+        assert_eq!(codes.len(), VARIANT_COUNT);
     }
 }
 
