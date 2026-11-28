@@ -55,6 +55,7 @@ pub use append::{
     AppendExplainPlan, AppendSelectPlan,
 };
 pub use system_schema::{
+    SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
     SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
 

@@ -44,7 +44,7 @@ mod value;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use crate::api::{Database, DatabaseReadTransaction, SystemSchemaRegistry};
+use crate::api::{Database, DatabaseReadTransaction, SchemaMigrationRegistry};
 use crate::embedded::HawDBEmbedded;
 use crate::{HawDBError, Result};
 
@@ -206,7 +206,7 @@ impl Database {
     /// Builds a new database at `destination` (which must not exist) from the
     /// logical dump at `source`, and publishes it only on complete success.
     ///
-    /// Migration records of application [`SystemSchemaRegistry`] owners are
+    /// Migration records of application [`SchemaMigrationRegistry`] owners are
     /// restored, but without a registry only their shape can be checked; the
     /// registry is verified against them when the host applies it on open.
     /// [`Database::import_logical_dump_with_system_schema`] verifies it before
@@ -238,7 +238,7 @@ impl Database {
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
         options: &LogicalDumpOptions,
-        registries: &[SystemSchemaRegistry],
+        registries: &[SchemaMigrationRegistry],
     ) -> Result<LogicalDumpImportReport> {
         import::import(
             source.as_ref(),

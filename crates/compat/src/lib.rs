@@ -474,7 +474,7 @@ impl ExpectedErrorClass {
             | HawDBError::SearchProjectionPrefixBehindSource { .. }
             | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
             | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
-            | HawDBError::SystemSchemaUpgradeRequired { .. }
+            | HawDBError::SchemaMigrationRequired { .. }
             | HawDBError::SearchProductionQualificationRefused { .. } => Self::Execution,
             HawDBError::CapabilityUnavailable { .. } => Self::CapabilityUnavailable,
             // A variant added later is classified as storage until it is listed.

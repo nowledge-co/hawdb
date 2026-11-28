@@ -307,7 +307,7 @@ pub struct EmbeddedStoreOpenOptions {
     pub adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy,
     pub retrieval_projection_advisor: RetrievalProjectionAdvisor,
     pub search_range_read_config: Option<SearchRangeReadConfig>,
-    pub system_schema_registries: Vec<crate::SystemSchemaRegistry>,
+    pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
     /// Relational tables the host declares never feed its search projection.
     /// See [`Self::with_non_projection_relational_tables`].
     pub non_projection_relational_tables: Vec<String>,
@@ -558,7 +558,16 @@ impl EmbeddedStoreOpenOptions {
 
     /// Registers application-owned system schemas that must be current before
     /// the embedded store is returned to its host.
-    pub fn with_system_schema_registry(mut self, registry: crate::SystemSchemaRegistry) -> Self {
+    /// Former name of [`Self::with_schema_migration_registry`]; a plain
+    /// alias kept for existing embedders.
+    pub fn with_system_schema_registry(self, registry: crate::SchemaMigrationRegistry) -> Self {
+        self.with_schema_migration_registry(registry)
+    }
+
+    pub fn with_schema_migration_registry(
+        mut self,
+        registry: crate::SchemaMigrationRegistry,
+    ) -> Self {
         self.system_schema_registries.push(registry);
         self
     }
@@ -731,7 +740,7 @@ pub struct EmbeddedStoreOpenReport {
     pub graph_opened: bool,
     pub search_projection_opened: bool,
     pub search_production_qualification_bound: bool,
-    pub system_schema_upgrades: Vec<crate::SystemSchemaUpgradeReport>,
+    pub system_schema_upgrades: Vec<crate::SchemaMigrationReport>,
 }
 
 impl EmbeddedStoreOpenReport {
@@ -2494,7 +2503,7 @@ impl EmbeddedStore {
         if !options.system_schema_registries.is_empty() {
             report.system_schema_upgrades = graph
                 .database_mut()
-                .apply_system_schema_registries(&options.system_schema_registries)?;
+                .apply_schema_migration_registries(&options.system_schema_registries)?;
         }
         report.graph_opened = true;
         let default_search_range_read_config = SearchRangeReadConfig {

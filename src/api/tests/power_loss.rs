@@ -1367,12 +1367,12 @@ fn schema_indexes_and_nested_data_survive_power_loss_in_configured_residencies()
 const SYSTEM_SCHEMA_BATCH_OWNERS: usize = 3;
 
 /// Registries that each create an empty table and an index on it (#1942).
-fn system_schema_batch() -> Vec<crate::SystemSchemaRegistry> {
+fn system_schema_batch() -> Vec<crate::SchemaMigrationRegistry> {
     (0..SYSTEM_SCHEMA_BATCH_OWNERS)
         .map(|ordinal| {
-            crate::SystemSchemaRegistry::new(
+            crate::SchemaMigrationRegistry::new(
                 format!("power.batch{ordinal}"),
-                [crate::SystemSchemaMigration::new(
+                [crate::SchemaMigration::new(
                     1,
                     "initial",
                     [
@@ -1487,7 +1487,7 @@ fn batched_system_schema_registries_are_whole_or_absent_across_power_loss() {
             // schema checkpoint. The first rows in them run it (#1942).
             let applied_epoch = database.commit_epoch().unwrap() + 1;
             database
-                .apply_system_schema_registries(&system_schema_batch())
+                .apply_schema_migration_registries(&system_schema_batch())
                 .unwrap();
             assert_eq!(
                 database

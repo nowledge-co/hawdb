@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use crate::{SystemSchemaMigration, SystemSchemaRegistry};
+use crate::{SchemaMigration, SchemaMigrationRegistry};
 
-fn registry_v1() -> SystemSchemaRegistry {
-    SystemSchemaRegistry::new(
+fn registry_v1() -> SchemaMigrationRegistry {
+    SchemaMigrationRegistry::new(
         "nowledge.content_store",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "create_documents",
             ["CREATE TABLE content_documents (id TEXT PRIMARY KEY, body TEXT NOT NULL)"],
@@ -26,16 +26,16 @@ fn registry_v1() -> SystemSchemaRegistry {
     )
 }
 
-fn registry_v2() -> SystemSchemaRegistry {
-    SystemSchemaRegistry::new(
+fn registry_v2() -> SchemaMigrationRegistry {
+    SchemaMigrationRegistry::new(
         "nowledge.content_store",
         [
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 1,
                 "create_documents",
                 ["CREATE TABLE content_documents (id TEXT PRIMARY KEY, body TEXT NOT NULL)"],
             ),
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 2,
                 "add_document_kind",
                 ["ALTER TABLE content_documents ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'"],
@@ -59,7 +59,7 @@ fn system_schema_upgrade_crash_child() {
     let point =
         std::env::var("HAWDB_TEST_PROCESS_CRASH_POINT").expect("system schema crash test point");
     let mut db = Database::open(&path).unwrap();
-    db.apply_system_schema_registry(&registry_v2()).unwrap();
+    db.apply_schema_migration_registry(&registry_v2()).unwrap();
     panic!("system schema crash failpoint {point} did not terminate the child process");
 }
 
@@ -77,7 +77,7 @@ fn application_system_schema_upgrade_crash_recovers_a_consistent_registry_and_sc
         let path = unique_test_dir(&format!("system_schema_upgrade_crash_{stage}"));
         {
             let mut db = Database::open(&path).unwrap();
-            db.apply_system_schema_registry(&registry_v1()).unwrap();
+            db.apply_schema_migration_registry(&registry_v1()).unwrap();
             db.query_sql("INSERT INTO content_documents (id, body) VALUES ('doc-1', 'body')")
                 .unwrap();
             db.checkpoint().unwrap();
@@ -178,7 +178,7 @@ fn application_system_schema_upgrade_crash_recovers_a_consistent_registry_and_sc
             version => panic!("unexpected recovered schema version {version} after {stage}"),
         };
         let epoch_before_validation = reopened.commit_epoch().unwrap();
-        let validation = reopened.apply_system_schema_registry(&registry).unwrap();
+        let validation = reopened.apply_schema_migration_registry(&registry).unwrap();
         assert!(validation.applied_versions.is_empty());
         assert_eq!(reopened.commit_epoch().unwrap(), epoch_before_validation);
 
@@ -231,7 +231,7 @@ fn read_only_out_of_core_open_validates_system_schema_through_canonical_rows() {
             },
         )
         .unwrap();
-        db.apply_system_schema_registry(&registry_v1()).unwrap();
+        db.apply_schema_migration_registry(&registry_v1()).unwrap();
         db.query_sql_with_params(
             "INSERT INTO content_documents (id, body) VALUES ($1, $2)",
             &[
@@ -291,7 +291,7 @@ fn read_only_out_of_core_open_validates_system_schema_through_canonical_rows() {
             .rows[0]["body"],
         Value::String(body)
     );
-    let validation = db.apply_system_schema_registry(&registry_v1()).unwrap();
+    let validation = db.apply_schema_migration_registry(&registry_v1()).unwrap();
     assert!(validation.applied_versions.is_empty());
 
     drop(db);
@@ -315,7 +315,7 @@ fn writable_metadata_only_transaction_checkpoints_rows_and_indexes() {
             },
         )
         .unwrap();
-        db.apply_system_schema_registry(&registry_v1()).unwrap();
+        db.apply_schema_migration_registry(&registry_v1()).unwrap();
         db.query_sql("INSERT INTO content_documents (id, body) VALUES ('doc-1', 'base')")
             .unwrap();
         db.checkpoint().unwrap();
@@ -392,7 +392,7 @@ fn writable_metadata_only_transaction_checkpoints_rows_and_indexes() {
     assert_eq!(rows.rows[0]["id"], Value::String("doc-1".to_string()));
     assert_eq!(rows.rows[1]["id"], Value::String("doc-2".to_string()));
     let validation = reopened
-        .apply_system_schema_registry(&registry_v1())
+        .apply_schema_migration_registry(&registry_v1())
         .unwrap();
     assert!(validation.applied_versions.is_empty());
 
@@ -405,7 +405,7 @@ fn application_system_schema_upgrades_and_reopens_idempotently() {
     let path = unique_test_dir("application_system_schema_upgrade");
     {
         let mut db = Database::open(&path).unwrap();
-        let report = db.apply_system_schema_registry(&registry_v1()).unwrap();
+        let report = db.apply_schema_migration_registry(&registry_v1()).unwrap();
         assert_eq!(report.previous_version, 0);
         assert_eq!(report.current_version, 1);
         assert_eq!(report.applied_versions, vec![1]);
@@ -414,7 +414,7 @@ fn application_system_schema_upgrades_and_reopens_idempotently() {
     }
     {
         let mut db = Database::open(&path).unwrap();
-        let report = db.apply_system_schema_registry(&registry_v2()).unwrap();
+        let report = db.apply_schema_migration_registry(&registry_v2()).unwrap();
         assert_eq!(report.previous_version, 1);
         assert_eq!(report.current_version, 2);
         assert_eq!(report.applied_versions, vec![2]);
@@ -434,7 +434,7 @@ fn application_system_schema_upgrades_and_reopens_idempotently() {
     }
     {
         let mut db = Database::open(&path).unwrap();
-        let report = db.apply_system_schema_registry(&registry_v2()).unwrap();
+        let report = db.apply_schema_migration_registry(&registry_v2()).unwrap();
         assert_eq!(report.previous_version, 2);
         assert_eq!(report.current_version, 2);
         assert!(report.applied_versions.is_empty());
@@ -453,7 +453,7 @@ fn application_system_schema_upgrades_and_reopens_idempotently() {
 fn schema_upgrade_publishes_a_canonical_row_checkpoint_before_returning() {
     let path = unique_test_dir("application_schema_row_checkpoint");
     let mut db = Database::open(&path).unwrap();
-    db.apply_system_schema_registry(&registry_v1()).unwrap();
+    db.apply_schema_migration_registry(&registry_v1()).unwrap();
     db.query_sql("INSERT INTO content_documents (id, body) VALUES ('doc-1', 'body')")
         .unwrap();
     db.checkpoint().unwrap();
@@ -463,7 +463,7 @@ fn schema_upgrade_publishes_a_canonical_row_checkpoint_before_returning() {
         .checkpoint_epoch
         .expect("checkpoint generation");
 
-    let report = db.apply_system_schema_registry(&registry_v2()).unwrap();
+    let report = db.apply_schema_migration_registry(&registry_v2()).unwrap();
 
     assert_eq!(report.applied_versions, vec![2]);
     assert!(
@@ -496,18 +496,18 @@ fn application_system_schema_rejects_changed_applied_migration() {
     let path = unique_test_dir("application_system_schema_checksum_drift");
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registry(&registry_v1()).unwrap();
+        db.apply_schema_migration_registry(&registry_v1()).unwrap();
     }
-    let drifted = SystemSchemaRegistry::new(
+    let drifted = SchemaMigrationRegistry::new(
         "nowledge.content_store",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "create_documents",
             ["CREATE TABLE content_documents (id TEXT PRIMARY KEY, body BYTEA NOT NULL)"],
         )],
     );
     let mut db = Database::open(&path).unwrap();
-    let error = db.apply_system_schema_registry(&drifted).unwrap_err();
+    let error = db.apply_schema_migration_registry(&drifted).unwrap_err();
     assert!(error.to_string().contains("checksum or identity drifted"));
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
@@ -518,10 +518,12 @@ fn application_system_schema_rejects_a_database_from_a_newer_binary() {
     let path = unique_test_dir("application_system_schema_future_version");
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registry(&registry_v2()).unwrap();
+        db.apply_schema_migration_registry(&registry_v2()).unwrap();
     }
     let mut db = Database::open(&path).unwrap();
-    let error = db.apply_system_schema_registry(&registry_v1()).unwrap_err();
+    let error = db
+        .apply_schema_migration_registry(&registry_v1())
+        .unwrap_err();
     assert!(error.to_string().contains("binary supports 1"));
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
@@ -532,13 +534,13 @@ fn failed_application_system_schema_upgrade_does_not_publish_version() {
     let path = unique_test_dir("failed_application_system_schema_upgrade");
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registry(&registry_v1()).unwrap();
+        db.apply_schema_migration_registry(&registry_v1()).unwrap();
     }
-    let invalid_v2 = SystemSchemaRegistry::new(
+    let invalid_v2 = SchemaMigrationRegistry::new(
         "nowledge.content_store",
         [
             registry_v1().migrations()[0].clone(),
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 2,
                 "invalid_table",
                 ["CREATE TABLE invalid_table (body TEXT PRIMARY KEY, other TEXT PRIMARY KEY)"],
@@ -547,12 +549,12 @@ fn failed_application_system_schema_upgrade_does_not_publish_version() {
     );
     {
         let mut db = Database::open(&path).unwrap();
-        let error = db.apply_system_schema_registry(&invalid_v2).unwrap_err();
+        let error = db.apply_schema_migration_registry(&invalid_v2).unwrap_err();
         assert!(error.to_string().contains("more than one primary key"));
     }
     {
         let mut db = Database::open(&path).unwrap();
-        let report = db.apply_system_schema_registry(&registry_v1()).unwrap();
+        let report = db.apply_schema_migration_registry(&registry_v1()).unwrap();
         assert_eq!(report.previous_version, 1);
         assert!(report.applied_versions.is_empty());
         assert!(db
@@ -569,7 +571,7 @@ fn read_only_database_rejects_pending_application_system_schema_upgrade() {
     let path = unique_test_dir("read_only_application_system_schema_upgrade");
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registry(&registry_v1()).unwrap();
+        db.apply_schema_migration_registry(&registry_v1()).unwrap();
     }
     let mut db = Database::open_with_config(
         &path,
@@ -580,10 +582,12 @@ fn read_only_database_rejects_pending_application_system_schema_upgrade() {
         },
     )
     .unwrap();
-    let error = db.apply_system_schema_registry(&registry_v2()).unwrap_err();
+    let error = db
+        .apply_schema_migration_registry(&registry_v2())
+        .unwrap_err();
     assert_eq!(
         error,
-        crate::HawDBError::SystemSchemaUpgradeRequired {
+        crate::HawDBError::SchemaMigrationRequired {
             owner: "nowledge.content_store".to_string(),
             installed_version: 1,
             expected_version: 2,
@@ -601,7 +605,7 @@ fn read_only_database_rejects_pending_application_system_schema_upgrade() {
         .rows
         .is_empty());
     assert!(db
-        .apply_system_schema_registry(&registry_v1())
+        .apply_schema_migration_registry(&registry_v1())
         .unwrap()
         .applied_versions
         .is_empty());
@@ -640,7 +644,7 @@ fn read_only_open_reports_a_pending_engine_system_schema() {
         .unwrap();
     assert_eq!(
         error,
-        crate::HawDBError::SystemSchemaUpgradeRequired {
+        crate::HawDBError::SchemaMigrationRequired {
             owner: "hawdb.engine".to_string(),
             installed_version: 0,
             expected_version: crate::engine_system_schema_expected_version(),
@@ -650,15 +654,15 @@ fn read_only_open_reports_a_pending_engine_system_schema() {
     drop(Database::open(&path).unwrap());
     let mut db = Database::open_with_config(&path, read_only).unwrap();
     assert_eq!(
-        db.system_schema_status(&[]).unwrap(),
+        db.schema_migration_status(&[]).unwrap(),
         [status("hawdb.engine", 1, 1)]
     );
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
 
-fn status(owner: &str, installed: u64, expected: u64) -> crate::SystemSchemaStatus {
-    crate::SystemSchemaStatus {
+fn status(owner: &str, installed: u64, expected: u64) -> crate::SchemaMigrationStatus {
+    crate::SchemaMigrationStatus {
         owner: owner.to_string(),
         installed_version: installed,
         expected_version: expected,
@@ -669,9 +673,9 @@ fn status(owner: &str, installed: u64, expected: u64) -> crate::SystemSchemaStat
 #[test]
 fn system_schema_status_reports_every_owner_without_writing() {
     assert_eq!(crate::engine_system_schema_expected_version(), 1);
-    let other = SystemSchemaRegistry::new(
+    let other = SchemaMigrationRegistry::new(
         "host.other",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "create_other",
             ["CREATE TABLE other (id TEXT PRIMARY KEY)"],
@@ -682,18 +686,18 @@ fn system_schema_status_reports_every_owner_without_writing() {
         status("nowledge.content_store", 1, 2),
         status("host.other", 0, 1),
     ];
-    let path = unique_test_dir("system_schema_status");
+    let path = unique_test_dir("schema_migration_status");
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registry(&registry_v1()).unwrap();
+        db.apply_schema_migration_registry(&registry_v1()).unwrap();
         let epoch = db.commit_epoch().unwrap();
         assert_eq!(
-            db.system_schema_status(&[registry_v2(), other.clone()])
+            db.schema_migration_status(&[registry_v2(), other.clone()])
                 .unwrap(),
             pending
         );
         assert_eq!(
-            db.system_schema_status(&[registry_v1()]).unwrap(),
+            db.schema_migration_status(&[registry_v1()]).unwrap(),
             pending[..1]
                 .iter()
                 .cloned()
@@ -714,15 +718,15 @@ fn system_schema_status_reports_every_owner_without_writing() {
     ] {
         let mut db = Database::open_with_config(&path, read_only(residency)).unwrap();
         assert_eq!(
-            db.system_schema_status(&[registry_v2(), other.clone()])
+            db.schema_migration_status(&[registry_v2(), other.clone()])
                 .unwrap(),
             pending
         );
         // The query and the upgrade refusal agree on the first pending owner.
         assert_eq!(
-            db.apply_system_schema_registries(&[registry_v2(), other.clone()])
+            db.apply_schema_migration_registries(&[registry_v2(), other.clone()])
                 .unwrap_err(),
-            crate::HawDBError::SystemSchemaUpgradeRequired {
+            crate::HawDBError::SchemaMigrationRequired {
                 owner: pending[1].owner.clone(),
                 installed_version: pending[1].installed_version,
                 expected_version: pending[1].expected_version,
@@ -731,21 +735,21 @@ fn system_schema_status_reports_every_owner_without_writing() {
     }
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registries(&[registry_v2(), other.clone()])
+        db.apply_schema_migration_registries(&[registry_v2(), other.clone()])
             .unwrap();
         assert!(db
-            .system_schema_status(&[registry_v2(), other.clone()])
+            .schema_migration_status(&[registry_v2(), other.clone()])
             .unwrap()
             .iter()
             .all(|status| !status.pending));
         // A future schema and a duplicate owner are errors, as for upgrades.
         assert!(db
-            .system_schema_status(&[registry_v1()])
+            .schema_migration_status(&[registry_v1()])
             .unwrap_err()
             .to_string()
             .contains("future version 2"));
         assert!(db
-            .system_schema_status(&[other.clone(), other.clone()])
+            .schema_migration_status(&[other.clone(), other.clone()])
             .is_err());
     }
     std::fs::remove_dir_all(path).unwrap();
@@ -753,7 +757,7 @@ fn system_schema_status_reports_every_owner_without_writing() {
     // An in-memory handle has recorded no schema yet.
     let mut memory = Database::new();
     assert_eq!(
-        memory.system_schema_status(&[other]).unwrap(),
+        memory.schema_migration_status(&[other]).unwrap(),
         [status("hawdb.engine", 0, 1), status("host.other", 0, 1)]
     );
 }
@@ -761,15 +765,15 @@ fn system_schema_status_reports_every_owner_without_writing() {
 #[test]
 fn application_system_schema_requires_contiguous_versions() {
     let mut db = Database::new();
-    let registry = SystemSchemaRegistry::new(
+    let registry = SchemaMigrationRegistry::new(
         "nowledge.content_store",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             2,
             "create_documents",
             ["CREATE TABLE content_documents (id TEXT PRIMARY KEY)"],
         )],
     );
-    let error = db.apply_system_schema_registry(&registry).unwrap_err();
+    let error = db.apply_schema_migration_registry(&registry).unwrap_err();
     assert!(error.to_string().contains("contiguous from version 1"));
     assert_eq!(db.commit_epoch().unwrap(), 0);
 }
@@ -777,7 +781,7 @@ fn application_system_schema_requires_contiguous_versions() {
 #[test]
 fn application_sql_cannot_modify_system_schema_registry() {
     let mut db = Database::new();
-    db.apply_system_schema_registry(&registry_v1()).unwrap();
+    db.apply_schema_migration_registry(&registry_v1()).unwrap();
 
     let direct_error = db
         .query_sql("DELETE FROM hawdb_schema_migrations WHERE owner = 'nowledge.content_store'")
@@ -810,12 +814,12 @@ fn application_sql_cannot_modify_system_schema_registry() {
 #[test]
 fn application_migration_cannot_modify_system_schema_registry() {
     let mut db = Database::new();
-    db.apply_system_schema_registry(&registry_v1()).unwrap();
-    let malicious = SystemSchemaRegistry::new(
+    db.apply_schema_migration_registry(&registry_v1()).unwrap();
+    let malicious = SchemaMigrationRegistry::new(
         "nowledge.content_store",
         [
             registry_v1().migrations()[0].clone(),
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 2,
                 "rewrite_engine_registry",
                 ["UPDATE hawdb_schema_migrations SET version = 9 WHERE owner = 'hawdb.engine'"],
@@ -823,11 +827,11 @@ fn application_migration_cannot_modify_system_schema_registry() {
         ],
     );
 
-    let error = db.apply_system_schema_registry(&malicious).unwrap_err();
+    let error = db.apply_schema_migration_registry(&malicious).unwrap_err();
     assert!(error
         .to_string()
         .contains("read-only outside system schema upgrade"));
-    let report = db.apply_system_schema_registry(&registry_v1()).unwrap();
+    let report = db.apply_schema_migration_registry(&registry_v1()).unwrap();
     assert_eq!(report.previous_version, 1);
     assert!(report.applied_versions.is_empty());
 }
@@ -835,16 +839,16 @@ fn application_migration_cannot_modify_system_schema_registry() {
 #[test]
 fn application_cannot_claim_the_engine_system_schema_owner() {
     let mut db = Database::new();
-    let registry = SystemSchemaRegistry::new(
+    let registry = SchemaMigrationRegistry::new(
         "hawdb.engine",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "untrusted_engine_schema",
             ["CREATE TABLE untrusted (id TEXT PRIMARY KEY)"],
         )],
     );
 
-    let error = db.apply_system_schema_registry(&registry).unwrap_err();
+    let error = db.apply_schema_migration_registry(&registry).unwrap_err();
     assert!(error.to_string().contains("reserved by the engine"));
     assert_eq!(db.commit_epoch().unwrap(), 0);
 }
@@ -856,7 +860,7 @@ fn embedded_open_applies_application_schema_before_returning_the_store() {
         path.clone(),
         crate::GraphMode::WritableCutover,
     )
-    .with_system_schema_registry(registry_v1());
+    .with_schema_migration_registry(registry_v1());
 
     let (mut store, report) = crate::EmbeddedStore::open_with_options(options).unwrap();
     assert!(report.graph_opened);
@@ -882,8 +886,8 @@ fn embedded_open_rejects_duplicate_application_schema_owners_before_open() {
         path.clone(),
         crate::GraphMode::WritableCutover,
     )
-    .with_system_schema_registry(registry_v1())
-    .with_system_schema_registry(registry_v1());
+    .with_schema_migration_registry(registry_v1())
+    .with_schema_migration_registry(registry_v1());
 
     let error = crate::EmbeddedStoreHandle::open_with_options(options).unwrap_err();
     assert!(error.to_string().contains("registered more than once"));
@@ -892,12 +896,12 @@ fn embedded_open_rejects_duplicate_application_schema_owners_before_open() {
 
 /// One registry per owner, each creating an empty table and an index on it,
 /// like an embedding host's first-open schema set (#1942).
-fn batch_registries(count: usize) -> Vec<SystemSchemaRegistry> {
+fn batch_registries(count: usize) -> Vec<SchemaMigrationRegistry> {
     (0..count)
         .map(|ordinal| {
-            SystemSchemaRegistry::new(
+            SchemaMigrationRegistry::new(
                 format!("batch.owner{ordinal}"),
-                [SystemSchemaMigration::new(
+                [SchemaMigration::new(
                     1,
                     "initial",
                     [
@@ -1015,7 +1019,7 @@ fn batched_system_schema_registries_publish_one_commit_and_no_checkpoint() {
         let generation_before = checkpoint_generation(&db);
         let epoch_before = db.commit_epoch().unwrap();
 
-        let reports = db.apply_system_schema_registries(&registries).unwrap();
+        let reports = db.apply_schema_migration_registries(&registries).unwrap();
 
         // N registries cost one WAL commit. Their tables are new and empty,
         // so none waits for a canonical row checkpoint (#1942).
@@ -1038,14 +1042,14 @@ fn batched_system_schema_registries_publish_one_commit_and_no_checkpoint() {
 
         // One owner at a time pays no checkpoint either.
         for registry in batch_registries(REGISTRIES + 2).iter().skip(REGISTRIES) {
-            db.apply_system_schema_registry(registry).unwrap();
+            db.apply_schema_migration_registry(registry).unwrap();
         }
         assert_eq!(checkpoint_generation(&db), generation_before);
         assert!(schema_checkpoint_waits(&db));
 
         // A current batch neither commits nor checkpoints.
         let epoch = db.commit_epoch().unwrap();
-        let reports = db.apply_system_schema_registries(&registries).unwrap();
+        let reports = db.apply_schema_migration_registries(&registries).unwrap();
         assert!(reports
             .iter()
             .all(|report| report.applied_versions.is_empty()
@@ -1077,7 +1081,7 @@ fn batched_system_schema_registries_publish_one_commit_and_no_checkpoint() {
         let mut db = Database::open(&path).unwrap();
         let generation = checkpoint_generation(&db);
         let epoch = db.commit_epoch().unwrap();
-        let reports = db.apply_system_schema_registries(&registries).unwrap();
+        let reports = db.apply_schema_migration_registries(&registries).unwrap();
         assert!(reports
             .iter()
             .all(|report| report.applied_versions.is_empty()));
@@ -1116,7 +1120,7 @@ fn deferred_system_schema_crash_child() {
     // checkpoint synchronously, so no owner may settle it first (#2063).
     let mut db = open_without_owner(&path);
     for registry in batch_registries(3) {
-        db.apply_system_schema_registry(&registry).unwrap();
+        db.apply_schema_migration_registry(&registry).unwrap();
     }
     // A row in another table keeps the checkpoint waiting.
     db.query_sql("INSERT INTO content_documents (id, body) VALUES ('doc-2', 'body')")
@@ -1150,7 +1154,7 @@ fn deferred_system_schema_survives_a_process_crash_and_replay() {
         let path = unique_test_dir(&format!("deferred_system_schema_crash_{stage}"));
         {
             let mut db = Database::open(&path).unwrap();
-            db.apply_system_schema_registry(&registry_v1()).unwrap();
+            db.apply_schema_migration_registry(&registry_v1()).unwrap();
             db.query_sql("INSERT INTO content_documents (id, body) VALUES ('doc-1', 'body')")
                 .unwrap();
             db.checkpoint().unwrap();
@@ -1249,18 +1253,18 @@ fn deferred_system_schema_survives_a_process_crash_and_replay() {
 fn batched_system_schema_registries_index_existing_rows_and_skip_current_owners() {
     let path = unique_test_dir("batched_system_schema_existing_rows");
     let mut db = Database::open(&path).unwrap();
-    db.apply_system_schema_registry(&registry_v1()).unwrap();
+    db.apply_schema_migration_registry(&registry_v1()).unwrap();
     db.query_sql(
         "INSERT INTO content_documents (id, body) VALUES ('doc-1', 'x'), ('doc-2', 'y'), ('doc-3', 'x')",
     )
     .unwrap();
     let step = checkpoint_step(&mut db);
     let generation_before = checkpoint_generation(&db);
-    let indexed_v2 = SystemSchemaRegistry::new(
+    let indexed_v2 = SchemaMigrationRegistry::new(
         "nowledge.content_store",
         [
             registry_v1().migrations()[0].clone(),
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 2,
                 "index_body",
                 ["CREATE INDEX content_documents_body ON content_documents (body)"],
@@ -1270,7 +1274,7 @@ fn batched_system_schema_registries_index_existing_rows_and_skip_current_owners(
     let mut registries = vec![indexed_v2];
     registries.extend(batch_registries(2));
 
-    let reports = db.apply_system_schema_registries(&registries).unwrap();
+    let reports = db.apply_schema_migration_registries(&registries).unwrap();
 
     assert_eq!(reports[0].previous_version, 1);
     assert_eq!(reports[0].applied_versions, vec![2]);
@@ -1297,7 +1301,7 @@ fn batched_system_schema_registries_index_existing_rows_and_skip_current_owners(
     let mut registries = batch_registries(3);
     registries.swap(0, 2);
     let epoch = db.commit_epoch().unwrap();
-    let reports = db.apply_system_schema_registries(&registries).unwrap();
+    let reports = db.apply_schema_migration_registries(&registries).unwrap();
     assert_eq!(reports[0].owner, "batch.owner2");
     assert_eq!(reports[0].applied_versions, vec![1]);
     assert_eq!(reports[0].commit_epoch_after, epoch + 1);
@@ -1316,16 +1320,18 @@ fn failed_batched_system_schema_registry_publishes_no_owner() {
     let mut db = Database::open(&path).unwrap();
     let epoch = db.commit_epoch().unwrap();
     let mut registries = batch_registries(2);
-    registries.push(SystemSchemaRegistry::new(
+    registries.push(SchemaMigrationRegistry::new(
         "batch.invalid",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "invalid_table",
             ["CREATE TABLE invalid_table (body TEXT PRIMARY KEY, other TEXT PRIMARY KEY)"],
         )],
     ));
 
-    let error = db.apply_system_schema_registries(&registries).unwrap_err();
+    let error = db
+        .apply_schema_migration_registries(&registries)
+        .unwrap_err();
 
     assert!(error.to_string().contains("more than one primary key"));
     assert_eq!(db.commit_epoch().unwrap(), epoch);
@@ -1336,15 +1342,15 @@ fn failed_batched_system_schema_registry_publishes_no_owner() {
 
     let duplicate = [registry_v1(), registry_v1()];
     assert!(db
-        .apply_system_schema_registries(&duplicate)
+        .apply_schema_migration_registries(&duplicate)
         .unwrap_err()
         .to_string()
         .contains("registered more than once"));
     let engine_claim = [
         registry_v1(),
-        SystemSchemaRegistry::new(
+        SchemaMigrationRegistry::new(
             "hawdb.engine",
-            [SystemSchemaMigration::new(
+            [SchemaMigration::new(
                 1,
                 "claim",
                 ["CREATE TABLE claimed (id TEXT PRIMARY KEY)"],
@@ -1352,7 +1358,7 @@ fn failed_batched_system_schema_registry_publishes_no_owner() {
         ),
     ];
     assert!(db
-        .apply_system_schema_registries(&engine_claim)
+        .apply_schema_migration_registries(&engine_claim)
         .unwrap_err()
         .to_string()
         .contains("reserved by the engine"));
@@ -1377,7 +1383,7 @@ fn batched_system_schema_crash_child() {
     let mut db = Database::open(&path).unwrap();
     let mut registries = vec![registry_v2()];
     registries.extend(batch_registries(3));
-    db.apply_system_schema_registries(&registries).unwrap();
+    db.apply_schema_migration_registries(&registries).unwrap();
     panic!("batched system schema crash failpoint {point} did not terminate the child process");
 }
 
@@ -1395,7 +1401,7 @@ fn batched_system_schema_crash_recovers_every_owner_or_none() {
         let path = unique_test_dir(&format!("batched_system_schema_crash_{stage}"));
         {
             let mut db = Database::open(&path).unwrap();
-            db.apply_system_schema_registry(&registry_v1()).unwrap();
+            db.apply_schema_migration_registry(&registry_v1()).unwrap();
             db.query_sql("INSERT INTO content_documents (id, body) VALUES ('doc-1', 'body')")
                 .unwrap();
             db.checkpoint().unwrap();
@@ -1461,13 +1467,13 @@ fn batched_system_schema_crash_recovers_every_owner_or_none() {
         let mut registries = vec![registry_v2()];
         registries.extend(batch_registries(3));
         reopened
-            .apply_system_schema_registries(&registries)
+            .apply_schema_migration_registries(&registries)
             .unwrap();
         drop(reopened);
         let mut reopened = Database::open(&path).unwrap();
         let epoch = reopened.commit_epoch().unwrap();
         let reports = reopened
-            .apply_system_schema_registries(&registries)
+            .apply_schema_migration_registries(&registries)
             .unwrap();
         assert!(reports
             .iter()
@@ -1522,4 +1528,38 @@ fn ledger_restore_is_limited_to_a_fresh_database() {
     assert!(error.to_string().contains("fresh database"), "{error}");
     drop(database);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The former public names stay plain aliases of the `SchemaMigration*`
+/// API, so embedders written against them compile and behave the same.
+#[test]
+fn former_system_schema_names_alias_the_schema_migration_api() {
+    let registry: crate::SystemSchemaRegistry = crate::SystemSchemaRegistry::new(
+        "nowledge.alias_check",
+        [crate::SystemSchemaMigration::new(
+            1,
+            "create_alias_table",
+            ["CREATE TABLE alias_check (id TEXT PRIMARY KEY)"],
+        )],
+    );
+    let mut db = Database::new();
+    let report: crate::SystemSchemaUpgradeReport =
+        db.apply_system_schema_registry(&registry).unwrap();
+    assert_eq!(report.applied_versions, [1]);
+    let status: Vec<crate::SystemSchemaStatus> = db
+        .system_schema_status(std::slice::from_ref(&registry))
+        .unwrap();
+    assert_eq!(
+        status,
+        db.schema_migration_status(std::slice::from_ref(&registry))
+            .unwrap()
+    );
+    assert!(db
+        .apply_schema_migration_registry(&registry)
+        .unwrap()
+        .applied_versions
+        .is_empty());
+    assert!(db.apply_system_schema_registries(&[registry]).unwrap()[0]
+        .applied_versions
+        .is_empty());
 }

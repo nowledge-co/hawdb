@@ -318,7 +318,7 @@ These rules are what lets every later release read a version 1 dump:
 
 ## System schema registries
 
-A host that registers a `SystemSchemaRegistry` has its installed migrations
+A host that registers a `SchemaMigrationRegistry` has its installed migrations
 recorded in `hawdb_schema_migrations`. The dump carries those records and the
 tables the migrations created, like any other table; it does not carry the
 migrations themselves, which belong to the host. After import the host opens

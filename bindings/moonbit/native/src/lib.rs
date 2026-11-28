@@ -1344,7 +1344,7 @@ mod lifecycle_tests {
 
     #[test]
     fn system_schema_upgrade_required_reports_its_kind() {
-        let error = HawDBError::SystemSchemaUpgradeRequired {
+        let error = HawDBError::SchemaMigrationRequired {
             owner: "host.documents".to_owned(),
             installed_version: 1,
             expected_version: 2,

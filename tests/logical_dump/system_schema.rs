@@ -20,8 +20,8 @@ use std::fs;
 use std::path::Path;
 
 use hawdb::{
-    verify_logical_dump, Database, HawDBEmbedded, HawDBError, SystemSchemaMigration,
-    SystemSchemaRegistry, Value,
+    verify_logical_dump, Database, HawDBEmbedded, HawDBError, SchemaMigration,
+    SchemaMigrationRegistry, Value,
 };
 use serde_json::{json, Value as Json};
 
@@ -34,9 +34,9 @@ const LEDGER_ROWS: &str = "SELECT migration_id, owner, version, name, checksum \
 
 /// The registries the v0.37.0 golden dump was written with, cut to the first
 /// `content` migrations; 3 is pending there.
-fn registries(content: usize) -> Vec<SystemSchemaRegistry> {
+fn registries(content: usize) -> Vec<SchemaMigrationRegistry> {
     let migrations = [
-        SystemSchemaMigration::new(
+        SchemaMigration::new(
             1,
             "create_documents",
             [
@@ -45,7 +45,7 @@ fn registries(content: usize) -> Vec<SystemSchemaRegistry> {
                  ON DELETE CASCADE, seq BIGINT NOT NULL, PRIMARY KEY (document, seq))",
             ],
         ),
-        SystemSchemaMigration::new(
+        SchemaMigration::new(
             2,
             "rank_documents",
             [
@@ -53,20 +53,20 @@ fn registries(content: usize) -> Vec<SystemSchemaRegistry> {
                 "CREATE INDEX documents_rank ON documents (rank) INCLUDE (body)",
             ],
         ),
-        SystemSchemaMigration::new(
+        SchemaMigration::new(
             3,
             "tag_documents",
             ["ALTER TABLE documents ADD COLUMN tag TEXT DEFAULT 'none'"],
         ),
     ];
     vec![
-        SystemSchemaRegistry::new(
+        SchemaMigrationRegistry::new(
             "example.content",
             migrations.into_iter().take(content).collect::<Vec<_>>(),
         ),
-        SystemSchemaRegistry::new(
+        SchemaMigrationRegistry::new(
             "example.settings",
-            [SystemSchemaMigration::new(
+            [SchemaMigration::new(
                 1,
                 "create_settings",
                 ["CREATE TABLE settings (k TEXT PRIMARY KEY, v TEXT)"],
@@ -88,10 +88,10 @@ fn open(path: &Path) -> HawDBEmbedded {
     HawDBEmbedded::open(path).unwrap()
 }
 
-fn apply(database: &mut HawDBEmbedded, registries: &[SystemSchemaRegistry]) -> Vec<Vec<u64>> {
+fn apply(database: &mut HawDBEmbedded, registries: &[SchemaMigrationRegistry]) -> Vec<Vec<u64>> {
     database
         .database_mut()
-        .apply_system_schema_registries(registries)
+        .apply_schema_migration_registries(registries)
         .unwrap()
         .into_iter()
         .map(|report| report.applied_versions)
@@ -224,7 +224,7 @@ fn dump_of_an_older_persistent_format_restores_installed_migrations() {
     let mut database = open(&destination);
     let ledger = rows(&mut database, LEDGER_ROWS);
     let installed = registries(2);
-    let record = |registry: &SystemSchemaRegistry, index: usize| {
+    let record = |registry: &SchemaMigrationRegistry, index: usize| {
         let migration = &registry.migrations()[index];
         vec![
             text(&format!("{}:{}", registry.owner(), migration.version())),
@@ -267,10 +267,10 @@ fn same_format_round_trip_restores_installed_and_pending_migrations() {
     let temp = TempDir::new("ledger-round-trip");
     let mut source = open(&temp.path().join("source"));
     // More than nine versions, so record keys do not sort in version order.
-    let host = SystemSchemaRegistry::new(
+    let host = SchemaMigrationRegistry::new(
         "example.host",
         (1..=11).map(|version| {
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 version,
                 format!("step_{version}"),
                 [if version == 1 {
@@ -282,7 +282,7 @@ fn same_format_round_trip_restores_installed_and_pending_migrations() {
         }),
     );
     let installed =
-        SystemSchemaRegistry::new("example.host", host.migrations()[..10].iter().cloned());
+        SchemaMigrationRegistry::new("example.host", host.migrations()[..10].iter().cloned());
     assert_eq!(
         apply(&mut source, std::slice::from_ref(&installed)),
         [(1..=10).collect::<Vec<_>>()]
@@ -352,18 +352,18 @@ fn host_registries_decide_whether_restored_records_are_trusted() {
     let destination = temp.path().join("imported");
     let drifted = vec![
         registries(2).remove(0),
-        SystemSchemaRegistry::new(
+        SchemaMigrationRegistry::new(
             "example.settings",
-            [SystemSchemaMigration::new(
+            [SchemaMigration::new(
                 1,
                 "create_settings",
                 ["CREATE TABLE settings (k TEXT PRIMARY KEY)"],
             )],
         ),
     ];
-    let engine = SystemSchemaRegistry::new(
+    let engine = SchemaMigrationRegistry::new(
         "hawdb.engine",
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "create_schema_registry",
             ["CREATE TABLE evil (id BIGINT PRIMARY KEY)"],
@@ -399,7 +399,7 @@ fn host_registries_decide_whether_restored_records_are_trusted() {
     let mut database = open(&destination);
     let error = database
         .database_mut()
-        .apply_system_schema_registries(&registries(3))
+        .apply_schema_migration_registries(&registries(3))
         .unwrap_err();
     assert!(error.to_string().contains("drifted"), "{error}");
     assert!(
