@@ -595,6 +595,7 @@ fn assert_never_fits(db: &Database, error: HawDBError, epoch: u64, checkpoints: 
         );
         assert_eq!((limit.retained_entries, limit.retained_bytes), (None, None));
         // Capture stopped at the limit, so the counts are lower bounds.
+        assert!(limit.commit_is_lower_bound);
         let (entries, bytes) = (limit.commit_entries.unwrap(), limit.commit_bytes.unwrap());
         assert!(entries >= limit.max_entries || bytes > limit.max_bytes);
         // Rendered byte for byte as the untyped `Storage` refusal it replaces.

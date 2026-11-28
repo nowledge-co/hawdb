@@ -157,6 +157,7 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 value.setattr("single_commit", limit.single_commit)?;
                 value.setattr("commit_entries", limit.commit_entries)?;
                 value.setattr("commit_bytes", limit.commit_bytes)?;
+                value.setattr("commit_is_lower_bound", limit.commit_is_lower_bound)?;
                 value.setattr("retained_entries", limit.retained_entries)?;
                 value.setattr("retained_bytes", limit.retained_bytes)?;
                 value.setattr("max_entries", limit.max_entries)?;

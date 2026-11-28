@@ -447,6 +447,7 @@ fn live_overlay_limit_exceeded_carries_its_limit() {
             json!({
                 "overlay": "row",
                 "single_commit": false,
+                "commit_is_lower_bound": false,
                 "commit_entries": 3,
                 "commit_bytes": 30,
                 "retained_entries": 4,
@@ -471,6 +472,7 @@ fn live_overlay_limit_exceeded_carries_its_limit() {
         json!({
             "overlay": "index",
             "single_commit": true,
+            "commit_is_lower_bound": false,
             "commit_entries": null,
             "commit_bytes": null,
             "retained_entries": null,

@@ -953,8 +953,8 @@ pub struct LiveOverlayLimitError {
     /// checkpoint that drains it makes room, then the same commit may
     /// succeed.
     pub single_commit: bool,
-    /// Entries the commit adds. A lower bound for refusals raised while the
-    /// commit was still being captured; `None` when unknown.
+    /// Entries the commit adds; `None` when unknown. A lower bound when
+    /// `commit_is_lower_bound`.
     pub commit_entries: Option<usize>,
     /// Encoded bytes the commit adds, with the same caveats as
     /// `commit_entries`.
@@ -967,6 +967,10 @@ pub struct LiveOverlayLimitError {
     pub max_entries: usize,
     /// The encoded-byte limit that refused the commit.
     pub max_bytes: usize,
+    /// `commit_*` are lower bounds: the refusal was raised while the commit
+    /// was still being captured (the WAL delta capture limit), so the commit
+    /// is at least that large.
+    pub commit_is_lower_bound: bool,
 }
 
 impl LiveOverlayLimitError {
@@ -988,6 +992,7 @@ impl LiveOverlayLimitError {
             retained_bytes: None,
             max_entries,
             max_bytes,
+            commit_is_lower_bound: false,
         }
     }
 
@@ -1010,7 +1015,14 @@ impl LiveOverlayLimitError {
             retained_bytes: Some(retained_bytes),
             max_entries,
             max_bytes,
+            commit_is_lower_bound: false,
         }
+    }
+
+    /// Marks `commit_*` as lower bounds (see `commit_is_lower_bound`).
+    pub const fn with_commit_lower_bound(mut self) -> Self {
+        self.commit_is_lower_bound = true;
+        self
     }
 }
 

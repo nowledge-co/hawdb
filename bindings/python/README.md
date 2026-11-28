@@ -572,7 +572,8 @@ the plain storage error it used to be. `overlay` is `"row"` or `"index"`.
 into smaller commits. `single_commit == False` means the overlay's retained
 entries left no room: a checkpoint that drains it makes room, then the same
 commit may succeed. `commit_entries` and `commit_bytes` are what the commit
-adds (a lower bound when capture stopped at the limit, `None` when unknown),
+adds (`None` when unknown; lower bounds when `commit_is_lower_bound` is
+`True`, i.e. capture stopped at the limit),
 `retained_entries` and `retained_bytes` what the overlay already holds
 (`None` for a single commit), and `max_entries` and `max_bytes` the limits.
 Refusals the engine can drain itself raise a retryable busy error instead.

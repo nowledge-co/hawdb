@@ -10541,7 +10541,8 @@ fn row_capture_limit_invalidated(
                 Some(bytes),
                 limits.max_entries.get(),
                 limits.max_bytes.get(),
-            ),
+            )
+            .with_commit_lower_bound(),
         )),
     }
 }

@@ -69,8 +69,9 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   `overlay` (`row` or `index`), `single_commit` (`true`: the commit alone
   exceeds the limits, so split it; `false`: the overlay's retained entries
   left no room, so a checkpoint that drains it makes room for the same
-  commit), `commit_entries`/`commit_bytes` (what the commit adds; a lower
-  bound when capture stopped at the limit, `null` when unknown),
+  commit), `commit_entries`/`commit_bytes` (what the commit adds; `null`
+  when unknown), `commit_is_lower_bound` (`true` when capture stopped at the
+  limit, so the commit is at least that large),
   `retained_entries`/`retained_bytes` (what the overlay holds; `null` for a
   single commit) and `max_entries`/`max_bytes`. Refusals the engine can drain
   itself come back as retryable `branch_busy` instead;

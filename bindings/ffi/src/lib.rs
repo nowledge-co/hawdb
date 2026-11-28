@@ -41,8 +41,9 @@
 //! `"live_overlay_limit"` object: `overlay` (`row` or `index`),
 //! `single_commit` (`true`: the commit alone exceeds the limits, split it;
 //! `false`: a checkpoint that drains the overlay makes room), `commit_entries`
-//! and `commit_bytes` (what the commit adds, a lower bound when capture
-//! stopped at the limit, `null` when unknown), `retained_entries` and
+//! and `commit_bytes` (what the commit adds, `null` when unknown),
+//! `commit_is_lower_bound` (`true` when capture stopped at the limit, so the
+//! commit is at least that large), `retained_entries` and
 //! `retained_bytes` (what the overlay already holds; `null` for a single
 //! commit), and `max_entries` and `max_bytes`.
 //! Hosts must ignore keys they do not know. A failed statement leaves the
@@ -387,6 +388,7 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
             "single_commit": limit.single_commit,
             "commit_entries": limit.commit_entries,
             "commit_bytes": limit.commit_bytes,
+            "commit_is_lower_bound": limit.commit_is_lower_bound,
             "retained_entries": limit.retained_entries,
             "retained_bytes": limit.retained_bytes,
             "max_entries": limit.max_entries,
