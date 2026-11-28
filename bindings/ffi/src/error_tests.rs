@@ -381,6 +381,7 @@ fn ffi_kind_equals_the_engine_code() {
         },
         HawDBError::RuntimeTaskStopped(hawdb::RuntimeCancellationReason::Cancelled),
         HawDBError::StoragePermissionDenied {
+            reason: hawdb::StoragePermissionReason::PermissionDenied,
             path: None,
             message: "x".into(),
         },
@@ -400,6 +401,7 @@ fn ffi_kind_equals_the_engine_code() {
 #[test]
 fn storage_permission_denied_carries_its_path() {
     let error = HawDBError::StoragePermissionDenied {
+        reason: hawdb::StoragePermissionReason::ReadOnlyFilesystem,
         path: Some("/data/search".into()),
         message: "Permission denied (os error 13)".into(),
     };
@@ -411,14 +413,17 @@ fn storage_permission_denied_carries_its_path() {
     ] {
         assert_eq!(delivered_error["kind"], "storage_permission_denied");
         assert_eq!(delivered_error["path"], "/data/search", "{delivered_error}");
+        assert_eq!(delivered_error["reason"], "read_only_filesystem");
         assert!(
             delivered_error.get("retryable").is_none(),
             "{delivered_error}"
         );
     }
     let without_path = delivered(FfiError::open(&HawDBError::StoragePermissionDenied {
+        reason: hawdb::StoragePermissionReason::PermissionDenied,
         path: None,
         message: "x".into(),
     }));
     assert!(without_path.get("path").is_none(), "{without_path}");
+    assert_eq!(without_path["reason"], "permission_denied");
 }

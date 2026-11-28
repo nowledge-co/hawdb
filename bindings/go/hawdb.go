@@ -46,7 +46,8 @@ type DB struct {
 // Error is the error type returned by this package. Kind carries the
 // engine's error kind in snake_case (e.g. "capability_unavailable",
 // "admission", "stopped", "storage_permission_denied" for an OS permission
-// or read-only-mount refusal (the error JSON adds "path" when known),
+// or read-only-mount refusal (the error JSON adds "reason" and, when known,
+// "path"),
 // "search_projection_mismatch" for a search
 // projection that must be rebuilt from the graph,
 // "search_projection_rebuild_refused" for a rebuild that installed nothing, or

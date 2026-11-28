@@ -255,6 +255,7 @@ pub enum HawDBError {
     /// restores access. Hosts decide what a refusal means for their runtime;
     /// HawDB does not mark the store poisoned for it.
     StoragePermissionDenied {
+        reason: StoragePermissionReason,
         path: Option<std::path::PathBuf>,
         message: String,
     },
@@ -474,14 +475,21 @@ impl Display for HawDBError {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
             HawDBError::Storage(message) => write!(f, "storage error: {message}"),
-            HawDBError::StoragePermissionDenied { path: Some(path), message } => write!(
+            HawDBError::StoragePermissionDenied {
+                reason,
+                path: Some(path),
+                message,
+            } => write!(
                 f,
-                "storage permission denied at {}: {message}",
+                "storage {} at {}: {message}",
+                reason.description(),
                 path.display()
             ),
-            HawDBError::StoragePermissionDenied { path: None, message } => {
-                write!(f, "storage permission denied: {message}")
-            }
+            HawDBError::StoragePermissionDenied {
+                reason,
+                path: None,
+                message,
+            } => write!(f, "storage {}: {message}", reason.description()),
             HawDBError::Constraint { surface, message }
             | HawDBError::Schema { surface, message } => {
                 write!(f, "{}: {message}", surface.prefix())
@@ -737,8 +745,9 @@ impl HawDBError {
             Self::from(resource)
         } else if let Some(error) = storage_format::find_storage_format_error(&error) {
             Self::UnsupportedStorageFormat(error)
-        } else if let Some(path) = find_permission_denied(&error) {
+        } else if let Some((reason, path)) = find_permission_denied(&error) {
             Self::StoragePermissionDenied {
+                reason,
                 path,
                 message: error.to_string(),
             }
@@ -844,12 +853,46 @@ impl HawDBError {
     }
 }
 
+/// Why the OS refused a [`HawDBError::StoragePermissionDenied`] operation.
+/// Both share the code `storage_permission_denied`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StoragePermissionReason {
+    /// `EACCES`/`EPERM`: the process lacks permission; fix ownership or mode.
+    PermissionDenied,
+    /// `EROFS`: the filesystem is mounted read-only. This includes a kernel
+    /// remount after disk errors, so check the disk rather than permissions.
+    ReadOnlyFilesystem,
+}
+
+impl StoragePermissionReason {
+    /// A stable `snake_case` name, as reported by the bindings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "permission_denied",
+            Self::ReadOnlyFilesystem => "read_only_filesystem",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "permission denied",
+            Self::ReadOnlyFilesystem => "refused by a read-only filesystem",
+        }
+    }
+
+    fn of(kind: std::io::ErrorKind) -> Option<Self> {
+        match kind {
+            std::io::ErrorKind::PermissionDenied => Some(Self::PermissionDenied),
+            std::io::ErrorKind::ReadOnlyFilesystem => Some(Self::ReadOnlyFilesystem),
+            _ => None,
+        }
+    }
+}
+
 /// Whether the OS refused an operation for permission or a read-only mount.
 fn is_permission_refusal(kind: std::io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-    )
+    StoragePermissionReason::of(kind).is_some()
 }
 
 /// The path a refused (permission or read-only mount) file-layer operation addressed,
@@ -896,20 +939,23 @@ pub fn with_permission_denied_path(
     )
 }
 
-/// `Some(path)` when the cause chain holds a permission or read-only-mount
-/// I/O refusal;
-/// the inner `Option` is the path the file layer attached, if any.
+/// The refusal's reason and, when the file layer attached one, its path, if
+/// the cause chain holds a permission or read-only-mount I/O refusal.
 fn find_permission_denied(
     error: &(dyn std::error::Error + 'static),
-) -> Option<Option<std::path::PathBuf>> {
-    let mut denied = false;
+) -> Option<(StoragePermissionReason, Option<std::path::PathBuf>)> {
+    let mut reason = None;
     let mut current = Some(error);
     while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<PermissionDeniedPath>() {
-            return Some(Some(error.path.clone()));
+        if let Some(error) = error.downcast_ref::<PermissionDeniedPath>()
+            && let Some(found) = StoragePermissionReason::of(error.source.kind())
+        {
+            return Some((found, Some(error.path.clone())));
         }
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            denied |= is_permission_refusal(io.kind());
+            if reason.is_none() {
+                reason = StoragePermissionReason::of(io.kind());
+            }
             if let Some(inner) = io.get_ref()
                 && let Some(found) = find_permission_denied(inner)
             {
@@ -918,7 +964,7 @@ fn find_permission_denied(
         }
         current = error.source();
     }
-    denied.then_some(None)
+    reason.map(|reason| (reason, None))
 }
 
 fn find_publish_outcome_unknown(error: &(dyn std::error::Error + 'static)) -> Option<HawDBError> {
@@ -1278,6 +1324,7 @@ mod code_tests {
             ),
             (
                 HawDBError::StoragePermissionDenied {
+                    reason: StoragePermissionReason::PermissionDenied,
                     path: Some("/x".into()),
                     message: "x".into(),
                 },
@@ -1300,7 +1347,16 @@ mod permission_denied_tests {
 
     #[test]
     fn a_refusal_with_a_path_keeps_its_kind_and_reports_the_path() {
-        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+        for (kind, reason) in [
+            (
+                ErrorKind::PermissionDenied,
+                StoragePermissionReason::PermissionDenied,
+            ),
+            (
+                ErrorKind::ReadOnlyFilesystem,
+                StoragePermissionReason::ReadOnlyFilesystem,
+            ),
+        ] {
             let labelled =
                 with_permission_denied_path(Error::from(kind), Path::new("/data/search"));
             assert_eq!(labelled.kind(), kind);
@@ -1308,8 +1364,8 @@ mod permission_denied_tests {
             let relabelled = with_permission_denied_path(labelled, Path::new("/other"));
             let error = HawDBError::from(relabelled);
             assert!(
-                matches!(&error, HawDBError::StoragePermissionDenied { path: Some(path), .. }
-                    if path == &PathBuf::from("/data/search")),
+                matches!(&error, HawDBError::StoragePermissionDenied { reason: found, path: Some(path), .. }
+                    if *found == reason && path == &PathBuf::from("/data/search")),
                 "{error:?}"
             );
             assert!(error.to_string().contains("/data/search"), "{error}");

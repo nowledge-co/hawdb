@@ -44,8 +44,13 @@ fn writable_options(graph: &std::path::Path, search: &std::path::Path) -> Embedd
 fn assert_denied_at(error: &HawDBError, path: &std::path::Path) {
     match error {
         HawDBError::StoragePermissionDenied {
-            path: Some(denied), ..
-        } => assert!(denied.starts_with(path), "{denied:?} is not under {path:?}"),
+            reason,
+            path: Some(denied),
+            ..
+        } => {
+            assert_eq!(*reason, crate::StoragePermissionReason::PermissionDenied);
+            assert!(denied.starts_with(path), "{denied:?} is not under {path:?}");
+        }
         other => panic!("expected StoragePermissionDenied at {path:?}, got {other:?}"),
     }
     assert_eq!(error.code(), "storage_permission_denied");

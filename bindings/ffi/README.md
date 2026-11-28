@@ -60,7 +60,8 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   an OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
   `EROFS`), including a writable open whose graph root or search projection
   directory is not writable, is `storage_permission_denied` (not retryable
-  as-is; it carries `"path"` when the refused file or directory is known);
+  as-is; it carries `"reason"`, `permission_denied` or `read_only_filesystem`,
+  and `"path"` when the refused file or directory is known);
   a resident search snapshot that disagrees with its published projection is
   `search_projection_mismatch` (not retryable: rebuild the search projection
   from the graph, see

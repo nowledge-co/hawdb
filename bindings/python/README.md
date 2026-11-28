@@ -558,8 +558,10 @@ than the message.
 An OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
 `EROFS`), including a writable open whose graph root or search projection
 directory is not writable, raises `StorageError` with
-`kind == "storage_permission_denied"`, `path` (the refused file or directory,
-or `None`) and `retryable == False`. The same call succeeds once access is
+`kind == "storage_permission_denied"`, `reason` (`"permission_denied"` for
+`EACCES`/`EPERM`, `"read_only_filesystem"` for `EROFS`, which includes a
+kernel remount after disk errors), `path` (the refused file or directory, or
+`None`) and `retryable == False`. The same call succeeds once access is
 restored.
 
 A resident search snapshot that disagrees with its published projection
