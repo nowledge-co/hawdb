@@ -555,6 +555,19 @@ path it took: `StorageError` from an autocommit statement and
 `ExecutionError` from a statement inside a transaction. Test `kind` rather
 than the message.
 
+An engine-level runtime admission refusal (one not raised as
+`AdmissionError`) raises `ExecutionError` with
+`kind == code == "runtime_admission_refused"`, the refused resource's reason
+code as `reason`, `requested`, `available` and `retryable`. (Before HawDB 0.42
+its `code` was the reason code.)
+
+A WAL recovery I/O failure while opening raises `StorageError` with
+`kind == "wal_recovery_io"`, `operation`, `io_kind`, `os_code` and
+`retryable == False`, like every other binding: the same call fails again.
+Retain the evidence and open the database again to resume the recovery audit;
+recognize this case by `code == "wal_recovery_io"`. (Before HawDB 0.42 the
+Python binding reported `retryable == True` here.)
+
 An OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
 `EROFS`), including a writable open whose graph root or search projection
 directory is not writable, raises `StorageError` with

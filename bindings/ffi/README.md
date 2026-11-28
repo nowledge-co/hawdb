@@ -57,6 +57,8 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   a relational constraint violation, such as a duplicate primary key or a
   NULL in a NOT NULL column, is `constraint`, and a value that does not fit
   the relational schema, such as one of the wrong type, is `schema`;
+  an engine runtime admission refusal is `runtime_admission_refused` and
+  carries the refused resource's reason code as `"reason"`;
   an OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
   `EROFS`), including a writable open whose graph root or search projection
   directory is not writable, is `storage_permission_denied` (not retryable

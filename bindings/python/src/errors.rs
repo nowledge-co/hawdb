@@ -184,7 +184,10 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 value.setattr("operation", *operation)?;
                 value.setattr("io_kind", format!("{kind:?}"))?;
                 value.setattr("os_code", *os_code)?;
-                value.setattr("retryable", true)
+                // Not retryable as-is, as in the engine and the C ABI: the
+                // same call fails again. Reopen to resume the WAL audit;
+                // callers recognize this by `code == "wal_recovery_io"`.
+                value.setattr("retryable", false)
             })();
             attributes.err().unwrap_or(exception)
         }),
@@ -465,7 +468,10 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
                 value.setattr("kind", "runtime_admission_refused")?;
-                value.setattr("code", refusal.code)?;
+                // `code` is the engine's stable code, as in every binding;
+                // the refused resource's reason code is `reason` (#2056).
+                value.setattr("code", "runtime_admission_refused")?;
+                value.setattr("reason", refusal.code)?;
                 value.setattr("requested", refusal.requested)?;
                 value.setattr("available", refusal.available)?;
                 value.setattr("retryable", refusal.retryable)
@@ -578,9 +584,7 @@ mod tests {
     /// Every engine error variant (#2056) reaches Python as a mapped subclass,
     /// never the base `Error` fallback, with `code` equal to the engine's
     /// stable `code()`, `retryable` equal to `is_retryable()`, and a `kind`
-    /// attribute, where one is set, equal to `code()`. Documented exceptions:
-    /// a runtime admission refusal's `code` is the refused resource's reason
-    /// code, and WAL recovery I/O is `retryable` (retry the open).
+    /// attribute, where one is set, equal to `code()`, with no exceptions.
     #[test]
     fn every_engine_error_variant_reports_its_stable_code_in_python() {
         Python::initialize();
@@ -593,11 +597,7 @@ mod tests {
                     mismatches.push(format!("{}: raised as the base Error", error.code()));
                 }
                 let code = value.getattr("code").unwrap().extract::<String>().unwrap();
-                let expected_code = match &error {
-                    HawDBError::RuntimeAdmissionRefused(refusal) => refusal.code.to_string(),
-                    _ => error.code().to_string(),
-                };
-                if code != expected_code {
+                if code != error.code() {
                     mismatches.push(format!("{}: code {code}", error.code()));
                 }
                 if value.hasattr("kind").unwrap() {
@@ -611,12 +611,7 @@ mod tests {
                     .unwrap()
                     .extract::<bool>()
                     .unwrap();
-                // Python has reported WAL recovery I/O as retryable since #1318
-                // ("retain evidence and retry open"); the engine flag means
-                // "the same call may succeed unchanged". Kept as is (#2056).
-                let expected_retryable =
-                    matches!(error, HawDBError::WalRecoveryIo { .. }) || error.is_retryable();
-                if retryable != expected_retryable {
+                if retryable != error.is_retryable() {
                     mismatches.push(format!("{}: retryable {retryable}", error.code()));
                 }
             }
@@ -1216,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_code() {
+    fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_reason() {
         Python::initialize();
         Python::attach(|py| {
             let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal {
@@ -1233,7 +1228,8 @@ mod tests {
             let text = |name: &str| value.getattr(name).unwrap().extract::<String>().unwrap();
             let number = |name: &str| value.getattr(name).unwrap().extract::<u64>().unwrap();
             assert_eq!(text("kind"), "runtime_admission_refused");
-            assert_eq!(text("code"), "memory_saturated");
+            assert_eq!(text("code"), "runtime_admission_refused");
+            assert_eq!(text("reason"), "memory_saturated");
             assert_eq!((number("requested"), number("available")), (4096, 0));
             assert!(value
                 .getattr("retryable")
