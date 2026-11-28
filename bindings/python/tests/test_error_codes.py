@@ -36,3 +36,13 @@ def test_every_engine_error_carries_code_and_retryable(tmp_path):
         db.execute("CREATE (:A {x: 1})")
     assert isinstance(raised.value.code, str) and raised.value.code
     assert raised.value.retryable is False
+
+
+def test_engine_code_does_not_replace_an_arm_specific_code():
+    # Admission refusals keep their reason in `code`; covered by the Rust
+    # unit test runtime_admission_refusal_is_a_retryable_execution_error_with_its_code.
+    # Here: a parse error has no arm-specific code and gets the engine code.
+    db = hawdb.Database()
+    with pytest.raises(exceptions.Error) as raised:
+        db.execute("MATCH (")
+    assert raised.value.code == "parse"

@@ -109,24 +109,27 @@ create_exception!(
 );
 
 /// Maps a [`HawDBError`] onto the matching Python exception and attaches
-/// the engine's stable `code` (`HawDBError::code()`) to every one, plus
-/// `retryable` (`HawDBError::is_retryable()`) where the arm did not already
-/// set it: busy and retryable admission refusals mean nothing was applied
-/// and the whole call or transaction can be retried.
+/// the engine's stable `code` (`HawDBError::code()`) and `retryable`
+/// (`HawDBError::is_retryable()`) where the arm did not already set them.
+/// Arms that already set `code` keep it: a runtime admission refusal reports
+/// its reason (for example `memory_saturated`) there. `retryable` means
+/// nothing was applied; transaction conflicts must rerun the whole
+/// transaction, busy errors may repeat the same call.
 pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
     let exception = format_hawdb_error_typed(error);
     Python::attach(|py| {
         let value = exception.value(py);
-        let attributes = value.setattr("code", error.code()).and_then(|()| {
-            if value.hasattr("retryable")? {
-                Ok(())
-            } else {
-                value.setattr("retryable", error.is_retryable())
+        let attributes = (|| -> PyResult<()> {
+            if !value.hasattr("code")? {
+                value.setattr("code", error.code())?;
             }
-        });
-        let _ = attributes;
-    });
-    exception
+            if !value.hasattr("retryable")? {
+                value.setattr("retryable", error.is_retryable())?;
+            }
+            Ok(())
+        })();
+        attributes.err().unwrap_or(exception)
+    })
 }
 
 fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {

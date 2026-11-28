@@ -31,6 +31,8 @@
 //! `invalid_argument`). Retryable errors (`HawDBError::is_retryable()`: busy,
 //! a retryable admission refusal, a transaction conflict; nothing was
 //! applied) also carry `"retryable": true`; the key is absent otherwise.
+//! A busy or admission refusal may repeat the same call; a transaction
+//! conflict must roll back and rerun the whole transaction.
 //! Hosts must ignore keys they do not know. A failed statement leaves the
 //! database handle usable. Passing NULL for an out parameter discards that
 //! output.
