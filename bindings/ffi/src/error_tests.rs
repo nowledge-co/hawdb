@@ -357,44 +357,27 @@ fn retryable_errors_say_so_and_keep_their_kind() {
     assert!(ordinary.get("retryable").is_none(), "{ordinary}");
 }
 
-/// The C ABI `kind` is the engine's stable code for every error it carries,
-/// on both the direct and the embedded-query delivery paths.
+/// The C ABI `kind` is the engine's stable code for every error variant, on
+/// both the direct and the embedded-query delivery paths, and `retryable` is
+/// present exactly when the engine says the error is retryable. The samples
+/// cover every variant, enforced by the compiler in hawdb-core (#2056).
 #[test]
 fn ffi_kind_equals_the_engine_code() {
-    let errors = [
-        HawDBError::BranchBusy {
-            resource: "automatic checkpoint capacity",
-        },
-        HawDBError::ProjectionBusy,
-        HawDBError::Execution("x".into()),
-        HawDBError::StorageIntegrity("x".into()),
-        HawDBError::ReadOnly { operation: "write" },
-        HawDBError::SystemSchemaUpgradeRequired {
-            owner: "app".into(),
-            installed_version: 1,
-            expected_version: 2,
-        },
-        HawDBError::TransactionConflict {
-            read_epoch: 1,
-            committed_epoch: 2,
-            key: "k".into(),
-        },
-        HawDBError::RuntimeTaskStopped(hawdb::RuntimeCancellationReason::Cancelled),
-        HawDBError::StoragePermissionDenied {
-            reason: hawdb::StoragePermissionReason::PermissionDenied,
-            path: None,
-            message: "x".into(),
-        },
-    ];
-    for error in errors {
+    for error in hawdb::error::every_variant_sample() {
         let code = error.code();
-        assert_eq!(delivered(FfiError::open(&error))["kind"], code, "{error:?}");
-        assert_eq!(
+        for delivered_error in [
+            delivered(FfiError::open(&error)),
             delivered(FfiError::query(&EmbeddedQueryError::Database(
-                error.clone()
-            )))["kind"],
-            code
-        );
+                error.clone(),
+            ))),
+        ] {
+            assert_eq!(delivered_error["kind"], code, "{error:?}");
+            assert_eq!(
+                delivered_error.get("retryable").cloned(),
+                error.is_retryable().then_some(json!(true)),
+                "{error:?}: {delivered_error}"
+            );
+        }
     }
 }
 

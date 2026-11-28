@@ -1054,24 +1054,9 @@ mod lifecycle_tests {
 
     #[test]
     fn engine_errors_report_the_stable_code_not_the_variant_name() {
-        for error in [
-            // The variant was renamed (#2051) but keeps this code.
-            HawDBError::SystemSchemaUpgradeRequired {
-                owner: "app".into(),
-                installed_version: 1,
-                expected_version: 2,
-            },
-            HawDBError::StoragePermissionDenied {
-                reason: hawdb::StoragePermissionReason::ReadOnlyFilesystem,
-                path: None,
-                message: "x".into(),
-            },
-            HawDBError::TransactionConflict {
-                read_epoch: 1,
-                committed_epoch: 2,
-                key: "k".into(),
-            },
-        ] {
+        // Every variant (#2056), including ones renamed with their code kept
+        // (#2051), reports `code()` on both error paths.
+        for error in hawdb::error::every_variant_sample() {
             let code = error.code();
             assert_eq!(engine_error(&error).0, code, "{error:?}");
             assert_eq!(
