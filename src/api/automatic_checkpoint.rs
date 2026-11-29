@@ -98,6 +98,7 @@ const OPERATION_REARM_MAX_DELAY: Duration = Duration::from_secs(30);
 // This is not a bound on schema replay, allocation or physical synchronization.
 const MAX_FINAL_DRAIN_BYTES: u64 = 32 * 1024;
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutomaticCheckpointReport {
     pub preparing: bool,
