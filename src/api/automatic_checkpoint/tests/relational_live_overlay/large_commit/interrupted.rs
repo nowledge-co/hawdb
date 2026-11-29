@@ -183,8 +183,12 @@ fn pre_drain_crash_child() {
     assert!((0.6..0.7).contains(&filled), "{filled}");
     assert_eq!(debt(&db).relational_live.row_recovery_delta_entries, 0);
     std::fs::write(acknowledged_path(&root), lines.to_string()).unwrap();
+    let mut busy_retries = 0;
     for _ in 0..5 {
-        insert_line_range(&mut db, lines..lines + DISTRICT_LINES).unwrap();
+        // A bounded-wait refusal applies nothing and leaves the requested drain
+        // running; retry it so host load cannot replace the crash point below.
+        commit_with_busy_retries(&mut db, lines..lines + DISTRICT_LINES, &mut busy_retries)
+            .unwrap();
         lines += DISTRICT_LINES;
         std::fs::write(acknowledged_path(&root), lines.to_string()).unwrap();
     }
@@ -230,8 +234,13 @@ fn crash_during_a_pre_commit_drain_recovers_every_acknowledged_commit() {
         assert_order_lines(&mut reopened, acknowledged);
         // The recovered handle admits the district, draining first when
         // recovery replayed the fill into the live overlay.
-        insert_line_range(&mut reopened, acknowledged..acknowledged + DISTRICT_LINES)
-            .unwrap_or_else(|error| panic!("district after {point} recovery: {error}"));
+        let mut busy_retries = 0;
+        commit_with_busy_retries(
+            &mut reopened,
+            acknowledged..acknowledged + DISTRICT_LINES,
+            &mut busy_retries,
+        )
+        .unwrap_or_else(|error| panic!("district after {point} recovery: {error}"));
         let lines = acknowledged + DISTRICT_LINES;
         assert_order_lines(&mut reopened, lines);
         reopened.checkpoint().unwrap();
