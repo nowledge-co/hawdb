@@ -33,9 +33,27 @@ use hawdb_storage::store::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+// A preparation refused memory releases all of its round's working memory and
+// starts again from scratch. The retry delay doubles from RETRY_DELAY up to
+// this cap while every round is refused (#2081).
+const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+// The owner reports itself stalled after this many memory-refused rounds, or
+// once this long has passed since the first of them, whichever comes first.
+const MEMORY_STALL_DENIALS: u64 = 8;
+const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
+/// Interim per-checkpoint working-memory floor (#2081). Mem measured
+/// automatic checkpoints stalling below 12-16 MiB of governor memory. The
+/// canonical checkpoint writer's segment buffers dominate that charge: one
+/// `CanonicalSegmentConfig::target_segment_bytes` (4 MiB by default) segment,
+/// a doubling record buffer that briefly holds the old and the new allocation,
+/// and the capture/planner state beside them. This is four default target
+/// segments; a unit test keeps it tied to `CanonicalSegmentConfig::default()`.
+/// A follow-up derives it from the actual segment, record, capture and planner
+/// limits. Opening below it is never refused, only warned about and reported.
+const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 const SCHEDULED_PREPARATION_POLL: Duration = Duration::from_millis(25);
 
 fn preparation_scheduler() -> std::result::Result<Arc<Scheduler>, SchedulerError> {
@@ -120,6 +138,56 @@ pub struct AutomaticCheckpointReport {
     pub relational_schema_checkpoint_pending: Option<String>,
 }
 
+/// Memory-stall state of the automatic checkpoint owner (#2081).
+///
+/// A preparation round refused memory releases all of its working memory,
+/// keeps the WAL/delta, and retries from scratch after a capped exponential
+/// backoff. While deferred the owner holds no governor memory.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutomaticCheckpointStall {
+    /// Preparation rounds refused memory since the last completed automatic
+    /// checkpoint or checkpoint generation change (for example a manual
+    /// checkpoint). Other deferrals neither count nor reset it.
+    pub consecutive_memory_denials: u64,
+    /// Set after 8 consecutive memory denials or 60 s since the first of them,
+    /// whichever comes first. Cleared, with the counter, by a completed
+    /// checkpoint.
+    pub stalled: bool,
+    /// Wall-clock time at which `stalled` was last set.
+    pub stalled_since: Option<SystemTime>,
+    /// Requested bytes of the latest memory denial, kept after recovery.
+    pub last_memory_denial_bytes: Option<u64>,
+    /// Wall-clock time of this owner's latest completed automatic checkpoint.
+    pub last_completed_at: Option<SystemTime>,
+    /// The owner's runtime governor memory budget is below the interim
+    /// per-checkpoint working-memory floor (16 MiB). Automatic checkpoints are
+    /// then likely to be refused memory on every round.
+    pub capacity_below_checkpoint_floor: bool,
+}
+
+#[derive(Debug, Default)]
+struct MemoryStall {
+    denials: u64,
+    first_denied_at: Option<Instant>,
+    stalled_since: Option<SystemTime>,
+    last_denial_bytes: Option<u64>,
+    last_completed_at: Option<SystemTime>,
+    /// Backoff exponent: memory denials since the last round that prepared
+    /// a complete candidate.
+    retry_streak: u64,
+    retry_at: Option<Instant>,
+    floor_warned: bool,
+}
+
+/// The wait after the `denials`-th consecutive memory-refused round.
+fn memory_retry_delay(denials: u64) -> Duration {
+    let doublings = u32::try_from(denials.saturating_sub(1).min(31)).unwrap_or(31);
+    RETRY_DELAY
+        .saturating_mul(1u32 << doublings)
+        .min(MEMORY_RETRY_MAX_DELAY)
+}
+
 #[derive(Default)]
 struct PreparationReport {
     planning_scans: u64,
@@ -131,6 +199,49 @@ struct PreparationReport {
 }
 
 impl PreparationReport {
+    /// Whether the latest attempt was refused working memory, rather than
+    /// stopped, cancelled or denied a non-memory resource.
+    fn memory_denied(&self) -> bool {
+        matches!(
+            self.memory_denial,
+            Some(
+                RuntimeMemoryError::AdmissionDenied { .. }
+                    | RuntimeMemoryError::ReservationExceeded { .. }
+                    | RuntimeMemoryError::Pressure
+            )
+        ) || self.admission_denial.is_some_and(|denial| {
+            matches!(
+                denial.code,
+                RuntimeAdmissionCode::MemorySaturated | RuntimeAdmissionCode::MemoryPressure
+            )
+        })
+    }
+
+    fn memory_denied_bytes(&self) -> Option<u64> {
+        match (self.admission_denial, self.memory_denial) {
+            (Some(denial), _)
+                if matches!(
+                    denial.code,
+                    RuntimeAdmissionCode::MemorySaturated | RuntimeAdmissionCode::MemoryPressure
+                ) =>
+            {
+                Some(denial.requested)
+            }
+            (
+                _,
+                Some(
+                    RuntimeMemoryError::AdmissionDenied {
+                        requested_bytes, ..
+                    }
+                    | RuntimeMemoryError::ReservationExceeded {
+                        requested_bytes, ..
+                    },
+                ),
+            ) => Some(requested_bytes),
+            _ => None,
+        }
+    }
+
     fn track_progress(&self, work: CheckpointWorkContext) -> CheckpointWorkContext {
         match &self.progress {
             Some(progress) => work.with_progress_counter(progress.clone()),
@@ -386,6 +497,7 @@ pub(super) struct State {
     task: Option<RuntimeTaskContext>,
     governor: Option<RuntimeGovernor>,
     report: AutomaticCheckpointReport,
+    memory_stall: MemoryStall,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     prefix_seal_probe: Option<Arc<PrefixSealProbe>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -469,7 +581,7 @@ impl Control {
     }
 
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
-    fn set_frontend_time(&self, now: Instant) {
+    pub(super) fn set_frontend_time(&self, now: Instant) {
         // Match the frontend's state -> clock lock order. Holding State also
         // prevents losing a wake between deadline inspection and condvar wait.
         let _state = self.lock().unwrap();
@@ -772,6 +884,7 @@ impl Control {
             state.report.operation_retry_exhausted = false;
             state.operation_rearm_at = None;
             state.operation_rearm_delay = Duration::ZERO;
+            clear_memory_stall(state);
         }
         let identity = store.checkpoint_source_identity();
         let changed = identity != state.last_identity;
@@ -981,7 +1094,10 @@ impl Control {
     }
 
     pub(super) fn set_governor(&self, governor: RuntimeGovernor) -> Result<()> {
-        self.lock()?.governor = Some(governor);
+        let mut state = self.lock()?;
+        state.governor = Some(governor);
+        warn_below_checkpoint_floor(&mut state);
+        drop(state);
         self.notify_all();
         Ok(())
     }
@@ -1007,6 +1123,31 @@ impl Control {
     pub(super) fn report(&self) -> Result<Option<AutomaticCheckpointReport>> {
         let state = self.lock()?;
         Ok(state.enabled.then_some(state.report.clone()))
+    }
+
+    pub(super) fn stall(&self) -> Result<Option<AutomaticCheckpointStall>> {
+        let (mut stall, governor) = {
+            let state = self.lock()?;
+            if !state.enabled {
+                return Ok(None);
+            }
+            let stall = &state.memory_stall;
+            (
+                AutomaticCheckpointStall {
+                    consecutive_memory_denials: stall.denials,
+                    stalled: stall.stalled_since.is_some(),
+                    stalled_since: stall.stalled_since,
+                    last_memory_denial_bytes: stall.last_denial_bytes,
+                    last_completed_at: stall.last_completed_at,
+                    capacity_below_checkpoint_floor: false,
+                },
+                state.governor.clone(),
+            )
+        };
+        // Never inspect the governor while holding the owner's mutex.
+        stall.capacity_below_checkpoint_floor =
+            governor.as_ref().is_some_and(below_checkpoint_floor);
+        Ok(Some(stall))
     }
 }
 
@@ -1104,6 +1245,7 @@ impl Owner {
             let mut state = control.lock()?;
             state.enabled = true;
             state.governor = Some(governor);
+            warn_below_checkpoint_floor(&mut state);
             control.submit(&mut state, store, catalog)
         };
         drop(retired);
@@ -1451,6 +1593,10 @@ fn run(
                     && state.suspensions == 0
                     && !state.sync_group_active
                     && !state.report.operation_retry_exhausted
+                    // A memory backoff defers ordinary triggers. A writer
+                    // fenced for headroom still gets its one attempt.
+                    && (!memory_retry_pending(&state, control.frontend_now())
+                        || (pressure_pending(&state) && needs_headroom(&state)))
                     && (due || state.pending.is_some())
                 {
                     #[cfg(all(
@@ -1530,7 +1676,7 @@ fn run(
                 if let Some(probe) = &state.owner_wait_probe {
                     let _ = probe.send(state.phase);
                 }
-                state = match next_work_delay(&state, max_age) {
+                state = match next_work_delay(&state, max_age, control.frontend_now()) {
                     Some(delay) => {
                         control
                             .changed
@@ -1549,6 +1695,7 @@ fn run(
             progress: Some(control.work_progress.clone()),
             ..Default::default()
         };
+        let mut retry_delay = RETRY_DELAY;
         let attempt = match pending {
             Some(pending) if pending.candidate.can_continue_from(&source.store) => {
                 Ok(Some((pending.candidate, pending.admission)))
@@ -1594,6 +1741,18 @@ fn run(
             state.report.planning_cache_hits += preparation_report.planning_cache_hits;
             state.report.preparation_admission_denial = preparation_report.admission_denial;
             state.report.preparation_memory_denial = preparation_report.memory_denial;
+            if attempt.is_err() && preparation_report.memory_denied() {
+                // `prepare` already released the round's frame, leases and
+                // owner charge; only the WAL/delta source is kept (#2081).
+                let now = control.frontend_now();
+                retry_delay =
+                    record_memory_denial(&mut state, preparation_report.memory_denied_bytes(), now);
+            } else if matches!(attempt, Ok(Some(_))) {
+                // A complete candidate fit in memory: a later denial starts
+                // a new backoff. The stall itself clears on completion.
+                state.memory_stall.retry_streak = 0;
+                state.memory_stall.retry_at = None;
+            }
         }
         let (mut candidate, mut admission) = match attempt {
             Ok(Some(work)) => work,
@@ -1660,9 +1819,11 @@ fn run(
                 if let Some(probe) = &probe {
                     let _ = probe.waiting.send(());
                 }
+                // A wake before a memory backoff expires returns to the idle
+                // loop, which does not start another round until then.
                 let (state, wake) = control
                     .changed
-                    .wait_timeout(state, RETRY_DELAY)
+                    .wait_timeout(state, retry_delay)
                     .unwrap_or_else(|error| error.into_inner());
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 if let Some(probe) = probe {
@@ -1909,6 +2070,8 @@ fn run(
             state.report.preparing = false;
             state.report.waiting_for_handoff = true;
             state.report.completed_checkpoints += 1;
+            clear_memory_stall(&mut state);
+            state.memory_stall.last_completed_at = Some(SystemTime::now());
             control.handoff_ready.store(true, Ordering::Release);
             control.notify_all();
         } else {
@@ -2151,7 +2314,7 @@ fn due(source: &Source, max_age: Duration) -> bool {
     })
 }
 
-fn next_work_delay(state: &State, max_age: Duration) -> Option<Duration> {
+fn next_work_delay(state: &State, max_age: Duration, now: Instant) -> Option<Duration> {
     if state.phase != Phase::Idle
         || state.suspensions != 0
         || state.sync_group_active
@@ -2159,11 +2322,25 @@ fn next_work_delay(state: &State, max_age: Duration) -> Option<Duration> {
     {
         return None;
     }
-    let debt = state.latest.as_ref()?.store.checkpoint_debt_snapshot()?;
-    if debt.read_only || debt.commit_epoch <= debt.checkpoint_commit_epoch {
-        return None;
+    // A memory backoff defers every trigger, including pending candidates,
+    // projection builds and schema settlement, until it expires. A fenced
+    // pressure writer notifies the owner, which then checks again.
+    let backoff = state
+        .memory_stall
+        .retry_at
+        .map(|at| at.saturating_duration_since(now))
+        .filter(|delay| !delay.is_zero());
+    let due = (|| {
+        let debt = state.latest.as_ref()?.store.checkpoint_debt_snapshot()?;
+        if debt.read_only || debt.commit_epoch <= debt.checkpoint_commit_epoch {
+            return None;
+        }
+        Some(max_age.saturating_sub(Duration::from_millis(debt.wal_age_millis)))
+    })();
+    match (backoff, due) {
+        (Some(backoff), due) => Some(due.map_or(backoff, |due| due.max(backoff))),
+        (None, due) => due,
     }
-    Some(max_age.saturating_sub(Duration::from_millis(debt.wal_age_millis)))
 }
 
 type PreparationResult = Result<Option<(CheckpointCandidate, Admission)>>;
@@ -2322,14 +2499,11 @@ fn continue_preparation(
         .preparing
         .as_mut()
         .expect("source owns its preparation");
-    preparing
-        .admission
-        .runtime
-        .try_resume(task.clone())
-        .map_err(|reason| {
-            report.admission_denial = Some(reason);
-            HawDBError::from(reason)
-        })?;
+    if let Err(reason) = preparing.admission.runtime.try_resume(task.clone()) {
+        report.admission_denial = Some(reason);
+        release_denied_preparation(source, report);
+        return Err(reason.into());
+    }
     let work = report.track_progress(
         CheckpointWorkContext::new(
             preparing
@@ -2352,8 +2526,21 @@ fn continue_preparation(
         }
         other => {
             preparing.admission.runtime.pause();
+            release_denied_preparation(source, report);
             other.map(|_| None)
         }
+    }
+}
+
+/// A memory-refused round releases all of its working memory before the
+/// owner defers: the paused frame, its retained-memory leases and the fixed
+/// owner charge. Retrying a frame that keeps its memory can hold the governor
+/// indefinitely and refuse foreground work (#2081). The WAL/delta and the
+/// scalar planning estimate remain, so the next round re-prepares from
+/// scratch. Other deferrals (execution slots, cancellation) keep the frame.
+fn release_denied_preparation(source: &mut Source, report: &PreparationReport) {
+    if report.memory_denied() {
+        drop(source.preparing.take());
     }
 }
 
@@ -2402,6 +2589,69 @@ fn record_operation_failure(state: &mut State, error: &HawDBError, now: Instant)
         state.operation_rearm_delay = delay.saturating_mul(2).min(OPERATION_REARM_MAX_DELAY);
     }
     state.report.operation_retry_exhausted = exhausted;
+}
+
+fn below_checkpoint_floor(governor: &RuntimeGovernor) -> bool {
+    // Capacity, not the availability-derived dynamic budget: the flag describes
+    // the configuration, which a busy host must not flip.
+    governor.snapshot().limits.memory_capacity_bytes < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+}
+
+/// Warns once per owner that its governor is below the checkpoint floor.
+/// The open is never refused: tests and small hosts use tiny budgets.
+fn warn_below_checkpoint_floor(state: &mut State) {
+    if !state.enabled || state.memory_stall.floor_warned {
+        return;
+    }
+    let Some(governor) = &state.governor else {
+        return;
+    };
+    let capacity = governor.snapshot().limits.memory_capacity_bytes;
+    if capacity < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES {
+        state.memory_stall.floor_warned = true;
+        // HawDB carries no logging facade; a dependency would touch every
+        // binding and tool lockfile. The warning goes to stderr once per
+        // owner, and `AutomaticCheckpointStall` reports it to hosts.
+        eprintln!(
+            "hawdb warning: automatic checkpoint runtime governor memory capacity {capacity} \
+             bytes is below the {CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES}-byte per-checkpoint \
+             working-memory floor; automatic checkpoints may be refused memory and stall"
+        );
+    }
+}
+
+/// Records one memory-refused preparation round and returns its retry delay.
+fn record_memory_denial(state: &mut State, bytes: Option<u64>, now: Instant) -> Duration {
+    let stall = &mut state.memory_stall;
+    stall.denials = stall.denials.saturating_add(1);
+    stall.retry_streak = stall.retry_streak.saturating_add(1);
+    if bytes.is_some() {
+        stall.last_denial_bytes = bytes;
+    }
+    let first = *stall.first_denied_at.get_or_insert(now);
+    if stall.stalled_since.is_none()
+        && (stall.denials >= MEMORY_STALL_DENIALS
+            || now.saturating_duration_since(first) >= MEMORY_STALL_AFTER)
+    {
+        stall.stalled_since = Some(SystemTime::now());
+    }
+    let delay = memory_retry_delay(stall.retry_streak);
+    stall.retry_at = Some(now + delay);
+    delay
+}
+
+/// A completed checkpoint ends the stall and its backoff.
+fn clear_memory_stall(state: &mut State) {
+    let stall = &mut state.memory_stall;
+    stall.denials = 0;
+    stall.first_denied_at = None;
+    stall.stalled_since = None;
+    stall.retry_streak = 0;
+    stall.retry_at = None;
+}
+
+fn memory_retry_pending(state: &State, now: Instant) -> bool {
+    state.memory_stall.retry_at.is_some_and(|at| at > now)
 }
 
 /// Grants an exhausted circuit exactly one more attempt. Only a writer that
@@ -2485,6 +2735,7 @@ mod tests {
     mod execution_progress;
     mod handoff_execution;
     mod idle_handoff;
+    mod memory_denial_release;
     mod memory_progress;
     mod object_reclamation;
     mod operation_retry;

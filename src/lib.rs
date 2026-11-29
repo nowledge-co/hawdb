@@ -87,6 +87,7 @@ pub use analytics::{
     PageRankOptions, PageRankProcedureOptions, PageRankScore, ProjectedGraph, ProjectionLayout,
     ProjectionMemoryAdmissionError, ProjectionMemoryBudget, ProjectionMemoryEstimate,
 };
+pub use api::AutomaticCheckpointStall;
 pub use api::SearchProjectionEpochAdvanceVerification;
 pub use api::{
     engine_system_schema_expected_version, hawdb_lightning_initial_import_advance_checkpoint,
