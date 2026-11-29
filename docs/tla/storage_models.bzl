@@ -9,6 +9,7 @@ STORAGE_MODELS = [
     "HawDBAutocommitScope",
     "HawDBAutomaticCheckpoint",
     "HawDBAutomaticHandoffWake",
+    "HawDBBlockReclamation",
     "HawDBBoundedMorselMerge",
     "HawDBBranchLifecycle",
     "HawDBColumnGroupManifest",
