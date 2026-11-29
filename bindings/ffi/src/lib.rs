@@ -33,7 +33,8 @@
 //! applied) also carry `"retryable": true`; the key is absent otherwise.
 //! A busy or admission refusal may repeat the same call; a transaction
 //! conflict must roll back and rerun the whole transaction.
-//! A `storage_permission_denied` error also carries `"reason"`
+//! A `runtime_admission_refused` error carries the refused resource's reason
+//! code as `"reason"`. A `storage_permission_denied` error also carries `"reason"`
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
 //! engine knew which file or directory was refused.
 //! A `live_overlay_limit_exceeded` error (a commit the bounded relational
@@ -184,9 +185,10 @@ struct FfiError {
     /// unchanged; see `HawDBError::is_retryable`.
     retryable: bool,
     resource_budget: Option<serde_json::Value>,
-    /// `reason` and, when known, `path` of a `storage_permission_denied`
-    /// refusal. Boxed to keep the error small.
-    storage_permission: Option<Box<StoragePermissionFields>>,
+    /// `reason` (and, when known, `path`) of an error that has one: a
+    /// `storage_permission_denied` refusal or a `runtime_admission_refused`
+    /// one. Boxed to keep the error small.
+    reason_fields: Option<Box<ReasonFields>>,
     /// The typed limit of a `live_overlay_limit_exceeded` refusal. Boxed to
     /// keep the error small.
     live_overlay_limit: Option<Box<hawdb::LiveOverlayLimitError>>,
@@ -201,7 +203,7 @@ impl FfiError {
             message: message.into(),
             retryable: false,
             resource_budget: None,
-            storage_permission: None,
+            reason_fields: None,
             live_overlay_limit: None,
         }
     }
@@ -213,7 +215,7 @@ impl FfiError {
             message: message.into(),
             retryable: false,
             resource_budget: None,
-            storage_permission: None,
+            reason_fields: None,
             live_overlay_limit: None,
         }
     }
@@ -225,7 +227,7 @@ impl FfiError {
             message: message.into(),
             retryable: false,
             resource_budget: None,
-            storage_permission: None,
+            reason_fields: None,
             live_overlay_limit: None,
         }
     }
@@ -236,7 +238,7 @@ impl FfiError {
             message: "hawdb: panic while executing statement".to_string(),
             retryable: false,
             resource_budget: None,
-            storage_permission: None,
+            reason_fields: None,
             live_overlay_limit: None,
         }
     }
@@ -259,8 +261,8 @@ impl FfiError {
                 EmbeddedQueryError::Database(inner) => resource_budget_json(inner),
                 _ => None,
             },
-            storage_permission: match error {
-                EmbeddedQueryError::Database(inner) => storage_permission_fields(inner),
+            reason_fields: match error {
+                EmbeddedQueryError::Database(inner) => reason_fields(inner),
                 _ => None,
             },
             live_overlay_limit: match error {
@@ -276,26 +278,28 @@ impl FfiError {
             message: error.to_string(),
             retryable: error.is_retryable(),
             resource_budget: resource_budget_json(error),
-            storage_permission: storage_permission_fields(error),
+            reason_fields: reason_fields(error),
             live_overlay_limit: live_overlay_limit(error),
         }
     }
 }
 
 #[derive(Debug)]
-struct StoragePermissionFields {
+struct ReasonFields {
     reason: &'static str,
     path: Option<String>,
 }
 
-fn storage_permission_fields(error: &HawDBError) -> Option<Box<StoragePermissionFields>> {
+fn reason_fields(error: &HawDBError) -> Option<Box<ReasonFields>> {
     match error {
-        HawDBError::StoragePermissionDenied { reason, path, .. } => {
-            Some(Box::new(StoragePermissionFields {
-                reason: reason.as_str(),
-                path: path.as_ref().map(|path| path.display().to_string()),
-            }))
-        }
+        HawDBError::StoragePermissionDenied { reason, path, .. } => Some(Box::new(ReasonFields {
+            reason: reason.as_str(),
+            path: path.as_ref().map(|path| path.display().to_string()),
+        })),
+        HawDBError::RuntimeAdmissionRefused(refusal) => Some(Box::new(ReasonFields {
+            reason: refusal.code,
+            path: None,
+        })),
         _ => None,
     }
 }
@@ -376,7 +380,7 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
     if let Some(budget) = error.resource_budget {
         payload["resource_budget"] = budget;
     }
-    if let Some(fields) = error.storage_permission {
+    if let Some(fields) = error.reason_fields {
         payload["reason"] = json!(fields.reason);
         if let Some(path) = fields.path {
             payload["path"] = json!(path);

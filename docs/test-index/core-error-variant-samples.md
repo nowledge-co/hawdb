@@ -25,7 +25,6 @@ Hosts compare it against the codes they classify explicitly.
 The Python binding test converts every sample and requires a mapped exception
 subclass (never the base `Error` fallback), `code == code()` (except a runtime
 admission refusal, whose `code` is the refused resource's reason), any `kind`
-equal to `code()`, and `retryable == is_retryable()` (except WAL recovery I/O,
-which Python has reported as retryable since #1318: retry the open). The
+equal to `code()`, and `retryable == is_retryable()` for every variant. The
 MoonBit native shim test checks `kind == code()` for every sample on both
 error paths.

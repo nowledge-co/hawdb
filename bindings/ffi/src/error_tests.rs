@@ -485,3 +485,18 @@ fn live_overlay_limit_exceeded_carries_its_limit() {
     let storage = delivered(FfiError::open(&HawDBError::Storage("x".into())));
     assert!(storage.get("live_overlay_limit").is_none(), "{storage}");
 }
+
+#[test]
+fn runtime_admission_refusal_carries_its_reason_code() {
+    let error = hawdb::error::every_variant_sample()
+        .into_iter()
+        .find(|error| matches!(error, HawDBError::RuntimeAdmissionRefused(_)))
+        .unwrap();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        unreachable!()
+    };
+    let delivered_error = delivered(FfiError::open(&error));
+    assert_eq!(delivered_error["kind"], "runtime_admission_refused");
+    assert_eq!(delivered_error["reason"], refusal.code, "{delivered_error}");
+    assert!(delivered_error.get("path").is_none(), "{delivered_error}");
+}
