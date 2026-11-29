@@ -72,12 +72,18 @@ impl RuntimeAdmissionRefusal {
         self
     }
 
+    /// The longest outer context kept, in bytes. Outer error text is not
+    /// bounded, so a longer context is cut at a character boundary and ends
+    /// with `…`, keeping the whole context within this many bytes.
+    pub const MAX_CONTEXT_BYTES: usize = 512;
+
     /// This refusal with its outer error context replaced by `context`. An
-    /// empty context is stored as `None`.
+    /// empty context is stored as `None`; a context longer than
+    /// [`Self::MAX_CONTEXT_BYTES`] is truncated.
     #[must_use]
     pub fn with_context(mut self, context: impl Into<Arc<str>>) -> Self {
         let context = context.into();
-        self.context = (!context.is_empty()).then_some(context);
+        self.context = (!context.is_empty()).then(|| bounded_context(context));
         self
     }
 
@@ -94,6 +100,19 @@ impl RuntimeAdmissionRefusal {
         };
         self.with_context(context)
     }
+}
+
+fn bounded_context(context: Arc<str>) -> Arc<str> {
+    const ELLIPSIS: &str = "…";
+    let max = RuntimeAdmissionRefusal::MAX_CONTEXT_BYTES;
+    if context.len() <= max {
+        return context;
+    }
+    let mut end = max - ELLIPSIS.len();
+    while !context.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ELLIPSIS}", &context[..end]).into()
 }
 
 impl Display for RuntimeAdmissionRefusal {

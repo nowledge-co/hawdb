@@ -1457,6 +1457,25 @@ mod runtime_admission_tests {
     use super::*;
     use crate::time::Duration;
 
+    #[test]
+    fn long_outer_context_is_bounded_at_a_char_boundary() {
+        let max = RuntimeAdmissionRefusal::MAX_CONTEXT_BYTES;
+        let base = RuntimeAdmissionRefusal::new("memory_saturated", 2, 1, true);
+        // Multi-byte characters straddle the limit.
+        let long = "é".repeat(max);
+        let bounded = base.clone().with_context(long.as_str());
+        let context = bounded.context.as_deref().unwrap();
+        assert!(context.len() <= max, "{}", context.len());
+        assert!(context.ends_with('…'));
+        assert!(long.starts_with(context.trim_end_matches('…')));
+        // A context within the limit is kept unchanged.
+        let exact = "a".repeat(max);
+        assert_eq!(
+            base.with_context(exact.as_str()).context.as_deref(),
+            Some(exact.as_str())
+        );
+    }
+
     /// An error whose `Display` is `"<context>: <cause>"`.
     #[derive(Debug)]
     struct Wrapper<E>(&'static str, E);
