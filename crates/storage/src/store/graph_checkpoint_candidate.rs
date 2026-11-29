@@ -41,6 +41,10 @@ mod unchanged_relational_related_tests;
 mod resume_tests;
 
 #[cfg(test)]
+#[path = "graph_checkpoint_candidate/discard_crash_tests.rs"]
+mod discard_crash_tests;
+
+#[cfg(test)]
 #[path = "graph_checkpoint_candidate/verbatim_tests.rs"]
 mod verbatim_tests;
 
@@ -110,7 +114,9 @@ pub struct CheckpointDebtSnapshot {
 /// The next checkpoint captures every row key changed since its base: the
 /// recovery delta sealed by the previous drain (the commits made while it was
 /// prepared) plus the live overlay. Its capture is admitted against the same
-/// row envelope, so the row pairs charge both.
+/// row envelope, so the row pairs charge both, and so does live admission: a
+/// commit is admitted only while the delta and the overlay fit one capture
+/// together (#2065).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelationalLiveOverlayDebt {
@@ -130,18 +136,15 @@ pub struct RelationalLiveOverlayDebt {
 }
 
 impl RelationalLiveOverlayDebt {
-    /// Every `(retained, limit)` pair checked by live-view admission.
+    /// Every `(retained, limit)` pair checked by live-view admission. Row
+    /// admission charges the recovery delta with the live overlay (#2065),
+    /// so these are the [`Self::pairs`] the next checkpoint must fold.
     pub fn admission_pairs(&self) -> [(u64, Option<u64>); 4] {
-        [
-            (self.row_entries, self.max_row_entries),
-            (self.row_resident_bytes, self.max_row_resident_bytes),
-            (self.index_entries, self.max_index_entries),
-            (self.index_encoded_bytes, self.max_index_encoded_bytes),
-        ]
+        self.pairs()
     }
 
-    /// Every `(debt, limit)` pair the next checkpoint must fold: live-view
-    /// admission plus, for rows, the base-relative recovery delta that the
+    /// Every `(debt, limit)` pair the next checkpoint must fold: the live
+    /// overlays plus, for rows, the base-relative recovery delta that the
     /// same checkpoint capture admits against the row envelope.
     pub fn pairs(&self) -> [(u64, Option<u64>); 4] {
         [
@@ -230,7 +233,19 @@ impl std::fmt::Debug for CheckpointCandidate {
     }
 }
 
+/// Checkpoint selections that would have lowered the known-durable epoch
+/// (#2066). Always zero unless the invariant is broken; debug builds panic.
+static KNOWN_DURABLE_EPOCH_REGRESSIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl GraphStore {
+    /// Process-wide count of checkpoint selections that lowered the
+    /// known-durable epoch (#2066); nonzero means a durability-reporting bug.
+    #[doc(hidden)]
+    pub fn known_durable_epoch_regressions() -> u64 {
+        KNOWN_DURABLE_EPOCH_REGRESSIONS.load(AtomicOrdering::Relaxed)
+    }
+
     /// Provisional reservation estimate for the current whole-candidate builder.
     /// This is not a complete bound for source/candidate/retained allocations.
     /// It is deliberately not clipped to available host memory; explicit
@@ -406,6 +421,22 @@ impl GraphStore {
     }
 
     fn inherit_live_checkpoint_ownership(&mut self, source: &mut Self) {
+        // Selection must never lower the known-durable epoch: a lower value
+        // makes durable source publications refuse commits that are already
+        // on disk (#2066).
+        if let (Some(next), Some(current)) = (&self.durable, &source.durable) {
+            let (next_epoch, current_epoch) = (
+                next.known_durable_commit_epoch(),
+                current.known_durable_commit_epoch(),
+            );
+            if next_epoch < current_epoch {
+                KNOWN_DURABLE_EPOCH_REGRESSIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                debug_assert!(
+                    false,
+                    "checkpoint selection lowered the known-durable epoch from {current_epoch} to {next_epoch}"
+                );
+            }
+        }
         self.checkpoint_capture_started = source.checkpoint_capture_started;
         self.version_index = source.version_index.clone();
         self.version_snapshot_pins = source.version_snapshot_pins.clone();
@@ -1363,6 +1394,12 @@ impl CheckpointCandidate {
         let durable = store.durable.as_mut().expect("candidate is durable");
         durable.next_lsn = expected_lsn;
         durable.wal_commit_epoch = store.commit_epoch;
+        // `output` is the candidate's active WAL (`durable.wal_path`), the one
+        // its manifest names and recovery replays after selection, and every
+        // replayed suffix record is now synced: those commits are durable in
+        // the candidate's own generation. Without this the adopted runtime
+        // reports only the checkpoint epoch as durable (#2066).
+        durable.advance_known_durable_commit_epoch(store.commit_epoch);
         durable.wal_bytes = bytes;
         self.captured_wal_bytes = original.wal_bytes;
         self.captured_next_lsn = expected_lsn;

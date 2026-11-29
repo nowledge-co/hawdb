@@ -378,6 +378,11 @@ impl ConcurrentDatabase {
         self.inner.commits.lock()?.automatic_checkpoint_report()
     }
 
+    /// [`super::Database::automatic_checkpoint_stall`] through the shared handle.
+    pub fn automatic_checkpoint_stall(&self) -> Result<Option<super::AutomaticCheckpointStall>> {
+        self.inner.commits.lock()?.automatic_checkpoint_stall()
+    }
+
     /// Pins the last completed publication while a writer or group sync is active.
     pub fn begin_read_transaction(&self) -> Result<DatabaseReadTransaction> {
         let view = self.inner.commits.read_view()?;

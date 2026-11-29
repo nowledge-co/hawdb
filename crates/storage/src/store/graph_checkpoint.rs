@@ -1205,6 +1205,7 @@ impl GraphStore {
                 generation,
                 commit_epoch,
                 row_publication_config,
+                work,
             )?;
             let max_materialized_overflow_bytes =
                 usize::try_from(overflow_publication_config.max_new_extent_bytes.get())
