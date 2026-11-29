@@ -821,7 +821,7 @@ impl GraphStore {
     /// of its own), then Foreground maintenance with `owner_memory_bytes` up
     /// front is admitted. Call it on an owned snapshot, holding no lock and
     /// no automatic checkpoint suspension: both admissions may wait under
-    /// `task`'s policy, and `on_wake` runs whenever a queued wait wakes.
+    /// `task`'s policy.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn admit_explicit_checkpoint(
@@ -832,7 +832,6 @@ impl GraphStore {
         planning_admission: bool,
         task: &RuntimeTaskContext,
         wait: hawdb_core::RuntimeAdmissionWait,
-        on_wake: &mut dyn FnMut() -> bool,
     ) -> Result<crate::background::ExplicitCheckpointAdmission> {
         let ceiling = if planning_admission {
             let planning = crate::background::admit_explicit_maintenance(
@@ -842,7 +841,6 @@ impl GraphStore {
                 false,
                 task,
                 wait,
-                on_wake,
             )?;
             self.estimate_explicit_checkpoint_memory(&crate::background::explicit_work_task(
                 &planning,
@@ -857,7 +855,6 @@ impl GraphStore {
             blocking,
             task,
             wait,
-            on_wake,
         )?;
         Ok(crate::background::ExplicitCheckpointAdmission::new(
             owner, ceiling,
@@ -942,6 +939,7 @@ impl GraphStore {
             return Ok(None);
         };
         let wait = crate::background::explicit_maintenance_wait(task);
+        // A storage-level caller owns the invariant: hold no runtime guard or suspension while this waits (#2070).
         *own = Some(self.admit_explicit_checkpoint(
             &governor,
             owner_memory_bytes,
@@ -949,7 +947,6 @@ impl GraphStore {
             true,
             task,
             wait,
-            &mut || true,
         )?);
         Ok(own.as_mut())
     }

@@ -413,6 +413,11 @@ impl ConcurrentDatabase {
     /// automatic owner is suspended (#2070); writers may commit meanwhile, so
     /// the source is captured once admitted and the admitted ceiling raised
     /// if it grew, without a second admission.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
         task.checkpoint()?;
         let _checkpoint_serial = self
@@ -441,6 +446,11 @@ impl ConcurrentDatabase {
     /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
     /// admission wait, cancellation and deadline, admitted and ordered
     /// exactly like [`Self::checkpoint_context`].
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn settle_pending_schema_checkpoints_context(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -472,14 +482,14 @@ impl ConcurrentDatabase {
         // coordinator: a waiting caller neither blocks the writer whose
         // permit it may wait for nor keeps background checkpoints suspended.
         let (snapshot, governor) = {
-            let mut database = self.inner.commits.lock()?;
+            let database = self.inner.commits.lock()?;
             database.ensure_writable()?;
-            database.adopt_ready_automatic_checkpoint()?;
             (
                 database.explicit_checkpoint_plan_source()?,
                 database.explicit_maintenance_governor(),
             )
         };
+        // Invariant (#2070): no runtime guard, commits lock or suspension is held while queued.
         let mut explicit = match governor {
             Some(governor) => super::database_maintenance::ExplicitCheckpointWork::Admitted(
                 super::database_maintenance::ExplicitAdmissionRef::Owned(Box::new(
@@ -490,12 +500,6 @@ impl ConcurrentDatabase {
                         hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
                         false,
                         true,
-                        || {
-                            self.inner
-                                .commits
-                                .lock()?
-                                .adopt_ready_automatic_checkpoint()
-                        },
                     )?,
                 )),
             ),

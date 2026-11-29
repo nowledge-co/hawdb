@@ -255,7 +255,6 @@ fn foreground_incremental_owner(governor: &RuntimeGovernor) -> RuntimeMaintenanc
             false,
             RuntimeTaskContext::default(),
             RuntimeAdmissionWait::Refuse,
-            &mut || true,
         )
         .unwrap()
 }
@@ -377,7 +376,6 @@ fn explicit_maintenance_refuses_at_once_or_waits_for_its_deadline() {
             false,
             RuntimeTaskContext::default(),
             wait,
-            &mut || true,
         )
     };
     match admit(RuntimeAdmissionWait::Refuse).unwrap_err() {
@@ -430,7 +428,6 @@ fn raising_the_working_ceiling_rebinds_without_a_new_admission() {
             false,
             RuntimeTaskContext::default(),
             RuntimeAdmissionWait::Refuse,
-            &mut || true,
         )
         .unwrap();
     let admissions = governor.snapshot().admissions;
@@ -455,34 +452,4 @@ fn raising_the_working_ceiling_rebinds_without_a_new_admission() {
     drop(lease);
     drop(work);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
-}
-
-#[test]
-fn a_queued_admission_runs_its_wake_hook_without_leaving_the_queue() {
-    let governor = governor(GIB);
-    let held = governor.try_admit(TYPED_READ).unwrap();
-    let mut wakes = 0;
-    let started = Instant::now();
-    let error = governor
-        .admit_waiting_with(
-            RuntimeWorkRequest::foreground_query(MIB, 0),
-            &RuntimeTaskContext::default(),
-            // The deadline wakes the parked waiter once; the hook then ends it.
-            Some(started + Duration::from_millis(100)),
-            &mut || {
-                wakes += 1;
-                false
-            },
-        )
-        .unwrap_err();
-    assert_eq!(wakes, 1);
-    assert!(matches!(
-        error,
-        RuntimeAdmissionWaitError::Refused {
-            waited: Some(_),
-            ..
-        }
-    ));
-    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
-    drop(held);
 }

@@ -1228,22 +1228,6 @@ impl RuntimeGovernor {
         context: &RuntimeTaskContext,
         wait_until: Option<Instant>,
     ) -> Result<RuntimePermit, RuntimeAdmissionWaitError> {
-        self.admit_waiting_with(request, context, wait_until, &mut || true)
-    }
-
-    /// [`Self::admit_waiting`] that calls `on_wake` each time the queued
-    /// caller wakes before its next attempt, without leaving the queue. A
-    /// caller uses it for its own housekeeping while it waits (#2070: a
-    /// checkpoint frontend adopts a ready automatic handoff). Returning `false` ends
-    /// the wait with the last retryable refusal. `on_wake` must not wait for
-    /// an admission of this governor.
-    pub fn admit_waiting_with(
-        &self,
-        request: RuntimeWorkRequest,
-        context: &RuntimeTaskContext,
-        wait_until: Option<Instant>,
-        on_wake: &mut dyn FnMut() -> bool,
-    ) -> Result<RuntimePermit, RuntimeAdmissionWaitError> {
         let waker = Waker::from(Arc::new(ThreadUnparker(std::thread::current())));
         let mut task = std::task::Context::from_waker(&waker);
         let mut waiter = self.admission_waiter_ranked(
@@ -1318,13 +1302,6 @@ impl RuntimeGovernor {
                 }
             }
             waiter.observed_generation = waiter.signal.generation.load(Ordering::Acquire);
-            if !on_wake() {
-                let waited = finish(waited);
-                return Err(RuntimeAdmissionWaitError::Refused {
-                    error: refusal,
-                    waited,
-                });
-            }
         }
     }
 

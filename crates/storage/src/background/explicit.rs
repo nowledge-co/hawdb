@@ -55,7 +55,6 @@ pub fn admit_explicit_maintenance(
     blocking: bool,
     task: &RuntimeTaskContext,
     wait: RuntimeAdmissionWait,
-    on_wake: &mut dyn FnMut() -> bool,
 ) -> hawdb_core::Result<RuntimeMaintenanceWork> {
     let priority = RuntimeWorkPriority::Foreground.lowered_by(task.admission_priority());
     governor
@@ -67,7 +66,6 @@ pub fn admit_explicit_maintenance(
             blocking,
             task.clone(),
             wait,
-            on_wake,
         )
         .map_err(HawDBError::from)
 }

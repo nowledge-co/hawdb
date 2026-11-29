@@ -216,13 +216,17 @@ impl Database {
     /// Ordering (#2070): the call plans on a snapshot and waits for its
     /// admission first, holding no lock and without suspending the automatic
     /// checkpoint owner, so a long or unbounded wait never keeps background
-    /// checkpoints suspended; a ready automatic handoff is adopted while it
-    /// waits. Once admitted it suspends the owner and captures the real
+    /// checkpoints suspended. Once admitted it suspends the owner and captures the real
     /// source. If writes during the wait grew that source, the admitted
     /// working ceiling is raised to its new estimate without a second
     /// admission: every allocation is still admitted against the governor,
     /// and only a charge refused at run time returns
     /// [`HawDBError::ResourceBudgetExceeded`].
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn checkpoint_context(&mut self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
         task.checkpoint()?;
         self.checkpoint_internal(None, CheckpointAdmission::Admit(task))
@@ -267,6 +271,11 @@ impl Database {
     /// admission wait, cancellation and deadline, admitted exactly like
     /// [`Self::checkpoint_context`], including its ordering: the admission
     /// wait happens before the automatic owner is suspended.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn settle_pending_schema_checkpoints_context(
         &mut self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -425,6 +434,11 @@ impl Database {
     /// [`Self::checkpoint_context`]: admission first, without suspending the
     /// automatic owner, then suspension, capture and a ceiling raise if the
     /// source grew. A refusal is the typed `RuntimeAdmissionRefused`.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn compact_relational_row_pages_context(
         &mut self,
         config: crate::store::RelationalRowPageCompactionConfig,
@@ -472,6 +486,11 @@ impl Database {
     /// [`Self::compact_relational_overflow`] under the caller's admission
     /// wait, cancellation and deadline, admitted and ordered like
     /// [`Self::compact_relational_row_pages_context`].
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn compact_relational_overflow_context(
         &mut self,
         config: crate::store::RelationalOverflowCompactionConfig,
@@ -748,6 +767,11 @@ impl Database {
     /// including its ordering: the admission wait happens before the
     /// automatic owner is suspended, and the ceiling is raised if the source
     /// grew meanwhile.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn backup_to_context(
         &mut self,
         destination: impl AsRef<Path>,
@@ -778,9 +802,7 @@ impl Database {
     /// unbounded admission wait never keeps background checkpoints
     /// suspended. The wait holds no runtime guard, so the automatic owner
     /// can still adopt its own handoff and retire, refunding the memory a
-    /// waiter may queue behind; a ready handoff is also adopted before and
-    /// whenever the queued wait wakes, as a prompt path. `None` without a
-    /// governor.
+    /// waiter may queue behind. `None` without a governor.
     fn admit_explicit_before_suspension(
         &mut self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -790,10 +812,9 @@ impl Database {
         let Some(governor) = self.explicit_maintenance_governor() else {
             return Ok(None);
         };
-        self.runtime.adopt_ready_handoff()?;
         let snapshot = self.explicit_checkpoint_plan_source()?;
         let owner_memory_bytes = owner_memory_bytes(&snapshot)?;
-        let runtime = &mut self.runtime;
+        // Invariant (#2070): no runtime guard, store lock or suspension is held while queued.
         admit_explicit_checkpoint(
             &snapshot,
             &governor,
@@ -801,15 +822,8 @@ impl Database {
             owner_memory_bytes,
             blocking,
             true,
-            || runtime.adopt_ready_handoff(),
         )
         .map(Some)
-    }
-
-    /// Adopts a ready automatic checkpoint handoff without suspending the
-    /// owner (#2070).
-    pub(crate) fn adopt_ready_automatic_checkpoint(&mut self) -> Result<()> {
-        self.runtime.adopt_ready_handoff()
     }
 
     /// Records an explicit run's working ceilings and the peak of its
@@ -2428,10 +2442,11 @@ impl Database {
     }
 }
 
-/// Plans on `snapshot` and admits an explicit checkpoint owner (#2070),
-/// adopting a ready automatic handoff first and whenever a queued admission
-/// wakes (`adopt`). The caller holds no lock and no automatic checkpoint
-/// suspension.
+/// Plans on `snapshot` and admits an explicit checkpoint owner (#2070).
+/// The caller holds no runtime guard, no store lock and no automatic
+/// checkpoint suspension while this waits: the owner must stay able to adopt
+/// its own handoff and retire, refunding memory a waiter may queue behind
+/// (pinned by `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
 pub(crate) fn admit_explicit_checkpoint(
     snapshot: &GraphStore,
     governor: &hawdb_qos::RuntimeGovernor,
@@ -2439,27 +2454,14 @@ pub(crate) fn admit_explicit_checkpoint(
     owner_memory_bytes: u64,
     blocking: bool,
     planning_admission: bool,
-    mut adopt: impl FnMut() -> Result<()>,
 ) -> Result<hawdb_storage::background::ExplicitCheckpointAdmission> {
     let wait = hawdb_storage::background::explicit_maintenance_wait(task);
-    let mut adopt_error = None;
-    let admission = snapshot.admit_explicit_checkpoint(
+    snapshot.admit_explicit_checkpoint(
         governor,
         owner_memory_bytes,
         blocking,
         planning_admission,
         task,
         wait,
-        &mut || match adopt() {
-            Ok(()) => true,
-            Err(error) => {
-                adopt_error = Some(error);
-                false
-            }
-        },
-    );
-    match adopt_error {
-        Some(error) => Err(error),
-        None => admission,
-    }
+    )
 }

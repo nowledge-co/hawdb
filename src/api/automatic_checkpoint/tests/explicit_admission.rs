@@ -563,3 +563,64 @@ fn unbounded_checkpoint_queued_behind_handoff_memory_completes() {
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(governor.snapshot().queued_admission_waiters, 0);
 }
+
+// Times out (writer starves, 20 s) if `checkpoint_serialized` holds the commits lock while queued (#2070).
+#[test]
+fn queued_concurrent_checkpoint_lets_writers_commit() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let db = Arc::new(db.into_concurrent());
+    let held = hold_cpu(&governor);
+    let (checkpointed_tx, checkpointed_rx) = std::sync::mpsc::channel();
+    let checkpoint = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let unbounded = RuntimeTaskContext::default()
+                .with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+            checkpointed_tx
+                .send(db.checkpoint_context(&unbounded))
+                .unwrap();
+        })
+    };
+    let started = Instant::now();
+    while governor.snapshot().queued_admission_waiters == 0 {
+        assert!(started.elapsed() < PROMPT, "checkpoint never queued");
+        std::thread::yield_now();
+    }
+    // A writer commits through the same handle while the checkpoint waits.
+    const COMMITS: usize = 32;
+    let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+    let writer = {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || {
+            for id in 0..COMMITS {
+                db.query(&format!("CREATE (:Memory {{id: {}}})", 20_000 + id))
+                    .unwrap();
+                committed_tx.send(id).unwrap();
+            }
+        })
+    };
+    for _ in 0..COMMITS {
+        committed_rx
+            .recv_timeout(PROMPT)
+            .expect("a writer must commit while an explicit checkpoint is queued");
+    }
+    writer.join().unwrap();
+    // The checkpoint was still queued for the whole run of commits.
+    assert_eq!(governor.snapshot().queued_admission_waiters, 1);
+    assert!(checkpointed_rx.try_recv().is_err());
+    drop(held);
+    checkpointed_rx
+        .recv_timeout(PROMPT)
+        .expect("the queued checkpoint completes once capacity frees")
+        .unwrap();
+    checkpoint.join().unwrap();
+    assert_idle(&governor);
+    let rows = db
+        .query("MATCH (n:Memory) WHERE n.id >= 20000 RETURN count(n) AS c")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["c"], crate::Value::Int(COMMITS as i64));
+}

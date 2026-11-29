@@ -693,11 +693,15 @@ impl EmbeddedStoreHandle {
     ///
     /// The call admits exactly once (#2070), before the automatic owner is
     /// suspended: a long or unbounded wait never keeps background
-    /// checkpoints suspended, and a ready automatic handoff is adopted while
-    /// it waits. Once admitted it suspends the owner and captures the real
+    /// checkpoints suspended. Once admitted it suspends the owner and captures the real
     /// source; if that source grew during the wait, the admitted working
     /// ceiling is raised without a second admission. Only an allocation
     /// refused at run time returns `ResourceBudgetExceeded`.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn checkpoint_context(&self, task_context: &RuntimeTaskContext) -> Result<()> {
         task_context.checkpoint()?;
         // Admit first (#2070): plan on a snapshot and wait for admission with
@@ -745,6 +749,11 @@ impl EmbeddedStoreHandle {
     /// before the automatic owner is suspended, so an owner attempt may
     /// settle the pending checkpoint meanwhile; it is checked again once
     /// admitted.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
     pub fn settle_pending_schema_checkpoints_context(
         &self,
         task_context: &RuntimeTaskContext,
@@ -808,9 +817,8 @@ impl EmbeddedStoreHandle {
             )
         };
         // Exactly one governor admission: the scalar planning scan runs
-        // before it without a permit of its own. No guard is held while
-        // queued, so the owner can adopt its handoff and retire; a ready
-        // handoff is also adopted here when the wait wakes.
+        // before it without a permit of its own.
+        // Invariant (#2070): no store guard, runtime guard or suspension is held while queued.
         crate::api::admit_explicit_checkpoint(
             &plan_source,
             &governor,
@@ -819,12 +827,6 @@ impl EmbeddedStoreHandle {
             // The typed maintenance permit this replaces was blocking.
             true,
             false,
-            || {
-                self.write_store()?
-                    .graph_mut()
-                    .database_mut()
-                    .adopt_ready_automatic_checkpoint()
-            },
         )
     }
 

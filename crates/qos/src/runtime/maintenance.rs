@@ -152,8 +152,6 @@ impl RuntimeGovernor {
     /// `blocking` also takes one of the governor's blocking-task slots, for
     /// callers whose maintenance permits were blocking before #2070.
     /// Callers must not hold locks a permit holder needs while waiting.
-    /// `on_wake` runs each time a queued caller wakes; see
-    /// [`Self::admit_waiting_with`].
     #[allow(clippy::too_many_arguments)]
     pub fn admit_incremental_maintenance_waiting(
         &self,
@@ -164,7 +162,6 @@ impl RuntimeGovernor {
         blocking: bool,
         parent: RuntimeTaskContext,
         wait: RuntimeAdmissionWait,
-        on_wake: &mut dyn FnMut() -> bool,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
         let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
             .with_cpu_slots(1)
@@ -184,11 +181,9 @@ impl RuntimeGovernor {
                 permit
             }
             RuntimeAdmissionWait::Until(deadline) => {
-                self.admit_waiting_with(request, &parent, Some(deadline), on_wake)?
+                self.admit_waiting(request, &parent, Some(deadline))?
             }
-            RuntimeAdmissionWait::Unbounded => {
-                self.admit_waiting_with(request, &parent, None, on_wake)?
-            }
+            RuntimeAdmissionWait::Unbounded => self.admit_waiting(request, &parent, None)?,
         };
         Ok(self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent))
     }
