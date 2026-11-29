@@ -119,6 +119,7 @@ pub enum ObjectKind {
     DurableManifest = 5,
     CheckpointBlock = 6,
     CheckpointBlockTable = 7,
+    CheckpointBlockManifest = 8,
 }
 
 impl ObjectKind {
@@ -130,7 +131,8 @@ impl ObjectKind {
             | Self::CheckpointArtifact
             | Self::DurableManifest
             | Self::CheckpointBlock
-            | Self::CheckpointBlockTable => 1,
+            | Self::CheckpointBlockTable
+            | Self::CheckpointBlockManifest => 1,
         }
     }
 
@@ -143,6 +145,7 @@ impl ObjectKind {
             Self::DurableManifest => "durable-manifest",
             Self::CheckpointBlock => "checkpoint-block",
             Self::CheckpointBlockTable => "checkpoint-block-table",
+            Self::CheckpointBlockManifest => "checkpoint-block-manifest",
         }
     }
 }
@@ -523,9 +526,10 @@ impl ImmutableObjectStore {
             | ObjectKind::CheckpointArtifact
             | ObjectKind::CheckpointBlock
             | ObjectKind::CheckpointBlockTable => self.max_streamed_object_bytes,
-            ObjectKind::SealedWal | ObjectKind::SealedRoot | ObjectKind::DurableManifest => {
-                self.max_object_bytes
-            }
+            ObjectKind::SealedWal
+            | ObjectKind::SealedRoot
+            | ObjectKind::DurableManifest
+            | ObjectKind::CheckpointBlockManifest => self.max_object_bytes,
         }
     }
 
@@ -582,6 +586,7 @@ impl ImmutableObjectStore {
             ObjectKind::DurableManifest,
             ObjectKind::CheckpointBlock,
             ObjectKind::CheckpointBlockTable,
+            ObjectKind::CheckpointBlockManifest,
         ]
         .into_iter()
         .map(|kind| (kind.directory(), Some(kind)))
@@ -1023,6 +1028,7 @@ impl ImmutableObjectStore {
                 ObjectKind::DurableManifest,
                 ObjectKind::CheckpointBlock,
                 ObjectKind::CheckpointBlockTable,
+                ObjectKind::CheckpointBlockManifest,
             ]
             .into_iter()
             .map(|kind| (kind.directory(), Some(kind)))

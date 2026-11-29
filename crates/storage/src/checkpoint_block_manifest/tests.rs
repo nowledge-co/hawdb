@@ -1,0 +1,335 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use crate::checkpoint_block::{CheckpointBlockKind, BLOCK_FORMAT_VERSION};
+use crate::checkpoint_block_table::{CheckpointBlockEntry, CheckpointBlockTable};
+use crate::immutable_object::{ImmutableObjectStore, PublishOutcome};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn digest(byte: u8) -> Sha256Digest {
+    Sha256Digest::from_bytes([byte; SHA256_BYTES])
+}
+
+fn table_entries(entry_count: u64) -> ObjectReference {
+    ObjectReference {
+        kind: ObjectKind::CheckpointBlockTable,
+        format_version: BLOCK_TABLE_FORMAT_VERSION,
+        byte_length: EMPTY_TABLE_BYTES + entry_count * BLOCK_TABLE_ENTRY_BYTES as u64,
+        sha256: digest(7),
+    }
+}
+
+fn table_entry(part: u32, byte: u8, namespace: Option<u8>) -> CheckpointBlockEntry {
+    CheckpointBlockEntry {
+        kind: CheckpointBlockKind::CanonicalNodes,
+        bucket_start: 0,
+        bucket_end: 7,
+        part,
+        record_count: 1,
+        block: ObjectReference {
+            kind: ObjectKind::CheckpointBlock,
+            format_version: BLOCK_FORMAT_VERSION,
+            byte_length: 128,
+            sha256: digest(byte),
+        },
+        spill_namespace: namespace.map(digest),
+    }
+}
+
+fn fixture_table() -> CheckpointBlockTable {
+    CheckpointBlockTable::new(vec![
+        table_entry(0, 10, Some(1)),
+        table_entry(1, 11, Some(2)),
+        table_entry(2, 12, Some(1)),
+    ])
+    .unwrap()
+}
+
+fn test_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("hawdb-checkpoint-block-manifest-{label}-{nanos}"))
+}
+
+fn cleanup(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn roundtrips_empty_and_non_empty_manifests() {
+    let empty = CheckpointBlockManifest::new(7, 9, table_entries(0), vec![]).unwrap();
+    assert_eq!(empty.block_count(), 0);
+    let encoded = encode(&empty).unwrap();
+    assert_eq!(decode(&encoded).unwrap(), empty);
+    let reference = empty.object_reference().unwrap();
+    assert_eq!(reference.kind, ObjectKind::CheckpointBlockManifest);
+    assert_eq!(reference.format_version, BLOCK_MANIFEST_FORMAT_VERSION);
+    assert_eq!(reference.byte_length, encoded.len() as u64);
+
+    let manifest =
+        CheckpointBlockManifest::new(11, 13, table_entries(3), vec![digest(1), digest(5)]).unwrap();
+    assert_eq!(manifest.generation(), 11);
+    assert_eq!(manifest.source_commit_epoch(), 13);
+    assert_eq!(manifest.table(), table_entries(3));
+    assert_eq!(manifest.block_count(), 3);
+    assert_eq!(manifest.spill_namespaces(), &[digest(1), digest(5)]);
+    let encoded = encode(&manifest).unwrap();
+    assert_eq!(
+        encoded.len(),
+        BLOCK_MANIFEST_HEADER_BYTES
+            + 2 * BLOCK_MANIFEST_NAMESPACE_BYTES
+            + BLOCK_MANIFEST_DIGEST_BYTES
+    );
+    assert_eq!(decode(&encoded).unwrap(), manifest);
+}
+
+#[test]
+fn rejects_invalid_table_bindings() {
+    let mut table = table_entries(1);
+    table.kind = ObjectKind::CheckpointBlock;
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table, vec![]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest table is not a block table"
+        ))
+    ));
+
+    let mut table = table_entries(1);
+    table.format_version = BLOCK_TABLE_FORMAT_VERSION + 1;
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table, vec![]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest table format version is unsupported"
+        ))
+    ));
+
+    for length in [EMPTY_TABLE_BYTES - 1, MAX_CHECKPOINT_BLOCK_TABLE_BYTES + 1] {
+        let mut table = table_entries(1);
+        table.byte_length = length;
+        assert!(matches!(
+            CheckpointBlockManifest::new(1, 1, table, vec![]),
+            Err(CheckpointBlockManifestError::Corrupt(
+                "checkpoint block manifest table length is outside the table bounds"
+            ))
+        ));
+    }
+
+    let mut table = table_entries(1);
+    table.byte_length += 1;
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table, vec![]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest table length is not entry aligned"
+        ))
+    ));
+}
+
+#[test]
+fn rejects_invalid_spill_namespaces() {
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table_entries(1), vec![digest(0)]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest has an empty spill namespace"
+        ))
+    ));
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table_entries(2), vec![digest(5), digest(1)]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest spill namespaces are not strictly increasing"
+        ))
+    ));
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table_entries(2), vec![digest(1), digest(1)]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest spill namespaces are not strictly increasing"
+        ))
+    ));
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table_entries(0), vec![digest(1)]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest names more spill namespaces than blocks"
+        ))
+    ));
+}
+
+#[test]
+fn rejects_too_many_spill_namespaces() {
+    let count = MAX_CHECKPOINT_BLOCK_MANIFEST_NAMESPACES + 1;
+    let namespaces = (0..count)
+        .map(|index| {
+            let mut bytes = [0u8; SHA256_BYTES];
+            bytes[SHA256_BYTES - 8..].copy_from_slice(&(index as u64).to_le_bytes());
+            Sha256Digest::from_bytes(bytes)
+        })
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table_entries(count as u64), namespaces),
+        Err(CheckpointBlockManifestError::TooManySpillNamespaces { .. })
+    ));
+}
+
+#[test]
+fn rejects_corrupt_encodings() {
+    let manifest = CheckpointBlockManifest::new(3, 4, table_entries(2), vec![digest(1)]).unwrap();
+    let encoded = encode(&manifest).unwrap();
+
+    let mut damaged = encoded.clone();
+    damaged[0] ^= 1;
+    assert!(decode(&damaged).is_err());
+
+    let mut damaged = encoded.clone();
+    damaged[8..10].copy_from_slice(&(BLOCK_MANIFEST_FORMAT_VERSION + 1).to_le_bytes());
+    assert!(matches!(
+        decode(&damaged),
+        Err(CheckpointBlockManifestError::UnsupportedVersion { .. })
+    ));
+
+    let mut damaged = encoded.clone();
+    damaged[10] = 1;
+    assert!(decode(&damaged).is_err());
+
+    let mut damaged = encoded.clone();
+    damaged[34] = ObjectKind::CheckpointBlock as u8;
+    assert!(decode(&damaged).is_err());
+
+    let mut damaged = encoded.clone();
+    damaged[35] = 1;
+    assert!(decode(&damaged).is_err());
+
+    let mut damaged = encoded.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    assert!(decode(&damaged).is_err());
+
+    assert!(decode(&encoded[..encoded.len() - 1]).is_err());
+    assert!(decode(&[encoded.as_slice(), b"x"].concat()).is_err());
+
+    let mut damaged = encoded.clone();
+    damaged[12..16].copy_from_slice(&2u32.to_le_bytes());
+    assert!(decode(&damaged).is_err());
+}
+
+#[test]
+fn publishes_and_reuses_the_manifest_object() {
+    let root = test_root("store");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let manifest =
+        CheckpointBlockManifest::new(5, 6, table_entries(4), vec![digest(2), digest(3)]).unwrap();
+    let reference = manifest.object_reference().unwrap();
+    let encoded = encode(&manifest).unwrap();
+
+    assert_eq!(
+        store.publish(reference, &encoded).unwrap(),
+        PublishOutcome::Published
+    );
+    assert_eq!(decode(&store.read(reference).unwrap()).unwrap(), manifest);
+    assert_eq!(
+        store.publish(reference, &encoded).unwrap(),
+        PublishOutcome::Reused
+    );
+    store.verify_stored(reference).unwrap();
+
+    cleanup(&root);
+}
+
+#[test]
+fn rejects_an_empty_table_digest() {
+    let mut table = table_entries(0);
+    table.sha256 = Sha256Digest::from_bytes([0; SHA256_BYTES]);
+    assert!(matches!(
+        CheckpointBlockManifest::new(1, 1, table, vec![]),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest table digest is empty"
+        ))
+    ));
+
+    let valid = CheckpointBlockManifest::new(1, 1, table_entries(0), vec![]).unwrap();
+    let mut encoded = encode(&valid).unwrap();
+    encoded[44..76].fill(0);
+    let content_len = encoded.len() - BLOCK_MANIFEST_DIGEST_BYTES;
+    let mut hasher = IntegrityHasher::new();
+    hasher.update(&encoded[..content_len]);
+    let resealed = hasher.finish().sha256;
+    encoded[content_len..].copy_from_slice(resealed.as_bytes());
+    assert!(matches!(
+        decode(&encoded),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest table digest is empty"
+        ))
+    ));
+}
+
+#[test]
+fn derives_and_verifies_the_table_spill_closure() {
+    let table = fixture_table();
+    let manifest = CheckpointBlockManifest::from_table(7, 9, &table).unwrap();
+    assert_eq!(manifest.table(), table.object_reference().unwrap());
+    assert_eq!(manifest.block_count(), table.entries().len() as u64);
+    assert_eq!(manifest.spill_namespaces(), &[digest(1), digest(2)]);
+    manifest.verify_table(&table).unwrap();
+
+    let encoded = encode(&manifest).unwrap();
+    let decoded = decode(&encoded).unwrap();
+    assert_eq!(decoded, manifest);
+    decoded.verify_table(&table).unwrap();
+
+    let empty = CheckpointBlockTable::new(vec![]).unwrap();
+    let empty_manifest = CheckpointBlockManifest::from_table(1, 1, &empty).unwrap();
+    assert!(empty_manifest.spill_namespaces().is_empty());
+    empty_manifest.verify_table(&empty).unwrap();
+}
+
+#[test]
+fn rejects_manifests_that_disagree_with_the_table() {
+    let table = fixture_table();
+    let table_reference = table.object_reference().unwrap();
+
+    let missing = CheckpointBlockManifest::new(1, 1, table_reference, vec![]).unwrap();
+    assert!(matches!(
+        missing.verify_table(&table),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest spill namespaces do not match the bound table"
+        ))
+    ));
+
+    let extra =
+        CheckpointBlockManifest::new(1, 1, table_reference, vec![digest(1), digest(2), digest(3)])
+            .unwrap();
+    assert!(matches!(
+        extra.verify_table(&table),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest spill namespaces do not match the bound table"
+        ))
+    ));
+
+    let mismatched = CheckpointBlockManifest::new(1, 1, table_reference, vec![digest(9)]).unwrap();
+    assert!(matches!(
+        mismatched.verify_table(&table),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest spill namespaces do not match the bound table"
+        ))
+    ));
+
+    let wrong_table = CheckpointBlockManifest::new(1, 1, table_entries(0), vec![]).unwrap();
+    assert!(matches!(
+        wrong_table.verify_table(&table),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block manifest table identity does not match the supplied table"
+        ))
+    ));
+}

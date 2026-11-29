@@ -52,6 +52,8 @@ pub mod checkpoint;
 #[doc(hidden)]
 pub mod checkpoint_block;
 #[doc(hidden)]
+pub mod checkpoint_block_manifest;
+#[doc(hidden)]
 pub mod checkpoint_block_payload;
 #[doc(hidden)]
 pub mod checkpoint_block_plan;
