@@ -5,6 +5,12 @@
 
 use super::*;
 
+/// Keeps the automatic checkpoint owner from starting an attempt while held.
+#[derive(Debug)]
+pub(crate) struct AutomaticCheckpointQuiescence {
+    _suspension: Option<super::automatic_checkpoint::Suspension>,
+}
+
 impl Database {
     pub fn automatic_checkpoint_report(&self) -> Result<Option<AutomaticCheckpointReport>> {
         let Some(mut report) = self.runtime.automatic_checkpoint_report()? else {
@@ -33,6 +39,76 @@ impl Database {
     /// and provide their own admission boundary for caller-triggered work.
     pub fn checkpoint(&mut self) -> Result<()> {
         self.checkpoint_internal(None)
+    }
+
+    /// Publishes a pending relational schema checkpoint now, at a time the
+    /// caller chooses, and returns whether a checkpoint ran.
+    ///
+    /// DDL that changes only empty tables (`CREATE TABLE`, a schema
+    /// registry, ...) leaves its schema checkpoint pending: the durable WAL
+    /// holds it and the next ordinary checkpoint publishes it (#1942). The
+    /// row live view cannot serve rows of a table whose schema is not
+    /// checkpointed, so if it is still pending, the first commit that writes
+    /// a row to such a table runs it synchronously. On a writable durable
+    /// database with background maintenance, the automatic checkpoint owner
+    /// settles it soon after it appears (after open, DDL or adoption of a
+    /// published generation). Without an owner (background maintenance
+    /// disabled or unavailable, wasm, read-only or in-memory handles) that
+    /// first row-writing commit pays the checkpoint: typically a few
+    /// milliseconds on a small store and tens of milliseconds and roughly a
+    /// hundred fsyncs on a larger one (#2063). Embedders call this during
+    /// their open flow to keep that cost off the request path.
+    ///
+    /// Returns `Ok(false)` without doing anything when no schema checkpoint
+    /// is pending, on any handle. Otherwise it runs one [`Self::checkpoint`]
+    /// and returns `Ok(true)` once the pending schema checkpoint is
+    /// published. Errors are those of [`Self::checkpoint`]: a read-only
+    /// handle with a pending schema checkpoint (one replayed at open) returns
+    /// its read-only error; a resource or budget refusal
+    /// is returned typed, publishes nothing, leaves the checkpoint pending
+    /// and does not poison the handle. A checkpoint that succeeds but leaves
+    /// the schema checkpoint pending is a storage integrity error.
+    pub fn settle_pending_schema_checkpoints(&mut self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_internal(None)
+    }
+
+    pub(crate) fn settle_pending_schema_checkpoints_internal(
+        &mut self,
+        shadow_admission: Option<crate::store::ColumnarShadowAdmission>,
+    ) -> Result<bool> {
+        if !self.relational_row_schema_checkpoint_required()? {
+            return Ok(false);
+        }
+        self.checkpoint_internal(shadow_admission)?;
+        self.ensure_schema_checkpoint_settled()?;
+        Ok(true)
+    }
+
+    /// Suspends the automatic checkpoint owner for an admitted maintenance
+    /// caller and waits until it is idle, so its own admission does not
+    /// compete with an owner attempt already in flight. A selected
+    /// generation is adopted first. `None` when there is no owner.
+    pub(crate) fn suspend_automatic_checkpoint_for_maintenance(
+        &mut self,
+    ) -> Result<AutomaticCheckpointQuiescence> {
+        self.ensure_writable()?;
+        Ok(AutomaticCheckpointQuiescence {
+            _suspension: self.runtime.suspend_automatic_checkpoint()?,
+        })
+    }
+
+    /// A checkpoint that succeeded must have published the pending schema
+    /// checkpoint; anything else is a storage integrity failure.
+    pub(crate) fn ensure_schema_checkpoint_settled(&self) -> Result<()> {
+        if !self.relational_row_schema_checkpoint_required()? {
+            return Ok(());
+        }
+        let result = Err(HawDBError::StorageIntegrity(
+            "canonical relational row schema checkpoint remained required after an explicit checkpoint"
+                .into(),
+        ));
+        self.runtime.get()?.store.poison_on_storage_error(&result);
+        result
     }
 
     pub fn append_transaction(&mut self, transaction: AppendTransaction) -> Result<u64> {
@@ -340,7 +416,7 @@ impl Database {
         result
     }
 
-    pub(super) fn relational_row_schema_checkpoint_required(&self) -> Result<bool> {
+    pub(crate) fn relational_row_schema_checkpoint_required(&self) -> Result<bool> {
         Ok({
             self.runtime
                 .get()?

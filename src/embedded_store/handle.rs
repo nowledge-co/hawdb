@@ -697,6 +697,62 @@ impl EmbeddedStoreHandle {
             ))
     }
 
+    /// Publishes a pending relational schema checkpoint through the admitted
+    /// embedded maintenance path and returns whether a checkpoint ran.
+    ///
+    /// See [`crate::Database::settle_pending_schema_checkpoints`]: without
+    /// it, and without a background maintenance owner that settles it first,
+    /// the first commit writing a row to a table changed by empty-table DDL
+    /// runs this checkpoint synchronously. Hosts call this from their open
+    /// flow to keep that cost off the request path. When nothing is pending
+    /// it returns `Ok(false)` without taking maintenance admission.
+    pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_context(&RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission policy, cancellation and deadline, admitted exactly like
+    /// [`Self::checkpoint_context`].
+    pub fn settle_pending_schema_checkpoints_context(
+        &self,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<bool> {
+        task_context.checkpoint()?;
+        if !self
+            .read_store()?
+            .graph
+            .database()
+            .relational_row_schema_checkpoint_required()?
+        {
+            return Ok(false);
+        }
+        // An owner attempt already settling it holds background admission;
+        // wait for it instead of competing with it, and keep the owner from
+        // starting another until this call has published (#2063).
+        let (_quiescence, shadow_admission_bytes) = {
+            let mut store = self.write_store()?;
+            let database = store.graph_mut().database_mut();
+            let quiescence = database.suspend_automatic_checkpoint_for_maintenance()?;
+            if !database.relational_row_schema_checkpoint_required()? {
+                return Ok(false);
+            }
+            (quiescence, database.columnar_shadow_admission_bytes()?)
+        };
+        let _permit = self.admit_typed_maintenance_context(
+            RuntimeWorkPriority::Foreground,
+            usize::try_from(shadow_admission_bytes).unwrap_or(usize::MAX),
+            1,
+            task_context,
+        )?;
+        task_context.checkpoint()?;
+        self.write_store()?
+            .graph_mut()
+            .database_mut()
+            .settle_pending_schema_checkpoints_internal(Some(
+                crate::store::ColumnarShadowAdmission::pre_admitted(shadow_admission_bytes),
+            ))
+    }
+
     /// Declared property descriptors with their tables, types, states and
     /// defaults, as reported by [`crate::Database::property_schemas`].
     ///

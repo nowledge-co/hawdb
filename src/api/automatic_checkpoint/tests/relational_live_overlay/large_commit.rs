@@ -506,6 +506,12 @@ fn a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_
         "CREATE TABLE wide (id BIGINT PRIMARY KEY, {columns})"
     ))
     .unwrap();
+    // Publish the new table's schema now, as an embedder's open flow does,
+    // so no owner checkpoint settles it later inside the measured window
+    // (#2063). Under load an owner settle there could leave the explicit
+    // checkpoint below capturing just over the 64 MiB limit: tracked as
+    // #2065; remove this call when that is fixed.
+    db.settle_pending_schema_checkpoints().unwrap();
     let lines = fill_order_lines(&mut db);
     let epoch = db.commit_epoch().unwrap();
     let checkpoints = completed(&db);
@@ -767,6 +773,9 @@ fn concurrent_writer_and_reader_progress_around_a_pre_drained_commit() {
     create_order_line(&mut db);
     db.query_sql("CREATE TABLE ticks (id BIGINT PRIMARY KEY, payload TEXT)")
         .unwrap();
+    // Nothing may be due when the pause is installed: settle the new
+    // table's schema before the owner does it on its own (#2063).
+    db.settle_pending_schema_checkpoints().unwrap();
     let lines = fill_order_lines(&mut db);
     let before = completed(&db);
     let pause = RequestedDrainPause::install(&db);

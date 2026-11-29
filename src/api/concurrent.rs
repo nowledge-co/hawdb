@@ -399,6 +399,42 @@ impl ConcurrentDatabase {
             .checkpoint_serial
             .lock()
             .map_err(|_| checkpoint_coordinator_poisoned_error())?;
+        self.checkpoint_serialized()
+    }
+
+    /// Publishes a pending relational schema checkpoint now and returns
+    /// whether a checkpoint ran; see
+    /// [`Database::settle_pending_schema_checkpoints`].
+    ///
+    /// Returns `Ok(false)` when nothing is pending. Otherwise it runs one
+    /// [`Self::checkpoint`] (serialized with manual checkpoints, captured and
+    /// prepared outside the writer coordinator) and returns `Ok(true)`. A
+    /// writer that commits further DDL while this checkpoint runs can leave a
+    /// new schema checkpoint pending; that is not an error. If no writer
+    /// committed and the checkpoint stays pending, it is a storage integrity
+    /// error.
+    pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        let _checkpoint_serial = self
+            .inner
+            .checkpoint_serial
+            .lock()
+            .map_err(|_| checkpoint_coordinator_poisoned_error())?;
+        let pending_epoch = {
+            let database = self.inner.commits.lock()?;
+            if !database.relational_row_schema_checkpoint_required()? {
+                return Ok(false);
+            }
+            database.runtime.get()?.store.commit_epoch()
+        };
+        self.checkpoint_serialized()?;
+        let database = self.inner.commits.lock()?;
+        if database.runtime.get()?.store.commit_epoch() == pending_epoch {
+            database.ensure_schema_checkpoint_settled()?;
+        }
+        Ok(true)
+    }
+
+    fn checkpoint_serialized(&self) -> Result<()> {
         let source = self.inner.commits.lock()?.checkpoint_source()?;
         let prepared = source.prepare()?;
         let Some(prepared) = prepared else {

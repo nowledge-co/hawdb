@@ -47,6 +47,19 @@ fn resident() -> DatabaseConfig {
     )
 }
 
+/// Resident rows without the automatic checkpoint owner, which otherwise
+/// settles a pending empty-table schema checkpoint soon after its DDL
+/// (#2063). Tests of the synchronous deferral itself disable it.
+fn resident_without_owner() -> DatabaseConfig {
+    let config = resident();
+    DatabaseConfig {
+        runtime_capabilities: config
+            .runtime_capabilities
+            .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+        ..config
+    }
+}
+
 /// Resident rows that also publish persistent index generations, which an
 /// out-of-core reopen with authoritative indexes requires.
 fn resident_shadow() -> DatabaseConfig {
@@ -179,11 +192,12 @@ fn can_wait(db: &Database) -> bool {
 
 /// DDL that only rewrites empty tables commits without a checkpoint until a
 /// row is written to such a table; DDL that rewrites existing rows still
-/// checkpoints in its commit (#1942).
+/// checkpoints in its commit (#1942). Without an automatic owner to settle
+/// it first, that first row-writing commit runs it synchronously (#2063).
 #[test]
 fn empty_table_ddl_waits_and_indexing_existing_rows_checkpoints() {
     let path = unique_test_dir("row_budget_empty_ddl_waits");
-    let mut db = Database::open_with_config(&path, resident()).unwrap();
+    let mut db = Database::open_with_config(&path, resident_without_owner()).unwrap();
     load(&mut db, "t0", ROWS);
     db.checkpoint().unwrap();
     let checkpoint = checkpoint_epoch(&db);
@@ -245,7 +259,7 @@ fn empty_table_ddl_waits_and_indexing_existing_rows_checkpoints() {
     );
     drop(db);
 
-    let mut db = Database::open_with_config(&path, resident()).unwrap();
+    let mut db = Database::open_with_config(&path, resident_without_owner()).unwrap();
     assert!(!required(&db));
     assert_eq!(
         int(&mut db, "SELECT count(*) FROM t1 WHERE body = 'one'"),

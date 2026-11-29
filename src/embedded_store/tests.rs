@@ -8076,6 +8076,7 @@ mod object_reclamation_tests;
 mod qualified_search_epoch_tests;
 mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;
+mod schema_checkpoint_settle_tests;
 mod schema_maintenance_tests;
 mod search_catch_up_probe_tests;
 mod search_cleanup_ceiling_tests;
