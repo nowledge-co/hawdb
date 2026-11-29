@@ -211,6 +211,10 @@ mod app_read_snapshot_tests;
 #[cfg(test)]
 mod candidate_facade_tests;
 #[cfg(test)]
+mod checkpoint_stall_measure;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+mod checkpoint_stall_tests;
+#[cfg(test)]
 mod exact_candidate_tests;
 #[cfg(test)]
 mod out_of_core_working_memory_tests;

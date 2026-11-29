@@ -109,7 +109,7 @@ mod read;
 
 mod artifact_jobs;
 mod automatic_checkpoint;
-pub use automatic_checkpoint::AutomaticCheckpointReport;
+pub use automatic_checkpoint::{AutomaticCheckpointReport, AutomaticCheckpointStall};
 mod branch_lifecycle;
 mod canonical_snapshot;
 mod concurrent;

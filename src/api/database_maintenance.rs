@@ -25,6 +25,29 @@ impl Database {
         Ok(Some(report))
     }
 
+    /// Memory-stall state of the automatic checkpoint owner, or `None` when
+    /// this handle has no automatic owner (#2081). Read-only; takes no
+    /// runtime admission.
+    pub fn automatic_checkpoint_stall(&self) -> Result<Option<AutomaticCheckpointStall>> {
+        self.runtime.automatic_checkpoint_stall()
+    }
+
+    /// Keeps the automatic owner from starting an attempt until dropped.
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(crate) fn suspend_automatic_checkpoint_for_test(
+        &mut self,
+    ) -> Result<Option<impl std::fmt::Debug + use<>>> {
+        self.runtime.suspend_automatic_checkpoint()
+    }
+
+    /// Freezes the automatic owner's backoff clock at `now`.
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(crate) fn set_automatic_checkpoint_time_for_test(&self, now: std::time::Instant) {
+        self.runtime
+            .checkpoint_control_for_test()
+            .set_frontend_time(now);
+    }
+
     /// Completes a caller-triggered checkpoint of a writable persistent database.
     ///
     /// This synchronous call does not require automatic checkpoint pressure or

@@ -105,6 +105,28 @@ impl BranchRuntimeBinding {
     pub(super) fn metadata_revision(&self) -> u64 {
         self.metadata_revision
     }
+
+    /// The durable manifest the branch head on disk publishes: head, then
+    /// its sealed root, then that root's manifest object. Branch-root stores
+    /// have no local `manifest.hawdb`; this is their published state (#2081).
+    pub(super) fn published_manifest(&self) -> Result<DurableManifest> {
+        let head = branch_head::read_branch_head(&self.head_path)
+            .map_err(HawDBError::from_storage_error)?;
+        let objects = ImmutableObjectStore::open(&self.immutable_store_root)
+            .map_err(HawDBError::from_storage_error)?;
+        let root = SealedRoot::decode(
+            &objects
+                .read(head.sealed_root)
+                .map_err(HawDBError::from_storage_error)?,
+        )
+        .map_err(HawDBError::from_storage_error)?;
+        let bytes = objects
+            .read(root.durable_manifest)
+            .map_err(HawDBError::from_storage_error)?;
+        DurableManifest::decode(
+            std::str::from_utf8(&bytes).map_err(HawDBError::from_storage_error)?,
+        )
+    }
 }
 
 /// A prepared immutable-root handoff. The successor WAL exists and is durable,
@@ -455,6 +477,34 @@ impl GraphStore {
         {
             durable.retry_object_reclamation(owner);
         }
+    }
+
+    /// Runs the automatic immutable-object pass (#1736/#1743) now, for an
+    /// owner that just discarded an unpublished checkpoint candidate (#2081).
+    /// The candidate's root registration must already be dropped. The pass
+    /// marks every live root under the catalog metadata lock and removes only
+    /// unmarked objects, so content another head, reader, candidate or handoff
+    /// still references is kept; an active branch owner without a root
+    /// registry defers the whole pass.
+    ///
+    /// It never waits for a lock: the catalog metadata lock and every branch
+    /// directory lease are only try-acquired (the in-process lease registry
+    /// is a short, I/O-free critical section). A busy lock defers the pass as
+    /// retryable object debt, which a later discard, publication or
+    /// checkpoint request retries. Failures are recorded, never returned.
+    /// Returns how long the pass held the catalog metadata lock, if it ran.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_checkpoint_objects(&self) -> Option<std::time::Duration> {
+        if self.ensure_usable().is_err() {
+            return None;
+        }
+        let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
+        else {
+            return None;
+        };
+        durable
+            .reclaim_unreachable_objects_now(owner)
+            .map(std::time::Duration::from_micros)
     }
 
     #[doc(hidden)]
@@ -4611,6 +4661,186 @@ pub(super) mod tests {
                 .table_schema("messages")
                 .is_none());
         }
+    }
+
+    /// Branch-root stores publish through their head's sealed root and keep
+    /// no local manifest; discarding the published generation is refused
+    /// there too (#2081).
+    #[test]
+    fn branch_root_discard_refuses_the_published_generation() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        let durable = main.store().durable.as_ref().unwrap();
+        assert!(!durable.root_path.join(MANIFEST_FILE).exists());
+        let published = durable
+            .branch_runtime
+            .as_ref()
+            .unwrap()
+            .published_manifest()
+            .unwrap();
+        let generation = published.checkpoint_generation.unwrap();
+        let checkpoint = durable
+            .root_path
+            .join(crate::artifact_files::checkpoint_generation_file(
+                generation,
+            ));
+        assert!(checkpoint.exists());
+        let error = durable
+            .discard_prepared_checkpoint(generation, &durable.root_path.join("absent-staging"))
+            .unwrap_err();
+        assert!(
+            matches!(error, HawDBError::StorageIntegrity(_)),
+            "{error:?}"
+        );
+        assert!(checkpoint.exists());
+        let nodes = main.store().node_count_for_label(None);
+        drop(main);
+        let main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(main.store().node_count_for_label(None), nodes);
+    }
+
+    fn sealed_roots(fixture: &BranchFixture) -> std::collections::BTreeSet<String> {
+        fs::read_dir(fixture.objects.join("objects/sealed-root"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// The single sealed root added since `before`, and its object closure.
+    fn new_root_closure(
+        fixture: &BranchFixture,
+        before: &std::collections::BTreeSet<String>,
+    ) -> (String, Vec<ObjectReference>) {
+        let after = sealed_roots(fixture);
+        let added: Vec<_> = after.difference(before).cloned().collect();
+        assert_eq!(added.len(), 1, "{added:?}");
+        let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
+        let bytes = fs::read(fixture.objects.join("objects/sealed-root").join(&added[0])).unwrap();
+        let root = SealedRoot::decode(&bytes).unwrap();
+        let mut closure = vec![root.durable_manifest];
+        closure.extend(root.checkpoint_references.iter().copied());
+        closure.extend(root.sealed_wals.iter().map(|wal| wal.object));
+        for reference in &closure {
+            objects.verify_stored(*reference).unwrap();
+        }
+        (added[0].clone(), closure)
+    }
+
+    fn prepare(branch: &AdmittedBranchStore) -> crate::store::CheckpointCandidate {
+        branch
+            .store()
+            .checkpoint_source()
+            .prepare_checkpoint_candidate(branch.catalog())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A discard's object pass (#2081) marks every registered in-progress
+    /// root: candidate B, prepared on another admitted branch, keeps its
+    /// whole closure while candidate A's discard sweeps, and B then
+    /// publishes and reopens normally.
+    #[test]
+    fn discard_sweep_keeps_another_branch_candidate_in_progress() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        fixture.fork(&main, branch_id(2), "child");
+        let mut child = fixture.admit(branch_id(2), DurabilityPolicy::SyncOnEveryWrite);
+        write_row(&mut child, "child-before");
+        let roots = sealed_roots(&fixture);
+        let mut b = prepare(&child);
+        let (b_root, b_closure) = new_root_closure(&fixture, &roots);
+        write_row(&mut child, "child-during");
+        write_row(&mut main, "main-discarded");
+        let roots = sealed_roots(&fixture);
+        let a = prepare(&main);
+        let (a_root, _) = new_root_closure(&fixture, &roots);
+        drop(a);
+        let held = main.store().reclaim_discarded_checkpoint_objects();
+        assert!(held.is_some(), "the pass ran under the metadata lock");
+        let remaining = sealed_roots(&fixture);
+        assert!(
+            !remaining.contains(&a_root),
+            "A's unpublished root was swept"
+        );
+        assert!(remaining.contains(&b_root));
+        let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
+        for reference in &b_closure {
+            objects
+                .verify_stored(*reference)
+                .unwrap_or_else(|error| panic!("B lost {reference:?}: {error}"));
+        }
+        {
+            let (store, catalog) = child.store_and_catalog_mut();
+            b.catch_up(store).unwrap();
+            b.finish_catch_up().unwrap();
+            *catalog = store
+                .publish_checkpoint_candidate(&mut b, None, &Default::default())
+                .unwrap();
+        }
+        drop(b);
+        let rows = child.store().relational_state().row_count("messages");
+        drop(child);
+        let child = fixture.admit(branch_id(2), DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(child.store().relational_state().row_count("messages"), rows);
+        assert_eq!(rows, 3);
+        assert_eq!(main.store().relational_state().row_count("messages"), 2);
+    }
+
+    /// An active branch owner without a root registry cannot describe its
+    /// in-progress roots, so a discard's pass defers entirely (retryable
+    /// debt) and sweeps only once that owner is gone.
+    #[test]
+    fn discard_sweep_defers_for_an_unregistered_active_owner() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        fixture.fork(&main, branch_id(2), "child");
+        // A lease on the child branch directory with no root registry.
+        let unregistered =
+            DatabaseDirectoryLease::acquire(fixture.head_path(branch_id(2)).parent().unwrap())
+                .unwrap();
+        write_row(&mut main, "main-discarded");
+        let roots = sealed_roots(&fixture);
+        let a = prepare(&main);
+        let (a_root, _) = new_root_closure(&fixture, &roots);
+        drop(a);
+        assert!(main
+            .store()
+            .reclaim_discarded_checkpoint_objects()
+            .is_none());
+        assert!(sealed_roots(&fixture).contains(&a_root));
+        let durable = main.store().durable.as_ref().unwrap();
+        assert!(durable.generation_reclamation_debt().objects.retry_required);
+        drop(unregistered);
+        assert!(main
+            .store()
+            .reclaim_discarded_checkpoint_objects()
+            .is_some());
+        assert!(!sealed_roots(&fixture).contains(&a_root));
+        assert!(
+            !main
+                .store()
+                .durable
+                .as_ref()
+                .unwrap()
+                .generation_reclamation_debt()
+                .objects
+                .retry_required
+        );
     }
 
     fn write_checkpoint_candidate_schema(branch: &mut AdmittedBranchStore) {

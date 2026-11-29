@@ -253,15 +253,15 @@ fn permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint() {
         assert_eq!(report.planning_scans, 1);
         assert_eq!(report.planning_cache_hits, attempt);
         assert_eq!(store.checkpoint_source_identity(), original);
-        assert_eq!(
-            source.preparing.as_ref().unwrap().frame.source_identity(),
-            original.unwrap()
-        );
+        // The refused round released its frame and all working memory;
+        // the source (WAL/delta) and scalar estimate remain (#2081).
+        assert!(source.preparing.is_none());
+        assert!(source.planned_memory.is_some());
         let paused = resources.snapshot();
         assert_eq!(paused.active_cpu_slots, 0);
         assert_eq!(paused.active_background_tasks, 0);
         assert_eq!(paused.active_background_io_slots, 0);
-        assert!(paused.admitted_memory_bytes <= 64 * 1024);
+        assert_eq!(paused.admitted_memory_bytes, 0);
     }
     drop(source);
     assert_eq!(resources.snapshot().admitted_memory_bytes, 0);
