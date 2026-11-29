@@ -1233,9 +1233,8 @@ impl RuntimeGovernor {
 
     /// [`Self::admit_waiting`] that calls `on_wake` each time the queued
     /// caller wakes before its next attempt, without leaving the queue. A
-    /// caller uses it to release what only it can release while it waits
-    /// (#2070: a checkpoint frontend adopts a ready automatic handoff, whose
-    /// retained memory a permit holder cannot free). Returning `false` ends
+    /// caller uses it for its own housekeeping while it waits (#2070: a
+    /// checkpoint frontend adopts a ready automatic handoff). Returning `false` ends
     /// the wait with the last retryable refusal. `on_wake` must not wait for
     /// an admission of this governor.
     pub fn admit_waiting_with(

@@ -63,3 +63,15 @@ follows manifest publication, so it is metered and never refused. Cypher
 `CHECKPOINT` inside an admitted handle query charges its memory to the
 query's permit with its I/O unmetered, admits nothing beyond the query's own
 planning and execution admissions, and cannot wait for itself on one CPU.
+
+`unbounded_checkpoint_queued_behind_handoff_memory_completes` is the
+end-to-end case: the owner is paused at publication holding its 64 KiB owner
+charge, the governor is shrunk so capacity and budget are that charge plus
+32 KiB (no room for the 64 KiB planning admission even under the progress
+floor), an Unbounded `checkpoint_context` queues behind it holding no
+suspension, and once the owner resumes, reaches Handoff, adopts it and
+retires, the queued checkpoint completes within 20 s. Holding the frontend's
+runtime read guard while queued makes it time out (verified); disabling the
+frontend's own handoff adoption does not, because the owner adopts an
+unattended handoff itself.
+

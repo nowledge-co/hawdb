@@ -808,9 +808,9 @@ impl EmbeddedStoreHandle {
             )
         };
         // Exactly one governor admission: the scalar planning scan runs
-        // before it without a permit of its own. While queued, a ready
-        // automatic handoff is adopted: only this frontend releases its
-        // retained memory.
+        // before it without a permit of its own. No guard is held while
+        // queued, so the owner can adopt its handoff and retire; a ready
+        // handoff is also adopted here when the wait wakes.
         crate::api::admit_explicit_checkpoint(
             &plan_source,
             &governor,

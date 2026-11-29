@@ -464,7 +464,9 @@ impl BranchRuntimeCell {
     }
 
     /// Adopts a ready automatic checkpoint handoff without suspending the
-    /// owner (#2070). Its retained memory is released only by this adoption.
+    /// owner (#2070). The owner also adopts an unattended handoff itself
+    /// whenever no runtime guard is held; its owner charge is refunded when
+    /// it then retires.
     pub(super) fn adopt_ready_handoff(&mut self) -> Result<()> {
         if self.publication.has_pending_handoff() {
             drop(self.get_mut()?);

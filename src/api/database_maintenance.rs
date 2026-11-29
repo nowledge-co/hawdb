@@ -776,9 +776,11 @@ impl Database {
     /// Plans on a snapshot and admits explicit maintenance (#2070) with no
     /// lock and no automatic checkpoint suspension held, so a long or
     /// unbounded admission wait never keeps background checkpoints
-    /// suspended. A ready automatic handoff is adopted before and whenever
-    /// the queued wait wakes: its retained memory is only released by this
-    /// frontend, which is the thread waiting. `None` without a governor.
+    /// suspended. The wait holds no runtime guard, so the automatic owner
+    /// can still adopt its own handoff and retire, refunding the memory a
+    /// waiter may queue behind; a ready handoff is also adopted before and
+    /// whenever the queued wait wakes, as a prompt path. `None` without a
+    /// governor.
     fn admit_explicit_before_suspension(
         &mut self,
         task: &hawdb_core::RuntimeTaskContext,

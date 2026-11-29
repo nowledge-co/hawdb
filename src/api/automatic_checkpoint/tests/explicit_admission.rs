@@ -477,3 +477,89 @@ fn the_post_publication_adopt_step_is_metered() {
     drop(db);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+/// A pinned host whose capacity and dynamic budget are both `bytes`.
+fn tight_resources(bytes: u64) -> RuntimeResourceSnapshot {
+    // Capacity and budget are a quarter of the limit and of availability.
+    RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(4 * bytes), Some(4 * bytes), None, None, None),
+    )
+}
+
+// Times out (20 s) if the queued frontend holds its runtime guard, which blocks the owner's unattended handoff adoption (#2070).
+#[test]
+fn unbounded_checkpoint_queued_behind_handoff_memory_completes() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(
+        &fixture.0,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_millis(20),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    let governor = pinned_governor(4, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let control = db.runtime.checkpoint_control_for_test();
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    for id in 0..64 {
+        db.query(&format!(
+            "CREATE (:Memory {{id: {id}, body: '{}'}})",
+            "b".repeat(256)
+        ))
+        .unwrap();
+    }
+    // Pause the owner at publication, holding its execution and owner charge.
+    let (paused, observed) = std::sync::mpsc::channel();
+    let (resume, continuation) = std::sync::mpsc::channel();
+    control.lock().unwrap().publication_probe = Some(Arc::new(OwnerPauseProbe {
+        paused,
+        resume: Mutex::new(continuation),
+    }));
+    drop(suspension);
+    observed.recv_timeout(PROMPT).unwrap();
+    let owner_charge = governor.snapshot().admitted_memory_bytes;
+    assert!(owner_charge > 0);
+    // Tight memory: the owner charge retained through Handoff leaves no room
+    // for the 64 KiB explicit planning admission, even under the progress
+    // floor, until the handoff is adopted and the owner retires.
+    let capacity = owner_charge + 32 * KIB;
+    assert!(governor.update_resources(tight_resources(capacity)));
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    let rejections = governor.snapshot().retryable_admission_rejections;
+
+    let (done, finished) = std::sync::mpsc::channel();
+    let frontend = std::thread::spawn(move || {
+        let unbounded = RuntimeTaskContext::default()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+        let result = db.checkpoint_context(&unbounded);
+        done.send(result).unwrap();
+        db
+    });
+    let started = Instant::now();
+    while governor.snapshot().queued_admission_waiters == 0
+        || governor.snapshot().retryable_admission_rejections == rejections
+    {
+        assert!(
+            started.elapsed() < PROMPT,
+            "explicit checkpoint never queued"
+        );
+        std::thread::yield_now();
+    }
+    // Queued behind the owner's memory, holding no suspension.
+    assert_eq!(control.lock().unwrap().suspensions, 0);
+    resume.send(()).unwrap();
+    // The waiting frontend holds no runtime guard, so the handoff is adopted
+    // and the owner retires, refunding the memory the waiter queued behind.
+    finished
+        .recv_timeout(PROMPT)
+        .expect("an unbounded explicit checkpoint must not hang behind handoff memory")
+        .unwrap();
+    let db = frontend.join().unwrap();
+    let report = db.automatic_checkpoint_report().unwrap().unwrap();
+    assert!(report.completed_checkpoints >= 1, "{report:?}");
+    assert!(!report.waiting_for_handoff, "{report:?}");
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
