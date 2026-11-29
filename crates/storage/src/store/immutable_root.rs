@@ -105,6 +105,28 @@ impl BranchRuntimeBinding {
     pub(super) fn metadata_revision(&self) -> u64 {
         self.metadata_revision
     }
+
+    /// The durable manifest the branch head on disk publishes: head, then
+    /// its sealed root, then that root's manifest object. Branch-root stores
+    /// have no local `manifest.hawdb`; this is their published state (#2081).
+    pub(super) fn published_manifest(&self) -> Result<DurableManifest> {
+        let head = branch_head::read_branch_head(&self.head_path)
+            .map_err(HawDBError::from_storage_error)?;
+        let objects = ImmutableObjectStore::open(&self.immutable_store_root)
+            .map_err(HawDBError::from_storage_error)?;
+        let root = SealedRoot::decode(
+            &objects
+                .read(head.sealed_root)
+                .map_err(HawDBError::from_storage_error)?,
+        )
+        .map_err(HawDBError::from_storage_error)?;
+        let bytes = objects
+            .read(root.durable_manifest)
+            .map_err(HawDBError::from_storage_error)?;
+        DurableManifest::decode(
+            std::str::from_utf8(&bytes).map_err(HawDBError::from_storage_error)?,
+        )
+    }
 }
 
 /// A prepared immutable-root handoff. The successor WAL exists and is durable,
@@ -454,6 +476,24 @@ impl GraphStore {
         if let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
         {
             durable.retry_object_reclamation(owner);
+        }
+    }
+
+    /// Runs the automatic immutable-object pass (#1736/#1743) now, for an
+    /// owner that just discarded an unpublished checkpoint candidate (#2081).
+    /// The candidate's root registration must already be dropped. The pass
+    /// marks every live root under the catalog metadata lock and removes only
+    /// unmarked objects, so content another head, reader or handoff still
+    /// references is kept. A busy catalog or an unregistered active owner
+    /// defers it as retryable debt; failures are recorded, never returned.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_checkpoint_objects(&self) {
+        if self.ensure_usable().is_err() {
+            return;
+        }
+        if let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
+        {
+            durable.reclaim_unreachable_objects_now(owner);
         }
     }
 
@@ -4611,6 +4651,47 @@ pub(super) mod tests {
                 .table_schema("messages")
                 .is_none());
         }
+    }
+
+    /// Branch-root stores publish through their head's sealed root and keep
+    /// no local manifest; discarding the published generation is refused
+    /// there too (#2081).
+    #[test]
+    fn branch_root_discard_refuses_the_published_generation() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        let durable = main.store().durable.as_ref().unwrap();
+        assert!(!durable.root_path.join(MANIFEST_FILE).exists());
+        let published = durable
+            .branch_runtime
+            .as_ref()
+            .unwrap()
+            .published_manifest()
+            .unwrap();
+        let generation = published.checkpoint_generation.unwrap();
+        let checkpoint = durable
+            .root_path
+            .join(crate::artifact_files::checkpoint_generation_file(
+                generation,
+            ));
+        assert!(checkpoint.exists());
+        let error = durable
+            .discard_prepared_checkpoint(generation, &durable.root_path.join("absent-staging"))
+            .unwrap_err();
+        assert!(
+            matches!(error, HawDBError::StorageIntegrity(_)),
+            "{error:?}"
+        );
+        assert!(checkpoint.exists());
+        let nodes = main.store().node_count_for_label(None);
+        drop(main);
+        let main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(main.store().node_count_for_label(None), nodes);
     }
 
     fn write_checkpoint_candidate_schema(branch: &mut AdmittedBranchStore) {

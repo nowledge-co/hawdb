@@ -1,6 +1,6 @@
 # Memory-refused checkpoint owner releases its memory and reports a stall (#2081)
 
-Owner: `api::automatic_checkpoint::tests::memory_denial_release`; `api::automatic_checkpoint::tests::resume`; `api::automatic_checkpoint::tests::execution_progress`; `api::automatic_checkpoint::tests::manual::ordinary_manual_completes_while_automatic_memory_admission_is_denied`; `api::automatic_checkpoint::tests::manual::concurrent_manual_completes_while_automatic_memory_admission_is_denied`; `store::graph_checkpoint_candidate::discard_crash_tests`; `embedded_store::checkpoint_stall_tests`; `embedded_store::checkpoint_stall_measure`; `api::automatic_checkpoint::tests::planning_retry::permanently_denied_retries_traverse_an_unchanged_source_only_once`; `api::automatic_checkpoint::tests::planning_recovery::permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint`
+Owner: `api::automatic_checkpoint::tests::memory_denial_release`; `api::automatic_checkpoint::tests::resume`; `api::automatic_checkpoint::tests::execution_progress`; `api::automatic_checkpoint::tests::manual::ordinary_manual_completes_while_automatic_memory_admission_is_denied`; `api::automatic_checkpoint::tests::manual::concurrent_manual_completes_while_automatic_memory_admission_is_denied`; `store::graph_checkpoint_candidate::discard_crash_tests`; `store::immutable_root::tests::branch_root_discard_refuses_the_published_generation`; `embedded_store::checkpoint_stall_tests`; `embedded_store::checkpoint_stall_measure`; `api::automatic_checkpoint::tests::planning_retry::permanently_denied_retries_traverse_an_unchanged_source_only_once`; `api::automatic_checkpoint::tests::planning_recovery::permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint`
 Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/storage:hawdb_storage_tests` (existing storage unit lane)
 Replay: `cargo test --locked -p hawdb --lib memory_denial_release`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::resume`; `cargo test --locked -p hawdb-storage --lib discard_crash_tests`; `HAWDB_2081_REPREPARE_NODES=2048 cargo test --locked -p hawdb --lib measure_catch_up_refusal_repreparation_cost -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib checkpoint_stall_tests`; `HAWDB_2081_MEASURE_SECS=30 cargo test --locked -p hawdb --lib checkpoint_stall_measure -- --ignored --nocapture`
 
@@ -49,7 +49,20 @@ safety: a crash before the removal (artifacts retained) and after it both
 reopen with intact data and the next checkpoint leaves no unpublished
 checkpoint generation, and `discard_prepared_checkpoint` refuses a
 generation the published manifest references.
-`measure_catch_up_refusal_repreparation_cost` is `#[ignore]`d and prints the
+`refused_catch_up_rounds_do_not_accumulate_checkpoint_objects` refuses five
+catch-ups with no publication in between and checks after each that
+`branches/objects/objects/checkpoint-artifact/` holds exactly the published
+objects (names, count and bytes) and every object the candidate shared with
+the published head survives; before the synchronous reclamation it grew
+from 18 objects / 3,685 B to 82 / 2,080,953 B. The two
+`catch_up_refusal_keeps_writes_committed_during_catch_up_on_a_{branch_root,plain_durable}_store`
+cases commit writes while a prepared candidate waits for catch-up, refuse
+it, and check every write after a clean reopen and in crash images taken
+before and after the discard, then after a checkpoint and another reopen;
+the branch-root case also checks that the publishing checkpoint's sweep
+reclaims the earlier image's leftover candidate objects.
+`immutable_root::tests::branch_root_discard_refuses_the_published_generation`
+covers the branch-root guard. `measure_catch_up_refusal_repreparation_cost` is `#[ignore]`d and prints the
 wall time, CPU and write volume of the re-preparation one refusal causes.
 
 `unrelated_wal_generation_change_keeps_stall_and_backoff`

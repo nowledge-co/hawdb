@@ -2137,6 +2137,10 @@ fn run(
                 }
                 drop(candidate);
                 drop(admission);
+                // Its content-addressed objects are not overwritten by a
+                // later preparation: reclaim them now, not at the next
+                // publication, or a store that never publishes leaks them.
+                source.store.reclaim_discarded_checkpoint_objects();
                 let mut state = control
                     .state
                     .lock()
@@ -2611,8 +2615,13 @@ fn continue_preparation(
 /// scalar planning estimate remain, so the next round re-prepares from
 /// scratch. Other deferrals (execution slots, cancellation) keep the frame.
 fn release_denied_preparation(source: &mut Source, report: &PreparationReport) {
-    if report.memory_denied() {
-        drop(source.preparing.take());
+    if report.memory_denied()
+        && let Some(preparing) = source.preparing.take()
+    {
+        drop(preparing);
+        // Partial content-addressed objects are reclaimed now, not at the
+        // next publication.
+        source.store.reclaim_discarded_checkpoint_objects();
     }
 }
 

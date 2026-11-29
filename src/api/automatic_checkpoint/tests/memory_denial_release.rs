@@ -509,3 +509,298 @@ fn measure_catch_up_refusal_repreparation_cost() {
     resume.send(()).unwrap();
     wait_for(&db, |report| report.completed_checkpoints >= 1);
 }
+
+/// Count and bytes of every object in the project immutable-object store,
+/// per kind directory (`checkpoint-artifact`, `checkpoint`, ...).
+fn objects(root: &std::path::Path) -> BTreeMap<String, (u64, u64)> {
+    let mut kinds = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(root.join("branches/objects/objects")) else {
+        return kinds;
+    };
+    for kind in entries.filter_map(|entry| entry.ok()) {
+        let mut total = (0, 0);
+        for object in std::fs::read_dir(kind.path())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+        {
+            let metadata = object.metadata().unwrap();
+            if metadata.is_file() {
+                total.0 += 1;
+                total.1 += metadata.len();
+            }
+        }
+        kinds.insert(kind.file_name().to_string_lossy().into_owned(), total);
+    }
+    kinds
+}
+
+fn object_names(root: &std::path::Path, kind: &str) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(root.join("branches/objects/objects").join(kind))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The checkpoint-artifact object names of the newest unpublished sealed root.
+fn candidate_artifacts(
+    root: &std::path::Path,
+    published_roots: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    let roots = object_names(root, "sealed-root");
+    let mut candidates = roots.difference(published_roots);
+    let name = candidates.next().expect("a prepared candidate root");
+    assert!(candidates.next().is_none(), "one candidate root at a time");
+    let bytes =
+        std::fs::read(root.join("branches/objects/objects/sealed-root").join(name)).unwrap();
+    hawdb_storage::sealed_root::SealedRoot::decode(&bytes)
+        .unwrap()
+        .checkpoint_references
+        .into_iter()
+        .filter(|reference| {
+            reference.kind == hawdb_storage::immutable_object::ObjectKind::CheckpointArtifact
+        })
+        .map(|reference| reference.sha256.to_string())
+        .collect()
+}
+
+/// A store refused on every catch-up never publishes, so the post-publication
+/// object sweep (#1736/#1743) never runs. Each discard reclaims its own
+/// unshared objects at once; objects it shares with the published head stay.
+#[test]
+fn refused_catch_up_rounds_do_not_accumulate_checkpoint_objects() {
+    const ROUNDS: u64 = 5;
+    let fixture = Fixture::new();
+    let resources = governor(64 * 1024 * 1024);
+    let (probe, observed, resume) = catch_up_probe();
+    let root = fixture.0.clone();
+    let mut published = BTreeMap::new();
+    let mut published_artifacts = std::collections::BTreeSet::new();
+    let mut published_roots = std::collections::BTreeSet::new();
+    let (mut db, mut now) = denied_database_with(&fixture, &resources, 256, |state| {
+        // Before the first preparation only published objects exist.
+        published = objects(&root);
+        published_artifacts = object_names(&root, "checkpoint-artifact");
+        published_roots = object_names(&root, "sealed-root");
+        state.catch_up_probe = Some(probe.clone());
+    });
+    let published_artifact_totals = published["checkpoint-artifact"];
+    let control = db.runtime.checkpoint_control_for_test();
+    let mut shared_seen = 0;
+    for denials in 1..=ROUNDS {
+        // Paused before catch-up: exactly one prepared candidate is pending.
+        observed.recv_timeout(Duration::from_secs(30)).unwrap();
+        let pending = objects(&fixture.0)["checkpoint-artifact"];
+        assert!(pending.0 > published_artifact_totals.0);
+        let closure = candidate_artifacts(&fixture.0, &published_roots);
+        let shared: Vec<_> = closure
+            .intersection(&published_artifacts)
+            .cloned()
+            .collect();
+        shared_seen += shared.len();
+        add_suffix(&mut db, denials as i64 * 64, 64);
+        let held = occupy_rest(&resources);
+        resume.send(()).unwrap();
+        wait_for_denials(&control, denials);
+        drop(held);
+        // Released, no candidate pending: no published artifact was removed,
+        // including those the candidate shared, and nothing was added.
+        let after = object_names(&fixture.0, "checkpoint-artifact");
+        assert_eq!(after, published_artifacts, "round {denials}");
+        assert_eq!(
+            objects(&fixture.0)["checkpoint-artifact"],
+            published_artifact_totals,
+            "round {denials}: count and bytes"
+        );
+        for name in &shared {
+            assert!(after.contains(name), "a live head's object was deleted");
+        }
+        assert_eq!(object_names(&fixture.0, "sealed-root"), published_roots);
+        now += memory_retry_delay(denials);
+        if denials == ROUNDS {
+            control.lock().unwrap().catch_up_probe = None;
+        }
+        control.set_frontend_time(now);
+    }
+    // Every candidate shared unchanged artifacts with the published head.
+    assert!(shared_seen >= ROUNDS as usize, "{shared_seen}");
+    wait_for(&db, |report| report.completed_checkpoints >= 1);
+    let rows = 256 + ROUNDS as i64 * 64;
+    drop(control);
+    drop(db);
+    let mut reopened = Database::open(&fixture.0).unwrap();
+    assert_rows(&mut reopened, "Denied", 256);
+    let suffix = reopened
+        .query("MATCH (n:Suffix) RETURN count(n) AS count")
+        .unwrap()
+        .rows;
+    assert_eq!(suffix[0]["count"], Value::Int(rows - 256));
+}
+
+fn suffix_count(db: &mut Database) -> Value {
+    db.query("MATCH (n:Suffix) RETURN count(n) AS count")
+        .unwrap()
+        .rows[0]["count"]
+        .clone()
+}
+
+/// Opens a crash image, checks every committed write, checkpoints it and
+/// checks again after a further reopen. Returns the reopened database.
+fn recover_image(image: &std::path::Path, suffix: i64) {
+    let mut db = Database::open(image).unwrap();
+    assert_rows(&mut db, "Denied", 256);
+    assert_eq!(suffix_count(&mut db), Value::Int(suffix));
+    db.checkpoint().unwrap();
+    drop(db);
+    let mut db = Database::open(image).unwrap();
+    assert_rows(&mut db, "Denied", 256);
+    assert_eq!(suffix_count(&mut db), Value::Int(suffix));
+}
+
+/// Branch-root store (the `Database` default). Writes committed while a
+/// prepared candidate waits for catch-up survive its discard (which removes
+/// the candidate's own branch WAL and generation files) across a clean
+/// reopen and two crash images: one taken before the discard and its object
+/// reclamation, one after. The next checkpoint publishes them, and its
+/// post-publication sweep (#1743) reclaims the crash image's leftover
+/// candidate objects.
+#[test]
+fn catch_up_refusal_keeps_writes_committed_during_catch_up_on_a_branch_root_store() {
+    let fixture = Fixture::new();
+    let resources = governor(64 * 1024 * 1024);
+    let (probe, observed, resume) = catch_up_probe();
+    let root = fixture.0.clone();
+    let mut published_roots = std::collections::BTreeSet::new();
+    let mut published_artifacts = std::collections::BTreeSet::new();
+    let (mut db, now) = denied_database_with(&fixture, &resources, 256, |state| {
+        published_roots = object_names(&root, "sealed-root");
+        published_artifacts = object_names(&root, "checkpoint-artifact");
+        state.catch_up_probe = Some(probe.clone());
+    });
+    let control = db.runtime.checkpoint_control_for_test();
+    observed.recv_timeout(Duration::from_secs(30)).unwrap();
+    // Committed after the candidate's base, before its catch-up.
+    add_suffix(&mut db, 0, 64);
+    let candidate = candidate_artifacts(&fixture.0, &published_roots);
+    let unshared: Vec<_> = candidate
+        .difference(&published_artifacts)
+        .cloned()
+        .collect();
+    assert!(!unshared.is_empty());
+    // Crash image before the discard and the synchronous object reclamation.
+    let before = Fixture::new();
+    super::manual::copy_project(&fixture.0, &before.0);
+    let held = occupy_rest(&resources);
+    resume.send(()).unwrap();
+    wait_for_denials(&control, 1);
+    drop(held);
+    for name in &unshared {
+        assert!(!object_names(&fixture.0, "checkpoint-artifact").contains(name));
+    }
+    add_suffix(&mut db, 64, 16);
+    // Crash image after the discard, with no clean shutdown.
+    let after = Fixture::new();
+    super::manual::copy_project(&fixture.0, &after.0);
+    // Clean path: the owner re-prepares, catches up and publishes.
+    control.lock().unwrap().catch_up_probe = None;
+    control.set_frontend_time(now + memory_retry_delay(1));
+    wait_for(&db, |report| report.completed_checkpoints >= 1);
+    assert_eq!(suffix_count(&mut db), Value::Int(80));
+    drop(control);
+    drop(db);
+    recover_image(&fixture.0, 80);
+    recover_image(&after.0, 80);
+    recover_image(&before.0, 64);
+    // The leftover candidate objects in the earlier image were reclaimed by
+    // the publishing checkpoint's sweep.
+    let remaining = object_names(&before.0, "checkpoint-artifact");
+    for name in &unshared {
+        assert!(
+            !remaining.contains(name),
+            "leftover candidate object {name}"
+        );
+    }
+}
+
+/// Plain durable store (no branch root, local manifest). Same contract.
+#[test]
+fn catch_up_refusal_keeps_writes_committed_during_catch_up_on_a_plain_durable_store() {
+    let fixture = Fixture::new();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
+    let add = |store: &mut GraphStore, catalog: &mut Catalog, label: &str, id: i64| {
+        store
+            .create_node(
+                catalog,
+                label,
+                BTreeMap::from([
+                    ("id".into(), Value::Int(id)),
+                    ("body".into(), Value::String("p".repeat(1024))),
+                ]),
+            )
+            .unwrap();
+    };
+    for id in 0..256 {
+        add(&mut store, &mut catalog, "Denied", id);
+    }
+    let resources = governor(64 * 1024 * 1024);
+    let control = Arc::new(Control::default());
+    let (probe, observed, resume) = catch_up_probe();
+    let now = Instant::now();
+    control.set_frontend_time(now);
+    control.lock().unwrap().catch_up_probe = Some(probe);
+    let mut owner = Owner::start(
+        control.clone(),
+        &store,
+        &catalog,
+        Arc::new(Mutex::new(ReaderPins::default())),
+        &DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_millis(20),
+            ..DatabaseConfig::default()
+        },
+        LocalQosScheduler::new(hawdb_qos::LocalQosPolicy::default()),
+        Some(resources.clone()),
+    )
+    .unwrap()
+    .unwrap();
+    observed.recv_timeout(Duration::from_secs(30)).unwrap();
+    let submit = |store: &GraphStore, catalog: &Catalog| {
+        let mut state = control.lock().unwrap();
+        let retired = control.submit(&mut state, store, catalog);
+        drop(state);
+        drop(retired);
+    };
+    for id in 0..64 {
+        add(&mut store, &mut catalog, "Suffix", id);
+    }
+    submit(&store, &catalog);
+    let before = Fixture::new();
+    super::manual::copy_project(&fixture.0, &before.0);
+    let held = occupy_rest(&resources);
+    resume.send(()).unwrap();
+    wait_for_denials(&control, 1);
+    drop(held);
+    assert!(control.lock().unwrap().pending.is_none());
+    assert_eq!(resources.snapshot().admitted_memory_bytes, 0);
+    let after = Fixture::new();
+    super::manual::copy_project(&fixture.0, &after.0);
+    owner.stop();
+    drop(owner);
+    drop(store);
+    let check = |root: &std::path::Path| {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(root, &mut catalog).unwrap();
+        assert_eq!(store.node_count_for_label(None), 320);
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
+        let store = GraphStore::open(root, &mut catalog).unwrap();
+        assert_eq!(store.node_count_for_label(None), 320);
+        let label = catalog.label_id("Suffix").unwrap();
+        assert_eq!(store.node_count_for_label(Some(label)), 64);
+    };
+    check(&fixture.0);
+    check(&after.0);
+    check(&before.0);
+}

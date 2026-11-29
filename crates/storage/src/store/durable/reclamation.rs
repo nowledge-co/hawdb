@@ -147,6 +147,16 @@ impl DurableStore {
             .unwrap_or_else(|error| error.into_inner()) = debt;
     }
 
+    /// Runs the immutable-object sweep unconditionally and records its debt,
+    /// after an unpublished candidate was discarded (#2081).
+    pub(in crate::store) fn reclaim_unreachable_objects_now(&self, owner: &DatabaseDirectoryLease) {
+        let objects = self.try_reclaim_unreachable_objects(owner);
+        self.generation_reclamation_debt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .objects = objects;
+    }
+
     /// Retries only the immutable-object sweep, for a checkpoint request that
     /// found nothing new to publish while object debt remains.
     pub(in crate::store) fn retry_object_reclamation(&self, owner: &DatabaseDirectoryLease) {

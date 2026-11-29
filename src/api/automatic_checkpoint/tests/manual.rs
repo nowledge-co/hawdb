@@ -189,7 +189,7 @@ fn complete_manual<T: ManualHost>(
     assert_eq!(reopened.query(VALUES).unwrap().rows, expected(&[1, 2]));
 }
 
-fn copy_project(source: &std::path::Path, target: &std::path::Path) {
+pub(super) fn copy_project(source: &std::path::Path, target: &std::path::Path) {
     for entry in std::fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
         let destination = target.join(entry.file_name());
