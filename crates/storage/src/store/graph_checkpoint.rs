@@ -458,23 +458,14 @@ impl GraphStore {
             .ok_or_else(|| {
                 HawDBError::Storage("row-page compaction admission byte count overflow".to_string())
             })?;
-        let _permit = match &self.runtime_governor {
-            Some(governor) => Some(
-                governor
-                    .try_admit(hawdb_storage::background::BackgroundWorkRequest {
-                        cpu_slots: 1,
-                        memory_bytes: admitted_memory_bytes,
-                        io_slots: 1,
-                    })
-                    // A string admission refusal carries no task stop.
-                    .map_err(|error| {
-                        HawDBError::Storage(format!(
-                            "row-page compaction admission denied: {error}"
-                        ))
-                    })?,
-            ),
-            None => None,
-        };
+        // Explicit maintenance admission (#2070): a typed, non-poisoning
+        // refusal; the fixed compaction allowance is the owner charge.
+        let admission = self.admit_explicit_compaction(admitted_memory_bytes, task)?;
+        let task = admission.as_ref().map_or(task, |(_, task, _)| task);
+        let work = admission.as_ref().map_or_else(
+            crate::background::CheckpointWorkContext::default,
+            |(_, _, work)| work.clone(),
+        );
         if materialized_sidecars {
             let graph_bytes = if self.canonical_base_out_of_core {
                 0
@@ -496,15 +487,23 @@ impl GraphStore {
         }
         row_compaction_checkpoint(task)?;
         let prepared = self
-            .prepare_checkpoint_with_maintenance(
-                catalog,
-                DerivedArtifactBuildConfig::default(),
-                None,
-                Some(RelationalRowCompactionCheckpoint {
-                    config,
-                    admitted_memory_bytes,
-                    task,
-                }),
+            .prepare_explicit_maintenance_checkpoint(
+                &work,
+                admission.is_some(),
+                "relational row-page compaction",
+                |store, work| {
+                    store.prepare_checkpoint_with_maintenance_controlled(
+                        catalog,
+                        DerivedArtifactBuildConfig::default(),
+                        None,
+                        Some(RelationalRowCompactionCheckpoint {
+                            config,
+                            admitted_memory_bytes,
+                            task,
+                        }),
+                        work,
+                    )
+                },
             )?
             .ok_or_else(|| {
                 HawDBError::Storage(
@@ -569,39 +568,38 @@ impl GraphStore {
             ));
         }
         let admitted_memory_bytes = config.admission_bytes()?;
-        let _permit = match &self.runtime_governor {
-            Some(governor) => Some(
-                governor
-                    .try_admit(hawdb_storage::background::BackgroundWorkRequest {
-                        cpu_slots: 1,
-                        memory_bytes: admitted_memory_bytes,
-                        io_slots: 1,
-                    })
-                    // A string admission refusal carries no task stop.
-                    .map_err(|error| {
-                        HawDBError::Storage(format!(
-                            "relational overflow compaction admission denied: {error}"
-                        ))
-                    })?,
-            ),
-            None => None,
-        };
+        // Explicit maintenance admission (#2070): a typed, non-poisoning
+        // refusal; the fixed compaction allowance is the owner charge.
+        let admission = self.admit_explicit_compaction(admitted_memory_bytes, task)?;
+        let task = admission.as_ref().map_or(task, |(_, task, _)| task);
+        let work = admission.as_ref().map_or_else(
+            crate::background::CheckpointWorkContext::default,
+            |(_, _, work)| work.clone(),
+        );
         let generation = durable.next_checkpoint_generation()?;
         let (references, scan) =
             self.collect_exact_relational_overflow_closure(generation, config, task)?;
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let prepared = self
-            .prepare_checkpoint_with_maintenance(
-                catalog,
-                DerivedArtifactBuildConfig::default(),
-                Some(ExactRelationalOverflowCheckpoint {
-                    references: &references,
-                    scan,
-                    admitted_memory_bytes,
-                    max_rewrite_bytes: config.max_rewrite_bytes,
-                    task,
-                }),
-                None,
+            .prepare_explicit_maintenance_checkpoint(
+                &work,
+                admission.is_some(),
+                "relational overflow compaction",
+                |store, work| {
+                    store.prepare_checkpoint_with_maintenance_controlled(
+                        catalog,
+                        DerivedArtifactBuildConfig::default(),
+                        Some(ExactRelationalOverflowCheckpoint {
+                            references: &references,
+                            scan,
+                            admitted_memory_bytes,
+                            max_rewrite_bytes: config.max_rewrite_bytes,
+                            task,
+                        }),
+                        None,
+                        work,
+                    )
+                },
             )?
             .ok_or_else(|| {
                 HawDBError::Storage(
@@ -626,12 +624,33 @@ impl GraphStore {
         catalog: &Catalog,
         destination: impl AsRef<Path>,
     ) -> Result<StorageBackupReport> {
+        self.backup_to_with_work_context(catalog, destination, None)
+    }
+
+    /// [`Self::backup_to`] whose checkpoint runs under an explicit
+    /// maintenance admission's work context (#2070); `None` runs it
+    /// unadmitted, as before.
+    #[doc(hidden)]
+    pub fn backup_to_with_work_context(
+        &mut self,
+        catalog: &Catalog,
+        destination: impl AsRef<Path>,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<StorageBackupReport> {
         if self.durable.is_none() {
             return Err(HawDBError::Storage(
                 "an in-memory database cannot create a durable backup".to_string(),
             ));
         }
-        self.checkpoint(catalog)?;
+        match work {
+            None => self.checkpoint(catalog)?,
+            Some(work) => {
+                match self.prepare_explicit_checkpoint(catalog, work, "backup checkpoint")? {
+                    Some(prepared) => self.publish_prepared_checkpoint(prepared, None)?,
+                    None => self.reclaim_version_history(),
+                }
+            }
+        }
         self.durable
             .as_ref()
             .expect("durable store must exist after checkpoint")
@@ -710,6 +729,110 @@ impl GraphStore {
             HawDBError::Storage("checkpoint WAL suffix requires durable storage".into())
         })?;
         durable.prepare_checkpoint_wal_tail(prepared, self.commit_epoch)
+    }
+
+    /// Estimates an explicit checkpoint's incremental working ceiling under
+    /// a small Foreground planning admission (#2070), as the automatic owner
+    /// plans its own. The estimate is a ceiling, not a reservation.
+    #[doc(hidden)]
+    pub fn plan_explicit_checkpoint_memory(
+        &self,
+        governor: &hawdb_qos::RuntimeGovernor,
+        task: &RuntimeTaskContext,
+        wait: hawdb_core::RuntimeAdmissionWait,
+    ) -> Result<u64> {
+        let planning = crate::background::admit_explicit_maintenance(
+            governor,
+            crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+            crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+            task,
+            wait,
+        )?;
+        let work = crate::background::CheckpointWorkContext::new(
+            crate::background::explicit_work_task(&planning),
+        );
+        crate::background::classify_explicit_checkpoint(
+            &work,
+            "explicit checkpoint planner",
+            |work| self.checkpoint_candidate_admission_bytes_with_work_context(work),
+        )
+    }
+
+    /// Estimates an explicit checkpoint's working ceiling without a planning
+    /// admission of its own, for a caller that admits exactly once (the
+    /// embedded store handle). The scan keeps only scalar totals and charges
+    /// no memory; `task` supplies its cancellation and deadline.
+    #[doc(hidden)]
+    pub fn estimate_explicit_checkpoint_memory(&self, task: &RuntimeTaskContext) -> Result<u64> {
+        let work = crate::background::CheckpointWorkContext::new(task.clone());
+        crate::background::classify_explicit_checkpoint(
+            &work,
+            "explicit checkpoint planner",
+            |work| self.checkpoint_candidate_admission_bytes_with_work_context(work),
+        )
+    }
+
+    /// Prepares an explicit checkpoint whose allocations are charged to
+    /// `work` (an explicit maintenance admission). A refused charge is the
+    /// typed `ResourceBudgetExceeded` owned by `owner`, never poisoning.
+    #[doc(hidden)]
+    pub fn prepare_explicit_checkpoint(
+        &self,
+        catalog: &Catalog,
+        work: &crate::background::CheckpointWorkContext,
+        owner: &str,
+    ) -> Result<Option<PreparedCheckpoint>> {
+        self.prepare_explicit_maintenance_checkpoint(work, true, owner, |store, work| {
+            store.prepare_checkpoint_with_work_context(catalog, work)
+        })
+    }
+
+    fn prepare_explicit_maintenance_checkpoint(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+        admitted: bool,
+        owner: &str,
+        prepare: impl FnOnce(
+            &Self,
+            &crate::background::CheckpointWorkContext,
+        ) -> Result<Option<PreparedCheckpoint>>,
+    ) -> Result<Option<PreparedCheckpoint>> {
+        if !admitted {
+            return prepare(self, work);
+        }
+        crate::background::classify_explicit_checkpoint(work, owner, |work| prepare(self, work))
+    }
+
+    /// Admits explicit compaction (#2070): plans the checkpoint's working
+    /// ceiling, then admits Foreground maintenance with `owner_memory_bytes`
+    /// up front. Returns the admitted task and its checkpoint work context,
+    /// or `None` without a runtime governor.
+    fn admit_explicit_compaction(
+        &self,
+        owner_memory_bytes: u64,
+        task: &RuntimeTaskContext,
+    ) -> Result<
+        Option<(
+            hawdb_qos::RuntimeMaintenanceWork,
+            RuntimeTaskContext,
+            crate::background::CheckpointWorkContext,
+        )>,
+    > {
+        let Some(governor) = self.explicit_maintenance_governor() else {
+            return Ok(None);
+        };
+        let wait = crate::background::explicit_maintenance_wait(task);
+        let ceiling = self.plan_explicit_checkpoint_memory(&governor, task, wait)?;
+        let admission = crate::background::admit_explicit_maintenance(
+            &governor,
+            owner_memory_bytes,
+            ceiling,
+            task,
+            wait,
+        )?;
+        let admitted = crate::background::explicit_work_task(&admission);
+        let work = crate::background::CheckpointWorkContext::new(admitted.clone());
+        Ok(Some((admission, admitted, work)))
     }
 
     fn prepare_checkpoint_with_build_config(

@@ -1034,3 +1034,75 @@ fn transactions_never_hold_the_background_pool() {
         .unwrap();
     assert_idle(&governor);
 }
+
+/// A durable handle on `governor` whose graph has an uncheckpointed write.
+fn durable_handle(
+    governor: &RuntimeGovernor,
+    name: &str,
+) -> (EmbeddedStoreHandle, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-{name}-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut database = Database::open(&root).unwrap();
+    database.query("CREATE (:Memory {id: 'durable'})").unwrap();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    (
+        EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap(),
+        root,
+    )
+}
+
+#[test]
+fn typed_checkpoint_admits_once_on_a_one_cpu_governor() {
+    // #2070: the handle's checkpoint is one explicit maintenance admission
+    // with a memory controller. It never nests a second permit, so the only
+    // CPU slot of the governor suffices and the call cannot wait for itself.
+    let governor = one_cpu_governor();
+    let (handle, root) = durable_handle(&governor, "typed-checkpoint-one-cpu");
+    let trace = RuntimeAdmissionTrace::new();
+    let before = governor.snapshot();
+    handle
+        .checkpoint_context(
+            &RuntimeTaskContext::default()
+                .with_admission_wait(PROMPT)
+                .with_admission_trace(trace.clone()),
+        )
+        .unwrap();
+    let after = governor.snapshot();
+    assert_eq!(after.admissions, before.admissions + 1);
+    assert_eq!(trace.admissions(), 1);
+    assert_idle(&governor);
+
+    // Held capacity: an explicit Refuse refuses at once, typed and retryable.
+    let held = hold_cpu(&governor);
+    let refusal = match handle
+        .checkpoint_context(
+            &RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse),
+        )
+        .unwrap_err()
+    {
+        HawDBError::RuntimeAdmissionRefused(refusal) => refusal,
+        other => panic!("expected an admission refusal, got {other:?}"),
+    };
+    assert!(refusal.retryable);
+    assert_eq!(refusal.waited, None);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    // The default policy waits for the slot (up to 5 s), holding no guard.
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let started = Instant::now();
+        handle.checkpoint().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    });
+    assert_idle(&governor);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -80,9 +80,9 @@ use handle::*;
 pub use handle::{EmbeddedReadSnapshot, EmbeddedStoreHandle};
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
-    IoConcurrencyBudget, RuntimeAdmissionWaitError, RuntimeGovernor, RuntimeGovernorConfig,
-    RuntimeGovernorSnapshot, RuntimePermit, RuntimeWorkKind, RuntimeWorkPriority,
-    RuntimeWorkRequest, StorageDeviceProfile, WorkPriority,
+    IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorSnapshot,
+    RuntimePermit, RuntimeWorkKind, RuntimeWorkPriority, RuntimeWorkRequest, StorageDeviceProfile,
+    WorkPriority,
 };
 pub use hawdb_readiness::bounded_read_evidence::{
     bounded_read_evidence_json, bounded_read_evidence_json_with_route_readiness,

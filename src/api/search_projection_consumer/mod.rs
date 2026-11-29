@@ -57,7 +57,8 @@ pub use definition::{
 /// the automatic checkpoint, holds the background slot only briefly, so a
 /// publication waits for it instead of refusing at once; on expiry it returns
 /// the retryable `RuntimeAdmissionRefused` (`background_task_saturated`).
-const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration =
+    hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT;
 
 /// The admission wait policy for a Consumer publication under `task`: the
 /// task's own policy when the caller set one (an explicit
@@ -67,14 +68,7 @@ const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration = std::time::Dura
 ///
 /// [`RuntimeAdmissionWait::Refuse`]: hawdb_core::RuntimeAdmissionWait::Refuse
 fn consumer_publication_wait(task: &RuntimeTaskContext) -> hawdb_core::RuntimeAdmissionWait {
-    task.explicit_admission_wait().unwrap_or_else(|| {
-        hawdb_core::time::Instant::now()
-            .checked_add(CONSUMER_PUBLICATION_ADMISSION_WAIT)
-            .map_or(
-                hawdb_core::RuntimeAdmissionWait::Unbounded,
-                hawdb_core::RuntimeAdmissionWait::Until,
-            )
-    })
+    task.admission_wait_or_default(CONSUMER_PUBLICATION_ADMISSION_WAIT)
 }
 
 /// Admits `request` for a Consumer publication under `task`, waiting in the

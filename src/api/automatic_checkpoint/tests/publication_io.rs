@@ -265,7 +265,9 @@ fn embedded_checkpoint_admits_foreground_while_actual_owner_holds_io() {
         assert!(control.lock().unwrap().suspensions > 0);
         let admitted = governor.snapshot();
         assert_eq!(admitted.active_background_io_slots, 1);
-        assert_eq!(admitted.active_foreground_io_slots, 1);
+        // The caller admits only once the owner is suspended (#2070), and its
+        // explicit maintenance admission reserves I/O per wave, not per task.
+        assert_eq!(admitted.active_foreground_io_slots, 0);
         drop(pause);
         let checkpoint = returned.recv_timeout(Duration::from_secs(15)).unwrap();
         caller.join().unwrap();

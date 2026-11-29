@@ -692,24 +692,29 @@ impl EmbeddedStoreHandle {
     /// checkpoint runs to completion.
     pub fn checkpoint_context(&self, task_context: &RuntimeTaskContext) -> Result<()> {
         task_context.checkpoint()?;
-        let shadow_admission_bytes = self
-            .read_store()?
-            .graph
-            .database()
-            .columnar_shadow_admission_bytes()?;
-        let _permit = self.admit_typed_maintenance_context(
-            RuntimeWorkPriority::Foreground,
-            usize::try_from(shadow_admission_bytes).unwrap_or(usize::MAX),
-            1,
-            task_context,
-        )?;
+        // Suspend the automatic owner and capture what the admission needs
+        // under the store guard; admit with no guard held.
+        let (_quiescence, shadow_admission_bytes, plan_source) = {
+            let mut store = self.write_store()?;
+            let database = store.graph_mut().database_mut();
+            let quiescence = database.suspend_automatic_checkpoint_for_maintenance()?;
+            (
+                quiescence,
+                database.columnar_shadow_admission_bytes()?,
+                database.explicit_checkpoint_plan_source()?,
+            )
+        };
+        let work =
+            self.admit_explicit_checkpoint(task_context, shadow_admission_bytes, plan_source)?;
         task_context.checkpoint()?;
+        let admitted = hawdb_storage::background::explicit_work_task(&work);
         self.write_store()?
             .graph_mut()
             .database_mut()
-            .checkpoint_with_shadow_admission(crate::store::ColumnarShadowAdmission::pre_admitted(
-                shadow_admission_bytes,
-            ))
+            .checkpoint_with_shadow_admission(
+                crate::store::ColumnarShadowAdmission::pre_admitted(shadow_admission_bytes),
+                crate::api::CheckpointAdmission::PreAdmitted(&admitted),
+            )
     }
 
     /// Publishes a pending relational schema checkpoint through the admitted
@@ -744,28 +749,68 @@ impl EmbeddedStoreHandle {
         // An owner attempt already settling it holds background admission;
         // wait for it instead of competing with it, and keep the owner from
         // starting another until this call has published (#2063).
-        let (_quiescence, shadow_admission_bytes) = {
+        let (_quiescence, shadow_admission_bytes, plan_source) = {
             let mut store = self.write_store()?;
             let database = store.graph_mut().database_mut();
             let quiescence = database.suspend_automatic_checkpoint_for_maintenance()?;
             if !database.relational_row_schema_checkpoint_required()? {
                 return Ok(false);
             }
-            (quiescence, database.columnar_shadow_admission_bytes()?)
+            (
+                quiescence,
+                database.columnar_shadow_admission_bytes()?,
+                database.explicit_checkpoint_plan_source()?,
+            )
         };
-        let _permit = self.admit_typed_maintenance_context(
-            RuntimeWorkPriority::Foreground,
-            usize::try_from(shadow_admission_bytes).unwrap_or(usize::MAX),
-            1,
-            task_context,
-        )?;
+        let work =
+            self.admit_explicit_checkpoint(task_context, shadow_admission_bytes, plan_source)?;
         task_context.checkpoint()?;
+        let admitted = hawdb_storage::background::explicit_work_task(&work);
         self.write_store()?
             .graph_mut()
             .database_mut()
-            .settle_pending_schema_checkpoints_internal(Some(
-                crate::store::ColumnarShadowAdmission::pre_admitted(shadow_admission_bytes),
-            ))
+            .settle_pending_schema_checkpoints_internal(
+                Some(crate::store::ColumnarShadowAdmission::pre_admitted(
+                    shadow_admission_bytes,
+                )),
+                crate::api::CheckpointAdmission::PreAdmitted(&admitted),
+            )
+    }
+
+    /// The single explicit maintenance admission of a typed checkpoint
+    /// (#2070): Foreground maintenance with a memory controller whose fixed
+    /// owner charge is the blocking-operator working memory plus the
+    /// columnar shadow's builder-lifetime reservation (so the pre-admitted
+    /// shadow draws on it, never on a nested admission), with the planner's
+    /// estimate as the incremental ceiling. No store guard is held here, and
+    /// no other permit is taken: the call admits exactly once.
+    fn admit_explicit_checkpoint(
+        &self,
+        task_context: &RuntimeTaskContext,
+        shadow_admission_bytes: u64,
+        plan_source: crate::store::GraphStore,
+    ) -> Result<hawdb_qos::RuntimeMaintenanceWork> {
+        let (governor, working_memory_bytes) = {
+            let store = self.read_store()?;
+            let config = store.graph.database().config();
+            (
+                store.graph.runtime_governor().clone(),
+                u64::try_from(config.execution_memory.blocking_operator_bytes.get())
+                    .unwrap_or(u64::MAX),
+            )
+        };
+        // Exactly one governor admission: the scalar planning scan runs
+        // before it without a permit of its own.
+        let ceiling = plan_source.estimate_explicit_checkpoint_memory(task_context)?;
+        drop(plan_source);
+        let wait = hawdb_storage::background::explicit_maintenance_wait(task_context);
+        hawdb_storage::background::admit_explicit_maintenance(
+            &governor,
+            working_memory_bytes.saturating_add(shadow_admission_bytes),
+            ceiling,
+            task_context,
+            wait,
+        )
     }
 
     /// Declared property descriptors with their tables, types, states and
@@ -2485,17 +2530,11 @@ pub(super) fn admit_runtime(
         RuntimeAdmissionWait::Until(deadline) => Some(deadline),
         RuntimeAdmissionWait::Unbounded => None,
     };
+    // The shared mapping: a refused wait is `RuntimeAdmissionRefused` with
+    // its queued time, a stopped one `RuntimeTaskStopped`.
     governor
         .admit_waiting(request, task_context, wait_until)
-        .map_err(|error| match error {
-            RuntimeAdmissionWaitError::Refused { error, waited } => match HawDBError::from(error) {
-                HawDBError::RuntimeAdmissionRefused(refusal) => {
-                    HawDBError::RuntimeAdmissionRefused(refusal.with_waited(waited))
-                }
-                other => other,
-            },
-            RuntimeAdmissionWaitError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
-        })
+        .map_err(HawDBError::from)
 }
 
 /// Applies the context's resource-pool priority. A mutation stays in its own

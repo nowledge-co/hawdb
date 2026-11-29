@@ -398,13 +398,26 @@ impl ConcurrentDatabase {
     /// callers and coordinates with the automatic owner, preserving read pins.
     /// Concurrent source changes and storage/resource errors remain errors; a
     /// failed attempt does not undo already committed writes.
+    ///
+    /// The checkpoint is admission-controlled like [`Database::checkpoint`]
+    /// (#2070): when the runtime is busy it waits up to 5 s, then returns the
+    /// retryable `RuntimeAdmissionRefused`. Use [`Self::checkpoint_context`]
+    /// for a custom admission wait.
     pub fn checkpoint(&self) -> Result<()> {
+        self.checkpoint_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::checkpoint`] under the caller's admission wait,
+    /// cancellation and deadline; see [`Database::checkpoint_context`]. The
+    /// admission waits after the writer coordinator is released.
+    pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        task.checkpoint()?;
         let _checkpoint_serial = self
             .inner
             .checkpoint_serial
             .lock()
             .map_err(|_| checkpoint_coordinator_poisoned_error())?;
-        self.checkpoint_serialized()
+        self.checkpoint_serialized(task)
     }
 
     /// Publishes a pending relational schema checkpoint now and returns
@@ -419,6 +432,17 @@ impl ConcurrentDatabase {
     /// committed and the checkpoint stays pending, it is a storage integrity
     /// error.
     pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission wait, cancellation and deadline, admitted exactly like
+    /// [`Self::checkpoint_context`].
+    pub fn settle_pending_schema_checkpoints_context(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<bool> {
+        task.checkpoint()?;
         let _checkpoint_serial = self
             .inner
             .checkpoint_serial
@@ -431,7 +455,7 @@ impl ConcurrentDatabase {
             }
             database.runtime.get()?.store.commit_epoch()
         };
-        self.checkpoint_serialized()?;
+        self.checkpoint_serialized(task)?;
         let database = self.inner.commits.lock()?;
         if database.runtime.get()?.store.commit_epoch() == pending_epoch {
             database.ensure_schema_checkpoint_settled()?;
@@ -439,9 +463,30 @@ impl ConcurrentDatabase {
         Ok(true)
     }
 
-    fn checkpoint_serialized(&self) -> Result<()> {
-        let source = self.inner.commits.lock()?.checkpoint_source()?;
-        let prepared = source.prepare()?;
+    fn checkpoint_serialized(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        let (source, governor) = {
+            let mut database = self.inner.commits.lock()?;
+            (
+                database.checkpoint_source()?,
+                database.explicit_maintenance_governor(),
+            )
+        };
+        // The writer coordinator is released: an admission wait never blocks
+        // the writer whose permit it may be waiting for (#2070). Writers may
+        // commit while it waits, so an admitted call prepares a fresh source;
+        // the planned ceiling of the first one still bounds its allocations.
+        let (source, explicit) = match governor {
+            Some(governor) => {
+                let explicit = source.admit_explicit(&governor, task)?;
+                drop(source);
+                (self.inner.commits.lock()?.checkpoint_source()?, explicit)
+            }
+            None => (
+                source,
+                super::database_maintenance::ExplicitCheckpointWork::Unadmitted,
+            ),
+        };
+        let prepared = source.prepare_with(&explicit)?;
         let Some(prepared) = prepared else {
             let mut database = self.inner.commits.lock()?;
             let mut runtime = database.runtime.get_mut()?;

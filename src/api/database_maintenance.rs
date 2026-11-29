@@ -5,6 +5,135 @@
 
 use super::*;
 
+/// How a caller-triggered checkpoint is admitted (#2070).
+#[derive(Clone, Copy)]
+pub(crate) enum CheckpointAdmission<'a> {
+    /// A synchronous schema checkpoint inside commit, recovery or branch
+    /// selection: no admission, only its peak working memory is recorded.
+    Exempt,
+    /// Admit through the runtime governor under this task's admission wait.
+    Admit(&'a hawdb_core::RuntimeTaskContext),
+    /// A statement of an already admitted query (Cypher `CHECKPOINT`) runs
+    /// under the caller's permit: no nested admission, uncharged as before.
+    CallerAdmitted,
+    /// The caller already holds the explicit maintenance admission: charge
+    /// the checkpoint's allocations to this admitted task.
+    PreAdmitted(&'a hawdb_core::RuntimeTaskContext),
+}
+
+/// The admitted work an explicit checkpoint prepares under.
+pub(crate) enum ExplicitCheckpointWork {
+    /// No runtime governor: prepared as before, uncharged.
+    Unadmitted,
+    /// An exempt synchronous checkpoint, measured but never refused.
+    Measured(SynchronousCheckpointMemory),
+    /// Charged to an explicit maintenance admission. `_owner` keeps the
+    /// admission this call made alive until publication completes.
+    Admitted {
+        _owner: Option<Box<hawdb_qos::RuntimeMaintenanceWork>>,
+        work: hawdb_storage::background::CheckpointWorkContext,
+    },
+}
+
+/// Peak working memory of synchronous schema checkpoints (#2070).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SynchronousSchemaCheckpointMemoryReport {
+    /// Synchronous schema checkpoints measured on this handle.
+    pub runs: u64,
+    /// Peak charged working memory of the most recent run.
+    pub last_peak_bytes: u64,
+    /// The largest peak of any run.
+    pub max_peak_bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SynchronousSchemaCheckpointMemoryLedger(
+    std::sync::Mutex<SynchronousSchemaCheckpointMemoryReport>,
+);
+
+impl SynchronousSchemaCheckpointMemoryLedger {
+    fn record(&self, peak_bytes: u64) {
+        let mut report = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        report.runs = report.runs.saturating_add(1);
+        report.last_peak_bytes = peak_bytes;
+        report.max_peak_bytes = report.max_peak_bytes.max(peak_bytes);
+    }
+
+    fn report(&self) -> SynchronousSchemaCheckpointMemoryReport {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Counts the working memory a checkpoint charges without ever refusing it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SynchronousCheckpointMemory(std::sync::Arc<SynchronousCheckpointMemoryState>);
+
+#[derive(Debug, Default)]
+pub(crate) struct SynchronousCheckpointMemoryState {
+    live: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug)]
+struct SynchronousCheckpointMemoryPermit {
+    state: std::sync::Arc<SynchronousCheckpointMemoryState>,
+    bytes: u64,
+}
+
+impl SynchronousCheckpointMemory {
+    pub(crate) fn peak_bytes(&self) -> u64 {
+        self.0.peak.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn work_context(&self) -> hawdb_storage::background::CheckpointWorkContext {
+        hawdb_storage::background::CheckpointWorkContext::new(
+            hawdb_core::RuntimeTaskContext::default()
+                .with_memory_controller(std::sync::Arc::new(self.clone())),
+        )
+    }
+}
+
+impl hawdb_core::RuntimeMemoryController for SynchronousCheckpointMemory {
+    fn reserve(
+        &self,
+        bytes: u64,
+        _ceiling: u64,
+    ) -> std::result::Result<Box<dyn hawdb_core::RuntimeMemoryPermit>, hawdb_core::RuntimeMemoryError>
+    {
+        use std::sync::atomic::Ordering;
+        let live = self
+            .0
+            .live
+            .fetch_add(bytes, Ordering::AcqRel)
+            .saturating_add(bytes);
+        self.0.peak.fetch_max(live, Ordering::AcqRel);
+        Ok(Box::new(SynchronousCheckpointMemoryPermit {
+            state: self.0.clone(),
+            bytes,
+        }))
+    }
+}
+
+impl hawdb_core::RuntimeMemoryPermit for SynchronousCheckpointMemoryPermit {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for SynchronousCheckpointMemoryPermit {
+    fn drop(&mut self) {
+        self.state
+            .live
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Keeps the automatic checkpoint owner from starting an attempt while held.
 #[derive(Debug)]
 pub(crate) struct AutomaticCheckpointQuiescence {
@@ -58,10 +187,36 @@ impl Database {
     /// error. An in-memory database has no persistent checkpoint to publish.
     ///
     /// The call coordinates with the automatic owner and preserves active read
-    /// snapshots. Hosts should run this blocking operation on a suitable thread
-    /// and provide their own admission boundary for caller-triggered work.
+    /// snapshots. Hosts should run this blocking operation on a suitable thread.
+    /// Without a runtime governor it is not admitted; hosts then provide their
+    /// own admission boundary for caller-triggered work.
+    ///
+    /// With a runtime governor the checkpoint is admission-controlled
+    /// (#2070): it is admitted as Foreground maintenance with a memory
+    /// controller, and its allocations are charged as they are made. When the
+    /// runtime is busy it waits up to 5 s
+    /// ([`hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT`]) and then returns
+    /// the retryable [`HawDBError::RuntimeAdmissionRefused`]; a memory charge
+    /// refused partway through returns
+    /// [`HawDBError::ResourceBudgetExceeded`]. Neither publishes anything or
+    /// poisons the handle. Use [`Self::checkpoint_context`] for a custom
+    /// admission wait.
     pub fn checkpoint(&mut self) -> Result<()> {
-        self.checkpoint_internal(None)
+        self.checkpoint_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::checkpoint`] under the caller's admission wait,
+    /// cancellation and deadline.
+    ///
+    /// An unset admission wait waits up to
+    /// [`hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT`]; an explicit
+    /// [`hawdb_core::RuntimeAdmissionWait::Refuse`] refuses at once, and
+    /// `Until`/`Unbounded` are honoured. No lock is held while waiting. Do
+    /// not call this with an unbounded wait while the same thread holds
+    /// another permit of the same governor.
+    pub fn checkpoint_context(&mut self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        task.checkpoint()?;
+        self.checkpoint_internal(None, CheckpointAdmission::Admit(task))
     }
 
     /// Publishes a pending relational schema checkpoint now, at a time the
@@ -91,18 +246,34 @@ impl Database {
     /// is returned typed, publishes nothing, leaves the checkpoint pending
     /// and does not poison the handle. A checkpoint that succeeds but leaves
     /// the schema checkpoint pending is a storage integrity error.
+    ///
+    /// The checkpoint is admitted like [`Self::checkpoint`] (#2070); use
+    /// [`Self::settle_pending_schema_checkpoints_context`] for a custom
+    /// admission wait.
     pub fn settle_pending_schema_checkpoints(&mut self) -> Result<bool> {
-        self.settle_pending_schema_checkpoints_internal(None)
+        self.settle_pending_schema_checkpoints_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission wait, cancellation and deadline, admitted exactly like
+    /// [`Self::checkpoint_context`].
+    pub fn settle_pending_schema_checkpoints_context(
+        &mut self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<bool> {
+        task.checkpoint()?;
+        self.settle_pending_schema_checkpoints_internal(None, CheckpointAdmission::Admit(task))
     }
 
     pub(crate) fn settle_pending_schema_checkpoints_internal(
         &mut self,
         shadow_admission: Option<crate::store::ColumnarShadowAdmission>,
+        admission: CheckpointAdmission<'_>,
     ) -> Result<bool> {
         if !self.relational_row_schema_checkpoint_required()? {
             return Ok(false);
         }
-        self.checkpoint_internal(shadow_admission)?;
+        self.checkpoint_internal(shadow_admission, admission)?;
         self.ensure_schema_checkpoint_settled()?;
         Ok(true)
     }
@@ -321,19 +492,55 @@ impl Database {
     pub(crate) fn checkpoint_with_shadow_admission(
         &mut self,
         shadow_admission: crate::store::ColumnarShadowAdmission,
+        admission: CheckpointAdmission<'_>,
     ) -> Result<()> {
-        self.checkpoint_internal(Some(shadow_admission))
+        self.checkpoint_internal(Some(shadow_admission), admission)
+    }
+
+    /// An owned snapshot of the current store to plan an explicit
+    /// checkpoint's working ceiling on without holding any guard (#2070).
+    pub(crate) fn explicit_checkpoint_plan_source(&self) -> Result<GraphStore> {
+        Ok(self.runtime.get()?.store.checkpoint_source())
+    }
+
+    /// The runtime governor explicit maintenance admits through, if any.
+    pub(crate) fn explicit_maintenance_governor(&self) -> Option<hawdb_qos::RuntimeGovernor> {
+        self.runtime_governor.clone()
     }
 
     pub(super) fn checkpoint_internal(
         &mut self,
         shadow_admission: Option<crate::store::ColumnarShadowAdmission>,
+        admission: CheckpointAdmission<'_>,
     ) -> Result<()> {
         let _descriptor_operation = self.internal_descriptor_operation()?;
         self.ensure_writable()?;
         let started = hawdb_core::time::Instant::now();
         let durable = self.runtime.get()?.store.storage_recovery_report().durable;
-        let prepared = self.checkpoint_source()?.prepare()?;
+        // Suspend the automatic owner first: once it is idle it holds no
+        // execution slot or preparation memory, so this admission never
+        // competes with an owner attempt already in flight.
+        let source = self.checkpoint_source()?;
+        let explicit = match admission {
+            CheckpointAdmission::Exempt => {
+                ExplicitCheckpointWork::Measured(SynchronousCheckpointMemory::default())
+            }
+            CheckpointAdmission::PreAdmitted(task) => ExplicitCheckpointWork::Admitted {
+                _owner: None,
+                work: hawdb_storage::background::CheckpointWorkContext::new(task.clone()),
+            },
+            CheckpointAdmission::CallerAdmitted => ExplicitCheckpointWork::Unadmitted,
+            CheckpointAdmission::Admit(task) => match self.explicit_maintenance_governor() {
+                None => ExplicitCheckpointWork::Unadmitted,
+                // No lock is held here: the source is an owned snapshot.
+                Some(governor) => source.admit_explicit(&governor, task)?,
+            },
+        };
+        let prepared = source.prepare_with(&explicit)?;
+        if let ExplicitCheckpointWork::Measured(memory) = &explicit {
+            self.synchronous_schema_checkpoint_memory
+                .record(memory.peak_bytes());
+        }
         let result = match prepared {
             Some(prepared) => {
                 let (oldest_reader_epoch, pinned_reader_generations) = {
@@ -408,7 +615,10 @@ impl Database {
         {
             return Ok(());
         }
-        let checkpoint = self.checkpoint_internal(None);
+        // Exempt from explicit admission (#2070): refusing and deferring a
+        // synchronous schema checkpoint would add replay on the next open.
+        // Its peak working memory is recorded instead.
+        let checkpoint = self.checkpoint_internal(None, CheckpointAdmission::Exempt);
         let result = match checkpoint {
             Ok(()) if !self.relational_row_schema_checkpoint_required()? => Ok(()),
             Ok(()) => Err(HawDBError::StorageIntegrity(format!(
@@ -485,16 +695,67 @@ impl Database {
             )
     }
 
+    /// Checkpoints and copies the published generation to `destination`.
+    ///
+    /// The checkpoint is admitted like [`Self::checkpoint`] (#2070): when
+    /// the runtime is busy it waits up to 5 s, then returns the retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`]. Use [`Self::backup_to_context`]
+    /// for a custom admission wait.
     pub fn backup_to(&mut self, destination: impl AsRef<Path>) -> Result<StorageBackupReport> {
+        self.backup_to_context(destination, &hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::backup_to`] under the caller's admission wait,
+    /// cancellation and deadline, admitted like [`Self::checkpoint_context`].
+    pub fn backup_to_context(
+        &mut self,
+        destination: impl AsRef<Path>,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<StorageBackupReport> {
+        task.checkpoint()?;
         self.ensure_writable()?;
         let _suspension = self.runtime.suspend_automatic_checkpoint()?;
+        let admission = match self.explicit_maintenance_governor() {
+            None => None,
+            Some(governor) => {
+                // Plan on an owned snapshot: no runtime guard is held while
+                // the admission waits.
+                let source = self.runtime.get()?.store.checkpoint_source();
+                let wait = hawdb_storage::background::explicit_maintenance_wait(task);
+                let ceiling = source.plan_explicit_checkpoint_memory(&governor, task, wait)?;
+                drop(source);
+                let owner = hawdb_storage::background::admit_explicit_maintenance(
+                    &governor,
+                    hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+                    ceiling,
+                    task,
+                    wait,
+                )?;
+                let work = hawdb_storage::background::CheckpointWorkContext::new(
+                    hawdb_storage::background::explicit_work_task(&owner),
+                );
+                Some((owner, work))
+            }
+        };
         {
             let mut branch_runtime_access = self.runtime.get_mut()?;
             let branch_runtime = &mut *branch_runtime_access;
-            branch_runtime
-                .store
-                .backup_to(&branch_runtime.catalog, destination)
+            branch_runtime.store.backup_to_with_work_context(
+                &branch_runtime.catalog,
+                destination,
+                admission.as_ref().map(|(_, work)| work),
+            )
         }
+    }
+
+    /// Peak working memory of the synchronous schema checkpoints this handle
+    /// ran inside commit, recovery or branch selection (#2070). Those
+    /// checkpoints are exempt from explicit admission; this records what they
+    /// charge so a large one is visible.
+    pub fn synchronous_schema_checkpoint_memory_report(
+        &self,
+    ) -> SynchronousSchemaCheckpointMemoryReport {
+        self.synchronous_schema_checkpoint_memory.report()
     }
 
     pub fn scrub_storage(&mut self) -> Result<StorageScrubReport> {

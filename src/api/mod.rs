@@ -112,6 +112,8 @@ mod automatic_checkpoint;
 pub use automatic_checkpoint::{
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
+pub(crate) use database_maintenance::CheckpointAdmission;
+pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
 pub use hawdb_storage::background::CheckpointOversizedRecord;
 mod branch_lifecycle;
 mod canonical_snapshot;
@@ -395,6 +397,8 @@ pub struct Database {
     telemetry: Option<Arc<dyn TelemetrySink>>,
     runtime_governor: Option<hawdb_qos::RuntimeGovernor>,
     retained_runtime: Arc<retained_query::RetainedRuntime>,
+    synchronous_schema_checkpoint_memory:
+        database_maintenance::SynchronousSchemaCheckpointMemoryLedger,
 }
 
 pub(crate) struct DatabaseCheckpointSource {
@@ -410,8 +414,49 @@ pub(crate) struct PreparedDatabaseCheckpoint {
 }
 
 impl DatabaseCheckpointSource {
-    pub(crate) fn prepare(self) -> Result<Option<PreparedDatabaseCheckpoint>> {
-        let prepared = self.store.prepare_checkpoint(&self.catalog)?;
+    /// Plans this source's working ceiling and admits explicit Foreground
+    /// maintenance for it (#2070). The caller must hold no lock that a
+    /// permit holder needs: both admissions may wait under `task`'s policy.
+    pub(crate) fn admit_explicit(
+        &self,
+        governor: &hawdb_qos::RuntimeGovernor,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<database_maintenance::ExplicitCheckpointWork> {
+        let wait = hawdb_storage::background::explicit_maintenance_wait(task);
+        let ceiling = self
+            .store
+            .plan_explicit_checkpoint_memory(governor, task, wait)?;
+        let owner = hawdb_storage::background::admit_explicit_maintenance(
+            governor,
+            hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+            ceiling,
+            task,
+            wait,
+        )?;
+        let work = hawdb_storage::background::CheckpointWorkContext::new(
+            hawdb_storage::background::explicit_work_task(&owner),
+        );
+        Ok(database_maintenance::ExplicitCheckpointWork::Admitted {
+            _owner: Some(Box::new(owner)),
+            work,
+        })
+    }
+
+    pub(crate) fn prepare_with(
+        self,
+        explicit: &database_maintenance::ExplicitCheckpointWork,
+    ) -> Result<Option<PreparedDatabaseCheckpoint>> {
+        let prepared = match explicit {
+            database_maintenance::ExplicitCheckpointWork::Unadmitted => {
+                self.store.prepare_checkpoint(&self.catalog)?
+            }
+            database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
+                .store
+                .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
+            database_maintenance::ExplicitCheckpointWork::Admitted { work, .. } => self
+                .store
+                .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+        };
         if prepared.is_some()
             && self.discard_cached_source
             && let Some(suspension) = &self.suspension
@@ -871,6 +916,7 @@ impl Default for Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         }

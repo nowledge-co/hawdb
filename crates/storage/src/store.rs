@@ -81,6 +81,10 @@ impl hawdb_storage::background::BackgroundWorkAdmission for RuntimeGovernorBackg
             })
             .map_err(|error| error.to_string())
     }
+
+    fn runtime_governor(&self) -> Option<&hawdb_qos::RuntimeGovernor> {
+        Some(&self.0)
+    }
 }
 #[path = "store/append_tables.rs"]
 mod append_tables;
@@ -2772,6 +2776,15 @@ impl GraphStore {
     /// Threads the engine's runtime governor into the store so background
     /// shadow work can request admission (`WorkClass::Shadow`, background
     /// priority). The store never constructs a governor of its own.
+    /// The runtime governor this store admits explicit maintenance through.
+    #[doc(hidden)]
+    pub fn explicit_maintenance_governor(&self) -> Option<hawdb_qos::RuntimeGovernor> {
+        self.runtime_governor
+            .as_ref()
+            .and_then(|admission| admission.runtime_governor())
+            .cloned()
+    }
+
     pub fn set_runtime_governor(&mut self, governor: hawdb_qos::RuntimeGovernor) {
         self.runtime_governor = Some(Arc::new(RuntimeGovernorBackgroundAdmission(governor)));
     }

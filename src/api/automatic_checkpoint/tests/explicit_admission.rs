@@ -1,0 +1,345 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Explicit checkpoint, backup and compaction take the governor's memory
+//! admission as Foreground maintenance with a memory controller (#2070).
+
+use super::*;
+use crate::RuntimeCapability;
+use hawdb_core::{RuntimeAdmissionWait, RuntimeTaskContext};
+use hawdb_qos::{
+    IoConcurrencyBudget, RuntimeGovernorConfig, RuntimeMemorySnapshot, RuntimeResourceBudget,
+    RuntimeResourceSnapshot, RuntimeWorkRequest,
+};
+use std::num::NonZeroUsize;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+/// Generous bound for anything that should happen promptly.
+const PROMPT: Duration = Duration::from_secs(20);
+
+/// No automatic owner: governor counters belong to the explicit call alone.
+fn config() -> DatabaseConfig {
+    let config = DatabaseConfig::default();
+    DatabaseConfig {
+        runtime_capabilities: config
+            .runtime_capabilities
+            .with(RuntimeCapability::BackgroundMaintenance, false),
+        ..config
+    }
+}
+
+/// A durable database with `rows` uncheckpointed nodes.
+fn seeded(fixture: &Fixture, rows: usize) -> Database {
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+    for id in 0..rows {
+        db.query(&format!(
+            "CREATE (:Memory {{id: {id}, body: '{}'}})",
+            "b".repeat(256)
+        ))
+        .unwrap();
+    }
+    db
+}
+
+/// A pinned 8 GiB host with `available` free and `cpus` CPU slots: capacity
+/// is 2 GiB and the dynamic budget a quarter of `available`.
+fn pinned_governor(cpus: usize, available: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 * GIB), Some(available), None, None, None),
+        ),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    governor.pin_resources();
+    governor
+}
+
+fn refuse() -> RuntimeTaskContext {
+    RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse)
+}
+
+fn hold_cpu(governor: &RuntimeGovernor) -> hawdb_qos::RuntimePermit {
+    governor
+        .try_admit(RuntimeWorkRequest::foreground_query(0, 0).with_blocking(false))
+        .unwrap()
+}
+
+fn refusal(error: HawDBError) -> hawdb_core::RuntimeAdmissionRefusal {
+    match error {
+        HawDBError::RuntimeAdmissionRefused(refusal) => refusal,
+        other => panic!("expected a typed admission refusal, got {other:?}"),
+    }
+}
+
+fn assert_idle(governor: &RuntimeGovernor) {
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+    assert_eq!(snapshot.active_foreground_tasks, 0);
+    assert_eq!(snapshot.active_background_tasks, 0);
+    assert_eq!(snapshot.active_cpu_slots, 0);
+    assert_eq!(snapshot.admitted_memory_bytes, 0);
+    assert_eq!(snapshot.admissions, snapshot.completions);
+}
+
+fn checkpointed(db: &Database) -> Option<u64> {
+    db.storage_reclamation_watermark().unwrap().checkpoint_epoch
+}
+
+/// Peak working memory an exempt (measured, never refused) checkpoint of
+/// this store charges.
+fn measured_peak(fixture: &Fixture, rows: usize) -> u64 {
+    let mut db = seeded(fixture, rows);
+    db.checkpoint_internal(None, crate::api::CheckpointAdmission::Exempt)
+        .unwrap();
+    let report = db.synchronous_schema_checkpoint_memory_report();
+    assert_eq!(report.runs, 1);
+    assert_eq!(report.last_peak_bytes, report.max_peak_bytes);
+    report.last_peak_bytes
+}
+
+#[test]
+fn checkpoint_below_budget_with_another_permit_is_refused_by_admission() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 64);
+    // 4 MiB free: a 1 MiB dynamic budget, nearly all held by another permit.
+    let governor = pinned_governor(4, 4 * MIB);
+    assert_eq!(governor.snapshot().limits.memory_budget_bytes, MIB);
+    db.set_runtime_governor(governor.clone());
+    let held = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(MIB - 16 * KIB, 0).with_blocking(false))
+        .unwrap();
+    let before = checkpointed(&db);
+
+    let refused = refusal(db.checkpoint_context(&refuse()).unwrap_err());
+    assert_eq!(refused.code, "memory_saturated");
+    assert!(refused.retryable);
+    assert_eq!(refused.waited, None);
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(checkpointed(&db), before);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, MIB - 16 * KIB);
+    // Settle and backup refuse the same way (no schema checkpoint pending:
+    // settle returns before admission).
+    assert!(!db
+        .settle_pending_schema_checkpoints_context(&refuse())
+        .unwrap());
+    let backup = fixture.0.with_extension("backup-refused");
+    refusal(db.backup_to_context(&backup, &refuse()).unwrap_err());
+    assert!(!db.storage_handle_poisoned().unwrap());
+
+    drop(held);
+    assert_idle(&governor);
+    db.checkpoint_context(&refuse()).unwrap();
+    assert!(checkpointed(&db) > before);
+    assert_idle(&governor);
+}
+
+#[test]
+fn idle_governor_admits_a_checkpoint_above_its_dynamic_budget() {
+    let fixture = Fixture::new();
+    let rows = 512;
+    let peak = measured_peak(&Fixture::new(), rows);
+    // The dynamic budget (a quarter of availability) is below the
+    // checkpoint's peak working memory; capacity and availability are not.
+    let available = peak * 3;
+    let governor = pinned_governor(4, available);
+    let budget = governor.snapshot().limits.memory_budget_bytes;
+    assert!(budget < peak, "budget {budget} must be below peak {peak}");
+    let mut db = seeded(&fixture, rows);
+    db.set_runtime_governor(governor.clone());
+    let before = checkpointed(&db);
+    db.checkpoint_context(&refuse()).unwrap();
+    assert!(checkpointed(&db) > before);
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_idle(&governor);
+}
+
+#[test]
+fn mid_checkpoint_charge_refusal_is_a_typed_budget_refusal() {
+    let fixture = Fixture::new();
+    let rows = 512;
+    let peak = measured_peak(&Fixture::new(), rows);
+    let available = peak * 3;
+    let governor = pinned_governor(4, available);
+    let budget = governor.snapshot().limits.memory_budget_bytes;
+    assert!(budget < peak, "budget {budget} must be below peak {peak}");
+    let mut db = seeded(&fixture, rows);
+    db.set_runtime_governor(governor.clone());
+    // Another active task: the up-front owner fits the budget, but the
+    // floor no longer lets the checkpoint's own charges exceed it.
+    let other = hold_cpu(&governor);
+    let before = checkpointed(&db);
+    let error = db.checkpoint_context(&refuse()).unwrap_err();
+    let HawDBError::ResourceBudgetExceeded(budget_error) = &error else {
+        panic!("expected a typed budget refusal, got {error:?}");
+    };
+    assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(checkpointed(&db), before);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    drop(other);
+    db.checkpoint_context(&refuse()).unwrap();
+    assert!(checkpointed(&db) > before);
+    assert_idle(&governor);
+}
+
+#[test]
+fn checkpoint_honours_the_caller_admission_wait() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let held = hold_cpu(&governor);
+
+    // An explicit Refuse returns at once, without queueing.
+    let started = Instant::now();
+    let refused = refusal(db.checkpoint_context(&refuse()).unwrap_err());
+    assert!(refused.retryable);
+    assert_eq!(refused.waited, None);
+    assert!(started.elapsed() < PROMPT);
+
+    // A deadline waits for it, then refuses with the time queued.
+    let started = Instant::now();
+    let wait = Duration::from_millis(50);
+    let refused = refusal(
+        db.checkpoint_context(&RuntimeTaskContext::default().with_admission_wait(wait))
+            .unwrap_err(),
+    );
+    let elapsed = started.elapsed();
+    assert!(refused.retryable);
+    assert!(refused.waited.is_some_and(|waited| waited >= wait / 2));
+    assert!(elapsed >= wait && elapsed < PROMPT, "{elapsed:?}");
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+
+    // An unset policy waits (up to the 5 s default) for the slot to free.
+    let before = checkpointed(&db);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        db.checkpoint_context(&RuntimeTaskContext::default())
+            .unwrap();
+    });
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(checkpointed(&db) > before);
+    assert_idle(&governor);
+}
+
+#[test]
+fn backup_and_compaction_refusals_are_typed() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    db.query_sql("INSERT INTO t VALUES (1, 'one')").unwrap();
+    db.checkpoint().unwrap();
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let held = hold_cpu(&governor);
+    let before = checkpointed(&db);
+    let backup = fixture.0.with_extension("backup");
+
+    refusal(db.backup_to_context(&backup, &refuse()).unwrap_err());
+    refusal(
+        db.compact_relational_row_pages_context(Default::default(), &refuse())
+            .unwrap_err(),
+    );
+    refusal(
+        db.compact_relational_overflow_context(Default::default(), &refuse())
+            .unwrap_err(),
+    );
+    let started = Instant::now();
+    let waited = refusal(
+        db.backup_to_context(
+            &backup,
+            &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(50)),
+        )
+        .unwrap_err(),
+    );
+    assert!(waited.waited.is_some());
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(checkpointed(&db), before);
+
+    drop(held);
+    assert_idle(&governor);
+    db.query_sql("INSERT INTO t VALUES (2, 'two')").unwrap();
+    db.backup_to_context(&backup, &refuse()).unwrap();
+    db.compact_relational_row_pages_context(Default::default(), &refuse())
+        .unwrap();
+    // Exact overflow compaction needs out-of-core rows; past admission it
+    // fails on that precondition, not on admission.
+    assert!(matches!(
+        db.compact_relational_overflow_context(Default::default(), &refuse()),
+        Err(HawDBError::Storage(_))
+    ));
+    assert_idle(&governor);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&backup);
+}
+
+#[test]
+fn concurrent_checkpoint_admits_after_releasing_the_writer() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let db = db.into_concurrent();
+    let held = hold_cpu(&governor);
+    refusal(db.checkpoint_context(&refuse()).unwrap_err());
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            db.checkpoint_context(&RuntimeTaskContext::default().with_admission_wait(PROMPT))
+        });
+        let started = Instant::now();
+        while governor.snapshot().queued_admission_waiters == 0 {
+            assert!(started.elapsed() < PROMPT, "checkpoint never queued");
+            std::thread::yield_now();
+        }
+        // The queued checkpoint holds no writer coordinator.
+        db.query("CREATE (:Memory {id: 1000})").unwrap();
+        drop(held);
+        waiter.join().unwrap().unwrap();
+    });
+    assert_idle(&governor);
+}
+
+#[test]
+fn synchronous_schema_checkpoints_stay_exempt_and_record_their_peak() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 64);
+    assert_eq!(
+        db.synchronous_schema_checkpoint_memory_report(),
+        crate::SynchronousSchemaCheckpointMemoryReport::default()
+    );
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    // Even with the only CPU slot held, an exempt checkpoint is never
+    // admitted or refused; it records what it charged.
+    let held = hold_cpu(&governor);
+    db.checkpoint_internal(None, crate::api::CheckpointAdmission::Exempt)
+        .unwrap();
+    let report = db.synchronous_schema_checkpoint_memory_report();
+    assert_eq!(report.runs, 1);
+    assert!(report.last_peak_bytes > 0, "{report:?}");
+    assert_eq!(report.max_peak_bytes, report.last_peak_bytes);
+    drop(held);
+    assert_idle(&governor);
+}

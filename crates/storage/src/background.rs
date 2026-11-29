@@ -17,6 +17,7 @@
 use std::fmt::Debug;
 
 mod checkpoint;
+mod explicit;
 #[cfg(test)]
 pub(crate) use checkpoint::charge_tests as checkpoint_charge_tests;
 #[cfg(test)]
@@ -40,6 +41,12 @@ pub(crate) use checkpoint::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
 pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
+#[doc(hidden)]
+pub use explicit::{
+    admit_explicit_maintenance, checkpoint_memory_refusal, classify_explicit_checkpoint,
+    explicit_maintenance_wait, explicit_work_task, EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+    EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackgroundWorkRequest {
@@ -65,4 +72,10 @@ pub trait BackgroundWorkAdmission: Debug + Send + Sync {
         &self,
         request: BackgroundWorkRequest,
     ) -> std::result::Result<Box<dyn BackgroundWorkPermit>, String>;
+
+    /// The runtime governor behind this admission, when there is one.
+    /// Explicit checkpoint and compaction admit through it directly (#2070).
+    fn runtime_governor(&self) -> Option<&hawdb_qos::RuntimeGovernor> {
+        None
+    }
 }

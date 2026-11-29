@@ -3020,6 +3020,7 @@ mod tests {
     mod coalesced_capture;
     mod discard;
     mod execution_progress;
+    mod explicit_admission;
     mod handoff_execution;
     mod idle_handoff;
     mod memory_denial_release;

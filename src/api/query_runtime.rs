@@ -955,7 +955,16 @@ impl Database {
                     "CHECKPOINT does not accept parameters".to_string(),
                 ));
             }
-            self.checkpoint()?;
+            match task_context {
+                // An admitted query already holds its permit: run under it
+                // rather than queueing a nested admission behind itself.
+                Some(task) if task.has_resource_controllers() => self.checkpoint_internal(
+                    None,
+                    super::database_maintenance::CheckpointAdmission::CallerAdmitted,
+                )?,
+                Some(task) => self.checkpoint_context(task)?,
+                None => self.checkpoint()?,
+            }
             return Ok((
                 QueryOutput::from_query_rows(Vec::new().into()),
                 QueryExecutionTrace::uncached(statement),
