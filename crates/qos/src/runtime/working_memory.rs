@@ -165,6 +165,56 @@ impl GovernorMemoryController {
 }
 
 impl RuntimeMemoryController for GovernorMemoryBinding {
+    /// Incremental owners grow their up-front floor by what `bytes` needs
+    /// beyond its free part; the admission is refused, not retryable, when
+    /// the owner, its floor and the extension exceed the memory capacity, and
+    /// retryable when other work holds the memory (#2081). Released floors and
+    /// reserved-mode owners admit nothing in advance.
+    fn reserve_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
+        if !self.0.incremental {
+            return Ok(0);
+        }
+        let mut state = mutex_lock(&self.0.state);
+        if !state.active {
+            return Err(RuntimeMemoryError::Closed);
+        }
+        if state.floor_released {
+            return Ok(0);
+        }
+        let free = state.floor_bytes() - state.floor_used;
+        let Some(extra) = bytes.checked_sub(free).filter(|extra| *extra > 0) else {
+            return Ok(0);
+        };
+        let owner = state.reservation.as_ref().map_or(0, |owner| owner.bytes);
+        let mut extension = self
+            .0
+            .governor
+            .reserve_retained_memory_with_floor(
+                RuntimeWorkPriority::Background,
+                extra,
+                owner + state.floor_bytes(),
+            )
+            .map_err(|error| RuntimeMemoryError::AdmissionDenied {
+                requested_bytes: error.requested,
+                available_bytes: error.available,
+                retryable: error.retryable,
+            })?;
+        match &mut state.floor {
+            Some(floor) => {
+                if !floor.merge(&mut extension) {
+                    // Both come from this governor and its process policy.
+                    return Err(RuntimeMemoryError::AdmissionDenied {
+                        requested_bytes: extra,
+                        available_bytes: 0,
+                        retryable: false,
+                    });
+                }
+            }
+            None => state.floor = Some(extension),
+        }
+        Ok(extra)
+    }
+
     fn reserve(
         &self,
         bytes: u64,

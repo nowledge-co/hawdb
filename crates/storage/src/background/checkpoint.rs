@@ -39,6 +39,7 @@ pub(crate) use values::{CheckpointSharedValues, CheckpointValues};
 mod allocation;
 mod attribution;
 mod charge;
+mod oversized;
 pub(crate) use allocation::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
@@ -49,6 +50,7 @@ pub use attribution::{
 #[cfg(test)]
 pub(crate) use charge::tests as charge_tests;
 pub use charge::CheckpointMemoryCharge;
+pub use oversized::{CheckpointOversizedRecord, CheckpointOversizedRecordLog};
 
 /// Maximum number of bounded builder units charged to one local QoS
 /// admission (#1616). Each unit is already bounded by its builder's record,
@@ -96,6 +98,8 @@ struct WorkShared {
     scheduler: Option<LocalQosScheduler>,
     /// Held by each unit that has a batch to end or progress to count.
     units: Option<Arc<UnitAccounting>>,
+    /// Receives the canonical records larger than one segment (#2081).
+    oversized: Option<Arc<CheckpointOversizedRecordLog>>,
 }
 
 /// What a started unit needs when it ends. Kept apart from the task so a
@@ -293,8 +297,45 @@ impl CheckpointWorkContext {
                 task,
                 scheduler: None,
                 units: None,
+                oversized: None,
             }),
             recorded_failure: None,
+        }
+    }
+
+    /// Reports canonical records larger than one segment to `log` (#2081).
+    pub fn with_oversized_record_log(mut self, log: Arc<CheckpointOversizedRecordLog>) -> Self {
+        Arc::make_mut(&mut self.shared).oversized = Some(log);
+        self
+    }
+
+    /// Admits a canonical record larger than one segment before it is
+    /// encoded or buffered (#2081): its payload and an exactly sized buffer,
+    /// beyond what the owner's up-front floor still covers. A refusal is the
+    /// governor's typed memory refusal, recorded on this context like every
+    /// other; the record and the bytes it needs go to the oversized log.
+    pub(crate) fn admit_oversized_record(
+        &self,
+        mut record: CheckpointOversizedRecord,
+    ) -> Result<(), CheckpointWorkError> {
+        let result = self
+            .shared
+            .task
+            .reserve_working_memory_ahead(record.needed_bytes);
+        match result {
+            Ok(admitted) => record.admitted_bytes = admitted,
+            Err(refusal) => record.refusal = Some(refusal),
+        }
+        let refusal = record.refusal;
+        if let Some(log) = &self.shared.oversized {
+            log.record(record);
+        }
+        match refusal {
+            None => Ok(()),
+            Some(RuntimeMemoryError::Stopped(reason)) => {
+                Err(self.record_failure(CheckpointWorkError::Stopped(reason)))
+            }
+            Some(refusal) => Err(self.record_failure(CheckpointWorkError::Memory(refusal))),
         }
     }
 

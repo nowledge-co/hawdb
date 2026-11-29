@@ -703,6 +703,16 @@ impl RuntimeTaskContext {
         self.memory_controller.as_ref()
     }
 
+    /// Admits the next `bytes` of allocations in advance; see
+    /// [`RuntimeMemoryController::reserve_ahead`]. Ungoverned contexts admit
+    /// nothing and return `Ok(0)`.
+    pub fn reserve_working_memory_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
+        self.checkpoint().map_err(RuntimeMemoryError::Stopped)?;
+        self.memory_controller
+            .as_ref()
+            .map_or(Ok(0), |controller| controller.reserve_ahead(bytes))
+    }
+
     /// Reserve before allocating and retain the returned lease until destruction.
     /// Clones and children share their controller. Ungoverned contexts return
     /// `None`; a supplied static ceiling still limits an individual allocation.

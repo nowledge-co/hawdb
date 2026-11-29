@@ -112,6 +112,7 @@ mod automatic_checkpoint;
 pub use automatic_checkpoint::{
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
+pub use hawdb_storage::background::CheckpointOversizedRecord;
 mod branch_lifecycle;
 mod canonical_snapshot;
 mod concurrent;

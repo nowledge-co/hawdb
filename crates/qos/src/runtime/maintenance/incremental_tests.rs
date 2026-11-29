@@ -407,6 +407,8 @@ fn incremental_floor_is_admitted_up_front_and_drawn_on_before_the_governor() {
         .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
         .unwrap();
     let held = competing.reserve_retained_memory(3000).unwrap();
+    // Only memory is crowded: the competing execution slot is released.
+    drop(competing);
     let baseline = governor.snapshot().admitted_memory_bytes;
     let crowded = governor
         .try_admit_incremental_maintenance_with_floor(
@@ -418,9 +420,15 @@ fn incremental_floor_is_admitted_up_front_and_drawn_on_before_the_governor() {
         )
         .unwrap_err();
     assert!(crowded.retryable, "{crowded:?}");
-    assert_eq!(governor.snapshot().admitted_memory_bytes, baseline);
+    assert_eq!(crowded.code, RuntimeAdmissionCode::MemorySaturated);
+    // The owner admitted before the floor gives everything back at once:
+    // memory, CPU and background task slots, I/O.
+    let after = governor.snapshot();
+    assert_eq!(after.admitted_memory_bytes, baseline);
+    assert_eq!(after.active_cpu_slots, 0);
+    assert_eq!(after.active_background_tasks, 0);
+    assert_eq!(after.active_background_io_slots, 0);
     drop(held);
-    drop(competing);
     let work = governor
         .try_admit_incremental_maintenance_with_floor(
             OWNER_BYTES,

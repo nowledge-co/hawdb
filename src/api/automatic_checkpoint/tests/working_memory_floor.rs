@@ -171,16 +171,15 @@ fn floor_constant_is_the_sum_of_its_derived_terms() {
         writer.record_buffer
             + writer.key_arrays
             + writer.descriptor_page
-            + writer.blooms
-            + writer.descriptor_value
             + writer.spill_block
             + OWNER_MEMORY_BYTES
-            + PLANNING_MEMORY_BYTES
     );
     let target = CanonicalSegmentConfig::default().target_segment_bytes.get();
     assert_eq!(writer.record_buffer, 3 * target);
+    // Flush-time terms fit inside the growth-copy moment.
+    assert!(2 * target + writer.blooms + writer.descriptor_value <= writer.record_buffer);
     // The documented default value.
-    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 18_998_176);
+    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 17_949_600);
 }
 
 /// Scales canonical nodes and changed relational rows together. The fixed
@@ -371,4 +370,381 @@ fn measure_uncharged_checkpoint_heap() {
             );
         }
     }
+}
+
+/// Bytes of the first node's body: with its framing, label and property
+/// header the encoded record is just under 1/128 of the target segment, so
+/// the record buffer's capacity doubles from it to just under the target
+/// and the last growth copy holds about 3 x target at once.
+const REACHABLE_FIRST_BODY_BYTES: usize = 32_700;
+/// Minimal nodes that fill the rest of that first segment.
+const REACHABLE_SMALL_NODES: i64 = 118_000;
+
+/// The record-buffer term of the floor is reachable, not only a bound: a
+/// workload whose doubled capacity lands just under the target reaches the
+/// 3 x target growth copy, and still fits the floor.
+#[test]
+fn writer_record_term_is_reachable() {
+    let body = std::env::var("HAWDB_FLOOR_FIRST_BODY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(REACHABLE_FIRST_BODY_BYTES);
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(
+        &fixture.0,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_millis(20),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    db.query_with_params(
+        "CREATE (:Floor {id: -1, body: $body})",
+        &BTreeMap::from([("body".into(), Value::String("f".repeat(body)))]),
+    )
+    .unwrap();
+    for chunk in (0..REACHABLE_SMALL_NODES).collect::<Vec<_>>().chunks(4096) {
+        let mut transaction = db.begin_transaction().unwrap();
+        for &id in chunk {
+            transaction
+                .query_with_params(
+                    "CREATE (:Floor {id: $id})",
+                    &BTreeMap::from([("id".into(), Value::Int(id))]),
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+    let resources = governor(SWEEP_GOVERNOR_BYTES);
+    db.set_runtime_governor(resources.clone());
+    let ledger = CheckpointChargeLedger::new();
+    let control = db.runtime.checkpoint_control_for_test();
+    control.lock().unwrap().charge_ledger = Some(ledger.clone());
+    drop(suspension);
+    wait_report(&db, |report| report.completed_checkpoints >= 1);
+    let records = ledger
+        .totals(CheckpointChargeSource::WriterRecords)
+        .peak_bytes;
+    let fixed = CheckpointChargeSource::ALL
+        .into_iter()
+        .filter(|source| source.scaling() == CheckpointChargeScaling::Fixed)
+        .map(|source| ledger.totals(source).peak_bytes)
+        .sum::<u64>();
+    let target = CanonicalSegmentConfig::default().target_segment_bytes.get();
+    eprintln!(
+        "reachable: first_body={body} writer_records_peak={records} ({:.3} x target) \
+         writer_keys_peak={} fixed_sum={fixed} floor={CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES}",
+        records as f64 / target as f64,
+        ledger.totals(CheckpointChargeSource::WriterKeys).peak_bytes
+    );
+    assert!(records * 100 >= 285 * target, "{records}");
+    assert!(fixed + OWNER_MEMORY_BYTES <= CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+}
+
+/// Properties of the oversized node, each just under the spill threshold so
+/// they stay inline: a record of about 12 MB, larger than the 4 MiB target
+/// segment and within the 16 MiB maximum record. Its payload and buffer need
+/// about 24 MB, more than the floor still covers.
+const OVERSIZED_PROPERTIES: usize = 200;
+const OVERSIZED_VALUE_BYTES: usize = 60_000;
+
+/// A store with one oversized node and a few small ones, its owner on
+/// `resources` once this returns.
+fn oversized_database(fixture: &Fixture, resources: &RuntimeGovernor) -> Database {
+    let mut db = Database::open_with_config(
+        &fixture.0,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_millis(20),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    let properties = (0..OVERSIZED_PROPERTIES)
+        .map(|index| format!("p{index}: $value"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    db.query_with_params(
+        &format!("CREATE (:Oversized {{{properties}}})"),
+        &BTreeMap::from([(
+            "value".into(),
+            Value::String("o".repeat(OVERSIZED_VALUE_BYTES)),
+        )]),
+    )
+    .unwrap();
+    for id in 0..16 {
+        db.query_with_params(
+            "CREATE (:Floor {id: $id})",
+            &BTreeMap::from([("id".into(), Value::Int(id))]),
+        )
+        .unwrap();
+    }
+    db.set_runtime_governor(resources.clone());
+    drop(suspension);
+    db
+}
+
+fn last_oversized(db: &Database) -> hawdb_storage::background::CheckpointOversizedRecord {
+    db.automatic_checkpoint_report()
+        .unwrap()
+        .unwrap()
+        .last_oversized_record
+        .expect("an oversized record was met")
+}
+
+fn assert_names_record(record: &hawdb_storage::background::CheckpointOversizedRecord) {
+    let target = CanonicalSegmentConfig::default().target_segment_bytes.get();
+    assert_eq!(record.kind, "node");
+    assert!(record.record_bytes > target, "{record:?}");
+    assert!(record.record_bytes <= CanonicalSegmentConfig::default().max_record_bytes.get());
+    assert!(
+        record.needed_bytes > CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+        "{record:?}"
+    );
+    let text = record.to_string();
+    assert!(text.contains(&format!("node {}", record.id)), "{text}");
+    assert!(text.contains(&record.record_bytes.to_string()), "{text}");
+    assert!(text.contains(&record.needed_bytes.to_string()), "{text}");
+}
+
+/// (a) The governor fits the floor and the record's extra memory: the
+/// record's memory is admitted before it is buffered and the checkpoint
+/// completes.
+#[test]
+fn oversized_record_admits_its_extra_memory_and_completes() {
+    let fixture = Fixture::new();
+    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024);
+    let mut db = oversized_database(&fixture, &resources);
+    wait_report(&db, |report| report.completed_checkpoints >= 1);
+    let report = db.automatic_checkpoint_report().unwrap().unwrap();
+    assert!(report.oversized_records >= 1, "{report:?}");
+    let record = last_oversized(&db);
+    assert_names_record(&record);
+    assert!(record.refusal.is_none(), "{record:?}");
+    assert!(record.admitted_bytes > 0, "{record:?}");
+    assert!(record.to_string().contains("admitted beyond the floor"));
+    let rows = db
+        .query("MATCH (n:Oversized) RETURN n.p199 AS p")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+}
+
+/// (b) The governor could fit it, but other work holds the memory: the
+/// record's admission is refused retryably, the owner holds nothing between
+/// rounds (not even its up-front floor), foreground work is admitted, and the
+/// checkpoint completes once the memory frees. The real floor is in force.
+#[test]
+fn crowded_oversized_record_is_refused_retryably_holds_nothing_and_completes_once_freed() {
+    let fixture = Fixture::new();
+    let capacity = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024;
+    let resources = governor(capacity);
+    let competing = resources
+        .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
+        .unwrap();
+    // The floor fits beside it; the record's extra memory does not.
+    let held = competing
+        .reserve_retained_memory(capacity - CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1024 * 1024)
+        .unwrap();
+    drop(competing);
+    let baseline = resources.snapshot().admitted_memory_bytes;
+    let mut db = oversized_database(&fixture, &resources);
+    wait_report(&db, |report| report.preparation_memory_denial.is_some());
+    let control = db.runtime.checkpoint_control_for_test();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while control.lock().unwrap().phase != Phase::Idle {
+        assert!(Instant::now() < deadline, "owner did not release");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let report = db.automatic_checkpoint_report().unwrap().unwrap();
+    assert!(
+        matches!(
+            report.preparation_memory_denial,
+            Some(RuntimeMemoryError::AdmissionDenied {
+                retryable: true,
+                ..
+            })
+        ),
+        "{report:?}"
+    );
+    assert_eq!(report.completed_checkpoints, 0);
+    assert_eq!(report.operation_failures, 0);
+    let record = last_oversized(&db);
+    assert_names_record(&record);
+    assert!(
+        record.to_string().contains("refused (retryable)"),
+        "{record}"
+    );
+    // Nothing held between rounds: no owner charge, no floor, no lease.
+    assert_eq!(resources.snapshot().admitted_memory_bytes, baseline);
+    assert!(control
+        .lock()
+        .unwrap()
+        .latest
+        .as_ref()
+        .unwrap()
+        .preparing
+        .is_none());
+    drop(
+        resources
+            .try_admit(RuntimeWorkRequest::mutation(
+                hawdb_qos::RuntimeWorkPriority::Foreground,
+                512 * 1024,
+            ))
+            .unwrap(),
+    );
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(stall.consecutive_memory_denials >= 1);
+    assert!(!stall.capacity_below_checkpoint_floor);
+    drop(held);
+    wait_report(&db, |report| report.completed_checkpoints >= 1);
+    assert!(last_oversized(&db).refusal.is_none());
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert_eq!(stall.consecutive_memory_denials, 0);
+    let rows = db
+        .query("MATCH (n:Oversized) RETURN n.p0 AS p")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+}
+
+/// (c) The floor plus the record's extra memory exceed the capacity: the
+/// admission is refused, not retryable, naming the record and the bytes it
+/// needs, and the owner holds nothing.
+#[test]
+fn oversized_record_above_capacity_is_refused_not_retryable_and_holds_nothing() {
+    let fixture = Fixture::new();
+    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 2 * 1024 * 1024);
+    let db = oversized_database(&fixture, &resources);
+    wait_report(&db, |report| report.preparation_memory_denial.is_some());
+    let control = db.runtime.checkpoint_control_for_test();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while control.lock().unwrap().phase != Phase::Idle {
+        assert!(Instant::now() < deadline, "owner did not release");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let report = db.automatic_checkpoint_report().unwrap().unwrap();
+    let Some(
+        denial @ RuntimeMemoryError::AdmissionDenied {
+            retryable: false, ..
+        },
+    ) = report.preparation_memory_denial
+    else {
+        panic!("{report:?}");
+    };
+    let record = last_oversized(&db);
+    assert_names_record(&record);
+    assert_eq!(record.refusal, Some(denial));
+    assert!(
+        record.to_string().contains("refused (not retryable)"),
+        "{record}"
+    );
+    assert_eq!(resources.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(report.completed_checkpoints, 0);
+    assert_eq!(report.operation_failures, 0);
+}
+
+/// The capacity flag is a configuration fact: `Database` and
+/// `ConcurrentDatabase` report it right after a governor is set or replaced,
+/// before any checkpoint attempt (#2081).
+#[test]
+fn capacity_below_floor_is_reported_at_configuration_before_any_attempt() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(
+        &fixture.0,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    // Before the first access the owner has not started (no report at all);
+    // after it, it has not attempted anything.
+    let no_attempt = |report: Option<AutomaticCheckpointReport>| {
+        if let Some(report) = report {
+            assert_eq!(report.planning_scans, 0, "{report:?}");
+            assert_eq!(report.deferred_attempts, 0, "{report:?}");
+        }
+    };
+    db.set_runtime_governor(governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1));
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(stall.capacity_below_checkpoint_floor);
+    assert!(stall.budget_below_checkpoint_floor);
+    no_attempt(db.automatic_checkpoint_report().unwrap());
+    db.set_runtime_governor(governor(SWEEP_GOVERNOR_BYTES));
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(!stall.capacity_below_checkpoint_floor);
+    assert!(!stall.budget_below_checkpoint_floor);
+    db.set_runtime_governor(governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1));
+    let concurrent = db.into_concurrent();
+    let stall = concurrent.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(stall.capacity_below_checkpoint_floor);
+    no_attempt(concurrent.automatic_checkpoint_report().unwrap());
+    // After the first access the started owner reports the same flag.
+    concurrent.query("MATCH (n) RETURN count(n) AS c").unwrap();
+    let stall = concurrent.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(stall.capacity_below_checkpoint_floor);
+    no_attempt(concurrent.automatic_checkpoint_report().unwrap());
+}
+
+/// The budget flag follows the governor's current dynamic budget: sensed
+/// availability below the floor refuses rounds retryably until the owner
+/// stalls; once availability recovers the flag clears and the checkpoint
+/// completes, clearing the stall. Capacity never changes.
+#[test]
+fn budget_below_floor_refuses_retryably_then_recovers() {
+    let fixture = Fixture::new();
+    let resources = governor(SWEEP_GOVERNOR_BYTES);
+    let original = resources.snapshot().resources;
+    let mut scarce = original;
+    scarce.memory = hawdb_qos::RuntimeMemorySnapshot::from_limits(
+        Some(1 << 40),
+        Some(1024 * 1024),
+        None,
+        None,
+        None,
+    );
+    resources.update_resources(scarce);
+    let db = small_database(&fixture, &resources);
+    let control = db.runtime.checkpoint_control_for_test();
+    let mut now = Instant::now();
+    control.set_frontend_time(now);
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(stall.budget_below_checkpoint_floor);
+    assert!(!stall.capacity_below_checkpoint_floor);
+    for denials in 1..=MEMORY_STALL_DENIALS {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = control.lock().unwrap();
+            if state.memory_stall.denials >= denials && state.phase == Phase::Idle {
+                break;
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "denial {denials} not recorded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let denial = db
+            .automatic_checkpoint_report()
+            .unwrap()
+            .unwrap()
+            .preparation_admission_denial
+            .unwrap();
+        assert!(denial.retryable, "{denial:?}");
+        assert_eq!(resources.snapshot().admitted_memory_bytes, 0);
+        now += memory_retry_delay(denials);
+        control.set_frontend_time(now);
+    }
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(stall.stalled, "{stall:?}");
+    assert!(stall.budget_below_checkpoint_floor);
+    resources.update_resources(original);
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(!stall.budget_below_checkpoint_floor);
+    now += MEMORY_RETRY_MAX_DELAY;
+    control.set_frontend_time(now);
+    wait_report(&db, |report| report.completed_checkpoints >= 1);
+    let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(!stall.stalled);
+    assert_eq!(stall.consecutive_memory_denials, 0);
 }

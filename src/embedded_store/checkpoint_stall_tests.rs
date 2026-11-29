@@ -216,3 +216,52 @@ fn handle_reports_capacity_against_checkpoint_floor() {
     assert!(!stall.stalled);
     assert_eq!(stall.consecutive_memory_denials, 0);
 }
+
+/// The capacity flag is a configuration fact: a handle reports it right
+/// after open, before any automatic checkpoint attempt (#2081).
+#[test]
+fn handle_reports_capacity_below_floor_at_open_before_any_attempt() {
+    for (bytes, below) in [
+        (crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1, true),
+        (
+            crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 1024 * 1024,
+            false,
+        ),
+    ] {
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "hawdb-2081-open-{}",
+            hawdb_core::generate_uuidv7().unwrap()
+        )));
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let database = Database::open_with_config(
+            &directory.0,
+            DatabaseConfig {
+                // Nothing triggers a checkpoint attempt during the test.
+                automatic_checkpoint_max_age: Duration::from_secs(3600),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        let graph = EmbeddedGraph::from_database_with_runtime_governor(
+            database,
+            GraphMode::WritableCutover,
+            governor(bytes),
+        );
+        let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
+        let stall = handle.automatic_checkpoint_stall().unwrap().unwrap();
+        assert_eq!(stall.capacity_below_checkpoint_floor, below);
+        assert_eq!(stall.budget_below_checkpoint_floor, below);
+        assert_eq!(stall.consecutive_memory_denials, 0);
+        let report = handle
+            .read_store()
+            .unwrap()
+            .graph
+            .database()
+            .automatic_checkpoint_report()
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.planning_scans, 0);
+        assert_eq!(report.deferred_attempts, 0);
+        assert!(report.preparation_admission_denial.is_none());
+    }
+}

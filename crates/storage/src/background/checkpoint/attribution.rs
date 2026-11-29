@@ -296,6 +296,10 @@ struct AttributedController {
 }
 
 impl RuntimeMemoryController for AttributedController {
+    fn reserve_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
+        self.inner.reserve_ahead(bytes)
+    }
+
     fn reserve(
         &self,
         bytes: u64,

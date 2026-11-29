@@ -1,6 +1,6 @@
 # Derived checkpoint working-memory floor, per-source charges and up-front admission (#2081)
 
-Owner: `api::automatic_checkpoint::tests::working_memory_floor`; `canonical::checkpoint_floor::tests`; `background::checkpoint::attribution::tests`; `runtime::maintenance::incremental_tests::incremental_floor_is_admitted_up_front_and_drawn_on_before_the_governor` (hawdb-qos); `store::relational_row_pages::tests::checkpoint_memory_refusal_carries_the_governor_retryability`; `error::resource::tests::resource_refusal_is_retryable_only_when_marked_by_its_raiser` (hawdb-core); `error_tests::retryable_resource_refusal_carries_the_retryable_key` (bindings/ffi); `tests::small_mixed_soak_emits_non_production_typed_evidence` (hawdb-qualification)
+Owner: `api::automatic_checkpoint::tests::working_memory_floor`; `embedded_store::checkpoint_stall_tests::handle_reports_capacity_below_floor_at_open_before_any_attempt`; `canonical::checkpoint_floor::tests`; `background::checkpoint::attribution::tests`; `runtime::maintenance::incremental_tests::incremental_floor_is_admitted_up_front_and_drawn_on_before_the_governor` (hawdb-qos); `store::relational_row_pages::tests::checkpoint_memory_refusal_carries_the_governor_retryability`; `error::resource::tests::resource_refusal_is_retryable_only_when_marked_by_its_raiser` (hawdb-core); `error_tests::retryable_resource_refusal_carries_the_retryable_key` (bindings/ffi); `tests::small_mixed_soak_emits_non_production_typed_evidence` (hawdb-qualification)
 Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//crates/qos:hawdb_qos_tests` (existing qos unit lane); `//crates/core:hawdb_core_tests` (existing core unit lane); existing FFI and qualification crate lanes
 Replay: `cargo test --locked -p hawdb --lib working_memory_floor`; `cargo test --locked -p hawdb --lib measure_uncharged_checkpoint_heap -- --ignored --nocapture --test-threads 1`; `cargo test --locked -p hawdb-storage --lib checkpoint_floor attribution checkpoint_memory_refusal_carries`; `cargo test --locked -p hawdb-qos --lib incremental_floor`; `cargo test --locked -p hawdb-core --lib resource_refusal_is_retryable`; `cargo test --locked -p hawdb-qualification small_mixed_soak`
 
@@ -26,3 +26,20 @@ retryable when crowded, returned on release and as leases drop.
 `measure_uncharged_checkpoint_heap` compares the process heap (a unit-test-only
 counter on the lib test binary's allocator) with the governor charges per
 stage; see `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
+
+Oversized records (#2081 round 2): one node of about 12 MB (200 inline
+60,000-byte properties), larger than the 4 MiB target and within the 16 MiB
+maximum record, needs about 24 MB, more than the floor still covers. With the
+real floor in force: (a) a governor of floor + 16 MiB admits the extra memory
+before buffering and completes; (b) the same governor crowded by a competing
+retained reservation refuses it retryably, the owner holds 0 bytes (no owner
+charge, floor or lease), a foreground admission succeeds, and the checkpoint
+completes once the reservation drops; (c) floor + 2 MiB refuses it not
+retryably. `AutomaticCheckpointReport::last_oversized_record` names the node,
+its size and the bytes needed in each case. `writer_record_term_is_reachable`
+reaches the 3 x target record-buffer term (first node record of about
+32.7 KB, then 118,000 minimal nodes). The flags: `capacity_below_checkpoint_floor`
+is reported right after open/governor replacement before any attempt
+(Database, ConcurrentDatabase, handle); `budget_below_checkpoint_floor`
+follows a simulated drop of sensed availability, the owner is refused
+retryably until it stalls, and completes once availability recovers.

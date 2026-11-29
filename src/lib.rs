@@ -90,6 +90,7 @@ pub use analytics::{
     ProjectionMemoryAdmissionError, ProjectionMemoryBudget, ProjectionMemoryEstimate,
 };
 pub use api::AutomaticCheckpointStall;
+pub use api::CheckpointOversizedRecord;
 pub use api::SearchProjectionEpochAdvanceVerification;
 pub use api::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 pub use api::{

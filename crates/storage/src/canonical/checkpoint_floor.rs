@@ -104,16 +104,27 @@ impl CanonicalCheckpointWriterFloor {
         PropertySpillConfig::DEFAULT,
     );
 
-    /// Sum of the fixed terms. Conservative: the flush-time terms (Blooms,
-    /// descriptor value) are also counted beside the record buffer's growth
-    /// copy, which they never overlap.
+    /// The stage's peak: the larger of its two moments, plus what persists
+    /// across both.
+    ///
+    /// - Growth copy: old + doubled record buffer (`record_buffer`).
+    /// - Segment flush: the full record buffer, at most two thirds of
+    ///   `record_buffer` since no growth copy is live, with the Blooms and the
+    ///   descriptor value built for the flush.
+    ///
+    /// Key arrays, the open descriptor page and the pending spill block
+    /// persist through both moments. Every term can reach its bound in the
+    /// same segment (a first record that leaves the doubled capacity just
+    /// under the target, then minimal records, spilled values pending), so
+    /// the sum is the real upper bound of the canonical stage.
     pub const fn total(&self) -> u64 {
-        self.record_buffer
-            + self.key_arrays
-            + self.descriptor_page
-            + self.blooms
-            + self.descriptor_value
-            + self.spill_block
+        let flush = self.record_buffer / 3 * 2 + self.blooms + self.descriptor_value;
+        let moment = if flush > self.record_buffer {
+            flush
+        } else {
+            self.record_buffer
+        };
+        moment + self.key_arrays + self.descriptor_page + self.spill_block
     }
 }
 
@@ -135,6 +146,31 @@ mod tests {
         assert_eq!(default.record_buffer, 3 * 4 * 1024 * 1024);
         assert_eq!(default.key_arrays, 32 * (4 * 1024 * 1024u64).div_ceil(36));
         assert_eq!(default.spill_block, 1024 * 1024);
+        // Flush-time Blooms and descriptor value never coincide with the
+        // growth copy; at the default target the growth copy is larger.
+        assert_eq!(
+            default.total(),
+            default.record_buffer
+                + default.key_arrays
+                + default.descriptor_page
+                + default.spill_block
+        );
+        let small = CanonicalCheckpointWriterFloor::new(
+            CanonicalSegmentConfig {
+                target_segment_bytes: NonZeroU64::new(256 * 1024).unwrap(),
+                ..CanonicalSegmentConfig::default()
+            },
+            PropertySpillConfig::default(),
+        );
+        assert_eq!(
+            small.total(),
+            2 * 256 * 1024
+                + small.blooms
+                + small.descriptor_value
+                + small.key_arrays
+                + small.descriptor_page
+                + small.spill_block
+        );
         let doubled = CanonicalCheckpointWriterFloor::new(
             CanonicalSegmentConfig {
                 target_segment_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
