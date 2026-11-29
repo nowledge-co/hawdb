@@ -535,6 +535,23 @@ Reader actions map to `Database::begin_read_transaction` and `ReaderPin::drop`.
 Publication and reclamation map to `DurableStore::publish_checkpoint_manifest`
 and `DurableStore::reclaim_old_generations`.
 
+## Block Checkpoint Reclamation
+
+`HawDBBlockReclamation.tla` models block-level COW checkpoint generations. A
+manifest may become durable only after every block it references is published,
+and selecting that manifest is the generation commit point. The selected
+manifest and every retained or reader-pinned manifest are block roots:
+reclamation may remove only blocks that no retained manifest references, so
+blocks shared by generations survive and a live block is never swept. A crash
+keeps the selected generation, retained manifests and published blocks while
+dropping transient writer and reader state, so it cannot select an incomplete
+generation. Reclamation is disabled while a reader exists. The active
+retention policy is chosen nondeterministically in `Init`: `current-and-previous`
+keeps the selected generation and its immediate predecessor, while
+`current-only` may drop the predecessor and its exclusive blocks. The
+[action mapping, inductive safety argument, mutation controls and proof
+limits](BLOCK_RECLAMATION_PROOF.md) are recorded separately.
+
 ## External Search Projection Changefeed
 
 `HawDBProjectionChangefeed.tla` models the unified graph and relational
