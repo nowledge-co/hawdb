@@ -430,6 +430,7 @@ impl DatabaseCheckpointSource {
             governor,
             hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
             ceiling,
+            false,
             task,
             wait,
         )?;

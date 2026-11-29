@@ -808,6 +808,8 @@ impl EmbeddedStoreHandle {
             &governor,
             working_memory_bytes.saturating_add(shadow_admission_bytes),
             ceiling,
+            // The typed maintenance permit this replaces was blocking.
+            true,
             task_context,
             wait,
         )

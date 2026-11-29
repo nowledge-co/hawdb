@@ -52,6 +52,7 @@ pub fn admit_explicit_maintenance(
     governor: &RuntimeGovernor,
     owner_memory_bytes: u64,
     working_ceiling_bytes: u64,
+    blocking: bool,
     task: &RuntimeTaskContext,
     wait: RuntimeAdmissionWait,
 ) -> hawdb_core::Result<RuntimeMaintenanceWork> {
@@ -62,6 +63,7 @@ pub fn admit_explicit_maintenance(
             owner_memory_bytes,
             working_ceiling_bytes,
             1,
+            blocking,
             task.clone(),
             wait,
         )

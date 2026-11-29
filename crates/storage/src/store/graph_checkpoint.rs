@@ -745,6 +745,7 @@ impl GraphStore {
             governor,
             crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
             crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+            false,
             task,
             wait,
         )?;
@@ -827,6 +828,7 @@ impl GraphStore {
             &governor,
             owner_memory_bytes,
             ceiling,
+            false,
             task,
             wait,
         )?;

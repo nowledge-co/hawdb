@@ -147,20 +147,25 @@ impl RuntimeGovernor {
     /// the admitted priority: Foreground charges are not shed under critical
     /// pressure and, while the owner is the governor's only active task, may
     /// exceed the dynamic budget within capacity and sensed availability.
+    /// `blocking` also takes one of the governor's blocking-task slots, for
+    /// callers whose maintenance permits were blocking before #2070.
     /// Callers must not hold locks a permit holder needs while waiting.
+    #[allow(clippy::too_many_arguments)]
     pub fn admit_incremental_maintenance_waiting(
         &self,
         priority: RuntimeWorkPriority,
         owner_memory_bytes: u64,
         working_ceiling_bytes: u64,
         io_slots: usize,
+        blocking: bool,
         parent: RuntimeTaskContext,
         wait: RuntimeAdmissionWait,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
         let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
             .with_cpu_slots(1)
             .with_memory_bytes(owner_memory_bytes)
-            .with_io_wave_slots(io_slots);
+            .with_io_wave_slots(io_slots)
+            .with_blocking(blocking);
         let execution = match wait {
             RuntimeAdmissionWait::Refuse => {
                 let rank = Self::effective_queue_rank(priority, &parent);

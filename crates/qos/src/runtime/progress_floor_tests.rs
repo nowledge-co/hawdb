@@ -252,6 +252,7 @@ fn foreground_incremental_owner(governor: &RuntimeGovernor) -> RuntimeMaintenanc
             64 * 1024,
             2 * GIB,
             1,
+            false,
             RuntimeTaskContext::default(),
             RuntimeAdmissionWait::Refuse,
         )
@@ -372,6 +373,7 @@ fn explicit_maintenance_refuses_at_once_or_waits_for_its_deadline() {
             64 * 1024,
             GIB,
             1,
+            false,
             RuntimeTaskContext::default(),
             wait,
         )
