@@ -305,7 +305,10 @@ impl Error for RuntimeIoWaveError {
 mod admission;
 mod memory;
 mod work;
-pub use admission::{RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeWorkPriority};
+pub use admission::{
+    RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeWorkPriority,
+    DEFAULT_MAINTENANCE_ADMISSION_WAIT,
+};
 pub use memory::{
     RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryTarget,
 };
@@ -604,6 +607,21 @@ impl RuntimeTaskContext {
     /// wait (Consumer publication waits up to 5 s).
     pub fn explicit_admission_wait(&self) -> Option<RuntimeAdmissionWait> {
         self.admission_wait
+    }
+
+    /// The explicit admission wait policy, or a wait of `default` from now
+    /// when the caller left it unset. An explicit
+    /// [`RuntimeAdmissionWait::Refuse`] still refuses at once. A default that
+    /// overflows the clock waits without an admission deadline.
+    pub fn admission_wait_or_default(
+        &self,
+        default: crate::time::Duration,
+    ) -> RuntimeAdmissionWait {
+        self.admission_wait.unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(default)
+                .map_or(RuntimeAdmissionWait::Unbounded, RuntimeAdmissionWait::Until)
+        })
     }
 
     /// Records each runtime admission made for this task, and how long it

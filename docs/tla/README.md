@@ -1354,6 +1354,19 @@ Foreground priority and a request no larger than sensed available memory.
 from an idle governor; the capacity properties above are unchanged. Dropping
 the idle condition from `FloorAdmits` reports `BudgetOvercommitOnlyFromIdle`.
 
+The incremental floor ([#2070](https://github.com/nowledge-co/hawdb/issues/2070))
+extends the floor to allocation charges of an admitted owner (`Grow`): a
+charge within the uncommitted budget is admitted, and above it only when the
+owner is the only admitted one and the total stays within capacity. The
+implementation further requires a running Foreground owner with a memory
+controller (explicit checkpoint, backup and compaction) and a total no larger
+than sensed available memory. `BudgetOvercommitOnlyFromIdle` now allows an
+over-budget step only from at most one admitted owner, and
+`SharedGovernorNeverGrowsAboveBudget` checks that a step growing the
+admitted bytes of a governor with two or more admitted owners never ends
+above the budget. Dropping
+`SoleOwner` from `GrowFloorAdmits` reports `BudgetOvercommitOnlyFromIdle`.
+
 Mutation testing sizes the instance (`MaxCapacity = 3`, two waiters): skipping
 the static capacity check reports `SubmissionNeverWaitsAboveCapacity`, letting
 a refresh raise budget above capacity reports `TypeOK` alongside

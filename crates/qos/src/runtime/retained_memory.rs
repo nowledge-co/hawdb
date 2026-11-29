@@ -147,14 +147,19 @@ impl RuntimeGovernorInner {
         priority: RuntimeWorkPriority,
         bytes: u64,
     ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
-        self.reserve_retained_memory_with_floor(priority, bytes, 0)
+        self.reserve_retained_memory_with_floor(priority, bytes, 0, false)
     }
 
+    /// `irreducible_bytes` is subtracted from capacity (an owner's fixed
+    /// charge). `progress_floor` lets a Foreground charge exceed the dynamic
+    /// budget under [`incremental_progress_floor_admits`]; callers pass it
+    /// only for a live incremental owner.
     pub(super) fn reserve_retained_memory_with_floor(
         self: &Arc<Self>,
         priority: RuntimeWorkPriority,
         bytes: u64,
         irreducible_bytes: u64,
+        progress_floor: bool,
     ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
         let mut state = mutex_lock(&self.state);
         let capacity = state.process_memory_policy.as_ref().map_or(
@@ -189,7 +194,11 @@ impl RuntimeGovernorInner {
             .limits
             .memory_budget_bytes
             .saturating_sub(state.admitted_memory_bytes);
-        if bytes > available {
+        if bytes > available
+            && !(progress_floor
+                && priority == RuntimeWorkPriority::Foreground
+                && incremental_progress_floor_admits(&state, bytes))
+        {
             return Err(admission_error_value(
                 RuntimeAdmissionCode::MemorySaturated,
                 bytes,
@@ -225,6 +234,27 @@ impl RuntimeGovernorInner {
             process_memory,
         })
     }
+}
+
+/// The progress floor (#2003) for incremental charges of a Foreground owner
+/// (#2070): when that owner is the governor's only active task, one of its
+/// allocation charges may exceed the dynamic, availability-derived budget.
+/// Everything this governor has admitted plus the charge must still fit both
+/// the memory capacity and the sensed available memory; unsensed availability
+/// means no floor. The caller guarantees the owner holds its execution permit,
+/// so a single active Foreground task with no Background task is that owner.
+fn incremental_progress_floor_admits(state: &RuntimeGovernorState, bytes: u64) -> bool {
+    let Some(total) = state.admitted_memory_bytes.checked_add(bytes) else {
+        return false;
+    };
+    state.active_foreground_tasks == 1
+        && state.active_background_tasks == 0
+        && total <= state.limits.memory_capacity_bytes
+        && state
+            .resources
+            .memory
+            .effective_available_bytes
+            .is_some_and(|available| total <= available)
 }
 
 impl Drop for RuntimeRetainedMemory {

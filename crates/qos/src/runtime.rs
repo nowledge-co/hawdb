@@ -23,8 +23,8 @@ use crate::{IoConcurrencyBudget, RuntimeMemoryPressure, RuntimeResourceSnapshot}
 use hawdb_core::time::{Duration, Instant};
 pub use hawdb_core::{RuntimeAdmissionCode, RuntimeAdmissionError};
 use hawdb_core::{
-    RuntimeCancellationReason, RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit,
-    RuntimeMemoryReservation, RuntimeTaskContext,
+    RuntimeAdmissionWait, RuntimeCancellationReason, RuntimeIoWaveController, RuntimeIoWaveError,
+    RuntimeIoWavePermit, RuntimeMemoryReservation, RuntimeTaskContext,
 };
 use std::collections::VecDeque;
 use std::error::Error;
@@ -671,6 +671,19 @@ impl Error for RuntimeAdmissionWaitError {
         match self {
             Self::Refused { error, .. } => Some(error),
             Self::Stopped(reason) => Some(reason),
+        }
+    }
+}
+
+/// A refused wait is the typed, retryable `RuntimeAdmissionRefused` carrying
+/// how long it queued; a stopped wait is `RuntimeTaskStopped`.
+impl From<RuntimeAdmissionWaitError> for hawdb_core::HawDBError {
+    fn from(error: RuntimeAdmissionWaitError) -> Self {
+        match error {
+            RuntimeAdmissionWaitError::Refused { error, waited } => {
+                Self::RuntimeAdmissionRefused(error.refusal().with_waited(waited))
+            }
+            RuntimeAdmissionWaitError::Stopped(reason) => Self::RuntimeTaskStopped(reason),
         }
     }
 }

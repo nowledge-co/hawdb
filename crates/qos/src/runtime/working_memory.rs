@@ -27,6 +27,10 @@ pub(super) struct GovernorMemoryController {
     governor: Arc<RuntimeGovernorInner>,
     ceiling: u64,
     incremental: bool,
+    /// The owner's admission priority. Incremental charges are made at this
+    /// priority: Background charges shed under critical pressure, Foreground
+    /// charges do not and may take the incremental progress floor.
+    priority: RuntimeWorkPriority,
     state: Mutex<WorkingMemoryState>,
 }
 
@@ -35,6 +39,9 @@ struct WorkingMemoryState {
     active: bool,
     charged_bytes: u64,
     peak_charged_bytes: u64,
+    /// Whether the owning maintenance work currently holds its execution
+    /// permit. Only a live owner can be the governor's sole active task.
+    execution_live: bool,
     reservation: Option<WorkingMemoryReservation>,
     /// Incremental mode: memory admitted up front for this owner's
     /// allocations (#2081). Leases draw on it before charging the governor.
@@ -92,6 +99,7 @@ impl GovernorMemoryController {
             governor: governor.clone(),
             ceiling: request.memory_bytes,
             incremental: false,
+            priority: request.priority,
             state: Mutex::new(WorkingMemoryState {
                 active: true,
                 charged_bytes: 0,
@@ -99,6 +107,7 @@ impl GovernorMemoryController {
                 floor: None,
                 floor_used: 0,
                 floor_released: false,
+                execution_live: false,
                 reservation: Some(WorkingMemoryReservation {
                     governor,
                     bytes: request.reserved_memory_bytes(),
@@ -134,6 +143,12 @@ impl GovernorMemoryController {
         {
             floor.shrink_to(used);
         }
+    }
+
+    /// Records whether the owner holds its execution permit, which decides
+    /// whether a Foreground incremental charge may take the progress floor.
+    pub(super) fn set_execution_live(&self, live: bool) {
+        mutex_lock(&self.state).execution_live = live;
     }
 
     pub(super) fn report(&self) -> RuntimeMaintenanceMemoryReport {
@@ -190,9 +205,10 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
             .0
             .governor
             .reserve_retained_memory_with_floor(
-                RuntimeWorkPriority::Background,
+                self.0.priority,
                 extra,
                 owner + state.floor_bytes(),
+                false,
             )
             .map_err(|error| RuntimeMemoryError::AdmissionDenied {
                 requested_bytes: error.requested,

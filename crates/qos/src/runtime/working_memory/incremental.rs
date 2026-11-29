@@ -56,17 +56,22 @@ impl GovernorMemoryController {
             });
         }
         // Draw on the up-front floor first; only the rest competes with
-        // other work for governor memory.
+        // other work for governor memory. That rest is charged at the
+        // owner's priority. A Foreground owner that holds its execution
+        // permit may take the incremental progress floor (#2070) when it is
+        // the governor's only active task.
         let floor = if state.floor_released {
             0
         } else {
             charged.min(state.floor_bytes() - state.floor_used)
         };
         let beyond = charged - floor;
+        let progress_floor =
+            self.priority == RuntimeWorkPriority::Foreground && state.execution_live;
         let memory = (beyond > 0)
             .then(|| {
                 self.governor.reserve_retained_memory_with_floor(
-                    RuntimeWorkPriority::Background,
+                    self.priority,
                     beyond,
                     state
                         .reservation
@@ -74,6 +79,7 @@ impl GovernorMemoryController {
                         .expect("active incremental controller retains its owner")
                         .bytes
                         + state.floor_bytes(),
+                    progress_floor,
                 )
             })
             .transpose()

@@ -128,10 +128,57 @@ impl RuntimeGovernor {
                 RuntimeWorkPriority::Background,
                 floor_bytes,
                 owner_memory_bytes,
+                false,
             )?;
             work.memory.set_floor(floor);
         }
         Ok(work)
+    }
+
+    /// Admits caller-requested (explicit) maintenance with a memory
+    /// controller at `priority`, like [`Self::try_admit_incremental_maintenance`]
+    /// but under the caller's admission wait (#2070).
+    ///
+    /// The owner request is `priority` Maintenance with one CPU slot,
+    /// `owner_memory_bytes` and wave-scoped I/O. `wait` selects the
+    /// admission: [`RuntimeAdmissionWait::Refuse`] tries once,
+    /// `Until`/`Unbounded` queue through [`Self::admit_waiting`] under
+    /// `parent`'s cancellation and deadline. Incremental charges are made at
+    /// the admitted priority: Foreground charges are not shed under critical
+    /// pressure and, while the owner is the governor's only active task, may
+    /// exceed the dynamic budget within capacity and sensed availability.
+    /// Callers must not hold locks a permit holder needs while waiting.
+    pub fn admit_incremental_maintenance_waiting(
+        &self,
+        priority: RuntimeWorkPriority,
+        owner_memory_bytes: u64,
+        working_ceiling_bytes: u64,
+        io_slots: usize,
+        parent: RuntimeTaskContext,
+        wait: RuntimeAdmissionWait,
+    ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
+        let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
+            .with_cpu_slots(1)
+            .with_memory_bytes(owner_memory_bytes)
+            .with_io_wave_slots(io_slots);
+        let execution = match wait {
+            RuntimeAdmissionWait::Refuse => {
+                let rank = Self::effective_queue_rank(priority, &parent);
+                let permit = self.try_admit_ranked(request, rank).map_err(|error| {
+                    RuntimeAdmissionWaitError::Refused {
+                        error,
+                        waited: None,
+                    }
+                })?;
+                parent.record_admission(Duration::ZERO);
+                permit
+            }
+            RuntimeAdmissionWait::Until(deadline) => {
+                self.admit_waiting(request, &parent, Some(deadline))?
+            }
+            RuntimeAdmissionWait::Unbounded => self.admit_waiting(request, &parent, None)?,
+        };
+        Ok(self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent))
     }
 
     fn try_admit_maintenance_memory(
@@ -143,13 +190,29 @@ impl RuntimeGovernor {
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionError> {
         let request =
             RuntimeWorkRequest::background_maintenance(memory_bytes).with_io_wave_slots(io_slots);
-        let mut execution = self.try_admit(request)?;
+        let execution = self.try_admit(request)?;
+        Ok(self.maintenance_work(request, execution, working_ceiling, parent))
+    }
+
+    fn maintenance_work(
+        &self,
+        request: RuntimeWorkRequest,
+        mut execution: RuntimePermit,
+        working_ceiling: Option<u64>,
+        parent: RuntimeTaskContext,
+    ) -> RuntimeMaintenanceWork {
         // Transfer the memory owner before releasing any execution admission.
         // The initial charge remains in the governor and the host RSS policy.
-        let mut memory = execution
-            .memory_controller
-            .take()
-            .expect("background maintenance owns a working-memory controller");
+        // Background maintenance permits already own a controller; any other
+        // maintenance admitted here gets one with the same ownership rules.
+        let mut memory = match execution.memory_controller.take() {
+            Some(memory) => memory,
+            None => Arc::new(working_memory::GovernorMemoryController::new(
+                Arc::clone(&execution.governor),
+                execution.request,
+                execution.process_memory_reservation.take(),
+            )),
+        };
         if let Some(ceiling) = working_ceiling {
             Arc::get_mut(&mut memory)
                 .expect("working memory has not been bound to a task")
@@ -164,7 +227,7 @@ impl RuntimeGovernor {
             task: None,
         };
         work.bind(parent);
-        Ok(work)
+        work
     }
 }
 
@@ -193,6 +256,7 @@ impl RuntimeMaintenanceWork {
         if let Some(task) = self.task.take() {
             task.cancellation().cancel();
         }
+        self.memory.set_execution_live(false);
         self.execution.take();
     }
 
@@ -210,6 +274,7 @@ impl RuntimeMaintenanceWork {
     }
 
     fn bind(&mut self, parent: RuntimeTaskContext) {
+        self.memory.set_execution_live(true);
         let reservation = RuntimeMemoryReservation::new(self.memory.ceiling(), 0);
         let reservation = parent
             .memory_reservation()
