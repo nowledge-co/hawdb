@@ -188,6 +188,11 @@ fn mid_checkpoint_charge_refusal_is_a_typed_budget_refusal() {
         panic!("expected a typed budget refusal, got {error:?}");
     };
     assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(error.code(), "resource_budget_exceeded");
+    assert!(
+        !error.is_retryable(),
+        "retrying a budget refusal is host policy"
+    );
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(checkpointed(&db), before);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
@@ -623,4 +628,34 @@ fn queued_concurrent_checkpoint_lets_writers_commit() {
         .unwrap()
         .rows;
     assert_eq!(rows[0]["c"], crate::Value::Int(COMMITS as i64));
+}
+
+#[test]
+fn concurrent_mid_checkpoint_charge_refusal_stays_typed() {
+    let fixture = Fixture::new();
+    let rows = 512;
+    let peak = measured_peak(&Fixture::new(), rows);
+    let governor = pinned_governor(4, peak * 3);
+    let mut db = seeded(&fixture, rows);
+    db.set_runtime_governor(governor.clone());
+    let db = db.into_concurrent();
+    let other = hold_cpu(&governor);
+    let error = db.checkpoint_context(&refuse()).unwrap_err();
+    let HawDBError::ResourceBudgetExceeded(budget_error) = &error else {
+        panic!("expected a typed budget refusal, got {error:?}");
+    };
+    assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(error.code(), "resource_budget_exceeded");
+    assert!(!error.is_retryable());
+    // An up-front refusal is the retryable typed admission refusal.
+    let hog = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(peak * 3 / 4, 0).with_blocking(false))
+        .unwrap();
+    let error = db.checkpoint_context(&refuse()).unwrap_err();
+    assert_eq!(error.code(), "runtime_admission_refused");
+    assert!(error.is_retryable());
+    drop(hog);
+    drop(other);
+    db.checkpoint_context(&refuse()).unwrap();
+    assert_idle(&governor);
 }

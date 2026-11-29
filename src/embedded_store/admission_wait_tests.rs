@@ -1143,3 +1143,100 @@ fn cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit() {
     drop(handle);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A pinned 4-CPU governor on an 8 GiB host (2 GiB capacity) whose dynamic
+/// budget is `budget`, a quarter of the sensed `4 * budget` available.
+fn budget_governor(budget: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            result_budget_bytes: 16 * 1024,
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(4 * budget), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_budget_bytes, budget);
+    governor
+}
+
+#[test]
+fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
+    // #2070, for embedders such as Mem: a refused explicit checkpoint is a
+    // typed error with a stable code, never Execution or Storage text, and
+    // never poisons the handle; Mem decides whether to retry it.
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-typed-checkpoint-refusal-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut database = Database::open_with_config(
+        &root,
+        DatabaseConfig {
+            execution_memory: crate::executor::ExecutionMemoryConfig {
+                blocking_operator_bytes: NonZeroUsize::new(32 * 1024).unwrap(),
+                ..DatabaseConfig::default().execution_memory
+            },
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    for id in 0..2048 {
+        database
+            .query(&format!(
+                "CREATE (:Memory {{id: {id}, body: '{}'}})",
+                "m".repeat(1024)
+            ))
+            .unwrap();
+    }
+    let shadow = database.columnar_shadow_admission_bytes().unwrap();
+    let owner = 32 * 1024 + shadow;
+    // The owner fits the 1 MiB budget; the checkpoint's own charges (its
+    // canonical record accumulator alone is about 2 MiB) do not while another
+    // active task keeps the progress floor off. Alone, the floor admits them
+    // within the 4 MiB sensed available.
+    let budget = 1 << 20;
+    assert!(owner < budget / 2);
+    let governor = budget_governor(budget);
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
+    let refuse =
+        RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse);
+    let other = hold_cpu(&governor);
+    for result in [handle.checkpoint_context(&refuse), handle.checkpoint()] {
+        let error = result.unwrap_err();
+        let HawDBError::ResourceBudgetExceeded(budget) = &error else {
+            panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
+        };
+        assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
+        assert_eq!(error.code(), "resource_budget_exceeded");
+        // A budget refusal is not retryable by `HawDBError::is_retryable`;
+        // whether to retry it is the host's policy.
+        assert!(!error.is_retryable());
+        assert!(!handle.storage_handle_poisoned().unwrap());
+    }
+    // An up-front refusal: the owner itself does not fit beside a holder.
+    let hog = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(budget - owner / 2, 0).with_blocking(false))
+        .unwrap();
+    let error = handle.checkpoint_context(&refuse).unwrap_err();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        panic!("an up-front refusal must stay typed, got {error:?}");
+    };
+    assert_eq!(refusal.code, "memory_saturated");
+    assert_eq!(error.code(), "runtime_admission_refused");
+    assert!(error.is_retryable());
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(hog);
+    drop(other);
+    // Once the other task is gone the floor lets the same checkpoint finish.
+    handle.checkpoint_context(&refuse).unwrap();
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
