@@ -266,22 +266,48 @@ of storing its console output under `docs/benchmarks/`.
 
 CI checks the TLA+ models (`docs/tla/`) only after merge, in the `ci/skein-tla`
 postsubmit; there is no pre-merge model-checking job. A PR that adds or changes
-a `.tla` or `.cfg` file must therefore carry its own TLC result for every
-changed model:
+a `.tla` or `.cfg` file under `docs/tla/` must therefore carry its own TLC
+result for **every check target affected by the change**, not only the changed
+model's own check:
+
+- a module that other models `EXTENDS` is a Bazel dependency of their checks
+  (for example `HawDBAgedWriterProgress.tla` extends
+  `HawDBGovernedWriterProgress`, so changing the latter also affects
+  `HawDBAgedWriterProgress_check`);
+- a mutant configuration under `docs/tla/mutants/` has its own check target
+  (`<Mutant>_check`), which expects a violation rather than success.
+
+List the affected targets with a reverse-dependency query over the changed
+files, then build each one and read its evidence:
 
 ```bash
-bazel build //docs/tla:<Model>_check.run
-grep -E 'Model checking completed|states generated' \
-  bazel-bin/docs/tla/<Model>_check.run.tlc-evidence/tlc.log
-cat bazel-bin/docs/tla/<Model>_check.run.tlc-evidence/result.txt
+changed=$(git diff --name-only origin/main...HEAD -- docs/tla \
+  | grep -E '\.(tla|cfg)$' | sed 's|^docs/tla/|//docs/tla:|' | paste -sd' ')
+bazel query "kind('_tla_check.*|.*_test', rdeps(//docs/tla/..., set($changed)))" \
+  | grep '_check\.run$'
+bazel build <each listed //docs/tla:<Check>_check.run target>
+cat bazel-bin/docs/tla/<Check>_check.run.tlc-evidence/result.txt
+grep -E 'Model checking completed|states generated|^Error:' \
+  bazel-bin/docs/tla/<Check>_check.run.tlc-evidence/tlc.log
 ```
 
-The action is keyed by the model, its configuration and the pinned TLC JAR, so
-a changed model always reruns, and a cache hit reuses the log of a run with the
-same inputs. Paste the `Model checking completed. No error has been found.`
-line, the generated and distinct state counts, and the `result.txt` outcome
-(`ok`, exit `0`) into the PR's evidence section. When the change adds a new
-property or invariant, also name it and confirm it is listed in the `.cfg`.
+The action is keyed by the model, its configuration, its TLA dependencies and
+the pinned TLC JAR, so an affected check always reruns, and a cache hit reuses
+the log of a run with the same inputs. Paste into the PR's evidence section,
+per affected target:
+
+- **positive checks** (`docs/tla/<Model>.cfg`): the `Model checking
+  completed. No error has been found.` line, the generated and distinct state
+  counts, and `result.txt` (`ok`, exit `0`);
+- **mutant checks** (`docs/tla/mutants/<Mutant>.cfg`): `result.txt` showing
+  the expected outcome declared in `docs/tla/BUILD.bazel` (for example
+  `invariant_violation` with TLC's exit code) and the first `Error:` line
+  naming the expected invariant or property. A mutant is registered with its
+  expected invariant in `docs/tla/mutants/mutants.txt`; a change there is
+  covered by the same rule.
+
+When the change adds a new property or invariant, also name it and confirm it
+is listed in the `.cfg`.
 
 ## Review and merge
 
@@ -292,7 +318,9 @@ requirement is not met; documentation and maintenance PRs follow the same rule.
 
 For a PR that changes `docs/tla/`, verify that the evidence section contains
 the TLC result described in [TLA+ model changes](#tla-model-changes) for every
-changed model, at the current head; request it when missing.
+affected check target (including models that extend a changed module and
+mutant checks, with their expected outcome), at the current head; request it
+when missing.
 
 Reviewers explain findings with the trigger, violated invariant or measurable
 impact, relevant source path, and a focused correction or validation request.
