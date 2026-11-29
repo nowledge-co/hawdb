@@ -475,7 +475,7 @@ pub enum HawDBError {
     /// application order is reported. Nothing was written. Not a storage
     /// failure and never poisoning: open the database writable to upgrade.
     /// Displays as the `execution error` it was reported as before.
-    SystemSchemaUpgradeRequired {
+    SchemaMigrationRequired {
         owner: String,
         installed_version: u64,
         expected_version: u64,
@@ -675,7 +675,7 @@ impl Display for HawDBError {
             HawDBError::CapabilityUnavailable { capability } => {
                 write!(f, "capability unavailable: {}", capability.as_str())
             }
-            HawDBError::SystemSchemaUpgradeRequired {
+            HawDBError::SchemaMigrationRequired {
                 owner,
                 installed_version,
                 expected_version,
@@ -1515,7 +1515,7 @@ impl HawDBError {
             Self::TransactionReadDependencyRefused { .. } => "transaction_read_dependency_refused",
             Self::AppendSequenceExhausted { .. } => "append_sequence_exhausted",
             Self::CapabilityUnavailable { .. } => "capability_unavailable",
-            Self::SystemSchemaUpgradeRequired { .. } => "system_schema_upgrade_required",
+            Self::SchemaMigrationRequired { .. } => "system_schema_upgrade_required",
             Self::ReadOnly { .. } => "read_only",
             Self::BranchCommandUnsupported { .. } => "branch_command_unsupported",
             Self::BranchBusy { .. } => "branch_busy",
@@ -1731,7 +1731,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         HawDBError::CapabilityUnavailable {
             capability: RuntimeCapability::VectorSearch,
         },
-        HawDBError::SystemSchemaUpgradeRequired {
+        HawDBError::SchemaMigrationRequired {
             owner: "sample".into(),
             installed_version: 1,
             expected_version: 2,
@@ -1820,7 +1820,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::TransactionReadDependencyRefused { .. } => 32,
         HawDBError::AppendSequenceExhausted { .. } => 33,
         HawDBError::CapabilityUnavailable { .. } => 34,
-        HawDBError::SystemSchemaUpgradeRequired { .. } => 35,
+        HawDBError::SchemaMigrationRequired { .. } => 35,
         HawDBError::ReadOnly { .. } => 36,
         HawDBError::BranchCommandUnsupported { .. } => 37,
         HawDBError::BranchBusy { .. } => 38,
@@ -1879,7 +1879,7 @@ mod code_tests {
                 false,
             ),
             (
-                HawDBError::SystemSchemaUpgradeRequired {
+                HawDBError::SchemaMigrationRequired {
                     owner: "app".into(),
                     installed_version: 1,
                     expected_version: 2,

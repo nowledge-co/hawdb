@@ -275,7 +275,7 @@ fn wal_record_limit_is_delivered_as_its_own_kind() {
 
 #[test]
 fn system_schema_upgrade_required_reports_its_kind_and_keeps_its_message() {
-    let error = HawDBError::SystemSchemaUpgradeRequired {
+    let error = HawDBError::SchemaMigrationRequired {
         owner: "host.documents".to_owned(),
         installed_version: 1,
         expected_version: 2,

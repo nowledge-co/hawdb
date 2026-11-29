@@ -44,7 +44,7 @@ mod value;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use crate::api::{Database, DatabaseReadTransaction, SystemSchemaRegistry};
+use crate::api::{Database, DatabaseReadTransaction, SchemaMigrationRegistry};
 use crate::embedded::HawDBEmbedded;
 use crate::{HawDBError, Result};
 
@@ -206,10 +206,10 @@ impl Database {
     /// Builds a new database at `destination` (which must not exist) from the
     /// logical dump at `source`, and publishes it only on complete success.
     ///
-    /// Migration records of application [`SystemSchemaRegistry`] owners are
+    /// Migration records of application [`SchemaMigrationRegistry`] owners are
     /// restored, but without a registry only their shape can be checked; the
     /// registry is verified against them when the host applies it on open.
-    /// [`Database::import_logical_dump_with_system_schema`] verifies it before
+    /// [`Database::import_logical_dump_with_schema_migrations`] verifies it before
     /// anything is written.
     pub fn import_logical_dump(
         source: impl AsRef<Path>,
@@ -234,11 +234,11 @@ impl Database {
     ///
     /// Import applies no migration. Migrations pending in `registries` are
     /// applied when the host registers them on open.
-    pub fn import_logical_dump_with_system_schema(
+    pub fn import_logical_dump_with_schema_migrations(
         source: impl AsRef<Path>,
         destination: impl AsRef<Path>,
         options: &LogicalDumpOptions,
-        registries: &[SystemSchemaRegistry],
+        registries: &[SchemaMigrationRegistry],
     ) -> Result<LogicalDumpImportReport> {
         import::import(
             source.as_ref(),
@@ -246,6 +246,18 @@ impl Database {
             options,
             Some(registries),
         )
+    }
+
+    /// Former name of [`Database::import_logical_dump_with_schema_migrations`];
+    /// a plain alias kept for existing embedders (to be deprecated in a later
+    /// release).
+    pub fn import_logical_dump_with_system_schema(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        options: &LogicalDumpOptions,
+        registries: &[SchemaMigrationRegistry],
+    ) -> Result<LogicalDumpImportReport> {
+        Self::import_logical_dump_with_schema_migrations(source, destination, options, registries)
     }
 }
 

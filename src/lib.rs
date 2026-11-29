@@ -188,6 +188,7 @@ pub use api::{
     RelationalMutationResult, RelationalOperatorCardinalityProfile, RelationalOperatorId,
     RelationalOperatorKind, RelationalSqlIndexReadProfile, RelationalSqlReadProfile,
     RelationalSqlRowReadProfile, RelationalSqlStageTimings, ScheduledSearchProjectionCatchUpReport,
+    SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
     ScoreFeature, ScoringCombination, ScoringEvaluation, ScoringFeatureSource, ScoringProgram,
     ScoringProgramError, ScoringProgramShape, ScoringRequest, ScoringSpec, ScoringSpecError,
     ScoringTerm, SearchIndexScanEvidence, SearchProjectionCatchUpReport,

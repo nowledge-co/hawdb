@@ -15,20 +15,20 @@
 //! Registry migrations that carry Cypher graph schema DDL next to SQL.
 
 use super::*;
-use crate::{SystemSchemaMigration, SystemSchemaRegistry};
+use crate::{SchemaMigration, SchemaMigrationRegistry};
 
 const OWNER: &str = "nowledge.graph";
 
-fn index_registry() -> SystemSchemaRegistry {
-    SystemSchemaRegistry::new(
+fn index_registry() -> SchemaMigrationRegistry {
+    SchemaMigrationRegistry::new(
         OWNER,
         [
-            SystemSchemaMigration::new(
+            SchemaMigration::new(
                 1,
                 "create_graph_audit",
                 ["CREATE TABLE graph_audit (id TEXT PRIMARY KEY)"],
             ),
-            SystemSchemaMigration::new(2, "index_memory_ids", Vec::<String>::new())
+            SchemaMigration::new(2, "index_memory_ids", Vec::<String>::new())
                 .with_cypher(["CREATE INDEX ON :Memory(id)"]),
         ],
     )
@@ -73,7 +73,9 @@ fn cypher_index_migration_backfills_applies_once_and_is_used() {
                 .unwrap();
         }
         assert!(!has_memory_id_index(&mut db));
-        let report = db.apply_system_schema_registry(&index_registry()).unwrap();
+        let report = db
+            .apply_schema_migration_registry(&index_registry())
+            .unwrap();
         assert_eq!(report.applied_versions, vec![1, 2]);
         assert_eq!(owner_versions(&mut db, OWNER), vec![1, 2]);
         // Existing nodes were indexed in the migration's commit.
@@ -85,7 +87,9 @@ fn cypher_index_migration_backfills_applies_once_and_is_used() {
     {
         let mut db = Database::open(&path).unwrap();
         let epoch = db.commit_epoch().unwrap();
-        let report = db.apply_system_schema_registry(&index_registry()).unwrap();
+        let report = db
+            .apply_schema_migration_registry(&index_registry())
+            .unwrap();
         assert!(report.applied_versions.is_empty());
         assert_eq!(report.previous_version, 2);
         assert_eq!(db.commit_epoch().unwrap(), epoch);
@@ -123,9 +127,9 @@ fn a_failing_cypher_statement_publishes_no_owner() {
     let epoch = db.commit_epoch().unwrap();
     let registries = [
         index_registry(),
-        SystemSchemaRegistry::new(
+        SchemaMigrationRegistry::new(
             "nowledge.threads",
-            [SystemSchemaMigration::new(
+            [SchemaMigration::new(
                 1,
                 "unique_thread_ids",
                 ["CREATE TABLE thread_audit (id TEXT PRIMARY KEY)"],
@@ -134,7 +138,7 @@ fn a_failing_cypher_statement_publishes_no_owner() {
         ),
     ];
 
-    assert!(db.apply_system_schema_registries(&registries).is_err());
+    assert!(db.apply_schema_migration_registries(&registries).is_err());
 
     assert_eq!(db.commit_epoch().unwrap(), epoch);
     for owner in [OWNER, "nowledge.threads"] {
@@ -161,14 +165,11 @@ fn registry_cypher_is_limited_to_graph_schema_ddl() {
         "MATCH (m:Memory) RETURN m.id",
         "CHECKPOINT",
     ] {
-        let registry = SystemSchemaRegistry::new(
+        let registry = SchemaMigrationRegistry::new(
             OWNER,
-            [
-                SystemSchemaMigration::new(1, "not_ddl", Vec::<String>::new())
-                    .with_cypher([statement]),
-            ],
+            [SchemaMigration::new(1, "not_ddl", Vec::<String>::new()).with_cypher([statement])],
         );
-        let error = db.apply_system_schema_registry(&registry).unwrap_err();
+        let error = db.apply_schema_migration_registry(&registry).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -198,18 +199,19 @@ fn changing_an_applied_cypher_statement_is_checksum_drift() {
     let path = unique_test_dir("system_schema_cypher_drift");
     {
         let mut db = Database::open(&path).unwrap();
-        db.apply_system_schema_registry(&index_registry()).unwrap();
+        db.apply_schema_migration_registry(&index_registry())
+            .unwrap();
     }
-    let drifted = SystemSchemaRegistry::new(
+    let drifted = SchemaMigrationRegistry::new(
         OWNER,
         [
             index_registry().migrations()[0].clone(),
-            SystemSchemaMigration::new(2, "index_memory_ids", Vec::<String>::new())
+            SchemaMigration::new(2, "index_memory_ids", Vec::<String>::new())
                 .with_cypher(["CREATE INDEX ON :Memory(uuid)"]),
         ],
     );
     let mut db = Database::open(&path).unwrap();
-    let error = db.apply_system_schema_registry(&drifted).unwrap_err();
+    let error = db.apply_schema_migration_registry(&drifted).unwrap_err();
     assert!(error.to_string().contains("checksum or identity drifted"));
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
@@ -241,7 +243,9 @@ fn cypher_index_migration_applies_to_an_out_of_core_database() {
     {
         let mut db = open();
         assert!(db.storage_residency_report().unwrap().out_of_core);
-        let report = db.apply_system_schema_registry(&index_registry()).unwrap();
+        let report = db
+            .apply_schema_migration_registry(&index_registry())
+            .unwrap();
         assert_eq!(report.applied_versions, vec![1, 2]);
         // Without reopening, the first writes already seek the new index:
         // the migration published its persistent projection.
@@ -265,7 +269,7 @@ fn cypher_index_migration_applies_to_an_out_of_core_database() {
     }
     let mut db = open();
     assert!(db
-        .apply_system_schema_registry(&index_registry())
+        .apply_schema_migration_registry(&index_registry())
         .unwrap()
         .applied_versions
         .is_empty());
@@ -316,7 +320,9 @@ fn an_existing_index_is_reused_and_another_kind_is_kept() {
         db.query("CREATE (:Memory {id: 'k1', v: 0})").unwrap();
         db.query(existing).unwrap();
         let before = memory_id_index_kinds(&db);
-        let report = db.apply_system_schema_registry(&index_registry()).unwrap();
+        let report = db
+            .apply_schema_migration_registry(&index_registry())
+            .unwrap();
         assert_eq!(report.applied_versions, vec![1, 2], "{existing}");
         assert_eq!(owner_versions(&mut db, OWNER), vec![1, 2], "{existing}");
         let mut expected = before;

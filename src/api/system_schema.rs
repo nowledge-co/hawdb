@@ -25,15 +25,16 @@ use hawdb_relational::system_schema::{
     ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL, ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE,
 };
 pub use hawdb_relational::{
+    SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
     SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
 use hawdb_storage::relational::RelationalState;
 
 /// A registry's pending suffix, verified before any write.
 struct SystemSchemaPlan<'a> {
-    registry: &'a SystemSchemaRegistry,
+    registry: &'a SchemaMigrationRegistry,
     previous_version: u64,
-    pending: Vec<&'a SystemSchemaMigration>,
+    pending: Vec<&'a SchemaMigration>,
 }
 
 /// Validates the Cypher section of every migration: graph schema DDL only.
@@ -49,7 +50,7 @@ fn parse_system_schema_cypher(statement: &str) -> Result<hawdb_cypher::ast::Stat
     })
 }
 
-fn validate_system_schema_cypher(registry: &SystemSchemaRegistry) -> Result<()> {
+fn validate_system_schema_cypher(registry: &SchemaMigrationRegistry) -> Result<()> {
     use hawdb_cypher::ast::Statement;
     for migration in registry.migrations() {
         for statement in migration.cypher_statements() {
@@ -79,7 +80,9 @@ fn validate_system_schema_cypher(registry: &SystemSchemaRegistry) -> Result<()> 
 }
 
 /// Validates a set of registries a host supplied together.
-pub(crate) fn validate_system_schema_registries(registries: &[SystemSchemaRegistry]) -> Result<()> {
+pub(crate) fn validate_system_schema_registries(
+    registries: &[SchemaMigrationRegistry],
+) -> Result<()> {
     let engine_registry = engine_system_schema_registry();
     let mut owners = std::collections::BTreeSet::new();
     for registry in registries {
@@ -128,7 +131,7 @@ fn insert_migration_record(
 }
 
 /// The version that the engine's own system schema registry ends at in this
-/// build. [`Database::system_schema_status`] compares it with the version
+/// build. [`Database::schema_migration_status`] compares it with the version
 /// installed in an open database.
 pub fn engine_system_schema_expected_version() -> u64 {
     engine_system_schema_registry().current_version()
@@ -223,7 +226,7 @@ impl Database {
         })
     }
 
-    pub(super) fn apply_engine_system_schema(&mut self) -> Result<SystemSchemaUpgradeReport> {
+    pub(super) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
         let mut reports =
             self.apply_system_schema_registries_inner(&[&engine_system_schema_registry()])?;
         Ok(reports
@@ -231,16 +234,44 @@ impl Database {
             .expect("one system schema report per registry"))
     }
 
+    /// Former name of [`Self::apply_schema_migration_registry`]; a plain
+    /// alias kept for existing embedders (to be deprecated in a later
+    /// release).
+    pub fn apply_system_schema_registry(
+        &mut self,
+        registry: &SchemaMigrationRegistry,
+    ) -> Result<SchemaMigrationReport> {
+        self.apply_schema_migration_registry(registry)
+    }
+
+    /// Former name of [`Self::apply_schema_migration_registries`]; a plain
+    /// alias kept for existing embedders.
+    pub fn apply_system_schema_registries(
+        &mut self,
+        registries: &[SchemaMigrationRegistry],
+    ) -> Result<Vec<SchemaMigrationReport>> {
+        self.apply_schema_migration_registries(registries)
+    }
+
+    /// Former name of [`Self::schema_migration_status`]; a plain alias kept
+    /// for existing embedders.
+    pub fn system_schema_status(
+        &mut self,
+        registries: &[SchemaMigrationRegistry],
+    ) -> Result<Vec<SchemaMigrationStatus>> {
+        self.schema_migration_status(registries)
+    }
+
     /// Applies an ordered, append-only system schema owned by the engine or an
     /// embedding application.
     ///
     /// All pending DDL and its migration records are committed in one WAL
     /// transaction. Existing records are checksum-verified before any write.
-    pub fn apply_system_schema_registry(
+    pub fn apply_schema_migration_registry(
         &mut self,
-        registry: &SystemSchemaRegistry,
-    ) -> Result<SystemSchemaUpgradeReport> {
-        let mut reports = self.apply_system_schema_registries(std::slice::from_ref(registry))?;
+        registry: &SchemaMigrationRegistry,
+    ) -> Result<SchemaMigrationReport> {
+        let mut reports = self.apply_schema_migration_registries(std::slice::from_ref(registry))?;
         Ok(reports
             .pop()
             .expect("one system schema report per registry"))
@@ -261,10 +292,10 @@ impl Database {
     ///
     /// Reports are returned in slice order. The engine registry is applied
     /// first, in its own transaction, when it is pending.
-    pub fn apply_system_schema_registries(
+    pub fn apply_schema_migration_registries(
         &mut self,
-        registries: &[SystemSchemaRegistry],
-    ) -> Result<Vec<SystemSchemaUpgradeReport>> {
+        registries: &[SchemaMigrationRegistry],
+    ) -> Result<Vec<SchemaMigrationReport>> {
         let engine_registry = engine_system_schema_registry();
         validate_system_schema_registries(registries)?;
         // Application registries are recorded in the engine registry table,
@@ -299,19 +330,19 @@ impl Database {
     /// anything. It is available on read-only handles.
     ///
     /// Registries are validated and applied records checksum-verified as
-    /// [`Self::apply_system_schema_registries`] would, so a drifted or future
+    /// [`Self::apply_schema_migration_registries`] would, so a drifted or future
     /// schema is an error rather than a status. The engine registry is always
     /// reported, once, as the first entry.
     ///
     /// [`Database::open`] refuses a database whose engine schema is not
     /// current when it is opened read-only, with
-    /// [`HawDBError::SystemSchemaUpgradeRequired`]. An engine entry is
+    /// [`HawDBError::SchemaMigrationRequired`]. An engine entry is
     /// therefore pending only on an in-memory handle that recorded no schema
     /// yet.
-    pub fn system_schema_status(
+    pub fn schema_migration_status(
         &mut self,
-        registries: &[SystemSchemaRegistry],
-    ) -> Result<Vec<SystemSchemaStatus>> {
+        registries: &[SchemaMigrationRegistry],
+    ) -> Result<Vec<SchemaMigrationStatus>> {
         let engine_registry = engine_system_schema_registry();
         validate_system_schema_registries(registries)?;
         let registry_table_present = self.system_schema_registry_table_present()?;
@@ -328,7 +359,7 @@ impl Database {
                     0
                 };
                 let expected_version = registry.current_version();
-                Ok(SystemSchemaStatus {
+                Ok(SchemaMigrationStatus {
                     owner: registry.owner().to_string(),
                     installed_version,
                     expected_version,
@@ -352,8 +383,8 @@ impl Database {
     /// migrations in one transaction.
     fn apply_system_schema_registries_inner(
         &mut self,
-        registries: &[&SystemSchemaRegistry],
-    ) -> Result<Vec<SystemSchemaUpgradeReport>> {
+        registries: &[&SchemaMigrationRegistry],
+    ) -> Result<Vec<SchemaMigrationReport>> {
         let commit_epoch_before = self.commit_epoch()?;
         let mut plans = Vec::with_capacity(registries.len());
         for registry in registries {
@@ -365,7 +396,7 @@ impl Database {
             .collect::<Vec<_>>();
         if !pending_owners.is_empty() && self.config.read_only {
             let plan = pending_owners[0];
-            return Err(HawDBError::SystemSchemaUpgradeRequired {
+            return Err(HawDBError::SchemaMigrationRequired {
                 owner: plan.registry.owner().to_string(),
                 installed_version: plan.previous_version,
                 expected_version: plan.registry.current_version(),
@@ -422,7 +453,7 @@ impl Database {
             .zip(applied_versions)
             .map(|(plan, applied_versions)| {
                 let pending = !applied_versions.is_empty();
-                SystemSchemaUpgradeReport {
+                SchemaMigrationReport {
                     owner: plan.registry.owner().to_string(),
                     previous_version: plan.previous_version,
                     current_version: if pending {
@@ -446,7 +477,7 @@ impl Database {
     /// cannot use yet because its persistent projection is not published.
     fn registry_graph_indexes_await_checkpoint(
         &self,
-        registries: &[&SystemSchemaRegistry],
+        registries: &[&SchemaMigrationRegistry],
     ) -> Result<bool> {
         use hawdb_cypher::ast::Statement;
         use hawdb_storage::property_projection::PersistentPropertyProjectionKind as Kind;
@@ -489,7 +520,7 @@ impl Database {
     /// Verifies a registry against its applied records without writing.
     fn plan_system_schema_registry<'a>(
         &mut self,
-        registry: &'a SystemSchemaRegistry,
+        registry: &'a SchemaMigrationRegistry,
     ) -> Result<SystemSchemaPlan<'a>> {
         validate_system_schema_registry(registry)?;
         validate_system_schema_cypher(registry)?;
@@ -578,13 +609,13 @@ impl Database {
 
 #[cfg(test)]
 mod facade_tests {
-    use super::{SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaUpgradeReport};
+    use super::{SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport};
 
     #[test]
     fn facade_reexports_relational_system_schema_contracts_without_conversion() {
-        let _: fn(SystemSchemaMigration) -> hawdb_relational::SystemSchemaMigration = |value| value;
-        let _: fn(SystemSchemaRegistry) -> hawdb_relational::SystemSchemaRegistry = |value| value;
-        let _: fn(SystemSchemaUpgradeReport) -> hawdb_relational::SystemSchemaUpgradeReport =
+        let _: fn(SchemaMigration) -> hawdb_relational::SchemaMigration = |value| value;
+        let _: fn(SchemaMigrationRegistry) -> hawdb_relational::SchemaMigrationRegistry =
             |value| value;
+        let _: fn(SchemaMigrationReport) -> hawdb_relational::SchemaMigrationReport = |value| value;
     }
 }

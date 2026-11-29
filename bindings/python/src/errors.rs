@@ -417,7 +417,7 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 attributes.err().unwrap_or(exception)
             })
         }
-        HawDBError::SystemSchemaUpgradeRequired {
+        HawDBError::SchemaMigrationRequired {
             owner,
             installed_version,
             expected_version,
@@ -1284,7 +1284,7 @@ mod tests {
     fn system_schema_upgrade_required_is_a_non_retryable_execution_error_with_its_versions() {
         Python::initialize();
         Python::attach(|py| {
-            let error = HawDBError::SystemSchemaUpgradeRequired {
+            let error = HawDBError::SchemaMigrationRequired {
                 owner: "host.documents".to_owned(),
                 installed_version: 1,
                 expected_version: 2,

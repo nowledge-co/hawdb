@@ -238,7 +238,7 @@ needs a call from the host to checkpoint, and the first needs no write:
   behind counts. Leaving a 0.37 database open in 0.38 or later for a minute
   can therefore be enough.
 - **Schema changes.** A commit that creates or alters a relational table
-  checkpoints before it returns, so a pending host `SystemSchemaRegistry`
+  checkpoints before it returns, so a pending host `SchemaMigrationRegistry`
   migration makes the upgrade one-way during open.
 - **Recovery** that must publish a row checkpoint before it returns a writable
   handle, and branch operations that publish a checkpoint.
@@ -256,7 +256,7 @@ rewrites the complete relational state to produce it. To carry data back to an
 older release, export a logical dump with the newer release and import it with
 the older one. An import there is subject to that release's own limits: for
 example, releases through 0.40 cannot import a dump that holds the migration
-records of a host `SystemSchemaRegistry`
+records of a host `SchemaMigrationRegistry`
 ([#1975](https://github.com/nowledge-co/hawdb/issues/1975)).
 
 ### PostgreSQL partial indexes

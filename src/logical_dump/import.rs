@@ -19,7 +19,7 @@ use std::path::Path;
 
 use hawdb_core::{PropertyDefault, PropertyType, SchemaObjectState, TableKind, VectorDimension};
 use hawdb_relational::system_schema::{
-    engine_system_schema_registry_table, SystemSchemaLedger, SystemSchemaRegistry,
+    engine_system_schema_registry_table, SchemaMigrationRegistry, SystemSchemaLedger,
 };
 use hawdb_storage::mutation::GraphMutation;
 use hawdb_storage::relational::SearchIndexAnalyzer;
@@ -131,7 +131,7 @@ pub(super) fn import(
     source: &Path,
     destination: &Path,
     options: &LogicalDumpOptions,
-    registries: Option<&[SystemSchemaRegistry]>,
+    registries: Option<&[SchemaMigrationRegistry]>,
 ) -> Result<LogicalDumpImportReport> {
     if let Some(registries) = registries {
         validate_system_schema_registries(registries)?;

@@ -5217,7 +5217,7 @@ Root unit owner `api::tests::system_schema_registry`
 (`cargo test --locked -p hawdb --lib batched_system_schema`).
 `batched_system_schema_registries_publish_one_commit_and_no_checkpoint`
 applies six owners, each creating an empty table and an index on it, with
-`Database::apply_system_schema_registries`. It requires one commit epoch and,
+`Database::apply_schema_migration_registries`. It requires one commit epoch and,
 since #1942 defers the schema checkpoint of empty tables, no canonical row
 checkpoint (an unchanged row-page generation); two owners applied one at a
 time cost none either, and a current batch neither commits nor checkpoints.
@@ -5300,7 +5300,7 @@ Root unit owner `api::tests::system_schema_registry`
 (`cargo test --locked -p hawdb --lib system_schema_registry`).
 `read_only_database_rejects_pending_application_system_schema_upgrade` and
 `read_only_open_reports_a_pending_engine_system_schema` require the typed
-`SystemSchemaUpgradeRequired` with its owner and versions for a host registry
+`SchemaMigrationRequired` with its owner and versions for a host registry
 and for an engine registry missing from a store written without the facade, the
 unchanged message text, and a usable handle or store afterwards.
 `system_schema_status_reports_every_owner_without_writing` compares the status
