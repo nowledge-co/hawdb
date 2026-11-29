@@ -110,7 +110,9 @@ pub struct CheckpointDebtSnapshot {
 /// The next checkpoint captures every row key changed since its base: the
 /// recovery delta sealed by the previous drain (the commits made while it was
 /// prepared) plus the live overlay. Its capture is admitted against the same
-/// row envelope, so the row pairs charge both.
+/// row envelope, so the row pairs charge both, and so does live admission: a
+/// commit is admitted only while the delta and the overlay fit one capture
+/// together (#2065).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelationalLiveOverlayDebt {
@@ -130,18 +132,15 @@ pub struct RelationalLiveOverlayDebt {
 }
 
 impl RelationalLiveOverlayDebt {
-    /// Every `(retained, limit)` pair checked by live-view admission.
+    /// Every `(retained, limit)` pair checked by live-view admission. Row
+    /// admission charges the recovery delta with the live overlay (#2065),
+    /// so these are the [`Self::pairs`] the next checkpoint must fold.
     pub fn admission_pairs(&self) -> [(u64, Option<u64>); 4] {
-        [
-            (self.row_entries, self.max_row_entries),
-            (self.row_resident_bytes, self.max_row_resident_bytes),
-            (self.index_entries, self.max_index_entries),
-            (self.index_encoded_bytes, self.max_index_encoded_bytes),
-        ]
+        self.pairs()
     }
 
-    /// Every `(debt, limit)` pair the next checkpoint must fold: live-view
-    /// admission plus, for rows, the base-relative recovery delta that the
+    /// Every `(debt, limit)` pair the next checkpoint must fold: the live
+    /// overlays plus, for rows, the base-relative recovery delta that the
     /// same checkpoint capture admits against the row envelope.
     pub fn pairs(&self) -> [(u64, Option<u64>); 4] {
         [

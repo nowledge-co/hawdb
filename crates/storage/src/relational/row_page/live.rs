@@ -336,11 +336,17 @@ impl RelationalRowPageLiveOverlay {
         }
     }
 
+    /// Appends one commit's capture. `reserved` is the base-relative debt
+    /// outside this overlay that the next checkpoint captures with it, the
+    /// pinned recovery delta's `(entries, resident bytes)`. Admission charges
+    /// it, so the delta and the overlay always fit one capture envelope
+    /// together (#2065).
     fn append(
         &self,
         commit_epoch: u64,
         capture: RelationalRowChangeCapture,
         limits: RelationalRowChangeCaptureLimits,
+        reserved: (usize, usize),
     ) -> Result<Self, RelationalRowPageLiveError> {
         let (changes, declared_bytes) = match capture {
             RelationalRowChangeCapture::Captured {
@@ -355,6 +361,10 @@ impl RelationalRowPageLiveOverlay {
             }
         };
         let capture_resident_bytes = validate_capture(&changes, declared_bytes)?;
+        // A commit without row changes adds no checkpoint debt.
+        if changes.is_empty() {
+            return Ok(self.clone());
+        }
         let entry_count = self.entry_count.checked_add(changes.len()).ok_or_else(|| {
             RelationalRowPageLiveError::Admission("live row entry accounting overflow".to_string())
         })?;
@@ -374,25 +384,40 @@ impl RelationalRowPageLiveOverlay {
                     "live row resident byte accounting overflow".to_string(),
                 )
             })?;
-        if entry_count > limits.max_entries.get() || resident_bytes > limits.max_bytes.get() {
+        let retained = self
+            .entry_count
+            .checked_add(reserved.0)
+            .zip(self.resident_bytes.checked_add(reserved.1))
+            .ok_or_else(|| {
+                RelationalRowPageLiveError::Admission(
+                    "live row recovery-delta accounting overflow".to_string(),
+                )
+            })?;
+        let (debt_entries, debt_bytes) = retained
+            .0
+            .checked_add(changes.len())
+            .zip(retained.1.checked_add(capture_resident_bytes))
+            .ok_or_else(|| {
+                RelationalRowPageLiveError::Admission(
+                    "live row checkpoint debt accounting overflow".to_string(),
+                )
+            })?;
+        if debt_entries > limits.max_entries.get() || debt_bytes > limits.max_bytes.get() {
             return Err(
                 match RelationalLiveOverlayShortfall::classify(
                     RelationalLiveOverlayKind::Row,
                     (changes.len(), capture_resident_bytes),
-                    (self.entry_count, self.resident_bytes),
+                    retained,
                     (limits.max_entries.get(), limits.max_bytes.get()),
                 ) {
                     Ok(Some(shortfall)) => RelationalRowPageLiveError::Headroom(shortfall),
                     Ok(None) => RelationalRowPageLiveError::Admission(format!(
-                        "live row overlay would retain {entry_count} entries/{resident_bytes} resident bytes, exceeding limits {}/{}",
+                        "live row overlay would retain {debt_entries} entries/{debt_bytes} resident bytes, exceeding limits {}/{}",
                         limits.max_entries, limits.max_bytes
                     )),
                     Err(message) => RelationalRowPageLiveError::Admission(message),
                 },
             );
-        }
-        if changes.is_empty() {
-            return Ok(self.clone());
         }
         let batch_count = self.batch_count.checked_add(1).ok_or_else(|| {
             RelationalRowPageLiveError::Admission("live row batch accounting overflow".to_string())
@@ -765,9 +790,13 @@ impl RelationalRowPageReadView {
         if let Some(capture) = capture.as_ref() {
             validate_capture_against_base(&self.base, capture)?;
         }
+        let reserved = self.recovery_delta_debt();
         let live = capture.map_or_else(
             || Ok(self.live.clone()),
-            |capture| self.live.append(next_commit_epoch, capture, limits),
+            |capture| {
+                self.live
+                    .append(next_commit_epoch, capture, limits, reserved)
+            },
         )?;
         let mut identity = self.identity;
         identity.visible_commit_epoch = next_commit_epoch;
@@ -778,6 +807,21 @@ impl RelationalRowPageReadView {
             recovery_delta_resident_bytes: self.recovery_delta_resident_bytes,
             live,
         })
+    }
+
+    /// The `(entries, resident bytes)` the recovery delta adds to the next
+    /// checkpoint capture beside the live overlay. Each recorded version
+    /// counts as an entry, an upper bound on its distinct keys.
+    ///
+    /// Only a delta opened without its builder lacks recorded bytes; that
+    /// happens on read-only opens, which admit no commits, so only its
+    /// entries are charged here. Checkpoint debt reporting still charges
+    /// such a delta the whole byte envelope.
+    fn recovery_delta_debt(&self) -> (usize, usize) {
+        (
+            usize::try_from(self.recovery_delta_entries()).unwrap_or(usize::MAX),
+            self.recovery_delta_resident_bytes.unwrap_or(0),
+        )
     }
 
     pub fn live_batch_count(&self) -> usize {
@@ -1412,7 +1456,7 @@ mod tests {
         };
         // A commit the empty overlay cannot hold is never deferred to a drain.
         assert!(matches!(
-            RelationalRowPageLiveOverlay::empty().append(2, capture(changes), limits),
+            RelationalRowPageLiveOverlay::empty().append(2, capture(changes), limits, (0, 0)),
             Err(RelationalRowPageLiveError::Admission(reason))
                 if reason.contains(&format!("a single commit adds 1 entries/{resident_bytes} resident bytes"))
                     && reason.contains(&format!("limits 1/{encoded_bytes} even when empty"))
@@ -1427,7 +1471,7 @@ mod tests {
         };
         let first = capture(vec![change(1, Some("one"))]);
         let overlay = RelationalRowPageLiveOverlay::empty()
-            .append(2, first, limits)
+            .append(2, first, limits, (0, 0))
             .unwrap();
         let second = capture(vec![change(2, Some("two"))]);
         let RelationalRowChangeCapture::Captured {
@@ -1438,7 +1482,7 @@ mod tests {
             unreachable!()
         };
         let second_bytes = validate_capture(changes, *encoded_bytes).unwrap();
-        let error = overlay.append(3, second, limits).unwrap_err();
+        let error = overlay.append(3, second, limits, (0, 0)).unwrap_err();
         // It fits the empty overlay, so only the remaining headroom rejects
         // it: a drain can make room for the same commit (#1479).
         assert_eq!(

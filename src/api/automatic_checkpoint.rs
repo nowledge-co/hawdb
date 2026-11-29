@@ -133,7 +133,9 @@ impl PrefixSealProbe {
         self.resume
             .lock()
             .map_err(|_| Control::poisoned())?
-            .recv_timeout(Duration::from_secs(15))
+            // Bounds only a broken run: a test may hold the owner while it
+            // commits most of a live-overlay envelope (#2065).
+            .recv_timeout(Duration::from_secs(600))
             .map_err(|error| {
                 HawDBError::or_stop(&error, || {
                     HawDBError::Execution(format!("checkpoint seal observer stopped: {error}"))
@@ -1943,11 +1945,13 @@ fn preparation_needs_capacity(state: &State) -> bool {
 /// tenth-of-capacity reserve below the defer threshold as preparation capacity:
 /// writers wait for the running drain instead of reaching that hard rejection.
 ///
-/// Headroom (which fences writers until an idle owner starts its drain) uses
-/// the base-relative capture debt, including the recovery delta. Capacity
-/// waits during a running drain use the live overlay alone: that drain's
-/// capture already includes the delta, and commits made meanwhile become the
-/// next drain's delta while counting against the live admission envelope.
+/// Both headroom (which fences writers until an idle owner starts its drain)
+/// and capacity waits during a running drain use the base-relative capture
+/// debt, including the recovery delta: live admission charges it too. A
+/// running drain's capture already holds the delta, but the drain can still
+/// be abandoned (an explicit checkpoint, backup or compaction suspends the
+/// owner), and its retry must capture the delta and every commit made
+/// meanwhile in one bounded capture (#2065).
 fn live_overlay_needs_capacity(pairs: [(u64, Option<u64>); 4]) -> bool {
     pairs
         .into_iter()

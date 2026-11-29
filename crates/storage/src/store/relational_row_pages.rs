@@ -101,6 +101,39 @@ pub(super) fn canonical_row_publication_config(
     RelationalRowPagePublicationConfig::default()
 }
 
+/// The bound of one checkpoint's row change capture: the recovery delta and
+/// the live overlay under its base (#2065).
+///
+/// Live admission charges the delta with the overlay, so their changes fit
+/// one live envelope together: at most `max_entries` recorded versions and
+/// `max_bytes` resident bytes. A capture holds each distinct key once, with
+/// encoded bytes no larger than its admission charge, but its conservative
+/// peak adds a key-set entry per key to the change slot and key that
+/// admission charged; that addition is smaller than the change charge itself.
+/// So twice the live limits hold every capture of a debt that admission
+/// accepted, and its memory stays within two envelopes.
+///
+/// Before #2065 admission charged the overlay alone, leaving up to a delta
+/// plus a full overlay (or both recovered from the WAL as one delta). Twice
+/// the limits also hold that debt, so a store written by an earlier release
+/// drains instead of refusing every checkpoint. The row-page planner collects
+/// each table's changes under the same limits. Encoded bytes stay within the
+/// publication's dirty budget.
+pub(super) fn checkpoint_capture_limits(
+    live: RelationalRowChangeCaptureLimits,
+    config: RelationalRowPagePublicationConfig,
+) -> RelationalRowChangeCaptureLimits {
+    const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    RelationalRowChangeCaptureLimits {
+        max_entries: live.max_entries.saturating_mul(TWO),
+        max_bytes: nonzero_min(
+            live.max_bytes.saturating_mul(TWO),
+            NonZeroUsize::new(usize::try_from(config.max_dirty_bytes.get()).unwrap_or(usize::MAX))
+                .unwrap(),
+        ),
+    }
+}
+
 pub(super) struct RelationalRowPageCheckpointPlan {
     pub base: Option<Arc<RelationalRowPageRootReader>>,
     pub deltas: Vec<RelationalRowPageTableDelta>,
@@ -230,6 +263,8 @@ impl GraphStore {
             )));
         }
         let metadata_only = self.relational_state.canonical_row_metadata_only();
+        let capture_limits =
+            checkpoint_capture_limits(self.relational_row_pages.live_limits, config);
         let capture = view
             .checkpoint_capture(
                 |table, primary_key| {
@@ -239,16 +274,7 @@ impl GraphStore {
                         Ok(self.relational_state.row(table, primary_key).cloned())
                     }
                 },
-                RelationalRowChangeCaptureLimits {
-                    max_bytes: nonzero_min(
-                        self.relational_row_pages.live_limits.max_bytes,
-                        NonZeroUsize::new(
-                            usize::try_from(config.max_dirty_bytes.get()).unwrap_or(usize::MAX),
-                        )
-                        .unwrap(),
-                    ),
-                    ..self.relational_row_pages.live_limits
-                },
+                capture_limits,
             )
             .map_err(crate::error::HawDBError::from_storage_error)?;
         let RelationalRowChangeCapture::Captured { changes, .. } = capture else {
@@ -319,7 +345,8 @@ impl GraphStore {
                     ..config
                 },
             )
-            .map_err(crate::error::HawDBError::from_storage_error)?;
+            .map_err(crate::error::HawDBError::from_storage_error)?
+            .with_change_limits(capture_limits);
             let schema = self.relational_state.table_schema(&table).ok_or_else(|| {
                 crate::error::HawDBError::Storage(format!(
                     "relational row checkpoint change references missing table {table}"
