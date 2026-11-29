@@ -18,6 +18,8 @@ use std::fmt::Debug;
 
 mod checkpoint;
 #[cfg(test)]
+pub(crate) use checkpoint::charge_tests as checkpoint_charge_tests;
+#[cfg(test)]
 pub(crate) use checkpoint::tests::rebinds as checkpoint_rebinds;
 #[cfg(test)]
 pub(crate) use checkpoint::tests::CheckpointWorkProbe;
@@ -31,8 +33,9 @@ pub(crate) use checkpoint::{
 };
 #[doc(hidden)]
 pub use checkpoint::{
-    CheckpointOperationError, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
-    CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+    CheckpointMemoryCharge, CheckpointOperationError, CheckpointSharedBytes, CheckpointText,
+    CheckpointUnitBatchStats, CheckpointWorkContext, CheckpointWorkError,
+    CHECKPOINT_UNITS_PER_ADMISSION,
 };
 pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
 

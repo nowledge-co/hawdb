@@ -35,6 +35,9 @@ pub enum RelationalRowPageMutationError {
     Corrupt(String),
     Publication(RelationalRowPagePublicationError),
     Page(RelationalRowPageError),
+    /// The checkpoint's runtime memory reservation refused the change set
+    /// before it grew (#2065).
+    Memory(crate::background::CheckpointWorkError),
 }
 
 impl fmt::Display for RelationalRowPageMutationError {
@@ -51,6 +54,7 @@ impl fmt::Display for RelationalRowPageMutationError {
             }
             Self::Publication(error) => write!(formatter, "{error}"),
             Self::Page(error) => write!(formatter, "{error}"),
+            Self::Memory(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -60,6 +64,7 @@ impl std::error::Error for RelationalRowPageMutationError {
         match self {
             Self::Publication(error) => Some(error),
             Self::Page(error) => Some(error),
+            Self::Memory(error) => Some(error),
             Self::Admission(_) | Self::Corrupt(_) => None,
         }
     }
@@ -127,6 +132,7 @@ pub struct RelationalRowPageMutationPlanner<'a> {
     source_commit_epoch: u64,
     config: RelationalRowPagePublicationConfig,
     change_limits: RelationalRowChangeCaptureLimits,
+    change_memory: crate::background::CheckpointWorkContext,
 }
 
 impl<'a> RelationalRowPageMutationPlanner<'a> {
@@ -161,6 +167,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
             source_commit_epoch,
             config,
             change_limits: RelationalRowChangeCaptureLimits::default(),
+            change_memory: crate::background::CheckpointWorkContext::default(),
         })
     }
 
@@ -171,6 +178,15 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
     #[must_use]
     pub const fn with_change_limits(mut self, limits: RelationalRowChangeCaptureLimits) -> Self {
         self.change_limits = limits;
+        self
+    }
+
+    /// Charges each [`Self::plan_table`] change set to `work`'s runtime
+    /// memory reservation before it grows, held until the table is planned
+    /// (#2065). By default nothing is charged.
+    #[must_use]
+    pub fn with_change_memory(mut self, work: &crate::background::CheckpointWorkContext) -> Self {
+        self.change_memory = work.clone();
         self
     }
 
@@ -211,7 +227,17 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
             || NonZeroU64::new(1).expect("initial row-page id is non-zero"),
             |root| root.next_page_id,
         ));
-        let changes = collect_changes_with_limits(table, changes, self.config, self.change_limits)?;
+        let mut change_memory = crate::background::CheckpointMemoryCharge::new(
+            &self.change_memory,
+            self.change_limits.max_bytes.get(),
+        );
+        let changes = collect_changes_with_limits(
+            table,
+            changes,
+            self.config,
+            self.change_limits,
+            &mut change_memory,
+        )?;
         let distinct_changes = changes.len();
         let mut groups: BTreeMap<Vec<u8>, MutationGroup> = BTreeMap::new();
         let mut bootstrap_changes = BTreeMap::new();
@@ -466,6 +492,12 @@ struct PlannedChange {
     charged_bytes: usize,
 }
 
+/// The heap a collected change adds besides its encoded key bytes: the key's
+/// vector header, the planned change and a B-tree node share.
+const PLANNED_ENTRY_BYTES: usize = std::mem::size_of::<Vec<u8>>()
+    + std::mem::size_of::<PlannedChange>()
+    + 4 * std::mem::size_of::<usize>();
+
 struct MutationGroup {
     descriptor: RelationalRowPageRootDescriptor,
     changes: BTreeMap<Vec<u8>, PlannedChange>,
@@ -476,9 +508,13 @@ fn collect_changes_with_limits(
     changes: impl IntoIterator<Item = RelationalRowChange>,
     config: RelationalRowPagePublicationConfig,
     limits: RelationalRowChangeCaptureLimits,
+    memory: &mut crate::background::CheckpointMemoryCharge,
 ) -> Result<BTreeMap<Vec<u8>, PlannedChange>, RelationalRowPageMutationError> {
     let mut collected: BTreeMap<Vec<u8>, PlannedChange> = BTreeMap::new();
     let mut charged_bytes = 0usize;
+    // Resident bytes of the collected map: an encoded key and a planned
+    // change per entry, plus a conservative tree-node share.
+    let mut resident_bytes = 0usize;
     for change in changes {
         if change.table != table {
             return Err(RelationalRowPageMutationError::Admission(format!(
@@ -526,6 +562,20 @@ fn collect_changes_with_limits(
                 "row-page mutation changes use {next_bytes} bytes, exceeding limit {}",
                 limits.max_bytes
             )));
+        }
+        if !collected.contains_key(&encoded_key) {
+            resident_bytes = encoded_key
+                .len()
+                .checked_add(PLANNED_ENTRY_BYTES)
+                .and_then(|entry| resident_bytes.checked_add(entry))
+                .ok_or_else(|| {
+                    RelationalRowPageMutationError::Admission(
+                        "row-page mutation resident-byte accounting overflow".to_string(),
+                    )
+                })?;
+            memory
+                .charge_to(resident_bytes)
+                .map_err(RelationalRowPageMutationError::Memory)?;
         }
         collected.insert(
             encoded_key,
