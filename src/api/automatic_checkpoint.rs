@@ -36,8 +36,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
-// A preparation round refused memory releases all of its working memory and
-// starts again from scratch. The retry delay doubles from RETRY_DELAY up to
+// A round refused memory, in preparation or a prepared candidate's catch-up,
+// releases all of its working memory and starts again from scratch. The retry delay doubles from RETRY_DELAY up to
 // this cap while every round is refused (#2081). No governor release wakes the owner, so once memory frees the
 // worst-case recovery delay is this cap: 5 s. One re-preparation round costs
 // about 30 ms CPU (measured upper bound), under 0.5 s CPU per minute at the cap.
@@ -146,8 +146,8 @@ pub struct AutomaticCheckpointReport {
 
 /// Memory-stall state of the automatic checkpoint owner (#2081).
 ///
-/// A preparation round refused memory releases all of its working memory,
-/// keeps the WAL/delta, and retries from scratch after a backoff that doubles
+/// A round refused memory, in preparation or a prepared candidate's catch-up,
+/// releases all of its working memory, keeps the WAL/delta, and retries from scratch after a backoff that doubles
 /// from 100 ms to 5 s.
 /// While deferred the owner holds no governor memory. Nothing wakes the owner
 /// when memory frees, so recovery can lag by up to that 5 s cap.
@@ -183,7 +183,7 @@ struct MemoryStall {
     last_completed_at: Option<SystemTime>,
     /// Backoff exponent. Like the counter it resets only when a checkpoint is
     /// published (or the governor is replaced): a candidate that prepares but
-    /// then fails to publish must not restart the backoff.
+    /// is refused during catch-up must keep backing off.
     retry_streak: u64,
     /// Published checkpoint base epoch when the first denial was recorded.
     denied_checkpoint_epoch: Option<u64>,
@@ -510,6 +510,9 @@ pub(super) struct State {
     memory_stall: MemoryStall,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     prefix_seal_probe: Option<Arc<PrefixSealProbe>>,
+    /// Pauses a prepared candidate before each catch-up admission.
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    catch_up_probe: Option<Arc<OwnerPauseProbe>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     publication_probe: Option<Arc<OwnerPauseProbe>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -1855,13 +1858,29 @@ fn run(
         let result = (|| -> std::result::Result<(), CheckpointOperationError<HawDBError>> {
             let mut publication_request = None;
             loop {
+                #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+                {
+                    let probe = control.lock()?.catch_up_probe.clone();
+                    if let Some(probe) = probe {
+                        probe.observe();
+                    }
+                }
                 admission
                     .runtime
                     .try_resume(task.clone())
-                    .map_err(|_reason| {
-                        CheckpointOperationError::Work(CheckpointWorkError::Contended(
-                            "checkpoint execution admission",
-                        ))
+                    .map_err(|reason| {
+                        CheckpointOperationError::Work(match reason.code {
+                            // Memory refusals release the candidate (#2081).
+                            RuntimeAdmissionCode::MemorySaturated
+                            | RuntimeAdmissionCode::MemoryPressure => {
+                                CheckpointWorkError::Memory(RuntimeMemoryError::AdmissionDenied {
+                                    requested_bytes: reason.requested,
+                                    available_bytes: reason.available,
+                                    retryable: reason.retryable,
+                                })
+                            }
+                            _ => CheckpointWorkError::Contended("checkpoint execution admission"),
+                        })
                     })?;
                 let mut admitted_task = admission
                     .runtime
@@ -2100,6 +2119,45 @@ fn run(
                 }
                 state.report.operation_retry_exhausted
             };
+            if let Some((denial, bytes)) = catch_up_memory_denial(&result) {
+                // A prepared candidate refused memory during catch-up keeps
+                // nothing either ("hold nothing while queued", #2081): its
+                // leases and owner charge could otherwise refuse foreground
+                // work indefinitely. Its private prepared generation files
+                // are discarded; the WAL/delta stays and the next round
+                // re-prepares from scratch.
+                {
+                    let mut state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.phase = Phase::Discarding;
+                    state.report.preparing = false;
+                    control.notify_all();
+                }
+                drop(candidate);
+                drop(admission);
+                let mut state = control
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if state.latest.is_none() {
+                    state.latest = Some(source);
+                }
+                state.phase = Phase::Idle;
+                state.task = None;
+                state.report.deferred_attempts += 1;
+                state.report.preparation_memory_denial = Some(denial);
+                let now = control.frontend_now();
+                let delay = record_memory_denial(&mut state, bytes, now);
+                control.notify_all();
+                let (state, _) = control
+                    .changed
+                    .wait_timeout(state, delay)
+                    .unwrap_or_else(|error| error.into_inner());
+                drop(state);
+                continue;
+            }
             if !exhausted && candidate.can_continue_from(&source.store) {
                 // All builders and physical publication waves have returned.
                 // Retain the private candidate's memory while yielding CPU
@@ -2587,6 +2645,25 @@ fn preparation_result<T>(
             error
         }
     })
+}
+
+/// The memory refusal, and its requested bytes, that ended a catch-up.
+fn catch_up_memory_denial(
+    result: &std::result::Result<(), CheckpointOperationError<HawDBError>>,
+) -> Option<(RuntimeMemoryError, Option<u64>)> {
+    let Err(CheckpointOperationError::Work(CheckpointWorkError::Memory(denial))) = result else {
+        return None;
+    };
+    match *denial {
+        RuntimeMemoryError::AdmissionDenied {
+            requested_bytes, ..
+        }
+        | RuntimeMemoryError::ReservationExceeded {
+            requested_bytes, ..
+        } => Some((*denial, Some(requested_bytes))),
+        RuntimeMemoryError::Pressure => Some((*denial, None)),
+        _ => None,
+    }
 }
 
 fn record_operation_failure(state: &mut State, error: &HawDBError, now: Instant) {

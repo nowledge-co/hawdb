@@ -48,7 +48,11 @@ fn wait(control: &Control, predicate: impl Fn(AutomaticCheckpointReport) -> bool
     }
 }
 
-fn denied_suffix_resumes(durability: DurabilityPolicy) {
+/// Intentionally reverses the old "keep the parked candidate's memory and
+/// resume the same base" design per #2081 ("hold nothing while queued"): a
+/// catch-up refused memory releases the candidate and its private base, and
+/// the owner re-prepares once memory recovers.
+fn denied_suffix_reprepares(durability: DurabilityPolicy) {
     let fixture = Fixture::new();
     let mut catalog = Catalog::default();
     let mut store = GraphStore::open_with_durability(&fixture.0, &mut catalog, durability).unwrap();
@@ -106,23 +110,30 @@ fn denied_suffix_resumes(durability: DurabilityPolicy) {
     let mut resources = governor.snapshot().resources;
     resources.memory.pressure = hawdb_qos::RuntimeMemoryPressure::Critical;
     governor.update_resources(resources);
+    // Freeze the owner's backoff clock so no retry starts while asserting.
+    let now = Instant::now();
+    control.set_frontend_time(now);
     resume.send(()).unwrap();
     wait(&control, |report| {
         report.deferred_attempts + report.failed_attempts > 0
     });
-    assert_eq!(
-        std::fs::read(&base).expect("temporary memory denial must keep the same prepared base"),
-        bytes
-    );
+    // Released: no pending candidate, private base or admitted memory.
+    wait(&control, |_| control.lock().unwrap().phase == Phase::Idle);
+    assert!(control.lock().unwrap().pending.is_none());
+    assert!(!base.exists(), "a released candidate must discard its base");
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert!(control.lock().unwrap().memory_stall.denials >= 1);
     assert_eq!(control.report().unwrap().unwrap().completed_checkpoints, 0);
     assert_eq!(control.report().unwrap().unwrap().operation_failures, 0);
     assert!(!control.report().unwrap().unwrap().operation_retry_exhausted);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
     resources.memory.pressure = hawdb_qos::RuntimeMemoryPressure::Normal;
     governor.update_resources(resources);
-    // Resource recovery alone must resume; no new write or manual checkpoint.
+    control.set_frontend_time(now + MEMORY_RETRY_MAX_DELAY);
+    // Resource recovery alone re-prepares, after at most the 5 s backoff;
+    // no new write or manual checkpoint.
     wait(&control, |report| report.completed_checkpoints == 1);
-    assert_eq!(std::fs::read(&base).unwrap(), bytes);
+    assert_ne!(std::fs::read(&base).unwrap(), bytes, "the base is rebuilt");
     {
         let mut state = control.lock().unwrap();
         control.adopt(&mut state, &mut store).unwrap();
@@ -143,17 +154,20 @@ fn denied_suffix_resumes(durability: DurabilityPolicy) {
 }
 
 #[test]
-fn synchronous_denial_keeps_the_base_and_recovery_resumes_without_a_write() {
-    denied_suffix_resumes(DurabilityPolicy::SyncOnEveryWrite);
+fn synchronous_denial_releases_the_base_and_recovery_reprepares_without_a_write() {
+    denied_suffix_reprepares(DurabilityPolicy::SyncOnEveryWrite);
 }
 
 #[test]
-fn relaxed_denial_keeps_the_base_and_recovery_resumes_without_a_write() {
-    denied_suffix_resumes(DurabilityPolicy::SyncOnCheckpoint);
+fn relaxed_denial_releases_the_base_and_recovery_reprepares_without_a_write() {
+    denied_suffix_reprepares(DurabilityPolicy::SyncOnCheckpoint);
 }
 
+/// Intentionally reverses the old "keep the parked candidate's memory"
+/// design per #2081 ("hold nothing while queued"): the refused candidate is
+/// already released before shutdown, which then has nothing left to free.
 #[test]
-fn shutdown_releases_pending_candidate_while_observers_keep_control_alive() {
+fn shutdown_after_released_candidate_while_observers_keep_control_alive() {
     let fixture = Fixture::new();
     let mut catalog = Catalog::default();
     let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
@@ -208,17 +222,19 @@ fn shutdown_releases_pending_candidate_while_observers_keep_control_alive() {
     let mut resources = governor.snapshot().resources;
     resources.memory.pressure = hawdb_qos::RuntimeMemoryPressure::Critical;
     governor.update_resources(resources);
+    control.set_frontend_time(Instant::now());
     resume.send(()).unwrap();
     wait(&control, |report| report.deferred_attempts > 0);
-    assert!(control.lock().unwrap().pending.is_some());
-    assert!(governor.snapshot().admitted_memory_bytes > 0);
+    wait(&control, |_| control.lock().unwrap().phase == Phase::Idle);
+    assert!(control.lock().unwrap().pending.is_none());
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     let base = fixture.0.join("checkpoint.1.hawdb");
-    assert!(base.exists());
-    owner.stop();
     assert!(
         !base.exists(),
         "an unselected private base must be reclaimed"
     );
+    owner.stop();
+    assert!(!base.exists());
     assert_eq!(governor.snapshot().active_background_tasks, 0);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
     assert_eq!(governor.snapshot().active_cpu_slots, 0);
