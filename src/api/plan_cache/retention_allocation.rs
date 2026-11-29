@@ -24,6 +24,8 @@ static PEAK: AtomicIsize = AtomicIsize::new(0);
 struct Allocator;
 
 fn allocated(bytes: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::test_heap::allocated(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
         let live = LIVE.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
         LARGEST.fetch_max(bytes, Ordering::Relaxed);
@@ -32,6 +34,8 @@ fn allocated(bytes: usize) {
 }
 
 fn deallocated(bytes: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::test_heap::freed(bytes);
     if TRACK.try_with(Cell::get).unwrap_or(false) {
         LIVE.fetch_sub(bytes, Ordering::Relaxed);
     }

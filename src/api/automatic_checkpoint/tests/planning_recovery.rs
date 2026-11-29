@@ -141,6 +141,8 @@ fn actual_owner_reports_cached_memory_denial_and_recovers_without_frontend_work(
     let resources = retirement_governor();
     let held = occupy_memory(&resources);
     let control = Arc::new(Control::default());
+    // Exercises denials of charges beyond the up-front floor (#2081).
+    control.lock().unwrap().floor_for_test = Some(0);
     let mut owner = Owner::start(
         Arc::clone(&control),
         &store,

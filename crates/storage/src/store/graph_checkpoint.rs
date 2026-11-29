@@ -122,12 +122,18 @@ impl CheckpointPreparation {
             let Some(prepared) = self.prepare_with_work_context(work)? else {
                 return Ok(None);
             };
+            let _stage = crate::background::CheckpointChargeScope::enter(
+                crate::background::CheckpointChargeSource::Bootstrap,
+            );
             self.bootstrap = Some(self.source.checkpoint_candidate_from_prepared(
                 &self.catalog,
                 prepared,
                 work,
             ));
         }
+        let _stage = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::Bootstrap,
+        );
         let result = work.classify(|work| {
             self.bootstrap
                 .as_mut()
@@ -779,6 +785,10 @@ impl GraphStore {
             return Ok(None);
         };
         work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        // Charge attribution only (#2081 follow-up); never changes a charge.
+        let charge_stage = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::Projection,
+        );
         let reused_graph =
             durable.reusable_graph_bundle(catalog, self.graph_change_commit_epoch, build_config);
         let reused_adjacency = reused_graph.map(|bundle| bundle.adjacency).or_else(|| {
@@ -1035,6 +1045,7 @@ impl GraphStore {
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
             #[cfg(test)]
             eprintln!("bounded-preparation-stage append-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             if plan.append_report.is_none() {
                 let append_rows = self.append_state.checkpoint_rows_with_work_context(
                     self.append_publication_config.segment.max_rows, work,
@@ -1054,6 +1065,7 @@ impl GraphStore {
                     durable.root_path(), append_report.generation_artifacts, self.append_publication_config, work,
                 ).map_err(HawDBError::from_storage_error)?);
             }
+            charge_stage.switch(crate::background::CheckpointChargeSource::Projection);
             if let Some(encoded) = plan
                 .projected
                 .as_ref()
@@ -1091,6 +1103,7 @@ impl GraphStore {
             let source_scan_publication = plan.source_publication.expect("completed Source publication");
             #[cfg(test)]
             eprintln!("bounded-preparation-stage canonical-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::CanonicalWriter);
             let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
                 (bundle.canonical_manifest, bundle.property_spill_manifest)
             } else {
@@ -1099,6 +1112,7 @@ impl GraphStore {
             };
             #[cfg(test)]
             eprintln!("bounded-preparation-stage adjacency-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             if plan.adjacency.is_none() {
                 plan.adjacency = Some(if let Some(adjacency) = reused_adjacency { adjacency } else { match adjacency_relationships {
                 Some(relationships) => durable.write_canonical_adjacency(
@@ -1156,6 +1170,7 @@ impl GraphStore {
             let property_projection_manifest_artifact = plan.property_projection.expect("completed property projection publication");
             #[cfg(test)]
             eprintln!("bounded-preparation-stage relational-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::RowPublication);
             // The row-page and overflow roots published below carry the
             // complete relational state, so this checkpoint writes only their
             // changed generations instead of a legacy full-row file (#1737).
@@ -1436,6 +1451,7 @@ impl GraphStore {
                     })
                 })
                 .transpose()?;
+            charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             let relational_index_candidate =
                 self.prepare_relational_index_candidate(generation, commit_epoch);
             self.require_authoritative_relational_index_candidate(&relational_index_candidate)?;

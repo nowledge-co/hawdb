@@ -37,9 +37,14 @@ mod values;
 pub(crate) use values::{CheckpointSharedValues, CheckpointValues};
 
 mod allocation;
+mod attribution;
 mod charge;
 pub(crate) use allocation::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
+};
+pub use attribution::{
+    attributed_live_bytes, CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeScope,
+    CheckpointChargeSource, CheckpointChargeTotals,
 };
 #[cfg(test)]
 pub(crate) use charge::tests as charge_tests;

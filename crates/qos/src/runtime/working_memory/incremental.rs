@@ -20,7 +20,10 @@ use super::*;
 struct IncrementalMemoryPermit {
     controller: Arc<GovernorMemoryController>,
     bytes: u64,
-    memory: RuntimeRetainedMemory,
+    /// The part of the charge drawn on the owner's up-front floor (#2081).
+    floor: u64,
+    /// The part charged to the governor beyond the floor.
+    memory: Option<RuntimeRetainedMemory>,
 }
 
 impl GovernorMemoryController {
@@ -52,28 +55,41 @@ impl GovernorMemoryController {
                 retryable: charged <= ceiling,
             });
         }
-        let memory = self
-            .governor
-            .reserve_retained_memory_with_floor(
-                RuntimeWorkPriority::Background,
-                charged,
-                state
-                    .reservation
-                    .as_ref()
-                    .expect("active incremental controller retains its owner")
-                    .bytes,
-            )
+        // Draw on the up-front floor first; only the rest competes with
+        // other work for governor memory.
+        let floor = if state.floor_released {
+            0
+        } else {
+            charged.min(state.floor_bytes() - state.floor_used)
+        };
+        let beyond = charged - floor;
+        let memory = (beyond > 0)
+            .then(|| {
+                self.governor.reserve_retained_memory_with_floor(
+                    RuntimeWorkPriority::Background,
+                    beyond,
+                    state
+                        .reservation
+                        .as_ref()
+                        .expect("active incremental controller retains its owner")
+                        .bytes
+                        + state.floor_bytes(),
+                )
+            })
+            .transpose()
             .map_err(|error| RuntimeMemoryError::AdmissionDenied {
                 requested_bytes: error.requested,
                 available_bytes: error.available,
                 retryable: error.retryable,
             })?;
+        state.floor_used += floor;
         state.charged_bytes += charged;
         state.peak_charged_bytes = state.peak_charged_bytes.max(state.charged_bytes);
         drop(state);
         Ok(Box::new(IncrementalMemoryPermit {
             controller: self.clone(),
             bytes,
+            floor,
             memory,
         }))
     }
@@ -104,20 +120,33 @@ impl RuntimeMemoryPermit for IncrementalMemoryPermit {
         let Some(bytes) = self.bytes.checked_add(source.bytes) else {
             return Err(incoming);
         };
-        if !self.memory.merge(&mut source.memory) {
-            return Err(incoming);
+        match (&mut self.memory, &mut source.memory) {
+            (Some(target), Some(memory)) => {
+                if !target.merge(memory) {
+                    return Err(incoming);
+                }
+            }
+            (target @ None, memory) => *target = memory.take(),
+            (Some(_), None) => {}
         }
         self.bytes = bytes;
+        self.floor += std::mem::take(&mut source.floor);
         source.bytes = 0;
         drop(incoming);
         // The redundant concrete permit is gone. Refund its payload from the
-        // controller and governor; partially observed RSS stays conservative.
+        // controller and its floor or the governor; partially observed RSS
+        // stays conservative.
         let released = std::mem::size_of::<Self>() as u64;
-        {
-            let mut state = mutex_lock(&self.controller.state);
-            state.charged_bytes -= released;
+        let mut state = mutex_lock(&self.controller.state);
+        state.charged_bytes -= released;
+        if self.floor >= released {
+            self.floor -= released;
+            state.return_floor(released);
+        } else {
+            drop(state);
+            let memory = self.memory.as_mut().expect("charge beyond the floor");
+            memory.shrink_to(memory.bytes() - released);
         }
-        self.memory.shrink_to(self.memory.bytes() - released);
         Ok(())
     }
 }
@@ -125,7 +154,9 @@ impl RuntimeMemoryPermit for IncrementalMemoryPermit {
 impl Drop for IncrementalMemoryPermit {
     fn drop(&mut self) {
         let mut state = mutex_lock(&self.controller.state);
-        state.charged_bytes -= self.memory.bytes();
+        state.charged_bytes -= self.memory.as_ref().map_or(0, RuntimeRetainedMemory::bytes);
+        state.charged_bytes -= self.floor;
+        state.return_floor(self.floor);
         // The fixed owner charge belongs to the shared controller itself,
         // including closed task clones. Its final Arc drop refunds that charge.
         // Release this lock before the memory field wakes admission waiters.

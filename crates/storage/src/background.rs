@@ -23,6 +23,13 @@ pub(crate) use checkpoint::charge_tests as checkpoint_charge_tests;
 pub(crate) use checkpoint::tests::rebinds as checkpoint_rebinds;
 #[cfg(test)]
 pub(crate) use checkpoint::tests::CheckpointWorkProbe;
+#[doc(hidden)]
+pub use checkpoint::{
+    attributed_live_bytes, CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeScope,
+    CheckpointChargeSource, CheckpointChargeTotals, CheckpointMemoryCharge,
+    CheckpointOperationError, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
+    CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+};
 pub(crate) use checkpoint::{
     checkpoint_decode_allocation, CheckpointBytes, CheckpointDecodeContext, CheckpointVectorPush,
     CheckpointWorkUnit,
@@ -30,12 +37,6 @@ pub(crate) use checkpoint::{
 pub(crate) use checkpoint::{decode_vector, validate_vector};
 pub(crate) use checkpoint::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
-};
-#[doc(hidden)]
-pub use checkpoint::{
-    CheckpointMemoryCharge, CheckpointOperationError, CheckpointSharedBytes, CheckpointText,
-    CheckpointUnitBatchStats, CheckpointWorkContext, CheckpointWorkError,
-    CHECKPOINT_UNITS_PER_ADMISSION,
 };
 pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
 

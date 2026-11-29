@@ -36,6 +36,33 @@ struct WorkingMemoryState {
     charged_bytes: u64,
     peak_charged_bytes: u64,
     reservation: Option<WorkingMemoryReservation>,
+    /// Incremental mode: memory admitted up front for this owner's
+    /// allocations (#2081). Leases draw on it before charging the governor.
+    floor: Option<RuntimeRetainedMemory>,
+    /// Bytes of `floor` that live leases hold.
+    floor_used: u64,
+    /// The unused part of `floor` was returned; leases still holding part of
+    /// it return their share when they drop.
+    floor_released: bool,
+}
+
+impl WorkingMemoryState {
+    fn floor_bytes(&self) -> u64 {
+        self.floor.as_ref().map_or(0, RuntimeRetainedMemory::bytes)
+    }
+
+    /// Returns `bytes` of floor held by a dropped or merged lease.
+    fn return_floor(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.floor_used -= bytes;
+        if self.floor_released
+            && let Some(floor) = &mut self.floor
+        {
+            floor.shrink_to(floor.bytes() - bytes);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,6 +96,9 @@ impl GovernorMemoryController {
                 active: true,
                 charged_bytes: 0,
                 peak_charged_bytes: 0,
+                floor: None,
+                floor_used: 0,
+                floor_released: false,
                 reservation: Some(WorkingMemoryReservation {
                     governor,
                     bytes: request.reserved_memory_bytes(),
@@ -87,12 +117,32 @@ impl GovernorMemoryController {
         self.ceiling
     }
 
+    /// Installs memory admitted up front for this incremental owner.
+    pub(super) fn set_floor(&self, floor: RuntimeRetainedMemory) {
+        let mut state = mutex_lock(&self.state);
+        debug_assert!(state.floor.is_none() && self.incremental);
+        state.floor = Some(floor);
+    }
+
+    /// Returns the part of the up-front floor that no live lease holds.
+    pub(super) fn release_unused_floor(&self) {
+        let mut state = mutex_lock(&self.state);
+        state.floor_released = true;
+        let used = state.floor_used;
+        if let Some(floor) = &mut state.floor
+            && floor.bytes() > used
+        {
+            floor.shrink_to(used);
+        }
+    }
+
     pub(super) fn report(&self) -> RuntimeMaintenanceMemoryReport {
         let state = mutex_lock(&self.state);
         RuntimeMaintenanceMemoryReport {
             incremental: self.incremental,
             working_ceiling_bytes: self.ceiling,
             upfront_reserved_bytes: state.reservation.as_ref().map_or(0, |owner| owner.bytes),
+            upfront_floor_bytes: state.floor_bytes(),
             live_accounted_bytes: state.charged_bytes,
             peak_accounted_bytes: state.peak_charged_bytes,
         }

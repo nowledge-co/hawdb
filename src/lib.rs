@@ -55,6 +55,8 @@ pub use sql_session::{SqlSession, SqlSessionTransaction};
 
 #[cfg(test)]
 mod store_facade_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_heap;
 
 pub mod telemetry;
 pub mod workload_fixtures;
@@ -89,6 +91,7 @@ pub use analytics::{
 };
 pub use api::AutomaticCheckpointStall;
 pub use api::SearchProjectionEpochAdvanceVerification;
+pub use api::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 pub use api::{
     engine_system_schema_expected_version, hawdb_lightning_initial_import_advance_checkpoint,
     hawdb_lightning_initial_import_advance_durable_state_streaming,

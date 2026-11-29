@@ -72,6 +72,8 @@ fn denied_suffix_reprepares(durability: DurabilityPolicy) {
     create(&mut store, &mut catalog, 1);
     let old = store.snapshot_for_read();
     let control = Arc::new(Control::default());
+    // Exercises denials of charges beyond the up-front floor (#2081).
+    control.lock().unwrap().floor_for_test = Some(0);
     let governor = governor(512 * 1024 * 1024);
     let (sealed, observation) = std::sync::mpsc::channel();
     let (resume, continuation) = std::sync::mpsc::channel();
@@ -180,6 +182,8 @@ fn shutdown_after_released_candidate_while_observers_keep_control_alive() {
         .create_node(&mut catalog, "Memory", properties)
         .unwrap();
     let control = Arc::new(Control::default());
+    // Exercises denials of charges beyond the up-front floor (#2081).
+    control.lock().unwrap().floor_for_test = Some(0);
     let governor = governor(512 * 1024 * 1024);
     let (sealed, observation) = std::sync::mpsc::channel();
     let (resume, continuation) = std::sync::mpsc::channel();

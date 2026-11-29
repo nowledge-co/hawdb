@@ -41,6 +41,9 @@ fn denied_candidate_releases_execution_and_memory_then_reprepares_after_recovery
     let old = store.snapshot_for_read();
     let control = Arc::new(Control::default());
     let resources = governor(32 * 1024 * 1024);
+    // Pressure refuses charges beyond the up-front floor; this case needs one
+    // on a small store, so it runs without the floor (#2081).
+    control.lock().unwrap().floor_for_test = Some(0);
     let (sealed, observation) = std::sync::mpsc::channel();
     let (resume, continuation) = std::sync::mpsc::channel();
     control.lock().unwrap().prefix_seal_probe = Some(Arc::new(PrefixSealProbe {

@@ -696,6 +696,13 @@ impl RuntimeTaskContext {
         self
     }
 
+    /// The bound allocation controller, if any. Diagnostics wrap it to
+    /// attribute charges by source without changing what is charged. Not API.
+    #[doc(hidden)]
+    pub fn memory_controller(&self) -> Option<&Arc<dyn RuntimeMemoryController>> {
+        self.memory_controller.as_ref()
+    }
+
     /// Reserve before allocating and retain the returned lease until destruction.
     /// Clones and children share their controller. Ungoverned contexts return
     /// `None`; a supplied static ceiling still limits an individual allocation.

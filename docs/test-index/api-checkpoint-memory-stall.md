@@ -21,9 +21,12 @@ the consecutive count and `stalled` from the eighth denial on; a manual
 checkpoint clears it. The transient case holds a competing retained
 reservation on a 64 MiB governor, stalls by the 60 s window after three
 denials, then completes once the reservation drops and resets the counter,
-`stalled` and the backoff. A pure test pins the doubling-to-5 s delay and
-ties `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES` to four default canonical target
-segments. `checkpoint_stall_tests` drives the same stall through
+`stalled` and the backoff. A pure test pins the doubling-to-5 s delay. Since the
+floor follow-up the 3 MiB rounds are refused before planning by the derived
+`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES` (typed, not retryable); the catch-up
+and pressure cases run their owner with the test-only `floor_for_test = Some(0)`
+so they still exercise charges refused beyond the floor (see
+`api-checkpoint-working-memory-floor.md`). `checkpoint_stall_tests` drives the same stall through
 `EmbeddedStoreHandle::automatic_checkpoint_stall` with real handle writes
 (about 2.1 MiB of admission each), and checks
 `capacity_below_checkpoint_floor` for 3 MiB (true) and 64 MiB (false)
