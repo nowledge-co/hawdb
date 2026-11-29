@@ -24,6 +24,15 @@ const NODES: i64 = 2048;
 /// round when this returns; later rounds start only when the test advances
 /// the clock past the memory backoff.
 fn denied_database(fixture: &Fixture, resources: &RuntimeGovernor) -> (Database, Instant) {
+    denied_database_with(fixture, resources, NODES, |_| {})
+}
+
+fn denied_database_with(
+    fixture: &Fixture,
+    resources: &RuntimeGovernor,
+    nodes: i64,
+    install: impl FnOnce(&mut State),
+) -> (Database, Instant) {
     let mut db = Database::open_with_config(
         &fixture.0,
         DatabaseConfig {
@@ -34,7 +43,7 @@ fn denied_database(fixture: &Fixture, resources: &RuntimeGovernor) -> (Database,
     .unwrap();
     let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
     let mut transaction = db.begin_transaction().unwrap();
-    for id in 0..NODES {
+    for id in 0..nodes {
         transaction
             .query_with_params(
                 "CREATE (:Denied {id: $id, body: $body})",
@@ -48,9 +57,9 @@ fn denied_database(fixture: &Fixture, resources: &RuntimeGovernor) -> (Database,
     transaction.commit().unwrap();
     db.set_runtime_governor(resources.clone());
     let now = Instant::now();
-    db.runtime
-        .checkpoint_control_for_test()
-        .set_frontend_time(now);
+    let control = db.runtime.checkpoint_control_for_test();
+    control.set_frontend_time(now);
+    install(&mut control.lock().unwrap());
     drop(suspension);
     (db, now)
 }
@@ -217,13 +226,16 @@ fn transient_memory_denial_completes_once_memory_frees_and_clears_stall() {
 
 #[test]
 fn memory_retry_delay_doubles_from_retry_delay_to_its_cap() {
-    let delays: Vec<_> = (1..=12).map(memory_retry_delay).collect();
+    let delays: Vec<_> = (1..=9).map(memory_retry_delay).collect();
     assert_eq!(delays[0], RETRY_DELAY);
     for pair in delays.windows(2) {
         assert!(pair[1] == pair[0] * 2 || pair[1] == MEMORY_RETRY_MAX_DELAY);
     }
-    assert_eq!(memory_retry_delay(9), Duration::from_millis(25_600));
-    assert_eq!(memory_retry_delay(10), MEMORY_RETRY_MAX_DELAY);
+    assert_eq!(
+        delays,
+        [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000].map(Duration::from_millis)
+    );
+    assert_eq!(MEMORY_RETRY_MAX_DELAY, Duration::from_secs(5));
     assert_eq!(memory_retry_delay(u64::MAX), MEMORY_RETRY_MAX_DELAY);
     // The interim floor stays tied to the default canonical segment size.
     assert_eq!(
@@ -232,4 +244,49 @@ fn memory_retry_delay_doubles_from_retry_delay_to_its_cap() {
             .target_segment_bytes
             .get()
     );
+}
+
+#[test]
+fn unrelated_wal_generation_change_keeps_stall_and_backoff() {
+    let fixture = Fixture::new();
+    let resources = governor(3 * 1024 * 1024);
+    let (mut db, mut now) = denied_database(&fixture, &resources);
+    let control = db.runtime.checkpoint_control_for_test();
+    wait_for_denials(&control, 1);
+    now += memory_retry_delay(1);
+    control.set_frontend_time(now);
+    wait_for_denials(&control, 2);
+    now += MEMORY_STALL_AFTER;
+    control.set_frontend_time(now);
+    wait_for_denials(&control, 3);
+    let before = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(before.stalled);
+    let (retry_at, streak, generation) = {
+        let mut state = control.lock().unwrap();
+        // The next submit sees another WAL generation, as after an
+        // immutable-root WAL handoff, with no published checkpoint.
+        let generation = state.operation_generation;
+        state.operation_generation = generation.map(|generation| generation + 1);
+        (
+            state.memory_stall.retry_at,
+            state.memory_stall.retry_streak,
+            generation,
+        )
+    };
+    write(&mut db, 0);
+    {
+        let state = control.lock().unwrap();
+        // The generation-change branch ran: it restored the real generation.
+        assert_eq!(state.operation_generation, generation);
+        assert_eq!(state.memory_stall.retry_at, retry_at);
+        assert_eq!(state.memory_stall.retry_streak, streak);
+    }
+    assert_eq!(db.automatic_checkpoint_stall().unwrap().unwrap(), before);
+    // A published checkpoint does clear it.
+    db.checkpoint().unwrap();
+    write(&mut db, 1);
+    let after = db.automatic_checkpoint_stall().unwrap().unwrap();
+    assert!(!after.stalled);
+    assert_eq!(after.consecutive_memory_denials, 0);
+    assert!(control.lock().unwrap().memory_stall.retry_at.is_none());
 }

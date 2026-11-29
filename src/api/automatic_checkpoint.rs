@@ -35,15 +35,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
-// A preparation refused memory releases all of its round's working memory and
+// A preparation round refused memory releases all of its working memory and
 // starts again from scratch. The retry delay doubles from RETRY_DELAY up to
-// this cap while every round is refused (#2081).
-const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+// this cap while every round is refused (#2081). No governor release wakes the owner, so once memory frees the
+// worst-case recovery delay is this cap: 5 s. One re-preparation round costs
+// about 30 ms CPU (measured upper bound), under 0.5 s CPU per minute at the cap.
+const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 // The owner reports itself stalled after this many memory-refused rounds, or
 // once this long has passed since the first of them, whichever comes first.
 const MEMORY_STALL_DENIALS: u64 = 8;
 const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
-/// Interim per-checkpoint working-memory floor (#2081). Mem measured
+/// Provisional per-checkpoint working-memory floor (#2081): the measured stall
+/// threshold, set to four default canonical segments. A #2081 follow-up
+/// derives it from the per-source governor charges instead. Mem measured
 /// automatic checkpoints stalling below 12-16 MiB of governor memory. The
 /// canonical checkpoint writer's segment buffers dominate that charge: one
 /// `CanonicalSegmentConfig::target_segment_bytes` (4 MiB by default) segment,
@@ -51,7 +55,8 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// and the capture/planner state beside them. This is four default target
 /// segments; a unit test keeps it tied to `CanonicalSegmentConfig::default()`.
 /// A follow-up derives it from the actual segment, record, capture and planner
-/// limits. Opening below it is never refused, only warned about and reported.
+/// limits. Opening below it is never refused; `AutomaticCheckpointStall`
+/// reports it so hosts can log it.
 const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 // Off-gate construction may span the whole database. A pressure writer gives
 // it one short backoff, then relies on the ordinary hard storage limits.
@@ -117,18 +122,20 @@ pub struct AutomaticCheckpointReport {
 /// Memory-stall state of the automatic checkpoint owner (#2081).
 ///
 /// A preparation round refused memory releases all of its working memory,
-/// keeps the WAL/delta, and retries from scratch after a capped exponential
-/// backoff. While deferred the owner holds no governor memory.
+/// keeps the WAL/delta, and retries from scratch after a backoff that doubles
+/// from 100 ms to 5 s.
+/// While deferred the owner holds no governor memory. Nothing wakes the owner
+/// when memory frees, so recovery can lag by up to that 5 s cap.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutomaticCheckpointStall {
-    /// Preparation rounds refused memory since the last completed automatic
-    /// checkpoint or checkpoint generation change (for example a manual
-    /// checkpoint). Other deferrals neither count nor reset it.
+    /// Rounds refused memory since a checkpoint was last published, by this
+    /// owner or explicitly. Other deferrals, and WAL generation changes that
+    /// publish no checkpoint, neither count nor reset it.
     pub consecutive_memory_denials: u64,
     /// Set after 8 consecutive memory denials or 60 s since the first of them,
-    /// whichever comes first. Cleared, with the counter, by a completed
-    /// checkpoint.
+    /// whichever comes first. Cleared, with the counter and the backoff, by a
+    /// published checkpoint.
     pub stalled: bool,
     /// Wall-clock time at which `stalled` was last set.
     pub stalled_since: Option<SystemTime>,
@@ -136,7 +143,7 @@ pub struct AutomaticCheckpointStall {
     pub last_memory_denial_bytes: Option<u64>,
     /// Wall-clock time of this owner's latest completed automatic checkpoint.
     pub last_completed_at: Option<SystemTime>,
-    /// The owner's runtime governor memory budget is below the interim
+    /// The owner's runtime governor memory capacity is below the provisional
     /// per-checkpoint working-memory floor (16 MiB). Automatic checkpoints are
     /// then likely to be refused memory on every round.
     pub capacity_below_checkpoint_floor: bool,
@@ -149,11 +156,13 @@ struct MemoryStall {
     stalled_since: Option<SystemTime>,
     last_denial_bytes: Option<u64>,
     last_completed_at: Option<SystemTime>,
-    /// Backoff exponent: memory denials since the last round that prepared
-    /// a complete candidate.
+    /// Backoff exponent. Like the counter it resets only when a checkpoint is
+    /// published (or the governor is replaced): a candidate that prepares but
+    /// then fails to publish must not restart the backoff.
     retry_streak: u64,
+    /// Published checkpoint base epoch when the first denial was recorded.
+    denied_checkpoint_epoch: Option<u64>,
     retry_at: Option<Instant>,
-    floor_warned: bool,
 }
 
 /// The wait after the `denials`-th consecutive memory-refused round.
@@ -836,6 +845,13 @@ impl Control {
             state.report.operation_retry_exhausted = false;
             state.operation_rearm_at = None;
             state.operation_rearm_delay = Duration::ZERO;
+        }
+        // Only a published checkpoint, automatic or explicit, ends a memory
+        // stall. Other WAL generation changes (an immutable-root WAL handoff,
+        // replay of sealed WAL intervals) leave the stall and its backoff.
+        if let (Some(base), Some(debt)) = (state.memory_stall.denied_checkpoint_epoch, state.debt)
+            && debt.checkpoint_commit_epoch > base
+        {
             clear_memory_stall(state);
         }
         let identity = store.checkpoint_source_identity();
@@ -1048,7 +1064,10 @@ impl Control {
     pub(super) fn set_governor(&self, governor: RuntimeGovernor) -> Result<()> {
         let mut state = self.lock()?;
         state.governor = Some(governor);
-        warn_below_checkpoint_floor(&mut state);
+        // A replaced governor can change capacity: retry promptly. The stall
+        // counter still clears only when a checkpoint is published.
+        state.memory_stall.retry_streak = 0;
+        state.memory_stall.retry_at = None;
         drop(state);
         self.notify_all();
         Ok(())
@@ -1177,7 +1196,6 @@ impl Owner {
             let mut state = control.lock()?;
             state.enabled = true;
             state.governor = Some(governor);
-            warn_below_checkpoint_floor(&mut state);
             control.submit(&mut state, store, catalog)
         };
         drop(retired);
@@ -1646,11 +1664,6 @@ fn run(
                 let now = control.frontend_now();
                 retry_delay =
                     record_memory_denial(&mut state, preparation_report.memory_denied_bytes(), now);
-            } else if matches!(attempt, Ok(Some(_))) {
-                // A complete candidate fit in memory: a later denial starts
-                // a new backoff. The stall itself clears on completion.
-                state.memory_stall.retry_streak = 0;
-                state.memory_stall.retry_at = None;
             }
         }
         let (mut candidate, mut admission) = match attempt {
@@ -2399,29 +2412,6 @@ fn below_checkpoint_floor(governor: &RuntimeGovernor) -> bool {
     governor.snapshot().limits.memory_capacity_bytes < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
 }
 
-/// Warns once per owner that its governor is below the checkpoint floor.
-/// The open is never refused: tests and small hosts use tiny budgets.
-fn warn_below_checkpoint_floor(state: &mut State) {
-    if !state.enabled || state.memory_stall.floor_warned {
-        return;
-    }
-    let Some(governor) = &state.governor else {
-        return;
-    };
-    let capacity = governor.snapshot().limits.memory_capacity_bytes;
-    if capacity < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES {
-        state.memory_stall.floor_warned = true;
-        // HawDB carries no logging facade; a dependency would touch every
-        // binding and tool lockfile. The warning goes to stderr once per
-        // owner, and `AutomaticCheckpointStall` reports it to hosts.
-        eprintln!(
-            "hawdb warning: automatic checkpoint runtime governor memory capacity {capacity} \
-             bytes is below the {CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES}-byte per-checkpoint \
-             working-memory floor; automatic checkpoints may be refused memory and stall"
-        );
-    }
-}
-
 /// Records one memory-refused preparation round and returns its retry delay.
 fn record_memory_denial(state: &mut State, bytes: Option<u64>, now: Instant) -> Duration {
     let stall = &mut state.memory_stall;
@@ -2431,6 +2421,9 @@ fn record_memory_denial(state: &mut State, bytes: Option<u64>, now: Instant) -> 
         stall.last_denial_bytes = bytes;
     }
     let first = *stall.first_denied_at.get_or_insert(now);
+    if stall.denied_checkpoint_epoch.is_none() {
+        stall.denied_checkpoint_epoch = state.debt.map(|debt| debt.checkpoint_commit_epoch);
+    }
     if stall.stalled_since.is_none()
         && (stall.denials >= MEMORY_STALL_DENIALS
             || now.saturating_duration_since(first) >= MEMORY_STALL_AFTER)
@@ -2450,6 +2443,7 @@ fn clear_memory_stall(state: &mut State) {
     stall.stalled_since = None;
     stall.retry_streak = 0;
     stall.retry_at = None;
+    stall.denied_checkpoint_epoch = None;
 }
 
 fn memory_retry_pending(state: &State, now: Instant) -> bool {
