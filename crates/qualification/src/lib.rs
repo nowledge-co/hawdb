@@ -58,6 +58,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::Barrier;
 
 pub const MIXED_SOAK_PROTOCOL: &str = "hawdb-mixed-runtime-soak-v1";
+/// Runtime governor memory above [`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]
+/// for the soak's foreground, background and explicit checkpoint reservations.
+/// A checkpoint admits the floor up front, so a soak budget below it refuses
+/// every automatic checkpoint (#2081).
+pub const MIXED_SOAK_GOVERNOR_MARGIN_BYTES: u64 = 8 * 1024 * 1024;
+const MIXED_SOAK_RUNTIME_MEMORY_BYTES: u64 =
+    hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIXED_SOAK_GOVERNOR_MARGIN_BYTES;
+/// The age after which the automatic owner checkpoints the soak's write debt.
+const SOAK_AUTOMATIC_CHECKPOINT_MAX_AGE: Duration = Duration::from_millis(500);
 pub const MIXED_SOAK_WORKLOAD: &str =
     "foreground-point-read+background-distinct-cartesian+background-checkpoint-v2";
 
@@ -87,13 +96,14 @@ impl MixedSoakConfig {
             database_path: database_path.into(),
             source_revision: source_revision.into(),
             dataset_id: "scheduled-synthetic-v1".to_string(),
-            node_count: 4_096,
+            // The raw dataset stays four times the runtime memory budget.
+            node_count: (4 * MIXED_SOAK_RUNTIME_MEMORY_BYTES / 4_096) as usize,
             payload_bytes: 4_096,
             foreground_workers: 4,
             foreground_rounds_per_worker: 8,
             background_rounds: 2,
             segment_cache_bytes: 1024 * 1024,
-            runtime_memory_budget_bytes: 4 * 1024 * 1024,
+            runtime_memory_budget_bytes: MIXED_SOAK_RUNTIME_MEMORY_BYTES,
             result_budget_bytes: 512 * 1024,
             blocking_operator_bytes: 64 * 1024,
             task_timeout: Duration::from_secs(300),
@@ -286,6 +296,9 @@ pub struct MixedSoakStorageReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct MixedSoakCheckpointReport {
     pub completed: bool,
+    /// Automatic checkpoints the owner completed while the fixture loaded,
+    /// under the soak's runtime governor (#2081).
+    pub automatic_completed: u64,
     pub latency_micros: u64,
     pub graph_commit_epoch_before: u64,
     pub graph_commit_epoch_after: u64,
@@ -321,7 +334,8 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     config.validate()?;
     let configuration = configuration_report(config);
     let configuration_digest = stable_digest(&serde_json::to_vec(&configuration).map_err(error)?);
-    let (prepared_storage, prepared_epoch, dataset_fingerprint) = prepare_fixture(config)?;
+    let (prepared_storage, prepared_epoch, dataset_fingerprint, automatic_completed) =
+        prepare_fixture(config)?;
     let options = embedded_options(config);
     let database = HawDBTokioEmbedded::open_owned(options).map_err(error)?;
     let start_process = ProcessMemorySnapshot::capture().map_err(error)?;
@@ -354,6 +368,7 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     let storage = storage_report(config, &storage_before, &storage_after, &prepared_storage);
     let checkpoint = MixedSoakCheckpointReport {
         completed: outcomes.checkpoint_completed,
+        automatic_completed,
         latency_micros: outcomes.checkpoint_latency_micros,
         graph_commit_epoch_before: prepared_epoch,
         graph_commit_epoch_after: final_epoch,
@@ -387,6 +402,9 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     }
     if !checkpoint.completed {
         blocker_codes.push("checkpoint_not_completed".to_string());
+    }
+    if checkpoint.automatic_completed == 0 {
+        blocker_codes.push("automatic_checkpoint_not_completed".to_string());
     }
     if !checkpoint.canonical_generation_advanced {
         blocker_codes.push("checkpoint_generation_not_advanced".to_string());
@@ -654,7 +672,7 @@ async fn stream_query(
 
 fn prepare_fixture(
     config: &MixedSoakConfig,
-) -> Result<(StorageResidencyReport, u64, String), MixedSoakError> {
+) -> Result<(StorageResidencyReport, u64, String, u64), MixedSoakError> {
     let mut embedded = HawDBEmbedded::open_with_options(embedded_options(config)).map_err(error)?;
     let mut fingerprint = StableHasher::new();
     fingerprint.update(config.dataset_id.as_bytes());
@@ -675,13 +693,35 @@ fn prepare_fixture(
         fingerprint.update(&stable_id.to_le_bytes());
         fingerprint.update(payload.as_bytes());
     }
+    // The automatic owner checkpoints the loaded data under the soak's
+    // governor before the explicit checkpoint below (#2081).
+    let automatic_completed = wait_for_automatic_checkpoint(&embedded, config.task_timeout)?;
     embedded.database_mut().checkpoint().map_err(error)?;
     let report = embedded
         .database()
         .storage_residency_report()
         .map_err(error)?;
     let epoch = embedded.database().commit_epoch().map_err(error)?;
-    Ok((report, epoch, fingerprint.finish()))
+    Ok((report, epoch, fingerprint.finish(), automatic_completed))
+}
+
+/// Completed automatic checkpoints, waiting up to `timeout` for the first.
+fn wait_for_automatic_checkpoint(
+    embedded: &HawDBEmbedded,
+    timeout: Duration,
+) -> Result<u64, MixedSoakError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let completed = embedded
+            .database()
+            .automatic_checkpoint_report()
+            .map_err(error)?
+            .map_or(0, |report| report.completed_checkpoints);
+        if completed > 0 || Instant::now() >= deadline {
+            return Ok(completed);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
@@ -724,6 +764,8 @@ fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
         max_out_of_core_delta_bytes: Some(raw_bytes.saturating_mul(2)),
         max_wal_replay_entries: Some(config.node_count.saturating_add(1024)),
         max_wal_replay_bytes: Some(raw_bytes.saturating_mul(4)),
+        // The fixture's write debt is checkpointed by the automatic owner.
+        automatic_checkpoint_max_age: SOAK_AUTOMATIC_CHECKPOINT_MAX_AGE,
         ..DatabaseConfig::default()
     };
     let concurrency = config.foreground_workers.saturating_add(2).max(1);
@@ -999,24 +1041,28 @@ mod tests {
             std::env::temp_dir().join(format!("hawdb-qualification-{}-{id}", std::process::id()));
         let mut config = MixedSoakConfig::scheduled(root.join("database"), "test-revision");
         config.dataset_id = "test-dataset".to_string();
-        config.node_count = 768;
-        config.payload_bytes = 8 * 1024;
+        // Larger payloads keep the node count, and with it the background
+        // DISTINCT result, within the 64 KiB result budget.
+        config.payload_bytes = 32 * 1024;
         config.foreground_workers = 2;
         config.foreground_rounds_per_worker = 2;
         config.background_rounds = 1;
         config.segment_cache_bytes = 64 * 1024;
-        // Retained preparation, the execution/rebuild reservation and bounded
-        // stream buffers coexist. Keep the raw dataset twice the governor budget
-        // while preserving the small operator and segment-cache limits.
-        config.runtime_memory_budget_bytes = 3 * 1024 * 1024;
+        // A checkpoint admits its fixed working memory up front (#2081); the
+        // margin covers the soak's foreground, background and explicit
+        // checkpoint reservations beside it. Keep the raw dataset twice the
+        // governor budget while preserving the small operator and
+        // segment-cache limits.
+        config.runtime_memory_budget_bytes =
+            hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIXED_SOAK_GOVERNOR_MARGIN_BYTES;
+        config.node_count = usize::try_from(2 * config.runtime_memory_budget_bytes)
+            .unwrap()
+            .div_ceil(config.payload_bytes);
         config.result_budget_bytes = 64 * 1024;
         config.blocking_operator_bytes = 32 * 1024;
         // Avoid treating shared-runner scheduling delays as workload failures.
         config.task_timeout = Duration::from_secs(120);
-        assert_eq!(
-            raw_dataset_bytes(&config),
-            2 * config.runtime_memory_budget_bytes
-        );
+        assert!(raw_dataset_bytes(&config) >= 2 * config.runtime_memory_budget_bytes);
 
         let report = run_mixed_soak(&config).unwrap();
 
@@ -1042,6 +1088,12 @@ mod tests {
         assert!(
             report.checkpoint.completed,
             "checkpoint errors: {:?}",
+            report.errors
+        );
+        assert!(
+            report.checkpoint.automatic_completed >= 1,
+            "automatic checkpoint: {:?} {:?}",
+            report.blocker_codes,
             report.errors
         );
         assert!(report.checkpoint.canonical_generation_advanced);
