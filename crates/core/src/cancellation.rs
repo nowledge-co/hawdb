@@ -485,8 +485,14 @@ impl RuntimeTaskContext {
             admission_queue_priority: self
                 .admission_queue_priority
                 .lowered_by(request.admission_queue_priority),
+            // An inner explicit policy wins over an enclosing Refuse; an
+            // explicit Refuse with nothing set inside stays explicit, so it
+            // is never mistaken for an unset policy (#2073).
             admission_wait: match self.admission_wait {
-                None | Some(RuntimeAdmissionWait::Refuse) => request.admission_wait,
+                None => request.admission_wait,
+                Some(RuntimeAdmissionWait::Refuse) => {
+                    request.admission_wait.or(self.admission_wait)
+                }
                 wait => wait,
             },
             admission_trace: self
@@ -1046,6 +1052,35 @@ mod tests {
                 .with_admission_wait_policy(RuntimeAdmissionWait::Refuse)
                 .explicit_admission_wait(),
             Some(RuntimeAdmissionWait::Refuse)
+        );
+
+        // Merging keeps an explicit Refuse explicit when nothing is set
+        // inside, and lets an inner explicit policy override it.
+        let refuse = default
+            .clone()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Refuse);
+        assert_eq!(
+            refuse
+                .constrained_by(&RuntimeTaskContext::default())
+                .unwrap()
+                .explicit_admission_wait(),
+            Some(RuntimeAdmissionWait::Refuse)
+        );
+        assert_eq!(
+            refuse
+                .constrained_by(
+                    &RuntimeTaskContext::default().with_admission_wait(crate::time::Duration::MAX)
+                )
+                .unwrap()
+                .explicit_admission_wait(),
+            Some(RuntimeAdmissionWait::Unbounded)
+        );
+        assert_eq!(
+            default
+                .constrained_by(&RuntimeTaskContext::default())
+                .unwrap()
+                .explicit_admission_wait(),
+            None
         );
 
         let unbounded = default
