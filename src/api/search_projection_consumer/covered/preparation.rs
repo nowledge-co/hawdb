@@ -280,6 +280,8 @@ impl Database {
                 budget: error.available,
                 budget_option: "RuntimeGovernor.available_retained_memory_bytes",
                 message: error.to_string(),
+                // The governor decided: within its capacity, other work holds the memory.
+                retryable: error.retryable,
             })
             .map_err(HawDBError::from)?;
         let allocation = self

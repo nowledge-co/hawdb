@@ -111,21 +111,26 @@ fn checkpoint_memory_refusal(
     error: &crate::background::CheckpointWorkError,
     owner: &str,
 ) -> crate::error::HawDBError {
-    let (requested, budget) = match error {
+    // The governor decides retryability: a denial that fits its memory
+    // capacity is crowded out by other work; one above it never fits. A
+    // static reservation ceiling is never retryable (#2081).
+    let (requested, budget, retryable) = match error {
         crate::background::CheckpointWorkError::Memory(
             hawdb_core::RuntimeMemoryError::ReservationExceeded {
                 requested_bytes,
                 available_bytes,
-            }
-            | hawdb_core::RuntimeMemoryError::AdmissionDenied {
+            },
+        ) => (*requested_bytes, *available_bytes, false),
+        crate::background::CheckpointWorkError::Memory(
+            hawdb_core::RuntimeMemoryError::AdmissionDenied {
                 requested_bytes,
                 available_bytes,
-                ..
+                retryable,
             },
-        ) => (*requested_bytes, *available_bytes),
+        ) => (*requested_bytes, *available_bytes, *retryable),
         crate::background::CheckpointWorkError::Memory(
             hawdb_core::RuntimeMemoryError::Pressure,
-        ) => (0, 0),
+        ) => (0, 0, true),
         error => return crate::error::HawDBError::from_storage_error(error.clone()),
     };
     hawdb_core::ResourceBudgetError {
@@ -138,6 +143,7 @@ fn checkpoint_memory_refusal(
         budget,
         budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
         message: format!("{owner} exceeded the checkpoint memory reservation: {error}"),
+        retryable,
     }
     .into()
 }
@@ -676,6 +682,21 @@ impl GraphStore {
             }
         }
         Ok(())
+    }
+
+    /// The #2065 envelope of one checkpoint's relational row charges: the
+    /// capture, and the planner's change set of each table, each charge at
+    /// most `max_bytes` (their `CheckpointMemoryCharge` cap), so the row part
+    /// of a checkpoint's working memory stays within twice it (#2081).
+    #[doc(hidden)]
+    pub fn checkpoint_row_capture_limits(&self) -> RelationalRowChangeCaptureLimits {
+        let config = self
+            .durable
+            .as_ref()
+            .map_or_else(RelationalRowPagePublicationConfig::default, |durable| {
+                canonical_row_publication_config(durable.root_path())
+            });
+        checkpoint_capture_limits(self.relational_row_pages.live_limits, config)
     }
 
     pub(super) fn relational_row_recovery_capture_limits(
@@ -3768,7 +3789,9 @@ mod tests {
             budget.requested > 0 && budget.budget <= 16 * 1024,
             "{budget:?}"
         );
-        assert!(!error.is_retryable());
+        // The controller's denial is retryable (memory pressure within its
+        // capacity), and the typed refusal keeps that decision (#2081).
+        assert!(error.is_retryable());
         assert!(tight.denials.load(Ordering::SeqCst) >= 2);
         assert!(tight.peak.load(Ordering::SeqCst) <= 16 * 1024);
         assert_eq!(tight.live.load(Ordering::SeqCst), 0);
@@ -5122,5 +5145,47 @@ mod tests {
             "hawdb-store-relational-row-recovery-{label}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    /// The governor decides a checkpoint row refusal's retryability (#2081):
+    /// within its capacity (and under pressure) a retry can pass; above it,
+    /// or against a static reservation ceiling, it never can.
+    #[test]
+    fn checkpoint_memory_refusal_carries_the_governor_retryability() {
+        use crate::background::CheckpointWorkError;
+        use hawdb_core::RuntimeMemoryError;
+        for (error, retryable) in [
+            (
+                RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: 8,
+                    available_bytes: 4,
+                    retryable: true,
+                },
+                true,
+            ),
+            (
+                RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: 8,
+                    available_bytes: 4,
+                    retryable: false,
+                },
+                false,
+            ),
+            (
+                RuntimeMemoryError::ReservationExceeded {
+                    requested_bytes: 8,
+                    available_bytes: 4,
+                },
+                false,
+            ),
+            (RuntimeMemoryError::Pressure, true),
+        ] {
+            let refusal = super::checkpoint_memory_refusal(
+                &CheckpointWorkError::Memory(error),
+                "relational row checkpoint capture",
+            );
+            assert_eq!(refusal.code(), "resource_budget_exceeded", "{error:?}");
+            assert_eq!(refusal.is_retryable(), retryable, "{error:?}");
+        }
     }
 }

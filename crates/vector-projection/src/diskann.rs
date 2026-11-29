@@ -828,6 +828,7 @@ fn charge_query_work(
                 budget: options.max_visited as u64,
                 budget_option: "DiskAnnSearchOptions.max_visited",
                 message: "DiskANN traversal work budget exhausted".into(),
+                retryable: false,
             }
             .into(),
         ));

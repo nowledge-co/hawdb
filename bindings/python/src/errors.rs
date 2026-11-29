@@ -695,6 +695,7 @@ mod tests {
                     budget: u64::MAX,
                     budget_option: "test grant",
                     message: "reservation refused".into(),
+                    retryable: false,
                 });
                 let exception = format_embedded_error(&EmbeddedQueryError::Database(source));
                 assert!(exception.is_instance_of::<ResourceBudgetError>(py));

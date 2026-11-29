@@ -170,6 +170,7 @@ impl OpenedRoot {
                 budget,
                 budget_option: "RuntimePermit.request.memory_bytes",
                 message: "search query metadata exceeds working admission".into(),
+                retryable: false,
             }
             .into());
         }

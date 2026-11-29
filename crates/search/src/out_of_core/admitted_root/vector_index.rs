@@ -117,6 +117,7 @@ impl OpenedRoot {
                     budget: limit as u64,
                     budget_option: option,
                     message: "vector query window exceeds its configured limit".into(),
+                    retryable: false,
                 }
                 .into());
             }

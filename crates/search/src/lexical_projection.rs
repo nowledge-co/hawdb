@@ -1533,6 +1533,7 @@ impl LexicalProjectionReader {
             budget: self.config.query_memory_bytes.get(),
             budget_option: "LexicalProjectionConfig.query_memory_bytes",
             message: message.into(),
+            retryable: false,
         }
         .into()
     }
@@ -2715,6 +2716,7 @@ impl<'a> ScoreCollector<'a> {
                         budget: self.max_entries as u64,
                         budget_option: "LexicalProjectionConfig.max_query_score_entries",
                         message: "exhaustive lexical scores exceed their entry budget".into(),
+                        retryable: false,
                     }
                     .into());
                 }

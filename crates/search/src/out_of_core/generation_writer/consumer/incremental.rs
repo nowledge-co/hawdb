@@ -73,6 +73,7 @@ impl SearchOutOfCoreGenerationWriter {
                 budget: options.max_delta_operations.get() as u64,
                 budget_option: "SearchOutOfCoreGenerationBuildOptions.max_delta_operations",
                 message: "vector delta exceeds operation admission".into(),
+                retryable: false,
             }
             .into());
         }

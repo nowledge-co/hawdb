@@ -204,6 +204,7 @@ fn term_policy_query_and_delta_exact_memory_boundaries() {
                         message: format!(
                             "lexical query streams require {query_bytes} bytes, exceeding {limit}"
                         ),
+                        retryable: false,
                     }
                 );
                 assert_eq!(visited, 0);

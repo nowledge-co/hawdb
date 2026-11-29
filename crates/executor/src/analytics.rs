@@ -408,6 +408,7 @@ fn check_algorithm_row_payload(bytes: usize, budget: usize) -> Result<()> {
             message: format!(
                 "graph algorithm result row uses {bytes} bytes, exceeding the per-row batch_payload_bytes ceiling {budget}; releasing buffered rows cannot make this row fit"
             ),
+            retryable: false,
         }.into());
     }
     Ok(())
