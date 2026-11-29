@@ -38,10 +38,10 @@ same cause. For optimizations, discuss small/bulk workloads and resource costs. 
 revision, features/profile, outcome, and relevant counts or artifact links.
 Record not-run checks and their reasons. A planned test is not a passing test.
 Review CONTRIBUTING.md for change-specific coverage and local fuzz commands.
-If this PR changes a TLA+ model under docs/tla/, paste each changed model's
-TLC result ("Model checking completed. No error has been found.", state counts,
-result.txt); CI model-checks only after merge (CONTRIBUTING.md, TLA+ model
-changes). -->
+If this PR changes a .tla/.cfg under docs/tla/, paste the TLC result of every
+affected check target (models extending a changed module and mutant checks
+included; mutants show their expected violation); CI model-checks only after
+merge (CONTRIBUTING.md, TLA+ model changes). -->
 
 - [ ] Unit or regression tests
 - [ ] Embedded API / query integration tests
