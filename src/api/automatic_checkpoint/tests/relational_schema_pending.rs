@@ -77,11 +77,15 @@ fn background_checkpoints_do_not_spin_on_a_deferred_schema_checkpoint() {
             ..Default::default()
         }),
     );
+    // The owner settles a pending empty-table schema checkpoint at once
+    // (#2063); keep it from publishing `t1` alone before the ALTER.
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
     db.query_sql("CREATE TABLE t1 (id BIGINT PRIMARY KEY)")
         .unwrap();
     // CREATE TABLE writes no existing page; ALTER rewrites all of t0.
     db.query_sql("ALTER TABLE t0 ADD COLUMN extra TEXT")
         .unwrap();
+    drop(suspension);
     let store_reason = db
         .runtime
         .get()

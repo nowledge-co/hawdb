@@ -21,6 +21,7 @@ use hawdb_qos::{
     RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeGovernor, RuntimeMaintenanceWork,
     RuntimeWorkRequest,
 };
+use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, TaskKey};
 use hawdb_storage::background::{
     CheckpointOperationError, CheckpointWorkContext, CheckpointWorkError,
 };
@@ -35,6 +36,29 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+const SCHEDULED_PREPARATION_POLL: Duration = Duration::from_millis(25);
+
+fn preparation_scheduler() -> std::result::Result<Arc<Scheduler>, SchedulerError> {
+    static SCHEDULER: OnceLock<Mutex<Weak<Scheduler>>> = OnceLock::new();
+    let mut shared = SCHEDULER
+        .get_or_init(|| Mutex::new(Weak::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(scheduler) = shared.upgrade() {
+        return Ok(scheduler);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(4);
+    let scheduler = Arc::new(Scheduler::new(SchedulerConfig {
+        business_workers: 1,
+        background_workers: workers,
+        ..SchedulerConfig::default()
+    })?);
+    *shared = Arc::downgrade(&scheduler);
+    Ok(scheduler)
+}
 // Off-gate construction may span the whole database. A pressure writer gives
 // it one short backoff, then relies on the ordinary hard storage limits.
 // Publication, sync-group draining and active reclamation keep their fences.
@@ -133,7 +157,9 @@ impl PrefixSealProbe {
         self.resume
             .lock()
             .map_err(|_| Control::poisoned())?
-            .recv_timeout(Duration::from_secs(15))
+            // Bounds only a broken run: a test may hold the owner while it
+            // commits most of a live-overlay envelope (#2065).
+            .recv_timeout(Duration::from_secs(600))
             .map_err(|error| {
                 HawDBError::or_stop(&error, || {
                     HawDBError::Execution(format!("checkpoint seal observer stopped: {error}"))
@@ -332,6 +358,24 @@ pub(super) struct State {
     operation_rearm_at: Option<Instant>,
     operation_rearm_delay: Duration,
     retirement_deferrals: u64,
+    /// Graph property indexes the persistent projection did not serve when
+    /// the owner last started a checkpoint to build it. A checkpoint that
+    /// cannot cover them (for example a refused budget) does not trigger again
+    /// until the set changes; the age trigger still applies (#2019).
+    projection_build_attempted: Option<Vec<crate::store::UnservedGraphPropertyIndex>>,
+    /// The frontend's unserved graph property indexes at its last submit.
+    unserved_graph_indexes: Vec<crate::store::UnservedGraphPropertyIndex>,
+    /// The frontend's last submit had a required relational schema checkpoint
+    /// that no commit has deferred: an empty-table DDL whose checkpoint waits
+    /// (#1997), or a schema record replayed by adoption. The owner settles it
+    /// soon so the first row-writing commit does not run it synchronously
+    /// (#2063).
+    schema_checkpoint_pending: bool,
+    /// The checkpoint commit epoch of the base the owner last started a
+    /// checkpoint from to settle a pending schema checkpoint. A refused
+    /// attempt does not trigger again until a checkpoint publishes a new
+    /// base; the age and pressure triggers still apply (#2063).
+    schema_checkpoint_attempted: Option<u64>,
     debt: Option<CheckpointDebtSnapshot>,
     /// What the waiting frontend writer's next commit adds to a relational
     /// live overlay that cannot hold it beside the retained overlay (#1479).
@@ -714,6 +758,12 @@ impl Control {
         let finished_group = state.sync_group_active && !store.wal_sync_group_active();
         state.sync_group_active = store.wal_sync_group_active();
         state.debt = store.checkpoint_debt_snapshot();
+        // From the frontend, not the coalesced source: a new index must be
+        // seen even while the owner keeps an older captured source (#2019).
+        state.unserved_graph_indexes =
+            store.graph_indexes_not_served_by_persistent_projection(catalog);
+        state.schema_checkpoint_pending = store.relational_row_schema_checkpoint_required()
+            && store.relational_row_schema_checkpoint_deferred().is_none();
         let generation = state.debt.map(|debt| debt.wal_generation);
         let generation_changed = generation != state.operation_generation;
         if generation_changed {
@@ -966,6 +1016,23 @@ pub(super) struct Suspension {
 }
 
 impl Suspension {
+    /// Drops the automatic owner's parked source while this caller-held
+    /// suspension still excludes a new automatic publication. A manual
+    /// checkpoint has already captured and prepared its own source, so
+    /// retaining this stale clone would pin the superseded immutable root
+    /// through the publication sweep. The next automatic attempt recaptures
+    /// the advanced runtime.
+    pub(super) fn discard_cached_source(&self) -> Result<()> {
+        let mut state = self.control.lock()?;
+        let source = state.latest.take();
+        state.last_identity = None;
+        drop(state);
+        // Releasing snapshot/branch leases and old COW pages can scale with
+        // the source. Never destroy them under the publication mutex.
+        drop(source);
+        Ok(())
+    }
+
     pub(super) fn wait_idle(&self) -> Result<()> {
         let mut state = self.control.lock()?;
         while state.phase != Phase::Idle {
@@ -1024,6 +1091,9 @@ impl Owner {
         if !eligible {
             return Ok(None);
         }
+        let execution_scheduler = preparation_scheduler().map_err(|error| {
+            HawDBError::from_storage_error_with_context(error, "cannot start checkpoint scheduler")
+        })?;
         let governor = governor.unwrap_or_else(|| {
             RuntimeGovernor::detect(
                 hawdb_qos::RuntimeGovernorConfig::shared_host(),
@@ -1044,7 +1114,13 @@ impl Owner {
             .spawn(move || {
                 let failure_control = Arc::clone(&worker_control);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(worker_control, scheduler, pins, max_age);
+                    run(
+                        worker_control,
+                        scheduler,
+                        execution_scheduler,
+                        pins,
+                        max_age,
+                    );
                 }))
                 .is_err()
                 {
@@ -1150,9 +1226,12 @@ impl Drop for Owner {
 fn run(
     control: Arc<Control>,
     scheduler: LocalQosScheduler,
+    execution_scheduler: Arc<Scheduler>,
     pins: Arc<Mutex<ReaderPins>>,
     max_age: Duration,
 ) {
+    static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+    let scheduler_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
     loop {
         let (mut source, pending, governor, task) = {
             let mut state = control
@@ -1356,14 +1435,18 @@ fn run(
                 }
                 // A writer that declared a commit too large for the remaining
                 // live-overlay headroom also makes the source due (#1479).
-                let due = state.latest.as_ref().is_some_and(|source| {
-                    due(source, max_age)
-                        || state.debt.is_some_and(|debt| {
-                            !debt.read_only
-                                && debt.commit_epoch > debt.checkpoint_commit_epoch
-                                && (soft_pressure(debt) || headroom_demand_short(&state))
-                        })
-                });
+                let projection_due = projection_build_due(&state);
+                let schema_due = schema_checkpoint_due(&state);
+                let due = projection_due
+                    || schema_due
+                    || state.latest.as_ref().is_some_and(|source| {
+                        due(source, max_age)
+                            || state.debt.is_some_and(|debt| {
+                                !debt.read_only
+                                    && debt.commit_epoch > debt.checkpoint_commit_epoch
+                                    && (soft_pressure(debt) || headroom_demand_short(&state))
+                            })
+                    });
                 if state.phase == Phase::Idle
                     && state.suspensions == 0
                     && !state.sync_group_active
@@ -1421,6 +1504,14 @@ fn run(
                     // Denial must release it instead of repeatedly waiting on
                     // an unavailable background reservation.
                     state.attempts_started = state.attempts_started.wrapping_add(1);
+                    if projection_due {
+                        state.projection_build_attempted =
+                            Some(state.unserved_graph_indexes.clone());
+                    }
+                    if schema_due {
+                        state.schema_checkpoint_attempted =
+                            state.debt.map(|debt| debt.checkpoint_commit_epoch);
+                    }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
                     let task = RuntimeTaskContext::default();
@@ -1466,21 +1557,33 @@ fn run(
                 // A manual source/generation change invalidates the private
                 // prefix. Release its state off-gate before a new preparation.
                 drop(pending);
-                prepare(
-                    &mut source,
+                let (next_source, next_report, result) = scheduled_prepare(
+                    &execution_scheduler,
+                    scheduler_key,
+                    source,
+                    preparation_report,
                     &scheduler,
                     &governor,
                     &task,
-                    &mut preparation_report,
-                )
+                );
+                source = next_source;
+                preparation_report = next_report;
+                result
             }
-            None => prepare(
-                &mut source,
-                &scheduler,
-                &governor,
-                &task,
-                &mut preparation_report,
-            ),
+            None => {
+                let (next_source, next_report, result) = scheduled_prepare(
+                    &execution_scheduler,
+                    scheduler_key,
+                    source,
+                    preparation_report,
+                    &scheduler,
+                    &governor,
+                    &task,
+                );
+                source = next_source;
+                preparation_report = next_report;
+                result
+            }
         };
         {
             let mut state = control
@@ -1943,11 +2046,13 @@ fn preparation_needs_capacity(state: &State) -> bool {
 /// tenth-of-capacity reserve below the defer threshold as preparation capacity:
 /// writers wait for the running drain instead of reaching that hard rejection.
 ///
-/// Headroom (which fences writers until an idle owner starts its drain) uses
-/// the base-relative capture debt, including the recovery delta. Capacity
-/// waits during a running drain use the live overlay alone: that drain's
-/// capture already includes the delta, and commits made meanwhile become the
-/// next drain's delta while counting against the live admission envelope.
+/// Both headroom (which fences writers until an idle owner starts its drain)
+/// and capacity waits during a running drain use the base-relative capture
+/// debt, including the recovery delta: live admission charges it too. A
+/// running drain's capture already holds the delta, but the drain can still
+/// be abandoned (an explicit checkpoint, backup or compaction suspends the
+/// owner), and its retry must capture the delta and every commit made
+/// meanwhile in one bounded capture (#2065).
 fn live_overlay_needs_capacity(pairs: [(u64, Option<u64>); 4]) -> bool {
     pairs
         .into_iter()
@@ -2011,6 +2116,33 @@ fn soft_pressure(debt: CheckpointDebtSnapshot) -> bool {
     })
 }
 
+/// Whether a checkpoint should build the persistent projection now rather
+/// than wait for the age trigger: the frontend's last submit had
+/// uncheckpointed commits (a new index is one) and graph property indexes the
+/// projection does not serve, and the owner has not already checkpointed for
+/// this exact set (#2019).
+fn projection_build_due(state: &State) -> bool {
+    !state.unserved_graph_indexes.is_empty()
+        && state.projection_build_attempted.as_ref() != Some(&state.unserved_graph_indexes)
+        && state
+            .debt
+            .is_some_and(|debt| !debt.read_only && debt.commit_epoch > debt.checkpoint_commit_epoch)
+}
+
+/// Whether a checkpoint should settle a pending relational schema checkpoint
+/// now rather than leave it to the first commit that writes a row to the
+/// changed table, which would otherwise run it synchronously (#2063). One
+/// attempt per checkpoint base: a refused attempt does not spin (#1593).
+fn schema_checkpoint_due(state: &State) -> bool {
+    state.schema_checkpoint_pending
+        && state.latest.is_some()
+        && state.debt.is_some_and(|debt| {
+            !debt.read_only
+                && debt.commit_epoch > debt.checkpoint_commit_epoch
+                && state.schema_checkpoint_attempted != Some(debt.checkpoint_commit_epoch)
+        })
+}
+
 fn due(source: &Source, max_age: Duration) -> bool {
     source.store.checkpoint_debt_snapshot().is_some_and(|debt| {
         !debt.read_only
@@ -2032,6 +2164,76 @@ fn next_work_delay(state: &State, max_age: Duration) -> Option<Duration> {
         return None;
     }
     Some(max_age.saturating_sub(Duration::from_millis(debt.wal_age_millis)))
+}
+
+type PreparationResult = Result<Option<(CheckpointCandidate, Admission)>>;
+
+fn scheduled_prepare(
+    executor: &Scheduler,
+    key: TaskKey,
+    source: Source,
+    report: PreparationReport,
+    qos: &LocalQosScheduler,
+    governor: &RuntimeGovernor,
+    task: &RuntimeTaskContext,
+) -> (Source, PreparationReport, PreparationResult) {
+    let work = Arc::new(Mutex::new(Some((source, report))));
+    let submitted_work = Arc::clone(&work);
+    let submitted_qos = qos.clone();
+    let submitted_governor = governor.clone();
+    let submitted_task = task.clone();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let submission = executor.spawn_background(key, Priority::Normal, move || {
+        let Some((mut source, mut report)) = submitted_work
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let result = prepare(
+            &mut source,
+            &submitted_qos,
+            &submitted_governor,
+            &submitted_task,
+            &mut report,
+        );
+        let _ = sender.send((source, report, result));
+    });
+    if let Err(error) = submission {
+        let (source, report) = work
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .expect("refused work remains with its owner");
+        return (
+            source,
+            report,
+            Err(HawDBError::from_storage_error_with_context(
+                error,
+                "checkpoint scheduler refused preparation",
+            )),
+        );
+    }
+    loop {
+        match receiver.recv_timeout(SCHEDULED_PREPARATION_POLL) {
+            Ok(completed) => return completed,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("checkpoint scheduler lost its preparation task")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Err(reason) = task.checkpoint()
+            && let Some((source, report)) = work
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+        {
+            // The queued closure sees the empty slot and never touches the
+            // captured source after shutdown or manual suspension returns.
+            return (source, report, Err(HawDBError::RuntimeTaskStopped(reason)));
+        }
+    }
 }
 
 fn prepare(
@@ -2298,6 +2500,7 @@ mod tests {
     mod relational_live_overlay;
     mod relational_schema_pending;
     mod retirement_io;
+    mod schema_checkpoint_settle;
 
     use super::*;
     use crate::Database;

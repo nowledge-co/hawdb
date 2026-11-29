@@ -295,6 +295,7 @@ fn change_admission_replaces_duplicate_key_charges_before_rejecting_growth() {
         vec![change(1, Some(&first)), change(1, Some(&replacement))],
         config,
         limits,
+        &mut Default::default(),
     )
     .unwrap();
     assert_eq!(changes.len(), 1);
@@ -304,6 +305,7 @@ fn change_admission_replaces_duplicate_key_charges_before_rejecting_growth() {
         vec![change(1, Some(&first)), change(2, Some(&replacement))],
         config,
         limits,
+        &mut Default::default(),
     )
     .unwrap_err();
     assert!(matches!(

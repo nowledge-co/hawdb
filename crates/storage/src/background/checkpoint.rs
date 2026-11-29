@@ -37,9 +37,13 @@ mod values;
 pub(crate) use values::{CheckpointSharedValues, CheckpointValues};
 
 mod allocation;
+mod charge;
 pub(crate) use allocation::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
+#[cfg(test)]
+pub(crate) use charge::tests as charge_tests;
+pub use charge::CheckpointMemoryCharge;
 
 /// Maximum number of bounded builder units charged to one local QoS
 /// admission (#1616). Each unit is already bounded by its builder's record,
@@ -512,6 +516,18 @@ impl CheckpointWorkContext {
             .acquire_io_wave(NonZeroUsize::MIN)
             .map_err(CheckpointWorkError::Io)
             .map_err(|error| self.record_failure(error))
+    }
+
+    /// [`Self::reserve_memory`] without recording a refusal on the context,
+    /// for an optional larger reservation that falls back to the exact one.
+    pub(crate) fn try_reserve_memory_unrecorded(
+        &self,
+        bytes: usize,
+    ) -> Option<Option<Box<dyn RuntimeMemoryPermit>>> {
+        self.shared
+            .task
+            .reserve_working_memory(u64::try_from(bytes).ok()?)
+            .ok()
     }
 
     /// Admit backend-owned memory before allocation. Keep the returned permit

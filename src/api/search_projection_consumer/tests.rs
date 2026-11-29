@@ -19,6 +19,7 @@ use std::num::NonZeroU64;
 
 mod covered;
 mod lifecycle;
+mod publication_admission;
 mod recovery;
 #[cfg(feature = "vector-search")]
 mod vector_index;

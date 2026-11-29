@@ -645,6 +645,9 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)
+        | HawDBError::StoragePermissionDenied { .. }
+        | HawDBError::LiveOverlayLimitExceeded { .. }
+        | HawDBError::CheckpointCaptureLimitExceeded { .. }
         | HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..
@@ -692,9 +695,11 @@ fn error_class(error: &HawDBError) -> &'static str {
         | HawDBError::SearchProjectionPrefixBehindSource { .. }
         | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
         | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
-        | HawDBError::SystemSchemaUpgradeRequired { .. }
+        | HawDBError::SchemaMigrationRequired { .. }
         | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+        // A variant added later is classified as storage until it is listed.
+        _ => "storage",
     }
 }
 

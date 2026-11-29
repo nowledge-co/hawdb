@@ -359,6 +359,13 @@ returns once that checkpoint is durable. It blocks the calling thread, passes no
 query admission, and is refused while a transaction is open, on a read-only
 database and after `close()`. An in-memory database has nothing to publish.
 
+`db.settle_pending_schema_checkpoints()` publishes a pending relational schema
+checkpoint and returns whether one ran (`False` when nothing is pending). DDL
+that only changes empty tables, such as `CREATE TABLE`, leaves that checkpoint
+pending; background maintenance normally publishes it soon, and otherwise the
+first commit writing a row to such a table pays for it. Call it after opening
+and applying the schema to keep that cost out of the first write.
+
 `db.transaction()` opens the engine's single user transaction: statements
 inside the `with` block see their own writes, a clean exit publishes them as
 one durable commit, and an exception rolls back and re-raises. A nested
@@ -383,6 +390,22 @@ from the same cursor.
 For a SQL INSERT, UPDATE or DELETE, `QueryResult.affected_rows` is the number
 of rows it changed (inside a transaction, the rows staged for commit); it is
 `None` for queries, DDL, Cypher and writes to strict append tables.
+
+For Cypher, `QueryResult.counters` is a frozen `hawdb.QueryCounters` with the
+write operations the statement executed: `nodes_created`, `nodes_deleted`,
+`relationships_created`, `relationships_deleted`, `properties_set`,
+`labels_added`, `labels_removed`, `indexes_added`, `indexes_removed`,
+`constraints_added`, `constraints_removed`, and `contains_updates()`. They
+count writes executed, not data changed: `SET n.p = v` counts 1 even when
+`n.p` already equals `v`. A read, a pattern that matches nothing, any SQL
+statement and `commit()` report all zeros; `properties_set == 0` does not mean
+nothing matched. `labels_removed`, `indexes_removed` and `constraints_removed`
+stay 0 until the dialect parses `REMOVE` and `DROP`.
+
+```python
+counters = db.execute("CREATE (:Stock {code: '603122'})").counters
+assert (counters.nodes_created, counters.properties_set) == (1, 1)
+```
 
 `db.read_transaction()` pins the committed state for a stable read scope;
 write statements on it raise the engine's read-transaction error.
@@ -538,6 +561,52 @@ fit the relational schema, such as one of the wrong type for its column, has
 path it took: `StorageError` from an autocommit statement and
 `ExecutionError` from a statement inside a transaction. Test `kind` rather
 than the message.
+
+An engine-level runtime admission refusal (one not raised as
+`AdmissionError`) raises `ExecutionError` with
+`kind == code == "runtime_admission_refused"`, the refused resource's reason
+code as `reason`, `requested`, `available` and `retryable`. (Before HawDB 0.42
+its `code` was the reason code.)
+
+A WAL recovery I/O failure while opening raises `StorageError` with
+`kind == "wal_recovery_io"`, `operation`, `io_kind`, `os_code` and
+`retryable == False`, like every other binding: the same call fails again.
+Retain the evidence and open the database again to resume the recovery audit;
+recognize this case by `code == "wal_recovery_io"`. (Before HawDB 0.42 the
+Python binding reported `retryable == True` here.)
+
+An OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
+`EROFS`), including a writable open whose graph root or search projection
+directory is not writable, raises `StorageError` with
+`kind == "storage_permission_denied"`, `reason` (`"permission_denied"` for
+`EACCES`/`EPERM`, `"read_only_filesystem"` for `EROFS`, which includes a
+kernel remount after disk errors), `path` (the refused file or directory, or
+`None`) and `retryable == False`. The same call succeeds once access is
+restored.
+
+A commit the bounded relational live overlay cannot hold raises
+`StorageError` with `kind == "live_overlay_limit_exceeded"` and
+`retryable == False`; nothing was written and the message is unchanged from
+the plain storage error it used to be. `overlay` is `"row"` or `"index"`.
+`single_commit == True` means the commit alone exceeds the limits: split it
+into smaller commits. `single_commit == False` means the overlay's retained
+entries left no room: a checkpoint that drains it makes room, then the same
+commit may succeed. `commit_entries` and `commit_bytes` are what the commit
+adds (`None` when unknown; lower bounds when `commit_is_lower_bound` is
+`True`, i.e. capture stopped at the limit),
+`retained_entries` and `retained_bytes` what the overlay already holds
+(`None` for a single commit), and `max_entries` and `max_bytes` the limits.
+Refusals the engine can drain itself raise a retryable busy error instead.
+
+A checkpoint whose relational row change capture exceeds its bounded
+envelope raises `StorageError` with
+`kind == "checkpoint_capture_limit_exceeded"` and `retryable == False`. The
+checkpoint published nothing: the previous checkpoint and the WAL stay
+authoritative and every acknowledged commit is intact, so it is not storage
+damage. The message is unchanged from the plain storage error it used to be.
+`limit` is `"entries"`, `"bytes"` or `"other"` (an accounting overflow), and
+`requested` and `maximum` are the refused size and the limit (`None` for
+`"other"`).
 
 A resident search snapshot that disagrees with its published projection
 raises `StorageError` with `kind == "search_projection_mismatch"`,

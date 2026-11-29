@@ -21,6 +21,7 @@ use crate::process_memory::{
 use crate::resource::RuntimeResourceDetector;
 use crate::{IoConcurrencyBudget, RuntimeMemoryPressure, RuntimeResourceSnapshot};
 use hawdb_core::time::{Duration, Instant};
+pub use hawdb_core::{RuntimeAdmissionCode, RuntimeAdmissionError};
 use hawdb_core::{
     RuntimeCancellationReason, RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit,
     RuntimeMemoryReservation, RuntimeTaskContext,
@@ -43,6 +44,7 @@ const SHARED_HOST_RESULT_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const MOBILE_RESULT_BUDGET_BYTES: u64 = 2 * 1024 * 1024;
 const IO_WAVE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const BACKGROUND_ADMISSION_AGING: Duration = Duration::from_millis(100);
+const FEEDBACK_ADMISSION_AGING: Duration = Duration::from_secs(1);
 /// Upper bound on one park of a synchronous admission waiter. Waiters are
 /// woken by the admission signal; this only bounds how stale a host resource
 /// sample or an un-signalled capacity change can leave a parked thread.
@@ -62,6 +64,8 @@ mod blocking_admission_tests;
 mod host_refresh_tests;
 mod maintenance;
 mod memory_target;
+#[cfg(test)]
+mod progress_floor_tests;
 mod retained_memory;
 mod working_memory;
 pub use maintenance::{RuntimeMaintenanceMemoryReport, RuntimeMaintenanceWork};
@@ -343,76 +347,6 @@ pub struct RuntimeGovernorLimits {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeAdmissionCode {
-    QueuedAhead,
-    ForegroundTaskSaturated,
-    BackgroundTaskSaturated,
-    BlockingTaskSaturated,
-    CpuSaturated,
-    MemorySaturated,
-    IoSaturated,
-    ResultBudgetExceeded,
-    MemoryPressure,
-}
-
-impl RuntimeAdmissionCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::QueuedAhead => "queued_ahead",
-            Self::ForegroundTaskSaturated => "foreground_task_saturated",
-            Self::BackgroundTaskSaturated => "background_task_saturated",
-            Self::BlockingTaskSaturated => "blocking_task_saturated",
-            Self::CpuSaturated => "cpu_saturated",
-            Self::MemorySaturated => "memory_saturated",
-            Self::IoSaturated => "io_saturated",
-            Self::ResultBudgetExceeded => "result_budget_exceeded",
-            Self::MemoryPressure => "memory_pressure",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeAdmissionError {
-    pub code: RuntimeAdmissionCode,
-    pub requested: u64,
-    pub available: u64,
-    pub retryable: bool,
-}
-
-impl RuntimeAdmissionError {
-    pub const fn is_retryable(self) -> bool {
-        self.retryable
-    }
-}
-
-impl Display for RuntimeAdmissionError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "runtime admission {}: requested {}, available {}",
-            self.code.as_str(),
-            self.requested,
-            self.available
-        )
-    }
-}
-
-impl Error for RuntimeAdmissionError {}
-
-/// Admission refusals reach `HawDBError` callers typed, never as a string.
-impl From<RuntimeAdmissionError> for hawdb_core::HawDBError {
-    fn from(error: RuntimeAdmissionError) -> Self {
-        Self::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal {
-            code: error.code.as_str(),
-            requested: error.requested,
-            available: error.available,
-            retryable: error.retryable,
-            waited: None,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeTelemetryEventKind {
     Admitted,
     AdmissionWait,
@@ -568,6 +502,15 @@ struct RuntimeGovernorState {
     pressure_adjustments: u64,
 }
 
+#[derive(Clone)]
+struct AdmissionFeedback(Arc<dyn Fn() -> usize + Send + Sync>);
+
+impl std::fmt::Debug for AdmissionFeedback {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AdmissionFeedback(..)")
+    }
+}
+
 #[derive(Debug)]
 struct RuntimeAdmissionQueueEntry {
     id: u64,
@@ -575,6 +518,9 @@ struct RuntimeAdmissionQueueEntry {
     priority: RuntimeWorkPriority,
     /// Queue order: selection, aging and immediate preemption use the rank.
     rank: RuntimeWorkPriority,
+    interactive: bool,
+    interactive_overtaken: bool,
+    feedback: Option<AdmissionFeedback>,
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     /// A Foreground waiter that a Background waiter was admitted ahead of.
@@ -630,6 +576,8 @@ pub struct RuntimeAdmissionWaiter {
     id: u64,
     priority: RuntimeWorkPriority,
     rank: RuntimeWorkPriority,
+    interactive: bool,
+    feedback: bool,
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     observed_generation: u64,
@@ -645,14 +593,26 @@ impl RuntimeAdmissionWaiter {
         self.rank
     }
 
-    /// Returns the one-shot deadline at which background aging may change
-    /// this waiter's admission order.
+    /// Returns the one-shot deadline at which aging may change this waiter's
+    /// admission order.
     pub fn next_priority_change_at(&self) -> Option<Instant> {
-        if self.rank != RuntimeWorkPriority::Background {
+        if self.interactive {
             return None;
         }
-        let deadline = self.enqueued_at.checked_add(BACKGROUND_ADMISSION_AGING)?;
-        (deadline > Instant::now()).then_some(deadline)
+        let now = Instant::now();
+        let interactive_deadline = self.enqueued_at.checked_add(BACKGROUND_ADMISSION_AGING);
+        let feedback_deadlines = (1..=2).filter_map(|interval| {
+            self.feedback
+                .then(|| {
+                    self.enqueued_at
+                        .checked_add(FEEDBACK_ADMISSION_AGING * interval)
+                })
+                .flatten()
+        });
+        interactive_deadline
+            .into_iter()
+            .chain(feedback_deadlines)
+            .find(|deadline| *deadline > now)
     }
 
     /// Waits until admission order or resource availability may have changed.
@@ -963,7 +923,48 @@ impl RuntimeGovernor {
         priority: RuntimeWorkPriority,
         rank: RuntimeWorkPriority,
     ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(priority, rank, false, None)
+    }
+
+    /// Joins the existing foreground resource pool with an interactive queue
+    /// preference. Older ordinary foreground work can still age ahead.
+    #[doc(hidden)]
+    pub fn admission_waiter_interactive(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+    ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(priority, rank, true, None)
+    }
+
+    /// Orders ordinary foreground waiters using live scheduler feedback.
+    #[doc(hidden)]
+    pub fn admission_waiter_feedback(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+        feedback: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(
+            priority,
+            rank,
+            false,
+            Some(AdmissionFeedback(feedback)),
+        )
+    }
+
+    fn admission_waiter_with_interactive(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+        interactive: bool,
+        feedback: Option<AdmissionFeedback>,
+    ) -> RuntimeAdmissionWaiter {
         let rank = priority.lowered_by(rank);
+        let interactive = interactive && rank == RuntimeWorkPriority::Foreground;
+        let feedback = (rank == RuntimeWorkPriority::Foreground)
+            .then_some(feedback)
+            .flatten();
         let signal = Arc::new(RuntimeAdmissionSignal::default());
         let enqueued_at = Instant::now();
         let id = {
@@ -976,6 +977,9 @@ impl RuntimeGovernor {
                     id,
                     priority,
                     rank,
+                    interactive,
+                    interactive_overtaken: false,
+                    feedback: feedback.clone(),
                     enqueued_at,
                     signal: Arc::clone(&signal),
                     overtaken: false,
@@ -988,6 +992,8 @@ impl RuntimeGovernor {
             id,
             priority,
             rank,
+            interactive,
+            feedback: feedback.is_some(),
             enqueued_at,
             signal,
             observed_generation: 0,
@@ -1093,6 +1099,17 @@ impl RuntimeGovernor {
                 None => {
                     if let Some(waiter) = waiter {
                         remove_admission_waiter(&mut state, waiter.id);
+                        if waiter.rank == RuntimeWorkPriority::Foreground
+                            && !waiter.interactive
+                            && Instant::now().saturating_duration_since(waiter.enqueued_at)
+                                >= BACKGROUND_ADMISSION_AGING
+                        {
+                            for entry in &mut state.admission_waiters {
+                                if entry.interactive {
+                                    entry.interactive_overtaken = true;
+                                }
+                            }
+                        }
                         // A queued Background waiter is admitted only when
                         // selected, so every Foreground waiter still queued
                         // was just overtaken by an aged Background waiter.
@@ -1729,7 +1746,8 @@ fn derived_memory_capacity(
 /// The current dynamic budget: capacity further bounded by sensed
 /// availability. A request above this but within capacity is a transient
 /// shortage, so admission reports it retryable and waiters ride the
-/// resource refresh.
+/// resource refresh. An idle governor still admits one Foreground request
+/// that fits capacity and sensed availability (see `progress_floor_admits`).
 fn derived_memory_budget(
     config: RuntimeGovernorConfig,
     resources: RuntimeResourceSnapshot,
@@ -1954,10 +1972,9 @@ fn contends_with_waiter(
 
 /// Selects the waiter whose turn it is.
 ///
-/// Foreground waiters go first, FIFO. An aged Background waiter (queued for
-/// `BACKGROUND_ADMISSION_AGING`) goes ahead of them so it cannot starve, but
-/// only while the oldest Foreground waiter has not already been overtaken:
-/// each Foreground waiter yields to aged Background work at most once.
+/// Interactive Foreground work goes ahead of younger ordinary Foreground work.
+/// An aged ordinary waiter may pass once, then a waiting interactive request
+/// gets its turn. Aged Background work retains its existing bounded preference.
 fn selected_admission_waiter(
     waiters: &VecDeque<RuntimeAdmissionQueueEntry>,
     now: Instant,
@@ -1975,6 +1992,41 @@ fn selected_admission_waiter(
         return Some((index, true));
     }
     if let Some(index) = foreground {
+        if let Some(interactive) = waiters.iter().position(|waiter| waiter.interactive) {
+            let oldest = &waiters[index];
+            let aged = !oldest.interactive
+                && now.saturating_duration_since(oldest.enqueued_at) >= BACKGROUND_ADMISSION_AGING;
+            if !aged || waiters[interactive].interactive_overtaken {
+                return Some((interactive, false));
+            }
+        }
+        if waiters[index].feedback.is_some() {
+            let mut best = index;
+            let level = |entry: &RuntimeAdmissionQueueEntry| {
+                let initial = entry
+                    .feedback
+                    .as_ref()
+                    .map_or(0, |feedback| (feedback.0)().min(2));
+                let age = now.saturating_duration_since(entry.enqueued_at).as_millis()
+                    / FEEDBACK_ADMISSION_AGING.as_millis();
+                initial.saturating_sub(usize::try_from(age).unwrap_or(usize::MAX))
+            };
+            let mut best_level = level(&waiters[best]);
+            for (candidate, entry) in waiters.iter().enumerate().skip(index + 1) {
+                if entry.rank != RuntimeWorkPriority::Foreground {
+                    continue;
+                }
+                if entry.feedback.is_none() || entry.interactive {
+                    break;
+                }
+                let candidate_level = level(entry);
+                if candidate_level < best_level {
+                    best = candidate;
+                    best_level = candidate_level;
+                }
+            }
+            return Some((best, false));
+        }
         return Some((index, false));
     }
     waiters.front().map(|_| (0, false))
@@ -2102,7 +2154,7 @@ fn admission_error(
         .limits
         .memory_budget_bytes
         .saturating_sub(state.admitted_memory_bytes);
-    if reserved_memory > available_memory {
+    if reserved_memory > available_memory && !progress_floor_admits(state, request) {
         return Some(admission_error_value(
             RuntimeAdmissionCode::MemorySaturated,
             reserved_memory,
@@ -2132,6 +2184,42 @@ fn admission_error(
         }
     }
     None
+}
+
+/// The progress floor (#2003): a governor with no active permit admits one
+/// Foreground request above the dynamic, availability-derived budget, as long
+/// as it fits both the memory capacity and the sensed available memory.
+///
+/// The dynamic budget is a fraction of sensed host availability, so on a busy
+/// host it can fall below a single request's fixed reservation and refuse
+/// every request even though this governor runs nothing. Admitting one
+/// request then keeps a quiet store making progress; any concurrent request
+/// still sees the dynamic budget (now exhausted by the floor permit) and is
+/// refused retryably. The floor never admits more than the host reports
+/// available: sensed zero headroom, such as a saturated cgroup, stays
+/// authoritative. Background work, the capacity bound, retained memory
+/// already charged to this governor and the process-memory policy are
+/// unchanged.
+fn progress_floor_admits(state: &RuntimeGovernorState, request: RuntimeWorkRequest) -> bool {
+    let reserved = request.reserved_memory_bytes();
+    // Every admitted task is counted as either Foreground or Background;
+    // blocking and IO-slot work are flags of those same requests, so these
+    // two counters alone decide whether the governor is idle.
+    request.priority == RuntimeWorkPriority::Foreground
+        && state.active_foreground_tasks == 0
+        && state.active_background_tasks == 0
+        && state
+            .admitted_memory_bytes
+            .checked_add(reserved)
+            .is_some_and(|total| total <= state.limits.memory_capacity_bytes)
+        && state
+            .resources
+            .memory
+            .effective_available_bytes
+            // The floor only overrides the dynamic budget when the host's
+            // headroom is known to cover the request. Unsensed availability
+            // (including a failed cgroup read) keeps the ordinary rules.
+            .is_some_and(|available| reserved <= available)
 }
 
 const fn admission_error_value(

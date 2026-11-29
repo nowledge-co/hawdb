@@ -1367,12 +1367,12 @@ fn schema_indexes_and_nested_data_survive_power_loss_in_configured_residencies()
 const SYSTEM_SCHEMA_BATCH_OWNERS: usize = 3;
 
 /// Registries that each create an empty table and an index on it (#1942).
-fn system_schema_batch() -> Vec<crate::SystemSchemaRegistry> {
+fn system_schema_batch() -> Vec<crate::SchemaMigrationRegistry> {
     (0..SYSTEM_SCHEMA_BATCH_OWNERS)
         .map(|ordinal| {
-            crate::SystemSchemaRegistry::new(
+            crate::SchemaMigrationRegistry::new(
                 format!("power.batch{ordinal}"),
-                [crate::SystemSchemaMigration::new(
+                [crate::SchemaMigration::new(
                     1,
                     "initial",
                     [
@@ -1461,11 +1461,18 @@ fn batched_system_schema_registries_are_whole_or_absent_across_power_loss() {
             DurabilityPolicy::SyncOnCheckpoint,
         ] {
             let mut fixture = Fixture::new();
+            let defaults = DatabaseConfig::default();
+            // The observed publication is the first row-writing commit's
+            // synchronous schema checkpoint: no automatic owner may settle
+            // it first (#2063).
             let config = DatabaseConfig {
                 max_open_files: 32,
                 strict_capacity_limit: true,
                 storage_residency_mode: mode,
-                ..Default::default()
+                runtime_capabilities: defaults
+                    .runtime_capabilities
+                    .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+                ..defaults
             };
             let open = |root: &Path| {
                 Database::open_with_durability_and_config(root, durability, config.clone()).unwrap()
@@ -1480,7 +1487,7 @@ fn batched_system_schema_registries_are_whole_or_absent_across_power_loss() {
             // schema checkpoint. The first rows in them run it (#1942).
             let applied_epoch = database.commit_epoch().unwrap() + 1;
             database
-                .apply_system_schema_registries(&system_schema_batch())
+                .apply_schema_migration_registries(&system_schema_batch())
                 .unwrap();
             assert_eq!(
                 database

@@ -425,6 +425,9 @@ impl ExpectedErrorClass {
             HawDBError::FileDescriptors(_) => Self::FileDescriptors,
             HawDBError::UnsupportedStorageFormat(_)
             | HawDBError::Storage(_)
+            | HawDBError::StoragePermissionDenied { .. }
+            | HawDBError::LiveOverlayLimitExceeded { .. }
+            | HawDBError::CheckpointCaptureLimitExceeded { .. }
             | HawDBError::Constraint {
                 surface: RelationalErrorSurface::Storage,
                 ..
@@ -471,9 +474,11 @@ impl ExpectedErrorClass {
             | HawDBError::SearchProjectionPrefixBehindSource { .. }
             | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
             | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
-            | HawDBError::SystemSchemaUpgradeRequired { .. }
+            | HawDBError::SchemaMigrationRequired { .. }
             | HawDBError::SearchProductionQualificationRefused { .. } => Self::Execution,
             HawDBError::CapabilityUnavailable { .. } => Self::CapabilityUnavailable,
+            // A variant added later is classified as storage until it is listed.
+            _ => Self::Storage,
         }
     }
 }
@@ -696,7 +701,8 @@ struct PrimaryCheckOutput {
 enum CypherCheckOutcome {
     Rows {
         output: QueryOutput,
-        effect: Option<QueryOutput>,
+        // Boxed: two inline outputs make this variant much larger than `Error`.
+        effect: Option<Box<QueryOutput>>,
     },
     Error(ExpectedErrorClass),
 }
@@ -1084,7 +1090,7 @@ fn run_cypher_check(
             &effect,
             check.tolerance,
         )?;
-        Some(effect)
+        Some(Box::new(effect))
     } else {
         None
     };
@@ -1135,7 +1141,7 @@ fn run_cypher_session_check(
             &effect,
             check.tolerance,
         )?;
-        Some(effect)
+        Some(Box::new(effect))
     } else {
         None
     };

@@ -193,9 +193,9 @@ fn export_and_import_round_trip_with_json_reports() {
 #[test]
 fn host_system_schema_records_survive_export_and_import() {
     let directory = TestDirectory::new("ledger");
-    let registry = hawdb::SystemSchemaRegistry::new(
+    let registry = hawdb::SchemaMigrationRegistry::new(
         "example.host",
-        [hawdb::SystemSchemaMigration::new(
+        [hawdb::SchemaMigration::new(
             1,
             "create_host",
             ["CREATE TABLE host (id BIGINT PRIMARY KEY, body TEXT)"],
@@ -205,7 +205,7 @@ fn host_system_schema_records_survive_export_and_import() {
     {
         hawdb_binding_zstd::install();
         let mut database = hawdb::Database::open(&source).unwrap();
-        database.apply_system_schema_registry(&registry).unwrap();
+        database.apply_schema_migration_registry(&registry).unwrap();
         database
             .query_sql("INSERT INTO host (id, body) VALUES (1, 'kept')")
             .unwrap();
@@ -218,7 +218,7 @@ fn host_system_schema_records_survive_export_and_import() {
     import(&dump, &imported).unwrap();
     hawdb_binding_zstd::install();
     let mut database = hawdb::Database::open(&imported).unwrap();
-    let report = database.apply_system_schema_registry(&registry).unwrap();
+    let report = database.apply_schema_migration_registry(&registry).unwrap();
     assert!(report.applied_versions.is_empty());
     assert_eq!(report.previous_version, 1);
     let output = database.query_sql("SELECT body FROM host").unwrap();

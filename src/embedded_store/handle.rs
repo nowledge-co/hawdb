@@ -602,6 +602,23 @@ impl EmbeddedStoreHandle {
             .storage_residency_report()
     }
 
+    /// [`crate::Database::live_overlay_report`] through the shared handle.
+    ///
+    /// Never waits behind a writer: while a write holds (or is queued for)
+    /// the store, it returns the retryable
+    /// `HawDBError::BranchBusy { resource: "live overlay report" }` at once,
+    /// so a host polling it between pages or from a scheduler is not stalled
+    /// by a long write transaction. Reading takes only the store's shared
+    /// lock for a few counter reads.
+    pub fn live_overlay_report(&self) -> Result<crate::LiveOverlayReport> {
+        match self.inner.try_read()? {
+            Some(store) => store.graph.database().live_overlay_report(),
+            None => Err(HawDBError::BranchBusy {
+                resource: "live overlay report",
+            }),
+        }
+    }
+
     /// Returns storage debt through the admitted embedded facade, with the
     /// same reader-epoch semantics as [`crate::Database::storage_pressure_snapshot`].
     ///
@@ -677,6 +694,62 @@ impl EmbeddedStoreHandle {
             .database_mut()
             .checkpoint_with_shadow_admission(crate::store::ColumnarShadowAdmission::pre_admitted(
                 shadow_admission_bytes,
+            ))
+    }
+
+    /// Publishes a pending relational schema checkpoint through the admitted
+    /// embedded maintenance path and returns whether a checkpoint ran.
+    ///
+    /// See [`crate::Database::settle_pending_schema_checkpoints`]: without
+    /// it, and without a background maintenance owner that settles it first,
+    /// the first commit writing a row to a table changed by empty-table DDL
+    /// runs this checkpoint synchronously. Hosts call this from their open
+    /// flow to keep that cost off the request path. When nothing is pending
+    /// it returns `Ok(false)` without taking maintenance admission.
+    pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_context(&RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission policy, cancellation and deadline, admitted exactly like
+    /// [`Self::checkpoint_context`].
+    pub fn settle_pending_schema_checkpoints_context(
+        &self,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<bool> {
+        task_context.checkpoint()?;
+        if !self
+            .read_store()?
+            .graph
+            .database()
+            .relational_row_schema_checkpoint_required()?
+        {
+            return Ok(false);
+        }
+        // An owner attempt already settling it holds background admission;
+        // wait for it instead of competing with it, and keep the owner from
+        // starting another until this call has published (#2063).
+        let (_quiescence, shadow_admission_bytes) = {
+            let mut store = self.write_store()?;
+            let database = store.graph_mut().database_mut();
+            let quiescence = database.suspend_automatic_checkpoint_for_maintenance()?;
+            if !database.relational_row_schema_checkpoint_required()? {
+                return Ok(false);
+            }
+            (quiescence, database.columnar_shadow_admission_bytes()?)
+        };
+        let _permit = self.admit_typed_maintenance_context(
+            RuntimeWorkPriority::Foreground,
+            usize::try_from(shadow_admission_bytes).unwrap_or(usize::MAX),
+            1,
+            task_context,
+        )?;
+        task_context.checkpoint()?;
+        self.write_store()?
+            .graph_mut()
+            .database_mut()
+            .settle_pending_schema_checkpoints_internal(Some(
+                crate::store::ColumnarShadowAdmission::pre_admitted(shadow_admission_bytes),
             ))
     }
 

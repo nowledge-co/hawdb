@@ -185,9 +185,12 @@ pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str
         | HawDBError::SearchProjectionPrefixBehindSource { .. }
         | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
         | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
-        | HawDBError::SystemSchemaUpgradeRequired { .. }
+        | HawDBError::SchemaMigrationRequired { .. }
         | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::Storage(_)
+        | HawDBError::StoragePermissionDenied { .. }
+        | HawDBError::LiveOverlayLimitExceeded { .. }
+        | HawDBError::CheckpointCaptureLimitExceeded { .. }
         | HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..
@@ -206,6 +209,8 @@ pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str
         | HawDBError::BranchBusy { .. }
         | HawDBError::BranchReclamationBlocked { .. } => "storage",
         HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+        // A variant added later is classified as storage until it is listed.
+        _ => "storage",
     }
 }
 

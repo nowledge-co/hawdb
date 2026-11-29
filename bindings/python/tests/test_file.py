@@ -296,6 +296,30 @@ def test_checkpoint_refusals_and_in_memory(tmp_path):
         db.checkpoint()
 
 
+def test_settle_pending_schema_checkpoints(tmp_path):
+    with hawdb.open() as memory:
+        assert memory.settle_pending_schema_checkpoints() is False
+
+    path = tmp_path / "settled"
+    with hawdb.open(path) as db:
+        db.checkpoint()
+        assert db.settle_pending_schema_checkpoints() is False
+        db.execute_sql("CREATE TABLE records (id BIGINT PRIMARY KEY)")
+        # Background maintenance may already have published it.
+        assert db.settle_pending_schema_checkpoints() in (True, False)
+        assert db.settle_pending_schema_checkpoints() is False
+        db.execute_sql("INSERT INTO records VALUES (1)")
+        with db.transaction() as tx:
+            tx.execute("CREATE (:Memory {id: 1})")
+            with pytest.raises(RuntimeError, match="a transaction is open"):
+                db.settle_pending_schema_checkpoints()
+        db.checkpoint()
+
+    with hawdb.open(path, read_only=True) as db:
+        assert db.settle_pending_schema_checkpoints() is False
+        assert db.execute_sql("SELECT id FROM records").fetchall() == [{"id": 1}]
+
+
 def test_sql_nested_branch_schema_data_and_reopen(tmp_path):
     path = tmp_path / "branches"
     create = "CREATE BRANCH NAME $1 FROM ID $2 AT REVISION $3 REQUEST KEY $4"

@@ -58,6 +58,55 @@ pub enum RelationalRowPageLiveError {
         tables: Vec<String>,
     },
     Invalidated(String),
+    /// [`Self::Admission`] for a commit that exceeds the overlay limits even
+    /// when the overlay is empty. Displays exactly like `Admission` (#2057).
+    AdmissionLimit(Box<RelationalLiveOverlayLimitRefusal>),
+    /// [`Self::Invalidated`] for a commit whose capture alone exceeds the
+    /// capture limits. Displays exactly like `Invalidated` (#2057).
+    InvalidatedLimit(Box<RelationalLiveOverlayLimitRefusal>),
+}
+
+impl RelationalRowPageLiveError {
+    /// The typed limit when the overlay limits refused the commit (#2057).
+    pub fn live_overlay_limit(&self) -> Option<hawdb_core::error::LiveOverlayLimitError> {
+        match self {
+            Self::Headroom(shortfall) => Some(shortfall.limit()),
+            Self::AdmissionLimit(refusal) | Self::InvalidatedLimit(refusal) => {
+                Some(refusal.limit.clone())
+            }
+            Self::Admission(_)
+            | Self::Corrupt(_)
+            | Self::RequiresCheckpoint { .. }
+            | Self::Invalidated(_) => None,
+        }
+    }
+
+    pub(crate) fn invalidated(
+        reason: String,
+        limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
+    ) -> Self {
+        match limit {
+            Some(limit) => Self::InvalidatedLimit(Box::new(RelationalLiveOverlayLimitRefusal {
+                limit: *limit,
+                message: reason,
+            })),
+            None => Self::Invalidated(reason),
+        }
+    }
+}
+
+/// A commit the live overlay limits refused, with the diagnostic it has
+/// always reported (#2057). Displays as `message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationalLiveOverlayLimitRefusal {
+    pub limit: hawdb_core::error::LiveOverlayLimitError,
+    pub message: String,
+}
+
+impl fmt::Display for RelationalLiveOverlayLimitRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
 }
 
 /// Which bounded relational live overlay a commit is admitted into.
@@ -67,6 +116,15 @@ pub enum RelationalLiveOverlayKind {
     Row,
     /// Authoritative index overlay: entries and encoded bytes.
     Index,
+}
+
+impl From<RelationalLiveOverlayKind> for hawdb_core::error::LiveOverlayKind {
+    fn from(kind: RelationalLiveOverlayKind) -> Self {
+        match kind {
+            RelationalLiveOverlayKind::Row => Self::Row,
+            RelationalLiveOverlayKind::Index => Self::Index,
+        }
+    }
 }
 
 impl fmt::Display for RelationalLiveOverlayKind {
@@ -95,6 +153,19 @@ pub struct RelationalLiveOverlayShortfall {
 }
 
 impl RelationalLiveOverlayShortfall {
+    /// The retained-overlay limit this shortfall reports (#2057).
+    pub fn limit(&self) -> hawdb_core::error::LiveOverlayLimitError {
+        hawdb_core::error::LiveOverlayLimitError::retained(
+            self.overlay.into(),
+            self.commit_entries,
+            self.commit_bytes,
+            self.retained_entries,
+            self.retained_bytes,
+            self.max_entries,
+            self.max_bytes,
+        )
+    }
+
     /// Classifies an admission that does not fit: `Ok(Some)` when an empty
     /// overlay would hold the commit, `Err` when no drain can make room.
     pub fn classify(
@@ -102,17 +173,26 @@ impl RelationalLiveOverlayShortfall {
         commit: (usize, usize),
         retained: (usize, usize),
         limits: (usize, usize),
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, RelationalLiveOverlayLimitRefusal> {
         let unit = match overlay {
             RelationalLiveOverlayKind::Row => "resident",
             RelationalLiveOverlayKind::Index => "encoded",
         };
         if commit.0 > limits.0 || commit.1 > limits.1 {
-            return Err(format!(
-                "a single commit adds {} entries/{} {unit} bytes to the live {overlay} overlay, \
-                 exceeding its limits {}/{} even when empty; split it into smaller commits",
-                commit.0, commit.1, limits.0, limits.1
-            ));
+            return Err(RelationalLiveOverlayLimitRefusal {
+                limit: hawdb_core::error::LiveOverlayLimitError::single_commit(
+                    overlay.into(),
+                    Some(commit.0),
+                    Some(commit.1),
+                    limits.0,
+                    limits.1,
+                ),
+                message: format!(
+                    "a single commit adds {} entries/{} {unit} bytes to the live {overlay} overlay, \
+                     exceeding its limits {}/{} even when empty; split it into smaller commits",
+                    commit.0, commit.1, limits.0, limits.1
+                ),
+            });
         }
         let fits = |(retained, commit, limit): (usize, usize, usize)| {
             retained
@@ -164,6 +244,12 @@ impl fmt::Display for RelationalRowPageLiveError {
                     "relational row live-view admission failed: {message}"
                 )
             }
+            Self::AdmissionLimit(refusal) => {
+                write!(
+                    formatter,
+                    "relational row live-view admission failed: {refusal}"
+                )
+            }
             Self::Headroom(shortfall) => {
                 write!(
                     formatter,
@@ -181,6 +267,9 @@ impl fmt::Display for RelationalRowPageLiveError {
             Self::Invalidated(message) => {
                 write!(formatter, "relational row live view invalidated: {message}")
             }
+            Self::InvalidatedLimit(refusal) => {
+                write!(formatter, "relational row live view invalidated: {refusal}")
+            }
         }
     }
 }
@@ -189,19 +278,23 @@ impl std::error::Error for RelationalRowPageLiveError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelationalRowPageCheckpointError {
-    Admission(String),
+    /// The capture's bounded envelope refused it. Typed for embedders as
+    /// [`hawdb_core::HawDBError::CheckpointCaptureLimitExceeded`], never a
+    /// storage failure (#2065).
+    Admission(Box<hawdb_core::error::CheckpointCaptureLimitError>),
     Corrupt(String),
     Durability(String),
     FileDescriptors(hawdb_core::error::FileDescriptorError),
+    /// The checkpoint's runtime memory reservation refused the capture's
+    /// working memory before it grew (#2065). Converted like every other
+    /// checkpoint memory refusal; the automatic owner defers and retries.
+    Memory(crate::background::CheckpointWorkError),
 }
 
 impl fmt::Display for RelationalRowPageCheckpointError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Admission(message) => write!(
-                formatter,
-                "relational row checkpoint admission failed: {message}"
-            ),
+            Self::Admission(limit) => fmt::Display::fmt(limit, formatter),
             Self::Corrupt(message) => {
                 write!(
                     formatter,
@@ -213,7 +306,31 @@ impl fmt::Display for RelationalRowPageCheckpointError {
                 formatter,
                 "relational row checkpoint durability failed: {message}"
             ),
+            Self::Memory(error) => fmt::Display::fmt(error, formatter),
         }
+    }
+}
+
+impl RelationalRowPageCheckpointError {
+    /// An admission refusal other than a capture limit: an accounting
+    /// overflow or a bounded recovery-delta read.
+    pub fn admission(message: impl Into<String>) -> Self {
+        Self::Admission(Box::new(
+            hawdb_core::error::CheckpointCaptureLimitError::other(message),
+        ))
+    }
+
+    fn capture_limit(
+        limit: hawdb_core::error::CheckpointCaptureLimit,
+        requested: usize,
+        maximum: usize,
+        message: String,
+    ) -> Self {
+        Self::Admission(Box::new(
+            hawdb_core::error::CheckpointCaptureLimitError::exceeded(
+                limit, requested, maximum, message,
+            ),
+        ))
     }
 }
 
@@ -221,6 +338,8 @@ impl std::error::Error for RelationalRowPageCheckpointError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::FileDescriptors(error) => Some(error),
+            Self::Admission(limit) => Some(limit.as_ref()),
+            Self::Memory(error) => Some(error),
             _ => None,
         }
     }
@@ -336,11 +455,17 @@ impl RelationalRowPageLiveOverlay {
         }
     }
 
+    /// Appends one commit's capture. `reserved` is the base-relative debt
+    /// outside this overlay that the next checkpoint captures with it, the
+    /// pinned recovery delta's `(entries, resident bytes)`. Admission charges
+    /// it, so the delta and the overlay always fit one capture envelope
+    /// together (#2065).
     fn append(
         &self,
         commit_epoch: u64,
         capture: RelationalRowChangeCapture,
         limits: RelationalRowChangeCaptureLimits,
+        reserved: (usize, usize),
     ) -> Result<Self, RelationalRowPageLiveError> {
         let (changes, declared_bytes) = match capture {
             RelationalRowChangeCapture::Captured {
@@ -350,11 +475,15 @@ impl RelationalRowPageLiveOverlay {
             RelationalRowChangeCapture::RequiresCheckpoint { tables, .. } => {
                 return Err(RelationalRowPageLiveError::RequiresCheckpoint { tables });
             }
-            RelationalRowChangeCapture::Invalidated { reason } => {
-                return Err(RelationalRowPageLiveError::Invalidated(reason));
+            RelationalRowChangeCapture::Invalidated { reason, limit } => {
+                return Err(RelationalRowPageLiveError::invalidated(reason, limit));
             }
         };
         let capture_resident_bytes = validate_capture(&changes, declared_bytes)?;
+        // A commit without row changes adds no checkpoint debt.
+        if changes.is_empty() {
+            return Ok(self.clone());
+        }
         let entry_count = self.entry_count.checked_add(changes.len()).ok_or_else(|| {
             RelationalRowPageLiveError::Admission("live row entry accounting overflow".to_string())
         })?;
@@ -374,25 +503,40 @@ impl RelationalRowPageLiveOverlay {
                     "live row resident byte accounting overflow".to_string(),
                 )
             })?;
-        if entry_count > limits.max_entries.get() || resident_bytes > limits.max_bytes.get() {
+        let retained = self
+            .entry_count
+            .checked_add(reserved.0)
+            .zip(self.resident_bytes.checked_add(reserved.1))
+            .ok_or_else(|| {
+                RelationalRowPageLiveError::Admission(
+                    "live row recovery-delta accounting overflow".to_string(),
+                )
+            })?;
+        let (debt_entries, debt_bytes) = retained
+            .0
+            .checked_add(changes.len())
+            .zip(retained.1.checked_add(capture_resident_bytes))
+            .ok_or_else(|| {
+                RelationalRowPageLiveError::Admission(
+                    "live row checkpoint debt accounting overflow".to_string(),
+                )
+            })?;
+        if debt_entries > limits.max_entries.get() || debt_bytes > limits.max_bytes.get() {
             return Err(
                 match RelationalLiveOverlayShortfall::classify(
                     RelationalLiveOverlayKind::Row,
                     (changes.len(), capture_resident_bytes),
-                    (self.entry_count, self.resident_bytes),
+                    retained,
                     (limits.max_entries.get(), limits.max_bytes.get()),
                 ) {
                     Ok(Some(shortfall)) => RelationalRowPageLiveError::Headroom(shortfall),
                     Ok(None) => RelationalRowPageLiveError::Admission(format!(
-                        "live row overlay would retain {entry_count} entries/{resident_bytes} resident bytes, exceeding limits {}/{}",
+                        "live row overlay would retain {debt_entries} entries/{debt_bytes} resident bytes, exceeding limits {}/{}",
                         limits.max_entries, limits.max_bytes
                     )),
-                    Err(message) => RelationalRowPageLiveError::Admission(message),
+                    Err(refusal) => RelationalRowPageLiveError::AdmissionLimit(Box::new(refusal)),
                 },
             );
-        }
-        if changes.is_empty() {
-            return Ok(self.clone());
         }
         let batch_count = self.batch_count.checked_add(1).ok_or_else(|| {
             RelationalRowPageLiveError::Admission("live row batch accounting overflow".to_string())
@@ -765,9 +909,13 @@ impl RelationalRowPageReadView {
         if let Some(capture) = capture.as_ref() {
             validate_capture_against_base(&self.base, capture)?;
         }
+        let reserved = self.recovery_delta_debt();
         let live = capture.map_or_else(
             || Ok(self.live.clone()),
-            |capture| self.live.append(next_commit_epoch, capture, limits),
+            |capture| {
+                self.live
+                    .append(next_commit_epoch, capture, limits, reserved)
+            },
         )?;
         let mut identity = self.identity;
         identity.visible_commit_epoch = next_commit_epoch;
@@ -778,6 +926,21 @@ impl RelationalRowPageReadView {
             recovery_delta_resident_bytes: self.recovery_delta_resident_bytes,
             live,
         })
+    }
+
+    /// The `(entries, resident bytes)` the recovery delta adds to the next
+    /// checkpoint capture beside the live overlay. Each recorded version
+    /// counts as an entry, an upper bound on its distinct keys.
+    ///
+    /// Only a delta opened without its builder lacks recorded bytes; that
+    /// happens on read-only opens, which admit no commits, so only its
+    /// entries are charged here. Checkpoint debt reporting still charges
+    /// such a delta the whole byte envelope.
+    fn recovery_delta_debt(&self) -> (usize, usize) {
+        (
+            usize::try_from(self.recovery_delta_entries()).unwrap_or(usize::MAX),
+            self.recovery_delta_resident_bytes.unwrap_or(0),
+        )
     }
 
     pub fn live_batch_count(&self) -> usize {
@@ -947,7 +1110,7 @@ impl RelationalRowPageReadView {
     /// structure before dirty-page admission.
     pub fn checkpoint_capture(
         &self,
-        mut current_row: impl FnMut(
+        current_row: impl FnMut(
             &str,
             &RelationalKey,
         ) -> Result<
@@ -956,7 +1119,38 @@ impl RelationalRowPageReadView {
         >,
         limits: RelationalRowChangeCaptureLimits,
     ) -> Result<RelationalRowChangeCapture, RelationalRowPageCheckpointError> {
-        let mut keys = CheckpointChangeKeys::new(limits);
+        self.checkpoint_capture_with_memory(
+            current_row,
+            limits,
+            &crate::background::CheckpointWorkContext::default(),
+        )
+        .map(|(capture, _memory)| capture)
+    }
+
+    /// [`Self::checkpoint_capture`], charging the transient key set and the
+    /// returned capture to `work`'s runtime memory reservation before each
+    /// grows (#2065). The returned charge holds that memory and must outlive
+    /// the capture; a refusal is [`RelationalRowPageCheckpointError::Memory`]
+    /// and leaves nothing uncharged allocated.
+    pub fn checkpoint_capture_with_memory(
+        &self,
+        mut current_row: impl FnMut(
+            &str,
+            &RelationalKey,
+        ) -> Result<
+            Option<crate::relational::RelationalRow>,
+            RelationalRowPageCheckpointError,
+        >,
+        limits: RelationalRowChangeCaptureLimits,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<
+        (
+            RelationalRowChangeCapture,
+            crate::background::CheckpointMemoryCharge,
+        ),
+        RelationalRowPageCheckpointError,
+    > {
+        let mut keys = CheckpointChangeKeys::new(limits, work);
         if let Some(delta) = self.recovery_delta.as_deref() {
             let mut collection_error = None;
             let report = delta
@@ -1053,15 +1247,21 @@ struct CheckpointChangeKeys {
     entry_count: usize,
     resident_bytes: usize,
     limits: RelationalRowChangeCaptureLimits,
+    /// Charges the conservative peak before the set or the capture grows.
+    memory: crate::background::CheckpointMemoryCharge,
 }
 
 impl CheckpointChangeKeys {
-    fn new(limits: RelationalRowChangeCaptureLimits) -> Self {
+    fn new(
+        limits: RelationalRowChangeCaptureLimits,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Self {
         Self {
             tables: BTreeMap::new(),
             entry_count: 0,
             resident_bytes: 0,
             limits,
+            memory: crate::background::CheckpointMemoryCharge::new(work, limits.max_bytes.get()),
         }
     }
 
@@ -1078,15 +1278,20 @@ impl CheckpointChangeKeys {
             return Ok(());
         }
         let next_entries = self.entry_count.checked_add(1).ok_or_else(|| {
-            RelationalRowPageCheckpointError::Admission(
-                "checkpoint change entry accounting overflow".to_string(),
+            RelationalRowPageCheckpointError::admission(
+                "checkpoint change entry accounting overflow",
             )
         })?;
         if next_entries > self.limits.max_entries.get() {
-            return Err(RelationalRowPageCheckpointError::Admission(format!(
-                "checkpoint change set contains {next_entries} distinct keys, exceeding limit {}",
-                self.limits.max_entries
-            )));
+            return Err(RelationalRowPageCheckpointError::capture_limit(
+                hawdb_core::error::CheckpointCaptureLimit::Entries,
+                next_entries,
+                self.limits.max_entries.get(),
+                format!(
+                    "checkpoint change set contains {next_entries} distinct keys, exceeding limit {}",
+                    self.limits.max_entries
+                ),
+            ));
         }
         let table_bytes = if self.tables.contains_key(table) {
             0
@@ -1095,31 +1300,37 @@ impl CheckpointChangeKeys {
                 .checked_add(4 * std::mem::size_of::<usize>())
                 .and_then(|bytes| bytes.checked_add(table.len()))
                 .ok_or_else(|| {
-                    RelationalRowPageCheckpointError::Admission(
-                        "checkpoint table allocation accounting overflow".to_string(),
+                    RelationalRowPageCheckpointError::admission(
+                        "checkpoint table allocation accounting overflow",
                     )
                 })?
         };
         let key_bytes = relational_key_resident_bytes(primary_key).ok_or_else(|| {
-            RelationalRowPageCheckpointError::Admission(
-                "checkpoint change key accounting overflow".to_string(),
-            )
+            RelationalRowPageCheckpointError::admission("checkpoint change key accounting overflow")
         })?;
         let next_resident_bytes = self
             .resident_bytes
             .checked_add(table_bytes)
             .and_then(|bytes| bytes.checked_add(key_bytes))
             .ok_or_else(|| {
-                RelationalRowPageCheckpointError::Admission(
-                    "checkpoint change resident-byte accounting overflow".to_string(),
+                RelationalRowPageCheckpointError::admission(
+                    "checkpoint change resident-byte accounting overflow",
                 )
             })?;
         if next_resident_bytes > self.limits.max_bytes.get() {
-            return Err(RelationalRowPageCheckpointError::Admission(format!(
-                "checkpoint change key set retains {next_resident_bytes} bytes, exceeding limit {}",
-                self.limits.max_bytes
-            )));
+            return Err(RelationalRowPageCheckpointError::capture_limit(
+                hawdb_core::error::CheckpointCaptureLimit::Bytes,
+                next_resident_bytes,
+                self.limits.max_bytes.get(),
+                format!(
+                    "checkpoint change key set retains {next_resident_bytes} bytes, exceeding limit {}",
+                    self.limits.max_bytes
+                ),
+            ));
         }
+        self.memory
+            .charge_to(next_resident_bytes)
+            .map_err(RelationalRowPageCheckpointError::Memory)?;
         self.tables
             .entry(table.to_string())
             .or_default()
@@ -1130,7 +1341,7 @@ impl CheckpointChangeKeys {
     }
 
     fn into_capture(
-        self,
+        mut self,
         current_row: &mut impl FnMut(
             &str,
             &RelationalKey,
@@ -1138,30 +1349,44 @@ impl CheckpointChangeKeys {
             Option<crate::relational::RelationalRow>,
             RelationalRowPageCheckpointError,
         >,
-    ) -> Result<RelationalRowChangeCapture, RelationalRowPageCheckpointError> {
+    ) -> Result<
+        (
+            RelationalRowChangeCapture,
+            crate::background::CheckpointMemoryCharge,
+        ),
+        RelationalRowPageCheckpointError,
+    > {
         let capture_vector_bytes = self
             .entry_count
             .checked_mul(std::mem::size_of::<RelationalRowChange>())
             .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<RelationalRowChange>>()))
             .ok_or_else(|| {
-                RelationalRowPageCheckpointError::Admission(
-                    "checkpoint capture allocation accounting overflow".to_string(),
+                RelationalRowPageCheckpointError::admission(
+                    "checkpoint capture allocation accounting overflow",
                 )
             })?;
         let initial_peak = self
             .resident_bytes
             .checked_add(capture_vector_bytes)
             .ok_or_else(|| {
-                RelationalRowPageCheckpointError::Admission(
-                    "checkpoint capture peak-byte accounting overflow".to_string(),
+                RelationalRowPageCheckpointError::admission(
+                    "checkpoint capture peak-byte accounting overflow",
                 )
             })?;
         if initial_peak > self.limits.max_bytes.get() {
-            return Err(RelationalRowPageCheckpointError::Admission(format!(
-                "checkpoint capture requires {initial_peak} bytes before row resolution, exceeding limit {}",
-                self.limits.max_bytes
-            )));
+            return Err(RelationalRowPageCheckpointError::capture_limit(
+                hawdb_core::error::CheckpointCaptureLimit::Bytes,
+                initial_peak,
+                self.limits.max_bytes.get(),
+                format!(
+                    "checkpoint capture requires {initial_peak} bytes before row resolution, exceeding limit {}",
+                    self.limits.max_bytes
+                ),
+            ));
         }
+        self.memory
+            .charge_to(initial_peak)
+            .map_err(RelationalRowPageCheckpointError::Memory)?;
         let mut changes = Vec::with_capacity(self.entry_count);
         let mut encoded_bytes = 0usize;
         let mut capture_resident_bytes = capture_vector_bytes;
@@ -1174,50 +1399,64 @@ impl CheckpointChangeKeys {
                 };
                 let change_bytes =
                     estimated_row_change_encoding_bytes(&change).ok_or_else(|| {
-                        RelationalRowPageCheckpointError::Admission(
-                            "checkpoint change encoding-byte accounting overflow".to_string(),
+                        RelationalRowPageCheckpointError::admission(
+                            "checkpoint change encoding-byte accounting overflow",
                         )
                     })?;
                 encoded_bytes = encoded_bytes.checked_add(change_bytes).ok_or_else(|| {
-                    RelationalRowPageCheckpointError::Admission(
-                        "checkpoint capture encoding-byte accounting overflow".to_string(),
+                    RelationalRowPageCheckpointError::admission(
+                        "checkpoint capture encoding-byte accounting overflow",
                     )
                 })?;
                 let resident_bytes = checkpoint_capture_change_bytes(&change).ok_or_else(|| {
-                    RelationalRowPageCheckpointError::Admission(
-                        "checkpoint change resident-byte accounting overflow".to_string(),
+                    RelationalRowPageCheckpointError::admission(
+                        "checkpoint change resident-byte accounting overflow",
                     )
                 })?;
                 capture_resident_bytes = capture_resident_bytes
                     .checked_add(resident_bytes)
                     .ok_or_else(|| {
-                        RelationalRowPageCheckpointError::Admission(
-                            "checkpoint capture resident-byte accounting overflow".to_string(),
+                        RelationalRowPageCheckpointError::admission(
+                            "checkpoint capture resident-byte accounting overflow",
                         )
                     })?;
                 let conservative_peak = self
                     .resident_bytes
                     .checked_add(capture_resident_bytes)
                     .ok_or_else(|| {
-                        RelationalRowPageCheckpointError::Admission(
-                            "checkpoint capture peak-byte accounting overflow".to_string(),
+                        RelationalRowPageCheckpointError::admission(
+                            "checkpoint capture peak-byte accounting overflow",
                         )
                     })?;
                 if encoded_bytes > self.limits.max_bytes.get()
                     || conservative_peak > self.limits.max_bytes.get()
                 {
-                    return Err(RelationalRowPageCheckpointError::Admission(format!(
-                        "checkpoint capture uses {encoded_bytes} encoded bytes/{conservative_peak} conservative peak bytes, exceeding limit {}",
-                        self.limits.max_bytes
-                    )));
+                    return Err(RelationalRowPageCheckpointError::capture_limit(
+                        hawdb_core::error::CheckpointCaptureLimit::Bytes,
+                        encoded_bytes.max(conservative_peak),
+                        self.limits.max_bytes.get(),
+                        format!(
+                            "checkpoint capture uses {encoded_bytes} encoded bytes/{conservative_peak} conservative peak bytes, exceeding limit {}",
+                            self.limits.max_bytes
+                        ),
+                    ));
                 }
+                // A row materialized for this capture (decoded from the
+                // recovery delta) is charged once resolved, before the
+                // capture retains it.
+                self.memory
+                    .charge_to(conservative_peak)
+                    .map_err(RelationalRowPageCheckpointError::Memory)?;
                 changes.push(change);
             }
         }
-        Ok(RelationalRowChangeCapture::Captured {
-            changes,
-            encoded_bytes,
-        })
+        Ok((
+            RelationalRowChangeCapture::Captured {
+                changes,
+                encoded_bytes,
+            },
+            self.memory,
+        ))
     }
 }
 
@@ -1287,7 +1526,7 @@ fn map_delta_checkpoint_error(error: RelationalRowDeltaError) -> RelationalRowPa
             RelationalRowPageCheckpointError::FileDescriptors(error)
         }
         RelationalRowDeltaError::Admission(message) => {
-            RelationalRowPageCheckpointError::Admission(message)
+            RelationalRowPageCheckpointError::admission(message)
         }
         RelationalRowDeltaError::Durability(message) => {
             RelationalRowPageCheckpointError::Durability(message)
@@ -1411,12 +1650,32 @@ mod tests {
             max_bytes: NonZeroUsize::new(encoded_bytes).unwrap(),
         };
         // A commit the empty overlay cannot hold is never deferred to a drain.
-        assert!(matches!(
-            RelationalRowPageLiveOverlay::empty().append(2, capture(changes), limits),
-            Err(RelationalRowPageLiveError::Admission(reason))
-                if reason.contains(&format!("a single commit adds 1 entries/{resident_bytes} resident bytes"))
-                    && reason.contains(&format!("limits 1/{encoded_bytes} even when empty"))
-        ));
+        let error = RelationalRowPageLiveOverlay::empty()
+            .append(2, capture(changes), limits, (0, 0))
+            .unwrap_err();
+        let RelationalRowPageLiveError::AdmissionLimit(refusal) = &error else {
+            panic!("expected a typed never-fits refusal: {error:?}");
+        };
+        assert!(refusal.message.contains(&format!(
+            "a single commit adds 1 entries/{resident_bytes} resident bytes"
+        )));
+        assert!(refusal
+            .message
+            .contains(&format!("limits 1/{encoded_bytes} even when empty")));
+        // Typed for embedders, and displayed exactly as the untyped refusal.
+        let limit = hawdb_core::error::LiveOverlayLimitError::single_commit(
+            hawdb_core::error::LiveOverlayKind::Row,
+            Some(1),
+            Some(resident_bytes),
+            1,
+            encoded_bytes,
+        );
+        assert_eq!(refusal.limit, limit);
+        assert_eq!(error.live_overlay_limit(), Some(limit));
+        assert_eq!(
+            error.to_string(),
+            RelationalRowPageLiveError::Admission(refusal.message.clone()).to_string()
+        );
     }
 
     #[test]
@@ -1427,7 +1686,7 @@ mod tests {
         };
         let first = capture(vec![change(1, Some("one"))]);
         let overlay = RelationalRowPageLiveOverlay::empty()
-            .append(2, first, limits)
+            .append(2, first, limits, (0, 0))
             .unwrap();
         let second = capture(vec![change(2, Some("two"))]);
         let RelationalRowChangeCapture::Captured {
@@ -1438,7 +1697,7 @@ mod tests {
             unreachable!()
         };
         let second_bytes = validate_capture(changes, *encoded_bytes).unwrap();
-        let error = overlay.append(3, second, limits).unwrap_err();
+        let error = overlay.append(3, second, limits, (0, 0)).unwrap_err();
         // It fits the empty overlay, so only the remaining headroom rejects
         // it: a drain can make room for the same commit (#1479).
         assert_eq!(
@@ -1456,6 +1715,19 @@ mod tests {
         assert!(error
             .to_string()
             .contains("live row overlay would retain 2 entries"));
+        // Typed for embedders: retained, so a drain makes room (#2057).
+        assert_eq!(
+            error.live_overlay_limit(),
+            Some(hawdb_core::error::LiveOverlayLimitError::retained(
+                hawdb_core::error::LiveOverlayKind::Row,
+                1,
+                second_bytes,
+                1,
+                overlay.resident_bytes,
+                1,
+                4096,
+            ))
+        );
         assert_eq!(overlay.entry_count, 1);
         assert_eq!(overlay.batch_count, 1);
         assert_eq!(
@@ -1470,7 +1742,7 @@ mod tests {
             max_entries: NonZeroUsize::new(4).unwrap(),
             max_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
         };
-        let mut keys = CheckpointChangeKeys::new(limits);
+        let mut keys = CheckpointChangeKeys::new(limits, &Default::default());
         keys.insert("documents", &key(2)).unwrap();
         keys.insert("documents", &key(1)).unwrap();
         keys.insert("documents", &key(2)).unwrap();
@@ -1481,7 +1753,8 @@ mod tests {
                 resolutions += 1;
                 Ok((primary_key == &key(1)).then(|| row(1, "current")))
             })
-            .unwrap();
+            .unwrap()
+            .0;
         let RelationalRowChangeCapture::Captured {
             changes,
             encoded_bytes,
@@ -1498,27 +1771,111 @@ mod tests {
         assert_eq!(changes[1].row, None);
     }
 
+    /// The key set and the capture are charged to the checkpoint's memory
+    /// reservation before they grow (#2065): a reservation smaller than the
+    /// capture refuses it, typed as a retryable memory denial, before any
+    /// row is resolved, and the charge holds the memory until it is dropped.
+    #[test]
+    fn checkpoint_capture_charges_its_memory_before_growing() {
+        use crate::background::checkpoint_charge_tests::BudgetController;
+        use std::sync::atomic::Ordering;
+        let limits = RelationalRowChangeCaptureLimits::default();
+        let rows = (0..2_000).map(order_line).collect::<Vec<_>>();
+        let fill = |keys: &mut CheckpointChangeKeys| {
+            for change in &rows {
+                keys.insert(&change.table, &change.primary_key)?;
+            }
+            Ok::<_, RelationalRowPageCheckpointError>(())
+        };
+        // Measure the capture with an unbounded ledger.
+        let ample = BudgetController::new(u64::MAX);
+        let mut keys = CheckpointChangeKeys::new(limits, &ample.work());
+        fill(&mut keys).unwrap();
+        let key_set = keys.resident_bytes;
+        let mut next = rows.iter();
+        let (capture, charge) = keys
+            .into_capture(&mut |_, _| Ok(next.next().unwrap().row.clone()))
+            .unwrap();
+        assert!(
+            matches!(&capture, RelationalRowChangeCapture::Captured { changes, .. } if changes.len() == 2_000)
+        );
+        let charged = charge.charged_bytes();
+        assert!(charged > key_set, "{charged} {key_set}");
+        assert!(ample.live.load(Ordering::SeqCst) >= charged as u64);
+        drop(capture);
+        drop(charge);
+        assert_eq!(ample.live.load(Ordering::SeqCst), 0);
+
+        // A reservation that holds the key set but not the change vector
+        // refuses before row resolution and leaves nothing charged.
+        let tight = BudgetController::new(key_set as u64 + 1);
+        let mut keys = CheckpointChangeKeys::new(limits, &tight.work());
+        fill(&mut keys).unwrap();
+        let mut resolved = 0;
+        let error = keys
+            .into_capture(&mut |_, _| {
+                resolved += 1;
+                Ok(None)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RelationalRowPageCheckpointError::Memory(
+                    crate::background::CheckpointWorkError::Memory(
+                        hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                            retryable: true,
+                            ..
+                        }
+                    )
+                )
+            ),
+            "{error:?}"
+        );
+        assert_eq!(resolved, 0);
+        assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+        // A reservation smaller than the key set refuses while it grows.
+        let tiny = BudgetController::new(4 * 1024);
+        let mut keys = CheckpointChangeKeys::new(limits, &tiny.work());
+        assert!(matches!(
+            fill(&mut keys),
+            Err(RelationalRowPageCheckpointError::Memory(_))
+        ));
+        assert!(keys.resident_bytes <= 4 * 1024);
+        drop(keys);
+        assert_eq!(tiny.live.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn checkpoint_key_capture_rejects_unbounded_transient_state() {
-        let mut entry_limited = CheckpointChangeKeys::new(RelationalRowChangeCaptureLimits {
-            max_entries: NonZeroUsize::new(1).unwrap(),
-            max_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
-        });
+        let mut entry_limited = CheckpointChangeKeys::new(
+            RelationalRowChangeCaptureLimits {
+                max_entries: NonZeroUsize::new(1).unwrap(),
+                max_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+            },
+            &Default::default(),
+        );
         entry_limited.insert("documents", &key(1)).unwrap();
         assert!(matches!(
             entry_limited.insert("documents", &key(2)),
             Err(RelationalRowPageCheckpointError::Admission(reason))
-                if reason.contains("distinct keys")
+                if reason.message.contains("distinct keys")
+                    && reason.limit == hawdb_core::error::CheckpointCaptureLimit::Entries
+                    && (reason.requested, reason.maximum) == (Some(2), Some(1))
         ));
 
-        let mut byte_limited = CheckpointChangeKeys::new(RelationalRowChangeCaptureLimits {
-            max_entries: NonZeroUsize::new(1).unwrap(),
-            max_bytes: NonZeroUsize::new(1).unwrap(),
-        });
+        let mut byte_limited = CheckpointChangeKeys::new(
+            RelationalRowChangeCaptureLimits {
+                max_entries: NonZeroUsize::new(1).unwrap(),
+                max_bytes: NonZeroUsize::new(1).unwrap(),
+            },
+            &Default::default(),
+        );
         assert!(matches!(
             byte_limited.insert("documents", &key(1)),
             Err(RelationalRowPageCheckpointError::Admission(reason))
-                if reason.contains("resident-byte") || reason.contains("retains")
+                if (reason.message.contains("resident-byte") || reason.message.contains("retains"))
+                    && reason.limit == hawdb_core::error::CheckpointCaptureLimit::Bytes
         ));
     }
 
@@ -1593,7 +1950,7 @@ mod tests {
         let limits = RelationalRowChangeCaptureLimits::default();
         let lines = limits.max_bytes.get() / overlay;
         let overlay_rows = (0..lines as i64).map(order_line).collect::<Vec<_>>();
-        let mut keys = CheckpointChangeKeys::new(limits);
+        let mut keys = CheckpointChangeKeys::new(limits, &Default::default());
         for change in &overlay_rows {
             keys.insert(&change.table, &change.primary_key).unwrap();
         }
@@ -1607,6 +1964,7 @@ mod tests {
                 Ok(change.row.clone())
             })
             .unwrap()
+            .0
         else {
             panic!("checkpoint capture must remain materialized");
         };

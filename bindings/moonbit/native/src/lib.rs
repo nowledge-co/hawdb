@@ -120,30 +120,15 @@ fn fail(kind: &str, message: impl Into<String>) -> Failure {
     (kind.to_owned(), message.into())
 }
 
-fn variant_name(value: &impl std::fmt::Debug) -> String {
-    let value = format!("{value:?}");
-    let end = value.find(['(', ' ', '{']).unwrap_or(value.len());
-    let mut result = String::new();
-    for (i, ch) in value[..end].chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if i > 0 {
-                result.push('_');
-            }
-            result.push(ch.to_ascii_lowercase());
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
+/// `kind` is the engine's stable `HawDBError::code()`, as in the C ABI and
+/// Python, never derived from the Rust variant name (renames keep codes).
 fn engine_error(e: &HawDBError) -> Failure {
-    fail(&variant_name(e), e.to_string())
+    fail(e.code(), e.to_string())
 }
 
 fn query_error(e: &EmbeddedQueryError) -> Failure {
     let kind = match e {
-        EmbeddedQueryError::Database(inner) => variant_name(inner),
+        EmbeddedQueryError::Database(inner) => inner.code().to_owned(),
         EmbeddedQueryError::Admission(_) => "admission".to_owned(),
         EmbeddedQueryError::Stopped(_) => "stopped".to_owned(),
     };
@@ -1072,6 +1057,20 @@ mod lifecycle_tests {
     use super::*;
 
     #[test]
+    fn engine_errors_report_the_stable_code_not_the_variant_name() {
+        // Every variant (#2056), including ones renamed with their code kept
+        // (#2051), reports `code()` on both error paths.
+        for error in hawdb::error::every_variant_sample() {
+            let code = error.code();
+            assert_eq!(engine_error(&error).0, code, "{error:?}");
+            assert_eq!(
+                query_error(&EmbeddedQueryError::Database(error.clone())).0,
+                code
+            );
+        }
+    }
+
+    #[test]
     fn readonly_open_requests_strict_wal_recovery() {
         let options = open_options(PathBuf::from("readonly-fixture"), true);
         assert!(options.config.read_only);
@@ -1351,7 +1350,7 @@ mod lifecycle_tests {
 
     #[test]
     fn system_schema_upgrade_required_reports_its_kind() {
-        let error = HawDBError::SystemSchemaUpgradeRequired {
+        let error = HawDBError::SchemaMigrationRequired {
             owner: "host.documents".to_owned(),
             installed_version: 1,
             expected_version: 2,

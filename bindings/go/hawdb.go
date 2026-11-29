@@ -45,7 +45,14 @@ type DB struct {
 
 // Error is the error type returned by this package. Kind carries the
 // engine's error kind in snake_case (e.g. "capability_unavailable",
-// "admission", "stopped", "search_projection_mismatch" for a search
+// "admission", "stopped", "storage_permission_denied" for an OS permission
+// or read-only-mount refusal (the error JSON adds "reason" and, when known,
+// "path"), "live_overlay_limit_exceeded" for a commit the bounded relational
+// live overlay cannot hold (nothing was written; the error JSON adds a
+// "live_overlay_limit" object whose "single_commit" is true when the commit
+// must be split and false when a checkpoint that drains the overlay makes
+// room),
+// "search_projection_mismatch" for a search
 // projection that must be rebuilt from the graph,
 // "search_projection_rebuild_refused" for a rebuild that installed nothing, or
 // "search_projection_epoch_advance_refused" for a metadata-only epoch advance
@@ -85,6 +92,38 @@ type OpenOptions struct {
 type Result struct {
 	Columns []string
 	Rows    [][]any
+	// Counters are the write operations the statement executed; nil when
+	// the loaded library predates write counters, never a substituted zero.
+	Counters *QueryCounters
+}
+
+// QueryCounters reports how many write operations one Cypher statement
+// executed, in the spirit of Neo4j's SummaryCounters.
+//
+// The counters count write operations executed, not data changed:
+// SET n.p = v counts 1 in PropertiesSet even when n.p already equals v. A
+// read, a pattern that matches nothing, every SQL statement and a
+// transaction commit report all zeros, but PropertiesSet == 0 does not
+// imply that nothing matched. LabelsRemoved, IndexesRemoved and
+// ConstraintsRemoved stay 0 until the Cypher dialect parses REMOVE and DROP.
+type QueryCounters struct {
+	NodesCreated         uint64 `json:"nodes_created"`
+	NodesDeleted         uint64 `json:"nodes_deleted"`
+	RelationshipsCreated uint64 `json:"relationships_created"`
+	RelationshipsDeleted uint64 `json:"relationships_deleted"`
+	PropertiesSet        uint64 `json:"properties_set"`
+	LabelsAdded          uint64 `json:"labels_added"`
+	LabelsRemoved        uint64 `json:"labels_removed"`
+	IndexesAdded         uint64 `json:"indexes_added"`
+	IndexesRemoved       uint64 `json:"indexes_removed"`
+	ConstraintsAdded     uint64 `json:"constraints_added"`
+	ConstraintsRemoved   uint64 `json:"constraints_removed"`
+}
+
+// ContainsUpdates reports whether the statement executed any write counted
+// here.
+func (c QueryCounters) ContainsUpdates() bool {
+	return c != QueryCounters{}
 }
 
 // Dicts returns the rows as maps keyed by column name.

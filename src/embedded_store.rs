@@ -202,6 +202,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 #[cfg(test)]
+mod admission_sizing_tests;
+#[cfg(test)]
 mod admission_wait_tests;
 #[cfg(test)]
 #[path = "embedded_store_app_read_snapshot_tests.rs"]
@@ -305,7 +307,7 @@ pub struct EmbeddedStoreOpenOptions {
     pub adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy,
     pub retrieval_projection_advisor: RetrievalProjectionAdvisor,
     pub search_range_read_config: Option<SearchRangeReadConfig>,
-    pub system_schema_registries: Vec<crate::SystemSchemaRegistry>,
+    pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
     /// Relational tables the host declares never feed its search projection.
     /// See [`Self::with_non_projection_relational_tables`].
     pub non_projection_relational_tables: Vec<String>,
@@ -523,6 +525,27 @@ impl EmbeddedStoreOpenOptions {
         self
     }
 
+    /// A writable open refuses before opening anything when it could not
+    /// write the graph root or the maintained search projection directory
+    /// (#2054). Without this the open succeeded and the first search write
+    /// failed mid-run. Read-only and qualified out-of-core opens write
+    /// nothing there and are not checked.
+    fn ensure_writable_directories(&self) -> Result<()> {
+        if matches!(self.mode, GraphMode::ShadowReadOnly) {
+            return Ok(());
+        }
+        hawdb_storage::file_io::ensure_directory_writable(&self.graph_path)?;
+        if let Some(path) = &self.search_projection_path
+            && !matches!(
+                self.search_projection_open_mode,
+                SearchProjectionOpenMode::QualifiedOutOfCore(_)
+            )
+        {
+            hawdb_storage::file_io::ensure_directory_writable(path)?;
+        }
+        Ok(())
+    }
+
     /// Whether an open with these options may record the externally owned
     /// set. Read-only and qualified out-of-core opens only compare (#1845).
     fn may_record_externally_owned_search_kinds(&self) -> bool {
@@ -535,7 +558,16 @@ impl EmbeddedStoreOpenOptions {
 
     /// Registers application-owned system schemas that must be current before
     /// the embedded store is returned to its host.
-    pub fn with_system_schema_registry(mut self, registry: crate::SystemSchemaRegistry) -> Self {
+    /// Former name of [`Self::with_schema_migration_registry`]; a plain
+    /// alias kept for existing embedders.
+    pub fn with_system_schema_registry(self, registry: crate::SchemaMigrationRegistry) -> Self {
+        self.with_schema_migration_registry(registry)
+    }
+
+    pub fn with_schema_migration_registry(
+        mut self,
+        registry: crate::SchemaMigrationRegistry,
+    ) -> Self {
         self.system_schema_registries.push(registry);
         self
     }
@@ -708,7 +740,7 @@ pub struct EmbeddedStoreOpenReport {
     pub graph_opened: bool,
     pub search_projection_opened: bool,
     pub search_production_qualification_bound: bool,
-    pub system_schema_upgrades: Vec<crate::SystemSchemaUpgradeReport>,
+    pub system_schema_upgrades: Vec<crate::SchemaMigrationReport>,
 }
 
 impl EmbeddedStoreOpenReport {
@@ -2454,6 +2486,7 @@ impl EmbeddedStore {
         runtime_governor: RuntimeGovernor,
     ) -> Result<(Self, EmbeddedStoreOpenReport)> {
         options.validate()?;
+        options.ensure_writable_directories()?;
         let mut report = options.sanitized_report();
         let graph_config = options.effective_database_config();
         let namespace_anchor = graph_config.namespace_durability_anchor.clone();
@@ -2470,7 +2503,7 @@ impl EmbeddedStore {
         if !options.system_schema_registries.is_empty() {
             report.system_schema_upgrades = graph
                 .database_mut()
-                .apply_system_schema_registries(&options.system_schema_registries)?;
+                .apply_schema_migration_registries(&options.system_schema_registries)?;
         }
         report.graph_opened = true;
         let default_search_range_read_config = SearchRangeReadConfig {

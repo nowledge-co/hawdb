@@ -108,13 +108,77 @@ create_exception!(
     "Release held views and retry; the source has not advanced."
 );
 
-/// Maps a [`HawDBError`] onto the matching Python exception.
+/// Maps a [`HawDBError`] onto the matching Python exception and attaches
+/// the engine's stable `code` (`HawDBError::code()`) and `retryable`
+/// (`HawDBError::is_retryable()`) where the arm did not already set them.
+/// Arms that already set `code` keep it: a runtime admission refusal reports
+/// its reason (for example `memory_saturated`) there. `retryable` means
+/// nothing was applied; transaction conflicts must rerun the whole
+/// transaction, busy errors may repeat the same call.
 pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
+    let exception = format_hawdb_error_typed(error);
+    Python::attach(|py| {
+        let value = exception.value(py);
+        let attributes = (|| -> PyResult<()> {
+            if !value.hasattr("code")? {
+                value.setattr("code", error.code())?;
+            }
+            if !value.hasattr("retryable")? {
+                value.setattr("retryable", error.is_retryable())?;
+            }
+            Ok(())
+        })();
+        attributes.err().unwrap_or(exception)
+    })
+}
+
+fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
     let message = error.to_string();
     match error {
         HawDBError::Parse(_) => ParseError::new_err(message),
         HawDBError::Semantic(_) => SemanticError::new_err(message),
         HawDBError::Storage(_) => StorageError::new_err(message),
+        HawDBError::StoragePermissionDenied { reason, path, .. } => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "storage_permission_denied")?;
+                value.setattr("reason", reason.as_str())?;
+                value.setattr("path", path.as_ref().map(|path| path.display().to_string()))
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::LiveOverlayLimitExceeded { limit, .. } => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "live_overlay_limit_exceeded")?;
+                value.setattr("overlay", limit.overlay.as_str())?;
+                value.setattr("single_commit", limit.single_commit)?;
+                value.setattr("commit_entries", limit.commit_entries)?;
+                value.setattr("commit_bytes", limit.commit_bytes)?;
+                value.setattr("commit_is_lower_bound", limit.commit_is_lower_bound)?;
+                value.setattr("retained_entries", limit.retained_entries)?;
+                value.setattr("retained_bytes", limit.retained_bytes)?;
+                value.setattr("max_entries", limit.max_entries)?;
+                value.setattr("max_bytes", limit.max_bytes)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::CheckpointCaptureLimitExceeded { limit, .. } => Python::attach(|py| {
+            // A refused checkpoint, not storage damage: nothing was published
+            // and every acknowledged commit is intact (#2065).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "checkpoint_capture_limit_exceeded")?;
+                value.setattr("limit", limit.limit.as_str())?;
+                value.setattr("requested", limit.requested)?;
+                value.setattr("maximum", limit.maximum)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::Constraint { surface, .. } => {
             relational_error(message, RelationalErrorKind::Constraint, *surface)
         }
@@ -134,7 +198,10 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
                 value.setattr("operation", *operation)?;
                 value.setattr("io_kind", format!("{kind:?}"))?;
                 value.setattr("os_code", *os_code)?;
-                value.setattr("retryable", true)
+                // Not retryable as-is, as in the engine and the C ABI: the
+                // same call fails again. Reopen to resume the WAL audit;
+                // callers recognize this by `code == "wal_recovery_io"`.
+                value.setattr("retryable", false)
             })();
             attributes.err().unwrap_or(exception)
         }),
@@ -350,7 +417,7 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
                 attributes.err().unwrap_or(exception)
             })
         }
-        HawDBError::SystemSchemaUpgradeRequired {
+        HawDBError::SchemaMigrationRequired {
             owner,
             installed_version,
             expected_version,
@@ -415,7 +482,10 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
                 value.setattr("kind", "runtime_admission_refused")?;
-                value.setattr("code", refusal.code)?;
+                // `code` is the engine's stable code, as in every binding;
+                // the refused resource's reason code is `reason` (#2056).
+                value.setattr("code", "runtime_admission_refused")?;
+                value.setattr("reason", refusal.code)?;
                 value.setattr("requested", refusal.requested)?;
                 value.setattr("available", refusal.available)?;
                 value.setattr("retryable", refusal.retryable)
@@ -455,6 +525,9 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
         HawDBError::BranchCommandUnsupported { .. }
         | HawDBError::BranchBusy { .. }
         | HawDBError::BranchReclamationBlocked { .. } => BranchError::new_err(message),
+        // A variant added later surfaces as the base error until it is mapped;
+        // `code` still carries its stable kind.
+        _ => Error::new_err(message),
     }
 }
 
@@ -521,6 +594,44 @@ pub fn register_exceptions(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyRe
 mod tests {
     use super::*;
     use hawdb::{ResourceBudgetKind, ResourceBudgetScope};
+
+    /// Every engine error variant (#2056) reaches Python as a mapped subclass,
+    /// never the base `Error` fallback, with `code` equal to the engine's
+    /// stable `code()`, `retryable` equal to `is_retryable()`, and a `kind`
+    /// attribute, where one is set, equal to `code()`, with no exceptions.
+    #[test]
+    fn every_engine_error_variant_reports_its_stable_code_in_python() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut mismatches = Vec::new();
+            for error in hawdb::error::every_variant_sample() {
+                let exception = format_hawdb_error(&error);
+                let value = exception.value(py);
+                if exception.get_type(py).is(py.get_type::<Error>()) {
+                    mismatches.push(format!("{}: raised as the base Error", error.code()));
+                }
+                let code = value.getattr("code").unwrap().extract::<String>().unwrap();
+                if code != error.code() {
+                    mismatches.push(format!("{}: code {code}", error.code()));
+                }
+                if value.hasattr("kind").unwrap() {
+                    let kind = value.getattr("kind").unwrap().extract::<String>().unwrap();
+                    if kind != error.code() {
+                        mismatches.push(format!("{}: kind {kind}", error.code()));
+                    }
+                }
+                let retryable = value
+                    .getattr("retryable")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap();
+                if retryable != error.is_retryable() {
+                    mismatches.push(format!("{}: retryable {retryable}", error.code()));
+                }
+            }
+            assert!(mismatches.is_empty(), "{mismatches:#?}");
+        });
+    }
 
     #[test]
     fn unsupported_storage_format_is_not_a_python_integrity_error() {
@@ -1114,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_code() {
+    fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_reason() {
         Python::initialize();
         Python::attach(|py| {
             let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal {
@@ -1131,7 +1242,8 @@ mod tests {
             let text = |name: &str| value.getattr(name).unwrap().extract::<String>().unwrap();
             let number = |name: &str| value.getattr(name).unwrap().extract::<u64>().unwrap();
             assert_eq!(text("kind"), "runtime_admission_refused");
-            assert_eq!(text("code"), "memory_saturated");
+            assert_eq!(text("code"), "runtime_admission_refused");
+            assert_eq!(text("reason"), "memory_saturated");
             assert_eq!((number("requested"), number("available")), (4096, 0));
             assert!(value
                 .getattr("retryable")
@@ -1172,7 +1284,7 @@ mod tests {
     fn system_schema_upgrade_required_is_a_non_retryable_execution_error_with_its_versions() {
         Python::initialize();
         Python::attach(|py| {
-            let error = HawDBError::SystemSchemaUpgradeRequired {
+            let error = HawDBError::SchemaMigrationRequired {
                 owner: "host.documents".to_owned(),
                 installed_version: 1,
                 expected_version: 2,

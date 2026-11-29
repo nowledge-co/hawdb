@@ -171,10 +171,13 @@ impl GraphStore {
                 "authoritative relational index staged visible epoch {} for commit {next_epoch}",
                 view.identity().visible_commit_epoch
             ))),
-            Some(Err(unavailable)) => Err(HawDBError::Storage(format!(
-                "authoritative relational index could not stage commit {next_epoch}: {}",
-                unavailable.reason
-            ))),
+            Some(Err(unavailable)) => Err(crate::store::live_overlay_limit_or_storage(
+                unavailable.limit.clone(),
+                format!(
+                    "authoritative relational index could not stage commit {next_epoch}: {}",
+                    unavailable.reason
+                ),
+            )),
             None => Err(HawDBError::StorageIntegrity(format!(
                 "authoritative relational index has no current view for commit {next_epoch}"
             ))),

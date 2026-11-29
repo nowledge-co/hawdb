@@ -110,7 +110,9 @@ pub struct CheckpointDebtSnapshot {
 /// The next checkpoint captures every row key changed since its base: the
 /// recovery delta sealed by the previous drain (the commits made while it was
 /// prepared) plus the live overlay. Its capture is admitted against the same
-/// row envelope, so the row pairs charge both.
+/// row envelope, so the row pairs charge both, and so does live admission: a
+/// commit is admitted only while the delta and the overlay fit one capture
+/// together (#2065).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelationalLiveOverlayDebt {
@@ -130,18 +132,15 @@ pub struct RelationalLiveOverlayDebt {
 }
 
 impl RelationalLiveOverlayDebt {
-    /// Every `(retained, limit)` pair checked by live-view admission.
+    /// Every `(retained, limit)` pair checked by live-view admission. Row
+    /// admission charges the recovery delta with the live overlay (#2065),
+    /// so these are the [`Self::pairs`] the next checkpoint must fold.
     pub fn admission_pairs(&self) -> [(u64, Option<u64>); 4] {
-        [
-            (self.row_entries, self.max_row_entries),
-            (self.row_resident_bytes, self.max_row_resident_bytes),
-            (self.index_entries, self.max_index_entries),
-            (self.index_encoded_bytes, self.max_index_encoded_bytes),
-        ]
+        self.pairs()
     }
 
-    /// Every `(debt, limit)` pair the next checkpoint must fold: live-view
-    /// admission plus, for rows, the base-relative recovery delta that the
+    /// Every `(debt, limit)` pair the next checkpoint must fold: the live
+    /// overlays plus, for rows, the base-relative recovery delta that the
     /// same checkpoint capture admits against the row envelope.
     pub fn pairs(&self) -> [(u64, Option<u64>); 4] {
         [
@@ -230,7 +229,19 @@ impl std::fmt::Debug for CheckpointCandidate {
     }
 }
 
+/// Checkpoint selections that would have lowered the known-durable epoch
+/// (#2066). Always zero unless the invariant is broken; debug builds panic.
+static KNOWN_DURABLE_EPOCH_REGRESSIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl GraphStore {
+    /// Process-wide count of checkpoint selections that lowered the
+    /// known-durable epoch (#2066); nonzero means a durability-reporting bug.
+    #[doc(hidden)]
+    pub fn known_durable_epoch_regressions() -> u64 {
+        KNOWN_DURABLE_EPOCH_REGRESSIONS.load(AtomicOrdering::Relaxed)
+    }
+
     /// Provisional reservation estimate for the current whole-candidate builder.
     /// This is not a complete bound for source/candidate/retained allocations.
     /// It is deliberately not clipped to available host memory; explicit
@@ -335,6 +346,34 @@ impl GraphStore {
         })
     }
 
+    /// Occupancy and limits of the in-memory write overlays (relational row
+    /// and index overlays, the out-of-core graph delta, the WAL). All zero
+    /// with no limits for a store that is not durable.
+    pub fn live_overlay_report(&self) -> hawdb_storage::residency::LiveOverlayReport {
+        let mut report = hawdb_storage::residency::LiveOverlayReport {
+            out_of_core: self.canonical_base_out_of_core,
+            ..Default::default()
+        };
+        if let Some(debt) = self.checkpoint_debt_snapshot() {
+            let live = debt.relational_live;
+            report.row_entries = live.row_entries;
+            report.max_row_entries = live.max_row_entries;
+            report.row_resident_bytes = live.row_resident_bytes;
+            report.max_row_resident_bytes = live.max_row_resident_bytes;
+            report.row_recovery_delta_entries = live.row_recovery_delta_entries;
+            report.row_recovery_delta_resident_bytes = live.row_recovery_delta_resident_bytes;
+            report.index_entries = live.index_entries;
+            report.max_index_entries = live.max_index_entries;
+            report.index_encoded_bytes = live.index_encoded_bytes;
+            report.max_index_encoded_bytes = live.max_index_encoded_bytes;
+            report.graph_delta_bytes = debt.delta_bytes;
+            report.max_graph_delta_bytes = debt.max_delta_bytes;
+            report.wal_bytes = debt.wal_bytes;
+            report.max_wal_bytes = debt.max_wal_bytes;
+        }
+        report
+    }
+
     fn relational_live_overlay_debt(&self) -> RelationalLiveOverlayDebt {
         let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         let mut debt = RelationalLiveOverlayDebt::default();
@@ -406,6 +445,23 @@ impl GraphStore {
     }
 
     fn inherit_live_checkpoint_ownership(&mut self, source: &mut Self) {
+        // Selection must never lower the known-durable epoch: a lower value
+        // makes durable source publications refuse commits that are already
+        // on disk (#2066).
+        if let (Some(next), Some(current)) = (&self.durable, &source.durable) {
+            let (next_epoch, current_epoch) = (
+                next.known_durable_commit_epoch(),
+                current.known_durable_commit_epoch(),
+            );
+            if next_epoch < current_epoch {
+                KNOWN_DURABLE_EPOCH_REGRESSIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                debug_assert!(
+                    false,
+                    "checkpoint selection lowered the known-durable epoch from {current_epoch} to {next_epoch}"
+                );
+            }
+        }
+        self.logical_record_byte_walks = Arc::clone(&source.logical_record_byte_walks);
         self.checkpoint_capture_started = source.checkpoint_capture_started;
         self.version_index = source.version_index.clone();
         self.version_snapshot_pins = source.version_snapshot_pins.clone();
@@ -419,6 +475,7 @@ impl GraphStore {
             source.search_projection_change_log_retained_bytes;
         self.checkpoint_statistics = source.checkpoint_statistics.clone();
         self.advanced_statistics_dirty = source.advanced_statistics_dirty;
+        self.statistics_recomputes = Arc::clone(&source.statistics_recomputes);
         self.runtime_governor = source.runtime_governor.clone();
         self.projection_generations = source.projection_generations.take();
         self.snapshot_file_context = source.snapshot_file_context.clone();
@@ -1363,6 +1420,12 @@ impl CheckpointCandidate {
         let durable = store.durable.as_mut().expect("candidate is durable");
         durable.next_lsn = expected_lsn;
         durable.wal_commit_epoch = store.commit_epoch;
+        // `output` is the candidate's active WAL (`durable.wal_path`), the one
+        // its manifest names and recovery replays after selection, and every
+        // replayed suffix record is now synced: those commits are durable in
+        // the candidate's own generation. Without this the adopted runtime
+        // reports only the checkpoint epoch as durable (#2066).
+        durable.advance_known_durable_commit_epoch(store.commit_epoch);
         durable.wal_bytes = bytes;
         self.captured_wal_bytes = original.wal_bytes;
         self.captured_next_lsn = expected_lsn;

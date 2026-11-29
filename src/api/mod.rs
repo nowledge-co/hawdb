@@ -322,7 +322,8 @@ pub use source_candidates::{
 };
 pub(crate) use system_schema::validate_system_schema_registries;
 pub use system_schema::{
-    engine_system_schema_expected_version, SystemSchemaMigration, SystemSchemaRegistry,
+    engine_system_schema_expected_version, SchemaMigration, SchemaMigrationRegistry,
+    SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration, SystemSchemaRegistry,
     SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
 pub use system_variables::QuerySystemVariables;
@@ -394,6 +395,7 @@ pub(crate) struct DatabaseCheckpointSource {
     catalog: Catalog,
     store: GraphStore,
     suspension: Option<automatic_checkpoint::Suspension>,
+    discard_cached_source: bool,
 }
 
 pub(crate) struct PreparedDatabaseCheckpoint {
@@ -403,13 +405,21 @@ pub(crate) struct PreparedDatabaseCheckpoint {
 
 impl DatabaseCheckpointSource {
     pub(crate) fn prepare(self) -> Result<Option<PreparedDatabaseCheckpoint>> {
-        Ok(self
-            .store
-            .prepare_checkpoint(&self.catalog)?
-            .map(|checkpoint| PreparedDatabaseCheckpoint {
-                checkpoint,
-                _suspension: self.suspension,
-            }))
+        let prepared = self.store.prepare_checkpoint(&self.catalog)?;
+        if prepared.is_some()
+            && self.discard_cached_source
+            && let Some(suspension) = &self.suspension
+        {
+            // Current-only retention has no rollback use for the superseded
+            // immutable root. Drop the automatic owner's parked source clone
+            // before publishing so its root pin cannot keep that closure
+            // reachable through the post-publication sweep.
+            suspension.discard_cached_source()?;
+        }
+        Ok(prepared.map(|checkpoint| PreparedDatabaseCheckpoint {
+            checkpoint,
+            _suspension: self.suspension,
+        }))
     }
 }
 
@@ -445,7 +455,7 @@ pub(crate) fn system_runtime_snapshot(
     )
 }
 
-pub use hawdb_executor::QueryOutput;
+pub use hawdb_executor::{QueryCounters, QueryOutput};
 
 /// Deterministic outcome for one relational INSERT, UPDATE, or DELETE statement.
 ///
@@ -1130,7 +1140,7 @@ fn schema_maintenance_actions_output(actions: Vec<SchemaMaintenanceAction>) -> Q
             ])
         })
         .collect();
-    QueryOutput { rows }
+    QueryOutput::from_query_rows(rows)
 }
 
 fn property_index_projection_rebuild_output(
@@ -1157,7 +1167,7 @@ fn property_index_projection_rebuild_output(
             ])
         })
         .collect();
-    QueryOutput { rows }
+    QueryOutput::from_query_rows(rows)
 }
 
 fn optional_u64_value(value: Option<u64>) -> Value {

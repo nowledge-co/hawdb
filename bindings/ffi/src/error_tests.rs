@@ -275,7 +275,7 @@ fn wal_record_limit_is_delivered_as_its_own_kind() {
 
 #[test]
 fn system_schema_upgrade_required_reports_its_kind_and_keeps_its_message() {
-    let error = HawDBError::SystemSchemaUpgradeRequired {
+    let error = HawDBError::SchemaMigrationRequired {
         owner: "host.documents".to_owned(),
         installed_version: 1,
         expected_version: 2,
@@ -334,4 +334,169 @@ fn runtime_task_stop_is_delivered_as_its_own_kind() {
     let delivered = delivered(FfiError::open(&error));
     assert_eq!(delivered["kind"], "runtime_task_stopped", "{delivered}");
     assert_eq!(delivered["message"], error.to_string());
+}
+
+#[test]
+fn retryable_errors_say_so_and_keep_their_kind() {
+    for error in [
+        HawDBError::BranchBusy {
+            resource: "automatic checkpoint capacity",
+        },
+        HawDBError::ProjectionBusy,
+    ] {
+        let code = error.code();
+        let delivered_error = delivered(FfiError::query(&EmbeddedQueryError::Database(error)));
+        assert_eq!(delivered_error["kind"], code);
+        assert_eq!(
+            delivered_error["retryable"],
+            json!(true),
+            "{delivered_error}"
+        );
+    }
+    let ordinary = delivered(FfiError::open(&HawDBError::Execution("x".into())));
+    assert!(ordinary.get("retryable").is_none(), "{ordinary}");
+}
+
+/// The C ABI `kind` is the engine's stable code for every error variant, on
+/// both the direct and the embedded-query delivery paths, and `retryable` is
+/// present exactly when the engine says the error is retryable. The samples
+/// cover every variant, enforced by the compiler in hawdb-core (#2056).
+#[test]
+fn ffi_kind_equals_the_engine_code() {
+    for error in hawdb::error::every_variant_sample() {
+        let code = error.code();
+        for delivered_error in [
+            delivered(FfiError::open(&error)),
+            delivered(FfiError::query(&EmbeddedQueryError::Database(
+                error.clone(),
+            ))),
+        ] {
+            assert_eq!(delivered_error["kind"], code, "{error:?}");
+            assert_eq!(
+                delivered_error.get("retryable").cloned(),
+                error.is_retryable().then_some(json!(true)),
+                "{error:?}: {delivered_error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn storage_permission_denied_carries_its_path() {
+    let error = HawDBError::StoragePermissionDenied {
+        reason: hawdb::StoragePermissionReason::ReadOnlyFilesystem,
+        path: Some("/data/search".into()),
+        message: "Permission denied (os error 13)".into(),
+    };
+    for delivered_error in [
+        delivered(FfiError::open(&error)),
+        delivered(FfiError::query(&EmbeddedQueryError::Database(
+            error.clone(),
+        ))),
+    ] {
+        assert_eq!(delivered_error["kind"], "storage_permission_denied");
+        assert_eq!(delivered_error["path"], "/data/search", "{delivered_error}");
+        assert_eq!(delivered_error["reason"], "read_only_filesystem");
+        assert!(
+            delivered_error.get("retryable").is_none(),
+            "{delivered_error}"
+        );
+    }
+    let without_path = delivered(FfiError::open(&HawDBError::StoragePermissionDenied {
+        reason: hawdb::StoragePermissionReason::PermissionDenied,
+        path: None,
+        message: "x".into(),
+    }));
+    assert!(without_path.get("path").is_none(), "{without_path}");
+    assert_eq!(without_path["reason"], "permission_denied");
+}
+
+#[test]
+fn live_overlay_limit_exceeded_carries_its_limit() {
+    let message = "canonical relational row view rejected commit 9 before WAL append: full";
+    let retained = HawDBError::LiveOverlayLimitExceeded {
+        limit: Box::new(hawdb::LiveOverlayLimitError::retained(
+            hawdb::LiveOverlayKind::Row,
+            3,
+            30,
+            4,
+            40,
+            5,
+            50,
+        )),
+        message: message.into(),
+    };
+    for delivered_error in [
+        delivered(FfiError::open(&retained)),
+        delivered(FfiError::query(&EmbeddedQueryError::Database(
+            retained.clone(),
+        ))),
+    ] {
+        assert_eq!(delivered_error["kind"], "live_overlay_limit_exceeded");
+        // The message is unchanged from the untyped `storage` refusal.
+        assert_eq!(
+            delivered_error["message"],
+            format!("storage error: {message}")
+        );
+        assert!(
+            delivered_error.get("retryable").is_none(),
+            "{delivered_error}"
+        );
+        assert_eq!(
+            delivered_error["live_overlay_limit"],
+            json!({
+                "overlay": "row",
+                "single_commit": false,
+                "commit_is_lower_bound": false,
+                "commit_entries": 3,
+                "commit_bytes": 30,
+                "retained_entries": 4,
+                "retained_bytes": 40,
+                "max_entries": 5,
+                "max_bytes": 50,
+            })
+        );
+    }
+    let single = delivered(FfiError::open(&HawDBError::LiveOverlayLimitExceeded {
+        limit: Box::new(hawdb::LiveOverlayLimitError::single_commit(
+            hawdb::LiveOverlayKind::Index,
+            None,
+            None,
+            7,
+            70,
+        )),
+        message: "x".into(),
+    }));
+    assert_eq!(
+        single["live_overlay_limit"],
+        json!({
+            "overlay": "index",
+            "single_commit": true,
+            "commit_is_lower_bound": false,
+            "commit_entries": null,
+            "commit_bytes": null,
+            "retained_entries": null,
+            "retained_bytes": null,
+            "max_entries": 7,
+            "max_bytes": 70,
+        })
+    );
+    // Other errors keep their shape.
+    let storage = delivered(FfiError::open(&HawDBError::Storage("x".into())));
+    assert!(storage.get("live_overlay_limit").is_none(), "{storage}");
+}
+
+#[test]
+fn runtime_admission_refusal_carries_its_reason_code() {
+    let error = hawdb::error::every_variant_sample()
+        .into_iter()
+        .find(|error| matches!(error, HawDBError::RuntimeAdmissionRefused(_)))
+        .unwrap();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        unreachable!()
+    };
+    let delivered_error = delivered(FfiError::open(&error));
+    assert_eq!(delivered_error["kind"], "runtime_admission_refused");
+    assert_eq!(delivered_error["reason"], refusal.code, "{delivered_error}");
+    assert!(delivered_error.get("path").is_none(), "{delivered_error}");
 }

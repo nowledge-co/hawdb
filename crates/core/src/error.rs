@@ -29,9 +29,11 @@ pub use storage_format::{
     STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
 };
 mod admission;
+mod checkpoint_capture;
 mod relational;
 mod wal_record;
-pub use admission::RuntimeAdmissionRefusal;
+pub use admission::{RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal};
+pub use checkpoint_capture::{CheckpointCaptureLimit, CheckpointCaptureLimitError};
 pub use relational::{find_relational_error_kind, RelationalErrorKind, RelationalErrorSurface};
 pub use wal_record::{WalRecordLimit, WalRecordLimitError};
 
@@ -205,7 +207,10 @@ impl SearchProjectionBatchBudget {
     }
 }
 
+/// Not exhaustive: new variants are not breaking changes, so matches outside
+/// this crate need a fallback arm (#2054).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HawDBError {
     Parse(String),
     Semantic(String),
@@ -240,6 +245,58 @@ pub enum HawDBError {
     /// instead (docs/LOGICAL_DUMP.md, "Unknown publication outcome").
     PublishOutcomeUnknown {
         destination: std::path::PathBuf,
+        message: String,
+    },
+    /// The operating system refused a storage operation for lack of
+    /// permission (`EACCES`/`EPERM`) or because the filesystem is mounted
+    /// read-only (`EROFS`), for example a write into a directory the process
+    /// cannot write. `path` names the file or directory the refused
+    /// operation addressed when HawDB's file layer knew it.
+    ///
+    /// Not retryable as-is: the same call keeps failing until the operator
+    /// restores access. Hosts decide what a refusal means for their runtime;
+    /// HawDB does not mark the store poisoned for it.
+    StoragePermissionDenied {
+        reason: StoragePermissionReason,
+        path: Option<std::path::PathBuf>,
+        message: String,
+    },
+    /// A commit the bounded relational live overlay (row or index) could not
+    /// hold, refused before WAL append: nothing was written (#2057). `limit`
+    /// says which overlay refused and why:
+    /// [`LiveOverlayLimitError::single_commit`] means the commit alone
+    /// exceeds the limits and must be split; otherwise the overlay's retained
+    /// entries left no room and a checkpoint that drains it makes room.
+    ///
+    /// Not retryable as-is: a single-commit refusal needs a smaller commit,
+    /// and a retained refusal needs a drain the engine could not perform
+    /// itself (refusals it can drain come back as retryable
+    /// [`HawDBError::BranchBusy`] instead). HawDB does not mark the store
+    /// poisoned for it.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed.
+    LiveOverlayLimitExceeded {
+        limit: Box<LiveOverlayLimitError>,
+        message: String,
+    },
+    /// A checkpoint's relational row change capture exceeded its bounded
+    /// envelope (#2065). `limit` says which bound refused it. The checkpoint
+    /// published nothing: the previous checkpoint stays selected, the WAL
+    /// stays authoritative, and every acknowledged commit is intact.
+    ///
+    /// This is a refusal of checkpoint size, not a storage failure: HawDB
+    /// does not mark the store poisoned for it, and hosts should not treat
+    /// it as corruption. Live admission keeps the debt a checkpoint captures
+    /// within one envelope, so a store this release wrote is not refused for
+    /// its size. Not retryable as-is: the same debt is refused again until a
+    /// checkpoint with a larger capture envelope folds it.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed
+    /// (`relational row checkpoint admission failed: ...`).
+    CheckpointCaptureLimitExceeded {
+        limit: Box<CheckpointCaptureLimitError>,
         message: String,
     },
     /// A registered Search target is retained by another native operation.
@@ -418,7 +475,7 @@ pub enum HawDBError {
     /// application order is reported. Nothing was written. Not a storage
     /// failure and never poisoning: open the database writable to upgrade.
     /// Displays as the `execution error` it was reported as before.
-    SystemSchemaUpgradeRequired {
+    SchemaMigrationRequired {
         owner: String,
         installed_version: u64,
         expected_version: u64,
@@ -457,7 +514,26 @@ impl Display for HawDBError {
         match self {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
-            HawDBError::Storage(message) => write!(f, "storage error: {message}"),
+            HawDBError::Storage(message)
+            | HawDBError::LiveOverlayLimitExceeded { message, .. }
+            | HawDBError::CheckpointCaptureLimitExceeded { message, .. } => {
+                write!(f, "storage error: {message}")
+            }
+            HawDBError::StoragePermissionDenied {
+                reason,
+                path: Some(path),
+                message,
+            } => write!(
+                f,
+                "storage {} at {}: {message}",
+                reason.description(),
+                path.display()
+            ),
+            HawDBError::StoragePermissionDenied {
+                reason,
+                path: None,
+                message,
+            } => write!(f, "storage {}: {message}", reason.description()),
             HawDBError::Constraint { surface, message }
             | HawDBError::Schema { surface, message } => {
                 write!(f, "{}: {message}", surface.prefix())
@@ -599,7 +675,7 @@ impl Display for HawDBError {
             HawDBError::CapabilityUnavailable { capability } => {
                 write!(f, "capability unavailable: {}", capability.as_str())
             }
-            HawDBError::SystemSchemaUpgradeRequired {
+            HawDBError::SchemaMigrationRequired {
                 owner,
                 installed_version,
                 expected_version,
@@ -636,6 +712,7 @@ impl std::error::Error for HawDBError {
         match self {
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
+            Self::CheckpointCaptureLimitExceeded { limit, .. } => Some(limit.as_ref()),
             Self::ReadBudgetExceeded(error) => Some(error),
             Self::WalRecordLimitExceeded(error) => Some(error.as_ref()),
             Self::RuntimeAdmissionRefused(error) => Some(error),
@@ -713,6 +790,22 @@ impl HawDBError {
             Self::from(resource)
         } else if let Some(error) = storage_format::find_storage_format_error(&error) {
             Self::UnsupportedStorageFormat(error)
+        } else if let Some((reason, path)) = find_permission_denied(&error) {
+            Self::StoragePermissionDenied {
+                reason,
+                path,
+                message: error.to_string(),
+            }
+        } else if let Some(limit) = find_live_overlay_limit(&error) {
+            Self::LiveOverlayLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
+        } else if let Some(limit) = checkpoint_capture::find_checkpoint_capture_limit(&error) {
+            Self::CheckpointCaptureLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
         } else if let Some(kind) = find_relational_error_kind(&error) {
             Self::relational(kind, RelationalErrorSurface::Storage, error.to_string())
         } else {
@@ -729,6 +822,16 @@ impl HawDBError {
     ) -> Self {
         match Self::from_storage_error(error) {
             Self::Storage(message) => Self::Storage(format!("{context}: {message}")),
+            Self::LiveOverlayLimitExceeded { limit, message } => Self::LiveOverlayLimitExceeded {
+                limit,
+                message: format!("{context}: {message}"),
+            },
+            Self::CheckpointCaptureLimitExceeded { limit, message } => {
+                Self::CheckpointCaptureLimitExceeded {
+                    limit,
+                    message: format!("{context}: {message}"),
+                }
+            }
             Self::Constraint {
                 surface: surface @ RelationalErrorSurface::Storage,
                 message,
@@ -799,11 +902,15 @@ impl HawDBError {
         }
     }
 
-    /// Preserve task stops and I/O-wave reservation mismatches through error
-    /// wrappers; all other causes keep their existing execution diagnostic.
+    /// Preserve task stops, runtime admission refusals and I/O-wave
+    /// reservation mismatches through error wrappers; all other causes keep
+    /// their existing execution diagnostic.
     pub fn from_execution_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
+        }
+        if let Some(refusal) = find_runtime_admission_refusal(&error) {
+            return Self::RuntimeAdmissionRefused(refusal);
         }
         match find_runtime_io_wave_reservation(&error) {
             Some((requested_slots, reserved_slots)) => Self::RuntimeIoWaveReservationExceeded {
@@ -813,6 +920,260 @@ impl HawDBError {
             None => Self::Execution(error.to_string()),
         }
     }
+}
+
+/// Why the OS refused a [`HawDBError::StoragePermissionDenied`] operation.
+/// Both share the code `storage_permission_denied`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StoragePermissionReason {
+    /// `EACCES`/`EPERM`: the process lacks permission; fix ownership or mode.
+    PermissionDenied,
+    /// `EROFS`: the filesystem is mounted read-only. This includes a kernel
+    /// remount after disk errors, so check the disk rather than permissions.
+    ReadOnlyFilesystem,
+}
+
+impl StoragePermissionReason {
+    /// A stable `snake_case` name, as reported by the bindings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "permission_denied",
+            Self::ReadOnlyFilesystem => "read_only_filesystem",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "permission denied",
+            Self::ReadOnlyFilesystem => "refused by a read-only filesystem",
+        }
+    }
+
+    fn of(kind: std::io::ErrorKind) -> Option<Self> {
+        match kind {
+            std::io::ErrorKind::PermissionDenied => Some(Self::PermissionDenied),
+            std::io::ErrorKind::ReadOnlyFilesystem => Some(Self::ReadOnlyFilesystem),
+            _ => None,
+        }
+    }
+}
+
+/// Which bounded relational live overlay refused a commit (#2057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LiveOverlayKind {
+    /// The canonical relational row overlay.
+    Row,
+    /// The relational index overlay.
+    Index,
+}
+
+impl LiveOverlayKind {
+    /// A stable `snake_case` name, as reported by the bindings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::Index => "index",
+        }
+    }
+}
+
+/// A commit the bounded relational live overlay could not hold, carried by
+/// [`HawDBError::LiveOverlayLimitExceeded`] (#2057).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveOverlayLimitError {
+    /// The overlay that refused the commit.
+    pub overlay: LiveOverlayKind,
+    /// `true`: no drain can make room because the commit alone exceeds the
+    /// limits; split it. `false`: the overlay already holds `retained_*`; a
+    /// checkpoint that drains it makes room, then the same commit may
+    /// succeed.
+    pub single_commit: bool,
+    /// Entries the commit adds; `None` when unknown. A lower bound when
+    /// `commit_is_lower_bound`.
+    pub commit_entries: Option<usize>,
+    /// Encoded bytes the commit adds, with the same caveats as
+    /// `commit_entries`.
+    pub commit_bytes: Option<usize>,
+    /// Entries the overlay already holds (retained refusals only).
+    pub retained_entries: Option<usize>,
+    /// Encoded bytes the overlay already holds (retained refusals only).
+    pub retained_bytes: Option<usize>,
+    /// The entry limit that refused the commit.
+    pub max_entries: usize,
+    /// The encoded-byte limit that refused the commit.
+    pub max_bytes: usize,
+    /// `commit_*` are lower bounds: the refusal was raised while the commit
+    /// was still being captured (the WAL delta capture limit), so the commit
+    /// is at least that large.
+    pub commit_is_lower_bound: bool,
+}
+
+impl LiveOverlayLimitError {
+    /// A commit that exceeds the limits on its own, even into an empty
+    /// overlay.
+    pub const fn single_commit(
+        overlay: LiveOverlayKind,
+        commit_entries: Option<usize>,
+        commit_bytes: Option<usize>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            overlay,
+            single_commit: true,
+            commit_entries,
+            commit_bytes,
+            retained_entries: None,
+            retained_bytes: None,
+            max_entries,
+            max_bytes,
+            commit_is_lower_bound: false,
+        }
+    }
+
+    /// A commit that fits an empty overlay but not beside what it retains.
+    pub const fn retained(
+        overlay: LiveOverlayKind,
+        commit_entries: usize,
+        commit_bytes: usize,
+        retained_entries: usize,
+        retained_bytes: usize,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            overlay,
+            single_commit: false,
+            commit_entries: Some(commit_entries),
+            commit_bytes: Some(commit_bytes),
+            retained_entries: Some(retained_entries),
+            retained_bytes: Some(retained_bytes),
+            max_entries,
+            max_bytes,
+            commit_is_lower_bound: false,
+        }
+    }
+
+    /// Marks `commit_*` as lower bounds (see `commit_is_lower_bound`).
+    pub const fn with_commit_lower_bound(mut self) -> Self {
+        self.commit_is_lower_bound = true;
+        self
+    }
+}
+
+/// Describes the refusal; [`HawDBError::LiveOverlayLimitExceeded`] keeps its
+/// own message. As an error source anywhere in a cause chain it makes
+/// [`HawDBError::from_storage_error`] report that variant.
+impl Display for LiveOverlayLimitError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "live {} overlay limit {}/{} refused a commit",
+            self.overlay.as_str(),
+            self.max_entries,
+            self.max_bytes
+        )?;
+        if self.single_commit {
+            f.write_str(" that exceeds it alone; split the commit")
+        } else {
+            f.write_str(" beside its retained entries; a checkpoint must drain it first")
+        }
+    }
+}
+
+impl std::error::Error for LiveOverlayLimitError {}
+
+fn find_live_overlay_limit(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<LiveOverlayLimitError> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(limit) = error.downcast_ref::<LiveOverlayLimitError>() {
+            return Some(limit.clone());
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// Whether the OS refused an operation for permission or a read-only mount.
+fn is_permission_refusal(kind: std::io::ErrorKind) -> bool {
+    StoragePermissionReason::of(kind).is_some()
+}
+
+/// The path a refused (permission or read-only mount) file-layer operation addressed,
+/// carried inside the `io::Error` so its kind survives (#2054).
+#[derive(Debug)]
+pub struct PermissionDeniedPath {
+    path: std::path::PathBuf,
+    source: std::io::Error,
+}
+
+impl Display for PermissionDeniedPath {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.source)
+    }
+}
+
+impl std::error::Error for PermissionDeniedPath {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Attach `path` to a permission or read-only-mount refusal, keeping its
+/// kind. Other errors, and errors that already carry a path, are returned
+/// unchanged.
+pub fn with_permission_denied_path(
+    error: std::io::Error,
+    path: &std::path::Path,
+) -> std::io::Error {
+    let kind = error.kind();
+    if !is_permission_refusal(kind)
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
+    {
+        return error;
+    }
+    std::io::Error::new(
+        kind,
+        PermissionDeniedPath {
+            path: path.to_path_buf(),
+            source: error,
+        },
+    )
+}
+
+/// The refusal's reason and, when the file layer attached one, its path, if
+/// the cause chain holds a permission or read-only-mount I/O refusal.
+fn find_permission_denied(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<(StoragePermissionReason, Option<std::path::PathBuf>)> {
+    let mut reason = None;
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<PermissionDeniedPath>()
+            && let Some(found) = StoragePermissionReason::of(error.source.kind())
+        {
+            return Some((found, Some(error.path.clone())));
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            if reason.is_none() {
+                reason = StoragePermissionReason::of(io.kind());
+            }
+            if let Some(inner) = io.get_ref()
+                && let Some(found) = find_permission_denied(inner)
+            {
+                return Some(found);
+            }
+        }
+        current = error.source();
+    }
+    reason.map(|reason| (reason, None))
 }
 
 fn find_publish_outcome_unknown(error: &(dyn std::error::Error + 'static)) -> Option<HawDBError> {
@@ -866,6 +1227,34 @@ fn find_runtime_io_wave_reservation(
 }
 
 /// The cancellation reason of a stopped runtime task in `error`'s cause chain.
+fn find_runtime_admission_refusal(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<RuntimeAdmissionRefusal> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<RuntimeAdmissionError>() {
+            return Some(error.refusal());
+        }
+        if let Some(refusal) = error.downcast_ref::<RuntimeAdmissionRefusal>() {
+            return Some(*refusal);
+        }
+        if let Some(HawDBError::RuntimeAdmissionRefused(refusal)) =
+            error.downcast_ref::<HawDBError>()
+        {
+            return Some(*refusal);
+        }
+        // io::Error hides its boxed cause from Error::source.
+        if let Some(error) = error.downcast_ref::<std::io::Error>()
+            && let Some(inner) = error.get_ref()
+            && let Some(refusal) = find_runtime_admission_refusal(inner)
+        {
+            return Some(refusal);
+        }
+        current = error.source();
+    }
+    None
+}
+
 fn find_runtime_task_stop(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<crate::RuntimeCancellationReason> {
@@ -994,6 +1383,795 @@ mod runtime_io_wave_tests {
                 crate::RuntimeCancellationReason::DeadlineExceeded,
             )),
             HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::DeadlineExceeded)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod runtime_admission_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapper(RuntimeAdmissionError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "publication refused: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    fn refusal(retryable: bool) -> RuntimeAdmissionError {
+        RuntimeAdmissionError {
+            code: RuntimeAdmissionCode::BackgroundTaskSaturated,
+            requested: 1,
+            available: 0,
+            retryable,
+        }
+    }
+
+    #[test]
+    fn admission_refusal_in_the_cause_chain_stays_typed() {
+        for retryable in [true, false] {
+            let expected = HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
+                code: "background_task_saturated",
+                requested: 1,
+                available: 0,
+                retryable,
+                waited: None,
+            });
+            for error in [
+                HawDBError::from(refusal(retryable)),
+                HawDBError::from_execution_error(refusal(retryable)),
+                HawDBError::from_execution_error(Wrapper(refusal(retryable))),
+                HawDBError::from_execution_error(std::io::Error::other(refusal(retryable))),
+                HawDBError::from_execution_error(std::io::Error::other(HawDBError::from(refusal(
+                    retryable,
+                )))),
+            ] {
+                assert_eq!(error, expected);
+                assert_eq!(error.code(), "runtime_admission_refused");
+                assert_eq!(error.is_retryable(), retryable);
+            }
+        }
+    }
+
+    #[test]
+    fn task_stop_still_wins_over_admission_text() {
+        assert!(matches!(
+            HawDBError::from_execution_error(crate::RuntimeCancellationReason::Cancelled),
+            HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled)
+        ));
+    }
+}
+
+impl HawDBError {
+    /// A stable, machine-readable code for this error, in `snake_case`.
+    ///
+    /// Codes are public API: hosts may branch on them and persist them, and
+    /// they do not change when a variant is renamed in Rust. They equal the
+    /// `kind` the C ABI (`hawdb-ffi`) has always reported for these errors.
+    /// A runtime admission refusal additionally carries its reason in
+    /// [`RuntimeAdmissionRefusal::code`].
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Parse(..) => "parse",
+            Self::Semantic(..) => "semantic",
+            Self::Storage(..) => "storage",
+            Self::StoragePermissionDenied { .. } => "storage_permission_denied",
+            Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
+            Self::CheckpointCaptureLimitExceeded { .. } => "checkpoint_capture_limit_exceeded",
+            Self::Constraint { .. } => "constraint",
+            Self::Schema { .. } => "schema",
+            Self::FileDescriptors(..) => "file_descriptors",
+            Self::StorageIntegrity(..) => "storage_integrity",
+            Self::WalRecoveryIo { .. } => "wal_recovery_io",
+            Self::UnsupportedStorageFormat(..) => "unsupported_storage_format",
+            Self::PublishOutcomeUnknown { .. } => "publish_outcome_unknown",
+            Self::ProjectionBusy => "projection_busy",
+            Self::SearchProjectionMismatch { .. } => "search_projection_mismatch",
+            Self::SearchProjectionRebuildRefused { .. } => "search_projection_rebuild_refused",
+            Self::SearchProjectionEpochAdvanceRefused { .. } => {
+                "search_projection_epoch_advance_refused"
+            }
+            Self::SearchProjectionPrefixBehindSource { .. } => {
+                "search_projection_prefix_behind_source"
+            }
+            Self::SearchProjectionBatchBudgetExceeded { .. } => {
+                "search_projection_batch_budget_exceeded"
+            }
+            Self::SearchProductionQualificationGraphEpochMismatch { .. } => {
+                "search_production_qualification_graph_epoch_mismatch"
+            }
+            Self::SearchProductionQualificationRefused { .. } => {
+                "search_production_qualification_refused"
+            }
+            Self::SearchProjectionOwnershipMismatch { .. } => {
+                "search_projection_ownership_mismatch"
+            }
+            Self::SearchProjectionOwnershipMarkerCorrupt { .. } => {
+                "search_projection_ownership_marker_corrupt"
+            }
+            Self::Execution(..) => "execution",
+            Self::ResourceBudgetExceeded(..) => "resource_budget_exceeded",
+            Self::ReadBudgetExceeded(..) => "read_budget_exceeded",
+            Self::WalRecordLimitExceeded(..) => "wal_record_limit_exceeded",
+            Self::RuntimeAdmissionRefused(..) => "runtime_admission_refused",
+            Self::RuntimeIoWaveReservationExceeded { .. } => "runtime_io_wave_reservation_exceeded",
+            Self::RuntimeTaskStopped(..) => "runtime_task_stopped",
+            Self::GraphExpansionCandidateLimitExceeded { .. } => {
+                "graph_expansion_candidate_limit_exceeded"
+            }
+            Self::GraphExpansionPayloadLimitExceeded { .. } => {
+                "graph_expansion_payload_limit_exceeded"
+            }
+            Self::TransactionConflict { .. } => "transaction_conflict",
+            Self::TransactionRetryRequired(..) => "transaction_retry_required",
+            Self::TransactionReadDependencyRefused { .. } => "transaction_read_dependency_refused",
+            Self::AppendSequenceExhausted { .. } => "append_sequence_exhausted",
+            Self::CapabilityUnavailable { .. } => "capability_unavailable",
+            Self::SchemaMigrationRequired { .. } => "system_schema_upgrade_required",
+            Self::ReadOnly { .. } => "read_only",
+            Self::BranchCommandUnsupported { .. } => "branch_command_unsupported",
+            Self::BranchBusy { .. } => "branch_busy",
+            Self::BranchEvidenceBudgetExceeded { .. } => "branch_evidence_budget_exceeded",
+            Self::BranchReclamationBlocked { .. } => "branch_reclamation_blocked",
+        }
+    }
+
+    /// Whether retrying the whole statement or transaction can succeed
+    /// without any change by the caller.
+    ///
+    /// True for:
+    /// - [`HawDBError::BranchBusy`]: a capacity or lease refusal (automatic
+    ///   checkpoint capacity, live-overlay headroom, branch or catalog
+    ///   leases, an apply already in progress). It is returned before the
+    ///   operation applied anything.
+    /// - [`HawDBError::ProjectionBusy`]: another operation runs on the same
+    ///   search consumer; returned before any side effect.
+    /// - [`HawDBError::RuntimeAdmissionRefused`] when the refusal itself is
+    ///   retryable (transient pressure; nothing ran).
+    /// - [`HawDBError::TransactionConflict`] and
+    ///   [`HawDBError::TransactionRetryRequired`]: retry the complete
+    ///   transaction, never only the failed statement.
+    ///
+    /// Retry with backoff. Everything else is not retryable as is.
+    ///
+    /// # Scope of the retry
+    /// - `BranchBusy`, `ProjectionBusy` and a retryable admission refusal:
+    ///   repeat the same call unchanged. Inside an explicit transaction the
+    ///   refused statement applied nothing, so the transaction may retry
+    ///   that statement.
+    /// - `TransactionConflict` and `TransactionRetryRequired`: roll back and
+    ///   rerun the **whole transaction** from its beginning, re-reading what
+    ///   it read. Retrying only the failed statement is wrong.
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::BranchBusy { .. }
+            | Self::ProjectionBusy
+            | Self::TransactionConflict { .. }
+            | Self::TransactionRetryRequired(_) => true,
+            Self::RuntimeAdmissionRefused(refusal) => refusal.retryable,
+            _ => false,
+        }
+    }
+}
+
+/// One sample of every [`HawDBError`] variant, for tests in this and other
+/// crates that must cover each error code (#2056). Not API.
+///
+/// `variant_ordinal` below matches every variant exhaustively, and the
+/// tests require these samples to cover each of its ordinals once, so a new
+/// variant cannot be added without a sample here.
+#[doc(hidden)]
+pub fn every_variant_sample() -> Vec<HawDBError> {
+    vec![
+        HawDBError::Parse("sample".into()),
+        HawDBError::Semantic("sample".into()),
+        HawDBError::Storage("sample".into()),
+        HawDBError::Constraint {
+            surface: RelationalErrorSurface::Storage,
+            message: "sample".into(),
+        },
+        HawDBError::Schema {
+            surface: RelationalErrorSurface::Execution,
+            message: "sample".into(),
+        },
+        HawDBError::FileDescriptors(FileDescriptorError::BudgetExceeded {
+            requested: 2,
+            available: 1,
+            limit: 8,
+        }),
+        HawDBError::StorageIntegrity("sample".into()),
+        HawDBError::WalRecoveryIo {
+            operation: "read",
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+            message: "sample".into(),
+        },
+        HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedVersion {
+            format: WAL_FILE_FORMAT,
+            found: 2,
+            supported: 1,
+        }),
+        HawDBError::PublishOutcomeUnknown {
+            destination: "/sample".into(),
+            message: "sample".into(),
+        },
+        HawDBError::StoragePermissionDenied {
+            reason: StoragePermissionReason::PermissionDenied,
+            path: Some("/sample".into()),
+            message: "sample".into(),
+        },
+        HawDBError::LiveOverlayLimitExceeded {
+            limit: Box::new(LiveOverlayLimitError::single_commit(
+                LiveOverlayKind::Row,
+                Some(3),
+                Some(30),
+                2,
+                20,
+            )),
+            message: "sample".into(),
+        },
+        HawDBError::CheckpointCaptureLimitExceeded {
+            limit: Box::new(CheckpointCaptureLimitError::exceeded(
+                CheckpointCaptureLimit::Entries,
+                3,
+                2,
+                "sample",
+            )),
+            message: "sample".into(),
+        },
+        HawDBError::ProjectionBusy,
+        HawDBError::SearchProjectionMismatch {
+            projection: Some("/sample".into()),
+            message: "sample".into(),
+        },
+        HawDBError::SearchProjectionRebuildRefused {
+            reason: SearchProjectionRebuildRefusal::TargetExists,
+            target: "/sample".into(),
+            message: "sample".into(),
+        },
+        HawDBError::SearchProjectionEpochAdvanceRefused {
+            reason: SearchProjectionEpochAdvanceRefusal::ProjectionChanged,
+            source_graph_commit_epoch: Some(1),
+            target_graph_commit_epoch: 2,
+            message: "sample".into(),
+        },
+        HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch: 1,
+            source_commit_epoch: 2,
+        },
+        HawDBError::SearchProjectionBatchBudgetExceeded {
+            budget: SearchProjectionBatchBudget::ChangeBatch,
+            commit_epoch: Some(1),
+            required_operations: 2,
+            limit: 1,
+        },
+        HawDBError::SearchProductionQualificationGraphEpochMismatch {
+            expected_canonical_graph_commit_epoch: 1,
+            opened_graph_commit_epoch: 2,
+        },
+        HawDBError::SearchProductionQualificationRefused {
+            blocker_codes: vec!["sample".into()],
+        },
+        HawDBError::SearchProjectionOwnershipMismatch {
+            projection: "/sample".into(),
+            recorded: vec!["node".into()],
+            requested: vec!["edge".into()],
+        },
+        HawDBError::SearchProjectionOwnershipMarkerCorrupt {
+            projection: "/sample".into(),
+            marker: "sample".into(),
+            message: "sample".into(),
+        },
+        HawDBError::Execution("sample".into()),
+        HawDBError::from(ResourceBudgetError {
+            resource: ResourceBudgetKind::MemoryBytes,
+            scope: ResourceBudgetScope::Query,
+            owner: "sample".into(),
+            memory_class: None,
+            requested: 2,
+            used: 1,
+            budget: 2,
+            budget_option: "sample",
+            message: "sample".into(),
+        }),
+        HawDBError::read_budget_exceeded(ReadBudgetResource::Rows, 1, "sample"),
+        HawDBError::WalRecordLimitExceeded(Box::new(WalRecordLimitError {
+            limit: WalRecordLimit::RecordBytes,
+            requested: 2,
+            maximum: 1,
+        })),
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
+            code: "memory_tight",
+            requested: 2,
+            available: 1,
+            retryable: true,
+            waited: None,
+        }),
+        HawDBError::RuntimeIoWaveReservationExceeded {
+            requested_slots: 2,
+            reserved_slots: 1,
+        },
+        HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled),
+        HawDBError::GraphExpansionCandidateLimitExceeded {
+            requested: 2,
+            limit: 1,
+        },
+        HawDBError::GraphExpansionPayloadLimitExceeded {
+            requested: 2,
+            limit: 1,
+        },
+        HawDBError::TransactionConflict {
+            read_epoch: 1,
+            committed_epoch: 2,
+            key: "sample".into(),
+        },
+        HawDBError::TransactionRetryRequired(Box::new(TransactionRetryError {
+            transaction_id: 1,
+            reason: TransactionRetryReason::Deadlock {
+                wait_cycle: vec![1, 2],
+            },
+            already_aborted: false,
+        })),
+        HawDBError::TransactionReadDependencyRefused {
+            reason: "sample".into(),
+        },
+        HawDBError::AppendSequenceExhausted {
+            table: "sample".into(),
+            watermark: 1,
+            requested: 2,
+        },
+        HawDBError::CapabilityUnavailable {
+            capability: RuntimeCapability::VectorSearch,
+        },
+        HawDBError::SchemaMigrationRequired {
+            owner: "sample".into(),
+            installed_version: 1,
+            expected_version: 2,
+        },
+        HawDBError::ReadOnly { operation: "write" },
+        HawDBError::BranchCommandUnsupported {
+            command: "sample",
+            context: "sample",
+        },
+        HawDBError::BranchBusy { resource: "sample" },
+        HawDBError::BranchEvidenceBudgetExceeded {
+            resource: "sample",
+            requested: 2,
+            limit: 1,
+        },
+        HawDBError::BranchReclamationBlocked {
+            branch_id: crate::Uuid::nil(),
+            catalog_revision: 1,
+            metadata_revision: 2,
+            cause: Box::new(HawDBError::Storage("sample".into())),
+        },
+    ]
+}
+
+impl HawDBError {
+    /// Every stable [`HawDBError::code`], one per variant, in variant order.
+    ///
+    /// Hosts can check that they classify each code explicitly, so a variant
+    /// added by a newer HawDB fails their test instead of falling into a
+    /// fallback arm. Built from the same per-variant samples the exhaustive
+    /// `variant_ordinal` match guards, so it cannot omit a variant (#2056).
+    pub fn all_codes() -> &'static [&'static str] {
+        static CODES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+        CODES.get_or_init(|| {
+            let mut samples = every_variant_sample();
+            samples.sort_by_key(variant_ordinal);
+            assert_eq!(samples.len(), VARIANT_COUNT, "one sample per variant");
+            samples.iter().map(HawDBError::code).collect()
+        })
+    }
+}
+
+/// The number of `HawDBError` variants; see `variant_ordinal`.
+const VARIANT_COUNT: usize = 43;
+
+/// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
+/// does not relax exhaustiveness inside this crate, so this match has no
+/// wildcard arm and adding a variant fails to compile until it gets an
+/// ordinal here, a raised `VARIANT_COUNT` and a sample in
+/// `every_variant_sample` (#2056).
+/// Compiled outside tests too, so `cargo check` alone catches a missing arm.
+fn variant_ordinal(error: &HawDBError) -> usize {
+    match error {
+        HawDBError::Parse(..) => 0,
+        HawDBError::Semantic(..) => 1,
+        HawDBError::Storage(..) => 2,
+        HawDBError::Constraint { .. } => 3,
+        HawDBError::Schema { .. } => 4,
+        HawDBError::FileDescriptors(..) => 5,
+        HawDBError::StorageIntegrity(..) => 6,
+        HawDBError::WalRecoveryIo { .. } => 7,
+        HawDBError::UnsupportedStorageFormat(..) => 8,
+        HawDBError::PublishOutcomeUnknown { .. } => 9,
+        HawDBError::StoragePermissionDenied { .. } => 10,
+        HawDBError::ProjectionBusy => 11,
+        HawDBError::SearchProjectionMismatch { .. } => 12,
+        HawDBError::SearchProjectionRebuildRefused { .. } => 13,
+        HawDBError::SearchProjectionEpochAdvanceRefused { .. } => 14,
+        HawDBError::SearchProjectionPrefixBehindSource { .. } => 15,
+        HawDBError::SearchProjectionBatchBudgetExceeded { .. } => 16,
+        HawDBError::SearchProductionQualificationGraphEpochMismatch { .. } => 17,
+        HawDBError::SearchProductionQualificationRefused { .. } => 18,
+        HawDBError::SearchProjectionOwnershipMismatch { .. } => 19,
+        HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => 20,
+        HawDBError::Execution(..) => 21,
+        HawDBError::ResourceBudgetExceeded(..) => 22,
+        HawDBError::ReadBudgetExceeded(..) => 23,
+        HawDBError::WalRecordLimitExceeded(..) => 24,
+        HawDBError::RuntimeAdmissionRefused(..) => 25,
+        HawDBError::RuntimeIoWaveReservationExceeded { .. } => 26,
+        HawDBError::RuntimeTaskStopped(..) => 27,
+        HawDBError::GraphExpansionCandidateLimitExceeded { .. } => 28,
+        HawDBError::GraphExpansionPayloadLimitExceeded { .. } => 29,
+        HawDBError::TransactionConflict { .. } => 30,
+        HawDBError::TransactionRetryRequired(..) => 31,
+        HawDBError::TransactionReadDependencyRefused { .. } => 32,
+        HawDBError::AppendSequenceExhausted { .. } => 33,
+        HawDBError::CapabilityUnavailable { .. } => 34,
+        HawDBError::SchemaMigrationRequired { .. } => 35,
+        HawDBError::ReadOnly { .. } => 36,
+        HawDBError::BranchCommandUnsupported { .. } => 37,
+        HawDBError::BranchBusy { .. } => 38,
+        HawDBError::BranchEvidenceBudgetExceeded { .. } => 39,
+        HawDBError::BranchReclamationBlocked { .. } => 40,
+        HawDBError::LiveOverlayLimitExceeded { .. } => 41,
+        HawDBError::CheckpointCaptureLimitExceeded { .. } => 42,
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    fn admission(retryable: bool) -> HawDBError {
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
+            code: "memory_tight",
+            requested: 2,
+            available: 1,
+            retryable,
+            waited: None,
+        })
+    }
+
+    /// Codes are public API: this table may only grow.
+    #[test]
+    fn codes_are_stable() {
+        let cases = [
+            (
+                HawDBError::BranchBusy {
+                    resource: "automatic checkpoint capacity",
+                },
+                "branch_busy",
+                true,
+            ),
+            (HawDBError::ProjectionBusy, "projection_busy", true),
+            (admission(true), "runtime_admission_refused", true),
+            (admission(false), "runtime_admission_refused", false),
+            (
+                HawDBError::TransactionConflict {
+                    read_epoch: 1,
+                    committed_epoch: 2,
+                    key: "k".into(),
+                },
+                "transaction_conflict",
+                true,
+            ),
+            (
+                HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled),
+                "runtime_task_stopped",
+                false,
+            ),
+            (
+                HawDBError::ReadOnly { operation: "write" },
+                "read_only",
+                false,
+            ),
+            (
+                HawDBError::SchemaMigrationRequired {
+                    owner: "app".into(),
+                    installed_version: 1,
+                    expected_version: 2,
+                },
+                "system_schema_upgrade_required",
+                false,
+            ),
+            (HawDBError::Execution("x".into()), "execution", false),
+            (
+                HawDBError::StorageIntegrity("x".into()),
+                "storage_integrity",
+                false,
+            ),
+            (
+                HawDBError::StoragePermissionDenied {
+                    reason: StoragePermissionReason::PermissionDenied,
+                    path: Some("/x".into()),
+                    message: "x".into(),
+                },
+                "storage_permission_denied",
+                false,
+            ),
+            (
+                HawDBError::LiveOverlayLimitExceeded {
+                    limit: Box::new(LiveOverlayLimitError::retained(
+                        LiveOverlayKind::Index,
+                        1,
+                        10,
+                        2,
+                        20,
+                        2,
+                        20,
+                    )),
+                    message: "x".into(),
+                },
+                "live_overlay_limit_exceeded",
+                false,
+            ),
+            (
+                HawDBError::CheckpointCaptureLimitExceeded {
+                    limit: Box::new(CheckpointCaptureLimitError::other("x")),
+                    message: "x".into(),
+                },
+                "checkpoint_capture_limit_exceeded",
+                false,
+            ),
+        ];
+        for (error, code, retryable) in cases {
+            assert_eq!(error.code(), code, "{error:?}");
+            assert_eq!(error.is_retryable(), retryable, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_variant_has_exactly_one_sample() {
+        let mut seen = [0usize; VARIANT_COUNT];
+        for error in every_variant_sample() {
+            let ordinal = variant_ordinal(&error);
+            assert!(ordinal < VARIANT_COUNT, "{error:?}");
+            seen[ordinal] += 1;
+        }
+        for (ordinal, count) in seen.iter().enumerate() {
+            assert_eq!(*count, 1, "variant ordinal {ordinal} has {count} samples");
+        }
+    }
+
+    #[test]
+    fn all_codes_lists_every_variant_code_once_in_variant_order() {
+        let codes = HawDBError::all_codes();
+        assert_eq!(codes.len(), VARIANT_COUNT);
+        for error in every_variant_sample() {
+            assert_eq!(codes[variant_ordinal(&error)], error.code(), "{error:?}");
+        }
+        assert!(codes.contains(&"storage_permission_denied"));
+    }
+
+    /// Every variant has its own non-empty `snake_case` code.
+    #[test]
+    fn every_variant_has_a_distinct_snake_case_code() {
+        let mut codes = std::collections::BTreeMap::new();
+        for error in every_variant_sample() {
+            let code = error.code();
+            assert!(!code.is_empty(), "{error:?}");
+            assert!(
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && !code.starts_with('_')
+                    && !code.ends_with('_')
+                    && !code.contains("__"),
+                "{code} is not snake_case: {error:?}"
+            );
+            if let Some(previous) = codes.insert(code, variant_ordinal(&error)) {
+                panic!(
+                    "{code} shared by variant ordinals {previous} and {}",
+                    variant_ordinal(&error)
+                );
+            }
+        }
+        assert_eq!(codes.len(), VARIANT_COUNT);
+    }
+}
+
+#[cfg(test)]
+mod live_overlay_limit_tests {
+    use super::*;
+
+    fn limit() -> LiveOverlayLimitError {
+        LiveOverlayLimitError::single_commit(LiveOverlayKind::Index, None, None, 1, 8)
+    }
+
+    /// Hosts that still parse the text see exactly the untyped refusal.
+    #[test]
+    fn displays_exactly_as_the_storage_error_it_replaces() {
+        let message = "authoritative relational index could not stage commit 7: full";
+        let typed = HawDBError::LiveOverlayLimitExceeded {
+            limit: Box::new(limit()),
+            message: message.into(),
+        };
+        assert_eq!(
+            typed.to_string(),
+            HawDBError::Storage(message.into()).to_string()
+        );
+        assert_eq!(typed.to_string(), format!("storage error: {message}"));
+        assert!(!typed.is_retryable());
+        assert_eq!(LiveOverlayKind::Row.as_str(), "row");
+        assert_eq!(LiveOverlayKind::Index.as_str(), "index");
+    }
+
+    #[derive(Debug)]
+    struct Wrapper(LiveOverlayLimitError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str("relational admission failed: capture unavailable")
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// A limit anywhere in the cause chain is typed, with the message the
+    /// untyped conversion would have produced, context included.
+    #[test]
+    fn a_limit_in_the_cause_chain_is_typed_with_the_untyped_message() {
+        let error = HawDBError::from_storage_error(Wrapper(limit()));
+        assert_eq!(
+            error,
+            HawDBError::LiveOverlayLimitExceeded {
+                limit: Box::new(limit()),
+                message: "relational admission failed: capture unavailable".into(),
+            }
+        );
+        let error = HawDBError::from_storage_error_with_context(Wrapper(limit()), "commit 3");
+        assert_eq!(
+            error.to_string(),
+            "storage error: commit 3: relational admission failed: capture unavailable"
+        );
+        assert!(matches!(error, HawDBError::LiveOverlayLimitExceeded { .. }));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_capture_limit_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapper(CheckpointCaptureLimitError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// Hosts that still match the text see exactly the untyped refusal
+    /// (#2065), with any context, and the refusal is not a storage failure.
+    #[test]
+    fn a_capture_limit_is_typed_and_displays_as_the_storage_error_it_replaces() {
+        let limit = CheckpointCaptureLimitError::exceeded(
+            CheckpointCaptureLimit::Bytes,
+            67_111_250,
+            67_108_864,
+            "checkpoint capture uses 67111250 encoded bytes/5437384 conservative peak \
+             bytes, exceeding limit 67108864",
+        );
+        let untyped = format!("storage error: {limit}");
+        let error = HawDBError::from_storage_error(Wrapper(limit.clone()));
+        assert_eq!(
+            error,
+            HawDBError::CheckpointCaptureLimitExceeded {
+                limit: Box::new(limit.clone()),
+                message: limit.to_string(),
+            }
+        );
+        assert_eq!(error.to_string(), untyped);
+        assert!(error.to_string().starts_with(
+            "storage error: relational row checkpoint admission failed: checkpoint capture uses"
+        ));
+        assert_eq!(error.code(), "checkpoint_capture_limit_exceeded");
+        assert!(!error.is_retryable());
+        let error = HawDBError::from_storage_error_with_context(Wrapper(limit), "commit 3");
+        assert!(matches!(
+            &error,
+            HawDBError::CheckpointCaptureLimitExceeded { limit, .. }
+                if limit.limit == CheckpointCaptureLimit::Bytes
+                    && limit.requested == Some(67_111_250)
+                    && limit.maximum == Some(67_108_864)
+        ));
+        assert!(error
+            .to_string()
+            .starts_with("storage error: commit 3: relational row checkpoint admission failed: "));
+        let other = CheckpointCaptureLimitError::other("accounting overflow");
+        assert_eq!((other.requested, other.maximum), (None, None));
+        assert_eq!(
+            [
+                CheckpointCaptureLimit::Entries,
+                CheckpointCaptureLimit::Bytes,
+                other.limit
+            ]
+            .map(CheckpointCaptureLimit::as_str),
+            ["entries", "bytes", "other"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod permission_denied_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_refusal_with_a_path_keeps_its_kind_and_reports_the_path() {
+        for (kind, reason) in [
+            (
+                ErrorKind::PermissionDenied,
+                StoragePermissionReason::PermissionDenied,
+            ),
+            (
+                ErrorKind::ReadOnlyFilesystem,
+                StoragePermissionReason::ReadOnlyFilesystem,
+            ),
+        ] {
+            let labelled =
+                with_permission_denied_path(Error::from(kind), Path::new("/data/search"));
+            assert_eq!(labelled.kind(), kind);
+            // Labelling twice keeps the first, innermost path.
+            let relabelled = with_permission_denied_path(labelled, Path::new("/other"));
+            let error = HawDBError::from(relabelled);
+            assert!(
+                matches!(&error, HawDBError::StoragePermissionDenied { reason: found, path: Some(path), .. }
+                    if *found == reason && path == &PathBuf::from("/data/search")),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("/data/search"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_bare_refusal_is_typed_without_a_path() {
+        let error = HawDBError::from(Error::from(ErrorKind::PermissionDenied));
+        assert!(
+            matches!(
+                &error,
+                HawDBError::StoragePermissionDenied { path: None, .. }
+            ),
+            "{error:?}"
+        );
+        // Wrapped in another error's cause chain, it is still found.
+        let wrapped = Error::other(Error::from(ErrorKind::PermissionDenied));
+        assert!(matches!(
+            HawDBError::from(wrapped),
+            HawDBError::StoragePermissionDenied { path: None, .. }
+        ));
+    }
+
+    #[test]
+    fn other_io_errors_stay_storage_and_are_not_labelled() {
+        let not_found =
+            with_permission_denied_path(Error::from(ErrorKind::NotFound), Path::new("/x"));
+        assert!(not_found.get_ref().is_none());
+        assert!(matches!(
+            HawDBError::from(not_found),
+            HawDBError::Storage(_)
         ));
     }
 }

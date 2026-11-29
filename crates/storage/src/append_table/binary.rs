@@ -219,7 +219,9 @@ pub(super) fn map_relational(error: RelationalError) -> AppendTableError {
         RelationalError::UnsupportedFormat(error) => AppendTableError::UnsupportedFormat(error),
         RelationalError::FileDescriptors(error) => AppendTableError::FileDescriptors(error),
         RelationalError::Stopped(reason) => AppendTableError::Stopped(reason),
-        RelationalError::Admission(message) => AppendTableError::Admission(message),
+        RelationalError::Admission(message) | RelationalError::LiveOverlayLimit { message, .. } => {
+            AppendTableError::Admission(message)
+        }
         RelationalError::Schema(message) => AppendTableError::Schema(message),
         RelationalError::Constraint(message) => AppendTableError::Constraint(message),
         RelationalError::Durability(message) => AppendTableError::Durability(message),

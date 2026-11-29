@@ -45,3 +45,86 @@ impl Display for RuntimeAdmissionRefusal {
 }
 
 impl std::error::Error for RuntimeAdmissionRefusal {}
+
+/// The runtime governor's stable reason for refusing an admission.
+///
+/// Defined here, beside [`RuntimeAdmissionRefusal`], so that
+/// `HawDBError::from_execution_error` can recognise a governor refusal in any
+/// error's cause chain; `hawdb_qos` re-exports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeAdmissionCode {
+    QueuedAhead,
+    ForegroundTaskSaturated,
+    BackgroundTaskSaturated,
+    BlockingTaskSaturated,
+    CpuSaturated,
+    MemorySaturated,
+    IoSaturated,
+    ResultBudgetExceeded,
+    MemoryPressure,
+}
+
+impl RuntimeAdmissionCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueuedAhead => "queued_ahead",
+            Self::ForegroundTaskSaturated => "foreground_task_saturated",
+            Self::BackgroundTaskSaturated => "background_task_saturated",
+            Self::BlockingTaskSaturated => "blocking_task_saturated",
+            Self::CpuSaturated => "cpu_saturated",
+            Self::MemorySaturated => "memory_saturated",
+            Self::IoSaturated => "io_saturated",
+            Self::ResultBudgetExceeded => "result_budget_exceeded",
+            Self::MemoryPressure => "memory_pressure",
+        }
+    }
+}
+
+/// A refusal from the runtime governor (`hawdb_qos::RuntimeGovernor`),
+/// re-exported by `hawdb_qos`. It converts to the typed
+/// `HawDBError::RuntimeAdmissionRefused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeAdmissionError {
+    pub code: RuntimeAdmissionCode,
+    pub requested: u64,
+    pub available: u64,
+    pub retryable: bool,
+}
+
+impl RuntimeAdmissionError {
+    pub const fn is_retryable(self) -> bool {
+        self.retryable
+    }
+
+    /// The caller-facing refusal, with no admission queue time.
+    pub const fn refusal(self) -> RuntimeAdmissionRefusal {
+        RuntimeAdmissionRefusal {
+            code: self.code.as_str(),
+            requested: self.requested,
+            available: self.available,
+            retryable: self.retryable,
+            waited: None,
+        }
+    }
+}
+
+impl Display for RuntimeAdmissionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "runtime admission {}: requested {}, available {}",
+            self.code.as_str(),
+            self.requested,
+            self.available
+        )
+    }
+}
+
+impl std::error::Error for RuntimeAdmissionError {}
+
+/// Admission refusals reach `HawDBError` callers typed, never as a string.
+impl From<RuntimeAdmissionError> for super::HawDBError {
+    fn from(error: RuntimeAdmissionError) -> Self {
+        Self::RuntimeAdmissionRefused(error.refusal())
+    }
+}

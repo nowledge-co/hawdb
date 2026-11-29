@@ -17,7 +17,20 @@ The protocol follows the useful local subset of TiDB bootstrap upgrades:
 
 1. Each owner has an append-only migration list, contiguous from version 1.
 2. A migration identity includes owner, version, name, and the ordered SQL
-   statement bytes. HawDB persists its SHA-256 checksum.
+   statement bytes. HawDB persists its SHA-256 checksum. A migration may also
+   carry Cypher graph schema DDL (`SchemaMigration::with_cypher`): index
+   and constraint creation only, applied after the migration's SQL in the same
+   transaction. A non-empty Cypher section is hashed after a
+   `hawdb-system-schema-cypher-v1` tag, so SQL-only checksums are unchanged
+   and a Cypher statement never hashes like SQL of the same text. Any other
+   Cypher (data writes, reads, transaction control, `CHECKPOINT`) is refused
+   before any write. Creating an index that already exists with the same
+   label, property and kind is a no-op and the migration is still recorded; an
+   index of another kind is a separate index. On an out-of-core handle the
+   apply checkpoints after the commit when a registry index is not yet served
+   by the persistent projection (#2019), so the host's first write seeks it. A
+   failed checkpoint is returned as an error after the migration is recorded;
+   the next apply retries it.
 3. Existing migration identities and checksums are verified before any write.
 4. All pending DDL and migration records for one owner are staged in one mixed
    graph/relational transaction and published by one WAL commit.
@@ -26,13 +39,13 @@ The protocol follows the useful local subset of TiDB bootstrap upgrades:
 6. A database newer than the running binary, a changed applied migration, a
    non-contiguous registry, or a drifted registry table fails closed.
 7. Read-only open succeeds only when no registered migration is pending.
-   Otherwise it returns `HawDBError::SystemSchemaUpgradeRequired` with the
+   Otherwise it returns `HawDBError::SchemaMigrationRequired` with the
    owner and its installed and expected versions, and does not poison a
    handle. C ABI kind and Python `kind`: `system_schema_upgrade_required`.
 8. Durable `Database::open` applies the engine-owned registry before returning.
    An embedding host registers its application-owned registries in open
    options, and those upgrades also finish before the handle becomes visible.
-10. `Database::apply_system_schema_registries` verifies several owners'
+10. `Database::apply_schema_migration_registries` verifies several owners'
     registries before any write, then stages every owner's pending suffix in
     one transaction and one WAL commit. Either every owner reaches its current
     version or none advances. Embedded open applies its registered owners
@@ -90,9 +103,9 @@ exclusive database open, so a second bootstrap election would add no safety.
 ## Application Registration
 
 Application schema definitions remain in the owning adapter. HawDB provides
-`SystemSchemaRegistry`, `SystemSchemaMigration`, and
-`Database::apply_system_schema_registry` (one owner) and
-`Database::apply_system_schema_registries` (several owners, one commit); it does
+`SchemaMigrationRegistry`, `SchemaMigration`, and
+`Database::apply_schema_migration_registry` (one owner) and
+`Database::apply_schema_migration_registries` (several owners, one commit); it does
 not compile Nowledge table definitions into the default database facade.
 `EmbeddedStoreOpenOptions` accepts one registry per owner so an embedded runtime
 applies them together before becoming available to the host.
@@ -101,7 +114,7 @@ Route-specific behavior remains parameterized SQL. Schema registration is a
 typed API because it coordinates ordered DDL, checksum validation, WAL commit,
 and open failure; it is not a typed replacement for business queries.
 
-`Database::system_schema_status` reports `owner`, `installed_version`,
+`Database::schema_migration_status` reports `owner`, `installed_version`,
 `expected_version` and `pending` for the engine and every given registry,
 without writing, on read-only and writable handles. Validation is the same as
 for an upgrade, so a drifted or future schema is an error, not a status.
@@ -141,6 +154,9 @@ Focused HawDB tests must prove:
 - restart idempotency without an extra commit;
 - checksum and future-version rejection;
 - failed DDL does not publish a migration version;
+- a Cypher graph index migration backfills existing nodes, applies once and is
+  used by reads and writes; a failing Cypher statement publishes no owner;
+  non-DDL Cypher is refused; SQL-only checksums match a golden value;
 - read-only open rejects pending upgrades;
 - ordinary SQL and application migrations cannot modify the engine registry;
 - logical dump import restores application records, installed and pending,

@@ -57,6 +57,31 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   a relational constraint violation, such as a duplicate primary key or a
   NULL in a NOT NULL column, is `constraint`, and a value that does not fit
   the relational schema, such as one of the wrong type, is `schema`;
+  an engine runtime admission refusal is `runtime_admission_refused` and
+  carries the refused resource's reason code as `"reason"`;
+  an OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
+  `EROFS`), including a writable open whose graph root or search projection
+  directory is not writable, is `storage_permission_denied` (not retryable
+  as-is; it carries `"reason"`, `permission_denied` or `read_only_filesystem`,
+  and `"path"` when the refused file or directory is known);
+  a commit the bounded relational live overlay (row or index) cannot hold is
+  `live_overlay_limit_exceeded`, refused before WAL append with nothing
+  written (not retryable as-is; the message is unchanged from the `storage`
+  error it used to be). It carries a `"live_overlay_limit"` object:
+  `overlay` (`row` or `index`), `single_commit` (`true`: the commit alone
+  exceeds the limits, so split it; `false`: the overlay's retained entries
+  left no room, so a checkpoint that drains it makes room for the same
+  commit), `commit_entries`/`commit_bytes` (what the commit adds; `null`
+  when unknown), `commit_is_lower_bound` (`true` when capture stopped at the
+  limit, so the commit is at least that large),
+  `retained_entries`/`retained_bytes` (what the overlay holds; `null` for a
+  single commit) and `max_entries`/`max_bytes`. Refusals the engine can drain
+  itself come back as retryable `branch_busy` instead;
+  a checkpoint whose relational row change capture its bounded envelope
+  refused is `checkpoint_capture_limit_exceeded`: nothing was published, the
+  previous checkpoint and the WAL stay authoritative, and it is not storage
+  damage (not retryable as-is; the message is unchanged from the `storage`
+  error it used to be);
   a resident search snapshot that disagrees with its published projection is
   `search_projection_mismatch` (not retryable: rebuild the search projection
   from the graph, see
@@ -120,7 +145,19 @@ Parameters and results are JSON so hosts never see HawDB's `Value` type.
 - Cypher `hawdb_query`: `params_json` is a JSON object of `$name` values.
 - SQL `hawdb_query_sql`: `params_json` is a JSON array of positional `$1`
   values.
-- Results: `{"columns": [<name>, ...], "rows": [[<value>, ...], ...]}`.
+- Results: `{"columns": [<name>, ...], "rows": [[<value>, ...], ...],
+  "counters": {...}}`. `"counters"` reports the write operations the
+  statement executed, with every key always present as a non-negative
+  integer: `nodes_created`, `nodes_deleted`, `relationships_created`,
+  `relationships_deleted`, `properties_set`, `labels_added`,
+  `labels_removed`, `indexes_added`, `indexes_removed`, `constraints_added`,
+  `constraints_removed`. They count writes executed, not data changed
+  (`SET n.p = v` counts 1 even when `n.p` already equals `v`); a read, a
+  pattern that matches nothing, every SQL statement and a transaction commit
+  report all zeros, but `properties_set == 0` does not imply that nothing
+  matched. `labels_removed`, `indexes_removed` and `constraints_removed` stay
+  0 until the Cypher dialect parses `REMOVE` and `DROP`. Hosts must ignore
+  envelope keys they do not know; later releases may add more.
 
 | HawDB `Value` | JSON |
 |---|---|

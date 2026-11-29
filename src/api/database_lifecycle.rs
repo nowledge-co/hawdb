@@ -508,7 +508,12 @@ impl Database {
     }
 
     pub fn storage_residency_report(&self) -> Result<crate::store::StorageResidencyReport> {
-        Ok(self.runtime.get()?.store.storage_residency_report())
+        let runtime = self.runtime.get()?;
+        let mut report = runtime.store.storage_residency_report();
+        report.unserved_graph_property_indexes = runtime
+            .store
+            .graph_indexes_not_served_by_persistent_projection(&runtime.catalog);
+        Ok(report)
     }
 
     pub(crate) fn bind_embedded_runtime(&mut self, binding: &EmbeddedRuntimeBinding) {
@@ -584,6 +589,14 @@ impl Database {
             .store
             .relational_index_recovery_report()
             .cloned())
+    }
+
+    /// Occupancy and limits of the in-memory write overlays a commit is
+    /// admitted into (relational row and index overlays, out-of-core graph
+    /// delta, WAL). Hosts that page large writes size pages and schedule
+    /// checkpoints from it instead of hardcoding the defaults.
+    pub fn live_overlay_report(&self) -> Result<crate::store::LiveOverlayReport> {
+        Ok(self.runtime.get()?.store.live_overlay_report())
     }
 
     pub fn storage_pressure_snapshot(&self) -> Result<StoragePressureSnapshot> {

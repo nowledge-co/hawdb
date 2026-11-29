@@ -15,16 +15,7 @@
 
 set -euo pipefail
 
-test_output="$(mktemp)"
-trap 'rm -f "$test_output"' EXIT
-
 # Cargo succeeds for empty filters and fully ignored suites. A required stage
-# must execute a passing test as well as preserve Cargo's failure status.
-cargo test "$@" 2>&1 | tee "$test_output"
-if ! awk '
-  /^test result: ok\. [1-9][0-9]* passed;/ { found = 1 }
-  END { exit !found }
-' "$test_output"; then
-  echo "required Cargo test selection executed no passing tests" >&2
-  exit 1
-fi
+# must execute a passing test as well as preserve Cargo's failure status, and
+# every libtest block must be complete (scripts/check-rust-test-summaries.py).
+exec bash "$(dirname "${BASH_SOURCE[0]}")/cargo-test-checked.sh" --require-passed "$@"
