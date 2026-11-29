@@ -163,6 +163,23 @@ pub struct QuerySchedulingSnapshot {
 
 struct QueuedWork<T>(Arc<Mutex<Option<T>>>);
 
+struct ScheduledCompletion<T, E> {
+    permit: Option<hawdb_qos::RuntimePermit>,
+    sender: Option<oneshot::Sender<Result<T, TokioTaskError<E>>>>,
+    result: Option<Result<T, TokioTaskError<E>>>,
+}
+
+impl<T, E> Drop for ScheduledCompletion<T, E> {
+    fn drop(&mut self) {
+        // The scheduler publishes its feedback before dropping its output.
+        // Release admission only after that publication is visible.
+        drop(self.permit.take());
+        if let (Some(sender), Some(result)) = (self.sender.take(), self.result.take()) {
+            let _ = sender.send(result);
+        }
+    }
+}
+
 impl<T> Drop for QueuedWork<T> {
     fn drop(&mut self) {
         let work = self
@@ -556,6 +573,11 @@ impl TokioRuntimeAdapter {
         let scheduler = self.query_scheduler().map_err(|error| {
             TokioTaskError::Operation(scheduler_error(format!("query scheduler failed: {error}")))
         })?;
+        let feedback_scheduler = Arc::clone(&scheduler);
+        // Admission reads feedback while holding the governor lock. Scheduler
+        // workers release their queue lock before completion drops the permit.
+        let feedback: Arc<dyn Fn() -> usize + Send + Sync> =
+            Arc::new(move || feedback_scheduler.business_feedback_level(key, priority));
         let mut state = Some(state);
         let permit = self
             .acquire_with_state_priority(
@@ -563,6 +585,7 @@ impl TokioRuntimeAdapter {
                 move |snapshot, state| request_for_snapshot(snapshot, state).with_blocking(true),
                 &context,
                 priority == SchedulingPriority::High,
+                Some(feedback),
             )
             .await?;
         let observe_cancellation = permit.request().kind != RuntimeWorkKind::Mutation;
@@ -573,18 +596,14 @@ impl TokioRuntimeAdapter {
         let scheduler_lifetime = Arc::clone(&scheduler);
         let panic_error = scheduler_error.clone();
         let (sender, mut receiver) = oneshot::channel();
-        let _handle = scheduler
+        let handle = scheduler
             .spawn(key, priority, move || {
                 let _scheduler_lifetime = scheduler_lifetime;
-                let Some((state, permit, task_context, operation)) = queued
+                let (state, permit, task_context, operation) = queued
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .take()
-                else {
-                    return;
-                };
+                    .take()?;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _permit = permit;
                     task_context.checkpoint().map_err(TokioTaskError::Stopped)?;
                     finish_operation(
                         &task_context,
@@ -597,13 +616,18 @@ impl TokioRuntimeAdapter {
                         "scheduled query panicked".to_string(),
                     )))
                 });
-                let _ = sender.send(result);
+                Some(ScheduledCompletion {
+                    permit: Some(permit),
+                    sender: Some(sender),
+                    result: Some(result),
+                })
             })
             .map_err(|error| {
                 TokioTaskError::Operation(scheduler_error(format!(
                     "query scheduler failed: {error}"
                 )))
             })?;
+        drop(handle);
         match priority {
             SchedulingPriority::High => &self.query_scheduling.high,
             SchedulingPriority::Normal | SchedulingPriority::Low => &self.query_scheduling.normal,
@@ -695,7 +719,7 @@ impl TokioRuntimeAdapter {
         S: Send,
         R: FnMut(RuntimeGovernorSnapshot, Option<&S>) -> RuntimeWorkRequest + Send,
     {
-        self.acquire_with_state_priority(state, request_for_snapshot, context, false)
+        self.acquire_with_state_priority(state, request_for_snapshot, context, false, None)
             .await
     }
 
@@ -705,6 +729,7 @@ impl TokioRuntimeAdapter {
         mut request_for_snapshot: R,
         context: &RuntimeTaskContext,
         interactive: bool,
+        feedback: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
     ) -> Result<hawdb_qos::RuntimePermit, TokioTaskError<E>>
     where
         S: Send,
@@ -717,6 +742,9 @@ impl TokioRuntimeAdapter {
             let rank = RuntimeGovernor::effective_queue_rank(priority, context);
             if interactive {
                 self.governor.admission_waiter_interactive(priority, rank)
+            } else if let Some(feedback) = &feedback {
+                self.governor
+                    .admission_waiter_feedback(priority, rank, Arc::clone(feedback))
             } else {
                 self.governor.admission_waiter_ranked(priority, rank)
             }
@@ -1051,6 +1079,89 @@ mod tests {
         assert!(
             matches!(result, Err(TokioTaskError::Operation(error)) if error == "scheduled query panicked")
         );
+        assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    }
+
+    #[test]
+    fn feedback_orders_real_one_cpu_admission_backlog() {
+        let governor = governor(1);
+        let adapter = TokioRuntimeAdapter::owned(
+            governor.clone(),
+            TokioRuntimeConfig::from_governor(&governor),
+        )
+        .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        adapter
+            .block_on(async {
+                let running_adapter = adapter.clone();
+                let running = tokio::spawn(async move {
+                    running_adapter
+                        .execute_scheduled_with_reusable_state(
+                            (),
+                            |_, _| RuntimeWorkRequest::foreground_query(1, 0),
+                            RuntimeTaskContext::default(),
+                            (TaskKey::new(1), SchedulingPriority::Normal),
+                            |error| error,
+                            move |_, _| {
+                                started_tx.send(()).unwrap();
+                                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                                Ok::<_, String>(())
+                            },
+                        )
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while started_rx.try_recv().is_err() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let spawn = |key, value| {
+                    let adapter = adapter.clone();
+                    let order = Arc::clone(&order);
+                    tokio::spawn(async move {
+                        adapter
+                            .execute_scheduled_with_reusable_state(
+                                (),
+                                |_, _| RuntimeWorkRequest::foreground_query(1, 0),
+                                RuntimeTaskContext::default(),
+                                (TaskKey::new(key), SchedulingPriority::Normal),
+                                |error| error,
+                                move |_, _| {
+                                    order.lock().unwrap().push(value);
+                                    Ok::<_, String>(())
+                                },
+                            )
+                            .await
+                    })
+                };
+                let slow = spawn(1, "demoted");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while governor.snapshot().queued_admission_waiters < 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let normal = spawn(2, "normal");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while governor.snapshot().queued_admission_waiters < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                release_tx.send(()).unwrap();
+                running.await.unwrap().unwrap();
+                normal.await.unwrap().unwrap();
+                slow.await.unwrap().unwrap();
+            })
+            .unwrap();
+        assert_eq!(*order.lock().unwrap(), ["normal", "demoted"]);
         assert_eq!(governor.snapshot().active_cpu_slots, 0);
     }
 

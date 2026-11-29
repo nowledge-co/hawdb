@@ -758,6 +758,68 @@ fn interactive_preference_preserves_background_aging_and_explicit_rank() {
 }
 
 #[test]
+fn feedback_admission_observes_updates_and_ages_lower_levels() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let governor = one_cpu_governor();
+    let foreground = RuntimeWorkPriority::Foreground;
+    let slow_level = Arc::new(AtomicUsize::new(1));
+    let slow_feedback = Arc::clone(&slow_level);
+    let slow = governor.admission_waiter_feedback(
+        foreground,
+        foreground,
+        Arc::new(move || slow_feedback.load(Ordering::Acquire)),
+    );
+    let fast = governor.admission_waiter_feedback(foreground, foreground, Arc::new(|| 1));
+    slow_level.store(2, Ordering::Release);
+    let work = request(foreground);
+    assert_eq!(
+        governor.try_admit_waiter(&slow, work).unwrap_err().code,
+        RuntimeAdmissionCode::QueuedAhead
+    );
+    drop(governor.try_admit_waiter(&fast, work).unwrap());
+    let fast = governor.admission_waiter_feedback(foreground, foreground, Arc::new(|| 1));
+    {
+        let mut state = mutex_lock(&governor.inner.state);
+        state.admission_waiters[0].enqueued_at =
+            Instant::now() - FEEDBACK_ADMISSION_AGING - Duration::from_secs(1);
+    }
+    drop(governor.try_admit_waiter(&slow, work).unwrap());
+    drop(governor.try_admit_waiter(&fast, work).unwrap());
+}
+
+#[test]
+fn feedback_cannot_overtake_unclassified_foreground_or_raise_background_rank() {
+    let governor = one_cpu_governor();
+    let foreground = RuntimeWorkPriority::Foreground;
+    let ordinary = governor.admission_waiter(foreground);
+    let fast = governor.admission_waiter_feedback(foreground, foreground, Arc::new(|| 0));
+    assert_eq!(
+        governor
+            .try_admit_waiter(&fast, request(foreground))
+            .unwrap_err()
+            .code,
+        RuntimeAdmissionCode::QueuedAhead
+    );
+    drop(
+        governor
+            .try_admit_waiter(&ordinary, request(foreground))
+            .unwrap(),
+    );
+    drop(
+        governor
+            .try_admit_waiter(&fast, request(foreground))
+            .unwrap(),
+    );
+    let lowered = governor.admission_waiter_feedback(
+        foreground,
+        RuntimeWorkPriority::Background,
+        Arc::new(|| 0),
+    );
+    assert_eq!(lowered.rank(), RuntimeWorkPriority::Background);
+    assert!(!lowered.feedback);
+}
+
+#[test]
 fn waiter_short_of_process_memory_is_not_overtaken_by_small_requests() {
     use crate::{ProcessMemoryCapabilities, ProcessMemoryPolicyConfig, ProcessMemorySnapshot};
     let policy = ProcessMemoryPolicy::new(ProcessMemoryPolicyConfig::new(

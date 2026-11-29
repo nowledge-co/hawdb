@@ -43,6 +43,7 @@ const SHARED_HOST_RESULT_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const MOBILE_RESULT_BUDGET_BYTES: u64 = 2 * 1024 * 1024;
 const IO_WAVE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const BACKGROUND_ADMISSION_AGING: Duration = Duration::from_millis(100);
+const FEEDBACK_ADMISSION_AGING: Duration = Duration::from_secs(1);
 /// Upper bound on one park of a synchronous admission waiter. Waiters are
 /// woken by the admission signal; this only bounds how stale a host resource
 /// sample or an un-signalled capacity change can leave a parked thread.
@@ -570,6 +571,15 @@ struct RuntimeGovernorState {
     pressure_adjustments: u64,
 }
 
+#[derive(Clone)]
+struct AdmissionFeedback(Arc<dyn Fn() -> usize + Send + Sync>);
+
+impl std::fmt::Debug for AdmissionFeedback {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AdmissionFeedback(..)")
+    }
+}
+
 #[derive(Debug)]
 struct RuntimeAdmissionQueueEntry {
     id: u64,
@@ -579,6 +589,7 @@ struct RuntimeAdmissionQueueEntry {
     rank: RuntimeWorkPriority,
     interactive: bool,
     interactive_overtaken: bool,
+    feedback: Option<AdmissionFeedback>,
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     /// A Foreground waiter that a Background waiter was admitted ahead of.
@@ -635,6 +646,7 @@ pub struct RuntimeAdmissionWaiter {
     priority: RuntimeWorkPriority,
     rank: RuntimeWorkPriority,
     interactive: bool,
+    feedback: bool,
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     observed_generation: u64,
@@ -656,8 +668,20 @@ impl RuntimeAdmissionWaiter {
         if self.interactive {
             return None;
         }
-        let deadline = self.enqueued_at.checked_add(BACKGROUND_ADMISSION_AGING)?;
-        (deadline > Instant::now()).then_some(deadline)
+        let now = Instant::now();
+        let interactive_deadline = self.enqueued_at.checked_add(BACKGROUND_ADMISSION_AGING);
+        let feedback_deadlines = (1..=2).filter_map(|interval| {
+            self.feedback
+                .then(|| {
+                    self.enqueued_at
+                        .checked_add(FEEDBACK_ADMISSION_AGING * interval)
+                })
+                .flatten()
+        });
+        interactive_deadline
+            .into_iter()
+            .chain(feedback_deadlines)
+            .find(|deadline| *deadline > now)
     }
 
     /// Waits until admission order or resource availability may have changed.
@@ -968,7 +992,7 @@ impl RuntimeGovernor {
         priority: RuntimeWorkPriority,
         rank: RuntimeWorkPriority,
     ) -> RuntimeAdmissionWaiter {
-        self.admission_waiter_with_interactive(priority, rank, false)
+        self.admission_waiter_with_interactive(priority, rank, false, None)
     }
 
     /// Joins the existing foreground resource pool with an interactive queue
@@ -979,7 +1003,23 @@ impl RuntimeGovernor {
         priority: RuntimeWorkPriority,
         rank: RuntimeWorkPriority,
     ) -> RuntimeAdmissionWaiter {
-        self.admission_waiter_with_interactive(priority, rank, true)
+        self.admission_waiter_with_interactive(priority, rank, true, None)
+    }
+
+    /// Orders ordinary foreground waiters using live scheduler feedback.
+    #[doc(hidden)]
+    pub fn admission_waiter_feedback(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+        feedback: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(
+            priority,
+            rank,
+            false,
+            Some(AdmissionFeedback(feedback)),
+        )
     }
 
     fn admission_waiter_with_interactive(
@@ -987,9 +1027,13 @@ impl RuntimeGovernor {
         priority: RuntimeWorkPriority,
         rank: RuntimeWorkPriority,
         interactive: bool,
+        feedback: Option<AdmissionFeedback>,
     ) -> RuntimeAdmissionWaiter {
         let rank = priority.lowered_by(rank);
         let interactive = interactive && rank == RuntimeWorkPriority::Foreground;
+        let feedback = (rank == RuntimeWorkPriority::Foreground)
+            .then_some(feedback)
+            .flatten();
         let signal = Arc::new(RuntimeAdmissionSignal::default());
         let enqueued_at = Instant::now();
         let id = {
@@ -1004,6 +1048,7 @@ impl RuntimeGovernor {
                     rank,
                     interactive,
                     interactive_overtaken: false,
+                    feedback: feedback.clone(),
                     enqueued_at,
                     signal: Arc::clone(&signal),
                     overtaken: false,
@@ -1017,6 +1062,7 @@ impl RuntimeGovernor {
             priority,
             rank,
             interactive,
+            feedback: feedback.is_some(),
             enqueued_at,
             signal,
             observed_generation: 0,
@@ -2022,6 +2068,33 @@ fn selected_admission_waiter(
             if !aged || waiters[interactive].interactive_overtaken {
                 return Some((interactive, false));
             }
+        }
+        if waiters[index].feedback.is_some() {
+            let mut best = index;
+            let level = |entry: &RuntimeAdmissionQueueEntry| {
+                let initial = entry
+                    .feedback
+                    .as_ref()
+                    .map_or(0, |feedback| (feedback.0)().min(2));
+                let age = now.saturating_duration_since(entry.enqueued_at).as_millis()
+                    / FEEDBACK_ADMISSION_AGING.as_millis();
+                initial.saturating_sub(usize::try_from(age).unwrap_or(usize::MAX))
+            };
+            let mut best_level = level(&waiters[best]);
+            for (candidate, entry) in waiters.iter().enumerate().skip(index + 1) {
+                if entry.rank != RuntimeWorkPriority::Foreground {
+                    continue;
+                }
+                if entry.feedback.is_none() || entry.interactive {
+                    break;
+                }
+                let candidate_level = level(entry);
+                if candidate_level < best_level {
+                    best = candidate;
+                    best_level = candidate_level;
+                }
+            }
+            return Some((best, false));
         }
         return Some((index, false));
     }

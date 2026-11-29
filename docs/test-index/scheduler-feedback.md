@@ -22,3 +22,7 @@ and synchronous borrowed entry points are not covered by this integration.
 Admission cases cover the preference among foreground waiters, aging of both
 ordinary and background work, and a caller's explicit lower queue rank.
 The runtime panic case checks error propagation and resource release.
+`feedback_orders_real_one_cpu_admission_backlog` holds an actual governor CPU
+permit, queues two normal-priority workload keys, and checks that freshly
+published scheduler feedback orders their admission. QoS cases cover live
+feedback changes, aging, and the boundary to unclassified waiters.

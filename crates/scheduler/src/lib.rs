@@ -319,6 +319,19 @@ struct SchedulerShutdown {
 }
 
 impl Scheduler {
+    /// Current business feedback level for a workload at its requested priority.
+    /// The snapshot is suitable for coordinating a separate admission queue.
+    pub fn business_feedback_level(&self, key: TaskKey, priority: Priority) -> usize {
+        let base = priority.level();
+        lock(&self.business.state)
+            .feedback
+            .get(&key)
+            .copied()
+            .unwrap_or(base)
+            .max(base)
+            .min(LEVELS - 1)
+    }
+
     pub fn new(config: SchedulerConfig) -> Result<Self, SchedulerError> {
         if config.business_workers == 0 {
             return Err(SchedulerError::InvalidConfiguration(
