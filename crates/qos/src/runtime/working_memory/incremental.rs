@@ -36,7 +36,7 @@ impl GovernorMemoryController {
         if !state.active {
             return Err(RuntimeMemoryError::Closed);
         }
-        let ceiling = self.ceiling.min(ceiling);
+        let ceiling = self.ceiling().min(ceiling);
         let available = ceiling.saturating_sub(state.charged_bytes);
         // The allocation lease itself is heap allocated. Admit its concrete
         // payload before creating it; allocator rounding remains a platform

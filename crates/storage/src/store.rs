@@ -1176,6 +1176,9 @@ pub struct GraphStore {
     /// layer (`HawDBEmbedded` / `EmbeddedGraph`) so background shadow
     /// work can request admission. The store never constructs its own.
     runtime_governor: Option<Arc<dyn hawdb_storage::background::BackgroundWorkAdmission>>,
+    /// Peak working memory of the last post-publication adopt step, which is
+    /// metered but never refused (#2070); taken by the facade's report.
+    checkpoint_adopt_peak_bytes: Option<u64>,
     branch_lease: Option<Arc<hawdb_storage::ownership::DatabaseDirectoryLease>>,
     branch_root_pin: Option<Arc<crate::branch_root_pins::RootPin>>,
     branch_runtime_owner: Option<Arc<crate::file_descriptors::AdmittedRuntimeOwner>>,
@@ -2220,6 +2223,7 @@ impl GraphStore {
             relational_row_pages: RelationalRowPageState::default(),
             projection_generations,
             runtime_governor: None,
+            checkpoint_adopt_peak_bytes: None,
             branch_lease: None,
             branch_root_pin: None,
             branch_runtime_owner: None,
@@ -2763,6 +2767,7 @@ impl GraphStore {
                 .snapshot_at_epoch(self.commit_epoch),
             projection_generations: None,
             runtime_governor: self.runtime_governor.clone(),
+            checkpoint_adopt_peak_bytes: None,
             branch_lease: self.branch_lease.clone(),
             branch_root_pin: self.branch_root_pin.clone(),
             branch_runtime_owner: self.branch_runtime_owner.clone(),
@@ -2776,6 +2781,13 @@ impl GraphStore {
     /// Threads the engine's runtime governor into the store so background
     /// shadow work can request admission (`WorkClass::Shadow`, background
     /// priority). The store never constructs a governor of its own.
+    /// Takes the peak working memory of the last post-publication adopt step
+    /// (#2070), `None` when no publication adopted state since the last take.
+    #[doc(hidden)]
+    pub fn take_checkpoint_adopt_peak_bytes(&mut self) -> Option<u64> {
+        self.checkpoint_adopt_peak_bytes.take()
+    }
+
     /// The runtime governor this store admits explicit maintenance through.
     #[doc(hidden)]
     pub fn explicit_maintenance_governor(&self) -> Option<hawdb_qos::RuntimeGovernor> {

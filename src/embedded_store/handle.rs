@@ -690,30 +690,39 @@ impl EmbeddedStoreHandle {
     /// admission; no store guard is held while it waits. Cancellation and the
     /// deadline are honoured until the checkpoint starts; a started
     /// checkpoint runs to completion.
+    ///
+    /// The call admits exactly once (#2070), before the automatic owner is
+    /// suspended: a long or unbounded wait never keeps background
+    /// checkpoints suspended, and a ready automatic handoff is adopted while
+    /// it waits. Once admitted it suspends the owner and captures the real
+    /// source; if that source grew during the wait, the admitted working
+    /// ceiling is raised without a second admission. Only an allocation
+    /// refused at run time returns `ResourceBudgetExceeded`.
     pub fn checkpoint_context(&self, task_context: &RuntimeTaskContext) -> Result<()> {
         task_context.checkpoint()?;
-        // Suspend the automatic owner and capture what the admission needs
-        // under the store guard; admit with no guard held.
-        let (_quiescence, shadow_admission_bytes, plan_source) = {
-            let mut store = self.write_store()?;
-            let database = store.graph_mut().database_mut();
-            let quiescence = database.suspend_automatic_checkpoint_for_maintenance()?;
+        // Admit first (#2070): plan on a snapshot and wait for admission with
+        // no store guard and without suspending the automatic owner, so a
+        // long wait never keeps background checkpoints suspended. The
+        // checkpoint then suspends the owner, captures the real source and
+        // raises the admitted ceiling if that source grew meanwhile.
+        let (shadow_admission_bytes, plan_source) = {
+            let store = self.read_store()?;
+            let database = store.graph.database();
+            database.ensure_explicit_maintenance_writable()?;
             (
-                quiescence,
                 database.columnar_shadow_admission_bytes()?,
                 database.explicit_checkpoint_plan_source()?,
             )
         };
-        let work =
+        let mut admission =
             self.admit_explicit_checkpoint(task_context, shadow_admission_bytes, plan_source)?;
         task_context.checkpoint()?;
-        let admitted = hawdb_storage::background::explicit_work_task(&work);
         self.write_store()?
             .graph_mut()
             .database_mut()
             .checkpoint_with_shadow_admission(
                 crate::store::ColumnarShadowAdmission::pre_admitted(shadow_admission_bytes),
-                crate::api::CheckpointAdmission::PreAdmitted(&admitted),
+                crate::api::CheckpointAdmission::Admitted(&mut admission),
             )
     }
 
@@ -731,8 +740,11 @@ impl EmbeddedStoreHandle {
     }
 
     /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
-    /// admission policy, cancellation and deadline, admitted exactly like
-    /// [`Self::checkpoint_context`].
+    /// admission policy, cancellation and deadline, admitted and ordered
+    /// exactly like [`Self::checkpoint_context`]: the admission wait happens
+    /// before the automatic owner is suspended, so an owner attempt may
+    /// settle the pending checkpoint meanwhile; it is checked again once
+    /// admitted.
     pub fn settle_pending_schema_checkpoints_context(
         &self,
         task_context: &RuntimeTaskContext,
@@ -746,26 +758,22 @@ impl EmbeddedStoreHandle {
         {
             return Ok(false);
         }
-        // An owner attempt already settling it holds background admission;
-        // wait for it instead of competing with it, and keep the owner from
-        // starting another until this call has published (#2063).
-        let (_quiescence, shadow_admission_bytes, plan_source) = {
-            let mut store = self.write_store()?;
-            let database = store.graph_mut().database_mut();
-            let quiescence = database.suspend_automatic_checkpoint_for_maintenance()?;
-            if !database.relational_row_schema_checkpoint_required()? {
-                return Ok(false);
-            }
+        // Admit first, as `checkpoint_context` does (#2070). An owner attempt
+        // may settle the pending checkpoint while this waits; it is checked
+        // again once admitted, and the checkpoint suspends the owner before
+        // it captures its source (#2063).
+        let (shadow_admission_bytes, plan_source) = {
+            let store = self.read_store()?;
+            let database = store.graph.database();
+            database.ensure_explicit_maintenance_writable()?;
             (
-                quiescence,
                 database.columnar_shadow_admission_bytes()?,
                 database.explicit_checkpoint_plan_source()?,
             )
         };
-        let work =
+        let mut admission =
             self.admit_explicit_checkpoint(task_context, shadow_admission_bytes, plan_source)?;
         task_context.checkpoint()?;
-        let admitted = hawdb_storage::background::explicit_work_task(&work);
         self.write_store()?
             .graph_mut()
             .database_mut()
@@ -773,7 +781,7 @@ impl EmbeddedStoreHandle {
                 Some(crate::store::ColumnarShadowAdmission::pre_admitted(
                     shadow_admission_bytes,
                 )),
-                crate::api::CheckpointAdmission::PreAdmitted(&admitted),
+                crate::api::CheckpointAdmission::Admitted(&mut admission),
             )
     }
 
@@ -789,7 +797,7 @@ impl EmbeddedStoreHandle {
         task_context: &RuntimeTaskContext,
         shadow_admission_bytes: u64,
         plan_source: crate::store::GraphStore,
-    ) -> Result<hawdb_qos::RuntimeMaintenanceWork> {
+    ) -> Result<hawdb_storage::background::ExplicitCheckpointAdmission> {
         let (governor, working_memory_bytes) = {
             let store = self.read_store()?;
             let config = store.graph.database().config();
@@ -800,18 +808,23 @@ impl EmbeddedStoreHandle {
             )
         };
         // Exactly one governor admission: the scalar planning scan runs
-        // before it without a permit of its own.
-        let ceiling = plan_source.estimate_explicit_checkpoint_memory(task_context)?;
-        drop(plan_source);
-        let wait = hawdb_storage::background::explicit_maintenance_wait(task_context);
-        hawdb_storage::background::admit_explicit_maintenance(
+        // before it without a permit of its own. While queued, a ready
+        // automatic handoff is adopted: only this frontend releases its
+        // retained memory.
+        crate::api::admit_explicit_checkpoint(
+            &plan_source,
             &governor,
+            task_context,
             working_memory_bytes.saturating_add(shadow_admission_bytes),
-            ceiling,
             // The typed maintenance permit this replaces was blocking.
             true,
-            task_context,
-            wait,
+            false,
+            || {
+                self.write_store()?
+                    .graph_mut()
+                    .database_mut()
+                    .adopt_ready_automatic_checkpoint()
+            },
         )
     }
 

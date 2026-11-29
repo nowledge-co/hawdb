@@ -112,8 +112,8 @@ mod automatic_checkpoint;
 pub use automatic_checkpoint::{
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
-pub(crate) use database_maintenance::CheckpointAdmission;
 pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
+pub(crate) use database_maintenance::{admit_explicit_checkpoint, CheckpointAdmission};
 pub use hawdb_storage::background::CheckpointOversizedRecord;
 mod branch_lifecycle;
 mod canonical_snapshot;
@@ -414,38 +414,13 @@ pub(crate) struct PreparedDatabaseCheckpoint {
 }
 
 impl DatabaseCheckpointSource {
-    /// Plans this source's working ceiling and admits explicit Foreground
-    /// maintenance for it (#2070). The caller must hold no lock that a
-    /// permit holder needs: both admissions may wait under `task`'s policy.
-    pub(crate) fn admit_explicit(
-        &self,
-        governor: &hawdb_qos::RuntimeGovernor,
-        task: &hawdb_core::RuntimeTaskContext,
-    ) -> Result<database_maintenance::ExplicitCheckpointWork> {
-        let wait = hawdb_storage::background::explicit_maintenance_wait(task);
-        let ceiling = self
-            .store
-            .plan_explicit_checkpoint_memory(governor, task, wait)?;
-        let owner = hawdb_storage::background::admit_explicit_maintenance(
-            governor,
-            hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
-            ceiling,
-            false,
-            task,
-            wait,
-        )?;
-        let work = hawdb_storage::background::CheckpointWorkContext::new(
-            hawdb_storage::background::explicit_work_task(&owner),
-        );
-        Ok(database_maintenance::ExplicitCheckpointWork::Admitted {
-            _owner: Some(Box::new(owner)),
-            work,
-        })
-    }
-
+    /// Prepares this captured source under `explicit`. An admitted call
+    /// first re-estimates the working ceiling on this source and raises the
+    /// admitted owner's ceiling if the source grew during the admission wait
+    /// (#2070); no second admission is made.
     pub(crate) fn prepare_with(
         self,
-        explicit: &database_maintenance::ExplicitCheckpointWork,
+        explicit: &mut database_maintenance::ExplicitCheckpointWork<'_>,
     ) -> Result<Option<PreparedDatabaseCheckpoint>> {
         let prepared = match explicit {
             database_maintenance::ExplicitCheckpointWork::Unadmitted => {
@@ -454,9 +429,18 @@ impl DatabaseCheckpointSource {
             database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
                 .store
                 .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
-            database_maintenance::ExplicitCheckpointWork::Admitted { work, .. } => self
+            database_maintenance::ExplicitCheckpointWork::CallerPermit(work) => self
                 .store
                 .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+            database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
+                let admission = admission.get_mut();
+                self.store.refresh_explicit_checkpoint_ceiling(admission)?;
+                self.store.prepare_explicit_checkpoint(
+                    &self.catalog,
+                    &admission.work(),
+                    "explicit checkpoint",
+                )?
+            }
         };
         if prepared.is_some()
             && self.discard_cached_source

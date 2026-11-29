@@ -463,6 +463,15 @@ impl BranchRuntimeCell {
             .map(Some)
     }
 
+    /// Adopts a ready automatic checkpoint handoff without suspending the
+    /// owner (#2070). Its retained memory is released only by this adoption.
+    pub(super) fn adopt_ready_handoff(&mut self) -> Result<()> {
+        if self.publication.has_pending_handoff() {
+            drop(self.get_mut()?);
+        }
+        Ok(())
+    }
+
     pub(super) fn suspend_automatic_checkpoint(&mut self) -> Result<Option<Suspension>> {
         self.get()?;
         if self.automatic.get().is_none_or(Option::is_none) {

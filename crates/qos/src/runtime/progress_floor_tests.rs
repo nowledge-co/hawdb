@@ -255,6 +255,7 @@ fn foreground_incremental_owner(governor: &RuntimeGovernor) -> RuntimeMaintenanc
             false,
             RuntimeTaskContext::default(),
             RuntimeAdmissionWait::Refuse,
+            &mut || true,
         )
         .unwrap()
 }
@@ -376,6 +377,7 @@ fn explicit_maintenance_refuses_at_once_or_waits_for_its_deadline() {
             false,
             RuntimeTaskContext::default(),
             wait,
+            &mut || true,
         )
     };
     match admit(RuntimeAdmissionWait::Refuse).unwrap_err() {
@@ -414,4 +416,73 @@ fn explicit_maintenance_refuses_at_once_or_waits_for_its_deadline() {
     let work = admit(RuntimeAdmissionWait::Refuse).unwrap();
     assert_eq!(governor.snapshot().active_foreground_tasks, 1);
     assert!(work.memory_report().incremental);
+}
+
+#[test]
+fn raising_the_working_ceiling_rebinds_without_a_new_admission() {
+    let governor = governor(8 * GIB);
+    let mut work = governor
+        .admit_incremental_maintenance_waiting(
+            RuntimeWorkPriority::Foreground,
+            64 * 1024,
+            MIB,
+            1,
+            false,
+            RuntimeTaskContext::default(),
+            RuntimeAdmissionWait::Refuse,
+            &mut || true,
+        )
+        .unwrap();
+    let admissions = governor.snapshot().admissions;
+    // The 1 MiB self-cap refuses a 4 MiB charge as exceeding the reservation.
+    assert!(matches!(
+        charge(&work, 4 * MIB).unwrap_err(),
+        RuntimeMemoryError::ReservationExceeded { .. }
+    ));
+    assert!(!work.raise_working_ceiling(MIB / 2), "never lowers");
+    assert!(work.raise_working_ceiling(8 * MIB));
+    assert!(!work.raise_working_ceiling(8 * MIB));
+    assert_eq!(work.memory_report().working_ceiling_bytes, 8 * MIB);
+    // The rebound context admits the charge individually against the governor.
+    let lease = work
+        .task_context()
+        .unwrap()
+        .reserve_working_memory(4 * MIB)
+        .unwrap()
+        .unwrap();
+    assert!(governor.snapshot().admitted_memory_bytes >= 4 * MIB);
+    assert_eq!(governor.snapshot().admissions, admissions);
+    drop(lease);
+    drop(work);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn a_queued_admission_runs_its_wake_hook_without_leaving_the_queue() {
+    let governor = governor(GIB);
+    let held = governor.try_admit(TYPED_READ).unwrap();
+    let mut wakes = 0;
+    let started = Instant::now();
+    let error = governor
+        .admit_waiting_with(
+            RuntimeWorkRequest::foreground_query(MIB, 0),
+            &RuntimeTaskContext::default(),
+            // The deadline wakes the parked waiter once; the hook then ends it.
+            Some(started + Duration::from_millis(100)),
+            &mut || {
+                wakes += 1;
+                false
+            },
+        )
+        .unwrap_err();
+    assert_eq!(wakes, 1);
+    assert!(matches!(
+        error,
+        RuntimeAdmissionWaitError::Refused {
+            waited: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+    drop(held);
 }

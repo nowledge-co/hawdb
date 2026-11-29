@@ -50,6 +50,8 @@ pub struct RuntimeMaintenanceWork {
     memory: Arc<working_memory::GovernorMemoryController>,
     execution: Option<RuntimePermit>,
     task: Option<RuntimeTaskContext>,
+    /// The parent of the current binding, to rebind after a ceiling raise.
+    parent: Option<RuntimeTaskContext>,
 }
 
 impl RuntimeGovernor {
@@ -150,6 +152,8 @@ impl RuntimeGovernor {
     /// `blocking` also takes one of the governor's blocking-task slots, for
     /// callers whose maintenance permits were blocking before #2070.
     /// Callers must not hold locks a permit holder needs while waiting.
+    /// `on_wake` runs each time a queued caller wakes; see
+    /// [`Self::admit_waiting_with`].
     #[allow(clippy::too_many_arguments)]
     pub fn admit_incremental_maintenance_waiting(
         &self,
@@ -160,6 +164,7 @@ impl RuntimeGovernor {
         blocking: bool,
         parent: RuntimeTaskContext,
         wait: RuntimeAdmissionWait,
+        on_wake: &mut dyn FnMut() -> bool,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
         let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
             .with_cpu_slots(1)
@@ -179,9 +184,11 @@ impl RuntimeGovernor {
                 permit
             }
             RuntimeAdmissionWait::Until(deadline) => {
-                self.admit_waiting(request, &parent, Some(deadline))?
+                self.admit_waiting_with(request, &parent, Some(deadline), on_wake)?
             }
-            RuntimeAdmissionWait::Unbounded => self.admit_waiting(request, &parent, None)?,
+            RuntimeAdmissionWait::Unbounded => {
+                self.admit_waiting_with(request, &parent, None, on_wake)?
+            }
         };
         Ok(self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent))
     }
@@ -230,6 +237,7 @@ impl RuntimeGovernor {
             memory,
             execution: Some(execution),
             task: None,
+            parent: None,
         };
         work.bind(parent);
         work
@@ -246,6 +254,26 @@ impl RuntimeMaintenanceWork {
     /// allocations hold returns as they are destroyed.
     pub fn release_unused_floor(&self) {
         self.memory.release_unused_floor();
+    }
+
+    /// Raises an incremental owner's working ceiling to `bytes` without a
+    /// new admission (#2070), for a caller whose source grew between planning
+    /// and preparation. It never lowers the ceiling. The ceiling only caps
+    /// this owner's own live allocations: each charge is still admitted
+    /// against the governor individually, at the owner's priority and under
+    /// the progress floor, so raising it reserves nothing. A running owner is
+    /// rebound: take [`Self::task_context`] again afterwards; older clones
+    /// keep the old reservation. Returns whether the ceiling changed.
+    pub fn raise_working_ceiling(&mut self, bytes: u64) -> bool {
+        if !self.memory.raise_ceiling(bytes) {
+            return false;
+        }
+        if self.task.is_some()
+            && let Some(parent) = self.parent.clone()
+        {
+            self.bind(parent);
+        }
+        true
     }
 
     /// Returns the current admitted context, or `None` while paused.
@@ -280,6 +308,7 @@ impl RuntimeMaintenanceWork {
 
     fn bind(&mut self, parent: RuntimeTaskContext) {
         self.memory.set_execution_live(true);
+        self.parent = Some(parent.clone());
         let reservation = RuntimeMemoryReservation::new(self.memory.ceiling(), 0);
         let reservation = parent
             .memory_reservation()

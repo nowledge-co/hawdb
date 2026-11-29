@@ -409,7 +409,10 @@ impl ConcurrentDatabase {
 
     /// Runs [`Self::checkpoint`] under the caller's admission wait,
     /// cancellation and deadline; see [`Database::checkpoint_context`]. The
-    /// admission waits after the writer coordinator is released.
+    /// admission waits with the writer coordinator released and before the
+    /// automatic owner is suspended (#2070); writers may commit meanwhile, so
+    /// the source is captured once admitted and the admitted ceiling raised
+    /// if it grew, without a second admission.
     pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
         task.checkpoint()?;
         let _checkpoint_serial = self
@@ -436,8 +439,8 @@ impl ConcurrentDatabase {
     }
 
     /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
-    /// admission wait, cancellation and deadline, admitted exactly like
-    /// [`Self::checkpoint_context`].
+    /// admission wait, cancellation and deadline, admitted and ordered
+    /// exactly like [`Self::checkpoint_context`].
     pub fn settle_pending_schema_checkpoints_context(
         &self,
         task: &hawdb_core::RuntimeTaskContext,
@@ -464,31 +467,54 @@ impl ConcurrentDatabase {
     }
 
     fn checkpoint_serialized(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
-        let (source, governor) = {
+        // Admit first (#2070), planning on a snapshot taken without
+        // suspending the automatic owner and releasing the writer
+        // coordinator: a waiting caller neither blocks the writer whose
+        // permit it may wait for nor keeps background checkpoints suspended.
+        let (snapshot, governor) = {
             let mut database = self.inner.commits.lock()?;
+            database.ensure_writable()?;
+            database.adopt_ready_automatic_checkpoint()?;
             (
-                database.checkpoint_source()?,
+                database.explicit_checkpoint_plan_source()?,
                 database.explicit_maintenance_governor(),
             )
         };
-        // The writer coordinator is released: an admission wait never blocks
-        // the writer whose permit it may be waiting for (#2070). Writers may
-        // commit while it waits, so an admitted call prepares a fresh source;
-        // the planned ceiling of the first one still bounds its allocations.
-        let (source, explicit) = match governor {
-            Some(governor) => {
-                let explicit = source.admit_explicit(&governor, task)?;
-                drop(source);
-                (self.inner.commits.lock()?.checkpoint_source()?, explicit)
-            }
-            None => (
-                source,
-                super::database_maintenance::ExplicitCheckpointWork::Unadmitted,
+        let mut explicit = match governor {
+            Some(governor) => super::database_maintenance::ExplicitCheckpointWork::Admitted(
+                super::database_maintenance::ExplicitAdmissionRef::Owned(Box::new(
+                    super::database_maintenance::admit_explicit_checkpoint(
+                        &snapshot,
+                        &governor,
+                        task,
+                        hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+                        false,
+                        true,
+                        || {
+                            self.inner
+                                .commits
+                                .lock()?
+                                .adopt_ready_automatic_checkpoint()
+                        },
+                    )?,
+                )),
             ),
+            None => super::database_maintenance::ExplicitCheckpointWork::Unadmitted,
         };
-        let prepared = source.prepare_with(&explicit)?;
+        drop(snapshot);
+        // Suspend the owner and capture the real source; writers may have
+        // committed during the wait, so its ceiling is re-estimated.
+        let source = self.inner.commits.lock()?.checkpoint_source()?;
+        let prepared = source.prepare_with(&mut explicit)?;
+        let admission = match &mut explicit {
+            super::database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
+                Some(&*admission.get_mut())
+            }
+            _ => None,
+        };
         let Some(prepared) = prepared else {
             let mut database = self.inner.commits.lock()?;
+            database.record_explicit_maintenance(admission)?;
             let mut runtime = database.runtime.get_mut()?;
             runtime.store.reclaim_version_history();
             // Nothing new to publish: still retry object debt left by an
@@ -496,10 +522,22 @@ impl ConcurrentDatabase {
             runtime.store.retry_pending_object_reclamation();
             return Ok(());
         };
-        self.inner
+        let mut database = self.inner.commits.lock()?;
+        let result = database.publish_prepared_checkpoint(prepared);
+        database.record_explicit_maintenance(admission)?;
+        result
+    }
+
+    /// Checkpoint working-memory evidence of this handle; see
+    /// [`Database::synchronous_schema_checkpoint_memory_report`].
+    pub fn synchronous_schema_checkpoint_memory_report(
+        &self,
+    ) -> Result<super::SynchronousSchemaCheckpointMemoryReport> {
+        Ok(self
+            .inner
             .commits
             .lock()?
-            .publish_prepared_checkpoint(prepared)
+            .synchronous_schema_checkpoint_memory_report())
     }
 
     /// Runs project reclamation through the writer coordinator. Active readers,

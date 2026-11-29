@@ -55,6 +55,7 @@ pub fn admit_explicit_maintenance(
     blocking: bool,
     task: &RuntimeTaskContext,
     wait: RuntimeAdmissionWait,
+    on_wake: &mut dyn FnMut() -> bool,
 ) -> hawdb_core::Result<RuntimeMaintenanceWork> {
     let priority = RuntimeWorkPriority::Foreground.lowered_by(task.admission_priority());
     governor
@@ -66,8 +67,125 @@ pub fn admit_explicit_maintenance(
             blocking,
             task.clone(),
             wait,
+            on_wake,
         )
         .map_err(HawDBError::from)
+}
+
+/// An admitted explicit checkpoint owner (#2070): the Foreground maintenance
+/// admission and the working ceiling planned before it was admitted.
+#[derive(Debug)]
+pub struct ExplicitCheckpointAdmission {
+    owner: RuntimeMaintenanceWork,
+    planned_ceiling_bytes: u64,
+    ceiling_raises: u64,
+}
+
+impl ExplicitCheckpointAdmission {
+    pub(crate) fn new(owner: RuntimeMaintenanceWork, planned_ceiling_bytes: u64) -> Self {
+        Self {
+            owner,
+            planned_ceiling_bytes,
+            ceiling_raises: 0,
+        }
+    }
+
+    /// The owner's current admitted task. Take it again after a raise.
+    pub fn task(&self) -> RuntimeTaskContext {
+        explicit_work_task(&self.owner)
+    }
+
+    /// A checkpoint work context charging the owner's current task.
+    pub fn work(&self) -> CheckpointWorkContext {
+        CheckpointWorkContext::new(self.task())
+    }
+
+    /// Raises the owner's working ceiling to `bytes` (never lowers it), with
+    /// no new admission. Returns whether it changed.
+    pub fn raise_working_ceiling(&mut self, bytes: u64) -> bool {
+        let raised = self.owner.raise_working_ceiling(bytes);
+        self.ceiling_raises += u64::from(raised);
+        raised
+    }
+
+    /// The working ceiling planned before admission.
+    pub fn planned_ceiling_bytes(&self) -> u64 {
+        self.planned_ceiling_bytes
+    }
+
+    /// How many times the ceiling was raised after admission.
+    pub fn ceiling_raises(&self) -> u64 {
+        self.ceiling_raises
+    }
+
+    pub fn memory_report(&self) -> hawdb_qos::RuntimeMaintenanceMemoryReport {
+        self.owner.memory_report()
+    }
+}
+
+/// Counts the working memory a checkpoint step charges without ever
+/// refusing it (#2070): the exempt synchronous schema checkpoint and the
+/// post-publication adopt step, both past any point where a refusal is safe.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointMemoryMeter(std::sync::Arc<MeterState>);
+
+#[derive(Debug, Default)]
+struct MeterState {
+    live: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug)]
+struct MeterPermit {
+    state: std::sync::Arc<MeterState>,
+    bytes: u64,
+}
+
+impl CheckpointMemoryMeter {
+    pub fn peak_bytes(&self) -> u64 {
+        self.0.peak.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A work context whose charges are counted and never refused.
+    pub fn work_context(&self) -> CheckpointWorkContext {
+        CheckpointWorkContext::new(
+            RuntimeTaskContext::default().with_memory_controller(std::sync::Arc::new(self.clone())),
+        )
+    }
+}
+
+impl hawdb_core::RuntimeMemoryController for CheckpointMemoryMeter {
+    fn reserve(
+        &self,
+        bytes: u64,
+        _ceiling: u64,
+    ) -> Result<Box<dyn hawdb_core::RuntimeMemoryPermit>, hawdb_core::RuntimeMemoryError> {
+        use std::sync::atomic::Ordering;
+        let live = self
+            .0
+            .live
+            .fetch_add(bytes, Ordering::AcqRel)
+            .saturating_add(bytes);
+        self.0.peak.fetch_max(live, Ordering::AcqRel);
+        Ok(Box::new(MeterPermit {
+            state: self.0.clone(),
+            bytes,
+        }))
+    }
+}
+
+impl hawdb_core::RuntimeMemoryPermit for MeterPermit {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for MeterPermit {
+    fn drop(&mut self) {
+        self.state
+            .live
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// The admitted task of running explicit maintenance work.

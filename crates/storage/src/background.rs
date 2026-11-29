@@ -44,7 +44,8 @@ pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
 #[doc(hidden)]
 pub use explicit::{
     admit_explicit_maintenance, checkpoint_memory_refusal, classify_explicit_checkpoint,
-    explicit_maintenance_wait, explicit_work_task, EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+    explicit_maintenance_wait, explicit_work_task, CheckpointMemoryMeter,
+    ExplicitCheckpointAdmission, EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
     EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
 };
 

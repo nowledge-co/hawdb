@@ -765,6 +765,16 @@ impl RuntimeTaskContext {
         self
     }
 
+    /// This context without its I/O wave controller: storage I/O made under
+    /// it is unmetered, as on a raw context, while cancellation, deadline and
+    /// memory ownership stay. For work run under a caller's admitted permit
+    /// whose I/O reservation was not sized for it (#2070: Cypher `CHECKPOINT`
+    /// inside an admitted query).
+    pub fn without_io_wave_controller(mut self) -> Self {
+        self.io_wave_controller = None;
+        self
+    }
+
     /// Acquires capacity for one storage I/O wave when this is an admitted context.
     ///
     /// Raw contexts have no controller and return `Ok(None)`. The returned

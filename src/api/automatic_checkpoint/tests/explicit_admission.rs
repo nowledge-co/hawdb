@@ -343,3 +343,137 @@ fn synchronous_schema_checkpoints_stay_exempt_and_record_their_peak() {
     drop(held);
     assert_idle(&governor);
 }
+
+#[test]
+fn concurrent_checkpoint_raises_its_ceiling_for_a_source_that_grew_while_queued() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let db = db.into_concurrent();
+    let held = hold_cpu(&governor);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            db.checkpoint_context(&RuntimeTaskContext::default().with_admission_wait(PROMPT))
+        });
+        let started = Instant::now();
+        // Planning admits first; wait for the owner admission to queue.
+        while governor.snapshot().queued_admission_waiters == 0 {
+            assert!(started.elapsed() < PROMPT, "checkpoint never queued");
+            std::thread::yield_now();
+        }
+        // Writes while it waits grow the source it planned on.
+        for id in 0..256 {
+            db.query(&format!(
+                "CREATE (:Memory {{id: {}, body: '{}'}})",
+                10_000 + id,
+                "g".repeat(1024)
+            ))
+            .unwrap();
+        }
+        drop(held);
+        waiter.join().unwrap().unwrap();
+    });
+    let report = db.synchronous_schema_checkpoint_memory_report().unwrap();
+    assert_eq!(report.explicit_runs, 1);
+    assert_eq!(report.explicit_ceiling_raises, 1, "{report:?}");
+    assert!(
+        report.explicit_last_working_ceiling_bytes > report.explicit_last_planned_ceiling_bytes,
+        "{report:?}"
+    );
+    // Raising the self-cap made no second admission: planning and owner only.
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.admissions, 2 + 1);
+    assert_idle(&governor);
+}
+
+#[test]
+fn a_queued_explicit_checkpoint_does_not_suspend_the_automatic_owner() {
+    let fixture = Fixture::new();
+    // The automatic owner runs here; neither its age nor pressure trigger
+    // fires during the test.
+    let mut db = Database::open_with_config(
+        &fixture.0,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    db.query("CREATE (:Memory {id: 1})").unwrap();
+    let governor = pinned_governor(1, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let control = db.runtime.checkpoint_control_for_test();
+    let held = hold_cpu(&governor);
+    let unbounded =
+        RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(move || {
+            let result = db.checkpoint_context(&unbounded);
+            (db, result)
+        });
+        let started = Instant::now();
+        while governor.snapshot().queued_admission_waiters == 0 {
+            assert!(started.elapsed() < PROMPT, "checkpoint never queued");
+            std::thread::yield_now();
+        }
+        // Queued with an unbounded wait, the caller holds no suspension.
+        assert_eq!(control.lock().unwrap().suspensions, 0);
+        drop(held);
+        let (db, result) = waiter.join().unwrap();
+        result.unwrap();
+        assert!(checkpointed(&db).is_some());
+        // Suspended only for the admitted checkpoint itself.
+        assert_eq!(control.lock().unwrap().suspensions, 0);
+    });
+}
+
+#[test]
+fn the_post_publication_adopt_step_is_metered() {
+    use hawdb_storage::append_table::{AppendTableSchema, AppendTransaction, AppendWrite};
+    use hawdb_storage::relational::{RelationalColumnSchema, RelationalScalarType};
+
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let column = |name: &str, scalar_type| RelationalColumnSchema {
+        name: name.into(),
+        scalar_type,
+        nullable: false,
+        default: None,
+    };
+    db.append_transaction(AppendTransaction {
+        writes: vec![AppendWrite::CreateTable {
+            schema: AppendTableSchema {
+                name: "events".into(),
+                columns: vec![
+                    column("stream", RelationalScalarType::Text),
+                    column("sequence", RelationalScalarType::BigInt),
+                ],
+                partition_key: vec!["stream".into()],
+                order_key: vec!["sequence".into()],
+                order_mode: Default::default(),
+            },
+        }],
+    })
+    .unwrap();
+    let governor = pinned_governor(4, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    db.checkpoint_context(&refuse()).unwrap();
+    let report = db.synchronous_schema_checkpoint_memory_report();
+    assert_eq!(report.adopt_runs, 1, "{report:?}");
+    assert!(report.adopt_last_peak_bytes > 0, "{report:?}");
+    assert_eq!(report.adopt_max_peak_bytes, report.adopt_last_peak_bytes);
+    assert_eq!(report.explicit_runs, 1);
+    assert_eq!(report.explicit_ceiling_raises, 0);
+    // Execution is released. The published append state keeps the memory
+    // charged while it built (retained leases, as for an adopted automatic
+    // candidate) until a later checkpoint replaces it, and dropping the
+    // handle refunds it.
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+    assert_eq!(snapshot.active_foreground_tasks, 0);
+    assert_eq!(snapshot.active_cpu_slots, 0);
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(db);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

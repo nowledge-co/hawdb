@@ -1106,3 +1106,40 @@ fn typed_checkpoint_admits_once_on_a_one_cpu_governor() {
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit() {
+    // #2070: Cypher `CHECKPOINT` runs inside the query's own admission. It
+    // charges the caller's permit instead of queueing a nested admission, so
+    // on a governor with a single CPU slot it can never wait for itself.
+    let governor = one_cpu_governor();
+    let (handle, root) = durable_handle(&governor, "cypher-checkpoint-one-cpu");
+    handle
+        .query_with_report("CREATE (:Memory {id: 'before-checkpoint'})")
+        .unwrap();
+    // A handle query admits its planning and its execution separately.
+    let before = governor.snapshot();
+    handle
+        .query_with_report("MATCH (m:Memory) RETURN count(m) AS memories")
+        .unwrap();
+    let query_admissions = governor.snapshot().admissions - before.admissions;
+    let before = governor.snapshot();
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let handle = &handle;
+        scope.spawn(move || {
+            done.send(handle.query_with_report("CHECKPOINT")).unwrap();
+        });
+        let result = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("CHECKPOINT inside an admitted query must not wait for itself");
+        result.unwrap();
+    });
+    let after = governor.snapshot();
+    // Only the query's own admissions: the checkpoint never admitted again.
+    assert_eq!(after.admissions, before.admissions + query_admissions);
+    assert_idle(&governor);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}

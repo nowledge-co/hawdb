@@ -1,8 +1,8 @@
 # Explicit checkpoint, backup and compaction take governor memory admission (#2070)
 
-Owner: `api::automatic_checkpoint::tests::explicit_admission`; `embedded_store::admission_wait_tests::typed_checkpoint_admits_once_on_a_one_cpu_governor`; `runtime::progress_floor_tests` (hawdb-qos); `tests/row_page_compaction.rs::row_page_compaction_admits_before_building_and_shares_shadow_capacity`; `docs/tla/HawDBRuntimeAdmission.tla`
+Owner: `api::automatic_checkpoint::tests::explicit_admission`; `embedded_store::admission_wait_tests::typed_checkpoint_admits_once_on_a_one_cpu_governor`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit`; `runtime::progress_floor_tests` (hawdb-qos); `tests/row_page_compaction.rs::row_page_compaction_admits_before_building_and_shares_shadow_capacity`; `docs/tla/HawDBRuntimeAdmission.tla`
 Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/qos:hawdb_qos_tests` (existing qos lane); `//:hawdb_unit_row_page_compaction_admission_tests` (existing); `//docs/tla:HawDBRuntimeAdmission_check` (existing model check)
-Replay: `cargo test --locked -p hawdb --lib explicit_admission`; `cargo test --locked -p hawdb --lib typed_checkpoint_admits_once`; `cargo test --locked -p hawdb-qos --lib progress_floor`; `cargo test --locked -p hawdb --test row_page_compaction admits_before_building`; `bazel test //docs/tla:HawDBRuntimeAdmission_check`
+Replay: `cargo test --locked -p hawdb --lib explicit_admission`; `cargo test --locked -p hawdb --lib typed_checkpoint_admits_once`; `cargo test --locked -p hawdb --lib cypher_checkpoint_in_an_admitted_query`; `cargo test --locked -p hawdb-qos --lib progress_floor`; `cargo test --locked -p hawdb --test row_page_compaction admits_before_building`; `bazel test //docs/tla:HawDBRuntimeAdmission_check`
 
 An explicit `Database::checkpoint` used to prepare with a default work
 context: no checkpoint stage was charged to the runtime governor. Explicit
@@ -41,3 +41,25 @@ budget. The TLA model adds `Grow` and `SharedGovernorNeverGrowsAboveBudget`;
 dropping `SoleOwner` from `GrowFloorAdmits` reports
 `BudgetOvercommitOnlyFromIdle`. Each case takes well under a second. No new
 lane, profile or timeout.
+
+Admission comes first (follow-up): every explicit path plans on a snapshot
+and waits for admission with no lock and without suspending the automatic
+owner, adopting a ready automatic handoff before and whenever the queued wait
+wakes (`RuntimeGovernor::admit_waiting_with`), then suspends the owner and
+captures the real source. `a_queued_explicit_checkpoint_does_not_suspend_the_automatic_owner`
+pins that an Unbounded `checkpoint_context` queued behind a held one-CPU slot
+leaves `suspensions == 0` and completes once the slot frees.
+`concurrent_checkpoint_raises_its_ceiling_for_a_source_that_grew_while_queued`
+writes 256 KiB of nodes while a `ConcurrentDatabase::checkpoint_context` is
+queued: the checkpoint completes on the otherwise idle governor with exactly
+the planning and owner admissions, and the report shows one ceiling raise and
+a final working ceiling above the planned one
+(`RuntimeMaintenanceWork::raise_working_ceiling`, pinned in qos by
+`raising_the_working_ceiling_rebinds_without_a_new_admission`; the queued
+wake hook by `a_queued_admission_runs_its_wake_hook_without_leaving_the_queue`).
+`the_post_publication_adopt_step_is_metered` checkpoints a store with an
+append table and records a non-zero `adopt_last_peak_bytes`; the adopt step
+follows manifest publication, so it is metered and never refused. Cypher
+`CHECKPOINT` inside an admitted handle query charges its memory to the
+query's permit with its I/O unmetered, admits nothing beyond the query's own
+planning and execution admissions, and cannot wait for itself on one CPU.

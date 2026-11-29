@@ -956,11 +956,13 @@ impl Database {
                 ));
             }
             match task_context {
-                // An admitted query already holds its permit: run under it
-                // rather than queueing a nested admission behind itself.
+                // An admitted query already holds its permit: run under it,
+                // charging the checkpoint's allocations to the caller's
+                // reservation at the caller's priority, rather than queueing
+                // a nested admission behind itself (#2070).
                 Some(task) if task.has_resource_controllers() => self.checkpoint_internal(
                     None,
-                    super::database_maintenance::CheckpointAdmission::CallerAdmitted,
+                    super::database_maintenance::CheckpointAdmission::PreAdmitted(task),
                 )?,
                 Some(task) => self.checkpoint_context(task)?,
                 None => self.checkpoint()?,
