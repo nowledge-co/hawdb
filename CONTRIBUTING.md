@@ -281,7 +281,7 @@ List the affected targets with a reverse-dependency query over the changed
 files, then build each one and read its evidence:
 
 ```bash
-changed=$(git diff --name-only origin/main...HEAD -- docs/tla \
+changed=$(git diff --name-only --diff-filter=d origin/main...HEAD -- docs/tla \
   | grep -E '\.(tla|cfg)$' | sed 's|^docs/tla/|//docs/tla:|' | paste -sd' ')
 bazel query "kind('_tla_check.*|.*_test', rdeps(//docs/tla/..., set($changed)))" \
   | grep '_check\.run$'
@@ -303,8 +303,9 @@ per affected target:
   the expected outcome declared in `docs/tla/BUILD.bazel` (for example
   `invariant_violation` with TLC's exit code) and the first `Error:` line
   naming the expected invariant or property. A mutant is registered with its
-  expected invariant in `docs/tla/mutants/mutants.txt`; a change there is
-  covered by the same rule.
+  expected invariant in `docs/tla/mutants/mutants.txt`, which is not a Bazel
+  input; when it changes, also run `scripts/check-storage-tla.sh --check-mutants`
+  and paste its result.
 
 When the change adds a new property or invariant, also name it and confirm it
 is listed in the `.cfg`.
