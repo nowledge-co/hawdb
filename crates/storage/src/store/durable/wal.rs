@@ -230,7 +230,7 @@ impl DurableStore {
             self.wal_namespace_known_durable = true;
         }
         self.require_captured_wal_append(file)?;
-        self.known_durable_commit_epoch = self.wal_commit_epoch;
+        self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
         process_crash_failpoint("after_wal_sync");
         Ok(group.into_flush(elapsed_micros(started)))
     }
@@ -454,7 +454,7 @@ impl DurableStore {
             self.next_lsn += 1;
             self.wal_commit_epoch = self.wal_commit_epoch.saturating_add(1);
             if self.durability == DurabilityPolicy::SyncOnEveryWrite && !sync_deferred {
-                self.known_durable_commit_epoch = self.wal_commit_epoch;
+                self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
             }
             self.wal_bytes = self.wal_bytes.saturating_add(byte_count);
             self.wal_free_space_probe.wal_bytes_since_probe = self
@@ -536,12 +536,18 @@ impl DurableStore {
                 "projection source synchronization outcome is uncertain: {error}"
             ))
         })?;
-        self.known_durable_commit_epoch = self.wal_commit_epoch;
+        self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
         Ok(self.known_durable_commit_epoch)
     }
 
     pub(in crate::store) const fn known_durable_commit_epoch(&self) -> u64 {
         self.known_durable_commit_epoch
+    }
+
+    /// Records that every commit through `epoch` is on stable storage. The
+    /// known-durable epoch never decreases (#2066).
+    pub(in crate::store) fn advance_known_durable_commit_epoch(&mut self, epoch: u64) {
+        self.known_durable_commit_epoch = self.known_durable_commit_epoch.max(epoch);
     }
 
     fn rollback_failed_wal_write(&mut self, file: &File) -> Result<()> {
