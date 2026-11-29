@@ -38,7 +38,7 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
           CARGO_BUILD_JOBS: "2"
         run: >-
-          cargo +nightly test -p hawdb
+          bash scripts/cargo-test-required.sh +nightly -p hawdb
           --features tokio-runtime
           -Zbuild-std
           --target x86_64-unknown-linux-gnu

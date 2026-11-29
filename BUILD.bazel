@@ -102,7 +102,23 @@ sh_test(
     name = "cargo_test_required_script_test",
     size = "small",
     srcs = ["scripts/cargo-test-required.test.sh"],
-    data = ["scripts/cargo-test-required.sh"],
+    data = [
+        "scripts/cargo-test-checked.sh",
+        "scripts/cargo-test-required.sh",
+        "scripts/check-rust-test-summaries.py",
+    ],
+)
+
+py_test(
+    name = "rust_test_summaries_script_test",
+    size = "small",
+    srcs = [
+        "scripts/check-rust-test-summaries.py",
+        "scripts/check-rust-test-summaries.test.py",
+    ],
+    data = ["scripts/run-bazel-test-checked.sh"],
+    legacy_create_init = False,
+    main = "scripts/check-rust-test-summaries.test.py",
 )
 
 sh_test(

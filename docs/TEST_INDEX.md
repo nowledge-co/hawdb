@@ -18,6 +18,29 @@ codes, timeouts and launch failures. Local replay uses the same shell command.
 These diagnostics do not establish the root cause or repair the intermittent
 termination; ordinary selection, concurrency and completion guards are unchanged.
 
+Rust test output completeness ([#2060](https://github.com/nowledge-co/hawdb/issues/2060))
+is checked in every GitHub workflow step that runs Rust tests, because a libtest
+process can stop printing and still exit 0 (Bazel then reports `PASSED`).
+`scripts/check-rust-test-summaries.py` requires every top-level
+`running N tests` block to end in `test result: ok.` with 0 failed and
+passed + ignored + measured = N, and fails a Rust log with no such block.
+Child blocks from tests that re-run their own binary (`--exact ... --nocapture`)
+may interleave, be garbled or never finish without failing the run.
+Cargo steps use `scripts/cargo-test-checked.sh` or, for selections that must
+execute a passing test, `scripts/cargo-test-required.sh`; GitHub Bazel steps
+use `scripts/run-bazel-test-checked.sh`, which checks the `test.log` of each
+`rust_test` result in the step's build event file plus the `sh_test`
+wrappers of Rust binaries listed in `scripts/rust-test-sh-wrappers.txt` (each
+shard separately; cached results are still checked, and a cached result
+without a local `test.log` fails). `scripts/check-rust-test-sh-wrappers.sh`
+keeps that list equal to `bazel query` in the Native Bindings Linux job. The Windows
+native shards check the preserved `test.log` with the same checker, keeping
+their positive and exact-count selections and the retained FFI diagnostics.
+`python3 scripts/check-rust-test-summaries.py dir <testlogs>` checks existing
+logs offline. Controls run in `//:rust_test_summaries_script_test`,
+`//:cargo_test_required_script_test` and the Windows native Clippy job. Prow
+lanes defined outside this repository are not covered by this change.
+
 Checkpoint crash temporaries ([#1974](https://github.com/nowledge-co/hawdb/issues/1974))
 are covered by `artifact_files::checkpoint_cleanup_tests` in the existing
 `//crates/storage:hawdb_storage_tests` crates presubmit. These cases preserve

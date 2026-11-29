@@ -46,9 +46,17 @@ relative="${relative/:/\/}"
 relative="${relative#/}"
 mkdir -p "$FAKE_NATIVE_ROOT/testlogs/$relative"
 printf '%s\n' "$name" >"$FAKE_NATIVE_ROOT/testlogs/$relative/test.xml"
-printf '%s\n' "$name" >"$FAKE_NATIVE_ROOT/testlogs/$relative/test.log"
+log="$FAKE_NATIVE_ROOT/testlogs/$relative/test.log"
+printf 'exec ${PAGER:-/usr/bin/less} "$0" || exit 1\nExecuting tests from %s\n' "$target" >"$log"
+# Like Bazel with --test_output=all: the test output goes to test.log and stdout.
+exec 3>&1 >"$log.body"
+trap 'cat "$log.body" >>"$log"; cat "$log.body" >&3; rm -f "$log.body"' EXIT
 if [[ "$name" == go ]]; then echo '--- PASS: TestNative (0.00s)'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == incomplete ]]; then echo 'running 19 tests'; exit 0; fi
+if [[ "${FAKE_NATIVE_MODE:-}" == truncated ]]; then
+  printf 'running 26 tests\ntest a ... ok\ntest b ... '
+  exit 0
+fi
 count=1
 case "$name" in
   *branch_project_open) count=2 ;;
@@ -59,6 +67,11 @@ case "${FAKE_NATIVE_MODE:-}" in
   zero) count=0 ;;
   wrong-count) count=9 ;;
 esac
+if [[ "${FAKE_NATIVE_MODE:-}" == short-summary ]]; then
+  printf '\nrunning %s tests\n' "$((count + 1))"
+else
+  printf '\nrunning %s tests\n' "$count"
+fi
 printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n' "$count"
 if [[ "$name" == recovery-* ]]; then
   python3 - "$FAKE_NATIVE_SELECTOR" "$name" <<'PY'
@@ -102,7 +115,7 @@ grep -q -- '--test_arg=--skip --test_arg=api::tests::power_loss::consumer_vector
 grep -q -- '--//:windows_native_profile=facade_all' "$fixture/commands.txt"
 grep -q -- '--test_arg=--test-threads=4' "$fixture/commands.txt"
 grep -q -- '--test_arg=-test.count=1' "$fixture/commands.txt"
-for mode in zero failure missing-bep; do
+for mode in zero failure missing-bep truncated short-summary; do
   export WINDOWS_NATIVE_RESULTS="$fixture/refuse-$mode"
   if FAKE_NATIVE_MODE="$mode" bash "$root/scripts/run-windows-native-bazel.sh" transactions >"$fixture/refuse-$mode.log" 2>&1; then
     echo "native runner accepted $mode" >&2; exit 1

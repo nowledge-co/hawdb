@@ -108,7 +108,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Seeding the SDK lock failed" }
           cargo fmt --all -- --check
           if ($LASTEXITCODE -ne 0) { throw "Rust formatting failed" }
-          cargo test --locked --release --lib
+          # Rejects zero-exit runs whose libtest output is incomplete (#2060).
+          python ../../../scripts/check-rust-test-summaries.py run cargo test --locked --release --lib
           if ($LASTEXITCODE -ne 0) { throw "Native lifecycle tests failed" }
           cargo build --locked --release
           if ($LASTEXITCODE -ne 0) { throw "Rust staticlib build failed" }

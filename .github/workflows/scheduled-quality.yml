@@ -90,7 +90,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           RUSTFLAGS: -Zsanitizer=address
         run: >-
-          cargo +nightly test -p hawdb-vector-projection
+          bash scripts/cargo-test-required.sh +nightly -p hawdb-vector-projection
           -Zbuild-std
           --target x86_64-unknown-linux-gnu
           kernel::tests
