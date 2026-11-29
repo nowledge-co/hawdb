@@ -299,13 +299,12 @@ fn read_only_is_delivered_as_its_own_kind() {
 
 #[test]
 fn runtime_admission_refusal_is_delivered_as_its_own_kind() {
-    let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal {
-        code: "memory_saturated",
-        requested: 4096,
-        available: 0,
-        retryable: true,
-        waited: None,
-    });
+    let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal::new(
+        "memory_saturated",
+        4096,
+        0,
+        true,
+    ));
     let delivered = delivered(FfiError::open(&error));
     assert_eq!(
         delivered["kind"], "runtime_admission_refused",
@@ -499,4 +498,40 @@ fn runtime_admission_refusal_carries_its_reason_code() {
     assert_eq!(delivered_error["kind"], "runtime_admission_refused");
     assert_eq!(delivered_error["reason"], refusal.code, "{delivered_error}");
     assert!(delivered_error.get("path").is_none(), "{delivered_error}");
+}
+
+/// A nested refusal's outer context reaches hosts only in `message` (#2088):
+/// it adds no field and changes no other field.
+#[test]
+fn nested_runtime_admission_refusal_adds_context_only_to_the_message() {
+    let direct = hawdb::RuntimeAdmissionRefusal::new("background_task_saturated", 1, 0, true);
+    let nested = direct.clone().with_context("consumer publication permit");
+    let direct = delivered(FfiError::open(&HawDBError::RuntimeAdmissionRefused(direct)));
+    let nested = delivered(FfiError::open(&HawDBError::RuntimeAdmissionRefused(nested)));
+    let keys = |value: &serde_json::Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&nested), keys(&direct), "{nested}");
+    for (key, value) in direct.as_object().unwrap() {
+        if key != "message" {
+            assert_eq!(&nested[key], value, "{key}: {nested}");
+        }
+    }
+    assert_eq!(nested["kind"], "runtime_admission_refused");
+    assert_eq!(nested["reason"], "background_task_saturated");
+    assert_eq!(nested["retryable"], true);
+    assert_eq!(
+        direct["message"],
+        "execution error: runtime admission background_task_saturated: requested 1, available 0"
+    );
+    assert_eq!(
+        nested["message"],
+        "execution error: runtime admission background_task_saturated: requested 1, available 0 \
+         (in consumer publication permit)"
+    );
 }

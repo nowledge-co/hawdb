@@ -55,13 +55,12 @@ use std::num::{NonZeroU64, NonZeroUsize};
 fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
     assert_eq!(
         error,
-        &HawDBError::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal {
-            code: "background_task_saturated",
+        &HawDBError::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal::new(
+            "background_task_saturated",
             requested,
             available,
-            retryable,
-            waited: None,
-        }),
+            retryable
+        )),
         "{error}"
     );
 }

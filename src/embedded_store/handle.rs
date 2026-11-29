@@ -2485,10 +2485,7 @@ pub(super) fn admit_runtime(
         .map_err(|error| match error {
             RuntimeAdmissionWaitError::Refused { error, waited } => match HawDBError::from(error) {
                 HawDBError::RuntimeAdmissionRefused(refusal) => {
-                    HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal {
-                        waited,
-                        ..refusal
-                    })
+                    HawDBError::RuntimeAdmissionRefused(refusal.with_waited(waited))
                 }
                 other => other,
             },

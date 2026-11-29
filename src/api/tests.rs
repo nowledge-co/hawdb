@@ -2833,13 +2833,12 @@ fn idempotent_raw_insert_and_dirty_mark_commit_atomically_on_both_paths() {
 fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
     assert_eq!(
         error,
-        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal {
-            code: "background_task_saturated",
+        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal::new(
+            "background_task_saturated",
             requested,
             available,
-            retryable,
-            waited: None,
-        }),
+            retryable
+        )),
         "{error}"
     );
 }
