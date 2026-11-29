@@ -41,6 +41,10 @@ mod unchanged_relational_related_tests;
 mod resume_tests;
 
 #[cfg(test)]
+#[path = "graph_checkpoint_candidate/discard_crash_tests.rs"]
+mod discard_crash_tests;
+
+#[cfg(test)]
 #[path = "graph_checkpoint_candidate/verbatim_tests.rs"]
 mod verbatim_tests;
 

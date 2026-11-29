@@ -16,8 +16,12 @@ use super::*;
 use crate::Value;
 use std::collections::BTreeMap;
 
+/// Intentionally reverses the old "keep the parked candidate's memory and
+/// reuse it after recovery" design per #2081 ("hold nothing while queued"):
+/// the denied candidate releases execution, memory and its private base, and
+/// the owner re-prepares once pressure recovers.
 #[test]
-fn denied_candidate_releases_execution_and_reuses_its_memory_after_recovery() {
+fn denied_candidate_releases_execution_and_memory_then_reprepares_after_recovery() {
     let fixture = Fixture::new();
     let mut catalog = Catalog::default();
     let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
@@ -60,7 +64,6 @@ fn denied_candidate_releases_execution_and_reuses_its_memory_after_recovery() {
     observation.recv_timeout(Duration::from_secs(15)).unwrap();
     let base = fixture.0.join("checkpoint.1.hawdb");
     let bytes = std::fs::read(&base).unwrap();
-    let admitted_memory = resources.snapshot().admitted_memory_bytes;
     create(&mut store, &mut catalog, 2);
     {
         let mut state = control.lock().unwrap();
@@ -72,15 +75,19 @@ fn denied_candidate_releases_execution_and_reuses_its_memory_after_recovery() {
     let mut snapshot = resources.snapshot().resources;
     snapshot.memory.pressure = hawdb_qos::RuntimeMemoryPressure::Critical;
     resources.update_resources(snapshot);
+    // Freeze the owner's backoff clock so no retry starts while asserting.
+    let now = Instant::now();
+    control.set_frontend_time(now);
     resume.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = control.lock().unwrap();
-        if state.pending.is_some() && state.phase == Phase::Idle {
+        if state.memory_stall.denials > 0 && state.phase == Phase::Idle {
+            assert!(state.pending.is_none());
             break;
         }
         drop(state);
-        assert!(Instant::now() < deadline, "candidate did not park");
+        assert!(Instant::now() < deadline, "candidate was not released");
         std::thread::sleep(Duration::from_millis(5));
     }
     let parked = resources.snapshot();
@@ -91,16 +98,11 @@ fn denied_candidate_releases_execution_and_reuses_its_memory_after_recovery() {
     assert_eq!(parked.active_background_tasks, 0);
     assert_eq!(parked.active_blocking_tasks, 0);
     assert_eq!(parked.active_background_io_slots, 0);
-    assert_eq!(parked.admitted_memory_bytes, admitted_memory);
-    assert_eq!(std::fs::read(&base).unwrap(), bytes);
-    // Normal-pressure recovery must reuse the retained memory under a budget
-    // that cannot admit a second conservative whole-candidate reservation.
-    assert!(
-        store.checkpoint_candidate_admission_bytes().unwrap() * 2
-            > resources.snapshot().limits.memory_budget_bytes
-    );
+    assert_eq!(parked.admitted_memory_bytes, 0);
+    assert!(!base.exists(), "the released candidate discards its base");
     snapshot.memory.pressure = hawdb_qos::RuntimeMemoryPressure::Normal;
     resources.update_resources(snapshot);
+    control.set_frontend_time(now + MEMORY_RETRY_MAX_DELAY);
     loop {
         let mut state = control.lock().unwrap();
         if state.phase == Phase::Handoff {
@@ -112,7 +114,7 @@ fn denied_candidate_releases_execution_and_reuses_its_memory_after_recovery() {
         std::thread::sleep(Duration::from_millis(5));
     }
     owner.stop();
-    assert_eq!(std::fs::read(&base).unwrap(), bytes);
+    assert_ne!(std::fs::read(&base).unwrap(), bytes, "the base is rebuilt");
     assert_eq!(old.node_count_for_label(None), 1);
     assert_eq!(store.node_count_for_label(None), 2);
     for id in 0..2 {

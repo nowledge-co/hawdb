@@ -1,8 +1,8 @@
 # Memory-refused checkpoint owner releases its memory and reports a stall (#2081)
 
-Owner: `api::automatic_checkpoint::tests::memory_denial_release`; `embedded_store::checkpoint_stall_tests`; `embedded_store::checkpoint_stall_measure`; `api::automatic_checkpoint::tests::planning_retry::permanently_denied_retries_traverse_an_unchanged_source_only_once`; `api::automatic_checkpoint::tests::planning_recovery::permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint`
-Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane)
-Replay: `cargo test --locked -p hawdb --lib memory_denial_release`; `cargo test --locked -p hawdb --lib checkpoint_stall_tests`; `HAWDB_2081_MEASURE_SECS=30 cargo test --locked -p hawdb --lib checkpoint_stall_measure -- --ignored --nocapture`
+Owner: `api::automatic_checkpoint::tests::memory_denial_release`; `api::automatic_checkpoint::tests::resume`; `api::automatic_checkpoint::tests::execution_progress`; `api::automatic_checkpoint::tests::manual::ordinary_manual_completes_while_automatic_memory_admission_is_denied`; `api::automatic_checkpoint::tests::manual::concurrent_manual_completes_while_automatic_memory_admission_is_denied`; `store::graph_checkpoint_candidate::discard_crash_tests`; `embedded_store::checkpoint_stall_tests`; `embedded_store::checkpoint_stall_measure`; `api::automatic_checkpoint::tests::planning_retry::permanently_denied_retries_traverse_an_unchanged_source_only_once`; `api::automatic_checkpoint::tests::planning_recovery::permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint`
+Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/storage:hawdb_storage_tests` (existing storage unit lane)
+Replay: `cargo test --locked -p hawdb --lib memory_denial_release`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::resume`; `cargo test --locked -p hawdb-storage --lib discard_crash_tests`; `HAWDB_2081_REPREPARE_NODES=2048 cargo test --locked -p hawdb --lib measure_catch_up_refusal_repreparation_cost -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib checkpoint_stall_tests`; `HAWDB_2081_MEASURE_SECS=30 cargo test --locked -p hawdb --lib checkpoint_stall_measure -- --ignored --nocapture`
 
 A preparation round refused working memory must release all of that round's
 memory before the owner defers: the paused frame, its retained-memory leases
@@ -28,6 +28,29 @@ segments. `checkpoint_stall_tests` drives the same stall through
 (about 2.1 MiB of admission each), and checks
 `capacity_below_checkpoint_floor` for 3 MiB (true) and 64 MiB (false)
 governors.
+
+`prepared_candidate_refused_during_catch_up_releases_memory_and_backs_off`
+pauses a fully prepared candidate before catch-up (test-only
+`catch_up_probe`), commits a suffix and reserves all remaining governor
+memory, so a catch-up allocation is refused three times: each time the
+candidate's leases, owner charge and private base are released (0 bytes
+admitted), the backoff and stall counter advance, and a 32 MiB foreground
+admission and a write succeed; once memory is free the checkpoint publishes
+and the stall, counter and backoff reset. Six older cases intentionally
+reverse the former "keep the parked candidate's memory" design ("hold
+nothing while queued"): `resume::{synchronous,relaxed}_denial_releases_the_base_and_recovery_reprepares_without_a_write`,
+`resume::shutdown_after_released_candidate_while_observers_keep_control_alive`,
+`execution_progress::denied_candidate_releases_execution_and_memory_then_reprepares_after_recovery`
+and the two `manual::*_manual_completes_while_automatic_memory_admission_is_denied`
+cases now assert release (no pending candidate, base removed, 0 admitted)
+and re-preparation or manual completion; they freeze the owner's backoff
+clock while asserting. `discard_crash_tests` cover the discard's crash
+safety: a crash before the removal (artifacts retained) and after it both
+reopen with intact data and the next checkpoint leaves no unpublished
+checkpoint generation, and `discard_prepared_checkpoint` refuses a
+generation the published manifest references.
+`measure_catch_up_refusal_repreparation_cost` is `#[ignore]`d and prints the
+wall time, CPU and write volume of the re-preparation one refusal causes.
 
 `unrelated_wal_generation_change_keeps_stall_and_backoff`
 makes the next submit see another WAL generation with no published
