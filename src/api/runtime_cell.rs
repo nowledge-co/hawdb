@@ -433,6 +433,12 @@ impl BranchRuntimeCell {
         self.publication.report()
     }
 
+    pub(super) fn automatic_checkpoint_stall(
+        &self,
+    ) -> Result<Option<super::AutomaticCheckpointStall>> {
+        self.publication.stall()
+    }
+
     pub(super) fn suspend_automatic_checkpoint(&mut self) -> Result<Option<Suspension>> {
         self.get()?;
         if self.automatic.get().is_none_or(Option::is_none) {

@@ -588,6 +588,16 @@ impl EmbeddedStoreHandle {
         self.inner.lock_metrics()
     }
 
+    /// [`crate::Database::automatic_checkpoint_stall`] through the admitted
+    /// embedded facade: whether the automatic checkpoint owner is repeatedly
+    /// refused memory (#2081). `None` when the store has no automatic owner.
+    pub fn automatic_checkpoint_stall(&self) -> Result<Option<crate::AutomaticCheckpointStall>> {
+        self.read_store()?
+            .graph
+            .database()
+            .automatic_checkpoint_stall()
+    }
+
     pub fn runtime_governor_snapshot(&self) -> Result<RuntimeGovernorSnapshot> {
         Ok(self.read_store()?.runtime_governor_snapshot())
     }

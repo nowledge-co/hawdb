@@ -208,6 +208,8 @@ mod admission_wait_tests;
 mod app_read_snapshot_tests;
 #[cfg(test)]
 mod candidate_facade_tests;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+mod checkpoint_stall_tests;
 #[cfg(test)]
 mod exact_candidate_tests;
 #[cfg(test)]

@@ -89,10 +89,9 @@ fn permanently_denied_retries_traverse_an_unchanged_source_only_once() {
         assert_eq!(denial.available, 0);
         assert!(report.memory_denial.is_some());
         assert!(!denial.is_retryable());
-        assert_eq!(
-            resources.snapshot().admitted_memory_bytes,
-            OWNER_MEMORY_BYTES
-        );
+        // A memory-refused round releases its frame and owner charge (#2081).
+        assert!(source.preparing.is_none());
+        assert_eq!(resources.snapshot().admitted_memory_bytes, 0);
         assert_eq!(resources.snapshot().active_background_tasks, 0);
         assert_eq!(resources.snapshot().active_background_io_slots, 0);
         assert_eq!(store.checkpoint_source_identity(), Some(identity));
