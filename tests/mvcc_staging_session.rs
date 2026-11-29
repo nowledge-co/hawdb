@@ -122,13 +122,6 @@ fn setup(cold: bool) -> (Root, Database, SearchOutOfCoreReader, u64) {
         .unwrap();
     db.query_sql("CREATE TABLE unrelated (id TEXT PRIMARY KEY)")
         .unwrap();
-    // Settle the empty table's schema checkpoint now, as an embedder's open
-    // flow does (#2063). Otherwise the automatic owner settles it while the
-    // tests stage and publish, and adopting that checkpoint currently lowers
-    // the known-durable epoch, so a `RequireKnownDurable` publication is
-    // refused as `SourceNotDurable`: tracked as #2066; remove this call when
-    // that is fixed.
-    db.settle_pending_schema_checkpoints().unwrap();
     let c = db.commit_epoch().unwrap();
     let mut base = SearchOutOfCoreGenerationWriter::create(
         &search,
