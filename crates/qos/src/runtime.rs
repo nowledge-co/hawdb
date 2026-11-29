@@ -21,6 +21,7 @@ use crate::process_memory::{
 use crate::resource::RuntimeResourceDetector;
 use crate::{IoConcurrencyBudget, RuntimeMemoryPressure, RuntimeResourceSnapshot};
 use hawdb_core::time::{Duration, Instant};
+pub use hawdb_core::{RuntimeAdmissionCode, RuntimeAdmissionError};
 use hawdb_core::{
     RuntimeCancellationReason, RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit,
     RuntimeMemoryReservation, RuntimeTaskContext,
@@ -343,76 +344,6 @@ pub struct RuntimeGovernorLimits {
     pub memory_capacity_bytes: u64,
     pub memory_budget_bytes: u64,
     pub result_budget_bytes: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeAdmissionCode {
-    QueuedAhead,
-    ForegroundTaskSaturated,
-    BackgroundTaskSaturated,
-    BlockingTaskSaturated,
-    CpuSaturated,
-    MemorySaturated,
-    IoSaturated,
-    ResultBudgetExceeded,
-    MemoryPressure,
-}
-
-impl RuntimeAdmissionCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::QueuedAhead => "queued_ahead",
-            Self::ForegroundTaskSaturated => "foreground_task_saturated",
-            Self::BackgroundTaskSaturated => "background_task_saturated",
-            Self::BlockingTaskSaturated => "blocking_task_saturated",
-            Self::CpuSaturated => "cpu_saturated",
-            Self::MemorySaturated => "memory_saturated",
-            Self::IoSaturated => "io_saturated",
-            Self::ResultBudgetExceeded => "result_budget_exceeded",
-            Self::MemoryPressure => "memory_pressure",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeAdmissionError {
-    pub code: RuntimeAdmissionCode,
-    pub requested: u64,
-    pub available: u64,
-    pub retryable: bool,
-}
-
-impl RuntimeAdmissionError {
-    pub const fn is_retryable(self) -> bool {
-        self.retryable
-    }
-}
-
-impl Display for RuntimeAdmissionError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "runtime admission {}: requested {}, available {}",
-            self.code.as_str(),
-            self.requested,
-            self.available
-        )
-    }
-}
-
-impl Error for RuntimeAdmissionError {}
-
-/// Admission refusals reach `HawDBError` callers typed, never as a string.
-impl From<RuntimeAdmissionError> for hawdb_core::HawDBError {
-    fn from(error: RuntimeAdmissionError) -> Self {
-        Self::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal {
-            code: error.code.as_str(),
-            requested: error.requested,
-            available: error.available,
-            retryable: error.retryable,
-            waited: None,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

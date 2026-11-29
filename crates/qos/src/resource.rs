@@ -136,7 +136,7 @@ impl RuntimeResourceDetector {
             detect_host_memory(&mut self.system, System::new);
 
         #[cfg(target_os = "linux")]
-        {
+        let mut snapshot = {
             let cgroup = LinuxCgroupSnapshot::detect();
             resource_snapshot_from_cgroup(
                 host_parallelism,
@@ -144,10 +144,10 @@ impl RuntimeResourceDetector {
                 host_available_bytes,
                 &cgroup,
             )
-        }
+        };
 
         #[cfg(not(target_os = "linux"))]
-        RuntimeResourceSnapshot::from_parts(
+        let mut snapshot = RuntimeResourceSnapshot::from_parts(
             RuntimeResourceBudget::from_limits(host_parallelism, None, None),
             RuntimeMemorySnapshot::from_limits(
                 host_total_bytes,
@@ -156,8 +156,32 @@ impl RuntimeResourceDetector {
                 None,
                 None,
             ),
-        )
+        );
+        snapshot.cpu = snapshot.cpu.with_test_background_slots();
+        snapshot
     }
+}
+
+/// Test-only override of the detected background parallelism.
+///
+/// The detected background parallelism is a quarter of the effective CPUs,
+/// so a developer machine has several background task slots while a small CI
+/// runner (fewer than eight CPUs) has one. Setting this variable to a
+/// positive integer caps the *detected* background parallelism, so a large
+/// host reproduces a small runner's single background slot. Explicit
+/// `RuntimeResourceBudget::from_limits` snapshots and an explicit
+/// `RuntimeGovernorConfig::background_task_limit` are unaffected. Read once
+/// per process.
+#[doc(hidden)]
+pub const TEST_BACKGROUND_SLOTS_ENV: &str = "HAWDB_TEST_BACKGROUND_SLOTS";
+
+fn test_background_slots() -> Option<NonZeroUsize> {
+    static SLOTS: std::sync::OnceLock<Option<NonZeroUsize>> = std::sync::OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        std::env::var(TEST_BACKGROUND_SLOTS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<NonZeroUsize>().ok())
+    })
 }
 
 impl RuntimeResourceBudget {
@@ -167,7 +191,15 @@ impl RuntimeResourceBudget {
         let (quota, cpuset) = linux_cgroup_cpu_limits();
         #[cfg(not(target_os = "linux"))]
         let (quota, cpuset) = (None, None);
-        Self::from_limits(host, quota, cpuset)
+        Self::from_limits(host, quota, cpuset).with_test_background_slots()
+    }
+
+    /// Applies [`TEST_BACKGROUND_SLOTS_ENV`] to a detected budget.
+    fn with_test_background_slots(mut self) -> Self {
+        if let Some(slots) = test_background_slots() {
+            self.background_parallelism = self.background_parallelism.min(slots);
+        }
+        self
     }
 
     pub fn from_limits(

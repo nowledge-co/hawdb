@@ -856,6 +856,7 @@ test_suite(
         ":hawdb_mvcc_joined_reads_minimal_tests",
         ":hawdb_mvcc_staging_session_tests",
         ":hawdb_mvcc_staging_session_minimal_tests",
+        ":hawdb_mvcc_staging_session_single_background_slot_tests",
         ":hawdb_mvcc_baseline_comparison_tests",
         ":hawdb_mvcc_baseline_comparison_minimal_tests",
         ":hawdb_mvcc_full_source_tests",
@@ -1102,6 +1103,28 @@ sh_test(
         ("_minimal", ":hawdb_minimal"),
     ]
 ]
+
+# The same cases with the detected background parallelism capped at one slot,
+# as on a small (fewer than eight CPU) runner, so races between Consumer
+# publication and the automatic checkpoint owner reproduce on large Linux
+# hosts too (#2069).
+rust_test(
+    name = "hawdb_mvcc_staging_session_single_background_slot_tests",
+    crate_features = windows_native_features("hawdb", []),
+    crate_root = "tests/mvcc_staging_session.rs",
+    srcs = [
+        "tests/mvcc_staging_session.rs",
+        "tests/support/embedded_consumer_coverage.rs",
+        "tests/support/projection_coverage.rs",
+        "tests/support/registered_consumer_coverage.rs",
+    ],
+    edition = "2024",
+    env = {"HAWDB_TEST_BACKGROUND_SLOTS": "1"},
+    deps = [
+        ":hawdb",
+        "//crates/storage:hawdb_storage",
+    ],
+)
 
 rust_test(
     name = "hawdb_search_generation_context_tests",

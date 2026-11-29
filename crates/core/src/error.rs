@@ -31,7 +31,7 @@ pub use storage_format::{
 mod admission;
 mod relational;
 mod wal_record;
-pub use admission::RuntimeAdmissionRefusal;
+pub use admission::{RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal};
 pub use relational::{find_relational_error_kind, RelationalErrorKind, RelationalErrorSurface};
 pub use wal_record::{WalRecordLimit, WalRecordLimitError};
 
@@ -868,11 +868,15 @@ impl HawDBError {
         }
     }
 
-    /// Preserve task stops and I/O-wave reservation mismatches through error
-    /// wrappers; all other causes keep their existing execution diagnostic.
+    /// Preserve task stops, runtime admission refusals and I/O-wave
+    /// reservation mismatches through error wrappers; all other causes keep
+    /// their existing execution diagnostic.
     pub fn from_execution_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
+        }
+        if let Some(refusal) = find_runtime_admission_refusal(&error) {
+            return Self::RuntimeAdmissionRefused(refusal);
         }
         match find_runtime_io_wave_reservation(&error) {
             Some((requested_slots, reserved_slots)) => Self::RuntimeIoWaveReservationExceeded {
@@ -1189,6 +1193,34 @@ fn find_runtime_io_wave_reservation(
 }
 
 /// The cancellation reason of a stopped runtime task in `error`'s cause chain.
+fn find_runtime_admission_refusal(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<RuntimeAdmissionRefusal> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<RuntimeAdmissionError>() {
+            return Some(error.refusal());
+        }
+        if let Some(refusal) = error.downcast_ref::<RuntimeAdmissionRefusal>() {
+            return Some(*refusal);
+        }
+        if let Some(HawDBError::RuntimeAdmissionRefused(refusal)) =
+            error.downcast_ref::<HawDBError>()
+        {
+            return Some(*refusal);
+        }
+        // io::Error hides its boxed cause from Error::source.
+        if let Some(error) = error.downcast_ref::<std::io::Error>()
+            && let Some(inner) = error.get_ref()
+            && let Some(refusal) = find_runtime_admission_refusal(inner)
+        {
+            return Some(refusal);
+        }
+        current = error.source();
+    }
+    None
+}
+
 fn find_runtime_task_stop(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<crate::RuntimeCancellationReason> {
@@ -1317,6 +1349,69 @@ mod runtime_io_wave_tests {
                 crate::RuntimeCancellationReason::DeadlineExceeded,
             )),
             HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::DeadlineExceeded)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod runtime_admission_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapper(RuntimeAdmissionError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "publication refused: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    fn refusal(retryable: bool) -> RuntimeAdmissionError {
+        RuntimeAdmissionError {
+            code: RuntimeAdmissionCode::BackgroundTaskSaturated,
+            requested: 1,
+            available: 0,
+            retryable,
+        }
+    }
+
+    #[test]
+    fn admission_refusal_in_the_cause_chain_stays_typed() {
+        for retryable in [true, false] {
+            let expected = HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
+                code: "background_task_saturated",
+                requested: 1,
+                available: 0,
+                retryable,
+                waited: None,
+            });
+            for error in [
+                HawDBError::from(refusal(retryable)),
+                HawDBError::from_execution_error(refusal(retryable)),
+                HawDBError::from_execution_error(Wrapper(refusal(retryable))),
+                HawDBError::from_execution_error(std::io::Error::other(refusal(retryable))),
+                HawDBError::from_execution_error(std::io::Error::other(HawDBError::from(refusal(
+                    retryable,
+                )))),
+            ] {
+                assert_eq!(error, expected);
+                assert_eq!(error.code(), "runtime_admission_refused");
+                assert_eq!(error.is_retryable(), retryable);
+            }
+        }
+    }
+
+    #[test]
+    fn task_stop_still_wins_over_admission_text() {
+        assert!(matches!(
+            HawDBError::from_execution_error(crate::RuntimeCancellationReason::Cancelled),
+            HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled)
         ));
     }
 }
