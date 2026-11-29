@@ -43,6 +43,7 @@ const SHARED_HOST_RESULT_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const MOBILE_RESULT_BUDGET_BYTES: u64 = 2 * 1024 * 1024;
 const IO_WAVE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const BACKGROUND_ADMISSION_AGING: Duration = Duration::from_millis(100);
+const FEEDBACK_ADMISSION_AGING: Duration = Duration::from_secs(1);
 /// Upper bound on one park of a synchronous admission waiter. Waiters are
 /// woken by the admission signal; this only bounds how stale a host resource
 /// sample or an un-signalled capacity change can leave a parked thread.
@@ -570,6 +571,15 @@ struct RuntimeGovernorState {
     pressure_adjustments: u64,
 }
 
+#[derive(Clone)]
+struct AdmissionFeedback(Arc<dyn Fn() -> usize + Send + Sync>);
+
+impl std::fmt::Debug for AdmissionFeedback {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AdmissionFeedback(..)")
+    }
+}
+
 #[derive(Debug)]
 struct RuntimeAdmissionQueueEntry {
     id: u64,
@@ -577,6 +587,9 @@ struct RuntimeAdmissionQueueEntry {
     priority: RuntimeWorkPriority,
     /// Queue order: selection, aging and immediate preemption use the rank.
     rank: RuntimeWorkPriority,
+    interactive: bool,
+    interactive_overtaken: bool,
+    feedback: Option<AdmissionFeedback>,
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     /// A Foreground waiter that a Background waiter was admitted ahead of.
@@ -632,6 +645,8 @@ pub struct RuntimeAdmissionWaiter {
     id: u64,
     priority: RuntimeWorkPriority,
     rank: RuntimeWorkPriority,
+    interactive: bool,
+    feedback: bool,
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     observed_generation: u64,
@@ -647,14 +662,26 @@ impl RuntimeAdmissionWaiter {
         self.rank
     }
 
-    /// Returns the one-shot deadline at which background aging may change
-    /// this waiter's admission order.
+    /// Returns the one-shot deadline at which aging may change this waiter's
+    /// admission order.
     pub fn next_priority_change_at(&self) -> Option<Instant> {
-        if self.rank != RuntimeWorkPriority::Background {
+        if self.interactive {
             return None;
         }
-        let deadline = self.enqueued_at.checked_add(BACKGROUND_ADMISSION_AGING)?;
-        (deadline > Instant::now()).then_some(deadline)
+        let now = Instant::now();
+        let interactive_deadline = self.enqueued_at.checked_add(BACKGROUND_ADMISSION_AGING);
+        let feedback_deadlines = (1..=2).filter_map(|interval| {
+            self.feedback
+                .then(|| {
+                    self.enqueued_at
+                        .checked_add(FEEDBACK_ADMISSION_AGING * interval)
+                })
+                .flatten()
+        });
+        interactive_deadline
+            .into_iter()
+            .chain(feedback_deadlines)
+            .find(|deadline| *deadline > now)
     }
 
     /// Waits until admission order or resource availability may have changed.
@@ -965,7 +992,48 @@ impl RuntimeGovernor {
         priority: RuntimeWorkPriority,
         rank: RuntimeWorkPriority,
     ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(priority, rank, false, None)
+    }
+
+    /// Joins the existing foreground resource pool with an interactive queue
+    /// preference. Older ordinary foreground work can still age ahead.
+    #[doc(hidden)]
+    pub fn admission_waiter_interactive(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+    ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(priority, rank, true, None)
+    }
+
+    /// Orders ordinary foreground waiters using live scheduler feedback.
+    #[doc(hidden)]
+    pub fn admission_waiter_feedback(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+        feedback: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) -> RuntimeAdmissionWaiter {
+        self.admission_waiter_with_interactive(
+            priority,
+            rank,
+            false,
+            Some(AdmissionFeedback(feedback)),
+        )
+    }
+
+    fn admission_waiter_with_interactive(
+        &self,
+        priority: RuntimeWorkPriority,
+        rank: RuntimeWorkPriority,
+        interactive: bool,
+        feedback: Option<AdmissionFeedback>,
+    ) -> RuntimeAdmissionWaiter {
         let rank = priority.lowered_by(rank);
+        let interactive = interactive && rank == RuntimeWorkPriority::Foreground;
+        let feedback = (rank == RuntimeWorkPriority::Foreground)
+            .then_some(feedback)
+            .flatten();
         let signal = Arc::new(RuntimeAdmissionSignal::default());
         let enqueued_at = Instant::now();
         let id = {
@@ -978,6 +1046,9 @@ impl RuntimeGovernor {
                     id,
                     priority,
                     rank,
+                    interactive,
+                    interactive_overtaken: false,
+                    feedback: feedback.clone(),
                     enqueued_at,
                     signal: Arc::clone(&signal),
                     overtaken: false,
@@ -990,6 +1061,8 @@ impl RuntimeGovernor {
             id,
             priority,
             rank,
+            interactive,
+            feedback: feedback.is_some(),
             enqueued_at,
             signal,
             observed_generation: 0,
@@ -1095,6 +1168,17 @@ impl RuntimeGovernor {
                 None => {
                     if let Some(waiter) = waiter {
                         remove_admission_waiter(&mut state, waiter.id);
+                        if waiter.rank == RuntimeWorkPriority::Foreground
+                            && !waiter.interactive
+                            && Instant::now().saturating_duration_since(waiter.enqueued_at)
+                                >= BACKGROUND_ADMISSION_AGING
+                        {
+                            for entry in &mut state.admission_waiters {
+                                if entry.interactive {
+                                    entry.interactive_overtaken = true;
+                                }
+                            }
+                        }
                         // A queued Background waiter is admitted only when
                         // selected, so every Foreground waiter still queued
                         // was just overtaken by an aged Background waiter.
@@ -1957,10 +2041,9 @@ fn contends_with_waiter(
 
 /// Selects the waiter whose turn it is.
 ///
-/// Foreground waiters go first, FIFO. An aged Background waiter (queued for
-/// `BACKGROUND_ADMISSION_AGING`) goes ahead of them so it cannot starve, but
-/// only while the oldest Foreground waiter has not already been overtaken:
-/// each Foreground waiter yields to aged Background work at most once.
+/// Interactive Foreground work goes ahead of younger ordinary Foreground work.
+/// An aged ordinary waiter may pass once, then a waiting interactive request
+/// gets its turn. Aged Background work retains its existing bounded preference.
 fn selected_admission_waiter(
     waiters: &VecDeque<RuntimeAdmissionQueueEntry>,
     now: Instant,
@@ -1978,6 +2061,41 @@ fn selected_admission_waiter(
         return Some((index, true));
     }
     if let Some(index) = foreground {
+        if let Some(interactive) = waiters.iter().position(|waiter| waiter.interactive) {
+            let oldest = &waiters[index];
+            let aged = !oldest.interactive
+                && now.saturating_duration_since(oldest.enqueued_at) >= BACKGROUND_ADMISSION_AGING;
+            if !aged || waiters[interactive].interactive_overtaken {
+                return Some((interactive, false));
+            }
+        }
+        if waiters[index].feedback.is_some() {
+            let mut best = index;
+            let level = |entry: &RuntimeAdmissionQueueEntry| {
+                let initial = entry
+                    .feedback
+                    .as_ref()
+                    .map_or(0, |feedback| (feedback.0)().min(2));
+                let age = now.saturating_duration_since(entry.enqueued_at).as_millis()
+                    / FEEDBACK_ADMISSION_AGING.as_millis();
+                initial.saturating_sub(usize::try_from(age).unwrap_or(usize::MAX))
+            };
+            let mut best_level = level(&waiters[best]);
+            for (candidate, entry) in waiters.iter().enumerate().skip(index + 1) {
+                if entry.rank != RuntimeWorkPriority::Foreground {
+                    continue;
+                }
+                if entry.feedback.is_none() || entry.interactive {
+                    break;
+                }
+                let candidate_level = level(entry);
+                if candidate_level < best_level {
+                    best = candidate;
+                    best_level = candidate_level;
+                }
+            }
+            return Some((best, false));
+        }
         return Some((index, false));
     }
     waiters.front().map(|_| (0, false))
