@@ -323,7 +323,9 @@ pub struct RuntimeTaskContext {
     work_budget: Option<Arc<work::RuntimeWorkBudget>>,
     admission_priority: RuntimeWorkPriority,
     admission_queue_priority: RuntimeWorkPriority,
-    admission_wait: RuntimeAdmissionWait,
+    /// `None` until a caller sets a policy; it then reads as
+    /// [`RuntimeAdmissionWait::Refuse`].
+    admission_wait: Option<RuntimeAdmissionWait>,
     admission_trace: Option<RuntimeAdmissionTrace>,
 }
 
@@ -380,7 +382,7 @@ impl RuntimeTaskContext {
             work_budget: None,
             admission_priority: RuntimeWorkPriority::Foreground,
             admission_queue_priority: RuntimeWorkPriority::Foreground,
-            admission_wait: RuntimeAdmissionWait::Refuse,
+            admission_wait: None,
             admission_trace: None,
         }
     }
@@ -484,7 +486,7 @@ impl RuntimeTaskContext {
                 .admission_queue_priority
                 .lowered_by(request.admission_queue_priority),
             admission_wait: match self.admission_wait {
-                RuntimeAdmissionWait::Refuse => request.admission_wait,
+                None | Some(RuntimeAdmissionWait::Refuse) => request.admission_wait,
                 wait => wait,
             },
             admission_trace: self
@@ -575,13 +577,26 @@ impl RuntimeTaskContext {
     }
 
     /// Like [`Self::with_admission_wait`] with an explicit policy, including
-    /// [`RuntimeAdmissionWait::Refuse`] to restore the default.
+    /// [`RuntimeAdmissionWait::Refuse`] to restore the default. An explicitly
+    /// set `Refuse` never waits, even in an operation that applies its own
+    /// default wait to a context whose policy is unset (see
+    /// [`Self::explicit_admission_wait`]).
     pub fn with_admission_wait_policy(mut self, wait: RuntimeAdmissionWait) -> Self {
-        self.admission_wait = wait;
+        self.admission_wait = Some(wait);
         self
     }
 
+    /// The admission wait policy; [`RuntimeAdmissionWait::Refuse`] when none
+    /// was set.
     pub fn admission_wait(&self) -> RuntimeAdmissionWait {
+        self.admission_wait.unwrap_or_default()
+    }
+
+    /// The admission wait policy a caller set explicitly, or `None` when it
+    /// was left unset. An explicitly set [`RuntimeAdmissionWait::Refuse`]
+    /// never waits; an unset policy lets an operation apply its own default
+    /// wait (Consumer publication waits up to 5 s).
+    pub fn explicit_admission_wait(&self) -> Option<RuntimeAdmissionWait> {
         self.admission_wait
     }
 
@@ -1024,6 +1039,14 @@ mod tests {
             RuntimeWorkPriority::Foreground
         );
         assert_eq!(default.admission_wait(), RuntimeAdmissionWait::Refuse);
+        assert_eq!(default.explicit_admission_wait(), None);
+        assert_eq!(
+            default
+                .clone()
+                .with_admission_wait_policy(RuntimeAdmissionWait::Refuse)
+                .explicit_admission_wait(),
+            Some(RuntimeAdmissionWait::Refuse)
+        );
 
         let unbounded = default
             .clone()

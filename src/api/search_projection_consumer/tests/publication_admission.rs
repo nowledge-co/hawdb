@@ -127,3 +127,23 @@ fn cancelled_publication_wait_is_a_task_stop() {
         HawDBError::RuntimeTaskStopped(hawdb_core::RuntimeCancellationReason::Cancelled)
     ));
 }
+
+#[test]
+fn explicit_refuse_policy_refuses_a_held_background_slot_at_once() {
+    let fixture = Fixture::new();
+    let (mut db, _consumer, governor, _suspension) = database_with_consumer(&fixture);
+    let _held = saturate_background(&governor);
+    let task = RuntimeTaskContext::default()
+        .with_admission_wait_policy(hawdb_core::RuntimeAdmissionWait::Refuse);
+    let started = Instant::now();
+    let error = db
+        .consumer_publication_permit_for_task(64 << 20, 0, &task)
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        panic!("expected a typed admission refusal, got {error:?}");
+    };
+    assert_eq!(refusal.code, "background_task_saturated");
+    assert!(refusal.retryable);
+    assert_eq!(refusal.waited, None);
+}

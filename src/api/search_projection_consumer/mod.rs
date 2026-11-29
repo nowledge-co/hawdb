@@ -59,18 +59,44 @@ pub use definition::{
 /// the retryable `RuntimeAdmissionRefused` (`background_task_saturated`).
 const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The admission deadline for a Consumer publication under `task`: the task's
-/// own admission wait policy when it sets one, otherwise
+/// The admission wait policy for a Consumer publication under `task`: the
+/// task's own policy when the caller set one (an explicit
+/// [`RuntimeAdmissionWait::Refuse`] refuses at once), otherwise a wait of
 /// [`CONSUMER_PUBLICATION_ADMISSION_WAIT`]. The task's cancellation and
-/// deadline still stop the wait.
-fn consumer_publication_wait_until(task: &RuntimeTaskContext) -> Option<hawdb_core::time::Instant> {
-    match task.admission_wait() {
+/// deadline still stop a wait.
+///
+/// [`RuntimeAdmissionWait::Refuse`]: hawdb_core::RuntimeAdmissionWait::Refuse
+fn consumer_publication_wait(task: &RuntimeTaskContext) -> hawdb_core::RuntimeAdmissionWait {
+    task.explicit_admission_wait().unwrap_or_else(|| {
+        hawdb_core::time::Instant::now()
+            .checked_add(CONSUMER_PUBLICATION_ADMISSION_WAIT)
+            .map_or(
+                hawdb_core::RuntimeAdmissionWait::Unbounded,
+                hawdb_core::RuntimeAdmissionWait::Until,
+            )
+    })
+}
+
+/// Admits `request` for a Consumer publication under `task`, waiting in the
+/// governor's queue as [`consumer_publication_wait`] decides.
+fn admit_consumer_publication(
+    governor: &hawdb_qos::RuntimeGovernor,
+    request: hawdb_qos::RuntimeWorkRequest,
+    task: &RuntimeTaskContext,
+) -> std::result::Result<hawdb_qos::RuntimePermit, hawdb_qos::RuntimeAdmissionWaitError> {
+    let wait_until = match consumer_publication_wait(task) {
+        hawdb_core::RuntimeAdmissionWait::Refuse => {
+            return governor.try_admit(request).map_err(|error| {
+                hawdb_qos::RuntimeAdmissionWaitError::Refused {
+                    error,
+                    waited: None,
+                }
+            });
+        }
         hawdb_core::RuntimeAdmissionWait::Until(deadline) => Some(deadline),
         hawdb_core::RuntimeAdmissionWait::Unbounded => None,
-        hawdb_core::RuntimeAdmissionWait::Refuse => {
-            hawdb_core::time::Instant::now().checked_add(CONSUMER_PUBLICATION_ADMISSION_WAIT)
-        }
-    }
+    };
+    governor.admit_waiting(request, task, wait_until)
 }
 
 impl Database {
@@ -1328,8 +1354,7 @@ impl Database {
         });
         let request = hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
             .with_io_wave_slots(1);
-        self.consumer_governor()?
-            .admit_waiting(request, task, consumer_publication_wait_until(task))
+        admit_consumer_publication(&self.consumer_governor()?, request, task)
             .map(Arc::new)
             .map_err(|error| match error {
                 hawdb_qos::RuntimeAdmissionWaitError::Refused { error, .. } => {
@@ -1365,8 +1390,7 @@ impl Database {
         let request = hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
             .with_result_bytes(result_bytes)
             .with_io_wave_slots(1);
-        self.consumer_governor()?
-            .admit_waiting(request, task, consumer_publication_wait_until(task))
+        admit_consumer_publication(&self.consumer_governor()?, request, task)
             .map(Arc::new)
             .map_err(|error| match error {
                 hawdb_qos::RuntimeAdmissionWaitError::Refused { error, waited } => {
