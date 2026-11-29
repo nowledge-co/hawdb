@@ -262,12 +262,37 @@ measurements, and conclusions. Keep compilation/test run logs and build
 troubleshooting outside the repository; summarize validation in the PR instead
 of storing its console output under `docs/benchmarks/`.
 
+### TLA+ model changes
+
+CI checks the TLA+ models (`docs/tla/`) only after merge, in the `ci/skein-tla`
+postsubmit; there is no pre-merge model-checking job. A PR that adds or changes
+a `.tla` or `.cfg` file must therefore carry its own TLC result for every
+changed model:
+
+```bash
+bazel build //docs/tla:<Model>_check.run
+grep -E 'Model checking completed|states generated' \
+  bazel-bin/docs/tla/<Model>_check.run.tlc-evidence/tlc.log
+cat bazel-bin/docs/tla/<Model>_check.run.tlc-evidence/result.txt
+```
+
+The action is keyed by the model, its configuration and the pinned TLC JAR, so
+a changed model always reruns, and a cache hit reuses the log of a run with the
+same inputs. Paste the `Model checking completed. No error has been found.`
+line, the generated and distinct state counts, and the `result.txt` outcome
+(`ok`, exit `0`) into the PR's evidence section. When the change adds a new
+property or invariant, also name it and confirm it is listed in the `.cfg`.
+
 ## Review and merge
 
 Before approving a PR, verify that its `Issue Number:` line references an
 existing, relevant issue and that each `close` or `ref` relationship matches
 the delivered scope. Request an issue or a corrected relationship when this
 requirement is not met; documentation and maintenance PRs follow the same rule.
+
+For a PR that changes `docs/tla/`, verify that the evidence section contains
+the TLC result described in [TLA+ model changes](#tla-model-changes) for every
+changed model, at the current head; request it when missing.
 
 Reviewers explain findings with the trigger, violated invariant or measurable
 impact, relevant source path, and a focused correction or validation request.

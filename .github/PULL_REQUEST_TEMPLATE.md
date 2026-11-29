@@ -37,7 +37,11 @@ same cause. For optimizations, discuss small/bulk workloads and resource costs. 
 <!-- Check only evidence obtained for this change. Give exact commands, tested
 revision, features/profile, outcome, and relevant counts or artifact links.
 Record not-run checks and their reasons. A planned test is not a passing test.
-Review CONTRIBUTING.md for change-specific coverage and local fuzz commands. -->
+Review CONTRIBUTING.md for change-specific coverage and local fuzz commands.
+If this PR changes a TLA+ model under docs/tla/, paste each changed model's
+TLC result ("Model checking completed. No error has been found.", state counts,
+result.txt); CI model-checks only after merge (CONTRIBUTING.md, TLA+ model
+changes). -->
 
 - [ ] Unit or regression tests
 - [ ] Embedded API / query integration tests
