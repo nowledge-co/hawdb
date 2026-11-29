@@ -981,6 +981,23 @@ fn kind_ids(db: &mut Database, table: &str, kind: &str) -> Vec<String> {
     ids
 }
 
+/// Opens `path` without the automatic checkpoint owner, which otherwise
+/// settles a pending empty-table schema checkpoint soon after its DDL
+/// (#2063). Tests of the synchronous deferral itself use it.
+fn open_without_owner(path: &std::path::Path) -> Database {
+    let config = DatabaseConfig::default();
+    Database::open_with_config(
+        path,
+        DatabaseConfig {
+            runtime_capabilities: config
+                .runtime_capabilities
+                .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+            ..config
+        },
+    )
+    .unwrap()
+}
+
 fn schema_checkpoint_waits(db: &Database) -> bool {
     let runtime = db.runtime.get().unwrap();
     runtime.store.relational_row_schema_checkpoint_required()
@@ -993,7 +1010,7 @@ fn batched_system_schema_registries_publish_one_commit_and_no_checkpoint() {
     let path = unique_test_dir("batched_system_schema_registries");
     let registries = batch_registries(REGISTRIES);
     {
-        let mut db = Database::open(&path).unwrap();
+        let mut db = open_without_owner(&path);
         let step = checkpoint_step(&mut db);
         let generation_before = checkpoint_generation(&db);
         let epoch_before = db.commit_epoch().unwrap();
@@ -1095,7 +1112,9 @@ fn deferred_system_schema_crash_child() {
     );
     let point = std::env::var("HAWDB_TEST_PROCESS_CRASH_POINT")
         .expect("deferred system schema crash test point");
-    let mut db = Database::open(&path).unwrap();
+    // The crash points below are in the commit that runs the deferred
+    // checkpoint synchronously, so no owner may settle it first (#2063).
+    let mut db = open_without_owner(&path);
     for registry in batch_registries(3) {
         db.apply_system_schema_registry(&registry).unwrap();
     }

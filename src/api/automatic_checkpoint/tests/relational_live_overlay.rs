@@ -863,15 +863,19 @@ fn assert_pending(db: &mut Database) {
 }
 
 /// Live-overlay pressure on another table while a schema checkpoint is
-/// deferred: the pressure-triggered drain publishes the deferred schema with
-/// the overlay, writers retry a bounded capacity refusal, and the schema,
-/// the rows and a reopen stay correct (#1942).
+/// deferred: the owner publishes the deferred schema (it settles a pending
+/// one as soon as it may run, #2063) while drains publish the overlay,
+/// writers retry a bounded capacity refusal, and the schema, the rows and a
+/// reopen stay correct (#1942).
 #[test]
 fn live_overlay_drains_publish_a_deferred_schema_checkpoint() {
     let fixture = Fixture::new();
     let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
     load(&mut db);
+    // The owner would settle it before `defer_schema_checkpoint` observes it.
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
     defer_schema_checkpoint(&mut db);
+    drop(suspension);
     let initial = db
         .automatic_checkpoint_report()
         .unwrap()

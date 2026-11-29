@@ -359,6 +359,13 @@ returns once that checkpoint is durable. It blocks the calling thread, passes no
 query admission, and is refused while a transaction is open, on a read-only
 database and after `close()`. An in-memory database has nothing to publish.
 
+`db.settle_pending_schema_checkpoints()` publishes a pending relational schema
+checkpoint and returns whether one ran (`False` when nothing is pending). DDL
+that only changes empty tables, such as `CREATE TABLE`, leaves that checkpoint
+pending; background maintenance normally publishes it soon, and otherwise the
+first commit writing a row to such a table pays for it. Call it after opening
+and applying the schema to keep that cost out of the first write.
+
 `db.transaction()` opens the engine's single user transaction: statements
 inside the `with` block see their own writes, a clean exit publishes them as
 one durable commit, and an exception rolls back and re-raises. A nested

@@ -591,6 +591,10 @@ fn relational_fixture(
         &handle,
         "CREATE TABLE memory_sources (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
     );
+    // Publish the new tables' schema checkpoint here, as Mem's open flow
+    // does, so no automatic checkpoint settling it holds I/O admission while
+    // a test runs its admitted advance (#2063).
+    handle.settle_pending_schema_checkpoints().unwrap();
     // The schema statements are outside the ranges below.
     catch_up(&handle).unwrap();
     (root, handle, search)

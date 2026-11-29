@@ -339,6 +339,17 @@ pub(super) struct State {
     projection_build_attempted: Option<Vec<crate::store::UnservedGraphPropertyIndex>>,
     /// The frontend's unserved graph property indexes at its last submit.
     unserved_graph_indexes: Vec<crate::store::UnservedGraphPropertyIndex>,
+    /// The frontend's last submit had a required relational schema checkpoint
+    /// that no commit has deferred: an empty-table DDL whose checkpoint waits
+    /// (#1997), or a schema record replayed by adoption. The owner settles it
+    /// soon so the first row-writing commit does not run it synchronously
+    /// (#2063).
+    schema_checkpoint_pending: bool,
+    /// The checkpoint commit epoch of the base the owner last started a
+    /// checkpoint from to settle a pending schema checkpoint. A refused
+    /// attempt does not trigger again until a checkpoint publishes a new
+    /// base; the age and pressure triggers still apply (#2063).
+    schema_checkpoint_attempted: Option<u64>,
     debt: Option<CheckpointDebtSnapshot>,
     /// What the waiting frontend writer's next commit adds to a relational
     /// live overlay that cannot hold it beside the retained overlay (#1479).
@@ -725,6 +736,8 @@ impl Control {
         // seen even while the owner keeps an older captured source (#2019).
         state.unserved_graph_indexes =
             store.graph_indexes_not_served_by_persistent_projection(catalog);
+        state.schema_checkpoint_pending = store.relational_row_schema_checkpoint_required()
+            && store.relational_row_schema_checkpoint_deferred().is_none();
         let generation = state.debt.map(|debt| debt.wal_generation);
         let generation_changed = generation != state.operation_generation;
         if generation_changed {
@@ -1385,7 +1398,9 @@ fn run(
                 // A writer that declared a commit too large for the remaining
                 // live-overlay headroom also makes the source due (#1479).
                 let projection_due = projection_build_due(&state);
+                let schema_due = schema_checkpoint_due(&state);
                 let due = projection_due
+                    || schema_due
                     || state.latest.as_ref().is_some_and(|source| {
                         due(source, max_age)
                             || state.debt.is_some_and(|debt| {
@@ -1454,6 +1469,10 @@ fn run(
                     if projection_due {
                         state.projection_build_attempted =
                             Some(state.unserved_graph_indexes.clone());
+                    }
+                    if schema_due {
+                        state.schema_checkpoint_attempted =
+                            state.debt.map(|debt| debt.checkpoint_commit_epoch);
                     }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
@@ -2058,6 +2077,20 @@ fn projection_build_due(state: &State) -> bool {
             .is_some_and(|debt| !debt.read_only && debt.commit_epoch > debt.checkpoint_commit_epoch)
 }
 
+/// Whether a checkpoint should settle a pending relational schema checkpoint
+/// now rather than leave it to the first commit that writes a row to the
+/// changed table, which would otherwise run it synchronously (#2063). One
+/// attempt per checkpoint base: a refused attempt does not spin (#1593).
+fn schema_checkpoint_due(state: &State) -> bool {
+    state.schema_checkpoint_pending
+        && state.latest.is_some()
+        && state.debt.is_some_and(|debt| {
+            !debt.read_only
+                && debt.commit_epoch > debt.checkpoint_commit_epoch
+                && state.schema_checkpoint_attempted != Some(debt.checkpoint_commit_epoch)
+        })
+}
+
 fn due(source: &Source, max_age: Duration) -> bool {
     source.store.checkpoint_debt_snapshot().is_some_and(|debt| {
         !debt.read_only
@@ -2345,6 +2378,7 @@ mod tests {
     mod relational_live_overlay;
     mod relational_schema_pending;
     mod retirement_io;
+    mod schema_checkpoint_settle;
 
     use super::*;
     use crate::Database;

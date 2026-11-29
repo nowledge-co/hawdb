@@ -1461,11 +1461,18 @@ fn batched_system_schema_registries_are_whole_or_absent_across_power_loss() {
             DurabilityPolicy::SyncOnCheckpoint,
         ] {
             let mut fixture = Fixture::new();
+            let defaults = DatabaseConfig::default();
+            // The observed publication is the first row-writing commit's
+            // synchronous schema checkpoint: no automatic owner may settle
+            // it first (#2063).
             let config = DatabaseConfig {
                 max_open_files: 32,
                 strict_capacity_limit: true,
                 storage_residency_mode: mode,
-                ..Default::default()
+                runtime_capabilities: defaults
+                    .runtime_capabilities
+                    .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+                ..defaults
             };
             let open = |root: &Path| {
                 Database::open_with_durability_and_config(root, durability, config.clone()).unwrap()

@@ -512,6 +512,24 @@ impl Database {
             .map_err(|error| format_hawdb_error(&error))
     }
 
+    /// Publishes a pending relational schema checkpoint now and returns
+    /// whether one ran. DDL that only changes empty tables (such as `CREATE
+    /// TABLE`) leaves it pending; otherwise the first commit that writes a
+    /// row to such a table runs it. Returns `False` when nothing is pending.
+    ///
+    /// Fails like `checkpoint` while a transaction is open and on a read-only
+    /// database with a pending schema checkpoint.
+    fn settle_pending_schema_checkpoints(&mut self, py: Python<'_>) -> PyResult<bool> {
+        let database = self.required()?;
+        if database.transaction_active() {
+            return Err(PyRuntimeError::new_err(
+                "a transaction is open on this database",
+            ));
+        }
+        py.detach(move || database.database_mut().settle_pending_schema_checkpoints())
+            .map_err(|error| format_hawdb_error(&error))
+    }
+
     /// Closes the database handle. Safe to call more than once.
     fn close(&mut self) {
         self.inner = None;
