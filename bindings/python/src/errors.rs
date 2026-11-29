@@ -165,6 +165,20 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             })();
             attributes.err().unwrap_or(exception)
         }),
+        HawDBError::CheckpointCaptureLimitExceeded { limit, .. } => Python::attach(|py| {
+            // A refused checkpoint, not storage damage: nothing was published
+            // and every acknowledged commit is intact (#2065).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "checkpoint_capture_limit_exceeded")?;
+                value.setattr("limit", limit.limit.as_str())?;
+                value.setattr("requested", limit.requested)?;
+                value.setattr("maximum", limit.maximum)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::Constraint { surface, .. } => {
             relational_error(message, RelationalErrorKind::Constraint, *surface)
         }

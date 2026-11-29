@@ -527,6 +527,16 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
             });
             response
         }
+        HawDBError::CheckpointCaptureLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "checkpoint_capture_limit_exceeded",
+                "limit": limit.limit.as_str(),
+                "requested": limit.requested,
+                "maximum": limit.maximum,
+            });
+            response
+        }
         HawDBError::ProjectionBusy => json_error("storage", "search projection operation is busy"),
         HawDBError::SearchProjectionMismatch { message, .. } => json_error("storage", message),
         HawDBError::StorageIntegrity(message) => json_error("storage", message),
