@@ -804,3 +804,161 @@ fn catch_up_refusal_keeps_writes_committed_during_catch_up_on_a_plain_durable_st
     check(&after.0);
     check(&before.0);
 }
+
+/// The discard's object pass only try-acquires locks: with the catalog
+/// metadata lock held elsewhere it returns at once, records retryable object
+/// debt and leaves the candidate's objects; the next discard's pass, once
+/// the lock is free, reclaims them.
+#[test]
+fn discard_sweep_never_waits_for_a_held_catalog_metadata_lock() {
+    let fixture = Fixture::new();
+    let resources = governor(64 * 1024 * 1024);
+    let (probe, observed, resume) = catch_up_probe();
+    let root = fixture.0.clone();
+    let mut published_artifacts = std::collections::BTreeSet::new();
+    let mut published_roots = std::collections::BTreeSet::new();
+    let (mut db, mut now) = denied_database_with(&fixture, &resources, 256, |state| {
+        published_artifacts = object_names(&root, "checkpoint-artifact");
+        published_roots = object_names(&root, "sealed-root");
+        state.catch_up_probe = Some(probe.clone());
+    });
+    let control = db.runtime.checkpoint_control_for_test();
+    observed.recv_timeout(Duration::from_secs(30)).unwrap();
+    let candidate = candidate_artifacts(&fixture.0, &published_roots);
+    let unshared: Vec<_> = candidate
+        .difference(&published_artifacts)
+        .cloned()
+        .collect();
+    assert!(!unshared.is_empty());
+    let metadata =
+        hawdb_storage::branch_catalog::CatalogMetadataLease::acquire(&fixture.0.join("branches"))
+            .unwrap();
+    // Direct: the pass returns promptly without running.
+    let started = Instant::now();
+    let held = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .reclaim_discarded_checkpoint_objects();
+    let elapsed = started.elapsed();
+    assert!(held.is_none());
+    assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+    // Through the owner: the refused candidate is released, its objects stay.
+    add_suffix(&mut db, 0, 16);
+    let occupied = occupy_rest(&resources);
+    resume.send(()).unwrap();
+    wait_for_denials(&control, 1);
+    drop(occupied);
+    let remaining = object_names(&fixture.0, "checkpoint-artifact");
+    assert!(unshared.iter().all(|name| remaining.contains(name)));
+    assert!(
+        db.storage_pressure_snapshot()
+            .unwrap()
+            .object_reclamation_retry_required
+    );
+    drop(metadata);
+    // The next refused round's pass reclaims both candidates' objects.
+    now += memory_retry_delay(1);
+    control.set_frontend_time(now);
+    observed.recv_timeout(Duration::from_secs(30)).unwrap();
+    add_suffix(&mut db, 16, 16);
+    let occupied = occupy_rest(&resources);
+    resume.send(()).unwrap();
+    wait_for_denials(&control, 2);
+    drop(occupied);
+    assert_eq!(
+        object_names(&fixture.0, "checkpoint-artifact"),
+        published_artifacts
+    );
+    assert!(
+        !db.storage_pressure_snapshot()
+            .unwrap()
+            .object_reclamation_retry_required
+    );
+    control.lock().unwrap().catch_up_probe = None;
+    control.set_frontend_time(now + memory_retry_delay(2));
+    wait_for(&db, |report| report.completed_checkpoints >= 1);
+}
+
+/// Cost of one discard object pass (#1743 mark/sweep) on a project with many
+/// branches and pinned readers: wall time and catalog metadata lock hold.
+///
+/// `HAWDB_2081_SWEEP_BRANCHES=50 HAWDB_2081_SWEEP_READERS=10 cargo test --locked
+///  -p hawdb --lib measure_discard_sweep_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "#2081 measurement; set HAWDB_2081_SWEEP_BRANCHES / _READERS"]
+fn measure_discard_sweep_cost() {
+    let env = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let branches = env("HAWDB_2081_SWEEP_BRANCHES", 50);
+    let readers = env("HAWDB_2081_SWEEP_READERS", 10);
+    let fixture = Fixture::new();
+    let mut db = Database::open(&fixture.0).unwrap();
+    let mut pinned = Vec::new();
+    for round in 0..readers.max(1) {
+        add_suffix(&mut db, round as i64 * 64, 64);
+        db.checkpoint().unwrap();
+        if round < readers {
+            // Each reader pins the root of a different generation.
+            pinned.push(db.begin_read_transaction().unwrap());
+        }
+    }
+    let main = db
+        .describe_branch(crate::BranchSelector::Name("main".into()))
+        .unwrap();
+    for branch in 0..branches {
+        let current = db.current_branch().unwrap().unwrap();
+        db.create_branch(crate::BranchCreateRequest {
+            name: Some(format!("b{branch}")),
+            parent: crate::BranchSelector::Id(main.id),
+            expected_source_commit_epoch: current.commit_epoch,
+            owner: None,
+            idempotency_key: format!("measure-{branch}"),
+        })
+        .unwrap();
+    }
+    let inventory = objects(&fixture.0);
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        let held = db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .reclaim_discarded_checkpoint_objects();
+        samples.push((started.elapsed(), held));
+    }
+    // Passes that remove a discarded candidate's closure: the durability
+    // barrier then synchronizes every branch directory before unlinking.
+    let mut removing = Vec::new();
+    for round in 0..5 {
+        add_suffix(&mut db, 100_000 + round * 64, 64);
+        let runtime = db.runtime.get().unwrap();
+        let candidate = runtime
+            .store
+            .checkpoint_source()
+            .prepare_checkpoint_candidate(&runtime.catalog)
+            .unwrap()
+            .unwrap();
+        drop(candidate);
+        let before = objects(&fixture.0)["checkpoint-artifact"];
+        let started = Instant::now();
+        let held = runtime.store.reclaim_discarded_checkpoint_objects();
+        let wall = started.elapsed();
+        let after = objects(&fixture.0)["checkpoint-artifact"];
+        removing.push((wall, held, before.0 - after.0));
+        drop(runtime);
+    }
+    println!(
+        "#2081 discard sweep: branches={branches} readers={} objects={inventory:?} \
+         steady(wall, metadata_lock_held)={samples:?} \
+         removing(wall, metadata_lock_held, artifacts_removed)={removing:?}",
+        pinned.len()
+    );
+}

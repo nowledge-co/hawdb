@@ -1,8 +1,8 @@
 # Memory-refused checkpoint owner releases its memory and reports a stall (#2081)
 
-Owner: `api::automatic_checkpoint::tests::memory_denial_release`; `api::automatic_checkpoint::tests::resume`; `api::automatic_checkpoint::tests::execution_progress`; `api::automatic_checkpoint::tests::manual::ordinary_manual_completes_while_automatic_memory_admission_is_denied`; `api::automatic_checkpoint::tests::manual::concurrent_manual_completes_while_automatic_memory_admission_is_denied`; `store::graph_checkpoint_candidate::discard_crash_tests`; `store::immutable_root::tests::branch_root_discard_refuses_the_published_generation`; `embedded_store::checkpoint_stall_tests`; `embedded_store::checkpoint_stall_measure`; `api::automatic_checkpoint::tests::planning_retry::permanently_denied_retries_traverse_an_unchanged_source_only_once`; `api::automatic_checkpoint::tests::planning_recovery::permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint`
+Owner: `api::automatic_checkpoint::tests::memory_denial_release`; `api::automatic_checkpoint::tests::resume`; `api::automatic_checkpoint::tests::execution_progress`; `api::automatic_checkpoint::tests::manual::ordinary_manual_completes_while_automatic_memory_admission_is_denied`; `api::automatic_checkpoint::tests::manual::concurrent_manual_completes_while_automatic_memory_admission_is_denied`; `store::graph_checkpoint_candidate::discard_crash_tests`; `store::immutable_root::tests::branch_root_discard_refuses_the_published_generation`; `store::immutable_root::tests::discard_sweep_keeps_another_branch_candidate_in_progress`; `store::immutable_root::tests::discard_sweep_defers_for_an_unregistered_active_owner`; `embedded_store::checkpoint_stall_tests`; `embedded_store::checkpoint_stall_measure`; `api::automatic_checkpoint::tests::planning_retry::permanently_denied_retries_traverse_an_unchanged_source_only_once`; `api::automatic_checkpoint::tests::planning_recovery::permanent_allocation_denial_preserves_source_and_allows_manual_checkpoint`
 Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/storage:hawdb_storage_tests` (existing storage unit lane)
-Replay: `cargo test --locked -p hawdb --lib memory_denial_release`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::resume`; `cargo test --locked -p hawdb-storage --lib discard_crash_tests`; `HAWDB_2081_REPREPARE_NODES=2048 cargo test --locked -p hawdb --lib measure_catch_up_refusal_repreparation_cost -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib checkpoint_stall_tests`; `HAWDB_2081_MEASURE_SECS=30 cargo test --locked -p hawdb --lib checkpoint_stall_measure -- --ignored --nocapture`
+Replay: `cargo test --locked -p hawdb --lib memory_denial_release`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::resume`; `cargo test --locked -p hawdb-storage --lib discard_crash_tests`; `HAWDB_2081_REPREPARE_NODES=2048 cargo test --locked -p hawdb --lib measure_catch_up_refusal_repreparation_cost -- --ignored --nocapture`; `HAWDB_2081_SWEEP_BRANCHES=50 HAWDB_2081_SWEEP_READERS=10 cargo test --locked -p hawdb --lib measure_discard_sweep_cost -- --ignored --nocapture`; `cargo test --locked -p hawdb --lib checkpoint_stall_tests`; `HAWDB_2081_MEASURE_SECS=30 cargo test --locked -p hawdb --lib checkpoint_stall_measure -- --ignored --nocapture`
 
 A preparation round refused working memory must release all of that round's
 memory before the owner defers: the paused frame, its retained-memory leases
@@ -62,7 +62,19 @@ before and after the discard, then after a checkpoint and another reopen;
 the branch-root case also checks that the publishing checkpoint's sweep
 reclaims the earlier image's leftover candidate objects.
 `immutable_root::tests::branch_root_discard_refuses_the_published_generation`
-covers the branch-root guard. `measure_catch_up_refusal_repreparation_cost` is `#[ignore]`d and prints the
+covers the branch-root guard. The discard's object pass only try-acquires
+locks: `discard_sweep_never_waits_for_a_held_catalog_metadata_lock` holds
+the catalog metadata lock, checks the pass returns in under 100 ms without
+running, the refused candidate's objects stay with retryable object debt,
+and the next refused round's pass reclaims them.
+`discard_sweep_keeps_another_branch_candidate_in_progress` keeps the whole
+closure of a candidate prepared on another admitted branch while a discard
+sweeps, then publishes and reopens it;
+`discard_sweep_defers_for_an_unregistered_active_owner` holds a bare lease
+on another branch and checks the pass defers until it is released.
+`measure_discard_sweep_cost` (`#[ignore]`, `HAWDB_2081_SWEEP_BRANCHES`,
+`HAWDB_2081_SWEEP_READERS`) prints wall time and metadata lock hold of
+steady and removing passes. `measure_catch_up_refusal_repreparation_cost` is `#[ignore]`d and prints the
 wall time, CPU and write volume of the re-preparation one refusal causes.
 
 `unrelated_wal_generation_change_keeps_stall_and_backoff`

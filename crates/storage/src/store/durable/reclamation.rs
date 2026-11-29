@@ -149,12 +149,16 @@ impl DurableStore {
 
     /// Runs the immutable-object sweep unconditionally and records its debt,
     /// after an unpublished candidate was discarded (#2081).
-    pub(in crate::store) fn reclaim_unreachable_objects_now(&self, owner: &DatabaseDirectoryLease) {
-        let objects = self.try_reclaim_unreachable_objects(owner);
+    pub(in crate::store) fn reclaim_unreachable_objects_now(
+        &self,
+        owner: &DatabaseDirectoryLease,
+    ) -> Option<u64> {
+        let (objects, lock_micros) = self.try_reclaim_unreachable_objects_timed(owner);
         self.generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .objects = objects;
+        lock_micros
     }
 
     /// Retries only the immutable-object sweep, for a checkpoint request that
@@ -201,19 +205,28 @@ impl DurableStore {
         &self,
         owner: &DatabaseDirectoryLease,
     ) -> ObjectReclamationDebt {
+        self.try_reclaim_unreachable_objects_timed(owner).0
+    }
+
+    /// The automatic pass, and how long it held the catalog metadata lock
+    /// (`None` if it did not run under the lock).
+    fn try_reclaim_unreachable_objects_timed(
+        &self,
+        owner: &DatabaseDirectoryLease,
+    ) -> (ObjectReclamationDebt, Option<u64>) {
         let previous = self.generation_reclamation_debt().objects;
         if self.read_only {
-            return previous;
+            return (previous, None);
         }
         let Some(branch) = &self.branch_runtime else {
-            return previous;
+            return (previous, None);
         };
         let retry = ObjectReclamationDebt {
             retry_required: true,
             ..previous
         };
         let Ok(_descriptor_operation) = self.file_descriptor_context().internal_operation() else {
-            return retry;
+            return (retry, None);
         };
         match crate::branch_reclamation::reclaim_owned_project(
             branch.catalog_path(),
@@ -223,8 +236,11 @@ impl DurableStore {
             crate::branch_reclamation::BranchReclamationLimits::automatic(),
             crate::branch_reclamation::ReclamationTrigger::Automatic,
         ) {
-            Ok(report) => object_debt_from_report(&report, previous),
-            Err(_) => retry,
+            Ok(report) => (
+                object_debt_from_report(&report, previous),
+                (!report.deferred_for_active_leases).then_some(report.metadata_lock_micros),
+            ),
+            Err(_) => (retry, None),
         }
     }
 
