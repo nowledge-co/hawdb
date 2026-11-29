@@ -1,8 +1,8 @@
 # A checkpoint after an overlapping drain fits one capture and its refusals are typed (#2065)
 
-Owner: api::automatic_checkpoint::tests::relational_live_overlay::overlapping_drain; api::automatic_checkpoint::tests::relational_live_overlay::large_commit::a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_nothing; api::automatic_checkpoint::tests::relational_live_overlay::live_overlay_pressure_uses_the_shared_soft_and_capacity_boundaries; hawdb_storage::relational::row_page::snapshot::tests::live_admission_charges_the_recovery_delta_with_the_overlay; hawdb_storage::relational::row_page::live::tests; hawdb_core::error::checkpoint_capture_limit_tests; hawdb_core::error::code_tests
+Owner: api::automatic_checkpoint::tests::relational_live_overlay::overlapping_drain; api::automatic_checkpoint::tests::relational_live_overlay::large_commit::a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_nothing; api::automatic_checkpoint::tests::relational_live_overlay::live_overlay_pressure_uses_the_shared_soft_and_capacity_boundaries; hawdb_storage::relational::row_page::snapshot::tests::live_admission_charges_the_recovery_delta_with_the_overlay; hawdb_storage::relational::row_page::live::tests; hawdb_core::error::checkpoint_capture_limit_tests; hawdb_core::error::code_tests; hawdb_storage::store::relational_row_pages::tests::checkpoint_capture_and_planner_charge_the_memory_reservation; hawdb_storage::relational::row_page::live::tests::checkpoint_capture_charges_its_memory_before_growing; hawdb_storage::background::checkpoint::charge::tests
 Lane: `//:hawdb_unit_checkpoint_headroom_controls_tests` (existing owner of `relational_live_overlay::*` outside `large_commit`); `//:hawdb_unit_checkpoint_large_commit_tests` (existing); `//crates/storage:hawdb_storage_tests` and `//crates/core:hawdb_core_tests` (existing crate unit lanes)
-Replay: `cargo test --locked -p hawdb --lib overlapping_drain`; `cargo test --locked -p hawdb --lib relational_live_overlay`; `cargo test --locked -p hawdb-storage --lib live_admission_charges_the_recovery_delta`; `cargo test --locked -p hawdb-core checkpoint_capture_limit`
+Replay: `cargo test --locked -p hawdb --lib overlapping_drain`; `cargo test --locked -p hawdb --lib relational_live_overlay`; `cargo test --locked -p hawdb-storage --lib live_admission_charges_the_recovery_delta`; `cargo test --locked -p hawdb-core checkpoint_capture_limit`; `cargo test --locked -p hawdb-storage --lib charge`
 
 A drain folds the overlay it captured into a new base and replays the
 commits made while it ran into a recovery delta under that base; the next
@@ -36,3 +36,14 @@ Display is byte-for-byte the old `storage error: ...` text. The large-commit
 test runs without the `settle_pending_schema_checkpoints()` workaround added
 for this issue. `overlapping_drain` takes about 55 s in the optimized test
 profile.
+
+The capture's key set and change vector, the per-table regrouping and the
+row-page planner's change set are charged to the checkpoint work context's
+runtime memory reservation before they grow (`CheckpointMemoryCharge`, chunked
+reservations held until planning ends). A reservation smaller than the capture
+refuses it before any row is resolved, as `ResourceBudgetExceeded`
+(`MemoryBytes`, owner `relational row checkpoint capture` or `... planner`),
+never `Storage`; on a classified context it is recorded as the retryable
+memory denial the automatic owner defers on and retries after its backoff.
+Contexts without a memory controller (the explicit `Database::checkpoint`)
+charge nothing, as for every other checkpoint stage.
