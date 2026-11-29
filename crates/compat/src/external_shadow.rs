@@ -609,7 +609,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
             response
         }
         HawDBError::RuntimeAdmissionRefused(cause) => {
-            let mut response = json_error("execution", cause);
+            let mut response = json_error("execution", &cause);
             response["error"]["details"] = serde_json::json!({
                 "kind": "runtime_admission_refused",
                 "code": cause.code,

@@ -905,6 +905,13 @@ impl HawDBError {
     /// Preserve task stops, runtime admission refusals and I/O-wave
     /// reservation mismatches through error wrappers; all other causes keep
     /// their existing execution diagnostic.
+    ///
+    /// A runtime admission refusal found under wrapping errors keeps their
+    /// text as its [`RuntimeAdmissionRefusal::context`], shown only in the
+    /// `Display` text: `execution error: runtime admission
+    /// background_task_saturated: requested 1, available 0 (in consumer
+    /// publication permit)`. A refusal that is `error` itself displays
+    /// exactly as before.
     pub fn from_execution_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
@@ -1226,33 +1233,91 @@ fn find_runtime_io_wave_reservation(
     None
 }
 
-/// The cancellation reason of a stopped runtime task in `error`'s cause chain.
+/// The runtime admission refusal in `error`'s cause chain, if any.
+///
+/// A refusal that is `error` itself (a `RuntimeAdmissionError`, a
+/// `RuntimeAdmissionRefusal` or `HawDBError::RuntimeAdmissionRefused`) is
+/// returned unchanged. A refusal found nested under outer errors gains their
+/// context ([`RuntimeAdmissionRefusal::context`]) by this rule, applied to
+/// each outer layer from the outermost inwards:
+///
+/// - the layer's own text is its `Display` with the `Display` of the next
+///   layer down (its cause) removed: when it ends with the cause's text (the
+///   usual `"<context>: <cause>"`), the prefix; when it contains the cause's
+///   text elsewhere, the text before it; otherwise its whole `Display`;
+/// - trailing whitespace and `:`, `,`, `;`, `-`, `(` and `[` are trimmed,
+///   and a layer left empty (a transparent wrapper such as
+///   `io::Error::other`) or repeating the previous layer's text is skipped;
+/// - the remaining texts are joined with `": "` and prepended to any context
+///   the refusal already carried.
+///
+/// So the context never repeats the refusal's own text. An `io::Error`'s
+/// cause is its boxed inner error, which `Error::source` hides.
 fn find_runtime_admission_refusal(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<RuntimeAdmissionRefusal> {
+    let mut outer: Vec<&(dyn std::error::Error + 'static)> = Vec::new();
     let mut current = Some(error);
     while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<RuntimeAdmissionError>() {
-            return Some(error.refusal());
-        }
-        if let Some(refusal) = error.downcast_ref::<RuntimeAdmissionRefusal>() {
-            return Some(*refusal);
-        }
-        if let Some(HawDBError::RuntimeAdmissionRefused(refusal)) =
+        let refusal = if let Some(error) = error.downcast_ref::<RuntimeAdmissionError>() {
+            Some(error.refusal())
+        } else if let Some(refusal) = error.downcast_ref::<RuntimeAdmissionRefusal>() {
+            Some(refusal.clone())
+        } else if let Some(HawDBError::RuntimeAdmissionRefused(refusal)) =
             error.downcast_ref::<HawDBError>()
         {
-            return Some(*refusal);
+            Some(refusal.clone())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Some(refusal.within(&outer_admission_context(&outer, error)));
         }
-        // io::Error hides its boxed cause from Error::source.
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(refusal) = find_runtime_admission_refusal(inner)
-        {
-            return Some(refusal);
-        }
-        current = error.source();
+        outer.push(error);
+        current = match error.downcast_ref::<std::io::Error>() {
+            Some(io) => match io.get_ref() {
+                Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+                None => error.source(),
+            },
+            None => error.source(),
+        };
     }
     None
+}
+
+/// The context of the `outer` layers (outermost first) that wrapped the
+/// refusal carried by `refusal_layer`; see [`find_runtime_admission_refusal`].
+fn outer_admission_context(
+    outer: &[&(dyn std::error::Error + 'static)],
+    refusal_layer: &(dyn std::error::Error + 'static),
+) -> String {
+    const SEPARATORS: &[char] = &[':', ',', ';', '-', '(', '['];
+    let mut displays: Vec<String> = outer.iter().map(ToString::to_string).collect();
+    displays.push(refusal_layer.to_string());
+    let mut context = String::new();
+    let mut previous = "";
+    for pair in displays.windows(2) {
+        let (text, cause) = (pair[0].as_str(), pair[1].as_str());
+        let own = if cause.is_empty() {
+            text
+        } else if let Some(prefix) = text.strip_suffix(cause) {
+            prefix
+        } else if let Some(at) = text.find(cause) {
+            &text[..at]
+        } else {
+            text
+        };
+        let own = own.trim_end_matches(|c: char| c.is_whitespace() || SEPARATORS.contains(&c));
+        if own.is_empty() || own == previous {
+            continue;
+        }
+        if !context.is_empty() {
+            context.push_str(": ");
+        }
+        context.push_str(own);
+        previous = own;
+    }
+    context
 }
 
 fn find_runtime_task_stop(
@@ -1390,21 +1455,61 @@ mod runtime_io_wave_tests {
 #[cfg(test)]
 mod runtime_admission_tests {
     use super::*;
+    use crate::time::Duration;
 
+    /// An error whose `Display` is `"<context>: <cause>"`.
     #[derive(Debug)]
-    struct Wrapper(RuntimeAdmissionError);
+    struct Wrapper<E>(&'static str, E);
 
-    impl Display for Wrapper {
+    impl<E: std::error::Error> Display for Wrapper<E> {
         fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "publication refused: {}", self.0)
+            write!(formatter, "{}: {}", self.0, self.1)
         }
     }
 
-    impl std::error::Error for Wrapper {
+    impl<E: std::error::Error + 'static> std::error::Error for Wrapper<E> {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
+            Some(&self.1)
         }
     }
+
+    /// An error whose `Display` does not repeat its cause.
+    #[derive(Debug)]
+    struct Opaque<E>(&'static str, E);
+
+    impl<E> Display for Opaque<E> {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl<E: std::error::Error + 'static> std::error::Error for Opaque<E> {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.1)
+        }
+    }
+
+    /// An error whose `Display` puts its cause in parentheses.
+    #[derive(Debug)]
+    struct Parenthesized<E>(&'static str, E);
+
+    impl<E: std::error::Error> Display for Parenthesized<E> {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "{} ({})", self.0, self.1)
+        }
+    }
+
+    impl<E: std::error::Error + 'static> std::error::Error for Parenthesized<E> {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.1)
+        }
+    }
+
+    const DIRECT: &str =
+        "execution error: runtime admission background_task_saturated: requested 1, available 0";
+    const NESTED: &str = "execution error: runtime admission background_task_saturated: \
+                          requested 1, available 0 (in consumer publication permit)";
+    const REFUSAL_TEXT: &str = "runtime admission background_task_saturated";
 
     fn refusal(retryable: bool) -> RuntimeAdmissionError {
         RuntimeAdmissionError {
@@ -1415,30 +1520,188 @@ mod runtime_admission_tests {
         }
     }
 
+    fn expected(retryable: bool) -> RuntimeAdmissionRefusal {
+        RuntimeAdmissionRefusal::new("background_task_saturated", 1, 0, retryable)
+    }
+
+    fn context(error: &HawDBError) -> Option<&str> {
+        match error {
+            HawDBError::RuntimeAdmissionRefused(refusal) => refusal.context.as_deref(),
+            other => panic!("expected a typed admission refusal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn admission_refusal_in_the_cause_chain_stays_typed() {
         for retryable in [true, false] {
-            let expected = HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
-                code: "background_task_saturated",
-                requested: 1,
-                available: 0,
-                retryable,
-                waited: None,
-            });
-            for error in [
-                HawDBError::from(refusal(retryable)),
-                HawDBError::from_execution_error(refusal(retryable)),
-                HawDBError::from_execution_error(Wrapper(refusal(retryable))),
-                HawDBError::from_execution_error(std::io::Error::other(refusal(retryable))),
-                HawDBError::from_execution_error(std::io::Error::other(HawDBError::from(refusal(
-                    retryable,
-                )))),
+            let direct = HawDBError::RuntimeAdmissionRefused(expected(retryable));
+            let nested = HawDBError::RuntimeAdmissionRefused(
+                expected(retryable).with_context("publication refused"),
+            );
+            for (error, expected) in [
+                (HawDBError::from(refusal(retryable)), &direct),
+                (
+                    HawDBError::from_execution_error(refusal(retryable)),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(expected(retryable)),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(HawDBError::from(refusal(retryable))),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(std::io::Error::other(refusal(retryable))),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(std::io::Error::other(HawDBError::from(
+                        refusal(retryable),
+                    ))),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(Wrapper(
+                        "publication refused",
+                        refusal(retryable),
+                    )),
+                    &nested,
+                ),
             ] {
-                assert_eq!(error, expected);
+                assert_eq!(&error, expected);
                 assert_eq!(error.code(), "runtime_admission_refused");
                 assert_eq!(error.is_retryable(), retryable);
             }
         }
+    }
+
+    #[test]
+    fn direct_refusal_display_is_unchanged() {
+        for error in [
+            HawDBError::from(refusal(true)),
+            HawDBError::from_execution_error(refusal(true)),
+            HawDBError::from_execution_error(expected(true)),
+            HawDBError::from_execution_error(HawDBError::from(refusal(true))),
+            HawDBError::from_execution_error(std::io::Error::other(refusal(true))),
+        ] {
+            assert_eq!(error.to_string(), DIRECT);
+            assert_eq!(context(&error), None);
+        }
+        assert_eq!(
+            expected(true)
+                .with_waited(Some(Duration::from_millis(250)))
+                .to_string(),
+            "runtime admission background_task_saturated: requested 1, available 0, \
+             after 250 ms queued"
+        );
+    }
+
+    #[test]
+    fn nested_refusal_display_keeps_the_outer_context_once() {
+        for retryable in [true, false] {
+            let error = HawDBError::from_execution_error(Wrapper(
+                "consumer publication permit",
+                refusal(retryable),
+            ));
+            assert_eq!(
+                error,
+                HawDBError::RuntimeAdmissionRefused(
+                    expected(retryable).with_context("consumer publication permit")
+                )
+            );
+            assert_eq!(error.code(), "runtime_admission_refused");
+            assert_eq!(error.is_retryable(), retryable);
+            let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+                unreachable!()
+            };
+            assert_eq!(refusal.code, "background_task_saturated");
+            let text = error.to_string();
+            assert_eq!(text, NESTED);
+            assert_eq!(text.matches("consumer publication permit").count(), 1);
+            assert_eq!(text.matches(REFUSAL_TEXT).count(), 1);
+        }
+    }
+
+    #[test]
+    fn nested_refusal_context_composes_with_waited_and_existing_context() {
+        let waited = expected(true).with_waited(Some(Duration::from_millis(250)));
+        let error = HawDBError::from_execution_error(Wrapper(
+            "consumer publication permit",
+            HawDBError::RuntimeAdmissionRefused(waited.clone()),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "execution error: runtime admission background_task_saturated: requested 1, \
+             available 0, after 250 ms queued (in consumer publication permit)"
+        );
+        // Several wrappers: outermost first, each layer's own text once.
+        let error = HawDBError::from_execution_error(Wrapper(
+            "search projection",
+            Wrapper("consumer publication permit", waited.clone()),
+        ));
+        assert_eq!(
+            context(&error),
+            Some("search projection: consumer publication permit")
+        );
+        // Re-wrapping an already contextualised refusal prepends the new
+        // outer context without repeating the old one.
+        let inner = HawDBError::from_execution_error(Wrapper(
+            "consumer publication permit",
+            waited.clone(),
+        ));
+        let error = HawDBError::from_execution_error(Wrapper("search projection", inner));
+        assert_eq!(
+            context(&error),
+            Some("search projection: consumer publication permit")
+        );
+        let text = error.to_string();
+        assert_eq!(text.matches("consumer publication permit").count(), 1);
+        assert_eq!(text.matches("search projection").count(), 1);
+        assert_eq!(text.matches(REFUSAL_TEXT).count(), 1);
+        assert!(
+            text.contains(", after 250 ms queued (in search projection: "),
+            "{text}"
+        );
+        // A refusal that is the top-level error keeps its context as is.
+        let error = HawDBError::from_execution_error(waited.clone().with_context("step"));
+        assert_eq!(context(&error), Some("step"));
+        assert_eq!(error.code(), "runtime_admission_refused");
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn io_wrapped_refusal_keeps_the_outer_context() {
+        // A context inside the io::Error.
+        let error = HawDBError::from_execution_error(std::io::Error::other(Wrapper(
+            "consumer publication permit",
+            refusal(true),
+        )));
+        assert_eq!(error.to_string(), NESTED);
+        // A context around a transparent io::Error.
+        let error = HawDBError::from_execution_error(Wrapper(
+            "consumer publication permit",
+            std::io::Error::other(refusal(true)),
+        ));
+        assert_eq!(error.to_string(), NESTED);
+        assert_eq!(error.code(), "runtime_admission_refused");
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn outer_context_never_repeats_the_refusal_text() {
+        // A wrapper that does not print its cause contributes its whole text.
+        let error =
+            HawDBError::from_execution_error(Opaque("consumer publication permit", refusal(false)));
+        assert_eq!(error.to_string(), NESTED);
+        // A wrapper that prints its cause mid-text contributes the text before.
+        let error = HawDBError::from_execution_error(Parenthesized(
+            "consumer publication permit",
+            refusal(false),
+        ));
+        assert_eq!(error.to_string(), NESTED);
+        assert!(!error.is_retryable());
     }
 
     #[test]
@@ -1688,13 +1951,12 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             requested: 2,
             maximum: 1,
         })),
-        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
-            code: "memory_tight",
-            requested: 2,
-            available: 1,
-            retryable: true,
-            waited: None,
-        }),
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal::new(
+            "memory_tight",
+            2,
+            1,
+            true,
+        )),
         HawDBError::RuntimeIoWaveReservationExceeded {
             requested_slots: 2,
             reserved_slots: 1,
@@ -1836,13 +2098,12 @@ mod code_tests {
     use super::*;
 
     fn admission(retryable: bool) -> HawDBError {
-        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
-            code: "memory_tight",
-            requested: 2,
-            available: 1,
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal::new(
+            "memory_tight",
+            2,
+            1,
             retryable,
-            waited: None,
-        })
+        ))
     }
 
     /// Codes are public API: this table may only grow.

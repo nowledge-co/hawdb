@@ -235,7 +235,7 @@ fn admission_wait_deadline_returns_the_typed_retryable_refusal() {
     let handle = handle(&governor);
     let _held = hold_cpu(&governor);
     let error = count_memories(&handle, &shadow_reader(Duration::from_millis(30))).unwrap_err();
-    let HawDBError::RuntimeAdmissionRefused(refusal) = error else {
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
         panic!("expected an admission refusal, got {error:?}");
     };
     assert!(refusal.retryable);

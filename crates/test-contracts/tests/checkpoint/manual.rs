@@ -323,6 +323,8 @@ fn embedded_checkpoint_retains_foreground_io_refusal_and_refunds() {
                     available: 0,
                     retryable: true,
                     waited: None,
+                    context: None,
+                    ..
                 }
             ))
         ),

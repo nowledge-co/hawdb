@@ -1228,13 +1228,12 @@ mod tests {
     fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_reason() {
         Python::initialize();
         Python::attach(|py| {
-            let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal {
-                code: "memory_saturated",
-                requested: 4096,
-                available: 0,
-                retryable: true,
-                waited: None,
-            });
+            let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal::new(
+                "memory_saturated",
+                4096,
+                0,
+                true,
+            ));
             let exception = format_hawdb_error(&error);
             assert!(exception.is_instance_of::<ExecutionError>(py));
             assert!(!exception.is_instance_of::<StorageError>(py));
@@ -1250,6 +1249,65 @@ mod tests {
                 .unwrap()
                 .extract::<bool>()
                 .unwrap());
+        });
+    }
+
+    /// A nested refusal's outer context reaches Python only in the message
+    /// (#2088): `code`, `reason` and the other attributes are unchanged.
+    #[test]
+    fn nested_runtime_admission_refusal_adds_context_only_to_the_message() {
+        Python::initialize();
+        Python::attach(|py| {
+            let direct =
+                hawdb::RuntimeAdmissionRefusal::new("background_task_saturated", 1, 0, true);
+            let nested = direct.clone().with_context("consumer publication permit");
+            let attributes = |refusal: hawdb::RuntimeAdmissionRefusal| {
+                let exception = format_hawdb_error(&HawDBError::RuntimeAdmissionRefused(refusal));
+                assert!(exception.is_instance_of::<ExecutionError>(py));
+                let value = exception.value(py);
+                let names = value
+                    .dir()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.extract::<String>().unwrap())
+                    .collect::<Vec<_>>();
+                let fields = [
+                    "kind",
+                    "code",
+                    "reason",
+                    "requested",
+                    "available",
+                    "retryable",
+                ]
+                .map(|name| value.getattr(name).unwrap().repr().unwrap().to_string());
+                (names, fields, value.str().unwrap().to_string())
+            };
+            let (direct_names, direct_fields, direct_message) = attributes(direct);
+            let (nested_names, nested_fields, nested_message) = attributes(nested);
+            assert_eq!(nested_names, direct_names);
+            assert_eq!(nested_fields, direct_fields);
+            assert_eq!(
+                direct_fields,
+                [
+                    "'runtime_admission_refused'",
+                    "'runtime_admission_refused'",
+                    "'background_task_saturated'",
+                    "1",
+                    "0",
+                    "True"
+                ]
+                .map(String::from)
+            );
+            assert_eq!(
+                direct_message,
+                "execution error: runtime admission background_task_saturated: requested 1, \
+                 available 0"
+            );
+            assert_eq!(
+                nested_message,
+                "execution error: runtime admission background_task_saturated: requested 1, \
+                 available 0 (in consumer publication permit)"
+            );
         });
     }
 

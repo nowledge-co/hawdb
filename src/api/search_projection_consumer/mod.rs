@@ -1394,10 +1394,7 @@ impl Database {
             .map(Arc::new)
             .map_err(|error| match error {
                 hawdb_qos::RuntimeAdmissionWaitError::Refused { error, waited } => {
-                    HawDBError::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal {
-                        waited,
-                        ..error.refusal()
-                    })
+                    HawDBError::RuntimeAdmissionRefused(error.refusal().with_waited(waited))
                 }
                 hawdb_qos::RuntimeAdmissionWaitError::Stopped(reason) => {
                     HawDBError::RuntimeTaskStopped(reason)
