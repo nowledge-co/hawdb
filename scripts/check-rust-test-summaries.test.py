@@ -428,8 +428,12 @@ class WrapperTests(unittest.TestCase):
             environment = dict(os.environ, BAZEL=bazel.as_posix(), PYTHON=Path(sys.executable).as_posix())
 
             def wrapper(status):
+                # Resolve bash through PATH: Windows' CreateProcess searches
+                # System32 first, where bash.exe is the WSL launcher, not the
+                # Git Bash that runs the workflow (#2061).
                 return subprocess.run(
-                    ["bash", (SCRIPTS / "run-bazel-test-checked.sh").as_posix(), "//:t", str(status)],
+                    [shutil.which("bash"), (SCRIPTS / "run-bazel-test-checked.sh").as_posix(),
+                     "//:t", str(status)],
                     env=environment, capture_output=True, text=True)
 
             self.assertEqual(wrapper(5).returncode, 5)

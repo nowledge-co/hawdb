@@ -36,7 +36,10 @@ native_path() {
 if [[ -n "${RUST_TEST_BEP:-}" ]]; then
   bep="$RUST_TEST_BEP"
 else
-  bep="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/bazel-test.XXXXXX.bep.json")"
+  temporary="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+  # RUNNER_TEMP is a native Windows path (D:\a\_temp) under Git Bash.
+  if command -v cygpath >/dev/null 2>&1; then temporary="$(cygpath -u "$temporary")"; fi
+  bep="$(mktemp "$temporary/bazel-test.XXXXXX.bep.json")"
   trap 'rm -f "$bep"' EXIT
 fi
 status=0
