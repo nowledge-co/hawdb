@@ -564,6 +564,20 @@ kernel remount after disk errors), `path` (the refused file or directory, or
 `None`) and `retryable == False`. The same call succeeds once access is
 restored.
 
+A commit the bounded relational live overlay cannot hold raises
+`StorageError` with `kind == "live_overlay_limit_exceeded"` and
+`retryable == False`; nothing was written and the message is unchanged from
+the plain storage error it used to be. `overlay` is `"row"` or `"index"`.
+`single_commit == True` means the commit alone exceeds the limits: split it
+into smaller commits. `single_commit == False` means the overlay's retained
+entries left no room: a checkpoint that drains it makes room, then the same
+commit may succeed. `commit_entries` and `commit_bytes` are what the commit
+adds (`None` when unknown; lower bounds when `commit_is_lower_bound` is
+`True`, i.e. capture stopped at the limit),
+`retained_entries` and `retained_bytes` what the overlay already holds
+(`None` for a single commit), and `max_entries` and `max_bytes` the limits.
+Refusals the engine can drain itself raise a retryable busy error instead.
+
 A resident search snapshot that disagrees with its published projection
 raises `StorageError` with `kind == "search_projection_mismatch"`,
 `projection` (the directory, or `None`) and `retryable == False`. Reopening

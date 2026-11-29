@@ -857,7 +857,7 @@ impl RelationalRowDeltaBuilder {
             RelationalRowChangeCapture::RequiresCheckpoint { tables, .. } => {
                 return Err(RelationalRowDeltaError::RequiresCheckpoint { tables });
             }
-            RelationalRowChangeCapture::Invalidated { reason } => {
+            RelationalRowChangeCapture::Invalidated { reason, .. } => {
                 return Err(RelationalRowDeltaError::Invalidated(reason));
             }
         };

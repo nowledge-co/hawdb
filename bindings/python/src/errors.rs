@@ -148,6 +148,23 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             })();
             attributes.err().unwrap_or(exception)
         }),
+        HawDBError::LiveOverlayLimitExceeded { limit, .. } => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "live_overlay_limit_exceeded")?;
+                value.setattr("overlay", limit.overlay.as_str())?;
+                value.setattr("single_commit", limit.single_commit)?;
+                value.setattr("commit_entries", limit.commit_entries)?;
+                value.setattr("commit_bytes", limit.commit_bytes)?;
+                value.setattr("commit_is_lower_bound", limit.commit_is_lower_bound)?;
+                value.setattr("retained_entries", limit.retained_entries)?;
+                value.setattr("retained_bytes", limit.retained_bytes)?;
+                value.setattr("max_entries", limit.max_entries)?;
+                value.setattr("max_bytes", limit.max_bytes)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::Constraint { surface, .. } => {
             relational_error(message, RelationalErrorKind::Constraint, *surface)
         }

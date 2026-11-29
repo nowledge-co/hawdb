@@ -36,6 +36,16 @@
 //! A `storage_permission_denied` error also carries `"reason"`
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
 //! engine knew which file or directory was refused.
+//! A `live_overlay_limit_exceeded` error (a commit the bounded relational
+//! live overlay could not hold; nothing was written) also carries a
+//! `"live_overlay_limit"` object: `overlay` (`row` or `index`),
+//! `single_commit` (`true`: the commit alone exceeds the limits, split it;
+//! `false`: a checkpoint that drains the overlay makes room), `commit_entries`
+//! and `commit_bytes` (what the commit adds, `null` when unknown),
+//! `commit_is_lower_bound` (`true` when capture stopped at the limit, so the
+//! commit is at least that large), `retained_entries` and
+//! `retained_bytes` (what the overlay already holds; `null` for a single
+//! commit), and `max_entries` and `max_bytes`.
 //! Hosts must ignore keys they do not know. A failed statement leaves the
 //! database handle usable. Passing NULL for an out parameter discards that
 //! output.
@@ -177,6 +187,9 @@ struct FfiError {
     /// `reason` and, when known, `path` of a `storage_permission_denied`
     /// refusal. Boxed to keep the error small.
     storage_permission: Option<Box<StoragePermissionFields>>,
+    /// The typed limit of a `live_overlay_limit_exceeded` refusal. Boxed to
+    /// keep the error small.
+    live_overlay_limit: Option<Box<hawdb::LiveOverlayLimitError>>,
 }
 
 impl FfiError {
@@ -189,6 +202,7 @@ impl FfiError {
             retryable: false,
             resource_budget: None,
             storage_permission: None,
+            live_overlay_limit: None,
         }
     }
 
@@ -200,6 +214,7 @@ impl FfiError {
             retryable: false,
             resource_budget: None,
             storage_permission: None,
+            live_overlay_limit: None,
         }
     }
 
@@ -211,6 +226,7 @@ impl FfiError {
             retryable: false,
             resource_budget: None,
             storage_permission: None,
+            live_overlay_limit: None,
         }
     }
 
@@ -221,6 +237,7 @@ impl FfiError {
             retryable: false,
             resource_budget: None,
             storage_permission: None,
+            live_overlay_limit: None,
         }
     }
 
@@ -246,6 +263,10 @@ impl FfiError {
                 EmbeddedQueryError::Database(inner) => storage_permission_fields(inner),
                 _ => None,
             },
+            live_overlay_limit: match error {
+                EmbeddedQueryError::Database(inner) => live_overlay_limit(inner),
+                _ => None,
+            },
         }
     }
 
@@ -256,6 +277,7 @@ impl FfiError {
             retryable: error.is_retryable(),
             resource_budget: resource_budget_json(error),
             storage_permission: storage_permission_fields(error),
+            live_overlay_limit: live_overlay_limit(error),
         }
     }
 }
@@ -274,6 +296,13 @@ fn storage_permission_fields(error: &HawDBError) -> Option<Box<StoragePermission
                 path: path.as_ref().map(|path| path.display().to_string()),
             }))
         }
+        _ => None,
+    }
+}
+
+fn live_overlay_limit(error: &HawDBError) -> Option<Box<hawdb::LiveOverlayLimitError>> {
+    match error {
+        HawDBError::LiveOverlayLimitExceeded { limit, .. } => Some(limit.clone()),
         _ => None,
     }
 }
@@ -352,6 +381,19 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
         if let Some(path) = fields.path {
             payload["path"] = json!(path);
         }
+    }
+    if let Some(limit) = error.live_overlay_limit {
+        payload["live_overlay_limit"] = json!({
+            "overlay": limit.overlay.as_str(),
+            "single_commit": limit.single_commit,
+            "commit_entries": limit.commit_entries,
+            "commit_bytes": limit.commit_bytes,
+            "commit_is_lower_bound": limit.commit_is_lower_bound,
+            "retained_entries": limit.retained_entries,
+            "retained_bytes": limit.retained_bytes,
+            "max_entries": limit.max_entries,
+            "max_bytes": limit.max_bytes,
+        });
     }
     unsafe { set_buffer(err_out, payload) };
 }

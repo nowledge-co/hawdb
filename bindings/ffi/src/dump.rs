@@ -159,6 +159,7 @@ pub unsafe extern "C" fn hawdb_export(
                     retryable: false,
                     resource_budget: None,
                     storage_permission: None,
+                    live_overlay_limit: None,
                 });
             }
             inner

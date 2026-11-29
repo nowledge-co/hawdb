@@ -1388,6 +1388,18 @@ pub use hawdb_storage::{
 
 pub use hawdb_storage::graph_overlay::{GraphNodeIterator, GraphRelationshipIterator};
 
+/// A live-overlay refusal: typed when the overlay limits refused the commit,
+/// otherwise `Storage`. Both display as `storage error: {message}` (#2057).
+pub(crate) fn live_overlay_limit_or_storage(
+    limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
+    message: String,
+) -> HawDBError {
+    match limit {
+        Some(limit) => HawDBError::LiveOverlayLimitExceeded { limit, message },
+        None => HawDBError::Storage(message),
+    }
+}
+
 fn canonical_segment_error(error: CanonicalSegmentError) -> HawDBError {
     let refused = crate::reader_failure::is_admission_or_cancellation(&error);
     match HawDBError::from_storage_error(error) {

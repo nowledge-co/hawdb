@@ -1654,7 +1654,10 @@ pub(super) fn map_transaction_relational_error(
         hawdb_storage::relational::RelationalError::Stopped(reason) => {
             HawDBError::RuntimeTaskStopped(reason)
         }
-        error @ hawdb_storage::relational::RelationalError::Admission(_) => {
+        // A live-overlay limit inside an explicit transaction statement keeps
+        // the execution surface it has always had.
+        error @ (hawdb_storage::relational::RelationalError::Admission(_)
+        | hawdb_storage::relational::RelationalError::LiveOverlayLimit { .. }) => {
             HawDBError::Execution(error.to_string())
         }
     }

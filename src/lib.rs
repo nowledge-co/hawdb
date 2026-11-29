@@ -347,9 +347,10 @@ pub use embedded_tokio::{
     HawDBTokioEmbedded, HawDBTokioEmbeddedError, TokioQueryBatchStream, TokioQueryStreamOptions,
 };
 pub use error::{
-    FileDescriptorError, HawDBError, ReadBudgetError, ReadBudgetResource, RelationalErrorKind,
-    RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result,
-    RuntimeAdmissionRefusal, SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    FileDescriptorError, HawDBError, LiveOverlayKind, LiveOverlayLimitError, ReadBudgetError,
+    ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError,
+    ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
+    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
     TransactionRetryError, TransactionRetryReason, WalRecordLimit, WalRecordLimitError,
     APPEND_WAL_FORMAT, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY, LOGICAL_DUMP_FORMAT,

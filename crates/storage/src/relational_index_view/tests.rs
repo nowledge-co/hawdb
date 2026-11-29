@@ -341,13 +341,15 @@ fn view_epoch_and_capture_admission_leave_the_pinned_reader_unchanged() {
     assert!(base
         .advance(42, None, RelationalIndexChangeCaptureLimits::default())
         .unwrap_err()
+        .reason
         .contains("expected commit epoch 41"));
     let limits = RelationalIndexChangeCaptureLimits::default();
     assert!(base
         .advance(
             41,
             Some(RelationalIndexChangeCapture::Invalidated {
-                reason: "schema changed".into()
+                reason: "schema changed".into(),
+                limit: None,
             }),
             limits
         )
@@ -556,12 +558,72 @@ fn live_relational_index_overlay_fails_closed_at_its_cumulative_budget() {
         limits,
     );
 
-    assert!(matches!(
-        result,
-        Err(reason) if reason.contains("max_entries=1")
+    let refusal = result.expect_err("a commit larger than the overlay never fits");
+    let reason = &refusal.reason;
+    assert!(
+        reason.contains("max_entries=1")
             && reason.contains("a single commit adds 2 entries/128 encoded bytes")
-            && reason.contains("even when empty")
-    ));
+            && reason.contains("even when empty"),
+        "{reason}"
+    );
+    // Typed for embedders: the commit alone exceeds the limits (#2057).
+    assert_eq!(
+        refusal.limit.as_deref(),
+        Some(&hawdb_core::error::LiveOverlayLimitError::single_commit(
+            hawdb_core::error::LiveOverlayKind::Index,
+            Some(2),
+            Some(128),
+            1,
+            1_024,
+        ))
+    );
+
+    // A commit that fits an empty overlay but not beside what it retains
+    // reports what the overlay holds; a drain makes room for it.
+    let one = |id: &str| RelationalIndexChange {
+        table: "documents".to_string(),
+        index: "documents_owner_idx".to_string(),
+        index_key: RelationalKey(vec![RelationalValue::Text("owner-1".to_string())]),
+        primary_key: RelationalKey(vec![RelationalValue::Text(id.to_string())]),
+        kind: RelationalIndexChangeKind::Insert,
+    };
+    let retained = RelationalIndexLiveOverlay::empty()
+        .append(
+            1,
+            RelationalIndexChangeCapture::Captured {
+                encoded_bytes: one("doc-1").estimated_encoded_bytes().unwrap(),
+                changes: vec![one("doc-1")],
+            },
+            limits,
+        )
+        .expect("the first entry fits");
+    let commit_bytes = one("doc-2").estimated_encoded_bytes().unwrap();
+    let refusal = retained
+        .append(
+            2,
+            RelationalIndexChangeCapture::Captured {
+                changes: vec![one("doc-2")],
+                encoded_bytes: commit_bytes,
+            },
+            limits,
+        )
+        .expect_err("the overlay is full");
+    assert_eq!(
+        refusal.reason,
+        "relational index live overlay exceeds max_entries=1 or max_bytes=1024"
+    );
+    assert_eq!(
+        refusal.limit.as_deref(),
+        Some(&hawdb_core::error::LiveOverlayLimitError::retained(
+            hawdb_core::error::LiveOverlayKind::Index,
+            1,
+            commit_bytes,
+            1,
+            retained.encoded_bytes,
+            1,
+            1_024,
+        ))
+    );
 }
 
 #[test]

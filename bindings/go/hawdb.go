@@ -47,7 +47,11 @@ type DB struct {
 // engine's error kind in snake_case (e.g. "capability_unavailable",
 // "admission", "stopped", "storage_permission_denied" for an OS permission
 // or read-only-mount refusal (the error JSON adds "reason" and, when known,
-// "path"),
+// "path"), "live_overlay_limit_exceeded" for a commit the bounded relational
+// live overlay cannot hold (nothing was written; the error JSON adds a
+// "live_overlay_limit" object whose "single_commit" is true when the commit
+// must be split and false when a checkpoint that drains the overlay makes
+// room),
 // "search_projection_mismatch" for a search
 // projection that must be rebuilt from the graph,
 // "search_projection_rebuild_refused" for a rebuild that installed nothing, or

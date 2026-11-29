@@ -304,6 +304,45 @@ fn assert_unable_owner_keeps_the_rejection<G>(disable: impl FnOnce(&Arc<Control>
             && message.contains("a checkpoint must drain the overlay first"),
         "{message}; {report:?}"
     );
+    // Typed for embedders (#2057): the row overlay already holds entries a
+    // checkpoint would drain; the commit alone fits.
+    let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+        panic!("expected LiveOverlayLimitExceeded: {error:?}");
+    };
+    assert_eq!(limit.overlay, crate::LiveOverlayKind::Row);
+    assert!(!limit.single_commit);
+    assert!(!error.is_retryable());
+    assert_eq!(error.code(), "live_overlay_limit_exceeded");
+    let (commit_entries, commit_bytes) =
+        (limit.commit_entries.unwrap(), limit.commit_bytes.unwrap());
+    let (retained_entries, retained_bytes) = (
+        limit.retained_entries.unwrap(),
+        limit.retained_bytes.unwrap(),
+    );
+    assert_eq!(commit_entries, LARGE_DISTRICT_LINES as usize);
+    assert!(retained_entries > 0 && retained_bytes > 0);
+    assert!(commit_entries <= limit.max_entries && commit_bytes <= limit.max_bytes);
+    assert!(
+        retained_entries + commit_entries > limit.max_entries
+            || retained_bytes + commit_bytes > limit.max_bytes
+    );
+    // Rendered byte for byte as the untyped `Storage` refusal it replaces.
+    assert_eq!(
+        message,
+        format!(
+            "storage error: canonical relational row view rejected commit {} before WAL append: \
+             relational row live-view admission failed: live row overlay would retain {} \
+             entries/{} resident bytes, exceeding limits {}/{} (the commit adds {} entries/{} \
+             bytes; a checkpoint must drain the overlay first)",
+            epoch + 1,
+            retained_entries + commit_entries,
+            retained_bytes + commit_bytes,
+            limit.max_entries,
+            limit.max_bytes,
+            commit_entries,
+            commit_bytes,
+        )
+    );
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(db.commit_epoch().unwrap(), epoch);
     assert_eq!(completed(&db), checkpoints);
@@ -538,6 +577,40 @@ fn assert_never_fits(db: &Database, error: HawDBError, epoch: u64, checkpoints: 
                 && message.contains("a single commit changes at least")
                 && message.contains("split it into smaller commits"),
             "{message}"
+        );
+        // Typed for embedders (#2057): no drain makes room, so split it.
+        let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+            panic!("expected LiveOverlayLimitExceeded: {error:?}");
+        };
+        assert_eq!(limit.overlay, crate::LiveOverlayKind::Row);
+        assert!(limit.single_commit);
+        assert!(!error.is_retryable());
+        assert_eq!(error.code(), "live_overlay_limit_exceeded");
+        assert_eq!(
+            (limit.max_entries, limit.max_bytes),
+            (
+                DEFAULT_MAX_RELATIONAL_ROW_CHANGES,
+                DEFAULT_MAX_RELATIONAL_ROW_CHANGE_BYTES
+            )
+        );
+        assert_eq!((limit.retained_entries, limit.retained_bytes), (None, None));
+        // Capture stopped at the limit, so the counts are lower bounds.
+        assert!(limit.commit_is_lower_bound);
+        let (entries, bytes) = (limit.commit_entries.unwrap(), limit.commit_bytes.unwrap());
+        assert!(entries >= limit.max_entries || bytes > limit.max_bytes);
+        // Rendered byte for byte as the untyped `Storage` refusal it replaces.
+        assert_eq!(
+            message,
+            format!(
+                "storage error: canonical relational row view rejected commit {} before WAL \
+                 append: relational row live view invalidated: relational row WAL delta cannot \
+                 be encoded within capture limits: max_entries={}, max_bytes={}; a single \
+                 commit changes at least {entries} rows/{bytes} encoded bytes, so split it into \
+                 smaller commits",
+                epoch + 1,
+                limit.max_entries,
+                limit.max_bytes,
+            )
         );
         assert!(!db.storage_handle_poisoned().unwrap());
         assert_eq!(db.commit_epoch().unwrap(), epoch);

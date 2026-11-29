@@ -2461,7 +2461,12 @@ impl GraphStore {
                     )
                 })
                 .err()
-                .unwrap_or_else(|| HawDBError::Storage(shortfall.to_string()));
+                .unwrap_or_else(|| {
+                    super::live_overlay_limit_or_storage(
+                        Some(Box::new(shortfall.limit())),
+                        shortfall.to_string(),
+                    )
+                });
             ops.truncate(graph_op_count);
             *retain = Some(RetainedLiveHeadroomCommit {
                 shortfall,
@@ -3629,6 +3634,7 @@ fn map_relational_staging_error(error: RelationalError) -> HawDBError {
         RelationalError::Corruption(_) => HawDBError::StorageIntegrity(error.to_string()),
         RelationalError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
         RelationalError::Admission(_)
+        | RelationalError::LiveOverlayLimit { .. }
         | RelationalError::Schema(_)
         | RelationalError::Constraint(_)
         | RelationalError::Durability(_) => HawDBError::from_storage_error(error),
