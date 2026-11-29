@@ -56,6 +56,8 @@ pub mod checkpoint_block_payload;
 #[doc(hidden)]
 pub mod checkpoint_block_plan;
 #[doc(hidden)]
+pub mod checkpoint_block_publication;
+#[doc(hidden)]
 pub mod checkpoint_block_table;
 #[doc(hidden)]
 pub mod checkpoint_closure;
