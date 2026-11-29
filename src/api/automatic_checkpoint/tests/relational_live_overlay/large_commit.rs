@@ -506,12 +506,10 @@ fn a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_
         "CREATE TABLE wide (id BIGINT PRIMARY KEY, {columns})"
     ))
     .unwrap();
-    // Publish the new table's schema now, as an embedder's open flow does,
-    // so no owner checkpoint settles it later inside the measured window
-    // (#2063). Under load an owner settle there could leave the explicit
-    // checkpoint below capturing just over the 64 MiB limit: tracked as
-    // #2065; remove this call when that is fixed.
-    db.settle_pending_schema_checkpoints().unwrap();
+    // The owner may settle the new table's schema checkpoint at any point
+    // below (#2063). A drain it starts there overlaps the wide commits, and
+    // the explicit checkpoint captures that drain's recovery delta with the
+    // live overlay: live admission keeps both within one capture (#2065).
     let lines = fill_order_lines(&mut db);
     let epoch = db.commit_epoch().unwrap();
     let checkpoints = completed(&db);

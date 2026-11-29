@@ -103,6 +103,7 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::Storage(_)
         | HawDBError::StoragePermissionDenied { .. }
         | HawDBError::LiveOverlayLimitExceeded { .. }
+        | HawDBError::CheckpointCaptureLimitExceeded { .. }
         | HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..

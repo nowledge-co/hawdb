@@ -77,6 +77,11 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   `retained_entries`/`retained_bytes` (what the overlay holds; `null` for a
   single commit) and `max_entries`/`max_bytes`. Refusals the engine can drain
   itself come back as retryable `branch_busy` instead;
+  a checkpoint whose relational row change capture its bounded envelope
+  refused is `checkpoint_capture_limit_exceeded`: nothing was published, the
+  previous checkpoint and the WAL stay authoritative, and it is not storage
+  damage (not retryable as-is; the message is unchanged from the `storage`
+  error it used to be);
   a resident search snapshot that disagrees with its published projection is
   `search_projection_mismatch` (not retryable: rebuild the search projection
   from the graph, see

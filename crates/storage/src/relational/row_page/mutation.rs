@@ -126,6 +126,7 @@ pub struct RelationalRowPageMutationPlanner<'a> {
     generation: u64,
     source_commit_epoch: u64,
     config: RelationalRowPagePublicationConfig,
+    change_limits: RelationalRowChangeCaptureLimits,
 }
 
 impl<'a> RelationalRowPageMutationPlanner<'a> {
@@ -159,7 +160,18 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
             generation,
             source_commit_epoch,
             config,
+            change_limits: RelationalRowChangeCaptureLimits::default(),
         })
+    }
+
+    /// Bounds the distinct changes and their encoded bytes that one
+    /// [`Self::plan_table`] collects, by default the live row envelope. A
+    /// checkpoint passes its capture limits, which its capture was already
+    /// admitted against (#2065).
+    #[must_use]
+    pub const fn with_change_limits(mut self, limits: RelationalRowChangeCaptureLimits) -> Self {
+        self.change_limits = limits;
+        self
     }
 
     pub fn plan_table(
@@ -199,7 +211,7 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
             || NonZeroU64::new(1).expect("initial row-page id is non-zero"),
             |root| root.next_page_id,
         ));
-        let changes = collect_changes(table, changes, self.config)?;
+        let changes = collect_changes_with_limits(table, changes, self.config, self.change_limits)?;
         let distinct_changes = changes.len();
         let mut groups: BTreeMap<Vec<u8>, MutationGroup> = BTreeMap::new();
         let mut bootstrap_changes = BTreeMap::new();
@@ -457,19 +469,6 @@ struct PlannedChange {
 struct MutationGroup {
     descriptor: RelationalRowPageRootDescriptor,
     changes: BTreeMap<Vec<u8>, PlannedChange>,
-}
-
-fn collect_changes(
-    table: &str,
-    changes: impl IntoIterator<Item = RelationalRowChange>,
-    config: RelationalRowPagePublicationConfig,
-) -> Result<BTreeMap<Vec<u8>, PlannedChange>, RelationalRowPageMutationError> {
-    collect_changes_with_limits(
-        table,
-        changes,
-        config,
-        RelationalRowChangeCaptureLimits::default(),
-    )
 }
 
 fn collect_changes_with_limits(

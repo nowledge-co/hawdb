@@ -347,14 +347,14 @@ pub use embedded_tokio::{
     HawDBTokioEmbedded, HawDBTokioEmbeddedError, TokioQueryBatchStream, TokioQueryStreamOptions,
 };
 pub use error::{
-    FileDescriptorError, HawDBError, LiveOverlayKind, LiveOverlayLimitError, ReadBudgetError,
-    ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError,
-    ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
-    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
-    SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
-    TransactionRetryError, TransactionRetryReason, WalRecordLimit, WalRecordLimitError,
-    APPEND_WAL_FORMAT, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY, LOGICAL_DUMP_FORMAT,
-    RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
+    CheckpointCaptureLimit, CheckpointCaptureLimitError, FileDescriptorError, HawDBError,
+    LiveOverlayKind, LiveOverlayLimitError, ReadBudgetError, ReadBudgetResource,
+    RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind,
+    ResourceBudgetScope, Result, RuntimeAdmissionRefusal, SearchProjectionBatchBudget,
+    SearchProjectionEpochAdvanceRefusal, SearchProjectionRebuildRefusal, StorageFormatError,
+    StoragePermissionReason, TransactionRetryError, TransactionRetryReason, WalRecordLimit,
+    WalRecordLimitError, APPEND_WAL_FORMAT, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
+    LOGICAL_DUMP_FORMAT, RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
     RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
     STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
 };

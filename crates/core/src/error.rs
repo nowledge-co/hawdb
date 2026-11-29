@@ -29,9 +29,11 @@ pub use storage_format::{
     STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
 };
 mod admission;
+mod checkpoint_capture;
 mod relational;
 mod wal_record;
 pub use admission::{RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal};
+pub use checkpoint_capture::{CheckpointCaptureLimit, CheckpointCaptureLimitError};
 pub use relational::{find_relational_error_kind, RelationalErrorKind, RelationalErrorSurface};
 pub use wal_record::{WalRecordLimit, WalRecordLimitError};
 
@@ -278,6 +280,25 @@ pub enum HawDBError {
         limit: Box<LiveOverlayLimitError>,
         message: String,
     },
+    /// A checkpoint's relational row change capture exceeded its bounded
+    /// envelope (#2065). `limit` says which bound refused it. The checkpoint
+    /// published nothing: the previous checkpoint stays selected, the WAL
+    /// stays authoritative, and every acknowledged commit is intact.
+    ///
+    /// This is a refusal of checkpoint size, not a storage failure: HawDB
+    /// does not mark the store poisoned for it, and hosts should not treat
+    /// it as corruption. Live admission keeps the debt a checkpoint captures
+    /// within one envelope, so a store this release wrote is not refused for
+    /// its size. Not retryable as-is: the same debt is refused again until a
+    /// checkpoint with a larger capture envelope folds it.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed
+    /// (`relational row checkpoint admission failed: ...`).
+    CheckpointCaptureLimitExceeded {
+        limit: Box<CheckpointCaptureLimitError>,
+        message: String,
+    },
     /// A registered Search target is retained by another native operation.
     ProjectionBusy,
     /// A search projection's resident snapshot disagrees with the immutable
@@ -494,7 +515,8 @@ impl Display for HawDBError {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
             HawDBError::Storage(message)
-            | HawDBError::LiveOverlayLimitExceeded { message, .. } => {
+            | HawDBError::LiveOverlayLimitExceeded { message, .. }
+            | HawDBError::CheckpointCaptureLimitExceeded { message, .. } => {
                 write!(f, "storage error: {message}")
             }
             HawDBError::StoragePermissionDenied {
@@ -690,6 +712,7 @@ impl std::error::Error for HawDBError {
         match self {
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
+            Self::CheckpointCaptureLimitExceeded { limit, .. } => Some(limit.as_ref()),
             Self::ReadBudgetExceeded(error) => Some(error),
             Self::WalRecordLimitExceeded(error) => Some(error.as_ref()),
             Self::RuntimeAdmissionRefused(error) => Some(error),
@@ -778,6 +801,11 @@ impl HawDBError {
                 limit: Box::new(limit),
                 message: error.to_string(),
             }
+        } else if let Some(limit) = checkpoint_capture::find_checkpoint_capture_limit(&error) {
+            Self::CheckpointCaptureLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
         } else if let Some(kind) = find_relational_error_kind(&error) {
             Self::relational(kind, RelationalErrorSurface::Storage, error.to_string())
         } else {
@@ -798,6 +826,12 @@ impl HawDBError {
                 limit,
                 message: format!("{context}: {message}"),
             },
+            Self::CheckpointCaptureLimitExceeded { limit, message } => {
+                Self::CheckpointCaptureLimitExceeded {
+                    limit,
+                    message: format!("{context}: {message}"),
+                }
+            }
             Self::Constraint {
                 surface: surface @ RelationalErrorSurface::Storage,
                 message,
@@ -1431,6 +1465,7 @@ impl HawDBError {
             Self::Storage(..) => "storage",
             Self::StoragePermissionDenied { .. } => "storage_permission_denied",
             Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
+            Self::CheckpointCaptureLimitExceeded { .. } => "checkpoint_capture_limit_exceeded",
             Self::Constraint { .. } => "constraint",
             Self::Schema { .. } => "schema",
             Self::FileDescriptors(..) => "file_descriptors",
@@ -1583,6 +1618,15 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             )),
             message: "sample".into(),
         },
+        HawDBError::CheckpointCaptureLimitExceeded {
+            limit: Box::new(CheckpointCaptureLimitError::exceeded(
+                CheckpointCaptureLimit::Entries,
+                3,
+                2,
+                "sample",
+            )),
+            message: "sample".into(),
+        },
         HawDBError::ProjectionBusy,
         HawDBError::SearchProjectionMismatch {
             projection: Some("/sample".into()),
@@ -1731,7 +1775,7 @@ impl HawDBError {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 42;
+const VARIANT_COUNT: usize = 43;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -1783,6 +1827,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::BranchEvidenceBudgetExceeded { .. } => 39,
         HawDBError::BranchReclamationBlocked { .. } => 40,
         HawDBError::LiveOverlayLimitExceeded { .. } => 41,
+        HawDBError::CheckpointCaptureLimitExceeded { .. } => 42,
     }
 }
 
@@ -1871,6 +1916,14 @@ mod code_tests {
                     message: "x".into(),
                 },
                 "live_overlay_limit_exceeded",
+                false,
+            ),
+            (
+                HawDBError::CheckpointCaptureLimitExceeded {
+                    limit: Box::new(CheckpointCaptureLimitError::other("x")),
+                    message: "x".into(),
+                },
+                "checkpoint_capture_limit_exceeded",
                 false,
             ),
         ];
@@ -1987,6 +2040,76 @@ mod live_overlay_limit_tests {
             "storage error: commit 3: relational admission failed: capture unavailable"
         );
         assert!(matches!(error, HawDBError::LiveOverlayLimitExceeded { .. }));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_capture_limit_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapper(CheckpointCaptureLimitError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// Hosts that still match the text see exactly the untyped refusal
+    /// (#2065), with any context, and the refusal is not a storage failure.
+    #[test]
+    fn a_capture_limit_is_typed_and_displays_as_the_storage_error_it_replaces() {
+        let limit = CheckpointCaptureLimitError::exceeded(
+            CheckpointCaptureLimit::Bytes,
+            67_111_250,
+            67_108_864,
+            "checkpoint capture uses 67111250 encoded bytes/5437384 conservative peak \
+             bytes, exceeding limit 67108864",
+        );
+        let untyped = format!("storage error: {limit}");
+        let error = HawDBError::from_storage_error(Wrapper(limit.clone()));
+        assert_eq!(
+            error,
+            HawDBError::CheckpointCaptureLimitExceeded {
+                limit: Box::new(limit.clone()),
+                message: limit.to_string(),
+            }
+        );
+        assert_eq!(error.to_string(), untyped);
+        assert!(error.to_string().starts_with(
+            "storage error: relational row checkpoint admission failed: checkpoint capture uses"
+        ));
+        assert_eq!(error.code(), "checkpoint_capture_limit_exceeded");
+        assert!(!error.is_retryable());
+        let error = HawDBError::from_storage_error_with_context(Wrapper(limit), "commit 3");
+        assert!(matches!(
+            &error,
+            HawDBError::CheckpointCaptureLimitExceeded { limit, .. }
+                if limit.limit == CheckpointCaptureLimit::Bytes
+                    && limit.requested == Some(67_111_250)
+                    && limit.maximum == Some(67_108_864)
+        ));
+        assert!(error
+            .to_string()
+            .starts_with("storage error: commit 3: relational row checkpoint admission failed: "));
+        let other = CheckpointCaptureLimitError::other("accounting overflow");
+        assert_eq!((other.requested, other.maximum), (None, None));
+        assert_eq!(
+            [
+                CheckpointCaptureLimit::Entries,
+                CheckpointCaptureLimit::Bytes,
+                other.limit
+            ]
+            .map(CheckpointCaptureLimit::as_str),
+            ["entries", "bytes", "other"]
+        );
     }
 }
 

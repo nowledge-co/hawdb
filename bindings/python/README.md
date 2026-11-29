@@ -598,6 +598,16 @@ adds (`None` when unknown; lower bounds when `commit_is_lower_bound` is
 (`None` for a single commit), and `max_entries` and `max_bytes` the limits.
 Refusals the engine can drain itself raise a retryable busy error instead.
 
+A checkpoint whose relational row change capture exceeds its bounded
+envelope raises `StorageError` with
+`kind == "checkpoint_capture_limit_exceeded"` and `retryable == False`. The
+checkpoint published nothing: the previous checkpoint and the WAL stay
+authoritative and every acknowledged commit is intact, so it is not storage
+damage. The message is unchanged from the plain storage error it used to be.
+`limit` is `"entries"`, `"bytes"` or `"other"` (an accounting overflow), and
+`requested` and `maximum` are the refused size and the limit (`None` for
+`"other"`).
+
 A resident search snapshot that disagrees with its published projection
 raises `StorageError` with `kind == "search_projection_mismatch"`,
 `projection` (the directory, or `None`) and `retryable == False`. Reopening

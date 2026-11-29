@@ -54,10 +54,11 @@ pub use capability::{RuntimeCapabilities, RuntimeCapability};
 pub use conversion_function::ConversionFunction;
 pub use decimal::{Decimal, DecimalError, DecimalType};
 pub use error::{
-    HawDBError, LiveOverlayKind, LiveOverlayLimitError, ReadBudgetError, ReadBudgetResource,
-    RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind,
-    ResourceBudgetScope, Result, RuntimeAdmissionCode, RuntimeAdmissionError,
-    RuntimeAdmissionRefusal, SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    CheckpointCaptureLimit, CheckpointCaptureLimitError, HawDBError, LiveOverlayKind,
+    LiveOverlayLimitError, ReadBudgetError, ReadBudgetResource, RelationalErrorKind,
+    RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result,
+    RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal,
+    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
     TransactionRetryError, TransactionRetryReason, WalRecordLimit, WalRecordLimitError,
     APPEND_WAL_FORMAT, LOGICAL_DUMP_FORMAT, RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
