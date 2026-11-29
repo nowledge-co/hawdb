@@ -230,7 +230,19 @@ impl std::fmt::Debug for CheckpointCandidate {
     }
 }
 
+/// Checkpoint selections that would have lowered the known-durable epoch
+/// (#2066). Always zero unless the invariant is broken; debug builds panic.
+static KNOWN_DURABLE_EPOCH_REGRESSIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl GraphStore {
+    /// Process-wide count of checkpoint selections that lowered the
+    /// known-durable epoch (#2066); nonzero means a durability-reporting bug.
+    #[doc(hidden)]
+    pub fn known_durable_epoch_regressions() -> u64 {
+        KNOWN_DURABLE_EPOCH_REGRESSIONS.load(AtomicOrdering::Relaxed)
+    }
+
     /// Provisional reservation estimate for the current whole-candidate builder.
     /// This is not a complete bound for source/candidate/retained allocations.
     /// It is deliberately not clipped to available host memory; explicit
@@ -434,6 +446,22 @@ impl GraphStore {
     }
 
     fn inherit_live_checkpoint_ownership(&mut self, source: &mut Self) {
+        // Selection must never lower the known-durable epoch: a lower value
+        // makes durable source publications refuse commits that are already
+        // on disk (#2066).
+        if let (Some(next), Some(current)) = (&self.durable, &source.durable) {
+            let (next_epoch, current_epoch) = (
+                next.known_durable_commit_epoch(),
+                current.known_durable_commit_epoch(),
+            );
+            if next_epoch < current_epoch {
+                KNOWN_DURABLE_EPOCH_REGRESSIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                debug_assert!(
+                    false,
+                    "checkpoint selection lowered the known-durable epoch from {current_epoch} to {next_epoch}"
+                );
+            }
+        }
         self.logical_record_byte_walks = Arc::clone(&source.logical_record_byte_walks);
         self.checkpoint_capture_started = source.checkpoint_capture_started;
         self.version_index = source.version_index.clone();
@@ -1393,6 +1421,12 @@ impl CheckpointCandidate {
         let durable = store.durable.as_mut().expect("candidate is durable");
         durable.next_lsn = expected_lsn;
         durable.wal_commit_epoch = store.commit_epoch;
+        // `output` is the candidate's active WAL (`durable.wal_path`), the one
+        // its manifest names and recovery replays after selection, and every
+        // replayed suffix record is now synced: those commits are durable in
+        // the candidate's own generation. Without this the adopted runtime
+        // reports only the checkpoint epoch as durable (#2066).
+        durable.advance_known_durable_commit_epoch(store.commit_epoch);
         durable.wal_bytes = bytes;
         self.captured_wal_bytes = original.wal_bytes;
         self.captured_next_lsn = expected_lsn;
