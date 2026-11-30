@@ -754,6 +754,87 @@ impl ImmutableObjectStore {
         Ok(())
     }
 
+    /// Expands one reachability root into its retained dependencies. Returns
+    /// `false` for an ordinary object that the caller must verify itself.
+    fn expand_reclamation_closure(
+        &self,
+        root_index: usize,
+        reference: ObjectReference,
+        pending: &mut Vec<(usize, ObjectReference)>,
+    ) -> Result<bool, ImmutableObjectError> {
+        if reference.kind == ObjectKind::SealedRoot {
+            let bytes = self.read(reference)?;
+            let sealed = crate::sealed_root::SealedRoot::decode(&bytes)
+                .map_err(|source| ImmutableObjectError::InvalidSealedRoot { source })?;
+            pending.push((root_index, sealed.durable_manifest));
+            pending.extend(
+                sealed
+                    .checkpoint_references
+                    .into_iter()
+                    .map(|reference| (root_index, reference)),
+            );
+            pending.extend(
+                sealed
+                    .sealed_wals
+                    .into_iter()
+                    .map(|wal| (root_index, wal.object)),
+            );
+            return Ok(true);
+        }
+        if reference.kind == ObjectKind::DurableManifest {
+            let bytes = self.read(reference)?;
+            let text = std::str::from_utf8(&bytes).map_err(|source| ImmutableObjectError::Io {
+                operation: "decode durable manifest for reclamation",
+                source: io::Error::new(io::ErrorKind::InvalidData, source),
+            })?;
+            let manifest =
+                crate::durable_manifest::DurableManifest::decode(text).map_err(|source| {
+                    ImmutableObjectError::Io {
+                        operation: "decode durable manifest for reclamation",
+                        source: io::Error::other(source),
+                    }
+                })?;
+            if let (Some(version), Some(len), Some(sha256)) = (
+                manifest.checkpoint_block_manifest_format_version,
+                manifest.checkpoint_block_manifest_encoded_len,
+                manifest.checkpoint_block_manifest_encoded_sha256,
+            ) {
+                pending.push((
+                    root_index,
+                    ObjectReference {
+                        kind: ObjectKind::CheckpointBlockManifest,
+                        format_version: version,
+                        byte_length: len,
+                        sha256,
+                    },
+                ));
+            }
+            return Ok(true);
+        }
+        if reference.kind == ObjectKind::CheckpointBlockManifest {
+            let references =
+                crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                    self, reference,
+                )
+                .map_err(|source| ImmutableObjectError::Io {
+                    operation: "expand block generation reclamation closure",
+                    source: io::Error::other(source),
+                })?;
+            pending.push((root_index, references.table()));
+            for descriptor in references.descriptors() {
+                pending.push((root_index, descriptor.reference()));
+            }
+            for page in references.descriptor_pages() {
+                pending.push((root_index, *page));
+            }
+            for block in references.blocks() {
+                pending.push((root_index, *block));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Reclaims only explicitly inventoried objects that are unreachable from
     /// the supplied sealed roots.
     ///
@@ -791,24 +872,7 @@ impl ImmutableObjectStore {
                 continue;
             }
             let validation = (|| {
-                if reference.kind == ObjectKind::SealedRoot {
-                    let bytes = self.read(reference)?;
-                    let sealed = crate::sealed_root::SealedRoot::decode(&bytes)
-                        .map_err(|source| ImmutableObjectError::InvalidSealedRoot { source })?;
-                    pending.push((root_index, sealed.durable_manifest));
-                    pending.extend(
-                        sealed
-                            .checkpoint_references
-                            .into_iter()
-                            .map(|r| (root_index, r)),
-                    );
-                    pending.extend(
-                        sealed
-                            .sealed_wals
-                            .into_iter()
-                            .map(|wal| (root_index, wal.object)),
-                    );
-                } else {
+                if !self.expand_reclamation_closure(root_index, reference, &mut pending)? {
                     self.verify(reference)?;
                 }
                 Ok(())
@@ -985,28 +1049,13 @@ impl ImmutableObjectStore {
             }
             reachable.insert((reference.kind, reference.sha256));
             let validation = (|| {
-                if reference.kind == ObjectKind::SealedRoot {
-                    let bytes = self.read(reference)?;
-                    let sealed = crate::sealed_root::SealedRoot::decode(&bytes)
-                        .map_err(|source| ImmutableObjectError::InvalidSealedRoot { source })?;
-                    pending.push((root_index, sealed.durable_manifest));
-                    pending.extend(
-                        sealed
-                            .checkpoint_references
-                            .into_iter()
-                            .map(|r| (root_index, r)),
-                    );
-                    pending.extend(
-                        sealed
-                            .sealed_wals
-                            .into_iter()
-                            .map(|wal| (root_index, wal.object)),
-                    );
-                } else if reference.byte_length <= verify_budget {
-                    verify_budget -= reference.byte_length;
-                    self.verify(reference)?;
-                } else {
-                    self.check_present(reference)?;
+                if !self.expand_reclamation_closure(root_index, reference, &mut pending)? {
+                    if reference.byte_length <= verify_budget {
+                        verify_budget -= reference.byte_length;
+                        self.verify(reference)?;
+                    } else {
+                        self.check_present(reference)?;
+                    }
                 }
                 Ok(())
             })();
@@ -1906,6 +1955,12 @@ mod tests {
         ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, payload)
     }
 
+    fn durable_manifest_bytes() -> Vec<u8> {
+        crate::durable_manifest::DurableManifest::initial_generation()
+            .encode()
+            .into_bytes()
+    }
+
     fn staging_entries(root: &Path) -> usize {
         fs::read_dir(root.join(OBJECTS_DIRECTORY).join(STAGING_DIRECTORY))
             .unwrap()
@@ -2174,9 +2229,9 @@ mod tests {
         let checkpoint_reference =
             ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, checkpoint);
         let wal_reference = ObjectReference::for_bytes(ObjectKind::SealedWal, 1, wal);
-        let manifest = b"manifest bytes";
+        let manifest = durable_manifest_bytes();
         let manifest_reference =
-            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, manifest);
+            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, &manifest);
         let orphan_reference =
             ObjectReference::for_bytes(ObjectKind::CheckpointArtifact, 1, orphan);
         let sealed_root = SealedRoot {
@@ -2201,7 +2256,7 @@ mod tests {
 
         store.publish(checkpoint_reference, checkpoint).unwrap();
         store.publish(wal_reference, wal).unwrap();
-        store.publish(manifest_reference, manifest).unwrap();
+        store.publish(manifest_reference, &manifest).unwrap();
         store.publish(orphan_reference, orphan).unwrap();
         store
             .publish(sealed_root_reference, &sealed_root_bytes)
@@ -2396,11 +2451,12 @@ mod tests {
         let mut store = ImmutableObjectStore::open(&root).unwrap();
         let checkpoint_reference = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"base");
         let wal_reference = ObjectReference::for_bytes(ObjectKind::SealedWal, 1, b"wal");
+        let manifest = durable_manifest_bytes();
         let manifest_reference =
-            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, b"manifest");
+            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, &manifest);
         store.publish(checkpoint_reference, b"base").unwrap();
         store.publish(wal_reference, b"wal").unwrap();
-        store.publish(manifest_reference, b"manifest").unwrap();
+        store.publish(manifest_reference, &manifest).unwrap();
         let live_root = SealedRoot {
             checkpoint_epoch: 1,
             commit_epoch: 1,

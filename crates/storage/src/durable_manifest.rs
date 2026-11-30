@@ -63,8 +63,9 @@ pub struct DurableManifest {
     pub canonical_manifest_encoded_checksum: Option<u64>,
     pub canonical_manifest_encoded_sha256: Option<Sha256Digest>,
     /// Optional block-generation manifest reference. All three fields are
-    /// present or absent together; the object binds the table, descriptors and
-    /// spill closure.
+    /// present or absent together and describe the immutable object identity
+    /// (format version, byte length and identity digest), not the raw file
+    /// hash; the object binds the table, descriptors and spill closure.
     pub checkpoint_block_manifest_format_version: Option<u16>,
     pub checkpoint_block_manifest_encoded_len: Option<u64>,
     pub checkpoint_block_manifest_encoded_sha256: Option<Sha256Digest>,

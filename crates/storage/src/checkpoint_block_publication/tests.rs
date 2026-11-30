@@ -842,3 +842,50 @@ fn reference_enumeration_rejects_missing_descriptor_pages() {
     assert!(checkpoint_block_generation_references(&store, published.manifest()).is_err());
     cleanup(&root);
 }
+
+#[test]
+fn reclamation_retains_the_complete_generation_closure() {
+    for via_durable_manifest in [false, true] {
+        let root = test_root(if via_durable_manifest {
+            "reclaim-durable"
+        } else {
+            "reclaim-manifest"
+        });
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        let published = publish_test_generation(&mut store);
+        let root_reference = if via_durable_manifest {
+            let manifest_bytes = checkpoint_block_manifest::encode(
+                &checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut durable = crate::durable_manifest::DurableManifest::initial_generation();
+            durable.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+            durable.checkpoint_block_manifest_encoded_len = Some(manifest_bytes.len() as u64);
+            durable.checkpoint_block_manifest_encoded_sha256 = Some(published.manifest().sha256);
+            let text = durable.encode();
+            let reference = ObjectReference::for_bytes(
+                ObjectKind::DurableManifest,
+                ObjectKind::DurableManifest.current_format_version(),
+                text.as_bytes(),
+            );
+            store.publish(reference, text.as_bytes()).unwrap();
+            reference
+        } else {
+            published.manifest()
+        };
+        let inventory = store.inventory(256, 64 * 1024 * 1024).unwrap();
+        let report = store
+            .reclaim_unreachable(&inventory.objects, &[root_reference])
+            .unwrap();
+        assert_eq!(report.reclaimed_objects, 0);
+        assert_eq!(report.retained_objects, inventory.objects.len() as u64);
+        for reference in &inventory.objects {
+            store.verify_stored(*reference).unwrap();
+        }
+
+        let report = store.reclaim_unreachable(&inventory.objects, &[]).unwrap();
+        assert_eq!(report.reclaimed_objects, inventory.objects.len() as u64);
+        cleanup(&root);
+    }
+}

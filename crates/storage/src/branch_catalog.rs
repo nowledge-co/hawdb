@@ -3161,10 +3161,13 @@ mod tests {
         let mut objects = ImmutableObjectStore::open(&object_root).unwrap();
         let checkpoint = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"checkpoint");
         let wal = ObjectReference::for_bytes(ObjectKind::SealedWal, 1, b"wal");
-        let manifest = ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, b"manifest");
+        let manifest_bytes = crate::durable_manifest::DurableManifest::initial_generation()
+            .encode()
+            .into_bytes();
+        let manifest = ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, &manifest_bytes);
         objects.publish(checkpoint, b"checkpoint").unwrap();
         objects.publish(wal, b"wal").unwrap();
-        objects.publish(manifest, b"manifest").unwrap();
+        objects.publish(manifest, &manifest_bytes).unwrap();
         let sealed_root = crate::sealed_root::SealedRoot {
             checkpoint_epoch: 1,
             commit_epoch: 1,
