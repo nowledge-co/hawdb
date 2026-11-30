@@ -22,14 +22,22 @@
 //! can reach table publication. [`publish_checkpoint_block_table`] then
 //! authenticates every entry against its stored block header and publishes one
 //! ordered [`CheckpointBlockTable`] object.
+//! [`publish_checkpoint_block_generation`] composes the complete generation:
+//! table, one paged descriptor per block kind and the generation
+//! manifest binding them.
 //!
 //! Encoded block bytes are dropped as soon as their publication returns; only
 //! table entries (block identity, range, part, count and spill namespace) are
-//! retained. Nothing here selects a generation or binds the table into a
-//! durable manifest. Publication is not wired into checkpoint writing yet;
-//! manifest integration remains in #2020.
+//! retained. The durable checkpoint manifest does not select the generation
+//! yet. Publication is not wired into checkpoint writing; durable selection,
+//! root closure and reader integration remain in #2020.
 
 use crate::checkpoint_block::{self, CheckpointBlockKind};
+use crate::checkpoint_block_descriptor::{self, CheckpointBlockDescriptorError};
+use crate::checkpoint_block_manifest::{
+    self, CheckpointBlockDescriptorReference, CheckpointBlockManifest,
+    CheckpointBlockManifestError, BLOCK_MANIFEST_FORMAT_VERSION,
+};
 use crate::checkpoint_block_payload::{self, CheckpointBlockPayloadError, CheckpointBlockRecord};
 use crate::checkpoint_block_plan::{CheckpointBlockPlanError, CheckpointBlockPlanner};
 use crate::checkpoint_block_table::{
@@ -150,6 +158,34 @@ impl PublishedCheckpointBlocks {
     }
 }
 
+/// A published block generation: table, per-kind descriptors and generation
+/// manifest. The durable checkpoint manifest does not select it yet.
+#[derive(Debug)]
+pub struct PublishedCheckpointBlockGeneration {
+    generation: u64,
+    table: ObjectReference,
+    descriptors: Vec<CheckpointBlockDescriptorReference>,
+    manifest: ObjectReference,
+}
+
+impl PublishedCheckpointBlockGeneration {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+
+    pub fn descriptors(&self) -> &[CheckpointBlockDescriptorReference] {
+        &self.descriptors
+    }
+
+    pub fn manifest(&self) -> ObjectReference {
+        self.manifest
+    }
+}
+
 #[derive(Debug)]
 pub struct PublishedCheckpointBlockTable {
     table: CheckpointBlockTable,
@@ -172,7 +208,10 @@ pub enum CheckpointBlockPublicationError {
     Table(CheckpointBlockTableError),
     Block(checkpoint_block::CheckpointBlockError),
     Payload(CheckpointBlockPayloadError),
+    Descriptor(CheckpointBlockDescriptorError),
+    Manifest(CheckpointBlockManifestError),
     Object(ImmutableObjectError),
+    SpillClosureUnavailable,
     Corrupt(&'static str),
     EntryLimitExceeded { max: usize },
 }
@@ -184,7 +223,12 @@ impl Display for CheckpointBlockPublicationError {
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Block(error) => Display::fmt(error, formatter),
             Self::Payload(error) => Display::fmt(error, formatter),
+            Self::Descriptor(error) => Display::fmt(error, formatter),
+            Self::Manifest(error) => Display::fmt(error, formatter),
             Self::Object(error) => Display::fmt(error, formatter),
+            Self::SpillClosureUnavailable => {
+                formatter.write_str("checkpoint block generation has unverified spill namespaces")
+            }
             Self::Corrupt(message) => formatter.write_str(message),
             Self::EntryLimitExceeded { max } => write!(
                 formatter,
@@ -217,6 +261,18 @@ impl From<checkpoint_block::CheckpointBlockError> for CheckpointBlockPublication
 impl From<CheckpointBlockPayloadError> for CheckpointBlockPublicationError {
     fn from(error: CheckpointBlockPayloadError) -> Self {
         Self::Payload(error)
+    }
+}
+
+impl From<CheckpointBlockDescriptorError> for CheckpointBlockPublicationError {
+    fn from(error: CheckpointBlockDescriptorError) -> Self {
+        Self::Descriptor(error)
+    }
+}
+
+impl From<CheckpointBlockManifestError> for CheckpointBlockPublicationError {
+    fn from(error: CheckpointBlockManifestError) -> Self {
+        Self::Manifest(error)
     }
 }
 
@@ -281,6 +337,67 @@ where
 /// the referenced blocks until this returns; the object store performs no
 /// concurrent reclamation, and carried blocks from an older generation are
 /// authenticated the same way as newly published ones.
+/// Publishes one complete block generation: the ordered table, one paged
+/// descriptor per block kind, and the generation manifest binding all of them.
+/// Blocks must already be published through `publish_checkpoint_block_plan`.
+/// The table is published first, then descriptor pages, then the manifest; a
+/// failure leaves only unreferenced objects behind.
+///
+/// Generations whose blocks name an immutable spill namespace are refused
+/// until spill-artifact publication and closure verification are available;
+/// the manifest binding alone cannot authenticate that dependency.
+pub fn publish_checkpoint_block_generation(
+    store: &mut ImmutableObjectStore,
+    generation: u64,
+    source_commit_epoch: u64,
+    entries: CheckpointBlockEntries,
+) -> Result<PublishedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+    if entries
+        .entries()
+        .iter()
+        .any(|entry| entry.spill_namespace.is_some())
+    {
+        // Spill namespaces are content-addressed artifacts with their own
+        // authenticated closure. Until that closure can be published and
+        // retained here, a generation must not claim to be complete.
+        return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
+    }
+    let published_table = publish_checkpoint_block_table(store, entries)?;
+    let table_reference = published_table.reference();
+    let table = published_table.table();
+    let kinds: std::collections::BTreeSet<_> =
+        table.entries().iter().map(|entry| entry.kind).collect();
+    let mut descriptors = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let built = checkpoint_block_descriptor::build(kind, table)?;
+        let published = checkpoint_block_descriptor::publish(store, built)?;
+        descriptors.push(CheckpointBlockDescriptorReference::new(
+            kind,
+            published.root(),
+        ));
+    }
+    let manifest = CheckpointBlockManifest::from_table_and_descriptors(
+        store,
+        generation,
+        source_commit_epoch,
+        table,
+        descriptors.clone(),
+    )?;
+    let encoded = checkpoint_block_manifest::encode(&manifest)?;
+    let manifest_reference = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlockManifest,
+        BLOCK_MANIFEST_FORMAT_VERSION,
+        &encoded,
+    );
+    store.publish(manifest_reference, &encoded)?;
+    Ok(PublishedCheckpointBlockGeneration {
+        generation,
+        table: table_reference,
+        descriptors,
+        manifest: manifest_reference,
+    })
+}
+
 pub fn publish_checkpoint_block_table(
     store: &mut ImmutableObjectStore,
     entries: CheckpointBlockEntries,

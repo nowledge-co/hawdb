@@ -555,3 +555,122 @@ fn propagates_plan_errors_without_a_table() {
 
     cleanup(&root);
 }
+
+#[test]
+fn publishes_a_complete_generation_and_reopens_it() {
+    let root = test_root("generation-publication");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut entries = CheckpointBlockEntries::new();
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(
+            CheckpointBlockKind::CanonicalNodes,
+            records(&[(0, b"a"), (1, b"bb"), (2, b"ccc")]),
+            config(4),
+        ),
+        &mut entries,
+    )
+    .unwrap();
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(
+            CheckpointBlockKind::CanonicalRelationships,
+            records(&[(10, b"x"), (11, b"y")]),
+            config(4),
+        ),
+        &mut entries,
+    )
+    .unwrap();
+    let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
+    assert_eq!(published.generation(), 7);
+    assert_eq!(published.descriptors().len(), 2);
+
+    let decode_generation = |store: &ImmutableObjectStore| {
+        let table =
+            checkpoint_block_table::decode(&store.read(published.table()).unwrap()).unwrap();
+        let manifest =
+            checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
+        manifest.verify(store, &table).unwrap();
+        assert_eq!(manifest.descriptors(), published.descriptors());
+        (table, manifest)
+    };
+    let (table, manifest) = decode_generation(&store);
+    assert_eq!(manifest.generation(), 7);
+    assert_eq!(manifest.source_commit_epoch(), 9);
+    for descriptor in published.descriptors() {
+        let entry = table
+            .entries()
+            .iter()
+            .find(|entry| entry.kind == descriptor.kind())
+            .unwrap();
+        assert_eq!(
+            checkpoint_block_descriptor::find(
+                &store,
+                descriptor.reference(),
+                published.table(),
+                descriptor.kind(),
+                entry.first_key,
+            )
+            .unwrap(),
+            Some(entry.block)
+        );
+    }
+    drop(store);
+
+    let reopened = ImmutableObjectStore::open(&root).unwrap();
+    decode_generation(&reopened);
+    reopened.verify_stored(published.manifest()).unwrap();
+    reopened.verify_stored(published.table()).unwrap();
+
+    cleanup(&root);
+}
+
+#[test]
+fn publishes_an_empty_generation_and_reuses_identical_objects() {
+    let root = test_root("empty-generation");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published =
+        publish_checkpoint_block_generation(&mut store, 1, 1, CheckpointBlockEntries::new())
+            .unwrap();
+    assert!(published.descriptors().is_empty());
+    let table = checkpoint_block_table::decode(&store.read(published.table()).unwrap()).unwrap();
+    assert!(table.is_empty());
+    let manifest =
+        checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
+    manifest.verify(&store, &table).unwrap();
+
+    let repeated =
+        publish_checkpoint_block_generation(&mut store, 1, 1, CheckpointBlockEntries::new())
+            .unwrap();
+    assert_eq!(repeated.table(), published.table());
+    assert_eq!(repeated.manifest(), published.manifest());
+    assert!(repeated.descriptors().is_empty());
+
+    cleanup(&root);
+}
+
+#[test]
+fn refuses_a_generation_with_unverified_spill_namespaces() {
+    let root = test_root("spill-closure");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut entries = CheckpointBlockEntries::new();
+    let mut spill_config = config(4);
+    spill_config.spill_namespace = Some(Sha256Digest::from_bytes([9; SHA256_BYTES]));
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(
+            CheckpointBlockKind::CanonicalRelationships,
+            records(&[(10, b"x"), (11, b"y")]),
+            spill_config,
+        ),
+        &mut entries,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        publish_checkpoint_block_generation(&mut store, 1, 1, entries),
+        Err(CheckpointBlockPublicationError::SpillClosureUnavailable)
+    ));
+
+    cleanup(&root);
+}
