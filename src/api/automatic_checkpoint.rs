@@ -130,7 +130,14 @@ const PREPARATION_BACKOFF_LIMIT: Duration = Duration::from_millis(10);
 // Near exhaustion, a caller cannot safely keep growing the serving WAL while
 // preparation is parked. Bound that wait and return a retryable busy result;
 // never bypass the publication fence or start a partially admitted mutation.
+// A caller's own shorter wait deadline shortens it (#1933).
 const PREPARATION_CAPACITY_WAIT_LIMIT: Duration = Duration::from_secs(5);
+/// How long a commit that needs live-overlay headroom keeps asking the owner
+/// for a drain when its caller set no wait deadline (#1933). A caller's
+/// deadline replaces it, longer or shorter.
+pub(super) const HEADROOM_DRAIN_WAIT_LIMIT: Duration = PREPARATION_CAPACITY_WAIT_LIMIT;
+/// The resource a commit reports busy when the owner cannot make room in time.
+pub(super) const AUTOMATIC_CHECKPOINT_CAPACITY: &str = "automatic checkpoint capacity";
 /// The planning traversal's admission; it keeps only scalar totals.
 const PLANNING_MEMORY_BYTES: u64 = 64 * 1024;
 /// The owner's fixed incremental controller charge.
@@ -585,6 +592,10 @@ pub(super) struct State {
     headroom_demand: Option<RelationalLiveOverlayShortfall>,
     selected: Option<Selected>,
     retired: Option<Retired>,
+    /// The owner's own task for the attempt in progress. It never shares a
+    /// cancellation token with a frontend caller's task: `CancellationWake`
+    /// takes this mutex when a caller's task is cancelled, so cancelling a
+    /// caller's task while holding the mutex would deadlock.
     task: Option<RuntimeTaskContext>,
     governor: Option<RuntimeGovernor>,
     report: AutomaticCheckpointReport,
@@ -650,6 +661,175 @@ pub(super) struct Control {
     handoff_thread: OnceLock<std::thread::Thread>,
     handoff_wake_epoch: AtomicU64,
 }
+
+/// What bounds a frontend writer's wait besides the owner's own fences: the
+/// caller's task. Its cancellation or deadline stops any wait with its own
+/// typed `RuntimeTaskStopped`, never `BranchBusy`; its wait deadline
+/// ([`RuntimeTaskContext::wait_deadline`]) also shortens the bounded
+/// capacity waits when it is earlier than their own limit (#1933).
+#[derive(Clone, Copy, Default)]
+pub(super) struct FrontendWait<'a> {
+    task: Option<&'a RuntimeTaskContext>,
+    /// The bound of a drain request's whole wait, fences included (see
+    /// [`HeadroomDrainWait`]); past it the wait returns `BranchBusy`.
+    bound: Option<hawdb_core::time::Instant>,
+}
+
+impl<'a> FrontendWait<'a> {
+    pub(super) fn new(task: Option<&'a RuntimeTaskContext>) -> Self {
+        Self { task, bound: None }
+    }
+
+    /// The caller's own stop error, if its task was cancelled or passed its
+    /// deadline.
+    fn check(&self) -> Result<()> {
+        super::query_runtime::query_runtime_checkpoint(self.task)
+    }
+
+    fn caller_deadline(&self) -> Option<hawdb_core::time::Instant> {
+        self.task.and_then(RuntimeTaskContext::wait_deadline)
+    }
+
+    fn task_deadline(&self) -> Option<hawdb_core::time::Instant> {
+        self.task.and_then(RuntimeTaskContext::deadline)
+    }
+
+    /// Registers `control` to be woken when the caller's task is cancelled,
+    /// before the caller first inspects its task under the owner's mutex, so
+    /// a cancellation is never lost between that check and the wait.
+    fn register_cancellation<'t>(
+        &'t self,
+        control: &Arc<Control>,
+    ) -> Option<std::pin::Pin<Box<hawdb_core::RuntimeCancellationFuture<'t>>>> {
+        let task = self.task?;
+        let waker = std::task::Waker::from(Arc::new(CancellationWake(Arc::downgrade(control))));
+        let mut cancelled = Box::pin(task.cancellation().cancelled());
+        let _ = std::future::Future::poll(
+            cancelled.as_mut(),
+            &mut std::task::Context::from_waker(&waker),
+        );
+        Some(cancelled)
+    }
+}
+
+/// Wakes frontend writers waiting on [`Control::changed`] when a caller's
+/// task is cancelled. It takes the owner's mutex first, so the notification
+/// cannot fall between a waiter's cancellation check and its wait. No task
+/// is ever cancelled while that mutex is held for a frontend caller.
+struct CancellationWake(Weak<Control>);
+
+impl std::task::Wake for CancellationWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(control) = self.0.upgrade() {
+            let state = control
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            control.changed.notify_all();
+            drop(state);
+        }
+    }
+}
+
+/// One commit's wait for live-overlay headroom across its drain requests
+/// (#1479, #1933), shaped by the caller's task:
+///
+/// - a wait deadline ([`RuntimeTaskContext::wait_deadline`]) bounds it;
+/// - an explicit [`RuntimeAdmissionWait::Refuse`] requests one drain only: a
+///   drain that completes no checkpoint returns `BranchBusy` at once;
+/// - an explicit [`RuntimeAdmissionWait::Unbounded`] without a task deadline
+///   waits without a cap, until the commit fits, the task is cancelled, or
+///   the owner reports a memory stall (see [`Control::wait_for_headroom`]);
+/// - otherwise [`HEADROOM_DRAIN_WAIT_LIMIT`] (5 s) from the first wait.
+///
+/// The bound is fixed at the first wait, so the clock is not read for a
+/// commit that never waits.
+///
+/// [`RuntimeAdmissionWait::Refuse`]: hawdb_core::RuntimeAdmissionWait::Refuse
+/// [`RuntimeAdmissionWait::Unbounded`]: hawdb_core::RuntimeAdmissionWait::Unbounded
+pub(super) struct HeadroomDrainWait<'a> {
+    wait: FrontendWait<'a>,
+    /// The start of the first wait and its bound (`None`: unbounded).
+    started: Option<(hawdb_core::time::Instant, Option<hawdb_core::time::Instant>)>,
+    /// The owner's checkpoint and attempt counters when the last drain was
+    /// requested.
+    requested: Option<(u64, u64)>,
+}
+
+impl<'a> HeadroomDrainWait<'a> {
+    pub(super) fn new(task: Option<&'a RuntimeTaskContext>) -> Self {
+        Self {
+            wait: FrontendWait::new(task),
+            started: None,
+            requested: None,
+        }
+    }
+
+    fn policy(&self) -> Option<hawdb_core::RuntimeAdmissionWait> {
+        self.wait
+            .task
+            .and_then(RuntimeTaskContext::explicit_admission_wait)
+    }
+
+    /// Whether the caller asked for a single drain request.
+    fn refuses(&self) -> bool {
+        matches!(
+            self.policy(),
+            Some(hawdb_core::RuntimeAdmissionWait::Refuse)
+        )
+    }
+
+    /// The start of the first wait and the bound of all of them.
+    fn bounds(&mut self) -> (hawdb_core::time::Instant, Option<hawdb_core::time::Instant>) {
+        let unbounded = matches!(
+            self.policy(),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        );
+        let deadline = self.wait.caller_deadline();
+        *self.started.get_or_insert_with(|| {
+            let now = hawdb_core::time::Instant::now();
+            let bound = match deadline {
+                Some(deadline) => Some(deadline),
+                None if unbounded => None,
+                None => Some(now.checked_add(HEADROOM_DRAIN_WAIT_LIMIT).unwrap_or(now)),
+            };
+            (now, bound)
+        })
+    }
+
+    fn waited(&self) -> Option<Duration> {
+        self.started.map(|(started, _)| started.elapsed())
+    }
+
+    /// The retryable refusal once the bound passed, with the time waited.
+    fn busy(&self) -> HawDBError {
+        HawDBError::branch_busy_after(AUTOMATIC_CHECKPOINT_CAPACITY, self.waited())
+    }
+
+    /// The typed refusal of an unbounded wait on a stalled owner (#2085):
+    /// the owner's last admission denial as the retryable
+    /// `RuntimeAdmissionRefused` with the time waited, or `BranchBusy` with
+    /// the time waited when the owner recorded none.
+    fn stalled(&self, denial: Option<RuntimeAdmissionError>) -> HawDBError {
+        match denial {
+            Some(denial) => HawDBError::RuntimeAdmissionRefused(
+                denial
+                    .refusal()
+                    .with_waited(self.waited())
+                    .with_context("automatic checkpoint drain stalled"),
+            ),
+            None => self.busy(),
+        }
+    }
+}
+
+/// How often an unbounded drain wait re-checks a stalled owner when nothing
+/// notifies it.
+const UNBOUNDED_DRAIN_RECHECK: Duration = Duration::from_secs(30);
 
 enum SourceRefresh {
     Current,
@@ -738,32 +918,183 @@ impl Control {
     }
 
     pub(super) fn lock_frontend(&self) -> Result<MutexGuard<'_, State>> {
-        self.lock_frontend_for_headroom(None)
+        self.ensure_healthy()?;
+        let state = self.lock()?;
+        self.wait_frontend(state, FrontendWait::default())
     }
 
-    /// Acquires the frontend publication barrier. With `demand`, the writer's
-    /// next commit does not fit beside the retained live overlay: the owner
-    /// is asked to drain it, and the writer waits for that drain under the
-    /// same bounded waits as live-overlay capacity. It waits here, before it
-    /// holds the runtime or this barrier, so the drain can complete (#1479).
-    pub(super) fn lock_frontend_for_headroom(
-        &self,
-        demand: Option<RelationalLiveOverlayShortfall>,
-    ) -> Result<MutexGuard<'_, State>> {
+    /// Acquires the frontend publication barrier for a caller whose task
+    /// bounds its waits (see [`FrontendWait`]).
+    pub(super) fn lock_frontend_waiting<'a>(
+        self: &'a Arc<Self>,
+        wait: FrontendWait<'_>,
+    ) -> Result<MutexGuard<'a, State>> {
+        self.ensure_healthy()?;
+        let _cancellation = wait.register_cancellation(self);
+        let state = self.lock()?;
+        self.wait_frontend(state, wait)
+    }
+
+    /// Waits until the owner can make room for a commit that does not fit
+    /// beside the retained live overlay, and returns with no lock held; the
+    /// caller then commits again (#1479).
+    ///
+    /// The first call declares the commit's size (`demand`), so the owner
+    /// starts a drain, and waits for that drain under the bounded capacity
+    /// waits. A later call follows a retry that still did not fit. When a
+    /// checkpoint completed since the last request, it requests another drain
+    /// at once. Otherwise the request completed no checkpoint (a deferred or
+    /// failed attempt): it waits on the owner's notifications until the owner
+    /// acted on that request and any memory backoff it entered has expired
+    /// (#2091), and only then asks again; a re-armed circuit keeps its own
+    /// backoff (#1618). It never busy-waits and never re-requests sooner.
+    ///
+    /// The caller's task stops every wait with its own `RuntimeTaskStopped`.
+    /// Once the bound of `drain` passes, it returns the retryable
+    /// `BranchBusy { resource: "automatic checkpoint capacity", waited }`.
+    /// With an explicit `Refuse` it requests one drain, and returns that
+    /// `BranchBusy` at once when the drain completed no checkpoint. With an
+    /// explicit `Unbounded` and no task deadline it has no bound: it re-checks
+    /// at least every 30 s and returns the owner's memory stall (#2085) as
+    /// the owner's last admission denial (`RuntimeAdmissionRefused`, with
+    /// `waited`), or as `BranchBusy` with `waited` when none was recorded.
+    /// Nothing is held while waiting: not the runtime, the publication
+    /// barrier, nor any commit sequencer the caller released first.
+    pub(super) fn wait_for_headroom(
+        self: &Arc<Self>,
+        drain: &mut HeadroomDrainWait<'_>,
+        demand: RelationalLiveOverlayShortfall,
+    ) -> Result<()> {
+        drain.wait.check()?;
+        let (_, bound) = drain.bounds();
+        let _cancellation = drain.wait.register_cancellation(self);
+        if let Some((completed, _)) = drain.requested
+            && drain.refuses()
+            && self.lock()?.report.completed_checkpoints == completed
+        {
+            // An explicit `Refuse` asks for one drain; it completed none.
+            return Err(drain.busy());
+        }
+        if let Some(requested) = drain.requested {
+            self.wait_before_another_drain(requested, bound, drain)?;
+        }
         self.ensure_healthy()?;
         let mut state = self.lock()?;
-        state.headroom_demand = demand;
-        match self.wait_frontend(state) {
-            Ok(mut state) => {
-                state.headroom_demand = None;
-                Ok(state)
-            }
+        drain.requested = Some((state.report.completed_checkpoints, state.attempts_started));
+        state.headroom_demand = Some(demand);
+        let waited = self.wait_frontend(
+            state,
+            FrontendWait {
+                bound,
+                ..drain.wait
+            },
+        );
+        // Another waiting writer may have declared its own demand since.
+        let mut state = match waited {
+            Ok(state) => state,
             Err(error) => {
-                if let Ok(mut state) = self.lock() {
+                if let Ok(mut state) = self.lock()
+                    && state.headroom_demand == Some(demand)
+                {
                     state.headroom_demand = None;
+                    // Writers fenced only by this demand re-evaluate now.
+                    self.notify_all();
                 }
-                Err(error)
+                return match error {
+                    // A bounded capacity wait expired while the drain still
+                    // runs. Within the caller's bound, the retry that follows
+                    // waits for it again; nothing was applied.
+                    HawDBError::BranchBusy {
+                        resource: AUTOMATIC_CHECKPOINT_CAPACITY,
+                        ..
+                    } => {
+                        drain.wait.check()?;
+                        if drain.refuses()
+                            || bound.is_some_and(|bound| bound <= hawdb_core::time::Instant::now())
+                        {
+                            Err(drain.busy())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    error => Err(error),
+                };
             }
+        };
+        // Writers fenced only by this demand must re-evaluate: this guard is
+        // dropped here, not through a publication that would notify them.
+        if state.headroom_demand == Some(demand) {
+            state.headroom_demand = None;
+        }
+        self.notify_all();
+        Ok(())
+    }
+
+    /// Waits after a drain request that completed no checkpoint, until a
+    /// checkpoint completes, or the owner acted on the request (`requested`
+    /// holds its counters) and is past any memory backoff. Returns at once
+    /// when the owner can no longer drain, so the caller's retry reports its
+    /// original refusal.
+    fn wait_before_another_drain(
+        &self,
+        (completed, attempts): (u64, u64),
+        bound: Option<hawdb_core::time::Instant>,
+        drain: &HeadroomDrainWait<'_>,
+    ) -> Result<()> {
+        let mut state = self.lock()?;
+        loop {
+            drain.wait.check()?;
+            self.ensure_healthy()?;
+            if bound.is_none() && state.memory_stall.stalled_since.is_some() {
+                // An unbounded wait never hangs on a stalled owner (#2085).
+                return Err(drain.stalled(state.report.preparation_admission_denial));
+            }
+            // A stopped or disabled owner cannot drain: the retry reports the
+            // original refusal. A suspension (an explicit checkpoint, or a
+            // synchronous schema checkpoint of another commit) is waited
+            // out within the bound; it may itself complete a checkpoint.
+            if !state.enabled || state.stopping || state.report.completed_checkpoints != completed {
+                return Ok(());
+            }
+            let now = self.frontend_now();
+            let backoff = state
+                .memory_stall
+                .retry_at
+                .map(|at| at.saturating_duration_since(now))
+                .filter(|delay| !delay.is_zero());
+            if state.attempts_started != attempts && backoff.is_none() && state.suspensions == 0 {
+                return Ok(());
+            }
+            let remaining = match bound {
+                Some(bound) => {
+                    let remaining =
+                        bound.saturating_duration_since(hawdb_core::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(drain.busy());
+                    }
+                    remaining
+                }
+                // Re-check the owner's stall even when nothing notifies.
+                None => UNBOUNDED_DRAIN_RECHECK,
+            };
+            #[cfg(test)]
+            let backoff = if self
+                .frontend_clock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_some()
+            {
+                // A frozen policy clock advances only through explicit wakes.
+                None
+            } else {
+                backoff
+            };
+            let timeout = backoff.map_or(remaining, |backoff| backoff.min(remaining));
+            state = self
+                .changed
+                .wait_timeout(state, timeout)
+                .map_err(|_| Self::poisoned())?
+                .0;
         }
     }
 
@@ -790,21 +1121,49 @@ impl Control {
             .is_some_and(|governor| checkpoint_floor_denial(governor, floor).is_some())
     }
 
-    pub(super) fn completed_checkpoints(&self) -> u64 {
-        self.lock()
-            .map_or(0, |state| state.report.completed_checkpoints)
-    }
-
     fn wait_frontend<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
+        wait: FrontendWait<'_>,
     ) -> Result<MutexGuard<'a, State>> {
         let mut observed_attempts = state.attempts_started;
         let observed_retirement_deferrals = state.retirement_deferrals;
         let mut notified_owner = false;
         let mut preparation_deadline = None;
         let mut capacity_deadline = None;
+        // Real time, unlike the policy clock: when the bounded capacity wait
+        // began, for the `waited` of its busy result.
+        let mut capacity_started = None;
+        let caller_deadline = wait.caller_deadline();
+        let task_deadline = wait.task_deadline();
+        // Expires a bounded capacity wait at the caller's own earlier
+        // deadline: a stopped task gets its own error, an expired explicit
+        // wait the retryable busy result.
+        let caller_expired = |capacity_started: Option<hawdb_core::time::Instant>| {
+            let expired = caller_deadline
+                .is_some_and(|deadline| hawdb_core::time::Instant::now() >= deadline);
+            expired.then(|| {
+                wait.check().err().unwrap_or_else(|| {
+                    HawDBError::branch_busy_after(
+                        AUTOMATIC_CHECKPOINT_CAPACITY,
+                        capacity_started
+                            .map(|started: hawdb_core::time::Instant| started.elapsed()),
+                    )
+                })
+            })
+        };
         loop {
+            // A cancelled task, or one past its deadline, stops waiting with
+            // its own error before any busy result (#1933).
+            wait.check()?;
+            if wait
+                .bound
+                .is_some_and(|bound| hawdb_core::time::Instant::now() >= bound)
+            {
+                // The caller maps this to its own busy result.
+                self.ensure_healthy()?;
+                return Err(HawDBError::branch_busy(AUTOMATIC_CHECKPOINT_CAPACITY));
+            }
             // Releasing old COW owners and discarding abandoned preparations
             // run off the writer gate while still retaining admission. Only
             // writers with room may bypass that resource cleanup.
@@ -830,12 +1189,18 @@ impl Control {
                 // capacity changes the predicate and lets the loop continue.
                 let deadline = capacity_deadline
                     .get_or_insert_with(|| self.frontend_now() + PREPARATION_CAPACITY_WAIT_LIMIT);
+                let started = *capacity_started.get_or_insert_with(hawdb_core::time::Instant::now);
                 let remaining = deadline.saturating_duration_since(self.frontend_now());
                 if remaining.is_zero() {
                     self.ensure_healthy()?;
-                    return Err(HawDBError::BranchBusy {
-                        resource: "automatic checkpoint capacity",
-                    });
+                    return Err(HawDBError::branch_busy_after(
+                        AUTOMATIC_CHECKPOINT_CAPACITY,
+                        Some(started.elapsed()),
+                    ));
+                }
+                if let Some(error) = caller_expired(Some(started)) {
+                    self.ensure_healthy()?;
+                    return Err(error);
                 }
                 Some(remaining)
             } else {
@@ -859,12 +1224,19 @@ impl Control {
                     Some(at) if at > now => {
                         let deadline = capacity_deadline
                             .get_or_insert_with(|| now + PREPARATION_CAPACITY_WAIT_LIMIT);
+                        let started =
+                            *capacity_started.get_or_insert_with(hawdb_core::time::Instant::now);
                         let remaining = deadline.saturating_duration_since(now);
                         if remaining.is_zero() {
                             self.ensure_healthy()?;
-                            return Err(HawDBError::BranchBusy {
-                                resource: "automatic checkpoint capacity",
-                            });
+                            return Err(HawDBError::branch_busy_after(
+                                AUTOMATIC_CHECKPOINT_CAPACITY,
+                                Some(started.elapsed()),
+                            ));
+                        }
+                        if let Some(error) = caller_expired(Some(started)) {
+                            self.ensure_healthy()?;
+                            return Err(error);
                         }
                         Some(remaining.min(at - now))
                     }
@@ -947,6 +1319,26 @@ impl Control {
                 None
             } else {
                 timeout
+            };
+            // The caller's deadlines are real time, even under a frozen
+            // policy clock: a capacity or re-arm wait ends at its wait
+            // deadline, and every other fence at its task deadline, where the
+            // check above stops it.
+            let caller_limit =
+                if must_fence && (capacity_remaining.is_some() || rearm_remaining.is_some()) {
+                    caller_deadline
+                } else {
+                    task_deadline
+                };
+            let caller_limit = match (caller_limit, wait.bound) {
+                (Some(limit), Some(bound)) => Some(limit.min(bound)),
+                (limit, bound) => limit.or(bound),
+            };
+            let timeout = match caller_limit.map(|deadline| {
+                deadline.saturating_duration_since(hawdb_core::time::Instant::now())
+            }) {
+                Some(caller) => Some(timeout.map_or(caller, |timeout| timeout.min(caller))),
+                None => timeout,
             };
             state = if let Some(remaining) = timeout {
                 self.changed
@@ -1845,6 +2237,9 @@ fn run(
                     }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
+                    // Writers fenced until this drain starts re-evaluate now:
+                    // they proceed, or wait for its capacity (#1933).
+                    control.notify_all();
                     let task = RuntimeTaskContext::default();
                     state.task = Some(task.clone());
                     break (

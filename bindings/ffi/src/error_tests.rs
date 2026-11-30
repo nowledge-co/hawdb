@@ -366,9 +366,11 @@ fn runtime_task_stop_is_delivered_as_its_own_kind() {
 #[test]
 fn retryable_errors_say_so_and_keep_their_kind() {
     for error in [
-        HawDBError::BranchBusy {
-            resource: "automatic checkpoint capacity",
-        },
+        HawDBError::branch_busy("automatic checkpoint capacity"),
+        HawDBError::branch_busy_after(
+            "automatic checkpoint capacity",
+            Some(std::time::Duration::from_millis(5_000)),
+        ),
         HawDBError::ProjectionBusy,
     ] {
         let code = error.code();

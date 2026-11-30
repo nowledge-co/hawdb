@@ -88,7 +88,7 @@ impl EmbeddedStoreHandle {
     /// the next call retries the checkpoint.
     /// One apply runs per handle (shared by its clones) at a time. A call
     /// made while another is in progress returns
-    /// `HawDBError::BranchBusy { resource: "schema migration apply in progress" }`
+    /// `HawDBError::BranchBusy { resource: "schema migration apply in progress", .. }`
     /// at once, before admission and without taking any lock or applying
     /// anything; it is retryable, and a retry after the first call finished
     /// finds its migrations applied and skips them. An index is therefore
@@ -114,9 +114,7 @@ impl EmbeddedStoreHandle {
             // The guard protects no data; a panicked apply leaves none behind.
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(HawDBError::BranchBusy {
-                    resource: APPLY_IN_PROGRESS,
-                })
+                return Err(HawDBError::branch_busy(APPLY_IN_PROGRESS))
             }
         };
         // Unset waits keep refusing at once, as before #2070.

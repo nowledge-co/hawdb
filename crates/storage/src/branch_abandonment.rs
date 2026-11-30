@@ -775,9 +775,9 @@ fn prepare_reclamation_with_verifier(
     let proofs = verify(directory, &catalog);
     let metadata = acquire(directory)?;
     if branch_catalog::read_catalog(catalog_path)? != catalog {
-        return Err(HawDBError::BranchBusy {
-            resource: "catalog changed during quarantine verification; retry reclamation",
-        });
+        return Err(HawDBError::branch_busy(
+            "catalog changed during quarantine verification; retry reclamation",
+        ));
     }
     Ok(ReclamationSnapshot {
         catalog,

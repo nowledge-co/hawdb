@@ -54,6 +54,12 @@ pub enum RuntimeAdmissionWait {
     /// permit (inside a transaction or read-snapshot callback) can wait for
     /// itself: on a one-CPU governor without a task deadline it never
     /// returns. Prefer [`Self::Until`] there.
+    ///
+    /// A commit that waits for the automatic checkpoint owner to make room
+    /// under `Unbounded` keeps its transaction locks and its admission permit
+    /// for the whole wait, so it occupies one share of admission capacity
+    /// for as long as it waits. Use it only when the caller really needs to
+    /// wait.
     Unbounded,
 }
 
