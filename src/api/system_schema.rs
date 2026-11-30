@@ -90,6 +90,32 @@ pub(crate) struct SchemaMigrationApplyOutcome {
     pub(crate) checkpoint_error: Option<HawDBError>,
 }
 
+/// How the post-schema checkpoint of an apply is admitted (#2070).
+///
+/// An apply commits its migrations first and may then run one checkpoint
+/// that publishes the persistent projection of a new graph index on an
+/// out-of-core store. That checkpoint is either admitted by itself, like
+/// [`Database::checkpoint`], or runs under an explicit maintenance admission
+/// the caller already made for the whole apply.
+pub(crate) enum PostSchemaCheckpoint<'a> {
+    /// [`Database::checkpoint`]: one explicit maintenance admission of its
+    /// own (the 64 KiB owner charge plus the working-memory floor, under the
+    /// default 5 s maintenance wait), made before the automatic owner is
+    /// suspended. The caller must hold no runtime permit, store lock or
+    /// transaction at that point: the `Database` facade and the open-time
+    /// applies, which hold none. On a read-only database no checkpoint ever
+    /// runs, so this mode is never exercised there.
+    SelfAdmitting,
+    /// The caller made the apply's single explicit maintenance admission
+    /// before it took the write access (the embedded store handle): the
+    /// migration working memory as the owner charge, plus the checkpoint
+    /// working-memory floor and the task-scoped I/O slot. The checkpoint
+    /// runs under it with `CheckpointAdmission::Admitted` and admits nothing
+    /// again; it re-estimates its working ceiling on the source captured
+    /// after the migrations and raises it without re-admitting.
+    Admitted(&'a mut hawdb_storage::background::ExplicitCheckpointAdmission),
+}
+
 /// A registry's pending suffix, verified before any write.
 struct SystemSchemaPlan<'a> {
     registry: &'a SchemaMigrationRegistry,
@@ -288,7 +314,12 @@ impl Database {
 
     pub(super) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
         let mut reports = self
-            .apply_system_schema_registries_inner(&[&engine_system_schema_registry()], None)?
+            // The engine registry is SQL-only, so it never makes a
+            // post-schema checkpoint due: nothing is admitted here.
+            .apply_system_schema_registries_inner(
+                &[&engine_system_schema_registry()],
+                &mut PostSchemaCheckpoint::SelfAdmitting,
+            )?
             .reports;
         Ok(reports
             .pop()
@@ -357,7 +388,12 @@ impl Database {
         &mut self,
         registries: &[SchemaMigrationRegistry],
     ) -> Result<Vec<SchemaMigrationReport>> {
-        let outcome = self.apply_schema_migration_registries_with_outcome(registries, None)?;
+        // No permit, lock or transaction is held when the post-schema
+        // checkpoint admits itself (#2070).
+        let outcome = self.apply_schema_migration_registries_with_outcome(
+            registries,
+            &mut PostSchemaCheckpoint::SelfAdmitting,
+        )?;
         // `Database` callers keep the historical contract: a failed
         // post-schema checkpoint is returned as the error (the migrations
         // are committed and the next apply retries the checkpoint).
@@ -370,21 +406,26 @@ impl Database {
     /// [`Self::apply_schema_migration_registries`], also reporting whether the
     /// post-schema checkpoint ran.
     ///
-    /// `shadow_admission_bytes` is `Some` when the caller already holds a
-    /// runtime permit extended by [`Self::columnar_shadow_admission_bytes`]
-    /// (as [`crate::EmbeddedStoreHandle::checkpoint_context`] does); that
-    /// checkpoint then draws against it instead of admitting again.
+    /// `checkpoint` selects how that checkpoint is admitted (#2070):
+    /// [`PostSchemaCheckpoint::SelfAdmitting`] for a caller that holds no
+    /// permit, lock or transaction, or [`PostSchemaCheckpoint::Admitted`]
+    /// with the explicit maintenance admission the caller made for the whole
+    /// apply (as [`crate::EmbeddedStoreHandle::apply_schema_migration_registries_context`]
+    /// does), under which it runs without admitting again. At most one
+    /// checkpoint runs per call: the engine registry is SQL-only and never
+    /// makes one due. An enabled columnar shadow build admits its own
+    /// builder reservation after publication in both modes.
     pub(crate) fn apply_schema_migration_registries_with_outcome(
         &mut self,
         registries: &[SchemaMigrationRegistry],
-        shadow_admission_bytes: Option<u64>,
+        checkpoint: &mut PostSchemaCheckpoint<'_>,
     ) -> Result<SchemaMigrationApplyOutcome> {
         let engine_registry = engine_system_schema_registry();
         validate_system_schema_registries(registries)?;
         // Application registries are recorded in the engine registry table,
         // so the engine schema must be current before they are planned.
         let engine_outcome =
-            self.apply_system_schema_registries_inner(&[&engine_registry], shadow_admission_bytes)?;
+            self.apply_system_schema_registries_inner(&[&engine_registry], checkpoint)?;
         let engine_report = engine_outcome
             .reports
             .into_iter()
@@ -395,7 +436,7 @@ impl Database {
             .filter(|registry| registry.owner() != ENGINE_SYSTEM_SCHEMA_OWNER)
             .collect::<Vec<_>>();
         let application_outcome =
-            self.apply_system_schema_registries_inner(&application, shadow_admission_bytes)?;
+            self.apply_system_schema_registries_inner(&application, checkpoint)?;
         let checkpointed = engine_outcome.checkpointed || application_outcome.checkpointed;
         let checkpoint_error = engine_outcome
             .checkpoint_error
@@ -479,7 +520,7 @@ impl Database {
     fn apply_system_schema_registries_inner(
         &mut self,
         registries: &[&SchemaMigrationRegistry],
-        shadow_admission_bytes: Option<u64>,
+        checkpoint: &mut PostSchemaCheckpoint<'_>,
     ) -> Result<SchemaMigrationApplyOutcome> {
         let commit_epoch_before = self.commit_epoch()?;
         let mut plans = Vec::with_capacity(registries.len());
@@ -547,11 +588,14 @@ impl Database {
             let injected = fail_system_schema_checkpoint_hook();
             #[cfg(not(any(test, feature = "test-support", debug_assertions)))]
             let injected = Ok(());
-            let result = injected.and_then(|()| match shadow_admission_bytes {
-                Some(bytes) => self.checkpoint_with_shadow_admission(
-                    crate::store::ColumnarShadowAdmission::pre_admitted(bytes),
-                ),
-                None => self.checkpoint(),
+            // A refusal of an incremental charge beyond the admitted floor
+            // (an oversized record) is a typed `ResourceBudgetExceeded`, as
+            // for any explicit checkpoint, and is reported the same way.
+            let result = injected.and_then(|()| match checkpoint {
+                PostSchemaCheckpoint::SelfAdmitting => self.checkpoint(),
+                PostSchemaCheckpoint::Admitted(admission) => {
+                    self.checkpoint_with_admission(super::CheckpointAdmission::Admitted(admission))
+                }
             });
             if let Err(error) = result {
                 checkpoint_error = Some(error);

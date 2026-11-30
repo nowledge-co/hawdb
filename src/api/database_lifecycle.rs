@@ -69,6 +69,7 @@ impl Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         }
@@ -240,6 +241,7 @@ impl Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         };
@@ -353,6 +355,7 @@ impl Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery,
         })

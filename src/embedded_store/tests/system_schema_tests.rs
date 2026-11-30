@@ -793,3 +793,424 @@ fn checkpoint_failure_after_commit_is_reported_and_retried() {
     assert_eq!(unserved(&handle), Vec::new());
     assert!(uses_key_index(&handle));
 }
+
+// --- One admission for the apply and its post-schema checkpoint (#2070) ---
+
+/// A pinned governor with `cpus` CPUs, `foreground_io_depth` Foreground I/O
+/// slots and a memory capacity and budget of `capacity` bytes.
+fn pinned_governor(cpus: usize, foreground_io_depth: usize, capacity: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            // Handle queries reserve the read and mutation result ceilings.
+            result_budget_bytes: 128 << 20,
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(4 * capacity),
+                Some(4 * capacity),
+                None,
+                None,
+                None,
+            ),
+        ),
+        IoConcurrencyBudget::new(foreground_io_depth, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    governor
+}
+
+/// Resizes a [`pinned_governor`] to `capacity` bytes.
+fn resize(governor: &RuntimeGovernor, cpus: usize, capacity: u64) {
+    governor.update_resources(RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(
+            Some(4 * capacity),
+            Some(4 * capacity),
+            None,
+            None,
+            None,
+        ),
+    ));
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+}
+
+/// The apply's requirement on a default configuration: the blocking-operator
+/// memory of the migration batch plus the checkpoint working-memory floor.
+fn apply_requirement() -> u64 {
+    u64::try_from(
+        DatabaseConfig::default()
+            .execution_memory
+            .blocking_operator_bytes
+            .get(),
+    )
+    .unwrap()
+        + crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+}
+
+fn commit_epoch(handle: &EmbeddedStoreHandle) -> u64 {
+    handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .commit_epoch()
+        .unwrap()
+}
+
+/// Nothing of the registry was applied: no record, no table, no index.
+fn assert_nothing_applied(handle: &EmbeddedStoreHandle, epoch: u64) {
+    assert_eq!(commit_epoch(handle), epoch);
+    assert_eq!(installed(handle), 0);
+    assert!(!audit_table_exists(handle));
+    assert!(!uses_key_index(handle));
+}
+
+fn admission_refusal(error: HawDBError) -> hawdb_core::RuntimeAdmissionRefusal {
+    match error {
+        HawDBError::RuntimeAdmissionRefused(refusal) => refusal,
+        other => panic!("expected an admission refusal, got {other:?}"),
+    }
+}
+
+/// `schema_migration_apply_capacity_required_bytes` is the exact refusal
+/// line of the apply's single admission: one byte below it the apply is
+/// refused at once, non-retryably, applying nothing; at it the apply is
+/// admitted, applies and checkpoints.
+#[test]
+fn apply_capacity_requirement_is_the_refusal_line() {
+    let required = apply_requirement();
+    let root = seeded("system_schema_handle_requirement");
+    let governor = pinned_governor(4, 2, required - 1);
+    let handle = open_with_governor(&root, &governor);
+    assert_eq!(
+        handle
+            .schema_migration_apply_capacity_required_bytes()
+            .unwrap(),
+        required
+    );
+    // More than a plain explicit checkpoint, by the migration share.
+    assert!(required > handle.explicit_checkpoint_capacity_required_bytes());
+    let epoch = commit_epoch(&handle);
+    let started = Instant::now();
+    let refusal = admission_refusal(
+        apply(
+            &handle,
+            &RuntimeTaskContext::default().with_admission_wait(PROMPT),
+        )
+        .unwrap_err(),
+    );
+    assert!(started.elapsed() < Duration::from_secs(5), "never queued");
+    assert_eq!(refusal.code, "memory_saturated");
+    assert!(!refusal.retryable, "{refusal:?}");
+    assert_eq!(refusal.waited, None);
+    assert_eq!(refusal.requested, required);
+    assert_eq!(refusal.available, required - 1);
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+    assert_nothing_applied(&handle, epoch);
+    drop(handle);
+
+    let governor = pinned_governor(4, 2, required);
+    let handle = open_with_governor(&root, &governor);
+    let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
+    assert_eq!(applied(&report), [1, 2]);
+    assert!(report.checkpointed, "{report:?}");
+    assert_eq!(unserved(&handle), Vec::new());
+    assert!(uses_key_index(&handle));
+}
+
+/// Under memory pressure (other work holds the governor's memory, capacity
+/// suffices) the apply is refused retryably before writing anything, and
+/// applies and checkpoints once the memory is free.
+#[test]
+fn apply_under_memory_pressure_is_refused_retryably_and_applies_nothing() {
+    let required = apply_requirement();
+    let capacity = required + (16 << 20);
+    let root = seeded("system_schema_handle_memory_pressure");
+    let governor = pinned_governor(4, 2, capacity);
+    let handle = open_with_governor(&root, &governor);
+    let epoch = commit_epoch(&handle);
+    // Leaves less than the requirement free.
+    let crowd = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(32 << 20, 0).with_blocking(false))
+        .unwrap();
+    let refusal = admission_refusal(
+        apply(
+            &handle,
+            &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(30)),
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(refusal.code, "memory_saturated");
+    assert!(refusal.retryable, "{refusal:?}");
+    // The deadline is set before the wait's own clock starts, so `waited`
+    // can fall a few microseconds short of the configured 30 ms; a 1 ms
+    // tolerance still catches a refusal that did not wait at all.
+    assert!(
+        refusal
+            .waited
+            .is_some_and(|waited| waited >= Duration::from_millis(29)),
+        "{refusal:?}"
+    );
+    // The default context refuses at once.
+    let refusal = admission_refusal(apply(&handle, &RuntimeTaskContext::default()).unwrap_err());
+    assert!(refusal.retryable, "{refusal:?}");
+    assert_eq!(refusal.waited, None);
+    assert_nothing_applied(&handle, epoch);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+
+    drop(crowd);
+    let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
+    assert_eq!(applied(&report), [1, 2]);
+    assert!(report.checkpointed, "{report:?}");
+    assert_eq!(unserved(&handle), Vec::new());
+    assert!(uses_key_index(&handle));
+}
+
+/// The apply and its post-schema checkpoint make exactly one governor
+/// admission: the checkpoint runs under the apply's admission.
+#[test]
+fn writable_apply_admits_exactly_once() {
+    let root = seeded("system_schema_handle_admits_once");
+    let governor = pinned_governor(4, 2, 2 << 30);
+    let handle = open_with_governor(&root, &governor);
+    let trace = hawdb_core::RuntimeAdmissionTrace::new();
+    let explicit_runs = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .synchronous_schema_checkpoint_memory_report()
+        .explicit_runs;
+    let before = governor.snapshot().admissions;
+    let report = apply(
+        &handle,
+        &RuntimeTaskContext::default()
+            .with_admission_wait(PROMPT)
+            .with_admission_trace(trace.clone()),
+    )
+    .unwrap();
+    assert_eq!(applied(&report), [1, 2]);
+    assert!(report.checkpointed, "{report:?}");
+    assert_eq!(governor.snapshot().admissions, before + 1);
+    assert_eq!(trace.admissions(), 1);
+    // The checkpoint ran as an admitted explicit checkpoint.
+    assert_eq!(
+        handle
+            .read_store()
+            .unwrap()
+            .graph
+            .database()
+            .synchronous_schema_checkpoint_memory_report()
+            .explicit_runs,
+        explicit_runs + 1
+    );
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.active_foreground_tasks, 0);
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+}
+
+/// An apply waiting for a held Foreground I/O slot waits in its admission:
+/// it holds no store guard, so a writer commits meanwhile, and it has not
+/// suspended the automatic checkpoint owner. Bounded: fails, never hangs.
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn apply_waiting_for_a_held_io_slot_suspends_nothing_and_lets_writers_commit() {
+    let root = seeded("system_schema_handle_io_wait");
+    let governor = pinned_governor(4, 1, 2 << 30);
+    let mut options = options(
+        &root,
+        GraphMode::WritableCutover,
+        StorageResidencyMode::OutOfCore,
+    );
+    // The automatic owner runs; its age trigger does not fire.
+    options
+        .database_config
+        .as_mut()
+        .unwrap()
+        .runtime_capabilities
+        .background_maintenance = true;
+    let handle =
+        EmbeddedStoreHandle::open_with_options_and_runtime_governor(options, governor.clone())
+            .unwrap()
+            .0;
+    let suspensions = {
+        let store = handle.read_store().unwrap();
+        let database = store.graph.database();
+        assert!(database.automatic_checkpoint_report().unwrap().is_some());
+        database.automatic_checkpoint_suspensions_probe_for_test()
+    };
+    let io = governor
+        .try_admit(RuntimeWorkRequest::io(
+            hawdb_core::RuntimeWorkPriority::Foreground,
+            1,
+            0,
+        ))
+        .unwrap();
+    let rejections = governor.snapshot().retryable_admission_rejections;
+    let (applied_tx, applied_rx) = mpsc::channel();
+    thread::spawn({
+        let handle = handle.clone();
+        move || {
+            let unbounded = RuntimeTaskContext::default()
+                .with_admission_wait_policy(hawdb_core::RuntimeAdmissionWait::Unbounded);
+            let _ = applied_tx.send(apply(&handle, &unbounded));
+        }
+    });
+    let started = Instant::now();
+    while (governor.snapshot().queued_admission_waiters == 0
+        || governor.snapshot().retryable_admission_rejections == rejections)
+        && suspensions() == 0
+        && started.elapsed() < PROMPT
+    {
+        thread::yield_now();
+    }
+    assert_eq!(
+        suspensions(),
+        0,
+        "an apply waiting for I/O must not suspend the automatic owner"
+    );
+    let (committed_tx, committed_rx) = mpsc::channel();
+    thread::spawn({
+        let handle = handle.clone();
+        move || {
+            let _ = committed_tx.send(
+                handle.with_transaction_context(&RuntimeTaskContext::default(), |tx| {
+                    tx.query("CREATE (:Memory {id: 1000, k: 'k3'})").map(drop)
+                }),
+            );
+        }
+    });
+    committed_rx
+        .recv_timeout(PROMPT)
+        .expect("an apply waiting for I/O blocked a concurrent writer")
+        .unwrap();
+    assert_eq!(governor.snapshot().queued_admission_waiters, 1);
+    assert!(
+        matches!(applied_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "an unbounded apply must wait for the slot"
+    );
+    assert_eq!(installed(&handle), 0);
+    drop(io);
+    let report = applied_rx
+        .recv_timeout(PROMPT)
+        .expect("the apply must complete once the slot is released")
+        .unwrap();
+    assert_eq!(applied(&report), [1, 2]);
+    assert!(report.checkpointed, "{report:?}");
+    assert!(report.admission_wait > Duration::ZERO, "{report:?}");
+    assert_eq!(suspensions(), 0);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    assert!(uses_key_index(&handle));
+    assert_eq!(count_k3(&handle).unwrap(), NODES / 8 + 1);
+}
+
+/// An oversized record makes the post-schema checkpoint's charge beyond the
+/// admitted floor be refused partway through: the apply still returns `Ok`
+/// with the migrations applied, `checkpointed == false` and a typed,
+/// retryable `ResourceBudgetExceeded` (never `Storage`); the handle is not
+/// poisoned, and once memory frees the next apply checkpoints.
+#[test]
+fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
+    let root = seeded("system_schema_handle_oversized");
+    let required = apply_requirement();
+    let governor = pinned_governor(4, 2, 2 << 30);
+    let handle = open_with_governor(&root, &governor);
+    // One ~12 MB node (#2081), beyond one canonical segment: its writer
+    // buffers need about 24 MB, more than the floor covers.
+    let properties = (0..200)
+        .map(|index| format!("p{index}: $value"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    handle
+        .write_store()
+        .unwrap()
+        .graph_mut()
+        .database_mut()
+        .query_with_params(
+            &format!("CREATE (:Memory {{id: 5000, k: 'big', {properties}}})"),
+            &BTreeMap::from([("value".into(), Value::String("o".repeat(60_000)))]),
+        )
+        .unwrap();
+    // The capacity covers the apply's admission and the oversized record's
+    // memory beyond the floor, but other work holds all of it except 4 MiB
+    // beside the admission: the governor refuses that charge retryably.
+    resize(&governor, 4, required + (32 << 20));
+    let other = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(28 << 20, 0).with_blocking(false))
+        .unwrap();
+    let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
+    assert_eq!(applied(&report), [1, 2], "{report:?}");
+    assert!(!report.checkpointed, "{report:?}");
+    let Some(error) = &report.checkpoint_error else {
+        panic!("expected a checkpoint error, got {report:?}");
+    };
+    let HawDBError::ResourceBudgetExceeded(refused) = error else {
+        panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
+    };
+    assert_eq!(refused.memory_class, Some("checkpoint_working_memory"));
+    assert_eq!(error.code(), "resource_budget_exceeded");
+    assert!(refused.retryable, "{refused:?}");
+    assert!(error.is_retryable());
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    assert_eq!(installed(&handle), 2);
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.active_foreground_tasks, 1, "only the other work");
+
+    drop(other);
+    resize(&governor, 4, 2 << 30);
+    // A bounded read snapshot needs more than the small capacity above.
+    assert!(audit_table_exists(&handle));
+    assert!(!unserved(&handle).is_empty(), "not published yet");
+    let retry = apply(&handle, &RuntimeTaskContext::default()).unwrap();
+    assert!(applied(&retry).is_empty(), "{retry:?}");
+    assert!(retry.checkpointed, "{retry:?}");
+    assert_eq!(retry.checkpoint_error, None);
+    assert_eq!(unserved(&handle), Vec::new());
+    assert!(uses_key_index(&handle));
+    assert_eq!(count_k3(&handle).unwrap(), NODES / 8);
+}
+
+/// A read-only handle reserves no checkpoint floor: below the writable
+/// requirement it still reports a registry with nothing pending.
+#[test]
+fn read_only_apply_reserves_no_checkpoint_floor() {
+    let root = seeded("system_schema_handle_read_only_floor");
+    let version_one = SchemaMigrationRegistry::new(OWNER, [registry().migrations()[0].clone()]);
+    open(
+        &root,
+        GraphMode::WritableCutover,
+        StorageResidencyMode::OutOfCore,
+    )
+    .apply_schema_migration_registry_context(&version_one, &RuntimeTaskContext::default())
+    .unwrap();
+    // Room for the migration share, not for the floor beside it.
+    let governor = pinned_governor(4, 2, apply_requirement() - (1 << 20));
+    let read_only = options(
+        &root,
+        GraphMode::ShadowReadOnly,
+        StorageResidencyMode::OutOfCore,
+    );
+    let handle =
+        EmbeddedStoreHandle::open_with_options_and_runtime_governor(read_only, governor.clone())
+            .unwrap()
+            .0;
+    let report = handle
+        .apply_schema_migration_registry_context(&version_one, &RuntimeTaskContext::default())
+        .unwrap();
+    assert!(applied(&report).is_empty());
+    assert!(!report.checkpointed);
+    let error = apply(&handle, &RuntimeTaskContext::default()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HawDBError::ReadOnly {
+                operation: "apply_schema_migration_registry"
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(governor.snapshot().active_foreground_tasks, 0);
+}

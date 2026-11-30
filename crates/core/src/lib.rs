@@ -48,7 +48,7 @@ pub use cancellation::{
     RuntimeCancellationReason, RuntimeCancellationToken, RuntimeIoWaveController,
     RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeMemoryController,
     RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryReservation, RuntimeMemoryTarget,
-    RuntimeTaskContext, RuntimeWorkPriority,
+    RuntimeTaskContext, RuntimeWorkPriority, DEFAULT_MAINTENANCE_ADMISSION_WAIT,
 };
 pub use capability::{RuntimeCapabilities, RuntimeCapability};
 pub use conversion_function::ConversionFunction;

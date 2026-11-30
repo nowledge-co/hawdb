@@ -313,6 +313,9 @@ fn embedded_checkpoint_retains_foreground_io_refusal_and_refunds() {
     let before = governor.snapshot();
     assert_eq!(before.active_foreground_io_slots, 1);
     let checkpoint = handle.checkpoint();
+    // The default context waits for admission up to the default maintenance
+    // admission wait (5 s, #2070) before refusing; the deadline is resolved
+    // before the scalar planning scan, so allow that scan's time.
     assert!(
         matches!(
             checkpoint,
@@ -322,11 +325,11 @@ fn embedded_checkpoint_retains_foreground_io_refusal_and_refunds() {
                     requested: 1,
                     available: 0,
                     retryable: true,
-                    waited: None,
+                    waited: Some(waited),
                     context: None,
                     ..
                 }
-            ))
+            )) if waited >= Duration::from_secs(4)
         ),
         "foreground admission must remain effective: {checkpoint:?}",
     );

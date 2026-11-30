@@ -57,6 +57,13 @@ pub enum RuntimeAdmissionWait {
     Unbounded,
 }
 
+/// How long an operation that applies its own default admission wait queues
+/// when the caller's task context sets no policy (see
+/// `RuntimeTaskContext::admission_wait_or_default`): Consumer publication
+/// (#2073) and explicit checkpoint, backup and compaction (#2070). On expiry
+/// the operation returns the retryable `RuntimeAdmissionRefused`.
+pub const DEFAULT_MAINTENANCE_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+
 /// Caller-held record of how long a task's runtime admissions queued.
 ///
 /// Attach a clone with `RuntimeTaskContext::with_admission_trace` and read it

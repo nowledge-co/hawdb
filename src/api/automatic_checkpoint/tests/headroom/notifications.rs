@@ -94,7 +94,17 @@ fn pressure_waiting_writer_wakes_admission_retry_without_the_timer() {
         assert_eq!(row["id"], crate::Value::Int(id as i64));
         assert_eq!(row["body"], crate::Value::String("b".repeat(512)));
     }
-    db.checkpoint().unwrap();
+    // A one-byte governor cannot admit an explicit checkpoint's owner
+    // (#2070): the refusal is typed and non-retryable, publishes nothing and
+    // does not poison; the WAL keeps every commit for the reopen below.
+    match db.checkpoint().unwrap_err() {
+        HawDBError::RuntimeAdmissionRefused(refusal) => {
+            assert_eq!(refusal.code, "memory_saturated");
+            assert!(!refusal.retryable);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!db.storage_handle_poisoned().unwrap());
     drop(db);
     let mut reopened = Database::open(&fixture.0).unwrap();
     assert_eq!(

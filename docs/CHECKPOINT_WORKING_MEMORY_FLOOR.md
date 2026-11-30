@@ -158,11 +158,117 @@ whole round (owner, floor, leases).
   - WAL growth is bounded by `max_wal_bytes` (1 GiB default): an append past
     it fails with `HawDBError::Storage` ("WAL append rejected by storage
     pressure ... checkpoint the database before retrying", not retryable).
-- An explicit `Database::checkpoint` / `ConcurrentDatabase::checkpoint` still
-  works and drains both: on main today explicit checkpoints are not
-  governor-admitted. #2077 will admit them; it must reserve this floor up
-  front and refuse immediately, not retryable, when the floor exceeds the
-  capacity, so below the floor explicit checkpoints will then also be refused.
+- Explicit checkpoints, backups and compactions are refused too (#2070).
+  `checkpoint`, `settle_pending_schema_checkpoints` and `backup_to` (and their
+  `*_context` variants) on `Database`, `ConcurrentDatabase` and
+  `EmbeddedStoreHandle`, and both relational compactions, reserve the same
+  floor up front with their owner charge. When the owner charge plus the
+  floor exceed governor capacity they return at once, before planning and
+  without waiting, `HawDBError::RuntimeAdmissionRefused` with code
+  `memory_saturated`, `requested` = owner charge + floor, `available` =
+  capacity and `retryable: false`; nothing is admitted or held. For
+  `checkpoint` and `settle_pending_schema_checkpoints` the owner charge is
+  the same 64 KiB as the automatic owner's on all three handle types, so
+  their requirement is exactly the floor and
+  `capacity_below_checkpoint_floor` also means they are refused. Nothing
+  drains the overlay or the WAL in this state, so hosts must not run below
+  the floor (Mem turns its HawDB side off). Synchronous schema checkpoints
+  inside commit, recovery and branch selection are exempt: they are only
+  metered and still run.
+
+### Explicit checkpoint, backup and compaction (#2070)
+
+Explicit work admits the floor with the waiting form
+(`RuntimeGovernor::admit_incremental_maintenance_with_floor_waiting`): the
+owner charge and the floor are queued as one request under the caller's
+admission wait (5 s by default, `Refuse` refuses at once), with no runtime
+guard, store lock or `commits` lock held and the automatic owner not
+suspended. Once admitted, the floor is handed to the owner's memory
+controller, exactly like the automatic owner's. A capacity-fitting request
+crowded out by other work is refused with `retryable: true` (after the wait,
+`waited` is set). The unused floor is returned once the checkpoint is
+published (for a backup, before the copy). A charge beyond the floor that is
+refused partway through is `ResourceBudgetExceeded` with the governor's
+`retryable` decision.
+
+#### One requirement for automatic and explicit checkpoints
+
+An explicit checkpoint or schema settle needs the same governor memory
+capacity as an automatic round: `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
+(17,949,600 bytes by default), reported by
+`explicit_checkpoint_capacity_required_bytes()` on `Database`,
+`ConcurrentDatabase` and `EmbeddedStoreHandle`. With capacity equal to it the
+call is admitted; one byte less and it is refused at once as above. While an
+automatic checkpoint is running, an explicit checkpoint needs a second floor
+of free governor memory to run concurrently, otherwise it is refused
+retryably; `explicit_checkpoint_capacity_required_bytes()` remains the
+minimum capacity at which it can succeed.
+
+| Path | Owner charge | Requirement (default) |
+|---|---|---|
+| Automatic round | 64 KiB | 17,949,600 |
+| `Database` / `ConcurrentDatabase` checkpoint, settle | 64 KiB | 17,949,600 |
+| `EmbeddedStoreHandle` checkpoint, settle | 64 KiB (was 64 MiB blocking-operator memory + columnar shadow reservation) | 17,949,600 (was 84,992,928 with the shadow off, plus at least 208 MiB with it on) |
+| `EmbeddedStoreHandle::apply_schema_migration_registries_context` (writable) | migration working memory (`blocking_operator_bytes`, 64 MiB) + 64 KiB | 85,058,464 (`schema_migration_apply_capacity_required_bytes()`) |
+
+#### Schema migration apply on an open handle
+
+`EmbeddedStoreHandle::apply_schema_migration_registries_context` (#2046)
+writes its migrations under the store write access and may then run the
+post-schema checkpoint that publishes a new graph index's persistent
+projection. It admits once, before it takes the write access and before the
+automatic owner is suspended, and that admission covers both: the migration
+batch's working memory (`execution_memory.blocking_operator_bytes`, as the
+typed maintenance permit charged before) plus the 64 KiB checkpoint owner
+charge, the rest of the floor, and one task-scoped I/O slot. The checkpoint
+then runs under it (`CheckpointAdmission::Admitted`) and admits nothing again.
+The apply therefore needs more than a plain explicit checkpoint, by the
+migration share: `schema_migration_apply_capacity_required_bytes()` =
+`blocking_operator_bytes` + `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
+(85,058,464 bytes by default). It has the same meaning as
+`explicit_checkpoint_capacity_required_bytes()`: below it the apply is refused
+at once, non-retryably, before anything is written; at or above it a refusal
+because other work holds memory, CPU or the I/O slot is retryable (an unset
+admission wait refuses at once, as the apply always did); a running automatic
+checkpoint needs its own floor on top. A charge beyond the floor refused
+partway through the checkpoint (an oversized record) is a retryable
+`ResourceBudgetExceeded` reported in `SchemaMigrationApplyReport::checkpoint_error`
+beside the committed migrations; the next apply retries the checkpoint. A
+read-only handle never checkpoints and reserves only the migration share. The
+`Database` facade's `apply_schema_migration_registries` holds no permit, lock
+or transaction when its post-schema checkpoint admits itself like
+`Database::checkpoint`.
+
+The handle's former 64 MiB charge protected nothing: incremental checkpoint
+allocations draw on the floor and then the governor, never on the fixed owner
+charge (`crates/qos/src/runtime/working_memory/incremental.rs`), and the
+handle runs the same `Database` checkpoint code as the 64 KiB paths. The
+columnar shadow (off by default) is not part of any checkpoint requirement:
+after publication its build makes one non-waiting admission of its own
+builder reservation, on every path, and a refusal fails only the shadow
+build, which the next checkpoint retries.
+
+#### Cypher `CHECKPOINT` inside an admitted query
+
+A Cypher `CHECKPOINT` inside an already admitted query (`Database` and
+`ConcurrentDatabase` queries with a governed `RuntimeTaskContext`, and
+`EmbeddedStoreHandle` queries) takes no admission of its own: it runs under
+the caller's permit and charges the query's memory reservation, which bounds
+it. The permit must therefore cover the floor itself. Rule: **a query that
+runs `CHECKPOINT` needs a permit whose memory reservation
+(`RuntimeTaskContext::memory_reservation`) is at least
+`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`**. A smaller permit is refused before
+any checkpoint work starts (no planning, no writer, nothing written, the
+handle stays usable) with a non-retryable `ResourceBudgetExceeded`
+(`scope` = query, `requested` = the floor, `budget` = the reservation,
+`budget_option` = `RuntimeTaskContext.memory_reservation.memory_bytes`) whose
+message is "a query that runs CHECKPOINT needs a permit with at least
+17949600 bytes of memory (has N) ...". A governed task context with no memory
+reservation at all (only a memory target or I/O controller) counts as 0 bytes
+and is refused too. A charge beyond the reservation during the checkpoint is
+still a `ResourceBudgetExceeded` refusal of the query. A query without
+resource controllers runs `CHECKPOINT` through the ordinary explicit
+admission (`checkpoint_context`) instead.
 
 Hosts that must not run without automatic checkpoints can compare
 `capacity_below_checkpoint_floor` after open and refuse to start.

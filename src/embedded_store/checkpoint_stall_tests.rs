@@ -162,15 +162,29 @@ fn handle_reports_memory_stall_while_foreground_writes_commit_and_clears_after_c
     let stalled = handle.automatic_checkpoint_stall().unwrap().unwrap();
     assert!(stalled.stalled);
     assert!(stalled.consecutive_memory_denials >= stall.consecutive_memory_denials);
-    // Recovered: a completed checkpoint clears the stall. The admitted
-    // `handle.checkpoint()` reserves more than this 3 MiB governor, so the
-    // test checkpoints the database directly, outside handle admission.
+    // Recovered: a completed checkpoint clears the stall. Explicit
+    // checkpoints reserve the working-memory floor, above this 3 MiB
+    // governor, so they are refused at once and not retryably (#2070); the
+    // test publishes the way an exempt schema checkpoint does.
+    assert!(matches!(
+        handle.checkpoint(),
+        Err(HawDBError::RuntimeAdmissionRefused(ref refusal)) if !refusal.retryable
+    ));
+    assert!(matches!(
+        handle
+            .write_store()
+            .unwrap()
+            .graph_mut()
+            .database_mut()
+            .checkpoint(),
+        Err(HawDBError::RuntimeAdmissionRefused(ref refusal)) if !refusal.retryable
+    ));
     handle
         .write_store()
         .unwrap()
         .graph_mut()
         .database_mut()
-        .checkpoint()
+        .checkpoint_exempt_for_test()
         .unwrap();
     write(&handle, 4);
     let recovered = handle.automatic_checkpoint_stall().unwrap().unwrap();

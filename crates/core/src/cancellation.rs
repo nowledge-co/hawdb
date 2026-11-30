@@ -305,7 +305,10 @@ impl Error for RuntimeIoWaveError {
 mod admission;
 mod memory;
 mod work;
-pub use admission::{RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeWorkPriority};
+pub use admission::{
+    RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeWorkPriority,
+    DEFAULT_MAINTENANCE_ADMISSION_WAIT,
+};
 pub use memory::{
     RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryTarget,
 };
@@ -606,6 +609,21 @@ impl RuntimeTaskContext {
         self.admission_wait
     }
 
+    /// The explicit admission wait policy, or a wait of `default` from now
+    /// when the caller left it unset. An explicit
+    /// [`RuntimeAdmissionWait::Refuse`] still refuses at once. A default that
+    /// overflows the clock waits without an admission deadline.
+    pub fn admission_wait_or_default(
+        &self,
+        default: crate::time::Duration,
+    ) -> RuntimeAdmissionWait {
+        self.admission_wait.unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(default)
+                .map_or(RuntimeAdmissionWait::Unbounded, RuntimeAdmissionWait::Until)
+        })
+    }
+
     /// Records each runtime admission made for this task, and how long it
     /// queued, in a caller-held trace (see [`RuntimeAdmissionTrace`]).
     pub fn with_admission_trace(mut self, trace: RuntimeAdmissionTrace) -> Self {
@@ -744,6 +762,16 @@ impl RuntimeTaskContext {
     /// Binds the controller owned by a successful runtime admission.
     pub fn with_io_wave_controller(mut self, controller: Arc<dyn RuntimeIoWaveController>) -> Self {
         self.io_wave_controller = Some(controller);
+        self
+    }
+
+    /// This context without its I/O wave controller: storage I/O made under
+    /// it is unmetered, as on a raw context, while cancellation, deadline and
+    /// memory ownership stay. For work run under a caller's admitted permit
+    /// whose I/O reservation was not sized for it (#2070: Cypher `CHECKPOINT`
+    /// inside an admitted query).
+    pub fn without_io_wave_controller(mut self) -> Self {
+        self.io_wave_controller = None;
         self
     }
 

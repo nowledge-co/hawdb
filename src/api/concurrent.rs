@@ -398,13 +398,61 @@ impl ConcurrentDatabase {
     /// callers and coordinates with the automatic owner, preserving read pins.
     /// Concurrent source changes and storage/resource errors remain errors; a
     /// failed attempt does not undo already committed writes.
+    ///
+    /// The checkpoint is admission-controlled like [`Database::checkpoint`]
+    /// (#2070): when the runtime is busy it waits up to 5 s, then returns the
+    /// retryable `RuntimeAdmissionRefused`. Use [`Self::checkpoint_context`]
+    /// for a custom admission wait.
     pub fn checkpoint(&self) -> Result<()> {
+        self.checkpoint_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::checkpoint`] under the caller's admission wait,
+    /// cancellation and deadline; see [`Database::checkpoint_context`]. The
+    /// admission waits with the writer coordinator released and before the
+    /// automatic owner is suspended (#2070); writers may commit meanwhile, so
+    /// the source is captured once admitted and the admitted ceiling raised
+    /// if it grew, without a second admission.
+    ///
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        task.checkpoint()?;
         let _checkpoint_serial = self
             .inner
             .checkpoint_serial
             .lock()
             .map_err(|_| checkpoint_coordinator_poisoned_error())?;
-        self.checkpoint_serialized()
+        self.checkpoint_serialized(task)
+    }
+
+    /// The runtime governor memory capacity that [`Self::checkpoint_context`]
+    /// and [`Self::settle_pending_schema_checkpoints_context`] need; see
+    /// [`Database::explicit_checkpoint_capacity_required_bytes`] (#2070).
+    pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
+        super::database_maintenance::explicit_checkpoint_capacity_required_bytes()
     }
 
     /// Publishes a pending relational schema checkpoint now and returns
@@ -419,6 +467,42 @@ impl ConcurrentDatabase {
     /// committed and the checkpoint stays pending, it is a storage integrity
     /// error.
     pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission wait, cancellation and deadline, admitted and ordered
+    /// exactly like [`Self::checkpoint_context`].
+    ///
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub fn settle_pending_schema_checkpoints_context(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<bool> {
+        task.checkpoint()?;
         let _checkpoint_serial = self
             .inner
             .checkpoint_serial
@@ -431,7 +515,7 @@ impl ConcurrentDatabase {
             }
             database.runtime.get()?.store.commit_epoch()
         };
-        self.checkpoint_serialized()?;
+        self.checkpoint_serialized(task)?;
         let database = self.inner.commits.lock()?;
         if database.runtime.get()?.store.commit_epoch() == pending_epoch {
             database.ensure_schema_checkpoint_settled()?;
@@ -439,11 +523,52 @@ impl ConcurrentDatabase {
         Ok(true)
     }
 
-    fn checkpoint_serialized(&self) -> Result<()> {
+    fn checkpoint_serialized(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        // Admit first (#2070), planning on a snapshot taken without
+        // suspending the automatic owner and releasing the writer
+        // coordinator: a waiting caller neither blocks the writer whose
+        // permit it may wait for nor keeps background checkpoints suspended.
+        let (snapshot, governor) = {
+            let database = self.inner.commits.lock()?;
+            database.ensure_writable()?;
+            (
+                database.explicit_checkpoint_plan_source()?,
+                database.explicit_maintenance_governor(),
+            )
+        };
+        // Invariant (#2070): no runtime guard, commits lock or suspension is held while queued.
+        let mut explicit = match governor {
+            Some(governor) => super::database_maintenance::ExplicitCheckpointWork::Admitted(
+                super::database_maintenance::ExplicitAdmissionRef::Owned(Box::new(
+                    super::database_maintenance::admit_explicit_checkpoint(
+                        &snapshot,
+                        &governor,
+                        task,
+                        hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+                        false,
+                        true,
+                    )?,
+                )),
+            ),
+            None => super::database_maintenance::ExplicitCheckpointWork::Unadmitted,
+        };
+        drop(snapshot);
+        // Suspend the owner and capture the real source; writers may have
+        // committed during the wait, so its ceiling is re-estimated.
         let source = self.inner.commits.lock()?.checkpoint_source()?;
-        let prepared = source.prepare()?;
+        let prepared = source.prepare_with(&mut explicit)?;
+        let admission = match &mut explicit {
+            super::database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
+                Some(&*admission.get_mut())
+            }
+            _ => None,
+        };
         let Some(prepared) = prepared else {
+            if let Some(admission) = admission {
+                admission.release_unused_floor();
+            }
             let mut database = self.inner.commits.lock()?;
+            database.record_explicit_maintenance(admission)?;
             let mut runtime = database.runtime.get_mut()?;
             runtime.store.reclaim_version_history();
             // Nothing new to publish: still retry object debt left by an
@@ -451,10 +576,26 @@ impl ConcurrentDatabase {
             runtime.store.retry_pending_object_reclamation();
             return Ok(());
         };
-        self.inner
+        let mut database = self.inner.commits.lock()?;
+        let result = database.publish_prepared_checkpoint(prepared);
+        // Published: return the unused part of the up-front floor (#2081).
+        if let Some(admission) = admission {
+            admission.release_unused_floor();
+        }
+        database.record_explicit_maintenance(admission)?;
+        result
+    }
+
+    /// Checkpoint working-memory evidence of this handle; see
+    /// [`Database::synchronous_schema_checkpoint_memory_report`].
+    pub fn synchronous_schema_checkpoint_memory_report(
+        &self,
+    ) -> Result<super::SynchronousSchemaCheckpointMemoryReport> {
+        Ok(self
+            .inner
             .commits
             .lock()?
-            .publish_prepared_checkpoint(prepared)
+            .synchronous_schema_checkpoint_memory_report())
     }
 
     /// Runs project reclamation through the writer coordinator. Active readers,
@@ -566,6 +707,16 @@ impl ConcurrentDatabase {
         self.query_request(super::QueryRequest::new(cypher_text).with_params(parameters))
     }
 
+    /// Executes a Cypher request through the shared handle.
+    ///
+    /// Cypher `CHECKPOINT` under a governed `task_context` (one carrying the
+    /// runtime governor's resource controllers, i.e. an already admitted
+    /// query) runs under that permit with no nested admission (#2070), so
+    /// the permit's memory reservation must be at least
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. A smaller one is
+    /// refused before any checkpoint work starts with a non-retryable
+    /// `HawDBError::ResourceBudgetExceeded`; see
+    /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&self, request: super::QueryRequest<'_>) -> Result<QueryOutput> {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let cypher_text = request.cypher;

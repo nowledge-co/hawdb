@@ -94,6 +94,12 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// memory capacity is below it.
 pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
     CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
+// Explicit checkpoint, backup and compaction reserve the same floor (#2070).
+const _: () = assert!(
+    CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+        == hawdb_storage::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+        && OWNER_MEMORY_BYTES == hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES
+);
 const SCHEDULED_PREPARATION_POLL: Duration = Duration::from_millis(25);
 
 fn preparation_scheduler() -> std::result::Result<Arc<Scheduler>, SchedulerError> {
@@ -219,6 +225,9 @@ pub struct AutomaticCheckpointStall {
     /// until a governor with enough capacity replaces it. Derived from the
     /// configured capacity, so it is correct right after open or a governor
     /// replacement, before any round, and does not follow host busyness.
+    /// Explicit checkpoints and schema settles have the same requirement on
+    /// every handle type (`explicit_checkpoint_capacity_required_bytes`), so
+    /// while this is set they are refused too, non-retryably (#2070).
     pub capacity_below_checkpoint_floor: bool,
     /// The governor's current dynamic memory budget (capacity bounded by
     /// sensed availability) is below the floor, evaluated on every call.
@@ -684,6 +693,12 @@ impl Control {
         let _state = self.lock().unwrap();
         *self.frontend_clock.lock().unwrap() = Some(now);
         self.changed.notify_all();
+    }
+
+    /// How many suspensions of the owner are currently held.
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(super) fn suspensions_for_test(&self) -> usize {
+        self.lock().unwrap().suspensions
     }
 
     pub(super) fn attach_frontend(&self, runtime: &Arc<super::runtime_cell::SharedBranchRuntime>) {
@@ -3020,6 +3035,7 @@ mod tests {
     mod coalesced_capture;
     mod discard;
     mod execution_progress;
+    mod explicit_admission;
     mod handoff_execution;
     mod idle_handoff;
     mod memory_denial_release;

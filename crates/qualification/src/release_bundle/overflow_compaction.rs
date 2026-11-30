@@ -569,10 +569,15 @@ fn validate_governor(
     let governor = artifact
         .pointer("/runtime_governor")
         .unwrap_or(&Value::Null);
-    let expected_admissions = u64::try_from(contracts.len())
-        .unwrap_or(u64::MAX)
-        .saturating_mul(3)
-        .saturating_add(1);
+    // Exact, not a range (protocol v2, #2070): 3 admissions per read
+    // contract (cold, compacted and WAL-recovery verification passes), 2 for
+    // the overflow compaction (planning + explicit owner; 1 Background permit
+    // in v1) and 2 for the cleanup checkpoint (planning + explicit owner;
+    // unadmitted in v1). See `overflow_compaction_expected_admissions`.
+    let expected_admissions =
+        crate::content_store_row_pages::overflow_compaction_expected_admissions(
+            u64::try_from(contracts.len()).unwrap_or(u64::MAX),
+        );
     if unsigned(governor, "/admissions_delta") != Some(expected_admissions)
         || unsigned(governor, "/completions_delta") != Some(expected_admissions)
         || unsigned(governor, "/admission_rejections_delta") != Some(0)

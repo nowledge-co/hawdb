@@ -1034,3 +1034,564 @@ fn transactions_never_hold_the_background_pool() {
         .unwrap();
     assert_idle(&governor);
 }
+
+/// A durable handle on `governor` whose graph has an uncheckpointed write.
+fn durable_handle(
+    governor: &RuntimeGovernor,
+    name: &str,
+) -> (EmbeddedStoreHandle, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-{name}-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut database = Database::open(&root).unwrap();
+    database.query("CREATE (:Memory {id: 'durable'})").unwrap();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    (
+        EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap(),
+        root,
+    )
+}
+
+#[test]
+fn typed_checkpoint_admits_once_on_a_one_cpu_governor() {
+    // #2070: the handle's checkpoint is one explicit maintenance admission
+    // with a memory controller. It never nests a second permit, so the only
+    // CPU slot of the governor suffices and the call cannot wait for itself.
+    let governor = one_cpu_governor();
+    let (handle, root) = durable_handle(&governor, "typed-checkpoint-one-cpu");
+    let trace = RuntimeAdmissionTrace::new();
+    let before = governor.snapshot();
+    handle
+        .checkpoint_context(
+            &RuntimeTaskContext::default()
+                .with_admission_wait(PROMPT)
+                .with_admission_trace(trace.clone()),
+        )
+        .unwrap();
+    let after = governor.snapshot();
+    assert_eq!(after.admissions, before.admissions + 1);
+    assert_eq!(trace.admissions(), 1);
+    assert_idle(&governor);
+
+    // Held capacity: an explicit Refuse refuses at once, typed and retryable.
+    let held = hold_cpu(&governor);
+    let refusal = match handle
+        .checkpoint_context(
+            &RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse),
+        )
+        .unwrap_err()
+    {
+        HawDBError::RuntimeAdmissionRefused(refusal) => refusal,
+        other => panic!("expected an admission refusal, got {other:?}"),
+    };
+    assert!(refusal.retryable);
+    assert_eq!(refusal.waited, None);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    // The default policy waits for the slot (up to 5 s), holding no guard.
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let started = Instant::now();
+        handle.checkpoint().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    });
+    assert_idle(&governor);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit() {
+    // #2070: Cypher `CHECKPOINT` runs inside the query's own admission. It
+    // charges the caller's permit instead of queueing a nested admission, so
+    // on a governor with a single CPU slot it can never wait for itself.
+    let governor = one_cpu_governor();
+    let (handle, root) = durable_handle(&governor, "cypher-checkpoint-one-cpu");
+    handle
+        .query_with_report("CREATE (:Memory {id: 'before-checkpoint'})")
+        .unwrap();
+    // A handle query admits its planning and its execution separately.
+    let before = governor.snapshot();
+    handle
+        .query_with_report("MATCH (m:Memory) RETURN count(m) AS memories")
+        .unwrap();
+    let query_admissions = governor.snapshot().admissions - before.admissions;
+    let before = governor.snapshot();
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let handle = &handle;
+        scope.spawn(move || {
+            done.send(handle.query_with_report("CHECKPOINT")).unwrap();
+        });
+        let result = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("CHECKPOINT inside an admitted query must not wait for itself");
+        result.unwrap();
+    });
+    let after = governor.snapshot();
+    // Only the query's own admissions: the checkpoint never admitted again.
+    assert_eq!(after.admissions, before.admissions + query_admissions);
+    assert_idle(&governor);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// Fails (bounded, never hangs) if an explicit checkpoint reserves its I/O per
+// wave: it is then admitted at once and waits for the held slot at its first
+// physical wave, after suspending the automatic owner and under the store
+// write guard, with no deadline on a default context (#2070).
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn explicit_checkpoint_waiting_for_a_held_io_slot_suspends_nothing_and_lets_writers_commit() {
+    let governor = governor(4, 1);
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-explicit-checkpoint-io-wait-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    // The automatic owner runs; neither its age nor pressure trigger fires.
+    let mut database = Database::open_with_config(
+        &root,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    for id in 0..8 {
+        database
+            .query(&format!("CREATE (:Memory {{id: 'pending-{id}'}})"))
+            .unwrap();
+    }
+    assert!(database.automatic_checkpoint_report().unwrap().is_some());
+    let suspensions = database.automatic_checkpoint_suspensions_probe_for_test();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
+    // The only Foreground I/O slot is held by another caller.
+    let io = governor
+        .try_admit(RuntimeWorkRequest::io(
+            RuntimeWorkPriority::Foreground,
+            1,
+            0,
+        ))
+        .unwrap();
+    let rejections = governor.snapshot().retryable_admission_rejections;
+    let (checkpointed, checkpoint) = mpsc::channel();
+    thread::spawn({
+        let handle = handle.clone();
+        move || {
+            let unbounded = RuntimeTaskContext::default()
+                .with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+            let _ = checkpointed.send(handle.checkpoint_context(&unbounded));
+        }
+    });
+    // Until it is refused in admission and queues, or suspends the owner.
+    let started = Instant::now();
+    while (governor.snapshot().queued_admission_waiters == 0
+        || governor.snapshot().retryable_admission_rejections == rejections)
+        && suspensions() == 0
+        && started.elapsed() < PROMPT
+    {
+        thread::yield_now();
+    }
+    assert_eq!(
+        suspensions(),
+        0,
+        "a checkpoint waiting for I/O must not suspend the automatic owner"
+    );
+    // A concurrent writer still commits: no store guard is held while waiting.
+    let (committed, commit) = mpsc::channel();
+    thread::spawn({
+        let handle = handle.clone();
+        move || {
+            let _ = committed.send(
+                handle.with_transaction_context(&RuntimeTaskContext::default(), |tx| {
+                    tx.query("CREATE (:Memory {id: 'writer'})").map(drop)
+                }),
+            );
+        }
+    });
+    commit
+        .recv_timeout(PROMPT)
+        .expect("a checkpoint waiting for I/O blocked a concurrent writer")
+        .unwrap();
+    // The wait is the admission wait, for the held slot.
+    assert_eq!(governor.snapshot().queued_admission_waiters, 1);
+    assert!(
+        matches!(checkpoint.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "an unbounded checkpoint must wait for the slot"
+    );
+    drop(io);
+    checkpoint
+        .recv_timeout(PROMPT)
+        .expect("the checkpoint must complete once the slot is released")
+        .unwrap();
+    assert_eq!(suspensions(), 0);
+    assert!(handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch
+        .is_some());
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    assert_eq!(
+        count_memories(&handle, &RuntimeTaskContext::default()).unwrap(),
+        9
+    );
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A pinned 4-CPU governor on an 8 GiB host (2 GiB capacity) whose dynamic
+/// budget is `budget`, a quarter of the sensed `4 * budget` available.
+fn budget_governor(budget: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            result_budget_bytes: 16 * 1024,
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(4 * budget), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_budget_bytes, budget);
+    governor
+}
+
+#[test]
+fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
+    // #2070, for embedders such as Mem: a refused explicit checkpoint is a
+    // typed error with a stable code, never Execution or Storage text, and
+    // never poisons the handle; Mem decides whether to retry it.
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-typed-checkpoint-refusal-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let mut database = Database::open_with_config(
+        &root,
+        DatabaseConfig {
+            execution_memory: crate::executor::ExecutionMemoryConfig {
+                blocking_operator_bytes: NonZeroUsize::new(32 * 1024).unwrap(),
+                ..DatabaseConfig::default().execution_memory
+            },
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    for id in 0..2048 {
+        database
+            .query(&format!(
+                "CREATE (:Memory {{id: {id}, body: '{}'}})",
+                "m".repeat(1024)
+            ))
+            .unwrap();
+    }
+    // One oversized node (#2081): a ~12 MB record, beyond one canonical
+    // segment. Its writer buffers need about 24 MB, more than the up-front
+    // working-memory floor covers, so the checkpoint admits the rest partway
+    // through.
+    let properties = (0..200)
+        .map(|index| format!("p{index}: $value"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    database
+        .query_with_params(
+            &format!("CREATE (:Oversized {{{properties}}})"),
+            &BTreeMap::from([("value".into(), Value::String("o".repeat(60_000)))]),
+        )
+        .unwrap();
+    // The handle's owner charge is the automatic owner's 64 KiB (#2070; it
+    // was the blocking-operator memory plus the columnar shadow allowance).
+    let owner = hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
+    // The owner charge and the working-memory floor fit the budget up front
+    // (#2070; the budget was 1 MiB before the floor); the oversized record's
+    // memory beyond the floor does not while another active task holds the
+    // governor.
+    let floor = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let budget = owner + floor + (4 << 20);
+    let governor = budget_governor(budget);
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
+    let refuse =
+        RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse);
+    let other = hold_cpu(&governor);
+    for result in [handle.checkpoint_context(&refuse), handle.checkpoint()] {
+        let error = result.unwrap_err();
+        let HawDBError::ResourceBudgetExceeded(budget) = &error else {
+            panic!("a mid-checkpoint refusal must stay typed, got {error:?}");
+        };
+        assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
+        assert_eq!(error.code(), "resource_budget_exceeded");
+        // The charge fits the governor's capacity and other work holds the
+        // memory: the governor's decision is retryable (#2091).
+        assert!(budget.retryable, "{budget:?}");
+        assert!(error.is_retryable());
+        assert!(!handle.storage_handle_poisoned().unwrap());
+    }
+    // An up-front refusal: the owner itself does not fit beside a holder.
+    let hog = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(budget - owner / 2, 0).with_blocking(false))
+        .unwrap();
+    let error = handle.checkpoint_context(&refuse).unwrap_err();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        panic!("an up-front refusal must stay typed, got {error:?}");
+    };
+    assert_eq!(refusal.code, "memory_saturated");
+    assert_eq!(error.code(), "runtime_admission_refused");
+    assert!(error.is_retryable());
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(hog);
+    drop(other);
+    // With the memory the record needs, the same checkpoint finishes.
+    assert!(
+        governor.update_resources(RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(8 << 30),
+                Some(4 * (budget + (64 << 20))),
+                None,
+                None,
+                None
+            ),
+        ))
+    );
+    handle.checkpoint_context(&refuse).unwrap();
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn typed_checkpoint_below_the_floor_is_refused_at_once_not_retryable() {
+    // #2070: the handle's single admission reserves the checkpoint
+    // working-memory floor with its 64 KiB owner charge. A governor whose capacity
+    // is below it refuses at once, never queues and holds nothing.
+    let capacity = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - (1 << 20);
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(4 * capacity),
+                Some(4 * capacity),
+                None,
+                None,
+                None,
+            ),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    let (handle, root) = durable_handle(&governor, "typed-checkpoint-below-floor");
+    let unbounded =
+        RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+    let admissions = governor.snapshot().admissions;
+    let started = Instant::now();
+    for error in [
+        handle.checkpoint().unwrap_err(),
+        handle.checkpoint_context(&unbounded).unwrap_err(),
+    ] {
+        let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+            panic!("expected an admission refusal, got {error:?}");
+        };
+        assert_eq!(refusal.code, "memory_saturated");
+        assert!(!refusal.retryable, "{refusal:?}");
+        assert!(!error.is_retryable());
+        assert_eq!(refusal.waited, None);
+        assert_eq!(refusal.available, capacity);
+        // The same requirement as the automatic owner's (#2070): the
+        // 64 KiB owner charge plus the rest of the floor, nothing more.
+        assert_eq!(
+            refusal.requested,
+            crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+        );
+        assert_eq!(
+            refusal.requested,
+            handle.explicit_checkpoint_capacity_required_bytes()
+        );
+    }
+    assert!(started.elapsed() < hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT);
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.admissions, admissions);
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+    assert_eq!(snapshot.active_foreground_tasks, 0);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A durable handle without an automatic owner, so the files under `root`
+/// change only through the calls a test makes.
+fn ownerless_durable_handle(
+    governor: &RuntimeGovernor,
+    name: &str,
+) -> (EmbeddedStoreHandle, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-{name}-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let config = DatabaseConfig::default();
+    let mut database = Database::open_with_config(
+        &root,
+        DatabaseConfig {
+            runtime_capabilities: config
+                .runtime_capabilities
+                .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+            ..config
+        },
+    )
+    .unwrap();
+    database.query("CREATE (:Memory {id: 'durable'})").unwrap();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    (
+        EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap(),
+        root,
+    )
+}
+
+fn files_and_lengths(root: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.path(), metadata.len()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn cypher_checkpoint_in_a_handle_query_below_the_floor_is_refused_before_any_work() {
+    // #2070: the handle admits a CHECKPOINT query with the checkpoint
+    // working-memory floor as its memory, and the checkpoint runs under
+    // that permit. A caller context that caps the reservation below the
+    // floor is refused before any checkpoint work starts.
+    let governor = governor(4, 2);
+    let (handle, root) = ownerless_durable_handle(&governor, "cypher-checkpoint-below-floor");
+    let floor = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let below = floor - 1;
+    let files = files_and_lengths(&root);
+    let capped = RuntimeTaskContext::default()
+        .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(below, u64::MAX));
+    let error = handle
+        .query_with_params_with_report_options_context(
+            "CHECKPOINT",
+            &BTreeMap::new(),
+            EmbeddedQueryReportOptions::default(),
+            &capped,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "resource_budget_exceeded");
+    assert!(!error.is_retryable(), "{error:?}");
+    let HawDBError::ResourceBudgetExceeded(refused) = &error else {
+        panic!("expected a typed budget refusal, got {error:?}");
+    };
+    assert!(!refused.retryable);
+    assert_eq!(refused.scope, hawdb_core::ResourceBudgetScope::Query);
+    assert_eq!(refused.requested, floor);
+    assert_eq!(refused.budget, below);
+    assert!(
+        refused.message.contains(&format!(
+            "a query that runs CHECKPOINT needs a permit with at least {floor} bytes of memory \
+             (has {below})"
+        )),
+        "{}",
+        refused.message
+    );
+    assert_idle(&governor);
+    assert_eq!(files_and_lengths(&root), files, "nothing was written");
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    // The handle's own permit for a CHECKPOINT query covers the floor.
+    handle.query_with_report("CHECKPOINT").unwrap();
+    assert_ne!(files_and_lengths(&root), files);
+    assert_idle(&governor);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A pinned 4-CPU governor whose memory capacity and budget are `capacity`.
+fn capacity_governor(capacity: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(4 * capacity),
+                Some(4 * capacity),
+                None,
+                None,
+                None,
+            ),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    governor
+}
+
+#[test]
+fn handle_explicit_checkpoint_requirement_is_the_refusal_line() {
+    // #2070: the handle's explicit checkpoint needs exactly the automatic
+    // owner's floor (it used to add 64 MiB of blocking-operator memory).
+    let required = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let governor = capacity_governor(required - 1);
+    let (handle, root) = ownerless_durable_handle(&governor, "handle-requirement-short");
+    assert_eq!(
+        handle.explicit_checkpoint_capacity_required_bytes(),
+        required
+    );
+    let error = handle.checkpoint().unwrap_err();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        panic!("expected an admission refusal, got {error:?}");
+    };
+    assert_eq!(refusal.code, "memory_saturated");
+    assert!(!refusal.retryable);
+    assert_eq!(refusal.waited, None);
+    assert_eq!(refusal.requested, required);
+    assert_eq!(refusal.available, required - 1);
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+
+    let governor = capacity_governor(required);
+    let (handle, root) = ownerless_durable_handle(&governor, "handle-requirement-exact");
+    let files = files_and_lengths(&root);
+    handle.checkpoint().unwrap();
+    assert_ne!(files_and_lengths(&root), files);
+    assert_idle(&governor);
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}

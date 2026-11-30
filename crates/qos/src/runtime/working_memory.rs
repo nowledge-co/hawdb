@@ -25,8 +25,15 @@ mod incremental;
 #[derive(Debug)]
 pub(super) struct GovernorMemoryController {
     governor: Arc<RuntimeGovernorInner>,
-    ceiling: u64,
+    /// The working ceiling. Only an incremental owner may raise it after
+    /// binding (`RuntimeMaintenanceWork::raise_working_ceiling`): each of its
+    /// charges is still admitted against the governor individually.
+    ceiling: AtomicU64,
     incremental: bool,
+    /// The owner's admission priority. Incremental charges are made at this
+    /// priority: Background charges shed under critical pressure, Foreground
+    /// charges do not and may take the incremental progress floor.
+    priority: RuntimeWorkPriority,
     state: Mutex<WorkingMemoryState>,
 }
 
@@ -35,6 +42,9 @@ struct WorkingMemoryState {
     active: bool,
     charged_bytes: u64,
     peak_charged_bytes: u64,
+    /// Whether the owning maintenance work currently holds its execution
+    /// permit. Only a live owner can be the governor's sole active task.
+    execution_live: bool,
     reservation: Option<WorkingMemoryReservation>,
     /// Incremental mode: memory admitted up front for this owner's
     /// allocations (#2081). Leases draw on it before charging the governor.
@@ -90,8 +100,9 @@ impl GovernorMemoryController {
     ) -> Self {
         Self {
             governor: governor.clone(),
-            ceiling: request.memory_bytes,
+            ceiling: AtomicU64::new(request.memory_bytes),
             incremental: false,
+            priority: request.priority,
             state: Mutex::new(WorkingMemoryState {
                 active: true,
                 charged_bytes: 0,
@@ -99,6 +110,7 @@ impl GovernorMemoryController {
                 floor: None,
                 floor_used: 0,
                 floor_released: false,
+                execution_live: false,
                 reservation: Some(WorkingMemoryReservation {
                     governor,
                     bytes: request.reserved_memory_bytes(),
@@ -109,12 +121,19 @@ impl GovernorMemoryController {
     }
 
     pub(super) fn enable_incremental(&mut self, ceiling: u64) {
-        self.ceiling = ceiling;
+        *self.ceiling.get_mut() = ceiling;
         self.incremental = true;
     }
 
     pub(super) fn ceiling(&self) -> u64 {
-        self.ceiling
+        self.ceiling.load(Ordering::Acquire)
+    }
+
+    /// Raises an incremental owner's working ceiling to `bytes`; never
+    /// lowers it, and leaves a reserved-mode ceiling unchanged. Returns
+    /// whether the ceiling changed.
+    pub(super) fn raise_ceiling(&self, bytes: u64) -> bool {
+        self.incremental && self.ceiling.fetch_max(bytes, Ordering::AcqRel) < bytes
     }
 
     /// Installs memory admitted up front for this incremental owner.
@@ -136,11 +155,17 @@ impl GovernorMemoryController {
         }
     }
 
+    /// Records whether the owner holds its execution permit, which decides
+    /// whether a Foreground incremental charge may take the progress floor.
+    pub(super) fn set_execution_live(&self, live: bool) {
+        mutex_lock(&self.state).execution_live = live;
+    }
+
     pub(super) fn report(&self) -> RuntimeMaintenanceMemoryReport {
         let state = mutex_lock(&self.state);
         RuntimeMaintenanceMemoryReport {
             incremental: self.incremental,
-            working_ceiling_bytes: self.ceiling,
+            working_ceiling_bytes: self.ceiling(),
             upfront_reserved_bytes: state.reservation.as_ref().map_or(0, |owner| owner.bytes),
             upfront_floor_bytes: state.floor_bytes(),
             live_accounted_bytes: state.charged_bytes,
@@ -190,9 +215,10 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
             .0
             .governor
             .reserve_retained_memory_with_floor(
-                RuntimeWorkPriority::Background,
+                self.0.priority,
                 extra,
                 owner + state.floor_bytes(),
+                false,
             )
             .map_err(|error| RuntimeMemoryError::AdmissionDenied {
                 requested_bytes: error.requested,
@@ -234,7 +260,7 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
         }
         let available = self
             .0
-            .ceiling
+            .ceiling()
             .min(ceiling)
             .saturating_sub(state.charged_bytes);
         // The lease itself owns one allocation. Include its concrete payload

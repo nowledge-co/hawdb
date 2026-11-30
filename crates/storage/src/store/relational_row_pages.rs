@@ -111,41 +111,7 @@ fn checkpoint_memory_refusal(
     error: &crate::background::CheckpointWorkError,
     owner: &str,
 ) -> crate::error::HawDBError {
-    // The governor decides retryability: a denial that fits its memory
-    // capacity is crowded out by other work; one above it never fits. A
-    // static reservation ceiling is never retryable (#2081).
-    let (requested, budget, retryable) = match error {
-        crate::background::CheckpointWorkError::Memory(
-            hawdb_core::RuntimeMemoryError::ReservationExceeded {
-                requested_bytes,
-                available_bytes,
-            },
-        ) => (*requested_bytes, *available_bytes, false),
-        crate::background::CheckpointWorkError::Memory(
-            hawdb_core::RuntimeMemoryError::AdmissionDenied {
-                requested_bytes,
-                available_bytes,
-                retryable,
-            },
-        ) => (*requested_bytes, *available_bytes, *retryable),
-        crate::background::CheckpointWorkError::Memory(
-            hawdb_core::RuntimeMemoryError::Pressure,
-        ) => (0, 0, true),
-        error => return crate::error::HawDBError::from_storage_error(error.clone()),
-    };
-    hawdb_core::ResourceBudgetError {
-        resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
-        scope: hawdb_core::ResourceBudgetScope::Operator,
-        owner: owner.into(),
-        memory_class: Some("checkpoint_working_memory"),
-        requested,
-        used: 0,
-        budget,
-        budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
-        message: format!("{owner} exceeded the checkpoint memory reservation: {error}"),
-        retryable,
-    }
-    .into()
+    crate::background::checkpoint_memory_refusal(error, owner)
 }
 
 /// The bound of one checkpoint's row change capture: the recovery delta and

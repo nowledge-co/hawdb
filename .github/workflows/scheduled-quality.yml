@@ -41,9 +41,9 @@ on:
         type: string
         default: ""
       soak_node_count:
-        description: Synthetic nodes in the mixed runtime soak
+        description: Synthetic nodes in the mixed runtime soak (empty keeps the raw dataset four times the soak's governor budget)
         required: false
-        default: "4096"
+        default: ""
       soak_payload_bytes:
         description: Payload bytes per synthetic soak node
         required: false
@@ -101,7 +101,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      HAWDB_SOAK_NODE_COUNT: ${{ inputs.soak_node_count || '4096' }}
+      HAWDB_SOAK_NODE_COUNT: ${{ inputs.soak_node_count || '' }}
       HAWDB_SOAK_PAYLOAD_BYTES: ${{ inputs.soak_payload_bytes || '4096' }}
     steps:
       - name: Checkout
@@ -119,11 +119,18 @@ jobs:
           mkdir -p artifacts/soak
           database_root="$(mktemp -d)"
           soak_status=0
+          # The default node count follows the soak's governor budget, which
+          # includes two checkpoint working-memory floors (#2070): a fixed
+          # count would fall below the budget the raw dataset must exceed.
+          node_count_args=()
+          if [ -n "$HAWDB_SOAK_NODE_COUNT" ]; then
+            node_count_args=(--node-count "$HAWDB_SOAK_NODE_COUNT")
+          fi
           if ! cargo run --release -p hawdb-qualification --bin hawdb-soak --quiet -- \
             --path "$database_root/database" \
             --revision "$GITHUB_SHA" \
             --dataset-id "scheduled-synthetic-v1" \
-            --node-count "$HAWDB_SOAK_NODE_COUNT" \
+            "${node_count_args[@]}" \
             --payload-bytes "$HAWDB_SOAK_PAYLOAD_BYTES" \
             > artifacts/soak/report.json \
             2> artifacts/soak/run.log; then

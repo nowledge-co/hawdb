@@ -162,9 +162,17 @@ fn memory_refused_owner_holds_nothing_between_rounds_and_reports_stall() {
     let denial = report.preparation_admission_denial.unwrap();
     assert_eq!(denial.requested, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
     assert!(!denial.retryable);
-    // A manual checkpoint needs no background admission; its new checkpoint
-    // generation ends the stall at the next frontend submit.
-    db.checkpoint().unwrap();
+    // Below the floor an explicit checkpoint is refused too, at once and not
+    // retryably (#2070): it reserves the same floor.
+    let refused = match db.checkpoint().unwrap_err() {
+        HawDBError::RuntimeAdmissionRefused(refusal) => refusal,
+        other => panic!("expected a typed admission refusal, got {other:?}"),
+    };
+    assert!(!refused.retryable);
+    assert_eq!(refused.requested, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    // Any new checkpoint generation ends the stall at the next frontend
+    // submit; publish one the way an exempt schema checkpoint does.
+    db.checkpoint_exempt_for_test().unwrap();
     write(&mut db, MEMORY_STALL_DENIALS as i64);
     let stall = db.automatic_checkpoint_stall().unwrap().unwrap();
     assert_eq!(stall.consecutive_memory_denials, 0);
@@ -282,8 +290,14 @@ fn unrelated_wal_generation_change_keeps_stall_and_backoff() {
         assert_eq!(state.memory_stall.retry_streak, streak);
     }
     assert_eq!(db.automatic_checkpoint_stall().unwrap().unwrap(), before);
-    // A published checkpoint does clear it.
-    db.checkpoint().unwrap();
+    // A published checkpoint does clear it. Below the floor explicit
+    // checkpoints are refused (#2070); publish the way an exempt schema
+    // checkpoint does.
+    assert!(matches!(
+        db.checkpoint(),
+        Err(HawDBError::RuntimeAdmissionRefused(ref refusal)) if !refusal.retryable
+    ));
+    db.checkpoint_exempt_for_test().unwrap();
     write(&mut db, 1);
     let after = db.automatic_checkpoint_stall().unwrap().unwrap();
     assert!(!after.stalled);
