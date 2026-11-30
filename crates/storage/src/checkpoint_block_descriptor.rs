@@ -261,6 +261,50 @@ pub fn publish(
     })
 }
 
+/// A validated descriptor root binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointBlockDescriptorBinding {
+    kind: CheckpointBlockKind,
+    table: ObjectReference,
+}
+
+impl CheckpointBlockDescriptorBinding {
+    pub fn kind(&self) -> CheckpointBlockKind {
+        self.kind
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+}
+
+/// Reads and validates a descriptor root against the expected table and block
+/// kind without performing a point lookup. This checks the root identity and
+/// binding only; a manifest binding must additionally compare the root with
+/// the deterministic descriptor rebuilt from the authenticated table.
+pub fn validate_binding(
+    store: &ImmutableObjectStore,
+    descriptor: ObjectReference,
+    expected_table: ObjectReference,
+    kind: CheckpointBlockKind,
+) -> Result<CheckpointBlockDescriptorBinding, CheckpointBlockDescriptorError> {
+    let root = read_root(store, descriptor)?;
+    if root.kind != kind {
+        return Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor kind does not match the requested kind",
+        ));
+    }
+    if root.table != expected_table {
+        return Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor table identity does not match the expected table",
+        ));
+    }
+    Ok(CheckpointBlockDescriptorBinding {
+        kind,
+        table: root.table,
+    })
+}
+
 /// Finds the block whose key range contains `key` for `kind` in the
 /// descriptor bound to `expected_table`.
 ///
@@ -275,24 +319,7 @@ pub fn find(
     kind: CheckpointBlockKind,
     key: u64,
 ) -> Result<Option<ObjectReference>, CheckpointBlockDescriptorError> {
-    if descriptor.kind != ObjectKind::CheckpointBlockDescriptor
-        || descriptor.format_version != BLOCK_DESCRIPTOR_FORMAT_VERSION
-        || descriptor.sha256.as_bytes() == &[0; SHA256_BYTES]
-    {
-        return Err(CheckpointBlockDescriptorError::Corrupt(
-            "checkpoint block descriptor reference is not a supported descriptor",
-        ));
-    }
-    let minimum_root_bytes =
-        (BLOCK_DESCRIPTOR_ROOT_HEADER_BYTES + BLOCK_DESCRIPTOR_DIGEST_BYTES) as u64;
-    if descriptor.byte_length < minimum_root_bytes
-        || descriptor.byte_length > MAX_CHECKPOINT_BLOCK_DESCRIPTOR_PAGE_BYTES
-    {
-        return Err(CheckpointBlockDescriptorError::Corrupt(
-            "checkpoint block descriptor root length is outside the root bounds",
-        ));
-    }
-    let root = decode_root(&store.read(descriptor)?)?;
+    let root = read_root(store, descriptor)?;
     if root.kind != kind {
         return Err(CheckpointBlockDescriptorError::Corrupt(
             "checkpoint block descriptor kind does not match the requested kind",
@@ -353,6 +380,30 @@ pub fn find(
         ));
     }
     Ok(find_range(&leaf_page.blocks, key).map(|entry| entry.reference))
+}
+
+fn read_root(
+    store: &ImmutableObjectStore,
+    descriptor: ObjectReference,
+) -> Result<RootPage, CheckpointBlockDescriptorError> {
+    if descriptor.kind != ObjectKind::CheckpointBlockDescriptor
+        || descriptor.format_version != BLOCK_DESCRIPTOR_FORMAT_VERSION
+        || descriptor.sha256.as_bytes() == &[0; SHA256_BYTES]
+    {
+        return Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor reference is not a supported descriptor",
+        ));
+    }
+    let minimum_root_bytes =
+        (BLOCK_DESCRIPTOR_ROOT_HEADER_BYTES + BLOCK_DESCRIPTOR_DIGEST_BYTES) as u64;
+    if descriptor.byte_length < minimum_root_bytes
+        || descriptor.byte_length > MAX_CHECKPOINT_BLOCK_DESCRIPTOR_PAGE_BYTES
+    {
+        return Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor root length is outside the root bounds",
+        ));
+    }
+    decode_root(&store.read(descriptor)?)
 }
 
 fn validate_source_order(

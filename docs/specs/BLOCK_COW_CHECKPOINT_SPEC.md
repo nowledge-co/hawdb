@@ -189,9 +189,14 @@ and at most one leaf page before the selected block; it MUST NOT read the whole
 table or every descriptor page. A descriptor MUST only be used with the table
 identity recorded in its root, and every parent range MUST equal the first and
 last bounds of its referenced child page; a mismatch is a corruption error, not
-a miss. The manifest MUST bind each required descriptor root alongside the
+a miss. The manifest MUST bind one descriptor root per block kind present in the
 table, and a retained generation root MUST keep the whole descriptor tree
-reachable.
+reachable. A manifest whose descriptor set does not exactly match the table
+block kinds, whose descriptor root is bound to another table, or whose
+descriptor reference is outside the descriptor bounds MUST be rejected before
+selection. Because descriptor construction is deterministic, the bound root
+MUST also equal the descriptor rebuilt from the authenticated table; a
+self-consistent root that omits or substitutes blocks MUST be rejected.
 
 A generation manifest MAY reference more than one spill namespace. This is
 required when an unchanged canonical block is carried from an older generation
