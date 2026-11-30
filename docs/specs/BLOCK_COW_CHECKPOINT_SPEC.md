@@ -191,7 +191,10 @@ identity recorded in its root, and every parent range MUST equal the first and
 last bounds of its referenced child page; a mismatch is a corruption error, not
 a miss. The manifest MUST bind one descriptor root per block kind present in the
 table, and a retained generation root MUST keep the whole descriptor tree
-reachable. A manifest whose descriptor set does not exactly match the table
+reachable. Selecting a generation MUST verify the complete page closure and every
+referenced data block; a missing, corrupt or unreachable block or descriptor
+page fails closed. A generation that names a spill namespace MUST NOT be
+selected until that artifact and its complete closure are authenticated. A manifest whose descriptor set does not exactly match the table
 block kinds, whose descriptor root is bound to another table, or whose
 descriptor reference is outside the descriptor bounds MUST be rejected before
 selection. Because descriptor construction is deterministic, the bound root

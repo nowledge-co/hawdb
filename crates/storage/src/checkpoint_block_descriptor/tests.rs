@@ -622,3 +622,100 @@ fn manifest_rejects_self_consistent_roots_that_do_not_match_the_table() {
 
     cleanup(&root);
 }
+
+#[test]
+fn verifies_the_complete_descriptor_closure() {
+    let root = test_root("closure");
+    let table_many = table(300, CheckpointBlockKind::CanonicalNodes);
+    let table_reference = table_many.object_reference().unwrap();
+    let built = build(CheckpointBlockKind::CanonicalNodes, &table_many).unwrap();
+    let descriptor = {
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        publish(&mut store, built).unwrap().root()
+    };
+    let store = ImmutableObjectStore::open(&root).unwrap();
+    let closure = verify_closure(
+        &store,
+        descriptor,
+        table_reference,
+        CheckpointBlockKind::CanonicalNodes,
+    )
+    .unwrap();
+    assert_eq!(closure.block_count(), 300);
+    assert!(closure.pages().len() >= 4);
+    for page in closure.pages() {
+        store.verify_stored(*page).unwrap();
+    }
+
+    let empty_table = self::table(0, CheckpointBlockKind::CanonicalNodes);
+    let empty_built = build(CheckpointBlockKind::CanonicalNodes, &empty_table).unwrap();
+    let empty_reference = empty_table.object_reference().unwrap();
+    let empty_descriptor = {
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        publish(&mut store, empty_built).unwrap().root()
+    };
+    let closure = verify_closure(
+        &store,
+        empty_descriptor,
+        empty_reference,
+        CheckpointBlockKind::CanonicalNodes,
+    )
+    .unwrap();
+    assert_eq!(closure.block_count(), 0);
+    assert!(closure.pages().is_empty());
+
+    assert!(verify_closure(
+        &store,
+        descriptor,
+        table_reference,
+        CheckpointBlockKind::CanonicalRelationships,
+    )
+    .is_err());
+
+    cleanup(&root);
+}
+
+#[test]
+fn rejects_missing_or_corrupt_descriptor_closure_pages() {
+    for corrupt in [false, true] {
+        let root = test_root(if corrupt {
+            "closure-corrupt"
+        } else {
+            "closure-missing"
+        });
+        let table = table(300, CheckpointBlockKind::CanonicalNodes);
+        let table_reference = table.object_reference().unwrap();
+        let built = build(CheckpointBlockKind::CanonicalNodes, &table).unwrap();
+        let descriptor = {
+            let mut store = ImmutableObjectStore::open(&root).unwrap();
+            publish(&mut store, built).unwrap().root()
+        };
+        let store = ImmutableObjectStore::open(&root).unwrap();
+        let closure = verify_closure(
+            &store,
+            descriptor,
+            table_reference,
+            CheckpointBlockKind::CanonicalNodes,
+        )
+        .unwrap();
+        let page = if corrupt {
+            *closure.pages().last().unwrap()
+        } else {
+            closure.pages()[0]
+        };
+        let path = store.object_path(page);
+        if corrupt {
+            std::fs::write(path, b"corrupt page").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(verify_closure(
+            &store,
+            descriptor,
+            table_reference,
+            CheckpointBlockKind::CanonicalNodes,
+        )
+        .is_err());
+        cleanup(&root);
+    }
+}

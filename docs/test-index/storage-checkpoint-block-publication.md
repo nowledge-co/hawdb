@@ -15,8 +15,11 @@ missing block objects, header disagreement for kind/bounds/record count/spill
 namespace, payload key-range disagreement, swapped blocks with mismatched part
 ordinals, complete generation publication (table, descriptors and manifest)
 before and after a store reopen, empty generations, byte-identical object
-reuse, and refusal of a generation whose blocks name an unverified spill
-namespace, a combined
+reuse, refusal of a generation whose blocks name an unverified spill
+namespace, and complete generation-closure verification (including every referenced data
+block and the returned block identities), missing/corrupt page, block, table
+or manifest rejection, and refusal of a syntactically valid generation with an
+unverified spill closure, a combined
 node/relationship entry budget, and early refusal of the next block before the
 entry limit is exceeded. Plan publication is transactional for the shared
 budget: an error after one or more blocks were published rolls the partial

@@ -10,7 +10,8 @@ leaf pages, and leaf entries map inclusive first/last record-key ranges to
 block references. Tests cover every table entry across multiple leaf pages
 after a store reopen, the 16,385-entry directory boundary, gaps that must miss,
 wrong-kind requests, empty descriptors, the root's table binding with two
-same-kind tables and the keyless `validate_binding` path, missing and corrupt page objects, oversized roots rejected
+same-kind tables and the keyless `validate_binding` path, complete descriptor
+page closure verification, and missing or corrupt closure pages, missing and corrupt page objects, oversized roots rejected
 before reading, parent/child range disagreement at root-directory and
 directory-leaf levels, tampered magic/version/page type/block kind/reserved
 bytes/counts/digests, truncation, trailing bytes and re-signed unordered key

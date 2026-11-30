@@ -36,7 +36,8 @@ use crate::checkpoint_block::{self, CheckpointBlockKind};
 use crate::checkpoint_block_descriptor::{self, CheckpointBlockDescriptorError};
 use crate::checkpoint_block_manifest::{
     self, CheckpointBlockDescriptorReference, CheckpointBlockManifest,
-    CheckpointBlockManifestError, BLOCK_MANIFEST_FORMAT_VERSION,
+    CheckpointBlockManifestError, BLOCK_MANIFEST_DIGEST_BYTES, BLOCK_MANIFEST_FORMAT_VERSION,
+    BLOCK_MANIFEST_HEADER_BYTES, MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES,
 };
 use crate::checkpoint_block_payload::{self, CheckpointBlockPayloadError, CheckpointBlockRecord};
 use crate::checkpoint_block_plan::{CheckpointBlockPlanError, CheckpointBlockPlanner};
@@ -183,6 +184,50 @@ impl PublishedCheckpointBlockGeneration {
 
     pub fn manifest(&self) -> ObjectReference {
         self.manifest
+    }
+}
+
+/// A fully enumerated and verified generation closure. Descriptor pages are
+/// the extra objects that backup, scrub and reclamation must retain.
+#[derive(Debug)]
+pub struct VerifiedCheckpointBlockGeneration {
+    generation: u64,
+    table: ObjectReference,
+    descriptors: Vec<CheckpointBlockDescriptorReference>,
+    manifest: ObjectReference,
+    descriptor_pages: Vec<ObjectReference>,
+    blocks: Vec<ObjectReference>,
+    block_count: u64,
+}
+
+impl VerifiedCheckpointBlockGeneration {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+
+    pub fn descriptors(&self) -> &[CheckpointBlockDescriptorReference] {
+        &self.descriptors
+    }
+
+    pub fn manifest(&self) -> ObjectReference {
+        self.manifest
+    }
+
+    pub fn descriptor_pages(&self) -> &[ObjectReference] {
+        &self.descriptor_pages
+    }
+
+    /// Content-addressed data blocks referenced by the table, deduplicated.
+    pub fn blocks(&self) -> &[ObjectReference] {
+        &self.blocks
+    }
+
+    pub fn block_count(&self) -> u64 {
+        self.block_count
     }
 }
 
@@ -395,6 +440,70 @@ pub fn publish_checkpoint_block_generation(
         table: table_reference,
         descriptors,
         manifest: manifest_reference,
+    })
+}
+
+/// Reads and verifies a complete generation closure: manifest, table, every
+/// referenced data block, descriptor roots and every directory/leaf page.
+/// The returned block and page lists are the reclamation and backup closure
+/// for the selected generation. Generations that name a spill namespace are
+/// refused until the artifact and its complete closure can be verified.
+pub fn verify_checkpoint_block_generation(
+    store: &ImmutableObjectStore,
+    manifest_reference: ObjectReference,
+) -> Result<VerifiedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+    let minimum_manifest_bytes = (BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64;
+    if manifest_reference.kind != ObjectKind::CheckpointBlockManifest
+        || manifest_reference.format_version != BLOCK_MANIFEST_FORMAT_VERSION
+        || manifest_reference.byte_length < minimum_manifest_bytes
+        || manifest_reference.byte_length > MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES
+        || manifest_reference.sha256.as_bytes() == &[0; hawdb_integrity::SHA256_BYTES]
+    {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "checkpoint block generation manifest reference is outside the manifest bounds",
+        ));
+    }
+    let manifest = checkpoint_block_manifest::decode(&store.read(manifest_reference)?)?;
+    let table_bytes = store.read(manifest.table())?;
+    let table = checkpoint_block_table::decode(&table_bytes)?;
+    manifest.verify(store, &table)?;
+    if !manifest.spill_namespaces().is_empty() {
+        return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
+    }
+    let mut blocks = std::collections::BTreeSet::new();
+    for entry in table.entries() {
+        authenticate_entry(store, entry)?;
+        blocks.insert(entry.block);
+    }
+    let mut descriptor_pages = Vec::new();
+    let mut block_count = 0u64;
+    for descriptor in manifest.descriptors() {
+        let closure = checkpoint_block_descriptor::verify_closure(
+            store,
+            descriptor.reference(),
+            manifest.table(),
+            descriptor.kind(),
+        )?;
+        descriptor_pages.extend_from_slice(closure.pages());
+        block_count = block_count.checked_add(closure.block_count()).ok_or(
+            CheckpointBlockPublicationError::Corrupt(
+                "checkpoint block generation block count overflows u64",
+            ),
+        )?;
+    }
+    if block_count != table.entries().len() as u64 {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "checkpoint block generation descriptors do not cover the complete table",
+        ));
+    }
+    Ok(VerifiedCheckpointBlockGeneration {
+        generation: manifest.generation(),
+        table: manifest.table(),
+        descriptors: manifest.descriptors().to_vec(),
+        manifest: manifest_reference,
+        descriptor_pages,
+        blocks: blocks.into_iter().collect(),
+        block_count,
     })
 }
 
