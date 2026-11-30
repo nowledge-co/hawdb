@@ -7,7 +7,7 @@ use super::backend::{self, CodecProgress, DecoderState, EncodeOperation, Encoder
 use crate::background::CheckpointWorkContext;
 use std::io;
 
-const FRAME_MAGIC_BYTES: usize = 4;
+const FRAME_PREFIX_BYTES: usize = 4;
 const MAX_FRAME_HEADER_BYTES: usize = 18;
 
 pub(super) struct CompressionContext {
@@ -127,11 +127,11 @@ impl DecompressionContext {
             self.reset()?;
         }
         let mut consumed = 0;
-        if !self.fill_prefix(input, &mut consumed, FRAME_MAGIC_BYTES) {
+        if !self.fill_prefix(input, &mut consumed, FRAME_PREFIX_BYTES) {
             return Ok(CodecProgress {
                 consumed,
                 produced: 0,
-                remaining: FRAME_MAGIC_BYTES - self.prefix_length,
+                remaining: FRAME_PREFIX_BYTES - self.prefix_length,
             });
         }
         if self.header_length == 0 {
@@ -151,12 +151,6 @@ impl DecompressionContext {
                 let dictionary = [0, 1, 2, 4][(descriptor & 3) as usize];
                 let size_bytes = [usize::from(single), 2, 4, 8][(descriptor >> 6) as usize];
                 self.header_length = 5 + usize::from(!single) + dictionary + size_bytes;
-                eprintln!(
-                    "computed hdr={} descriptor={:02x} prefix={:02x?}",
-                    self.header_length,
-                    descriptor,
-                    &self.prefix[..self.header_length.min(self.prefix_length)]
-                );
                 if self.header_length > MAX_FRAME_HEADER_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -187,14 +181,6 @@ impl DecompressionContext {
                 .decoder
                 .step(prefix, output)?
                 .checked(prefix.len(), output.len())?;
-            eprintln!(
-                "prefix step consumed={} produced={} remaining={} pos={} hdr={}",
-                progress.consumed,
-                progress.produced,
-                progress.remaining,
-                self.prefix_position,
-                self.header_length
-            );
             self.prefix_position += progress.consumed;
             if progress.remaining == 0 && self.prefix_position < self.header_length {
                 return Err(io::Error::new(
@@ -217,12 +203,6 @@ impl DecompressionContext {
             }
         }
         let remaining_input = &input[consumed..];
-        eprintln!(
-            "payload step input={} consumed_before={} output={}",
-            remaining_input.len(),
-            consumed,
-            output.len()
-        );
         let progress = self
             .state
             .decoder
