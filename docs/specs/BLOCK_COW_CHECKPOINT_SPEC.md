@@ -153,7 +153,8 @@ A generation manifest MUST bind:
 
 - the generation identity and source commit epoch;
 - the ordered block-reference table, including kind, bucket bounds, part,
-  record count, byte length, digest and spill namespace identity;
+  the part's first and last record key, record count, byte length, digest and
+  spill namespace identity;
 - every immutable spill namespace referenced by a block, with its authenticated
   object identity and complete closure;
 - the descriptor tree root and its identity;
@@ -168,7 +169,10 @@ through the bounded block cache.
 The ordered block table is itself an immutable content-addressed
 `CheckpointBlockTable` object. Its entries are sorted by
 `(block kind, bucket start, part)`; entries of one kind have non-overlapping
-bucket ranges, and multiple parts of one range start at zero and are contiguous.
+bucket ranges, and multiple parts of one range start at zero, are contiguous,
+and have strictly increasing, non-overlapping first/last record key bounds
+inside the bucket. The table records each part's actual first and last record
+key so a point read can select at most one part without scanning block payloads.
 The generation manifest binds the table object reference and MUST reject a table
 whose entries overlap, are unordered, reference a non-block object, use a
 different block format version, carry a block length outside the block codec's

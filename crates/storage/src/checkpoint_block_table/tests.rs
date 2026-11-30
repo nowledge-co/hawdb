@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::*;
+use crate::immutable_object::ImmutableObjectStore;
 use hawdb_integrity::IntegrityHasher;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn digest(byte: u8) -> Sha256Digest {
     Sha256Digest::from_bytes([byte; SHA256_BYTES])
@@ -28,10 +31,12 @@ fn block(byte: u8) -> ObjectReference {
     }
 }
 
-fn entry(
+fn entry_with_keys(
     kind: CheckpointBlockKind,
     bucket_start: u64,
     bucket_end: u64,
+    first_key: u64,
+    last_key: u64,
     part: u32,
     byte: u8,
 ) -> CheckpointBlockEntry {
@@ -39,11 +44,31 @@ fn entry(
         kind,
         bucket_start,
         bucket_end,
+        first_key,
+        last_key,
         part,
         record_count: 2,
         block: block(byte),
         spill_namespace: None,
     }
+}
+
+fn entry(
+    kind: CheckpointBlockKind,
+    bucket_start: u64,
+    bucket_end: u64,
+    part: u32,
+    byte: u8,
+) -> CheckpointBlockEntry {
+    entry_with_keys(
+        kind,
+        bucket_start,
+        bucket_end,
+        bucket_start,
+        bucket_end,
+        part,
+        byte,
+    )
 }
 
 #[test]
@@ -73,8 +98,8 @@ fn round_trips_empty_and_ordered_tables() {
     );
 
     let table = CheckpointBlockTable::new(vec![
-        entry(CheckpointBlockKind::CanonicalNodes, 0, 99, 0, 1),
-        entry(CheckpointBlockKind::CanonicalNodes, 0, 99, 1, 2),
+        entry_with_keys(CheckpointBlockKind::CanonicalNodes, 0, 99, 0, 49, 0, 1),
+        entry_with_keys(CheckpointBlockKind::CanonicalNodes, 0, 99, 50, 99, 1, 2),
         entry(CheckpointBlockKind::CanonicalNodes, 100, u64::MAX, 0, 3),
         entry(CheckpointBlockKind::CanonicalRelationships, 0, 10, 0, 4),
         entry(CheckpointBlockKind::Adjacency, 7, 7, 0, 5),
@@ -83,6 +108,9 @@ fn round_trips_empty_and_ordered_tables() {
     let encoded = encode(&table).unwrap();
     let decoded = decode(&encoded).unwrap();
     assert_eq!(decoded, table);
+    assert_eq!(decoded.entries()[0].first_key, 0);
+    assert_eq!(decoded.entries()[0].last_key, 49);
+    assert_eq!(decoded.entries()[1].first_key, 50);
     assert_eq!(decoded.entries()[2].bucket_end, u64::MAX);
 }
 
@@ -122,9 +150,32 @@ fn decode_validates_block_lengths_after_a_valid_table_digest() {
         CheckpointBlockTable::new(vec![entry(CheckpointBlockKind::CanonicalNodes, 0, 0, 0, 1)])
             .unwrap();
     let mut encoded = encode(&table).unwrap();
-    let length_offset = BLOCK_TABLE_HEADER_BYTES + 28;
+    let length_offset = BLOCK_TABLE_HEADER_BYTES + 44;
     encoded[length_offset..length_offset + 8]
         .copy_from_slice(&(MIN_CHECKPOINT_BLOCK_BYTES - 1).to_le_bytes());
+    let content_len = encoded.len() - BLOCK_TABLE_DIGEST_BYTES;
+    let mut hasher = IntegrityHasher::new();
+    hasher.update(&encoded[..content_len]);
+    encoded[content_len..].copy_from_slice(hasher.finish().sha256.as_bytes());
+    assert!(matches!(
+        decode(&encoded),
+        Err(CheckpointBlockTableError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn decode_validates_key_bounds_after_a_valid_table_digest() {
+    let table = CheckpointBlockTable::new(vec![entry(
+        CheckpointBlockKind::CanonicalNodes,
+        0,
+        10,
+        0,
+        1,
+    )])
+    .unwrap();
+    let mut encoded = encode(&table).unwrap();
+    let first_key_offset = BLOCK_TABLE_HEADER_BYTES + 18;
+    encoded[first_key_offset..first_key_offset + 8].copy_from_slice(&11u64.to_le_bytes());
     let content_len = encoded.len() - BLOCK_TABLE_DIGEST_BYTES;
     let mut hasher = IntegrityHasher::new();
     hasher.update(&encoded[..content_len]);
@@ -165,6 +216,30 @@ fn rejects_overlapping_and_unordered_entries() {
         1,
     )])
     .is_err());
+}
+
+#[test]
+fn rejects_key_bounds_outside_the_bucket_or_overlapping_parts() {
+    let mut outside_bucket = entry(CheckpointBlockKind::CanonicalNodes, 10, 20, 0, 1);
+    outside_bucket.first_key = 9;
+    assert!(CheckpointBlockTable::new(vec![outside_bucket]).is_err());
+
+    let mut inverted = entry(CheckpointBlockKind::CanonicalNodes, 10, 20, 0, 1);
+    inverted.first_key = 18;
+    inverted.last_key = 12;
+    assert!(CheckpointBlockTable::new(vec![inverted]).is_err());
+
+    assert!(CheckpointBlockTable::new(vec![
+        entry_with_keys(CheckpointBlockKind::CanonicalNodes, 0, 10, 0, 5, 0, 1),
+        entry_with_keys(CheckpointBlockKind::CanonicalNodes, 0, 10, 5, 9, 1, 2),
+    ])
+    .is_err());
+
+    assert!(CheckpointBlockTable::new(vec![
+        entry_with_keys(CheckpointBlockKind::CanonicalNodes, 0, 10, 0, 5, 0, 1),
+        entry_with_keys(CheckpointBlockKind::CanonicalNodes, 0, 10, 6, 9, 1, 2),
+    ])
+    .is_ok());
 }
 
 #[test]
@@ -240,4 +315,56 @@ fn rejects_corrupt_table_headers_and_digests() {
 
     assert!(decode(&encoded[..encoded.len() - 1]).is_err());
     assert!(decode(&[encoded.as_slice(), b"x"].concat()).is_err());
+}
+
+fn test_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("hawdb-block-table-{label}-{nanos}"))
+}
+
+fn cleanup(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn reopened_store_inventories_and_reclaims_v2_tables() {
+    let root = test_root("reclamation");
+    let table = CheckpointBlockTable::new(vec![entry(
+        CheckpointBlockKind::CanonicalNodes,
+        0,
+        10,
+        0,
+        1,
+    )])
+    .unwrap();
+    let reference = table.object_reference().unwrap();
+    let encoded = encode(&table).unwrap();
+    {
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        store.publish(reference, &encoded).unwrap();
+    }
+
+    let mut reopened = ImmutableObjectStore::open(&root).unwrap();
+    reopened.verify_stored(reference).unwrap();
+    let inventory = reopened.inventory(16, 1024 * 1024).unwrap();
+    assert_eq!(inventory.objects, vec![reference]);
+
+    let report = reopened
+        .reclaim_unreachable(&inventory.objects, &[reference])
+        .unwrap();
+    assert_eq!(report.retained_objects, 1);
+    assert_eq!(report.reclaimed_objects, 0);
+    reopened.verify_stored(reference).unwrap();
+
+    let report = reopened
+        .reclaim_unreachable(&inventory.objects, &[])
+        .unwrap();
+    assert_eq!(report.retained_objects, 0);
+    assert_eq!(report.reclaimed_objects, 1);
+    assert!(reopened.verify_stored(reference).is_err());
+
+    cleanup(&root);
 }

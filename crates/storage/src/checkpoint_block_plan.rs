@@ -373,6 +373,8 @@ struct PendingBlock {
     part: u32,
     payload: Vec<u8>,
     record_count: u32,
+    first_key: Option<u64>,
+    last_key: u64,
 }
 
 impl PendingBlock {
@@ -383,6 +385,8 @@ impl PendingBlock {
             part,
             payload: Vec::new(),
             record_count: 0,
+            first_key: None,
+            last_key: 0,
         }
     }
 
@@ -399,6 +403,8 @@ impl PendingBlock {
                 .ok_or(CheckpointBlockPlanError::Corrupt(
                     "checkpoint block record count overflow",
                 ))?;
+        self.first_key.get_or_insert(record.key());
+        self.last_key = record.key();
         checkpoint_block_payload::write_record(&mut self.payload, record)?;
         Ok(())
     }
@@ -421,6 +427,8 @@ impl PendingBlock {
             kind,
             bucket_start: self.bucket_start,
             bucket_end: self.bucket_end,
+            first_key: self.first_key.expect("finished part contains a record"),
+            last_key: self.last_key,
             part: self.part,
             record_count: self.record_count,
             block: ObjectReference::for_bytes(
