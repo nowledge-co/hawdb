@@ -433,3 +433,57 @@ fn wal_deferral_threshold_bounds_admission_and_retryability() {
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+fn open_out_of_core(path: &std::path::Path, limit: Option<u64>) -> Database {
+    Database::open_with_config(
+        path,
+        DatabaseConfig {
+            storage_residency_mode: StorageResidencyMode::OutOfCore,
+            max_out_of_core_delta_bytes: limit,
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+/// A WAL whose recovered delta exceeds a smaller limit is refused at open,
+/// typed and not retryable (reopening replays the same WAL); reopening with
+/// a large enough limit recovers every acknowledged commit (#2093).
+#[test]
+fn a_replay_refusal_at_open_is_not_retryable_and_a_larger_limit_recovers() {
+    let path = unique_test_dir("ooc_delta_replay_refusal");
+    {
+        let mut db = open_out_of_core(&path, None);
+        db.query("CREATE (:Memory {id: 0})").unwrap();
+        db.checkpoint().unwrap();
+        // Small commits: each fits a small limit on its own, together not.
+        for id in 1..=10 {
+            db.query(&format!("CREATE (:Memory {{id: {id}}})")).unwrap();
+        }
+    }
+    let limit = 200;
+    for _ in 0..2 {
+        let error = open_out_of_core(&path, Some(limit))
+            .commit_epoch()
+            .unwrap_err();
+        let refused = delta_limit(&error);
+        assert_eq!(refused.cause, OutOfCoreDeltaLimitCause::OverLimit);
+        assert_eq!(refused.limit_bytes, limit);
+        assert!(refused.projected_bytes > limit, "{refused:?}");
+        // Each commit alone would fit, yet a replay refusal is not retryable.
+        assert!(refused.mutation_bytes < storage_pressure_defer_bytes(limit));
+        assert!(!refused.fits_after_checkpoint);
+        assert!(!error.is_retryable());
+        assert!(error
+            .to_string()
+            .starts_with("storage error: out-of-core mutation delta admission rejected"));
+    }
+    let mut db = open_out_of_core(&path, Some(1024 * 1024));
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(
+        db.query("MATCH (m:Memory) RETURN m").unwrap().rows.len(),
+        11
+    );
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

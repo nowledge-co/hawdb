@@ -1230,7 +1230,10 @@ It is the typed `HawDBError::OutOfCoreDeltaLimitExceeded` (code
 `out_of_core_delta_limit_exceeded`, #2093). It is retryable exactly when the
 same batch is admitted once a checkpoint has emptied the delta: on a live
 commit its estimate alone must stay below the storage-pressure deferral
-threshold (90% of the limit, rounded up), on replay within the limit.
+threshold (90% of the limit, rounded up). A replay refusal, at open or inside
+a checkpoint, is never retryable: the WAL's recovered delta exceeds
+`max_out_of_core_delta_bytes`, so reopen with a larger limit instead of
+retrying.
 `StorageResidencyReport` exposes canonical bytes and row counts, delta rows and
 estimated bytes, the configured delta limit, statistics freshness, and cache
 resident, pinned, hit, miss, eviction, admission-rejection, and digest-mismatch

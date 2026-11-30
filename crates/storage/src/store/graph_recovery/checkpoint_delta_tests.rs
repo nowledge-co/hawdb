@@ -63,6 +63,8 @@ fn assert_rejected_estimate_is_cooperative(operation: WalOp, minimum_visits: usi
         ),
         "{expected_error:?}"
     );
+    // A replay refusal is never retryable: the remedy is a larger limit.
+    assert!(!expected_error.is_retryable());
 
     let governor = RuntimeGovernor::detect(
         RuntimeGovernorConfig {
@@ -90,6 +92,7 @@ fn assert_rejected_estimate_is_cooperative(operation: WalOp, minimum_visits: usi
     // The cooperative checkpoint estimate refuses with the same typed error
     // and text as the ordinary replay (#2093).
     assert_eq!(error, expected_error);
+    assert!(!error.is_retryable());
     assert_eq!(error.to_string(), expected);
     assert!(!store.storage_handle_poisoned());
     assert_eq!(store.commit_epoch(), epoch);

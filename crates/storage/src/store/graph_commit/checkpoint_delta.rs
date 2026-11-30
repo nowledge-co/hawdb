@@ -49,8 +49,9 @@ impl GraphStore {
                     current,
                     additional,
                     limit,
-                    // Replay applies only the limit itself.
-                    additional <= limit,
+                    // The refused operation is the checkpoint itself, so a
+                    // replay refusal is never retryable (#2093).
+                    false,
                 ),
             ));
         }

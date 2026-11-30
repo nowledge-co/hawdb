@@ -2868,14 +2868,12 @@ impl GraphStore {
             &mut touched_relationships,
         )?;
         let projected = current.saturating_add(additional);
-        // Once a checkpoint empties the delta, the same mutation projects to
-        // `additional`: a live commit is admitted below the deferral
-        // threshold, replay up to the limit (#2093).
-        let fits_after_checkpoint = if apply_live_backpressure {
-            additional < hawdb_storage::pressure::storage_pressure_defer_bytes(limit)
-        } else {
-            additional <= limit
-        };
+        // Once a checkpoint empties the delta, the same live mutation projects
+        // to `additional` and is admitted below the deferral threshold. A
+        // replay refusal (at open) is never retryable: the host cannot
+        // checkpoint first, and reopening replays the same WAL (#2093).
+        let fits_after_checkpoint = apply_live_backpressure
+            && additional < hawdb_storage::pressure::storage_pressure_defer_bytes(limit);
         if projected > limit {
             return Err(HawDBError::out_of_core_delta_limit_exceeded(
                 OutOfCoreDeltaLimitError::new(

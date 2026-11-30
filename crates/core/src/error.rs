@@ -316,11 +316,15 @@ pub enum HawDBError {
     /// same mutation is admitted once a checkpoint has emptied the delta: on
     /// a live commit its estimate must stay below the storage-pressure
     /// deferral threshold (90% of the limit; a mutation between that
-    /// threshold and the limit is deferred even on an empty delta), on WAL
-    /// replay within the limit. Then checkpoint the database (which folds the
-    /// delta into the canonical base) and retry the same mutation. Otherwise
-    /// split the batch or raise `max_out_of_core_delta_bytes`. HawDB never
-    /// marks the store poisoned for this refusal.
+    /// threshold and the limit is deferred even on an empty delta). Then
+    /// checkpoint the database (which folds the delta into the canonical
+    /// base) and retry the same mutation. Otherwise split the batch or raise
+    /// `max_out_of_core_delta_bytes`. A WAL replay refusal, at open or inside
+    /// a checkpoint, is never retryable: the WAL's recovered delta exceeds
+    /// `max_out_of_core_delta_bytes`, and the remedy is to reopen with a
+    /// larger limit (retrying replays the same WAL, and inside a checkpoint
+    /// the refused operation is the checkpoint itself). HawDB never marks the
+    /// store poisoned for this refusal.
     ///
     /// Hosts can checkpoint before reaching the limit:
     /// `live_overlay_report()` (`graph_delta_bytes`, `max_graph_delta_bytes`)

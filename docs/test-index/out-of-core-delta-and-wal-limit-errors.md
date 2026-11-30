@@ -15,7 +15,8 @@ because the WAL reached `max_wal_bytes` is `HawDBError::WalLimitExceeded`
 they replaced, never poison the handle, and are retryable exactly when the
 engine computed that the same write is admitted after a checkpoint
 (`fits_after_checkpoint`: below the storage-pressure deferral threshold on an
-empty delta or fresh WAL; replay: within the delta limit).
+empty delta or fresh WAL; never for a WAL replay refusal at open or inside a
+checkpoint, whose remedy is reopening with a larger limit).
 `StoragePressureSnapshot` reports those thresholds as `delta_defer_bytes` and
 `wal_defer_bytes`; the unit test proves the byte threshold is exactly where
 evaluation stops admitting, and API tests land writes exactly at and one byte

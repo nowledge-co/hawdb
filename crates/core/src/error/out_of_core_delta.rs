@@ -53,8 +53,10 @@ pub struct OutOfCoreDeltaLimitError {
     /// the delta, computed by the storage engine from the threshold that
     /// applies to it. On a live commit that is the storage-pressure deferral
     /// threshold (90% of `limit_bytes`): `mutation_bytes` must stay below it.
-    /// WAL replay applies only the limit itself: `mutation_bytes <=
-    /// limit_bytes`.
+    /// Always `false` for a WAL replay refusal (at open or inside a
+    /// checkpoint): the WAL's recovered delta exceeds the limit, and the
+    /// remedy is to reopen with a larger `max_out_of_core_delta_bytes`, not
+    /// to retry.
     pub fits_after_checkpoint: bool,
 }
 
