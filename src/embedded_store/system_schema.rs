@@ -52,7 +52,12 @@ impl EmbeddedStoreHandle {
     ///    queues, so other readers and writers proceed and background
     ///    checkpoints keep running. The default context refuses at once
     ///    rather than waiting; set
-    ///    [`RuntimeTaskContext::with_admission_wait`] to queue.
+    ///    [`RuntimeTaskContext::with_admission_wait`] to queue. This differs
+    ///    on purpose from [`Self::checkpoint_context`], whose default context
+    ///    waits up to `DEFAULT_MAINTENANCE_ADMISSION_WAIT`
+    ///    (5 s): hosts call this from their open or upgrade flow and decide
+    ///    themselves whether and how long to wait, so pass an explicit wait
+    ///    and treat a retryable refusal as "try again later".
     /// 2. The exclusive database write access is then taken, bounded by the
     ///    database lock timeout ([`crate::DEFAULT_PESSIMISTIC_LOCK_TIMEOUT`]).
     ///    Writers on the handle, and readers that need the store guard, may
@@ -188,6 +193,15 @@ impl EmbeddedStoreHandle {
     /// checkpoint can run under it. This is more than
     /// [`Self::explicit_checkpoint_capacity_required_bytes`] by the
     /// migration share.
+    ///
+    /// The migration share is a fixed reservation, not unused headroom: the
+    /// migration statements run with the default task context, so their
+    /// operators (an index built over existing rows, for example) are bounded
+    /// per operator by `blocking_operator_bytes` but are not charged to the
+    /// governor incrementally. This reservation is the only governor
+    /// accounting for that memory. (The checkpoint's own memory, by contrast,
+    /// is charged incrementally, which is why an explicit checkpoint needs
+    /// only the floor.)
     ///
     /// It has the same meaning as the explicit checkpoint requirement: the
     /// minimum governor memory capacity at which the apply can succeed.
