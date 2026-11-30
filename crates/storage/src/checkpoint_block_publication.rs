@@ -187,6 +187,51 @@ impl PublishedCheckpointBlockGeneration {
     }
 }
 
+/// Metadata-only generation closure. Data blocks are listed but not read;
+/// reclamation and backup use this to retain reachability without scanning
+/// block payloads.
+#[derive(Debug)]
+pub struct CheckpointBlockGenerationReferences {
+    generation: u64,
+    table: ObjectReference,
+    descriptors: Vec<CheckpointBlockDescriptorReference>,
+    manifest: ObjectReference,
+    blocks: Vec<ObjectReference>,
+    descriptor_pages: Vec<ObjectReference>,
+    block_count: u64,
+    table_data: CheckpointBlockTable,
+}
+
+impl CheckpointBlockGenerationReferences {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+
+    pub fn descriptors(&self) -> &[CheckpointBlockDescriptorReference] {
+        &self.descriptors
+    }
+
+    pub fn manifest(&self) -> ObjectReference {
+        self.manifest
+    }
+
+    pub fn blocks(&self) -> &[ObjectReference] {
+        &self.blocks
+    }
+
+    pub fn descriptor_pages(&self) -> &[ObjectReference] {
+        &self.descriptor_pages
+    }
+
+    pub fn block_count(&self) -> u64 {
+        self.block_count
+    }
+}
+
 /// A fully enumerated and verified generation closure. Descriptor pages are
 /// the extra objects that backup, scrub and reclamation must retain.
 #[derive(Debug)]
@@ -443,15 +488,14 @@ pub fn publish_checkpoint_block_generation(
     })
 }
 
-/// Reads and verifies a complete generation closure: manifest, table, every
-/// referenced data block, descriptor roots and every directory/leaf page.
-/// The returned block and page lists are the reclamation and backup closure
-/// for the selected generation. Generations that name a spill namespace are
-/// refused until the artifact and its complete closure can be verified.
-pub fn verify_checkpoint_block_generation(
+/// Enumerates a generation closure without reading data blocks. Manifest,
+/// table identity, descriptor roots and every descriptor page are verified;
+/// the returned block references are the reachability set for reclamation and
+/// backup.
+pub fn checkpoint_block_generation_references(
     store: &ImmutableObjectStore,
     manifest_reference: ObjectReference,
-) -> Result<VerifiedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+) -> Result<CheckpointBlockGenerationReferences, CheckpointBlockPublicationError> {
     let minimum_manifest_bytes = (BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64;
     if manifest_reference.kind != ObjectKind::CheckpointBlockManifest
         || manifest_reference.format_version != BLOCK_MANIFEST_FORMAT_VERSION
@@ -472,7 +516,6 @@ pub fn verify_checkpoint_block_generation(
     }
     let mut blocks = std::collections::BTreeSet::new();
     for entry in table.entries() {
-        authenticate_entry(store, entry)?;
         blocks.insert(entry.block);
     }
     let mut descriptor_pages = Vec::new();
@@ -496,14 +539,39 @@ pub fn verify_checkpoint_block_generation(
             "checkpoint block generation descriptors do not cover the complete table",
         ));
     }
-    Ok(VerifiedCheckpointBlockGeneration {
+    Ok(CheckpointBlockGenerationReferences {
         generation: manifest.generation(),
         table: manifest.table(),
         descriptors: manifest.descriptors().to_vec(),
         manifest: manifest_reference,
-        descriptor_pages,
         blocks: blocks.into_iter().collect(),
+        descriptor_pages,
         block_count,
+        table_data: table,
+    })
+}
+
+/// Reads and verifies a complete generation closure: manifest, table, every
+/// referenced data block, descriptor roots and every directory/leaf page.
+/// The returned block and page lists are the reclamation and backup closure
+/// for the selected generation. Generations that name a spill namespace are
+/// refused until the artifact and its complete closure can be verified.
+pub fn verify_checkpoint_block_generation(
+    store: &ImmutableObjectStore,
+    manifest_reference: ObjectReference,
+) -> Result<VerifiedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+    let references = checkpoint_block_generation_references(store, manifest_reference)?;
+    for entry in references.table_data.entries() {
+        authenticate_entry(store, entry)?;
+    }
+    Ok(VerifiedCheckpointBlockGeneration {
+        generation: references.generation,
+        table: references.table,
+        descriptors: references.descriptors,
+        manifest: references.manifest,
+        descriptor_pages: references.descriptor_pages,
+        blocks: references.blocks,
+        block_count: references.block_count,
     })
 }
 

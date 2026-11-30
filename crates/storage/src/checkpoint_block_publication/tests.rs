@@ -809,3 +809,36 @@ fn refuses_a_generation_with_an_unverified_spill_closure() {
     ));
     cleanup(&root);
 }
+
+#[test]
+fn enumerates_metadata_closure_without_reading_data_blocks() {
+    let root = test_root("generation-references");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert_eq!(references.generation(), 7);
+    assert_eq!(references.manifest(), published.manifest());
+    assert_eq!(references.table(), published.table());
+    assert_eq!(references.descriptors(), published.descriptors());
+    assert_eq!(references.block_count(), 2);
+    assert_eq!(references.blocks().len(), 2);
+    assert!(!references.descriptor_pages().is_empty());
+
+    std::fs::remove_file(store.object_path(references.blocks()[0])).unwrap();
+    // Reachability enumeration stays metadata-only; full verification fails.
+    checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert!(verify_checkpoint_block_generation(&store, published.manifest()).is_err());
+
+    cleanup(&root);
+}
+
+#[test]
+fn reference_enumeration_rejects_missing_descriptor_pages() {
+    let root = test_root("generation-references-page");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    std::fs::remove_file(store.object_path(references.descriptor_pages()[0])).unwrap();
+    assert!(checkpoint_block_generation_references(&store, published.manifest()).is_err());
+    cleanup(&root);
+}
