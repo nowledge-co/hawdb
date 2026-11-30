@@ -1084,19 +1084,41 @@ impl CheckpointRetries {
 /// What a refused explicit checkpoint must leave behind: the same published
 /// checkpoint, no lost commits (still pending for the next checkpoint), an
 /// unpoisoned handle and no half-written checkpoint candidate (#2070).
+///
+/// The automatic checkpoint owner keeps running beside the soak, so it may
+/// publish checkpoints (or be preparing one) between the refusal and this
+/// check. The published checkpoint epoch counts publications, so it must
+/// advance by exactly the number of checkpoints the owner completed in that
+/// window: any extra publication came from the refused explicit checkpoint.
+/// While the owner is preparing, the check waits (bounded) until it stops,
+/// then checks the epoch rule and the staged candidates: none may remain,
+/// except the one candidate a prepared owner keeps staged while it waits for
+/// the frontend to adopt it (a refused explicit checkpoint and that owner
+/// candidate would claim the same generation, so they cannot both exist).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CheckpointState {
     commit_epoch: u64,
     checkpoint_epoch: Option<u64>,
+    automatic_completed: u64,
+    automatic_preparing: bool,
+    automatic_handoff: bool,
 }
 
 fn checkpoint_state(database: &hawdb::Database) -> Result<CheckpointState, MixedSoakError> {
+    let automatic = database.automatic_checkpoint_report().map_err(error)?;
     Ok(CheckpointState {
         commit_epoch: database.commit_epoch().map_err(error)?,
         checkpoint_epoch: database
             .storage_reclamation_watermark()
             .map_err(error)?
             .checkpoint_epoch,
+        automatic_completed: automatic
+            .as_ref()
+            .map_or(0, |report| report.completed_checkpoints),
+        automatic_preparing: automatic.as_ref().is_some_and(|report| report.preparing),
+        automatic_handoff: automatic
+            .as_ref()
+            .is_some_and(|report| report.waiting_for_handoff),
     })
 }
 
@@ -1105,12 +1127,22 @@ fn verify_clean_after_refusal(
     before: CheckpointState,
     root: &std::path::Path,
 ) -> Result<(), MixedSoakError> {
-    let after = checkpoint_state(database)?;
-    if after.checkpoint_epoch != before.checkpoint_epoch {
-        return Err(MixedSoakError::new(format!(
-            "a refused checkpoint changed the published checkpoint: {before:?} -> {after:?}"
-        )));
+    let mut after = checkpoint_state(database)?;
+    // The owner's own candidate is staged while it prepares: wait for it to
+    // finish (bounded), then check for a leftover candidate.
+    let deadline = Instant::now() + MIXED_SOAK_OWNER_SETTLE_TIMEOUT;
+    while after.automatic_preparing {
+        if Instant::now() >= deadline {
+            return Err(MixedSoakError::new(format!(
+                "the automatic checkpoint owner was still preparing {:?} after a refused \
+                 explicit checkpoint; cannot check for a leftover candidate",
+                MIXED_SOAK_OWNER_SETTLE_TIMEOUT
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        after = checkpoint_state(database)?;
     }
+    refused_checkpoint_published_nothing(before, after)?;
     if after.commit_epoch < before.commit_epoch {
         return Err(MixedSoakError::new(format!(
             "a refused checkpoint lost committed work: {before:?} -> {after:?}"
@@ -1121,20 +1153,48 @@ fn verify_clean_after_refusal(
             "a refused checkpoint poisoned the handle",
         ));
     }
-    if let Some(orphan) = checkpoint_candidate_artifact(root)? {
+    let staged = checkpoint_candidate_artifacts(root)?;
+    let owner_staged = usize::from(after.automatic_handoff);
+    if staged.len() > owner_staged {
         return Err(MixedSoakError::new(format!(
-            "a refused checkpoint left a candidate artifact: {}",
-            orphan.display()
+            "a refused checkpoint left a candidate artifact: {staged:?} \
+             (the automatic owner accounts for {owner_staged})"
         )));
     }
     Ok(())
 }
 
-/// A checkpoint staging directory (`.checkpoint.<generation>.prepare`)
-/// anywhere under `root`.
-fn checkpoint_candidate_artifact(
-    root: &std::path::Path,
-) -> Result<Option<PathBuf>, MixedSoakError> {
+/// The published checkpoint epoch counts publications: across a refused
+/// explicit checkpoint it must advance by exactly the number of checkpoints
+/// the automatic owner completed meanwhile.
+fn refused_checkpoint_published_nothing(
+    before: CheckpointState,
+    after: CheckpointState,
+) -> Result<(), MixedSoakError> {
+    let published = after
+        .checkpoint_epoch
+        .unwrap_or(0)
+        .checked_sub(before.checkpoint_epoch.unwrap_or(0));
+    let automatic = after
+        .automatic_completed
+        .saturating_sub(before.automatic_completed);
+    if published != Some(automatic) {
+        return Err(MixedSoakError::new(format!(
+            "a refused checkpoint changed the published checkpoint: {before:?} -> {after:?} \
+             ({automatic} automatic checkpoints completed meanwhile)"
+        )));
+    }
+    Ok(())
+}
+
+/// How long a refusal check waits for the automatic owner to stop preparing
+/// before it checks for a leftover checkpoint candidate.
+const MIXED_SOAK_OWNER_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Every checkpoint staging directory (`.checkpoint.<generation>.prepare`)
+/// under `root`.
+fn checkpoint_candidate_artifacts(root: &std::path::Path) -> Result<Vec<PathBuf>, MixedSoakError> {
+    let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let entries = match std::fs::read_dir(&directory) {
@@ -1147,14 +1207,14 @@ fn checkpoint_candidate_artifact(
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(".checkpoint.") && name.ends_with(".prepare") {
-                return Ok(Some(entry.path()));
-            }
-            if entry.file_type().map_err(error)?.is_dir() {
+                found.push(entry.path());
+            } else if entry.file_type().map_err(error)?.is_dir() {
                 pending.push(entry.path());
             }
         }
     }
-    Ok(None)
+    found.sort();
+    Ok(found)
 }
 
 /// The backoff before retry `retries` of a refused explicit checkpoint, or
@@ -1227,6 +1287,29 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn refused_checkpoint_publication_rule_allows_only_automatic_publications() {
+        let state = |checkpoint_epoch, automatic_completed| CheckpointState {
+            commit_epoch: 10,
+            checkpoint_epoch: Some(checkpoint_epoch),
+            automatic_completed,
+            automatic_preparing: false,
+            automatic_handoff: false,
+        };
+        // Nothing published, or exactly the owner's publications: clean.
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 7)).is_ok());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(4, 8)).is_ok());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(5, 9)).is_ok());
+        // One publication more than the owner completed: the refused
+        // explicit checkpoint published.
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(4, 7)).is_err());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(5, 8)).is_err());
+        // The owner completed one but nothing was published, or the epoch
+        // went backwards.
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 8)).is_err());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(2, 7)).is_err());
+    }
 
     #[test]
     fn latency_percentiles_use_nearest_rank() {
