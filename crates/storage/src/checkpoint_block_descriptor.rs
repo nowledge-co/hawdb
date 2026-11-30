@@ -261,6 +261,24 @@ pub fn publish(
     })
 }
 
+/// Enumerated and verified pages of one descriptor tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointBlockDescriptorClosure {
+    pages: Vec<ObjectReference>,
+    block_count: u64,
+}
+
+impl CheckpointBlockDescriptorClosure {
+    /// Directory and leaf page references, excluding the root.
+    pub fn pages(&self) -> &[ObjectReference] {
+        &self.pages
+    }
+
+    pub fn block_count(&self) -> u64 {
+        self.block_count
+    }
+}
+
 /// A validated descriptor root binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointBlockDescriptorBinding {
@@ -303,6 +321,91 @@ pub fn validate_binding(
         kind,
         table: root.table,
     })
+}
+
+/// Reads and verifies every directory and leaf page in a descriptor tree.
+/// The root, table identity and each parent/child range are checked; missing
+/// or corrupt pages fail closed. The returned page list is the descriptor's
+/// reclamation and backup closure.
+pub fn verify_closure(
+    store: &ImmutableObjectStore,
+    descriptor: ObjectReference,
+    expected_table: ObjectReference,
+    kind: CheckpointBlockKind,
+) -> Result<CheckpointBlockDescriptorClosure, CheckpointBlockDescriptorError> {
+    let root = read_root(store, descriptor)?;
+    if root.kind != kind {
+        return Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor kind does not match the requested kind",
+        ));
+    }
+    if root.table != expected_table {
+        return Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor table identity does not match the expected table",
+        ));
+    }
+    let mut pages = Vec::new();
+    let mut block_count = 0u64;
+    for directory_entry in &root.directories {
+        let directory_page = decode_directory(&store.read(directory_entry.reference)?)?;
+        if directory_page.kind != kind {
+            return Err(CheckpointBlockDescriptorError::Corrupt(
+                "checkpoint block descriptor directory kind is invalid",
+            ));
+        }
+        let first_leaf =
+            directory_page
+                .leaves
+                .first()
+                .ok_or(CheckpointBlockDescriptorError::Corrupt(
+                    "checkpoint block descriptor directory contains no leaf pages",
+                ))?;
+        let last_leaf = directory_page
+            .leaves
+            .last()
+            .expect("non-empty directory has a last leaf");
+        if first_leaf.first_key != directory_entry.first_key
+            || last_leaf.last_key != directory_entry.last_key
+        {
+            return Err(CheckpointBlockDescriptorError::Corrupt(
+                "checkpoint block descriptor directory range does not match its root entry",
+            ));
+        }
+        for leaf_entry in &directory_page.leaves {
+            let leaf_page = decode_leaf(&store.read(leaf_entry.reference)?)?;
+            if leaf_page.kind != kind {
+                return Err(CheckpointBlockDescriptorError::Corrupt(
+                    "checkpoint block descriptor leaf kind is invalid",
+                ));
+            }
+            let first_block =
+                leaf_page
+                    .blocks
+                    .first()
+                    .ok_or(CheckpointBlockDescriptorError::Corrupt(
+                        "checkpoint block descriptor leaf contains no blocks",
+                    ))?;
+            let last_block = leaf_page
+                .blocks
+                .last()
+                .expect("non-empty leaf has a last block");
+            if first_block.first_key != leaf_entry.first_key
+                || last_block.last_key != leaf_entry.last_key
+            {
+                return Err(CheckpointBlockDescriptorError::Corrupt(
+                    "checkpoint block descriptor leaf range does not match its directory entry",
+                ));
+            }
+            block_count = block_count
+                .checked_add(leaf_page.blocks.len() as u64)
+                .ok_or(CheckpointBlockDescriptorError::Corrupt(
+                    "checkpoint block descriptor block count overflows u64",
+                ))?;
+            pages.push(leaf_entry.reference);
+        }
+        pages.push(directory_entry.reference);
+    }
+    Ok(CheckpointBlockDescriptorClosure { pages, block_count })
 }
 
 /// Finds the block whose key range contains `key` for `kind` in the

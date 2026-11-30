@@ -674,3 +674,138 @@ fn refuses_a_generation_with_unverified_spill_namespaces() {
 
     cleanup(&root);
 }
+
+fn publish_test_generation(store: &mut ImmutableObjectStore) -> PublishedCheckpointBlockGeneration {
+    let mut entries = CheckpointBlockEntries::new();
+    publish_checkpoint_block_plan(
+        store,
+        planner(
+            CheckpointBlockKind::CanonicalNodes,
+            records(&[(0, b"a"), (1, b"bb"), (2, b"ccc")]),
+            config(4),
+        ),
+        &mut entries,
+    )
+    .unwrap();
+    publish_checkpoint_block_plan(
+        store,
+        planner(
+            CheckpointBlockKind::CanonicalRelationships,
+            records(&[(10, b"x"), (11, b"y")]),
+            config(4),
+        ),
+        &mut entries,
+    )
+    .unwrap();
+    publish_checkpoint_block_generation(store, 7, 9, entries).unwrap()
+}
+
+#[test]
+fn verifies_a_complete_generation_closure() {
+    let root = test_root("generation-closure");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let verified = verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+    assert_eq!(verified.generation(), 7);
+    assert_eq!(verified.manifest(), published.manifest());
+    assert_eq!(verified.table(), published.table());
+    assert_eq!(verified.descriptors(), published.descriptors());
+    assert_eq!(verified.block_count(), 2);
+    assert_eq!(verified.blocks().len(), 2);
+    assert!(!verified.descriptor_pages().is_empty());
+    for page in verified.descriptor_pages() {
+        store.verify_stored(*page).unwrap();
+    }
+    for block in verified.blocks() {
+        store.verify_stored(*block).unwrap();
+    }
+    drop(store);
+
+    let reopened = ImmutableObjectStore::open(&root).unwrap();
+    verify_checkpoint_block_generation(&reopened, published.manifest()).unwrap();
+
+    cleanup(&root);
+}
+
+#[test]
+fn rejects_missing_or_corrupt_generation_objects() {
+    for target in ["page", "block", "table", "manifest"] {
+        let root = test_root(&format!("generation-{target}"));
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        let published = publish_test_generation(&mut store);
+        let verified = verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+        let reference = match target {
+            "page" => verified.descriptor_pages()[0],
+            "block" => verified.blocks()[0],
+            "table" => published.table(),
+            "manifest" => published.manifest(),
+            _ => unreachable!(),
+        };
+        std::fs::remove_file(store.object_path(reference)).unwrap();
+        assert!(
+            verify_checkpoint_block_generation(&store, published.manifest()).is_err(),
+            "{target} removal must fail closure verification"
+        );
+        cleanup(&root);
+    }
+}
+
+#[test]
+fn rejects_a_corrupt_data_block() {
+    let root = test_root("corrupt-block");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let verified = verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+    let block = verified.blocks()[0];
+    std::fs::write(store.object_path(block), b"corrupt block").unwrap();
+    assert!(verify_checkpoint_block_generation(&store, published.manifest()).is_err());
+    cleanup(&root);
+}
+
+#[test]
+fn refuses_a_generation_with_an_unverified_spill_closure() {
+    let root = test_root("spill-closure-verify");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut entries = CheckpointBlockEntries::new();
+    let mut spill_config = config(4);
+    spill_config.spill_namespace = Some(Sha256Digest::from_bytes([9; SHA256_BYTES]));
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(
+            CheckpointBlockKind::CanonicalRelationships,
+            records(&[(10, b"x"), (11, b"y")]),
+            spill_config,
+        ),
+        &mut entries,
+    )
+    .unwrap();
+    let published_table = publish_checkpoint_block_table(&mut store, entries).unwrap();
+    let table = published_table.table();
+    let kinds: std::collections::BTreeSet<_> =
+        table.entries().iter().map(|entry| entry.kind).collect();
+    let mut descriptors = Vec::new();
+    for kind in kinds {
+        let built = checkpoint_block_descriptor::build(kind, table).unwrap();
+        let published = checkpoint_block_descriptor::publish(&mut store, built).unwrap();
+        descriptors.push(CheckpointBlockDescriptorReference::new(
+            kind,
+            published.root(),
+        ));
+    }
+    let manifest =
+        CheckpointBlockManifest::from_table_and_descriptors(&store, 1, 1, table, descriptors)
+            .unwrap();
+    let encoded = checkpoint_block_manifest::encode(&manifest).unwrap();
+    let reference = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlockManifest,
+        BLOCK_MANIFEST_FORMAT_VERSION,
+        &encoded,
+    );
+    store.publish(reference, &encoded).unwrap();
+
+    assert!(matches!(
+        verify_checkpoint_block_generation(&store, reference),
+        Err(CheckpointBlockPublicationError::SpillClosureUnavailable)
+    ));
+    cleanup(&root);
+}
