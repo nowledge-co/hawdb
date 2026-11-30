@@ -26,6 +26,21 @@ pub struct RuntimeRetainedMemory {
 }
 
 impl RuntimeRetainedMemory {
+    /// Retained memory already counted in `governor`'s admitted bytes (and,
+    /// with a process policy, backed by `process_memory`), for an owner that
+    /// takes over part of an admitted permit's memory.
+    pub(super) fn from_admitted(
+        governor: Arc<RuntimeGovernorInner>,
+        bytes: u64,
+        process_memory: Option<ProcessMemoryReservation>,
+    ) -> Self {
+        Self {
+            governor,
+            bytes,
+            process_memory,
+        }
+    }
+
     pub const fn bytes(&self) -> u64 {
         self.bytes
     }

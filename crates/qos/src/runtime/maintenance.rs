@@ -108,16 +108,9 @@ impl RuntimeGovernor {
         io_slots: usize,
         parent: RuntimeTaskContext,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionError> {
-        let capacity = self.snapshot().limits.memory_capacity_bytes;
-        let total = owner_memory_bytes.saturating_add(floor_bytes);
-        if total > capacity {
+        if let Some(refusal) = self.maintenance_floor_refusal(owner_memory_bytes, floor_bytes) {
             // Never queue or start a round that can never fit.
-            return Err(RuntimeAdmissionError {
-                code: RuntimeAdmissionCode::MemorySaturated,
-                requested: total,
-                available: capacity,
-                retryable: false,
-            });
+            return Err(refusal);
         }
         let work = self.try_admit_incremental_maintenance(
             owner_memory_bytes,
@@ -137,6 +130,25 @@ impl RuntimeGovernor {
         Ok(work)
     }
 
+    /// The non-retryable refusal of a maintenance owner whose fixed charge
+    /// plus up-front floor exceed the governor's memory capacity: such an
+    /// owner can never be admitted, so it is refused before it queues or
+    /// starts any work (#2081, #2070). `None` when they fit the capacity.
+    pub fn maintenance_floor_refusal(
+        &self,
+        owner_memory_bytes: u64,
+        floor_bytes: u64,
+    ) -> Option<RuntimeAdmissionError> {
+        let capacity = self.snapshot().limits.memory_capacity_bytes;
+        let total = owner_memory_bytes.saturating_add(floor_bytes);
+        (total > capacity).then_some(RuntimeAdmissionError {
+            code: RuntimeAdmissionCode::MemorySaturated,
+            requested: total,
+            available: capacity,
+            retryable: false,
+        })
+    }
+
     /// Admits caller-requested (explicit) maintenance with a memory
     /// controller at `priority`, like [`Self::try_admit_incremental_maintenance`]
     /// but under the caller's admission wait (#2070).
@@ -149,8 +161,6 @@ impl RuntimeGovernor {
     /// the admitted priority: Foreground charges are not shed under critical
     /// pressure and, while the owner is the governor's only active task, may
     /// exceed the dynamic budget within capacity and sensed availability.
-    /// `blocking` also takes one of the governor's blocking-task slots, for
-    /// callers whose maintenance permits were blocking before #2070.
     /// Callers must not hold locks a permit holder needs while waiting.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_incremental_maintenance_waiting(
@@ -163,12 +173,56 @@ impl RuntimeGovernor {
         parent: RuntimeTaskContext,
         wait: RuntimeAdmissionWait,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
+        self.admit_incremental_maintenance_with_floor_waiting(
+            priority,
+            owner_memory_bytes,
+            0,
+            working_ceiling_bytes,
+            io_slots,
+            blocking,
+            parent,
+            wait,
+        )
+    }
+
+    /// [`Self::admit_incremental_maintenance_waiting`] that also admits
+    /// `floor_bytes` up front, like
+    /// [`Self::try_admit_incremental_maintenance_with_floor`] (#2081, #2070).
+    ///
+    /// The owner charge and the floor are admitted as one request, so the
+    /// wait queues for both together and nothing is held while queued; once
+    /// admitted, the floor part is handed to the owner's memory controller,
+    /// whose allocations draw on it before charging the governor.
+    /// [`RuntimeMaintenanceWork::release_unused_floor`] returns the unused
+    /// part. When the owner charge plus the floor exceed the memory capacity
+    /// the admission is refused at once, before any wait, with a
+    /// non-retryable `MemorySaturated` refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_incremental_maintenance_with_floor_waiting(
+        &self,
+        priority: RuntimeWorkPriority,
+        owner_memory_bytes: u64,
+        floor_bytes: u64,
+        working_ceiling_bytes: u64,
+        io_slots: usize,
+        blocking: bool,
+        parent: RuntimeTaskContext,
+        wait: RuntimeAdmissionWait,
+    ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
+        if floor_bytes > 0
+            && let Some(error) = self.maintenance_floor_refusal(owner_memory_bytes, floor_bytes)
+        {
+            return Err(RuntimeAdmissionWaitError::Refused {
+                error,
+                waited: None,
+            });
+        }
         let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
             .with_cpu_slots(1)
-            .with_memory_bytes(owner_memory_bytes)
+            .with_memory_bytes(owner_memory_bytes.saturating_add(floor_bytes))
             .with_io_wave_slots(io_slots)
             .with_blocking(blocking);
-        let execution = match wait {
+        let mut execution = match wait {
             RuntimeAdmissionWait::Refuse => {
                 let rank = Self::effective_queue_rank(priority, &parent);
                 let permit = self.try_admit_ranked(request, rank).map_err(|error| {
@@ -185,7 +239,28 @@ impl RuntimeGovernor {
             }
             RuntimeAdmissionWait::Unbounded => self.admit_waiting(request, &parent, None)?,
         };
-        Ok(self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent))
+        // Split the admitted floor off the permit: it stays counted in the
+        // governor's admitted bytes (and the process reservation), now owned
+        // by the controller's floor instead of its fixed owner charge.
+        let floor = (floor_bytes > 0).then(|| {
+            debug_assert!(execution.memory_controller.is_none());
+            execution.request.memory_bytes -= floor_bytes;
+            let process_memory = execution
+                .process_memory_reservation
+                .as_mut()
+                .map(|reservation| reservation.split_off(floor_bytes));
+            RuntimeRetainedMemory::from_admitted(
+                Arc::clone(&execution.governor),
+                floor_bytes,
+                process_memory,
+            )
+        });
+        let request = request.with_memory_bytes(owner_memory_bytes);
+        let work = self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent);
+        if let Some(floor) = floor {
+            work.memory.set_floor(floor);
+        }
+        Ok(work)
     }
 
     fn try_admit_maintenance_memory(

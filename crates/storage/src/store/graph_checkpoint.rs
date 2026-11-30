@@ -573,6 +573,9 @@ impl GraphStore {
                 .as_ref()
                 .map(|_| ColumnarShadowAdmission::pre_admitted(shadow_bytes)),
         )?;
+        if let Some(admission) = &admission {
+            admission.release_unused_floor();
+        }
         Ok(report)
     }
 
@@ -694,6 +697,9 @@ impl GraphStore {
                 )
             })?;
         self.publish_prepared_checkpoint(prepared, oldest_reader_commit_epoch)?;
+        if let Some(admission) = &admission {
+            admission.release_unused_floor();
+        }
         Ok(report)
     }
 
@@ -733,6 +739,8 @@ impl GraphStore {
                     Some(prepared) => self.publish_prepared_checkpoint(prepared, None)?,
                     None => self.reclaim_version_history(),
                 }
+                // Published: the copy below charges incrementally.
+                admission.release_unused_floor();
             }
         }
         self.durable
@@ -818,9 +826,12 @@ impl GraphStore {
     /// Plans and admits an explicit checkpoint on this store (#2070): a scan
     /// of this store estimates the working ceiling (under a small Foreground
     /// planning admission when `planning_admission`, otherwise with no permit
-    /// of its own), then Foreground maintenance with `owner_memory_bytes` up
-    /// front is admitted. Call it on an owned snapshot, holding no lock and
-    /// no automatic checkpoint suspension: both admissions may wait under
+    /// of its own), then Foreground maintenance with `owner_memory_bytes`
+    /// plus the checkpoint working-memory floor up front is admitted. When
+    /// they exceed the governor's memory capacity the call is refused before
+    /// planning with a non-retryable `RuntimeAdmissionRefused`, holding
+    /// nothing. Call it on an owned snapshot, holding no lock and no
+    /// automatic checkpoint suspension: both admissions may wait under
     /// `task`'s policy.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
@@ -833,10 +844,16 @@ impl GraphStore {
         task: &RuntimeTaskContext,
         wait: hawdb_core::RuntimeAdmissionWait,
     ) -> Result<crate::background::ExplicitCheckpointAdmission> {
+        if let Some(refusal) =
+            crate::background::explicit_checkpoint_floor_refusal(governor, owner_memory_bytes)
+        {
+            return Err(refusal);
+        }
         let ceiling = if planning_admission {
             let planning = crate::background::admit_explicit_maintenance(
                 governor,
                 crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+                0,
                 crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
                 false,
                 task,
@@ -848,9 +865,13 @@ impl GraphStore {
         } else {
             self.estimate_explicit_checkpoint_memory(task)?
         };
+        // The floor is admitted with the owner charge (#2081): other work
+        // cannot crowd out the checkpoint's fixed working memory once it
+        // starts.
         let owner = crate::background::admit_explicit_maintenance(
             governor,
             owner_memory_bytes,
+            crate::background::EXPLICIT_CHECKPOINT_FLOOR_BEYOND_OWNER_BYTES,
             ceiling,
             blocking,
             task,

@@ -414,6 +414,16 @@ impl ConcurrentDatabase {
     /// the source is captured once admitted and the admitted ceiling raised
     /// if it grew, without a second admission.
     ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
+    ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
@@ -446,6 +456,16 @@ impl ConcurrentDatabase {
     /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
     /// admission wait, cancellation and deadline, admitted and ordered
     /// exactly like [`Self::checkpoint_context`].
+    ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -517,6 +537,9 @@ impl ConcurrentDatabase {
             _ => None,
         };
         let Some(prepared) = prepared else {
+            if let Some(admission) = admission {
+                admission.release_unused_floor();
+            }
             let mut database = self.inner.commits.lock()?;
             database.record_explicit_maintenance(admission)?;
             let mut runtime = database.runtime.get_mut()?;
@@ -528,6 +551,10 @@ impl ConcurrentDatabase {
         };
         let mut database = self.inner.commits.lock()?;
         let result = database.publish_prepared_checkpoint(prepared);
+        // Published: return the unused part of the up-front floor (#2081).
+        if let Some(admission) = admission {
+            admission.release_unused_floor();
+        }
         database.record_explicit_maintenance(admission)?;
         result
     }

@@ -54,15 +54,20 @@ fn seeded(fixture: &Fixture, rows: usize) -> Database {
     db
 }
 
-/// A pinned 8 GiB host with `available` free and `cpus` CPU slots: capacity
-/// is 2 GiB and the dynamic budget a quarter of `available`.
+/// An 8 GiB host with `available` free and `cpus` CPU slots: capacity is
+/// 2 GiB and the dynamic budget a quarter of `available`.
+fn pinned_resources(cpus: usize, available: u64) -> RuntimeResourceSnapshot {
+    RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(8 * GIB), Some(available), None, None, None),
+    )
+}
+
+/// A governor pinned to [`pinned_resources`].
 fn pinned_governor(cpus: usize, available: u64) -> RuntimeGovernor {
     let governor = RuntimeGovernor::new(
         RuntimeGovernorConfig::shared_host(),
-        RuntimeResourceSnapshot::from_parts(
-            RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
-            RuntimeMemorySnapshot::from_limits(Some(8 * GIB), Some(available), None, None, None),
-        ),
+        pinned_resources(cpus, available),
         IoConcurrencyBudget::new(4, 1),
     );
     governor.pin_resources();
@@ -112,16 +117,48 @@ fn measured_peak(fixture: &Fixture, rows: usize) -> u64 {
     report.last_peak_bytes
 }
 
+/// Properties of an oversized node, each just under the spill threshold so
+/// they stay inline: a record of about 12 MB, larger than one 4 MiB canonical
+/// segment (#2081). Its writer payload and buffer need about 24 MB, more than
+/// the up-front floor covers, so the checkpoint admits the rest partway
+/// through, beyond its floor.
+const OVERSIZED_PROPERTIES: usize = 200;
+const OVERSIZED_VALUE_BYTES: usize = 60_000;
+
+fn add_oversized_node(db: &mut Database) {
+    let properties = (0..OVERSIZED_PROPERTIES)
+        .map(|index| format!("p{index}: $value"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    db.query_with_params(
+        &format!("CREATE (:Oversized {{{properties}}})"),
+        &std::collections::BTreeMap::from([(
+            "value".into(),
+            crate::Value::String("o".repeat(OVERSIZED_VALUE_BYTES)),
+        )]),
+    )
+    .unwrap();
+}
+
+/// Available memory whose dynamic budget is the checkpoint working-memory
+/// floor plus `margin`: explicit work admits the floor up front (#2070).
+fn floor_plus(margin: u64) -> u64 {
+    4 * (CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + margin)
+}
+
 #[test]
 fn checkpoint_below_budget_with_another_permit_is_refused_by_admission() {
     let fixture = Fixture::new();
     let mut db = seeded(&fixture, 64);
-    // 4 MiB free: a 1 MiB dynamic budget, nearly all held by another permit.
-    let governor = pinned_governor(4, 4 * MIB);
-    assert_eq!(governor.snapshot().limits.memory_budget_bytes, MIB);
+    // A dynamic budget of the floor plus 1 MiB (explicit work admits the
+    // floor up front, #2070; this was 1 MiB before), nearly all held by
+    // another permit.
+    let governor = pinned_governor(4, floor_plus(MIB));
+    let budget = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIB;
+    assert_eq!(governor.snapshot().limits.memory_budget_bytes, budget);
     db.set_runtime_governor(governor.clone());
     let held = governor
-        .try_admit(RuntimeWorkRequest::foreground_query(MIB - 16 * KIB, 0).with_blocking(false))
+        .try_admit(RuntimeWorkRequest::foreground_query(budget - 16 * KIB, 0).with_blocking(false))
         .unwrap();
     let before = checkpointed(&db);
 
@@ -131,7 +168,7 @@ fn checkpoint_below_budget_with_another_permit_is_refused_by_admission() {
     assert_eq!(refused.waited, None);
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(checkpointed(&db), before);
-    assert_eq!(governor.snapshot().admitted_memory_bytes, MIB - 16 * KIB);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, budget - 16 * KIB);
     // Settle and backup refuse the same way (no schema checkpoint pending:
     // settle returns before admission).
     assert!(!db
@@ -153,12 +190,19 @@ fn idle_governor_admits_a_checkpoint_above_its_dynamic_budget() {
     let fixture = Fixture::new();
     let rows = 512;
     let peak = measured_peak(&Fixture::new(), rows);
-    // The dynamic budget (a quarter of availability) is below the
-    // checkpoint's peak working memory; capacity and availability are not.
-    let available = peak * 3;
+    // Explicit work admits the working-memory floor up front (#2070), which
+    // covers this checkpoint's peak. The dynamic budget (a quarter of
+    // availability) is below that up-front admission; capacity and
+    // availability are not. (Before the floor this compared the budget with
+    // the peak alone, at an availability of three peaks.)
+    assert!(peak <= CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, "{peak}");
+    let available = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES * 3;
     let governor = pinned_governor(4, available);
     let budget = governor.snapshot().limits.memory_budget_bytes;
-    assert!(budget < peak, "budget {budget} must be below peak {peak}");
+    assert!(
+        budget < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+        "budget {budget} must be below the up-front floor"
+    );
     let mut db = seeded(&fixture, rows);
     db.set_runtime_governor(governor.clone());
     let before = checkpointed(&db);
@@ -171,16 +215,14 @@ fn idle_governor_admits_a_checkpoint_above_its_dynamic_budget() {
 #[test]
 fn mid_checkpoint_charge_refusal_is_a_typed_budget_refusal() {
     let fixture = Fixture::new();
-    let rows = 512;
-    let peak = measured_peak(&Fixture::new(), rows);
-    let available = peak * 3;
-    let governor = pinned_governor(4, available);
-    let budget = governor.snapshot().limits.memory_budget_bytes;
-    assert!(budget < peak, "budget {budget} must be below peak {peak}");
-    let mut db = seeded(&fixture, rows);
+    let mut db = seeded(&fixture, 8);
+    add_oversized_node(&mut db);
+    // The owner charge and the floor fit the budget up front; the oversized
+    // record's memory beyond the floor (admitted partway through) does not.
+    // (Before the floor, 512 small rows at a budget below their peak.)
+    let governor = pinned_governor(4, floor_plus(4 * MIB));
     db.set_runtime_governor(governor.clone());
-    // Another active task: the up-front owner fits the budget, but the
-    // floor no longer lets the checkpoint's own charges exceed it.
+    // Another active task keeps the progress floor off.
     let other = hold_cpu(&governor);
     let before = checkpointed(&db);
     let error = db.checkpoint_context(&refuse()).unwrap_err();
@@ -189,14 +231,16 @@ fn mid_checkpoint_charge_refusal_is_a_typed_budget_refusal() {
     };
     assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
     assert_eq!(error.code(), "resource_budget_exceeded");
-    assert!(
-        !error.is_retryable(),
-        "retrying a budget refusal is host policy"
-    );
+    // The charge fits the governor's capacity; other work holds the memory,
+    // so the governor's decision is retryable (#2091).
+    assert!(budget_error.retryable, "{budget_error:?}");
+    assert!(error.is_retryable());
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(checkpointed(&db), before);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     drop(other);
+    // With the memory it needs, the same checkpoint completes.
+    assert!(governor.update_resources(pinned_resources(4, floor_plus(64 * MIB))));
     db.checkpoint_context(&refuse()).unwrap();
     assert!(checkpointed(&db) > before);
     assert_idle(&governor);
@@ -633,10 +677,11 @@ fn queued_concurrent_checkpoint_lets_writers_commit() {
 #[test]
 fn concurrent_mid_checkpoint_charge_refusal_stays_typed() {
     let fixture = Fixture::new();
-    let rows = 512;
-    let peak = measured_peak(&Fixture::new(), rows);
-    let governor = pinned_governor(4, peak * 3);
-    let mut db = seeded(&fixture, rows);
+    let mut db = seeded(&fixture, 8);
+    add_oversized_node(&mut db);
+    // As `mid_checkpoint_charge_refusal_is_a_typed_budget_refusal`: owner and
+    // floor fit up front, the oversized record's extra memory does not.
+    let governor = pinned_governor(4, floor_plus(4 * MIB));
     db.set_runtime_governor(governor.clone());
     let db = db.into_concurrent();
     let other = hold_cpu(&governor);
@@ -646,16 +691,253 @@ fn concurrent_mid_checkpoint_charge_refusal_stays_typed() {
     };
     assert_eq!(budget_error.memory_class, Some("checkpoint_working_memory"));
     assert_eq!(error.code(), "resource_budget_exceeded");
-    assert!(!error.is_retryable());
+    assert!(error.is_retryable(), "the governor's decision (#2091)");
     // An up-front refusal is the retryable typed admission refusal.
     let hog = governor
-        .try_admit(RuntimeWorkRequest::foreground_query(peak * 3 / 4, 0).with_blocking(false))
+        .try_admit(RuntimeWorkRequest::foreground_query(8 * MIB, 0).with_blocking(false))
         .unwrap();
     let error = db.checkpoint_context(&refuse()).unwrap_err();
     assert_eq!(error.code(), "runtime_admission_refused");
     assert!(error.is_retryable());
     drop(hog);
     drop(other);
+    assert!(governor.update_resources(pinned_resources(4, floor_plus(64 * MIB))));
     db.checkpoint_context(&refuse()).unwrap();
+    assert_idle(&governor);
+}
+
+/// A pinned four-CPU host whose memory capacity and dynamic budget are both
+/// `capacity`.
+fn capacity_governor(capacity: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        tight_resources(capacity),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    assert_eq!(governor.snapshot().limits.memory_budget_bytes, capacity);
+    governor
+}
+
+/// The immediate refusal of explicit work on a governor below the
+/// checkpoint working-memory floor (#2070): typed, not retryable, never
+/// queued.
+fn assert_below_floor_refusal(error: HawDBError, capacity: u64) -> u64 {
+    let refused = refusal(error);
+    assert_eq!(refused.code, "memory_saturated");
+    assert!(!refused.retryable, "{refused:?}");
+    assert_eq!(refused.waited, None);
+    assert_eq!(refused.available, capacity);
+    assert!(
+        refused.requested >= CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+        "{refused:?}"
+    );
+    refused.requested
+}
+
+#[test]
+fn explicit_work_below_the_floor_is_refused_at_once_not_retryable_holding_nothing() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    // Empty-table DDL leaves a schema checkpoint pending (no automatic
+    // owner here), so settle reaches its admission.
+    db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    assert!(db.relational_row_schema_checkpoint_required().unwrap());
+    let capacity = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - MIB;
+    let governor = capacity_governor(capacity);
+    db.set_runtime_governor(governor.clone());
+    let before = checkpointed(&db);
+    let backup = fixture.0.with_extension("backup-below-floor");
+    // Even the default (5 s) and unbounded waits are not used: the floor
+    // can never fit, so every call returns at once.
+    let started = Instant::now();
+    let unbounded =
+        RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+    assert_eq!(
+        assert_below_floor_refusal(db.checkpoint().unwrap_err(), capacity),
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    assert_below_floor_refusal(db.checkpoint_context(&unbounded).unwrap_err(), capacity);
+    assert_below_floor_refusal(
+        db.settle_pending_schema_checkpoints_context(&RuntimeTaskContext::default())
+            .unwrap_err(),
+        capacity,
+    );
+    assert_eq!(
+        assert_below_floor_refusal(
+            db.backup_to_context(&backup, &RuntimeTaskContext::default())
+                .unwrap_err(),
+            capacity
+        ),
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    assert_below_floor_refusal(
+        db.compact_relational_row_pages_context(Default::default(), &unbounded)
+            .unwrap_err(),
+        capacity,
+    );
+    assert_below_floor_refusal(
+        db.compact_relational_overflow_context(Default::default(), &unbounded)
+            .unwrap_err(),
+        capacity,
+    );
+    assert!(
+        started.elapsed() < hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT,
+        "{:?}",
+        started.elapsed()
+    );
+    // Nothing was admitted, not even a planning scan, and nothing is held.
+    assert_eq!(governor.snapshot().admissions, 0);
+    assert_idle(&governor);
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(checkpointed(&db), before);
+    assert!(db.relational_row_schema_checkpoint_required().unwrap());
+    assert!(!backup.exists());
+
+    let db = db.into_concurrent();
+    let started = Instant::now();
+    assert_below_floor_refusal(db.checkpoint().unwrap_err(), capacity);
+    assert_below_floor_refusal(
+        db.settle_pending_schema_checkpoints_context(&unbounded)
+            .unwrap_err(),
+        capacity,
+    );
+    assert!(started.elapsed() < hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT);
+    assert_eq!(governor.snapshot().admissions, 0);
+    assert_idle(&governor);
+}
+
+#[test]
+fn crowded_explicit_work_above_the_floor_is_refused_retryably_then_completes() {
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 64);
+    db.query_sql("CREATE TABLE t (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    db.query_sql("INSERT INTO t VALUES (1, 'one')").unwrap();
+    // Capacity fits the largest owner charge (a compaction's configured
+    // allowance) plus the floor and a margin, so no refusal below is
+    // permanent.
+    let largest_owner = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .relational_row_page_compaction_admission_bytes(Default::default())
+        .unwrap()
+        .max(
+            crate::store::RelationalOverflowCompactionConfig::default()
+                .admission_bytes()
+                .unwrap(),
+        );
+    let capacity = largest_owner + CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 8 * MIB;
+    let governor = capacity_governor(capacity);
+    db.set_runtime_governor(governor.clone());
+    // Another task holds all but 16 KiB: owner + floor no longer fit, and
+    // the progress floor does not apply beside it.
+    let held = governor
+        .try_admit(
+            RuntimeWorkRequest::foreground_query(capacity - 16 * KIB, 0).with_blocking(false),
+        )
+        .unwrap();
+    let baseline = governor.snapshot().admitted_memory_bytes;
+    let before = checkpointed(&db);
+    let backup = fixture.0.with_extension("backup-crowded");
+    for error in [
+        db.checkpoint_context(&refuse()).unwrap_err(),
+        db.backup_to_context(&backup, &refuse()).unwrap_err(),
+        db.compact_relational_row_pages_context(Default::default(), &refuse())
+            .unwrap_err(),
+        db.compact_relational_overflow_context(Default::default(), &refuse())
+            .unwrap_err(),
+    ] {
+        let refused = refusal(error);
+        assert_eq!(refused.code, "memory_saturated");
+        assert!(refused.retryable, "{refused:?}");
+        assert_eq!(refused.waited, None);
+    }
+    // A deadline queues for owner + floor, then refuses retryably.
+    let waited = refusal(
+        db.checkpoint_context(
+            &RuntimeTaskContext::default().with_admission_wait(Duration::from_millis(50)),
+        )
+        .unwrap_err(),
+    );
+    assert!(waited.retryable);
+    assert!(waited.waited.is_some());
+    assert_eq!(governor.snapshot().admitted_memory_bytes, baseline);
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(checkpointed(&db), before);
+
+    // The default wait is admitted once the memory frees, and completes.
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let started = Instant::now();
+        db.checkpoint().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    });
+    assert!(checkpointed(&db) > before);
+    // Owner, floor and leases are all returned.
+    assert_idle(&governor);
+    db.query_sql("INSERT INTO t VALUES (2, 'two')").unwrap();
+    db.backup_to_context(&backup, &refuse()).unwrap();
+    assert_idle(&governor);
+    db.compact_relational_row_pages_context(Default::default(), &refuse())
+        .unwrap();
+    assert_idle(&governor);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&backup);
+}
+
+#[test]
+fn the_unused_floor_is_released_once_the_checkpoint_is_published() {
+    use hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES as OWNER;
+
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 64);
+    let governor = pinned_governor(4, 8 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let snapshot = db.explicit_checkpoint_plan_source().unwrap();
+    let mut admission =
+        crate::api::admit_explicit_checkpoint(&snapshot, &governor, &refuse(), OWNER, false, true)
+            .unwrap();
+    drop(snapshot);
+    // Owner charge and floor are admitted together, before any work.
+    let report = admission.memory_report();
+    assert_eq!(report.upfront_reserved_bytes, OWNER);
+    assert_eq!(
+        report.upfront_floor_bytes,
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - OWNER
+    );
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+    );
+    db.checkpoint_internal(
+        None,
+        crate::api::CheckpointAdmission::Admitted(&mut admission),
+    )
+    .unwrap();
+    assert!(checkpointed(&db).is_some());
+    // Published, with the admission still alive: the floor keeps only what
+    // live allocations hold, so the governor holds the owner charge plus
+    // those allocations.
+    let report = admission.memory_report();
+    assert!(
+        report.upfront_floor_bytes <= report.live_accounted_bytes,
+        "{report:?}"
+    );
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        OWNER + report.live_accounted_bytes,
+        "{report:?}"
+    );
+    assert!(governor.snapshot().admitted_memory_bytes < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    drop(admission);
     assert_idle(&governor);
 }

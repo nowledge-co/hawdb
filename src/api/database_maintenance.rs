@@ -223,6 +223,16 @@ impl Database {
     /// and only a charge refused at run time returns
     /// [`HawDBError::ResourceBudgetExceeded`].
     ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
+    ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
@@ -271,6 +281,16 @@ impl Database {
     /// admission wait, cancellation and deadline, admitted exactly like
     /// [`Self::checkpoint_context`], including its ordering: the admission
     /// wait happens before the automatic owner is suspended.
+    ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -435,6 +455,16 @@ impl Database {
     /// automatic owner, then suspension, capture and a ceiling raise if the
     /// source grew. A refusal is the typed `RuntimeAdmissionRefused`.
     ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
+    ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
@@ -486,6 +516,16 @@ impl Database {
     /// [`Self::compact_relational_overflow`] under the caller's admission
     /// wait, cancellation and deadline, admitted and ordered like
     /// [`Self::compact_relational_row_pages_context`].
+    ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -547,6 +587,15 @@ impl Database {
     /// checkpoint's working ceiling on without holding any guard (#2070).
     pub(crate) fn explicit_checkpoint_plan_source(&self) -> Result<GraphStore> {
         Ok(self.runtime.get()?.store.checkpoint_source())
+    }
+
+    /// Publishes a checkpoint the way an exempt synchronous schema
+    /// checkpoint does: metered, never admitted or refused (#2070). Tests use
+    /// it to publish a generation on a governor below the working-memory
+    /// floor, where every explicit checkpoint is refused.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_exempt_for_test(&mut self) -> Result<()> {
+        self.checkpoint_internal(None, CheckpointAdmission::Exempt)
     }
 
     /// The runtime governor explicit maintenance admits through, if any.
@@ -623,6 +672,9 @@ impl Database {
             }
         };
         if let ExplicitCheckpointWork::Admitted(admission) = &mut explicit {
+            // Published (or nothing to publish): return the unused part of
+            // the up-front floor before the adopt step (#2081).
+            admission.get_mut().release_unused_floor();
             self.synchronous_schema_checkpoint_memory
                 .record_explicit(admission.get_mut());
         }
@@ -767,6 +819,16 @@ impl Database {
     /// including its ordering: the admission wait happens before the
     /// automatic owner is suspended, and the ceiling is raised if the source
     /// grew meanwhile.
+    ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.

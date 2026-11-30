@@ -31,6 +31,20 @@ use hawdb_qos::{RuntimeGovernor, RuntimeMaintenanceWork};
 /// automatic owner: shared control structures only.
 pub const EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES: u64 = 64 * 1024;
 
+/// The checkpoint working-memory floor an explicit checkpoint, backup or
+/// compaction reserves up front, owner charge included (#2081, #2070): the
+/// same floor the automatic owner reserves for each round
+/// (`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`). Explicit work is refused
+/// at once, non-retryably, when the governor's memory capacity is below it.
+pub const EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
+    crate::canonical::CanonicalCheckpointWriterFloor::DEFAULT.total()
+        + EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
+
+/// The part of [`EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] reserved
+/// beside the owner's fixed charge.
+pub const EXPLICIT_CHECKPOINT_FLOOR_BEYOND_OWNER_BYTES: u64 =
+    EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
+
 /// The planning scan's fixed charge and working ceiling. Planning keeps only
 /// scalar totals, admitted in bounded units.
 pub const EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES: u64 = 64 * 1024;
@@ -45,12 +59,16 @@ pub fn explicit_maintenance_wait(task: &RuntimeTaskContext) -> RuntimeAdmissionW
 }
 
 /// Admits explicit maintenance as Foreground (lowered by the task's admission
-/// priority) Maintenance with a memory controller: `owner_memory_bytes` up
-/// front and `working_ceiling_bytes` as the incremental allocation ceiling.
-/// Callers must not hold a lock that a permit holder needs while this waits.
+/// priority) Maintenance with a memory controller: `owner_memory_bytes` and
+/// `floor_bytes` up front, together, and `working_ceiling_bytes` as the
+/// incremental allocation ceiling. When the owner charge plus the floor
+/// exceed the governor's memory capacity it is refused at once with a
+/// non-retryable `RuntimeAdmissionRefused`. Callers must not hold a lock that
+/// a permit holder needs while this waits.
 pub fn admit_explicit_maintenance(
     governor: &RuntimeGovernor,
     owner_memory_bytes: u64,
+    floor_bytes: u64,
     working_ceiling_bytes: u64,
     blocking: bool,
     task: &RuntimeTaskContext,
@@ -58,9 +76,10 @@ pub fn admit_explicit_maintenance(
 ) -> hawdb_core::Result<RuntimeMaintenanceWork> {
     let priority = RuntimeWorkPriority::Foreground.lowered_by(task.admission_priority());
     governor
-        .admit_incremental_maintenance_waiting(
+        .admit_incremental_maintenance_with_floor_waiting(
             priority,
             owner_memory_bytes,
+            floor_bytes,
             working_ceiling_bytes,
             1,
             blocking,
@@ -68,6 +87,22 @@ pub fn admit_explicit_maintenance(
             wait,
         )
         .map_err(HawDBError::from)
+}
+
+/// The immediate, non-retryable refusal of an explicit checkpoint owner of
+/// `owner_memory_bytes` on `governor`: the owner charge plus the checkpoint
+/// working-memory floor exceed its memory capacity, so it can never be
+/// admitted (#2070). Checked before planning, so nothing is admitted or held.
+pub fn explicit_checkpoint_floor_refusal(
+    governor: &RuntimeGovernor,
+    owner_memory_bytes: u64,
+) -> Option<HawDBError> {
+    governor
+        .maintenance_floor_refusal(
+            owner_memory_bytes,
+            EXPLICIT_CHECKPOINT_FLOOR_BEYOND_OWNER_BYTES,
+        )
+        .map(HawDBError::from)
 }
 
 /// An admitted explicit checkpoint owner (#2070): the Foreground maintenance
@@ -114,6 +149,14 @@ impl ExplicitCheckpointAdmission {
     /// How many times the ceiling was raised after admission.
     pub fn ceiling_raises(&self) -> u64 {
         self.ceiling_raises
+    }
+
+    /// Returns the part of the up-front working-memory floor that no live
+    /// allocation holds. Call once the checkpoint is published: later
+    /// allocations (the copy of a backup, the adopt step) are charged
+    /// incrementally.
+    pub fn release_unused_floor(&self) {
+        self.owner.release_unused_floor();
     }
 
     pub fn memory_report(&self) -> hawdb_qos::RuntimeMaintenanceMemoryReport {

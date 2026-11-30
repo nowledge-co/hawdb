@@ -158,11 +158,39 @@ whole round (owner, floor, leases).
   - WAL growth is bounded by `max_wal_bytes` (1 GiB default): an append past
     it fails with `HawDBError::Storage` ("WAL append rejected by storage
     pressure ... checkpoint the database before retrying", not retryable).
-- An explicit `Database::checkpoint` / `ConcurrentDatabase::checkpoint` still
-  works and drains both: on main today explicit checkpoints are not
-  governor-admitted. #2077 will admit them; it must reserve this floor up
-  front and refuse immediately, not retryable, when the floor exceeds the
-  capacity, so below the floor explicit checkpoints will then also be refused.
+- Explicit checkpoints, backups and compactions are refused too (#2070).
+  `checkpoint`, `settle_pending_schema_checkpoints` and `backup_to` (and their
+  `*_context` variants) on `Database`, `ConcurrentDatabase` and
+  `EmbeddedStoreHandle`, and both relational compactions, reserve the same
+  floor up front with their owner charge. When the owner charge plus the
+  floor exceed governor capacity they return at once, before planning and
+  without waiting, `HawDBError::RuntimeAdmissionRefused` with code
+  `memory_saturated`, `requested` = owner charge + floor, `available` =
+  capacity and `retryable: false`; nothing is admitted or held. Nothing
+  drains the overlay or the WAL in this state, so hosts must not run below
+  the floor (Mem turns its HawDB side off). Synchronous schema checkpoints
+  inside commit, recovery and branch selection are exempt: they are only
+  metered and still run.
+
+### Explicit checkpoint, backup and compaction (#2070)
+
+Explicit work admits the floor with the waiting form
+(`RuntimeGovernor::admit_incremental_maintenance_with_floor_waiting`): the
+owner charge and the floor are queued as one request under the caller's
+admission wait (5 s by default, `Refuse` refuses at once), with no runtime
+guard, store lock or `commits` lock held and the automatic owner not
+suspended. Once admitted, the floor is handed to the owner's memory
+controller, exactly like the automatic owner's. A capacity-fitting request
+crowded out by other work is refused with `retryable: true` (after the wait,
+`waited` is set). The unused floor is returned once the checkpoint is
+published (for a backup, before the copy). A charge beyond the floor that is
+refused partway through is `ResourceBudgetExceeded` with the governor's
+`retryable` decision.
+
+A Cypher `CHECKPOINT` inside an already admitted query does not reserve the
+floor: it runs under the caller's permit and charges the query's memory
+reservation, which bounds it; a charge beyond that reservation is a
+`ResourceBudgetExceeded` refusal of the query.
 
 Hosts that must not run without automatic checkpoints can compare
 `capacity_below_checkpoint_floor` after open and refuse to start.

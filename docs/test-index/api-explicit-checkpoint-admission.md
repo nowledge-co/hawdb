@@ -79,3 +79,33 @@ slot, a writer thread commits 32 times through the same handle (each within
 Holding the commits lock across the admission wait starves the writer
 (verified: timeout after 20 s).
 
+
+Working-memory floor (#2081 / #2091): explicit work reserves
+`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES` with its owner charge, queued as one
+request (`RuntimeGovernor::admit_incremental_maintenance_with_floor_waiting`).
+`explicit_work_below_the_floor_is_refused_at_once_not_retryable_holding_nothing`
+pins that on a governor whose capacity is 1 MiB below the floor, `checkpoint`,
+`checkpoint_context(Unbounded)`, settle (with a pending schema checkpoint),
+`backup_to_context` and both compactions on `Database`, and `checkpoint` /
+settle on `ConcurrentDatabase`, return `RuntimeAdmissionRefused`
+(`memory_saturated`, not retryable, `waited` unset, `available` = capacity)
+well within the 5 s default wait, with no admission made (not even planning),
+nothing held, nothing published and the handle unpoisoned;
+`typed_checkpoint_below_the_floor_is_refused_at_once_not_retryable` pins the
+same for `EmbeddedStoreHandle`.
+`crowded_explicit_work_above_the_floor_is_refused_retryably_then_completes`:
+capacity = the largest owner charge (a compaction allowance) + floor + 8 MiB,
+with all but 16 KiB held by another task, checkpoint, backup
+and both compactions refuse retryably under `Refuse`, a 50 ms wait refuses
+with `waited` set, and the default wait is admitted once the memory frees
+and completes, returning owner, floor and leases.
+`the_unused_floor_is_released_once_the_checkpoint_is_published`: the governor
+holds exactly the floor after admission and, after publication with the
+admission still alive, only the owner charge plus live allocations. The
+mid-checkpoint `ResourceBudgetExceeded` cases now use one ~12 MB node (beyond
+a canonical segment) whose memory beyond the floor is admitted partway
+through; the refusal carries the governor's `retryable` (true when crowded
+out). The qos case
+`waiting_floor_admission_queues_for_owner_and_floor_together` pins the
+waiting form, including the process-policy reservation split.
+Replay: `cargo test --locked -p hawdb --lib floor`; `cargo test --locked -p hawdb-qos --lib waiting_floor`.

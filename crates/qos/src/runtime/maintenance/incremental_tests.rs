@@ -488,3 +488,118 @@ fn incremental_floor_is_admitted_up_front_and_drawn_on_before_the_governor() {
     drop(task);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+/// The waiting form of the up-front floor (#2070): refused at once and not
+/// retryably above capacity, before any wait; crowded out it is refused
+/// retryably (immediately under `Refuse`, after the deadline under `Until`)
+/// holding nothing; queued it is admitted once the memory frees, with owner
+/// and floor admitted together; the unused floor and its process-policy
+/// backing are returned on release.
+#[test]
+fn waiting_floor_admission_queues_for_owner_and_floor_together() {
+    const FLOOR: u64 = 2048;
+    let policy = ProcessMemoryPolicy::new(ProcessMemoryPolicyConfig::new(
+        NonZeroU64::new(1 << 30).unwrap(),
+    ));
+    policy.update(ProcessMemorySnapshot {
+        capabilities: ProcessMemoryCapabilities {
+            resident_memory: true,
+            total_page_faults: false,
+            split_page_faults: false,
+        },
+        resident_bytes: 64,
+        peak_resident_bytes: 64,
+        total_page_faults: None,
+        minor_page_faults: None,
+        major_page_faults: None,
+    });
+    let governor = governor(Some(policy.clone()));
+    let admit = |floor: u64, wait: RuntimeAdmissionWait| {
+        governor.admit_incremental_maintenance_with_floor_waiting(
+            RuntimeWorkPriority::Foreground,
+            OWNER_BYTES,
+            floor,
+            1 << 30,
+            1,
+            false,
+            RuntimeTaskContext::default(),
+            wait,
+        )
+    };
+    // Above capacity: refused before any wait, even an unbounded one.
+    let Err(RuntimeAdmissionWaitError::Refused { error, waited }) =
+        admit(GOVERNOR_BYTES, RuntimeAdmissionWait::Unbounded)
+    else {
+        panic!("a floor above capacity must be refused");
+    };
+    assert_eq!(error.code, RuntimeAdmissionCode::MemorySaturated);
+    assert_eq!(error.requested, OWNER_BYTES + GOVERNOR_BYTES);
+    assert!(!error.retryable);
+    assert_eq!(waited, None);
+    let idle = governor.snapshot();
+    assert_eq!(idle.admissions, 0);
+    assert_eq!(idle.admitted_memory_bytes, 0);
+    assert_eq!(idle.queued_admission_waiters, 0);
+
+    // Crowded: another task holds memory, so owner + floor do not fit.
+    let competing = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(3000, 0))
+        .unwrap();
+    let baseline = governor.snapshot().admitted_memory_bytes;
+    let Err(RuntimeAdmissionWaitError::Refused { error, waited }) =
+        admit(FLOOR, RuntimeAdmissionWait::Refuse)
+    else {
+        panic!("a crowded floor must be refused under Refuse");
+    };
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(waited, None);
+    let deadline = Instant::now() + Duration::from_millis(30);
+    let Err(RuntimeAdmissionWaitError::Refused { error, waited }) =
+        admit(FLOOR, RuntimeAdmissionWait::Until(deadline))
+    else {
+        panic!("a crowded floor must be refused at its deadline");
+    };
+    assert!(error.retryable, "{error:?}");
+    assert!(waited.is_some());
+    let after = governor.snapshot();
+    assert_eq!(after.admitted_memory_bytes, baseline);
+    assert_eq!(after.active_foreground_tasks, 1);
+    assert_eq!(after.queued_admission_waiters, 0);
+
+    // Queued: admitted once the competing task frees its memory.
+    let work = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| admit(FLOOR, RuntimeAdmissionWait::Unbounded));
+        while governor.snapshot().queued_admission_waiters == 0 {
+            std::thread::yield_now();
+        }
+        drop(competing);
+        waiter.join().unwrap().unwrap()
+    });
+    let task = work.task_context().unwrap().clone();
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        OWNER_BYTES + FLOOR
+    );
+    assert_eq!(
+        policy.snapshot().unobserved_reserved_bytes,
+        OWNER_BYTES + FLOOR
+    );
+    let report = work.memory_report();
+    assert_eq!(report.upfront_reserved_bytes, OWNER_BYTES);
+    assert_eq!(report.upfront_floor_bytes, FLOOR);
+    // Allocations draw on the floor first.
+    let lease = task.reserve_working_memory(512).unwrap().unwrap();
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        OWNER_BYTES + FLOOR
+    );
+    drop(lease);
+    work.release_unused_floor();
+    assert_eq!(work.memory_report().upfront_floor_bytes, 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, OWNER_BYTES);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, OWNER_BYTES);
+    drop(work);
+    drop(task);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 0);
+}

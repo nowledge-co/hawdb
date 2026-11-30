@@ -1191,14 +1191,28 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
             ))
             .unwrap();
     }
+    // One oversized node (#2081): a ~12 MB record, beyond one canonical
+    // segment. Its writer buffers need about 24 MB, more than the up-front
+    // working-memory floor covers, so the checkpoint admits the rest partway
+    // through.
+    let properties = (0..200)
+        .map(|index| format!("p{index}: $value"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    database
+        .query_with_params(
+            &format!("CREATE (:Oversized {{{properties}}})"),
+            &BTreeMap::from([("value".into(), Value::String("o".repeat(60_000)))]),
+        )
+        .unwrap();
     let shadow = database.columnar_shadow_admission_bytes().unwrap();
     let owner = 32 * 1024 + shadow;
-    // The owner fits the 1 MiB budget; the checkpoint's own charges (its
-    // canonical record accumulator alone is about 2 MiB) do not while another
-    // active task keeps the progress floor off. Alone, the floor admits them
-    // within the 4 MiB sensed available.
-    let budget = 1 << 20;
-    assert!(owner < budget / 2);
+    // The owner charge and the working-memory floor fit the budget up front
+    // (#2070; the budget was 1 MiB before the floor); the oversized record's
+    // memory beyond the floor does not while another active task holds the
+    // governor.
+    let floor = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let budget = owner + floor + (4 << 20);
     let governor = budget_governor(budget);
     let graph = EmbeddedGraph::from_database_with_runtime_governor(
         database,
@@ -1216,9 +1230,10 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
         };
         assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
         assert_eq!(error.code(), "resource_budget_exceeded");
-        // A budget refusal is not retryable by `HawDBError::is_retryable`;
-        // whether to retry it is the host's policy.
-        assert!(!error.is_retryable());
+        // The charge fits the governor's capacity and other work holds the
+        // memory: the governor's decision is retryable (#2091).
+        assert!(budget.retryable, "{budget:?}");
+        assert!(error.is_retryable());
         assert!(!handle.storage_handle_poisoned().unwrap());
     }
     // An up-front refusal: the owner itself does not fit beside a holder.
@@ -1235,8 +1250,71 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
     assert!(!handle.storage_handle_poisoned().unwrap());
     drop(hog);
     drop(other);
-    // Once the other task is gone the floor lets the same checkpoint finish.
+    // With the memory the record needs, the same checkpoint finishes.
+    assert!(
+        governor.update_resources(RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(8 << 30),
+                Some(4 * (budget + (64 << 20))),
+                None,
+                None,
+                None
+            ),
+        ))
+    );
     handle.checkpoint_context(&refuse).unwrap();
     drop(handle);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn typed_checkpoint_below_the_floor_is_refused_at_once_not_retryable() {
+    // #2070: the handle's single admission reserves the checkpoint
+    // working-memory floor with its owner charge. A governor whose capacity
+    // is below it refuses at once, never queues and holds nothing.
+    let capacity = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - (1 << 20);
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(4 * capacity),
+                Some(4 * capacity),
+                None,
+                None,
+                None,
+            ),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    let (handle, root) = durable_handle(&governor, "typed-checkpoint-below-floor");
+    let unbounded =
+        RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+    let admissions = governor.snapshot().admissions;
+    let started = Instant::now();
+    for error in [
+        handle.checkpoint().unwrap_err(),
+        handle.checkpoint_context(&unbounded).unwrap_err(),
+    ] {
+        let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+            panic!("expected an admission refusal, got {error:?}");
+        };
+        assert_eq!(refusal.code, "memory_saturated");
+        assert!(!refusal.retryable, "{refusal:?}");
+        assert!(!error.is_retryable());
+        assert_eq!(refusal.waited, None);
+        assert_eq!(refusal.available, capacity);
+        assert!(refusal.requested > crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    }
+    assert!(started.elapsed() < hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT);
+    let snapshot = governor.snapshot();
+    assert_eq!(snapshot.admissions, admissions);
+    assert_eq!(snapshot.queued_admission_waiters, 0);
+    assert_eq!(snapshot.active_foreground_tasks, 0);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
 }

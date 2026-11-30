@@ -698,6 +698,16 @@ impl EmbeddedStoreHandle {
     /// ceiling is raised without a second admission. Only an allocation
     /// refused at run time returns `ResourceBudgetExceeded`.
     ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
+    ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
@@ -749,6 +759,16 @@ impl EmbeddedStoreHandle {
     /// before the automatic owner is suspended, so an owner attempt may
     /// settle the pending checkpoint meanwhile; it is checked again once
     /// admitted.
+    ///
+    /// Working-memory floor (#2081, #2070): the admission reserves
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
+    /// owner charge, and returns the unused part once the checkpoint is
+    /// published. When the owner charge plus the floor exceed the runtime
+    /// governor's memory capacity the call is refused at once, before
+    /// planning and without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state. A refusal because other
+    /// work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.

@@ -647,12 +647,19 @@ async fn run_concurrent_workload(
         loop {
             let before = checkpoint_database
                 .with_embedded(|embedded| checkpoint_state(embedded.database()))?;
+            // A CHECKPOINT inside an admitted query runs under the query's
+            // permit and charges its memory reservation, with no floor of
+            // its own (#2070): reserve the checkpoint working-memory floor,
+            // waiting for it within the task timeout.
             let result = checkpoint_database
                 .query_with_request(
                     "CHECKPOINT",
                     BTreeMap::new(),
-                    RuntimeWorkRequest::background_maintenance(1024 * 1024),
-                    RuntimeTaskContext::with_timeout(checkpoint_config.task_timeout),
+                    RuntimeWorkRequest::background_maintenance(
+                        hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+                    ),
+                    RuntimeTaskContext::with_timeout(checkpoint_config.task_timeout)
+                        .with_admission_wait(checkpoint_config.task_timeout),
                 )
                 .await;
             let Err(failure) = result else {

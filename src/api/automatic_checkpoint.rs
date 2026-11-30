@@ -94,6 +94,12 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// memory capacity is below it.
 pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
     CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
+// Explicit checkpoint, backup and compaction reserve the same floor (#2070).
+const _: () = assert!(
+    CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+        == hawdb_storage::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+        && OWNER_MEMORY_BYTES == hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES
+);
 const SCHEDULED_PREPARATION_POLL: Duration = Duration::from_millis(25);
 
 fn preparation_scheduler() -> std::result::Result<Arc<Scheduler>, SchedulerError> {
