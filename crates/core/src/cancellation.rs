@@ -629,9 +629,13 @@ impl RuntimeTaskContext {
     /// checkpoint owner to make room or a registry operation waiting for the
     /// branch catalog lock: the earlier of the task deadline and an explicit
     /// [`RuntimeAdmissionWait::Until`] instant, or `None` when the caller set
-    /// neither. Such a wait then applies its own documented default bound;
-    /// it never waits unbounded. `Refuse` and `Unbounded` admission policies
-    /// govern admission only and set no deadline here.
+    /// neither. Such a wait then applies its own documented default bound
+    /// (5 s for both). `Refuse` and `Unbounded` set no deadline here, but a
+    /// commit's drain wait honours them: `Refuse` requests one drain and
+    /// returns `BranchBusy` when it completes no checkpoint, and `Unbounded`
+    /// without a task deadline waits with no cap (cancellation still stops
+    /// it at once, and a stalled checkpoint owner ends it with a typed
+    /// refusal). The catalog-lock wait applies only the deadline.
     pub fn wait_deadline(&self) -> Option<Instant> {
         let until = match self.admission_wait {
             Some(RuntimeAdmissionWait::Until(until)) => Some(until),

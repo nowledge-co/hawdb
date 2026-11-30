@@ -38,3 +38,19 @@ deadline (`waiting_task`), so a drain that outlasts the 5 s default on a
 loaded host is waited for instead of failing the test; the fault-retry test
 keeps the default bound because it exercises the busy result. No new profile or timeout; the
 family takes about 100-150 s.
+
+Wait policies (`large_commit::wait_policy`, owner memory crowded so its
+attempts are deferred): an explicit `Refuse` returns `BranchBusy` after the
+one drain request that completed no checkpoint (exactly one deferred
+attempt, `waited` under 5 s); an explicit `Unbounded` without a deadline
+keeps waiting past 5 s and commits once memory is freed; with the owner's
+`stalled_since` set (#2085) it returns the owner's last admission denial as
+`RuntimeAdmissionRefused` (context `automatic checkpoint drain stalled`,
+`waited` set); a cancellation stops it at once. On the previous head the two
+`Unbounded` cases fail (`BranchBusy` after 5 s).
+`interrupted::a_commit_fenced_for_its_drain_moves_on_when_the_drain_starts`
+pins that the owner notifies fenced writers when it enters preparation: the
+commit reaches the drain's capacity wait within 12 s of the drain's start
+with no test wake; without that notification it fails (5 of 5 runs), as does
+the capacity-wait cancellation test (3 of 3).
+

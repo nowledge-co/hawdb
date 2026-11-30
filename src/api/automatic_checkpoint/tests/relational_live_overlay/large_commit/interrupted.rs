@@ -227,6 +227,18 @@ impl PreparingDrainPause {
     /// it finished first (its deadline can pass before the hold under load).
     fn hold_capacity_wait<T>(&self, outcome: &std::sync::mpsc::Receiver<T>) -> Option<T> {
         // Bounds only a broken run; no step is a timing assumption.
+        self.hold_capacity_wait_within(outcome, Duration::from_secs(600))
+    }
+
+    /// [`Self::hold_capacity_wait`], failing once `limit` passes. Nothing
+    /// here wakes the commit: it must observe the started drain on its own.
+    fn hold_capacity_wait_within<T>(
+        &self,
+        outcome: &std::sync::mpsc::Receiver<T>,
+        limit: Duration,
+    ) -> Option<T> {
+        // Staging and the first attempt take as long as the host needs; only
+        // a broken run reaches this bound.
         let bound = Instant::now() + Duration::from_secs(600);
         let poll = Duration::from_millis(10);
         loop {
@@ -243,6 +255,8 @@ impl PreparingDrainPause {
         }
         self.control.lock().unwrap().catch_up_probe = Some(Arc::clone(&self.catch_up));
         self.resume_idle.send(()).unwrap();
+        // `limit` runs from the drain's start to the commit's capacity wait.
+        let started = Instant::now();
         let mut held = false;
         let mut waiting = false;
         while !(held && waiting) {
@@ -253,15 +267,13 @@ impl PreparingDrainPause {
             while let Ok(phase) = self.writer_waiting.try_recv() {
                 waiting = phase == Phase::Preparing;
             }
-            if !waiting && self.control.lock().unwrap().phase == Phase::Preparing {
-                // The owner does not notify when it starts preparing; the
-                // commit fenced while it was held at idle start re-evaluates
-                // on the next notification, which this provides.
-                self.control.notify_all();
-            }
+            assert!(
+                waiting || started.elapsed() < limit,
+                "the large commit must wait for its drain's capacity once it starts"
+            );
             assert!(
                 Instant::now() < bound,
-                "the large commit must wait for its drain"
+                "the owner must hold the drain in preparation"
             );
         }
         assert_eq!(self.control.lock().unwrap().phase, Phase::Preparing);
@@ -290,6 +302,49 @@ impl PreparingDrainPause {
         let _ = self.resume_catch_up.send(());
         self.control.notify_all();
     }
+}
+
+/// A commit fenced while the idle owner had not yet started the drain it
+/// requested is released when the drain starts: the owner notifies on
+/// entering preparation, so the commit moves on to the drain's capacity
+/// wait without any other wake (#1933). Before that notification it stayed
+/// fenced until a later one; here the held owner then gives up after 15 s.
+#[test]
+fn a_commit_fenced_for_its_drain_moves_on_when_the_drain_starts() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+    let lines = fill_below_trigger(&mut db);
+    let epoch = db.commit_epoch().unwrap();
+    let pause = PreparingDrainPause::install(&db);
+    let permit = district_permit(&transaction_governor());
+    let db = db.into_concurrent();
+    let (sender, outcome) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut transaction = db
+                .begin_admitted_transaction(
+                    crate::ConcurrentTransactionOptions::default(),
+                    permit,
+                    waiting_task(),
+                )
+                .unwrap();
+            stage_district(&mut transaction, lines..lines + DISTRICT_LINES);
+            sender.send(transaction.commit().map(|_| ())).unwrap();
+        });
+        // Well inside the held owner's 15 s, far above a notification.
+        let early = pause.hold_capacity_wait_within(&outcome, Duration::from_secs(12));
+        pause.release();
+        if let Some(result) = early {
+            writer.join().unwrap();
+            panic!("the commit was not woken when its drain started: {result:?}");
+        }
+        outcome
+            .recv_timeout(Duration::from_secs(600))
+            .expect("the commit must finish after its drain")
+            .unwrap_or_else(|error| panic!("the commit failed: {error}"));
+        writer.join().unwrap();
+    });
+    assert_eq!(db.commit_epoch().unwrap(), epoch + 1);
 }
 
 /// A commit whose task is cancelled while it waits for capacity during the
@@ -421,44 +476,6 @@ fn a_commit_whose_deadline_passes_during_its_drains_capacity_wait_gets_its_deadl
     insert_line_range(&mut db, lines..lines + DISTRICT_LINES).unwrap();
     assert_eq!(db.commit_epoch().unwrap(), epoch + 1);
     assert_order_lines(&mut db, lines + DISTRICT_LINES);
-}
-
-/// Other work holds the memory the owner's checkpoint floor needs, so every
-/// drain attempt is deferred retryably (#2091).
-fn crowd_owner_memory(db: &mut Database) -> hawdb_qos::RuntimeRetainedMemory {
-    let crowded = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 1024 * 1024);
-    let competing = crowded
-        .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
-        .unwrap();
-    let held = competing.reserve_retained_memory(2 * 1024 * 1024).unwrap();
-    drop(competing);
-    db.set_runtime_governor(crowded);
-    held
-}
-
-/// Waits until the owner deferred `attempts` more drain attempts than
-/// `deferred`, failing if the commit returned first.
-fn wait_for_deferred_attempts<T: std::fmt::Debug>(
-    control: &Control,
-    deferred: u64,
-    attempts: u64,
-    commit: &std::sync::mpsc::Receiver<T>,
-) {
-    let bound = Instant::now() + Duration::from_secs(600);
-    loop {
-        let report = control.report().unwrap().unwrap();
-        if report.deferred_attempts >= deferred + attempts {
-            return;
-        }
-        if let Ok(result) = commit.try_recv() {
-            panic!("the commit returned while its drains were deferred: {result:?}; {report:?}");
-        }
-        assert!(
-            Instant::now() < bound,
-            "no deferred drain attempt: {report:?}"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// The owner can drain but defers its attempts (a memory denial). The commit

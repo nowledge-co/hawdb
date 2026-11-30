@@ -1192,9 +1192,15 @@ impl ConcurrentDatabaseTransaction {
     /// (`RuntimeTaskContext::wait_deadline`: its deadline, or an explicit
     /// admission-wait instant) or, when the task sets neither, by **5 s**; it
     /// then returns the retryable `HawDBError::BranchBusy { resource:
-    /// "automatic checkpoint capacity", waited }` with nothing applied. A task
-    /// cancelled or past its deadline gets `RuntimeTaskStopped` instead, at
-    /// once. A commit larger than the whole envelope fails at once with the
+    /// "automatic checkpoint capacity", waited }` with nothing applied. An
+    /// explicit `RuntimeAdmissionWait::Refuse` requests one drain and returns
+    /// that `BranchBusy` as soon as it completes no checkpoint. An explicit
+    /// `RuntimeAdmissionWait::Unbounded` without a task deadline waits with
+    /// no cap until the commit fits; if the owner reports a memory stall
+    /// (`automatic_checkpoint_stall().stalled`) it returns the owner's last
+    /// admission denial as the retryable `RuntimeAdmissionRefused` (or
+    /// `BranchBusy`) with `waited`. A task cancelled or past its deadline gets
+    /// `RuntimeTaskStopped` instead, at once. A commit larger than the whole envelope fails at once with the
     /// non-retryable `LiveOverlayLimitExceeded` (#1933).
     pub fn commit(self) -> Result<QueryOutput> {
         self.commit_with_result().map(|result| result.output)

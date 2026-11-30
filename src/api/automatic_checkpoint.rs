@@ -732,13 +732,25 @@ impl std::task::Wake for CancellationWake {
 }
 
 /// One commit's wait for live-overlay headroom across its drain requests
-/// (#1479, #1933). The bound is the caller's wait deadline, or
-/// [`HEADROOM_DRAIN_WAIT_LIMIT`] from the first wait when the caller set
-/// none; it is fixed at the first wait, so the clock is not read for a
+/// (#1479, #1933), shaped by the caller's task:
+///
+/// - a wait deadline ([`RuntimeTaskContext::wait_deadline`]) bounds it;
+/// - an explicit [`RuntimeAdmissionWait::Refuse`] requests one drain only: a
+///   drain that completes no checkpoint returns `BranchBusy` at once;
+/// - an explicit [`RuntimeAdmissionWait::Unbounded`] without a task deadline
+///   waits without a cap, until the commit fits, the task is cancelled, or
+///   the owner reports a memory stall (see [`Control::wait_for_headroom`]);
+/// - otherwise [`HEADROOM_DRAIN_WAIT_LIMIT`] (5 s) from the first wait.
+///
+/// The bound is fixed at the first wait, so the clock is not read for a
 /// commit that never waits.
+///
+/// [`RuntimeAdmissionWait::Refuse`]: hawdb_core::RuntimeAdmissionWait::Refuse
+/// [`RuntimeAdmissionWait::Unbounded`]: hawdb_core::RuntimeAdmissionWait::Unbounded
 pub(super) struct HeadroomDrainWait<'a> {
     wait: FrontendWait<'a>,
-    started: Option<(hawdb_core::time::Instant, hawdb_core::time::Instant)>,
+    /// The start of the first wait and its bound (`None`: unbounded).
+    started: Option<(hawdb_core::time::Instant, Option<hawdb_core::time::Instant>)>,
     /// The owner's checkpoint and attempt counters when the last drain was
     /// requested.
     requested: Option<(u64, u64)>,
@@ -753,26 +765,67 @@ impl<'a> HeadroomDrainWait<'a> {
         }
     }
 
+    fn policy(&self) -> Option<hawdb_core::RuntimeAdmissionWait> {
+        self.wait
+            .task
+            .and_then(RuntimeTaskContext::explicit_admission_wait)
+    }
+
+    /// Whether the caller asked for a single drain request.
+    fn refuses(&self) -> bool {
+        matches!(
+            self.policy(),
+            Some(hawdb_core::RuntimeAdmissionWait::Refuse)
+        )
+    }
+
     /// The start of the first wait and the bound of all of them.
-    fn bounds(&mut self) -> (hawdb_core::time::Instant, hawdb_core::time::Instant) {
+    fn bounds(&mut self) -> (hawdb_core::time::Instant, Option<hawdb_core::time::Instant>) {
+        let unbounded = matches!(
+            self.policy(),
+            Some(hawdb_core::RuntimeAdmissionWait::Unbounded)
+        );
+        let deadline = self.wait.caller_deadline();
         *self.started.get_or_insert_with(|| {
             let now = hawdb_core::time::Instant::now();
-            let bound = self
-                .wait
-                .caller_deadline()
-                .unwrap_or_else(|| now.checked_add(HEADROOM_DRAIN_WAIT_LIMIT).unwrap_or(now));
+            let bound = match deadline {
+                Some(deadline) => Some(deadline),
+                None if unbounded => None,
+                None => Some(now.checked_add(HEADROOM_DRAIN_WAIT_LIMIT).unwrap_or(now)),
+            };
             (now, bound)
         })
     }
 
+    fn waited(&self) -> Option<Duration> {
+        self.started.map(|(started, _)| started.elapsed())
+    }
+
     /// The retryable refusal once the bound passed, with the time waited.
     fn busy(&self) -> HawDBError {
-        HawDBError::branch_busy_after(
-            AUTOMATIC_CHECKPOINT_CAPACITY,
-            self.started.map(|(started, _)| started.elapsed()),
-        )
+        HawDBError::branch_busy_after(AUTOMATIC_CHECKPOINT_CAPACITY, self.waited())
+    }
+
+    /// The typed refusal of an unbounded wait on a stalled owner (#2085):
+    /// the owner's last admission denial as the retryable
+    /// `RuntimeAdmissionRefused` with the time waited, or `BranchBusy` with
+    /// the time waited when the owner recorded none.
+    fn stalled(&self, denial: Option<RuntimeAdmissionError>) -> HawDBError {
+        match denial {
+            Some(denial) => HawDBError::RuntimeAdmissionRefused(
+                denial
+                    .refusal()
+                    .with_waited(self.waited())
+                    .with_context("automatic checkpoint drain stalled"),
+            ),
+            None => self.busy(),
+        }
     }
 }
+
+/// How often an unbounded drain wait re-checks a stalled owner when nothing
+/// notifies it.
+const UNBOUNDED_DRAIN_RECHECK: Duration = Duration::from_secs(30);
 
 enum SourceRefresh {
     Current,
@@ -895,6 +948,12 @@ impl Control {
     /// The caller's task stops every wait with its own `RuntimeTaskStopped`.
     /// Once the bound of `drain` passes, it returns the retryable
     /// `BranchBusy { resource: "automatic checkpoint capacity", waited }`.
+    /// With an explicit `Refuse` it requests one drain, and returns that
+    /// `BranchBusy` at once when the drain completed no checkpoint. With an
+    /// explicit `Unbounded` and no task deadline it has no bound: it re-checks
+    /// at least every 30 s and returns the owner's memory stall (#2085) as
+    /// the owner's last admission denial (`RuntimeAdmissionRefused`, with
+    /// `waited`), or as `BranchBusy` with `waited` when none was recorded.
     /// Nothing is held while waiting: not the runtime, the publication
     /// barrier, nor any commit sequencer the caller released first.
     pub(super) fn wait_for_headroom(
@@ -905,6 +964,13 @@ impl Control {
         drain.wait.check()?;
         let (_, bound) = drain.bounds();
         let _cancellation = drain.wait.register_cancellation(self);
+        if let Some((completed, _)) = drain.requested
+            && drain.refuses()
+            && self.lock()?.report.completed_checkpoints == completed
+        {
+            // An explicit `Refuse` asks for one drain; it completed none.
+            return Err(drain.busy());
+        }
         if let Some(requested) = drain.requested {
             self.wait_before_another_drain(requested, bound, drain)?;
         }
@@ -915,7 +981,7 @@ impl Control {
         let waited = self.wait_frontend(
             state,
             FrontendWait {
-                bound: Some(bound),
+                bound,
                 ..drain.wait
             },
         );
@@ -939,10 +1005,12 @@ impl Control {
                         ..
                     } => {
                         drain.wait.check()?;
-                        if bound > hawdb_core::time::Instant::now() {
-                            Ok(())
-                        } else {
+                        if drain.refuses()
+                            || bound.is_some_and(|bound| bound <= hawdb_core::time::Instant::now())
+                        {
                             Err(drain.busy())
+                        } else {
+                            Ok(())
                         }
                     }
                     error => Err(error),
@@ -966,13 +1034,17 @@ impl Control {
     fn wait_before_another_drain(
         &self,
         (completed, attempts): (u64, u64),
-        bound: hawdb_core::time::Instant,
+        bound: Option<hawdb_core::time::Instant>,
         drain: &HeadroomDrainWait<'_>,
     ) -> Result<()> {
         let mut state = self.lock()?;
         loop {
             drain.wait.check()?;
             self.ensure_healthy()?;
+            if bound.is_none() && state.memory_stall.stalled_since.is_some() {
+                // An unbounded wait never hangs on a stalled owner (#2085).
+                return Err(drain.stalled(state.report.preparation_admission_denial));
+            }
             // A stopped or disabled owner cannot drain: the retry reports the
             // original refusal. A suspension (an explicit checkpoint, or a
             // synchronous schema checkpoint of another commit) is waited
@@ -989,10 +1061,18 @@ impl Control {
             if state.attempts_started != attempts && backoff.is_none() && state.suspensions == 0 {
                 return Ok(());
             }
-            let remaining = bound.saturating_duration_since(hawdb_core::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(drain.busy());
-            }
+            let remaining = match bound {
+                Some(bound) => {
+                    let remaining =
+                        bound.saturating_duration_since(hawdb_core::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(drain.busy());
+                    }
+                    remaining
+                }
+                // Re-check the owner's stall even when nothing notifies.
+                None => UNBOUNDED_DRAIN_RECHECK,
+            };
             #[cfg(test)]
             let backoff = if self
                 .frontend_clock
@@ -2153,6 +2233,9 @@ fn run(
                     }
                     state.phase = Phase::Preparing;
                     state.report.preparing = true;
+                    // Writers fenced until this drain starts re-evaluate now:
+                    // they proceed, or wait for its capacity (#1933).
+                    control.notify_all();
                     let task = RuntimeTaskContext::default();
                     state.task = Some(task.clone());
                     break (

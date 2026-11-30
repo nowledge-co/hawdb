@@ -57,7 +57,17 @@ expired, then asks again; it never busy-waits and never shortens the owner's
 backoff ([#2091](https://github.com/nowledge-co/hawdb/issues/2091)). It keeps
 asking until the caller's wait deadline (`RuntimeTaskContext::wait_deadline`:
 the task deadline, or an explicit admission-wait instant, whichever is
-earlier) or, when the caller set none, 5 s after the first wait. Then the
+earlier) or, when the caller set none, 5 s after the first wait. An explicit
+`RuntimeAdmissionWait::Refuse` requests one drain only: when it completes no
+checkpoint the commit returns `BranchBusy` at once, `waited` being that one
+wait. An explicit `RuntimeAdmissionWait::Unbounded` without a task deadline
+waits with no cap: cancellation still stops it at once, it re-checks at least
+every 30 s, and an owner that reports a memory stall
+([#2085](https://github.com/nowledge-co/hawdb/issues/2085),
+`automatic_checkpoint_stall().stalled`) ends it with the owner's last
+admission denial as the retryable `RuntimeAdmissionRefused` (context
+`automatic checkpoint drain stalled`, `waited` set), or `BranchBusy` with
+`waited` when no denial was recorded. Then (for the bounded cases) the
 commit returns the retryable
 `HawDBError::BranchBusy { resource: "automatic checkpoint capacity", waited }`
 with nothing applied, `waited` being the time spent waiting

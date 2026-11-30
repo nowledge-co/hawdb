@@ -18,6 +18,7 @@
 use super::*;
 
 mod interrupted;
+mod wait_policy;
 
 /// One py-tpcc district: 3,000 orders of ten lines, about 45% of the default
 /// resident-byte envelope at 997 bytes per line.
@@ -920,4 +921,42 @@ fn concurrent_writer_and_reader_progress_around_a_pre_drained_commit() {
     assert_order_lines(&mut reopened, lines);
     reopened.checkpoint().unwrap();
     assert_order_line_totals(&mut reopened, lines);
+}
+
+/// Other work holds the memory the owner's checkpoint floor needs, so every
+/// drain attempt is deferred retryably (#2091).
+fn crowd_owner_memory(db: &mut Database) -> hawdb_qos::RuntimeRetainedMemory {
+    let crowded = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 1024 * 1024);
+    let competing = crowded
+        .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
+        .unwrap();
+    let held = competing.reserve_retained_memory(2 * 1024 * 1024).unwrap();
+    drop(competing);
+    db.set_runtime_governor(crowded);
+    held
+}
+
+/// Waits until the owner deferred `attempts` more drain attempts than
+/// `deferred`, failing if the commit returned first.
+fn wait_for_deferred_attempts<T: std::fmt::Debug>(
+    control: &Control,
+    deferred: u64,
+    attempts: u64,
+    commit: &std::sync::mpsc::Receiver<T>,
+) {
+    let bound = Instant::now() + Duration::from_secs(600);
+    loop {
+        let report = control.report().unwrap().unwrap();
+        if report.deferred_attempts >= deferred + attempts {
+            return;
+        }
+        if let Ok(result) = commit.try_recv() {
+            panic!("the commit returned while its drains were deferred: {result:?}; {report:?}");
+        }
+        assert!(
+            Instant::now() < bound,
+            "no deferred drain attempt: {report:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
