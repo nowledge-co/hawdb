@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use super::*;
+use crate::checkpoint_block_manifest::{
+    CheckpointBlockDescriptorReference, CheckpointBlockManifest, CheckpointBlockManifestError,
+};
 use crate::checkpoint_block_table::CheckpointBlockTable;
 use hawdb_integrity::IntegrityHasher;
 use std::path::{Path, PathBuf};
@@ -479,6 +482,141 @@ fn rejects_parent_and_child_range_disagreement_at_each_level() {
         ),
         Err(CheckpointBlockDescriptorError::Corrupt(
             "checkpoint block descriptor leaf range does not match its directory entry"
+        ))
+    ));
+
+    cleanup(&root);
+}
+
+#[test]
+fn validates_a_descriptor_binding_without_a_key() {
+    let root = test_root("binding");
+    let table = table(300, CheckpointBlockKind::CanonicalNodes);
+    let table_reference = table.object_reference().unwrap();
+    let built = build(CheckpointBlockKind::CanonicalNodes, &table).unwrap();
+    let descriptor = {
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        publish(&mut store, built).unwrap().root()
+    };
+    let store = ImmutableObjectStore::open(&root).unwrap();
+    let binding = validate_binding(
+        &store,
+        descriptor,
+        table_reference,
+        CheckpointBlockKind::CanonicalNodes,
+    )
+    .unwrap();
+    assert_eq!(binding.kind(), CheckpointBlockKind::CanonicalNodes);
+    assert_eq!(binding.table(), table_reference);
+
+    let other = table_with_offset(1, CheckpointBlockKind::CanonicalNodes, 1_000);
+    assert!(matches!(
+        validate_binding(
+            &store,
+            descriptor,
+            other.object_reference().unwrap(),
+            CheckpointBlockKind::CanonicalNodes,
+        ),
+        Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor table identity does not match the expected table"
+        ))
+    ));
+    assert!(matches!(
+        validate_binding(
+            &store,
+            descriptor,
+            table_reference,
+            CheckpointBlockKind::CanonicalRelationships,
+        ),
+        Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor kind does not match the requested kind"
+        ))
+    ));
+
+    cleanup(&root);
+}
+
+#[test]
+fn manifest_rejects_self_consistent_roots_that_do_not_match_the_table() {
+    let root = test_root("manifest-mismatch");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+
+    let table_many = table(300, CheckpointBlockKind::CanonicalNodes);
+    let table_reference = table_many.object_reference().unwrap();
+    let empty_root = RootPage {
+        kind: CheckpointBlockKind::CanonicalNodes,
+        table: table_reference,
+        directories: vec![],
+    };
+    let empty_reference = publish_page(
+        &mut store,
+        &encode_page(PageKind::Root, &empty_root).unwrap(),
+    );
+    assert!(matches!(
+        CheckpointBlockManifest::from_table_and_descriptors(
+            &store,
+            1,
+            1,
+            &table_many,
+            vec![CheckpointBlockDescriptorReference::new(
+                CheckpointBlockKind::CanonicalNodes,
+                empty_reference,
+            )],
+        ),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block descriptor root does not match the descriptor derived from the table"
+        ))
+    ));
+
+    let table_one = table(1, CheckpointBlockKind::CanonicalNodes);
+    let table_reference = table_one.object_reference().unwrap();
+    let leaf = LeafPage {
+        kind: CheckpointBlockKind::CanonicalNodes,
+        blocks: vec![RangeEntry {
+            first_key: 0,
+            last_key: 1,
+            reference: block(999),
+        }],
+    };
+    let leaf_reference = publish_page(&mut store, &encode_page(PageKind::Leaf, &leaf).unwrap());
+    let directory = DirectoryPage {
+        kind: CheckpointBlockKind::CanonicalNodes,
+        leaves: vec![RangeEntry {
+            first_key: 0,
+            last_key: 1,
+            reference: leaf_reference,
+        }],
+    };
+    let directory_reference = publish_page(
+        &mut store,
+        &encode_page(PageKind::Directory, &directory).unwrap(),
+    );
+    let root_page = RootPage {
+        kind: CheckpointBlockKind::CanonicalNodes,
+        table: table_reference,
+        directories: vec![RangeEntry {
+            first_key: 0,
+            last_key: 1,
+            reference: directory_reference,
+        }],
+    };
+    let root_reference = publish_page(
+        &mut store,
+        &encode_page(PageKind::Root, &root_page).unwrap(),
+    );
+    assert!(matches!(
+        CheckpointBlockManifest::from_table_and_descriptors(
+            &store,
+            1,
+            1,
+            &table_one,
+            vec![CheckpointBlockDescriptorReference::new(
+                CheckpointBlockKind::CanonicalNodes,
+                root_reference,
+            )],
+        ),
+        Err(CheckpointBlockManifestError::Corrupt(
+            "checkpoint block descriptor root does not match the descriptor derived from the table"
         ))
     ));
 

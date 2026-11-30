@@ -126,13 +126,12 @@ pub enum ObjectKind {
 impl ObjectKind {
     pub(crate) const fn current_format_version(self) -> u16 {
         match self {
-            Self::SealedRoot | Self::CheckpointBlockTable => 2,
+            Self::SealedRoot | Self::CheckpointBlockTable | Self::CheckpointBlockManifest => 2,
             Self::Checkpoint
             | Self::SealedWal
             | Self::CheckpointArtifact
             | Self::DurableManifest
             | Self::CheckpointBlock
-            | Self::CheckpointBlockManifest
             | Self::CheckpointBlockDescriptor => 1,
         }
     }

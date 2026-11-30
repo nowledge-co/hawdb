@@ -6,13 +6,16 @@ Replay: `cargo test --locked -p hawdb-storage --lib checkpoint_block_manifest`
 
 The immutable generation manifest binding for block-based canonical
 checkpoints records the generation, source commit epoch, the block table
-identity (which also carries the ordered key-range-to-block descriptor in
-Phase 1) and the strictly increasing set of spill namespaces referenced by
-those blocks. Tests cover empty and non-empty round trips, table kind/version/length/entry
+identity, one paged descriptor root per block kind present in the table and the
+strictly increasing set of spill namespaces referenced by those blocks. Tests cover empty and non-empty round trips, table kind/version/length/entry
 alignment, the derived block count, empty, unsorted, duplicate and over-count
 spill namespaces, the manifest byte limit, corrupt
 magic/version/reserved/truncation/trailing/digest encodings, object identity,
-and publish/read/reuse through the immutable object store. They also cover the
+publish/read/reuse and reopened inventory/reclamation, descriptor roots for
+both canonical kinds, missing/extra/duplicate descriptor kinds, a descriptor
+bound to another table, a descriptor paired with the wrong kind, corrupt
+descriptor entries, and self-consistent roots that omit or substitute blocks
+and are rejected by the deterministic rebuild comparison. They also cover the
 checked binding path: an empty table digest is rejected at construction and in
 a correctly rehashed encoding, `from_table` derives the sorted namespace
 closure from the table, and `verify_table` rejects a manifest with a missing,
