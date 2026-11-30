@@ -62,8 +62,11 @@ pub const MIXED_SOAK_PROTOCOL: &str = "hawdb-mixed-runtime-soak-v1";
 /// [`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] floors for the soak's
 /// foreground and background reservations.
 /// A checkpoint admits the floor up front, so a soak budget below it refuses
-/// every automatic checkpoint (#2081).
-pub const MIXED_SOAK_GOVERNOR_MARGIN_BYTES: u64 = 8 * 1024 * 1024;
+/// every automatic checkpoint (#2081). The margin covers the soak's own
+/// foreground and background work beside the checkpoints: CI observed up to
+/// about 14.3 MB of it held while an explicit checkpoint waited (#2070), so
+/// 8 MiB starved the explicit checkpoint on smaller runners.
+pub const MIXED_SOAK_GOVERNOR_MARGIN_BYTES: u64 = 24 * 1024 * 1024;
 /// The soak's runtime governor budget: two checkpoint working-memory floors
 /// plus [`MIXED_SOAK_GOVERNOR_MARGIN_BYTES`]. The automatic owner admits a
 /// floor for each round and an explicit checkpoint admits its own (#2070), so
@@ -682,7 +685,10 @@ async fn run_concurrent_workload(
                         )
                     })?;
                     retries += 1;
-                    tokio::time::sleep(checkpoint_retry_backoff(retries, &refusal)?).await;
+                    let backoff = checkpoint_retry_backoff(retries, &refusal, || {
+                        checkpoint_database.with_embedded(governor_memory_holders)
+                    })?;
+                    tokio::time::sleep(backoff).await;
                 }
                 _ => return Err(error(failure)),
             }
@@ -1218,17 +1224,54 @@ fn checkpoint_candidate_artifacts(root: &std::path::Path) -> Result<Vec<PathBuf>
 }
 
 /// The backoff before retry `retries` of a refused explicit checkpoint, or
-/// the soak failure once the bounded retries are exhausted.
+/// the soak failure once the bounded retries are exhausted. The failure
+/// carries who held the governor's memory at that moment (`holders`), so a
+/// budget shortfall can be diagnosed from the log alone (#2070).
 fn checkpoint_retry_backoff(
     retries: u32,
     refusal: &hawdb::HawDBError,
+    holders: impl FnOnce() -> String,
 ) -> Result<Duration, MixedSoakError> {
     if retries > MIXED_SOAK_CHECKPOINT_MAX_RETRIES {
         return Err(MixedSoakError::new(format!(
-            "explicit checkpoint still refused after {MIXED_SOAK_CHECKPOINT_MAX_RETRIES} retries: {refusal}"
+            "explicit checkpoint still refused after {MIXED_SOAK_CHECKPOINT_MAX_RETRIES} retries: \
+             {refusal}; memory holders at exhaustion: {}",
+            holders()
         )));
     }
     Ok(MIXED_SOAK_CHECKPOINT_RETRY_BACKOFF * retries)
+}
+
+/// Who holds the governor's memory: its admitted bytes against the budget
+/// and capacity, the active tasks by kind, queued waiters, and what the
+/// automatic checkpoint owner is doing (a running round holds a floor).
+fn governor_memory_holders(embedded: &HawDBEmbedded) -> String {
+    let governor = embedded.runtime_governor().snapshot();
+    let automatic = embedded.database().automatic_checkpoint_report();
+    let stall = embedded.database().automatic_checkpoint_stall();
+    format!(
+        "admitted_memory_bytes={} memory_budget_bytes={} memory_capacity_bytes={} \
+         active_foreground_tasks={} active_background_tasks={} active_blocking_tasks={} \
+         active_cpu_slots={} queued_admission_waiters={} overcommitted={} \
+         automatic_report={:?} automatic_stall={:?}",
+        governor.admitted_memory_bytes,
+        governor.limits.memory_budget_bytes,
+        governor.limits.memory_capacity_bytes,
+        governor.active_foreground_tasks,
+        governor.active_background_tasks,
+        governor.active_blocking_tasks,
+        governor.active_cpu_slots,
+        governor.queued_admission_waiters,
+        governor.overcommitted,
+        automatic.ok().flatten().map(|report| (
+            report.preparing,
+            report.waiting_for_handoff,
+            report.completed_checkpoints,
+            report.deferred_attempts,
+            report.preparation_admission_denial,
+        )),
+        stall.ok().flatten(),
+    )
 }
 
 /// Runs the fixture's explicit checkpoint under the bounded host retry
@@ -1245,7 +1288,9 @@ fn fixture_checkpoint_with_retries(
             Err(refusal) if explicit_checkpoint_refusal_is_retryable(&refusal) => {
                 verify_clean_after_refusal(embedded.database(), before, root)?;
                 retries += 1;
-                std::thread::sleep(checkpoint_retry_backoff(retries, &refusal)?);
+                std::thread::sleep(checkpoint_retry_backoff(retries, &refusal, || {
+                    governor_memory_holders(embedded)
+                })?);
             }
             Err(other) => return Err(error(other)),
         }

@@ -945,10 +945,13 @@ fn apply_under_memory_pressure_is_refused_retryably_and_applies_nothing() {
     );
     assert_eq!(refusal.code, "memory_saturated");
     assert!(refusal.retryable, "{refusal:?}");
+    // The deadline is set before the wait's own clock starts, so `waited`
+    // can fall a few microseconds short of the configured 30 ms; a 1 ms
+    // tolerance still catches a refusal that did not wait at all.
     assert!(
         refusal
             .waited
-            .is_some_and(|waited| waited >= Duration::from_millis(30)),
+            .is_some_and(|waited| waited >= Duration::from_millis(29)),
         "{refusal:?}"
     );
     // The default context refuses at once.

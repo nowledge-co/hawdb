@@ -1804,9 +1804,10 @@ mutation-preflight owner independently proves output refusal precedes any storag
 write call.
 The production qualification fixture counts separate preparation/execution
 admissions. Its small mixed soak funds both phases and bounded stream buffers
-with two checkpoint working-memory floors plus an 8 MiB margin (the automatic
-owner and an explicit checkpoint can each hold a floor at once, #2070),
-retains a raw dataset twice that size (2,704 nodes, 32 KiB payloads),
+with two checkpoint working-memory floors plus a 24 MiB margin for its own
+foreground and background work (the automatic owner and an explicit
+checkpoint can each hold a floor at once, #2070),
+retains a raw dataset twice that size (3,728 nodes, 32 KiB payloads),
 and preserves the 32 KiB blocking-operator/64 KiB segment-cache limits, complete
 query counts, checkpoint advancement and final zero-admission assertions.
 `api::query_request::host::tests` also covers host-scorer delivery through the
