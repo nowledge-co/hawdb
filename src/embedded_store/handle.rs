@@ -673,11 +673,15 @@ impl EmbeddedStoreHandle {
     ///
     /// Import and qualification hosts use this typed boundary instead of
     /// issuing a textual `CHECKPOINT` statement or reaching through the
-    /// facade to the storage engine. The single maintenance admission's
-    /// memory request is extended by the columnar shadow's builder-lifetime
-    /// reservation, and that pre-admitted context travels into the
-    /// checkpoint so the shadow build never issues a nested admission
-    /// against the permit this method already holds.
+    /// facade to the storage engine. It is admitted exactly like
+    /// [`crate::Database::checkpoint`] and the automatic checkpoint owner
+    /// (#2070): a 64 KiB owner charge plus the working-memory floor, so it
+    /// needs [`Self::explicit_checkpoint_capacity_required_bytes`] of
+    /// governor capacity. An enabled columnar shadow build admits its own
+    /// builder reservation (one non-waiting admission) once the checkpoint
+    /// is published, as it does after an automatic checkpoint; a refused
+    /// shadow admission fails only the shadow build, which the next
+    /// checkpoint retries.
     pub fn checkpoint(&self) -> Result<()> {
         self.checkpoint_context(&RuntimeTaskContext::default())
     }
@@ -698,15 +702,20 @@ impl EmbeddedStoreHandle {
     /// ceiling is raised without a second admission. Only an allocation
     /// refused at run time returns `ResourceBudgetExceeded`.
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -719,25 +728,21 @@ impl EmbeddedStoreHandle {
         // long wait never keeps background checkpoints suspended. The
         // checkpoint then suspends the owner, captures the real source and
         // raises the admitted ceiling if that source grew meanwhile.
-        let (shadow_admission_bytes, plan_source) = {
+        let plan_source = {
             let store = self.read_store()?;
             let database = store.graph.database();
             database.ensure_explicit_maintenance_writable()?;
-            (
-                database.columnar_shadow_admission_bytes()?,
-                database.explicit_checkpoint_plan_source()?,
-            )
+            database.explicit_checkpoint_plan_source()?
         };
-        let mut admission =
-            self.admit_explicit_checkpoint(task_context, shadow_admission_bytes, plan_source)?;
+        let mut admission = self.admit_explicit_checkpoint(task_context, plan_source)?;
         task_context.checkpoint()?;
+        // No pre-admitted columnar shadow (#2070): like the automatic owner
+        // and `Database::checkpoint_context`, an enabled shadow build admits
+        // its own builder reservation once the checkpoint is published.
         self.write_store()?
             .graph_mut()
             .database_mut()
-            .checkpoint_with_shadow_admission(
-                crate::store::ColumnarShadowAdmission::pre_admitted(shadow_admission_bytes),
-                crate::api::CheckpointAdmission::Admitted(&mut admission),
-            )
+            .checkpoint_with_admission(crate::api::CheckpointAdmission::Admitted(&mut admission))
     }
 
     /// Publishes a pending relational schema checkpoint through the admitted
@@ -760,15 +765,20 @@ impl EmbeddedStoreHandle {
     /// settle the pending checkpoint meanwhile; it is checked again once
     /// admitted.
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -791,51 +801,47 @@ impl EmbeddedStoreHandle {
         // may settle the pending checkpoint while this waits; it is checked
         // again once admitted, and the checkpoint suspends the owner before
         // it captures its source (#2063).
-        let (shadow_admission_bytes, plan_source) = {
+        let plan_source = {
             let store = self.read_store()?;
             let database = store.graph.database();
             database.ensure_explicit_maintenance_writable()?;
-            (
-                database.columnar_shadow_admission_bytes()?,
-                database.explicit_checkpoint_plan_source()?,
-            )
+            database.explicit_checkpoint_plan_source()?
         };
-        let mut admission =
-            self.admit_explicit_checkpoint(task_context, shadow_admission_bytes, plan_source)?;
+        let mut admission = self.admit_explicit_checkpoint(task_context, plan_source)?;
         task_context.checkpoint()?;
         self.write_store()?
             .graph_mut()
             .database_mut()
             .settle_pending_schema_checkpoints_internal(
-                Some(crate::store::ColumnarShadowAdmission::pre_admitted(
-                    shadow_admission_bytes,
-                )),
+                None,
                 crate::api::CheckpointAdmission::Admitted(&mut admission),
             )
     }
 
     /// The single explicit maintenance admission of a typed checkpoint
-    /// (#2070): Foreground maintenance with a memory controller whose fixed
-    /// owner charge is the blocking-operator working memory plus the
-    /// columnar shadow's builder-lifetime reservation (so the pre-admitted
-    /// shadow draws on it, never on a nested admission), with the planner's
-    /// estimate as the incremental ceiling. No store guard is held here, and
-    /// no other permit is taken: the call admits exactly once.
+    /// (#2070): Foreground maintenance with a memory controller, admitted
+    /// exactly like `Database::checkpoint_context` and the automatic owner's
+    /// rounds: the fixed 64 KiB owner charge
+    /// (`EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES`) plus the rest of the
+    /// working-memory floor up front, with the planner's estimate as the
+    /// incremental ceiling. Every checkpoint allocation is charged to the
+    /// controller as it is made, so the requirement is
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`]. No store guard
+    /// is held here, and no other permit is taken: the call admits exactly
+    /// once.
+    ///
+    /// Before this was aligned, the owner charge was also the
+    /// blocking-operator working memory (64 MiB by default) plus the
+    /// columnar shadow's builder reservation. Nothing drew on that charge:
+    /// incremental checkpoint allocations draw on the floor and the governor,
+    /// never on the owner charge, and the checkpoint stages are the same
+    /// `Database` code the 64 KiB owner runs.
     fn admit_explicit_checkpoint(
         &self,
         task_context: &RuntimeTaskContext,
-        shadow_admission_bytes: u64,
         plan_source: crate::store::GraphStore,
     ) -> Result<hawdb_storage::background::ExplicitCheckpointAdmission> {
-        let (governor, working_memory_bytes) = {
-            let store = self.read_store()?;
-            let config = store.graph.database().config();
-            (
-                store.graph.runtime_governor().clone(),
-                u64::try_from(config.execution_memory.blocking_operator_bytes.get())
-                    .unwrap_or(u64::MAX),
-            )
-        };
+        let governor = self.read_store()?.graph.runtime_governor().clone();
         // Exactly one governor admission: the scalar planning scan runs
         // before it without a permit of its own.
         // Invariant (#2070): no store guard, runtime guard or suspension is held while queued.
@@ -843,11 +849,21 @@ impl EmbeddedStoreHandle {
             &plan_source,
             &governor,
             task_context,
-            working_memory_bytes.saturating_add(shadow_admission_bytes),
+            hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
             // The typed maintenance permit this replaces was blocking.
             true,
             false,
         )
+    }
+
+    /// The runtime governor memory capacity an explicit checkpoint or
+    /// schema settle of this handle needs ([`Self::checkpoint_context`],
+    /// [`Self::settle_pending_schema_checkpoints_context`]); see
+    /// [`crate::Database::explicit_checkpoint_capacity_required_bytes`].
+    /// Equal to [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the
+    /// requirement of an automatic checkpoint round (#2070).
+    pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
+        crate::api::explicit_checkpoint_capacity_required_bytes()
     }
 
     /// Declared property descriptors with their tables, types, states and
@@ -957,6 +973,14 @@ impl EmbeddedStoreHandle {
         self.write_store()?.retry_search_projection_cleanup(options)
     }
 
+    /// Runs a Cypher statement under this handle's runtime admission.
+    ///
+    /// Cypher `CHECKPOINT` runs under the query's own admitted permit with
+    /// no nested admission (#2070), so that permit's memory reservation must
+    /// be at least [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]; a
+    /// smaller one is refused before any checkpoint work starts with a
+    /// non-retryable `HawDBError::ResourceBudgetExceeded`. The typed
+    /// [`Self::checkpoint`] has no such dependency on the query permit.
     pub fn query_with_report(&self, cypher: &str) -> Result<EmbeddedQueryOutput> {
         self.query_with_params_with_report(cypher, &BTreeMap::new())
     }

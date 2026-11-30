@@ -225,6 +225,9 @@ pub struct AutomaticCheckpointStall {
     /// until a governor with enough capacity replaces it. Derived from the
     /// configured capacity, so it is correct right after open or a governor
     /// replacement, before any round, and does not follow host busyness.
+    /// Explicit checkpoints and schema settles have the same requirement on
+    /// every handle type (`explicit_checkpoint_capacity_required_bytes`), so
+    /// while this is set they are refused too, non-retryably (#2070).
     pub capacity_below_checkpoint_floor: bool,
     /// The governor's current dynamic memory budget (capacity bounded by
     /// sensed availability) is below the floor, evaluated on every call.

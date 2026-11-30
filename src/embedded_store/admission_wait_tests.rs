@@ -1205,8 +1205,9 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
             &BTreeMap::from([("value".into(), Value::String("o".repeat(60_000)))]),
         )
         .unwrap();
-    let shadow = database.columnar_shadow_admission_bytes().unwrap();
-    let owner = 32 * 1024 + shadow;
+    // The handle's owner charge is the automatic owner's 64 KiB (#2070; it
+    // was the blocking-operator memory plus the columnar shadow allowance).
+    let owner = hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
     // The owner charge and the working-memory floor fit the budget up front
     // (#2070; the budget was 1 MiB before the floor); the oversized record's
     // memory beyond the floor does not while another active task holds the
@@ -1271,7 +1272,7 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
 #[test]
 fn typed_checkpoint_below_the_floor_is_refused_at_once_not_retryable() {
     // #2070: the handle's single admission reserves the checkpoint
-    // working-memory floor with its owner charge. A governor whose capacity
+    // working-memory floor with its 64 KiB owner charge. A governor whose capacity
     // is below it refuses at once, never queues and holds nothing.
     let capacity = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - (1 << 20);
     let governor = RuntimeGovernor::new(
@@ -1307,7 +1308,16 @@ fn typed_checkpoint_below_the_floor_is_refused_at_once_not_retryable() {
         assert!(!error.is_retryable());
         assert_eq!(refusal.waited, None);
         assert_eq!(refusal.available, capacity);
-        assert!(refusal.requested > crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+        // The same requirement as the automatic owner's (#2070): the
+        // 64 KiB owner charge plus the rest of the floor, nothing more.
+        assert_eq!(
+            refusal.requested,
+            crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+        );
+        assert_eq!(
+            refusal.requested,
+            handle.explicit_checkpoint_capacity_required_bytes()
+        );
     }
     assert!(started.elapsed() < hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT);
     let snapshot = governor.snapshot();
@@ -1317,4 +1327,159 @@ fn typed_checkpoint_below_the_floor_is_refused_at_once_not_retryable() {
     assert!(!handle.storage_handle_poisoned().unwrap());
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A durable handle without an automatic owner, so the files under `root`
+/// change only through the calls a test makes.
+fn ownerless_durable_handle(
+    governor: &RuntimeGovernor,
+    name: &str,
+) -> (EmbeddedStoreHandle, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-{name}-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let config = DatabaseConfig::default();
+    let mut database = Database::open_with_config(
+        &root,
+        DatabaseConfig {
+            runtime_capabilities: config
+                .runtime_capabilities
+                .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+            ..config
+        },
+    )
+    .unwrap();
+    database.query("CREATE (:Memory {id: 'durable'})").unwrap();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    (
+        EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap(),
+        root,
+    )
+}
+
+fn files_and_lengths(root: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.path(), metadata.len()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn cypher_checkpoint_in_a_handle_query_below_the_floor_is_refused_before_any_work() {
+    // #2070: the handle admits a CHECKPOINT query with the checkpoint
+    // working-memory floor as its memory, and the checkpoint runs under
+    // that permit. A caller context that caps the reservation below the
+    // floor is refused before any checkpoint work starts.
+    let governor = governor(4, 2);
+    let (handle, root) = ownerless_durable_handle(&governor, "cypher-checkpoint-below-floor");
+    let floor = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let below = floor - 1;
+    let files = files_and_lengths(&root);
+    let capped = RuntimeTaskContext::default()
+        .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(below, u64::MAX));
+    let error = handle
+        .query_with_params_with_report_options_context(
+            "CHECKPOINT",
+            &BTreeMap::new(),
+            EmbeddedQueryReportOptions::default(),
+            &capped,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "resource_budget_exceeded");
+    assert!(!error.is_retryable(), "{error:?}");
+    let HawDBError::ResourceBudgetExceeded(refused) = &error else {
+        panic!("expected a typed budget refusal, got {error:?}");
+    };
+    assert!(!refused.retryable);
+    assert_eq!(refused.scope, hawdb_core::ResourceBudgetScope::Query);
+    assert_eq!(refused.requested, floor);
+    assert_eq!(refused.budget, below);
+    assert!(
+        refused.message.contains(&format!(
+            "a query that runs CHECKPOINT needs a permit with at least {floor} bytes of memory \
+             (has {below})"
+        )),
+        "{}",
+        refused.message
+    );
+    assert_idle(&governor);
+    assert_eq!(files_and_lengths(&root), files, "nothing was written");
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    // The handle's own permit for a CHECKPOINT query covers the floor.
+    handle.query_with_report("CHECKPOINT").unwrap();
+    assert_ne!(files_and_lengths(&root), files);
+    assert_idle(&governor);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A pinned 4-CPU governor whose memory capacity and budget are `capacity`.
+fn capacity_governor(capacity: u64) -> RuntimeGovernor {
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig::shared_host(),
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(
+                Some(4 * capacity),
+                Some(4 * capacity),
+                None,
+                None,
+                None,
+            ),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    governor.pin_resources();
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, capacity);
+    governor
+}
+
+#[test]
+fn handle_explicit_checkpoint_requirement_is_the_refusal_line() {
+    // #2070: the handle's explicit checkpoint needs exactly the automatic
+    // owner's floor (it used to add 64 MiB of blocking-operator memory).
+    let required = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+    let governor = capacity_governor(required - 1);
+    let (handle, root) = ownerless_durable_handle(&governor, "handle-requirement-short");
+    assert_eq!(
+        handle.explicit_checkpoint_capacity_required_bytes(),
+        required
+    );
+    let error = handle.checkpoint().unwrap_err();
+    let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+        panic!("expected an admission refusal, got {error:?}");
+    };
+    assert_eq!(refusal.code, "memory_saturated");
+    assert!(!refusal.retryable);
+    assert_eq!(refusal.waited, None);
+    assert_eq!(refusal.requested, required);
+    assert_eq!(refusal.available, required - 1);
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+
+    let governor = capacity_governor(required);
+    let (handle, root) = ownerless_durable_handle(&governor, "handle-requirement-exact");
+    let files = files_and_lengths(&root);
+    handle.checkpoint().unwrap();
+    assert_ne!(files_and_lengths(&root), files);
+    assert_idle(&governor);
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
 }

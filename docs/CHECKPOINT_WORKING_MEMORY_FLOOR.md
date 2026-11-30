@@ -166,7 +166,11 @@ whole round (owner, floor, leases).
   floor exceed governor capacity they return at once, before planning and
   without waiting, `HawDBError::RuntimeAdmissionRefused` with code
   `memory_saturated`, `requested` = owner charge + floor, `available` =
-  capacity and `retryable: false`; nothing is admitted or held. Nothing
+  capacity and `retryable: false`; nothing is admitted or held. For
+  `checkpoint` and `settle_pending_schema_checkpoints` the owner charge is
+  the same 64 KiB as the automatic owner's on all three handle types, so
+  their requirement is exactly the floor and
+  `capacity_below_checkpoint_floor` also means they are refused. Nothing
   drains the overlay or the WAL in this state, so hosts must not run below
   the floor (Mem turns its HawDB side off). Synchronous schema checkpoints
   inside commit, recovery and branch selection are exempt: they are only
@@ -187,10 +191,51 @@ published (for a backup, before the copy). A charge beyond the floor that is
 refused partway through is `ResourceBudgetExceeded` with the governor's
 `retryable` decision.
 
-A Cypher `CHECKPOINT` inside an already admitted query does not reserve the
-floor: it runs under the caller's permit and charges the query's memory
-reservation, which bounds it; a charge beyond that reservation is a
-`ResourceBudgetExceeded` refusal of the query.
+#### One requirement for automatic and explicit checkpoints
+
+An explicit checkpoint or schema settle needs the same governor memory
+capacity as an automatic round: `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
+(17,949,600 bytes by default), reported by
+`explicit_checkpoint_capacity_required_bytes()` on `Database`,
+`ConcurrentDatabase` and `EmbeddedStoreHandle`. With capacity equal to it the
+call is admitted; one byte less and it is refused at once as above.
+
+| Path | Owner charge | Requirement (default) |
+|---|---|---|
+| Automatic round | 64 KiB | 17,949,600 |
+| `Database` / `ConcurrentDatabase` checkpoint, settle | 64 KiB | 17,949,600 |
+| `EmbeddedStoreHandle` checkpoint, settle | 64 KiB (was 64 MiB blocking-operator memory + columnar shadow reservation) | 17,949,600 (was 84,992,928 with the shadow off, plus at least 208 MiB with it on) |
+
+The handle's former 64 MiB charge protected nothing: incremental checkpoint
+allocations draw on the floor and then the governor, never on the fixed owner
+charge (`crates/qos/src/runtime/working_memory/incremental.rs`), and the
+handle runs the same `Database` checkpoint code as the 64 KiB paths. The
+columnar shadow (off by default) is not part of any checkpoint requirement:
+after publication its build makes one non-waiting admission of its own
+builder reservation, on every path, and a refusal fails only the shadow
+build, which the next checkpoint retries.
+
+#### Cypher `CHECKPOINT` inside an admitted query
+
+A Cypher `CHECKPOINT` inside an already admitted query (`Database` and
+`ConcurrentDatabase` queries with a governed `RuntimeTaskContext`, and
+`EmbeddedStoreHandle` queries) takes no admission of its own: it runs under
+the caller's permit and charges the query's memory reservation, which bounds
+it. The permit must therefore cover the floor itself. Rule: **a query that
+runs `CHECKPOINT` needs a permit whose memory reservation
+(`RuntimeTaskContext::memory_reservation`) is at least
+`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`**. A smaller permit is refused before
+any checkpoint work starts (no planning, no writer, nothing written, the
+handle stays usable) with a non-retryable `ResourceBudgetExceeded`
+(`scope` = query, `requested` = the floor, `budget` = the reservation,
+`budget_option` = `RuntimeTaskContext.memory_reservation.memory_bytes`) whose
+message is "a query that runs CHECKPOINT needs a permit with at least
+17949600 bytes of memory (has N) ...". A governed task context with no memory
+reservation at all (only a memory target or I/O controller) counts as 0 bytes
+and is refused too. A charge beyond the reservation during the checkpoint is
+still a `ResourceBudgetExceeded` refusal of the query. A query without
+resource controllers runs `CHECKPOINT` through the ordinary explicit
+admission (`checkpoint_context`) instead.
 
 Hosts that must not run without automatic checkpoints can compare
 `capacity_below_checkpoint_floor` after open and refuse to start.

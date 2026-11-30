@@ -941,3 +941,198 @@ fn the_unused_floor_is_released_once_the_checkpoint_is_published() {
     drop(admission);
     assert_idle(&governor);
 }
+
+/// Every file under `root` with its length: unchanged means nothing was
+/// written (no WAL record, no checkpoint generation, no staging file).
+fn files_and_lengths(root: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push((entry.path(), metadata.len()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The task of an admitted query permit reserving `memory_bytes`.
+fn query_permit(
+    governor: &RuntimeGovernor,
+    memory_bytes: u64,
+) -> (hawdb_qos::RuntimePermit, RuntimeTaskContext) {
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(memory_bytes, 0))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    assert!(task.has_resource_controllers());
+    (permit, task)
+}
+
+/// The refusal of Cypher `CHECKPOINT` under a permit of `has` bytes (#2070):
+/// typed, query-scoped, not retryable, stating the rule and the size needed.
+fn assert_permit_below_floor_refusal(error: HawDBError, has: u64) {
+    assert_eq!(error.code(), "resource_budget_exceeded");
+    assert!(!error.is_retryable(), "{error:?}");
+    let HawDBError::ResourceBudgetExceeded(refused) = &error else {
+        panic!("expected a typed budget refusal, got {error:?}");
+    };
+    assert!(!refused.retryable);
+    assert_eq!(
+        refused.resource,
+        hawdb_core::ResourceBudgetKind::MemoryBytes
+    );
+    assert_eq!(refused.scope, hawdb_core::ResourceBudgetScope::Query);
+    assert_eq!(refused.requested, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    assert_eq!(refused.budget, has);
+    assert_eq!(
+        refused.budget_option,
+        "RuntimeTaskContext.memory_reservation.memory_bytes"
+    );
+    let expected = format!(
+        "a query that runs CHECKPOINT needs a permit with at least \
+         {CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES} bytes of memory (has {has})"
+    );
+    assert!(refused.message.contains(&expected), "{}", refused.message);
+    assert!(error.to_string().contains(&expected), "{error}");
+}
+
+#[derive(Debug)]
+struct NoopMemoryTarget;
+
+impl hawdb_core::RuntimeMemoryTarget for NoopMemoryTarget {
+    fn target_bytes(&self, hard_limit: u64) -> u64 {
+        hard_limit
+    }
+}
+
+#[test]
+fn cypher_checkpoint_under_a_permit_below_the_floor_is_refused_before_any_work() {
+    // #2070: Cypher CHECKPOINT in an admitted query runs under the query's
+    // permit with no nested admission, so the permit must cover the floor.
+    // Below it the query is refused before any checkpoint work starts.
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let governor = pinned_governor(4, 4 * GIB);
+    db.set_runtime_governor(governor.clone());
+    let checkpoint = crate::QueryRequest::new("CHECKPOINT");
+    let before = checkpointed(&db);
+    let epoch = db.commit_epoch().unwrap();
+    let files = files_and_lengths(&fixture.0);
+
+    let below = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1;
+    let (permit, task) = query_permit(&governor, below);
+    let admissions = governor.snapshot().admissions;
+    assert_permit_below_floor_refusal(
+        db.query_request(checkpoint.with_task_context(&task))
+            .unwrap_err(),
+        below,
+    );
+    drop(permit);
+    // A governed context that reserves no memory (only a memory target)
+    // funds nothing: its permit size is 0.
+    let target_only = RuntimeTaskContext::default().with_memory_target(Arc::new(NoopMemoryTarget));
+    assert!(target_only.memory_reservation().is_none());
+    assert_permit_below_floor_refusal(
+        db.query_request(checkpoint.with_task_context(&target_only))
+            .unwrap_err(),
+        0,
+    );
+    // Nothing ran: no admission beyond the caller's permit, no checkpoint,
+    // no commit, no file written, nothing held, not poisoned.
+    assert_eq!(governor.snapshot().admissions, admissions);
+    assert_idle(&governor);
+    assert_eq!(checkpointed(&db), before);
+    assert_eq!(db.commit_epoch().unwrap(), epoch);
+    assert_eq!(files_and_lengths(&fixture.0), files);
+    assert!(!db.storage_handle_poisoned().unwrap());
+    assert_eq!(
+        db.synchronous_schema_checkpoint_memory_report().runs,
+        0,
+        "no checkpoint work was measured"
+    );
+
+    // A permit of exactly the floor checkpoints under that permit.
+    let (permit, task) = query_permit(&governor, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    let admissions = governor.snapshot().admissions;
+    db.query_request(checkpoint.with_task_context(&task))
+        .unwrap();
+    assert_eq!(governor.snapshot().admissions, admissions);
+    assert!(checkpointed(&db) > before, "{before:?}");
+    drop(permit);
+    assert_idle(&governor);
+
+    // ConcurrentDatabase routes CHECKPOINT to the same execution path.
+    let db = db.into_concurrent();
+    db.query("CREATE (:Memory {id: 'after-checkpoint'})")
+        .unwrap();
+    let epoch = db.commit_epoch().unwrap();
+    let files = files_and_lengths(&fixture.0);
+    let (permit, task) = query_permit(&governor, below);
+    assert_permit_below_floor_refusal(
+        db.query_request(checkpoint.with_task_context(&task))
+            .unwrap_err(),
+        below,
+    );
+    drop(permit);
+    assert_idle(&governor);
+    assert_eq!(db.commit_epoch().unwrap(), epoch);
+    assert_eq!(files_and_lengths(&fixture.0), files);
+    // Still usable: a floor-sized permit checkpoints (a new generation is
+    // written).
+    let (permit, task) = query_permit(&governor, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    db.query_request(checkpoint.with_task_context(&task))
+        .unwrap();
+    assert_ne!(files_and_lengths(&fixture.0), files);
+    drop(permit);
+    assert_idle(&governor);
+}
+
+#[test]
+fn explicit_checkpoint_requirement_is_the_refusal_line() {
+    // #2070: the exposed requirement is the automatic owner's floor and the
+    // exact capacity at which explicit checkpoint and settle are admitted.
+    let fixture = Fixture::new();
+    let mut db = seeded(&fixture, 8);
+    let required = db.explicit_checkpoint_capacity_required_bytes();
+    assert_eq!(required, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    // One byte short: refused at once, not retryable, nothing admitted.
+    let governor = capacity_governor(required - 1);
+    db.set_runtime_governor(governor.clone());
+    assert_eq!(
+        assert_below_floor_refusal(db.checkpoint().unwrap_err(), required - 1),
+        required
+    );
+    assert_eq!(governor.snapshot().admissions, 0);
+    // Exactly the requirement: admitted and published.
+    let governor = capacity_governor(required);
+    db.set_runtime_governor(governor.clone());
+    let before = checkpointed(&db);
+    db.checkpoint().unwrap();
+    assert!(checkpointed(&db) > before);
+    assert_idle(&governor);
+
+    let governor = capacity_governor(required - 1);
+    db.set_runtime_governor(governor.clone());
+    let db = db.into_concurrent();
+    assert_eq!(db.explicit_checkpoint_capacity_required_bytes(), required);
+    db.query("CREATE (:Memory {id: 'concurrent'})").unwrap();
+    let files = files_and_lengths(&fixture.0);
+    assert_eq!(
+        assert_below_floor_refusal(db.checkpoint().unwrap_err(), required - 1),
+        required
+    );
+    assert_eq!(governor.snapshot().admissions, 0);
+    assert_eq!(files_and_lengths(&fixture.0), files);
+    assert!(governor.update_resources(tight_resources(required)));
+    assert_eq!(governor.snapshot().limits.memory_capacity_bytes, required);
+    db.checkpoint().unwrap();
+    assert_ne!(files_and_lengths(&fixture.0), files);
+    assert_idle(&governor);
+}

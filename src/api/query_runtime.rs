@@ -537,8 +537,18 @@ impl RuntimePlanningContext<'_> {
             cypher::Statement::Explain(explain) if !explain.analyze => {
                 (false, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
             }
+            // CHECKPOINT runs under the permit this plan admits, with no
+            // nested admission, so the permit reserves the checkpoint
+            // working-memory floor (#2070); a smaller caller permit is
+            // refused (`caller_permit_checkpoint_refusal`).
+            cypher::Statement::Checkpoint => (
+                true,
+                super::database_maintenance::CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES,
+                0,
+                false,
+                1,
+            ),
             cypher::Statement::SetSystemVariable(_)
-            | cypher::Statement::Checkpoint
             | cypher::Statement::BeginTransaction
             | cypher::Statement::Commit
             | cypher::Statement::Rollback => (true, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1),
@@ -728,6 +738,15 @@ fn is_bounded_point_read(plan: &PhysicalPlan) -> bool {
 
 impl Database {
     /// Executes an ordinary Cypher request with optional typed engine scoring.
+    ///
+    /// Cypher `CHECKPOINT` under a governed `task_context` (one carrying the
+    /// runtime governor's resource controllers, i.e. an already admitted
+    /// query) runs under that permit with no nested admission (#2070), so
+    /// the permit's memory reservation must be at least
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. A smaller one is
+    /// refused before any checkpoint work starts with a non-retryable
+    /// [`HawDBError::ResourceBudgetExceeded`]; see
+    /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<QueryOutput> {
         let options = QueryExecutionOptions::for_request(request, None);
         let empty = BTreeMap::new();
@@ -959,7 +978,10 @@ impl Database {
                 // An admitted query already holds its permit: run under it,
                 // charging the checkpoint's allocations to the caller's
                 // reservation at the caller's priority, rather than queueing
-                // a nested admission behind itself (#2070).
+                // a nested admission behind itself (#2070). The permit must
+                // cover the checkpoint working-memory floor: a smaller one is
+                // refused, typed and not retryable, before any checkpoint
+                // work starts (`caller_permit_checkpoint_refusal`).
                 Some(task) if task.has_resource_controllers() => self.checkpoint_internal(
                     None,
                     super::database_maintenance::CheckpointAdmission::PreAdmitted(task),

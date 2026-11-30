@@ -1,16 +1,17 @@
 # Explicit checkpoint, backup and compaction take governor memory admission (#2070)
 
-Owner: `api::automatic_checkpoint::tests::explicit_admission`; `embedded_store::admission_wait_tests::typed_checkpoint_admits_once_on_a_one_cpu_governor`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit`; `runtime::progress_floor_tests` (hawdb-qos); `tests/row_page_compaction.rs::row_page_compaction_admits_before_building_and_shares_shadow_capacity`; `docs/tla/HawDBRuntimeAdmission.tla`
+Owner: `api::automatic_checkpoint::tests::explicit_admission`; `embedded_store::admission_wait_tests::typed_checkpoint_admits_once_on_a_one_cpu_governor`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_a_handle_query_below_the_floor_is_refused_before_any_work`; `embedded_store::admission_wait_tests::handle_explicit_checkpoint_requirement_is_the_refusal_line`; `runtime::progress_floor_tests` (hawdb-qos); `tests/row_page_compaction.rs::row_page_compaction_admits_before_building_and_shares_shadow_capacity`; `docs/tla/HawDBRuntimeAdmission.tla`
 Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/qos:hawdb_qos_tests` (existing qos lane); `//:hawdb_unit_row_page_compaction_admission_tests` (existing); `//docs/tla:HawDBRuntimeAdmission_check` (existing model check)
-Replay: `cargo test --locked -p hawdb --lib explicit_admission`; `cargo test --locked -p hawdb --lib typed_checkpoint_admits_once`; `cargo test --locked -p hawdb --lib cypher_checkpoint_in_an_admitted_query`; `cargo test --locked -p hawdb-qos --lib progress_floor`; `cargo test --locked -p hawdb --test row_page_compaction admits_before_building`; `bazel test //docs/tla:HawDBRuntimeAdmission_check`
+Replay: `cargo test --locked -p hawdb --lib explicit_admission`; `cargo test --locked -p hawdb --lib typed_checkpoint_admits_once`; `cargo test --locked -p hawdb --lib cypher_checkpoint`; `cargo test --locked -p hawdb --lib explicit_checkpoint_requirement_is_the_refusal_line`; `cargo test --locked -p hawdb-qos --lib progress_floor`; `cargo test --locked -p hawdb --test row_page_compaction admits_before_building`; `bazel test //docs/tla:HawDBRuntimeAdmission_check`
 
 An explicit `Database::checkpoint` used to prepare with a default work
 context: no checkpoint stage was charged to the runtime governor. Explicit
 checkpoint, settle, backup and both relational compactions (and
 `ConcurrentDatabase::checkpoint`, `EmbeddedStoreHandle::checkpoint`) are now
 admitted as Foreground maintenance with a memory controller: a 64 KiB owner
-(the compaction allowance for compaction, blocking-operator memory plus the
-columnar shadow allowance for the embedded handle), the planner's estimate as
+(the compaction allowance for compaction; the embedded handle's former
+blocking-operator memory plus columnar shadow allowance is gone, see below),
+the planner's estimate as
 the incremental ceiling, every allocation charged at Foreground priority.
 
 The family pins, on pinned governors and a durable store without an
@@ -109,3 +110,26 @@ out). The qos case
 `waiting_floor_admission_queues_for_owner_and_floor_together` pins the
 waiting form, including the process-policy reservation split.
 Replay: `cargo test --locked -p hawdb --lib floor`; `cargo test --locked -p hawdb-qos --lib waiting_floor`.
+
+One requirement, and the Cypher `CHECKPOINT` permit rule (#2070 review):
+explicit checkpoint and settle need exactly
+`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES` of governor capacity on `Database`,
+`ConcurrentDatabase` and `EmbeddedStoreHandle`, the automatic owner's
+requirement, reported by `explicit_checkpoint_capacity_required_bytes()`.
+`explicit_checkpoint_requirement_is_the_refusal_line` (Database,
+ConcurrentDatabase) and `handle_explicit_checkpoint_requirement_is_the_refusal_line`
+pin that capacity = requirement checkpoints and requirement - 1 is refused at
+once (`memory_saturated`, not retryable, `requested` = requirement).
+`cypher_checkpoint_under_a_permit_below_the_floor_is_refused_before_any_work`
+runs `CHECKPOINT` under a query permit of floor - 1 bytes on `Database` and
+`ConcurrentDatabase`, and under a governed context with no memory reservation:
+each returns the non-retryable query-scoped `ResourceBudgetExceeded` stating
+"a query that runs CHECKPOINT needs a permit with at least 17949600 bytes of
+memory (has N)", with no admission beyond the caller's, no file written (every
+file and length under the store unchanged), the commit and checkpoint epochs
+unchanged and the handle unpoisoned; a floor-sized permit then checkpoints.
+`cypher_checkpoint_in_a_handle_query_below_the_floor_is_refused_before_any_work`
+does the same through an `EmbeddedStoreHandle` query whose context caps the
+reservation, then checkpoints with the handle's own permit (a `CHECKPOINT`
+query is now admitted with the floor as its memory). Without the gate both
+refusal cases fail: the query returns `Ok` and checkpoints (verified).

@@ -21,7 +21,9 @@ pub(crate) enum CheckpointAdmission<'a> {
     /// the checkpoint's memory is charged to this task (its reservation and
     /// controller, at the caller's priority), with no nested admission. Its
     /// I/O stays unmetered as before: the query's own I/O reservation is not
-    /// sized for a checkpoint.
+    /// sized for a checkpoint. A task whose memory reservation is below
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] is refused before any
+    /// checkpoint work starts; see [`caller_permit_checkpoint_refusal`].
     PreAdmitted(&'a hawdb_core::RuntimeTaskContext),
 }
 
@@ -223,15 +225,20 @@ impl Database {
     /// and only a charge refused at run time returns
     /// [`HawDBError::ResourceBudgetExceeded`].
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -240,6 +247,23 @@ impl Database {
     pub fn checkpoint_context(&mut self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
         task.checkpoint()?;
         self.checkpoint_internal(None, CheckpointAdmission::Admit(task))
+    }
+
+    /// The runtime governor memory capacity that [`Self::checkpoint_context`]
+    /// and [`Self::settle_pending_schema_checkpoints_context`] need (#2070):
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] (17,949,600 bytes
+    /// with the default configuration), the fixed 64 KiB owner charge plus
+    /// the rest of the floor. It is the same requirement as an automatic
+    /// checkpoint round's, and the same on [`crate::ConcurrentDatabase`] and
+    /// [`crate::EmbeddedStoreHandle`]. With a governor capacity of exactly
+    /// this many bytes the call is admitted (when the memory is free); one
+    /// byte less and it is refused at once with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`]. Memory a checkpoint needs
+    /// beyond the floor is admitted incrementally and is not part of this
+    /// requirement. Backup and the relational compactions add their own
+    /// allowances to it.
+    pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
+        explicit_checkpoint_capacity_required_bytes()
     }
 
     /// Publishes a pending relational schema checkpoint now, at a time the
@@ -282,15 +306,20 @@ impl Database {
     /// [`Self::checkpoint_context`], including its ordering: the admission
     /// wait happens before the automatic owner is suspended.
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -563,18 +592,15 @@ impl Database {
         result
     }
 
-    /// Checkpoint entry carrying an explicit pre-admitted columnar-shadow
-    /// context, for callers that already hold a governor permit and
-    /// extended it by [`Database::columnar_shadow_admission_bytes`]. The
-    /// shadow build then draws only against the passed token — it never
-    /// touches the governor, so nested admission cannot deadlock a
-    /// constrained configuration.
-    pub(crate) fn checkpoint_with_shadow_admission(
+    /// Checkpoint entry for a caller that made the explicit admission itself
+    /// (the embedded store handle, #2070). An enabled columnar shadow admits
+    /// its own builder reservation after publication, as for the automatic
+    /// owner and [`Self::checkpoint_context`].
+    pub(crate) fn checkpoint_with_admission(
         &mut self,
-        shadow_admission: crate::store::ColumnarShadowAdmission,
         admission: CheckpointAdmission<'_>,
     ) -> Result<()> {
-        self.checkpoint_internal(Some(shadow_admission), admission)
+        self.checkpoint_internal(None, admission)
     }
 
     /// Refuses explicit maintenance on a read-only handle before any
@@ -608,6 +634,14 @@ impl Database {
         shadow_admission: Option<crate::store::ColumnarShadowAdmission>,
         admission: CheckpointAdmission<'_>,
     ) -> Result<()> {
+        // Cypher `CHECKPOINT` under an admitted query's permit takes no
+        // admission of its own: refuse a permit below the floor before any
+        // checkpoint work starts (#2070).
+        if let CheckpointAdmission::PreAdmitted(task) = &admission
+            && let Some(refusal) = caller_permit_checkpoint_refusal(task)
+        {
+            return Err(refusal);
+        }
         let _descriptor_operation = self.internal_descriptor_operation()?;
         self.ensure_writable()?;
         let started = hawdb_core::time::Instant::now();
@@ -2526,4 +2560,65 @@ pub(crate) fn admit_explicit_checkpoint(
         task,
         wait,
     )
+}
+
+/// The runtime governor memory capacity an explicit checkpoint or schema
+/// settle needs (#2070): the fixed 64 KiB owner charge plus the rest of the
+/// checkpoint working-memory floor, both admitted up front. Equal to the
+/// requirement of an automatic checkpoint round,
+/// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], on every handle.
+pub(crate) const fn explicit_checkpoint_capacity_required_bytes() -> u64 {
+    hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES
+        + hawdb_storage::background::EXPLICIT_CHECKPOINT_FLOOR_BEYOND_OWNER_BYTES
+}
+const _: () = assert!(
+    explicit_checkpoint_capacity_required_bytes() == crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+);
+
+/// The memory a query permit must carry to run Cypher `CHECKPOINT` under
+/// it: the checkpoint working-memory floor (#2070).
+pub(crate) const CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES: u64 =
+    crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+
+/// The refusal of Cypher `CHECKPOINT` run under the permit of an already
+/// admitted query (#2070) whose memory reservation is below
+/// [`CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES`]. Such a checkpoint takes no
+/// admission of its own, so the caller's reservation must fund the floor.
+///
+/// The permit size is the task's `RuntimeTaskContext::memory_reservation`:
+/// the memory the runtime governor admitted for the query. A task that
+/// carries resource controllers but no memory reservation (for example
+/// only a memory target or an I/O wave controller) reserves no memory, so
+/// its size is 0 and it is refused too: running the checkpoint under it
+/// would leave the floor unfunded.
+///
+/// The refusal is a non-retryable query-scoped
+/// [`HawDBError::ResourceBudgetExceeded`]: a retry under the same permit
+/// cannot widen it. Checked before any checkpoint work starts.
+pub(crate) fn caller_permit_checkpoint_refusal(
+    task: &hawdb_core::RuntimeTaskContext,
+) -> Option<HawDBError> {
+    let has = task
+        .memory_reservation()
+        .map_or(0, hawdb_core::RuntimeMemoryReservation::memory_bytes);
+    let needed = CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES;
+    (has < needed).then(|| {
+        HawDBError::from(hawdb_core::ResourceBudgetError {
+            resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+            scope: hawdb_core::ResourceBudgetScope::Query,
+            owner: "Cypher CHECKPOINT".to_string(),
+            memory_class: Some("checkpoint_working_memory"),
+            requested: needed,
+            used: 0,
+            budget: has,
+            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            message: format!(
+                "a query that runs CHECKPOINT needs a permit with at least {needed} bytes of \
+                 memory (has {has}): CHECKPOINT runs under the query's own permit, which must \
+                 cover the checkpoint working-memory floor; admit the query with more memory, \
+                 or call checkpoint_context instead"
+            ),
+            retryable: false,
+        })
+    })
 }

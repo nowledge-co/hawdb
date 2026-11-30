@@ -414,15 +414,20 @@ impl ConcurrentDatabase {
     /// the source is captured once admitted and the admitted ceiling raised
     /// if it grew, without a second admission.
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -436,6 +441,13 @@ impl ConcurrentDatabase {
             .lock()
             .map_err(|_| checkpoint_coordinator_poisoned_error())?;
         self.checkpoint_serialized(task)
+    }
+
+    /// The runtime governor memory capacity that [`Self::checkpoint_context`]
+    /// and [`Self::settle_pending_schema_checkpoints_context`] need; see
+    /// [`Database::explicit_checkpoint_capacity_required_bytes`] (#2070).
+    pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
+        super::database_maintenance::explicit_checkpoint_capacity_required_bytes()
     }
 
     /// Publishes a pending relational schema checkpoint now and returns
@@ -457,15 +469,20 @@ impl ConcurrentDatabase {
     /// admission wait, cancellation and deadline, admitted and ordered
     /// exactly like [`Self::checkpoint_context`].
     ///
-    /// Working-memory floor (#2081, #2070): the admission reserves
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] up front with the
-    /// owner charge, and returns the unused part once the checkpoint is
-    /// published. When the owner charge plus the floor exceed the runtime
-    /// governor's memory capacity the call is refused at once, before
-    /// planning and without waiting, with a non-retryable
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
-    /// nothing; hosts must not run in that state. A refusal because other
-    /// work holds the memory is retryable.
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -680,6 +697,16 @@ impl ConcurrentDatabase {
         self.query_request(super::QueryRequest::new(cypher_text).with_params(parameters))
     }
 
+    /// Executes a Cypher request through the shared handle.
+    ///
+    /// Cypher `CHECKPOINT` under a governed `task_context` (one carrying the
+    /// runtime governor's resource controllers, i.e. an already admitted
+    /// query) runs under that permit with no nested admission (#2070), so
+    /// the permit's memory reservation must be at least
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. A smaller one is
+    /// refused before any checkpoint work starts with a non-retryable
+    /// `HawDBError::ResourceBudgetExceeded`; see
+    /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&self, request: super::QueryRequest<'_>) -> Result<QueryOutput> {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let cypher_text = request.cypher;
