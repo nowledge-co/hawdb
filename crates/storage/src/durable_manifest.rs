@@ -19,6 +19,10 @@ use crate::artifact_files::{
     checkpoint_generation_file, property_projection_manifest_generation_file,
     property_spill_manifest_generation_file, wal_generation_file,
 };
+use crate::checkpoint_block_manifest::{
+    BLOCK_MANIFEST_DIGEST_BYTES, BLOCK_MANIFEST_FORMAT_VERSION, BLOCK_MANIFEST_HEADER_BYTES,
+    MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES,
+};
 use crate::checkpoint_closure::{digest_closure_artifact, CheckpointArtifactInput};
 use crate::file_io::{self as fs, File};
 use crate::immutable_object::ObjectKind;
@@ -58,6 +62,12 @@ pub struct DurableManifest {
     pub canonical_manifest_encoded_len: Option<u64>,
     pub canonical_manifest_encoded_checksum: Option<u64>,
     pub canonical_manifest_encoded_sha256: Option<Sha256Digest>,
+    /// Optional block-generation manifest reference. All three fields are
+    /// present or absent together; the object binds the table, descriptors and
+    /// spill closure.
+    pub checkpoint_block_manifest_format_version: Option<u16>,
+    pub checkpoint_block_manifest_encoded_len: Option<u64>,
+    pub checkpoint_block_manifest_encoded_sha256: Option<Sha256Digest>,
     pub canonical_adjacency_generation_artifacts: Option<CanonicalAdjacencyGenerationArtifacts>,
     pub property_spill_manifest_encoded_len: Option<u64>,
     pub property_spill_manifest_encoded_checksum: Option<u64>,
@@ -388,6 +398,9 @@ impl DurableManifest {
             canonical_manifest_encoded_len: None,
             canonical_manifest_encoded_checksum: None,
             canonical_manifest_encoded_sha256: None,
+            checkpoint_block_manifest_format_version: None,
+            checkpoint_block_manifest_encoded_len: None,
+            checkpoint_block_manifest_encoded_sha256: None,
             canonical_adjacency_generation_artifacts: None,
             property_spill_manifest_encoded_len: None,
             property_spill_manifest_encoded_checksum: None,
@@ -623,6 +636,33 @@ impl DurableManifest {
             return Err(HawDBError::Storage(
                 "manifest canonical segment metadata is incomplete".to_string(),
             ));
+        }
+        let block_manifest_presence = [
+            self.checkpoint_block_manifest_format_version.is_some(),
+            self.checkpoint_block_manifest_encoded_len.is_some(),
+            self.checkpoint_block_manifest_encoded_sha256.is_some(),
+        ];
+        if block_manifest_presence.iter().any(|present| *present)
+            && !block_manifest_presence.iter().all(|present| *present)
+        {
+            return Err(HawDBError::Storage(
+                "manifest checkpoint block manifest binding is incomplete".to_string(),
+            ));
+        }
+        if let (Some(version), Some(len), Some(sha256)) = (
+            self.checkpoint_block_manifest_format_version,
+            self.checkpoint_block_manifest_encoded_len,
+            self.checkpoint_block_manifest_encoded_sha256,
+        ) {
+            let minimum = (BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64;
+            if version != BLOCK_MANIFEST_FORMAT_VERSION
+                || !(minimum..=MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES).contains(&len)
+                || sha256.as_bytes() == &[0; 32]
+            {
+                return Err(HawDBError::Storage(
+                    "manifest checkpoint block manifest binding is invalid".to_string(),
+                ));
+            }
         }
         if let Some(binding) = self.canonical_adjacency_generation_artifacts {
             if binding.generation == 0
@@ -917,6 +957,27 @@ impl DurableManifest {
                 ["canonical_manifest_encoded_sha256", raw] => {
                     manifest.canonical_manifest_encoded_sha256 =
                         parse_optional_sha256(raw, "canonical manifest encoded SHA-256")?;
+                }
+                ["checkpoint_block_manifest_format_version", raw] => {
+                    manifest.checkpoint_block_manifest_format_version =
+                        parse_optional_u64(raw, "checkpoint block manifest format version")?
+                            .map(|value| {
+                                u16::try_from(value).map_err(|_| {
+                                    HawDBError::Storage(
+                                        "checkpoint block manifest format version exceeds u16"
+                                            .to_string(),
+                                    )
+                                })
+                            })
+                            .transpose()?;
+                }
+                ["checkpoint_block_manifest_encoded_len", raw] => {
+                    manifest.checkpoint_block_manifest_encoded_len =
+                        parse_optional_u64(raw, "checkpoint block manifest encoded length")?;
+                }
+                ["checkpoint_block_manifest_encoded_sha256", raw] => {
+                    manifest.checkpoint_block_manifest_encoded_sha256 =
+                        parse_optional_sha256(raw, "checkpoint block manifest SHA-256")?;
                 }
                 ["canonical_adjacency_generation", raw] => {
                     canonical_adjacency.generation =
@@ -1284,6 +1345,23 @@ impl DurableManifest {
             "canonical_manifest_encoded_sha256\t{}\n",
             encode_optional_sha256(self.canonical_manifest_encoded_sha256)
         ));
+        if self.checkpoint_block_manifest_format_version.is_some()
+            || self.checkpoint_block_manifest_encoded_len.is_some()
+            || self.checkpoint_block_manifest_encoded_sha256.is_some()
+        {
+            body.push_str(&format!(
+                "checkpoint_block_manifest_format_version\t{}\n",
+                encode_optional_u64(self.checkpoint_block_manifest_format_version.map(u64::from))
+            ));
+            body.push_str(&format!(
+                "checkpoint_block_manifest_encoded_len\t{}\n",
+                encode_optional_u64(self.checkpoint_block_manifest_encoded_len)
+            ));
+            body.push_str(&format!(
+                "checkpoint_block_manifest_encoded_sha256\t{}\n",
+                encode_optional_sha256(self.checkpoint_block_manifest_encoded_sha256)
+            ));
+        }
         let canonical_adjacency = self.canonical_adjacency_generation_artifacts;
         body.push_str(&format!(
             "canonical_adjacency_generation\t{}\n",

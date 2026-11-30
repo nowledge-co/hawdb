@@ -393,6 +393,9 @@ impl DurableStore {
             canonical_manifest_encoded_len: Some(canonical_manifest.encoded_len),
             canonical_manifest_encoded_checksum: Some(canonical_manifest.encoded_checksum),
             canonical_manifest_encoded_sha256: Some(canonical_manifest.encoded_sha256),
+            checkpoint_block_manifest_format_version: None,
+            checkpoint_block_manifest_encoded_len: None,
+            checkpoint_block_manifest_encoded_sha256: None,
             canonical_adjacency_generation_artifacts: Some(canonical_adjacency.generation),
             property_spill_manifest_encoded_len: Some(property_spill_manifest.encoded_len),
             property_spill_manifest_encoded_checksum: Some(

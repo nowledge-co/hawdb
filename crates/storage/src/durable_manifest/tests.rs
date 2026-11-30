@@ -33,6 +33,9 @@ fn published() -> DurableManifest {
         canonical_manifest_encoded_len: Some(201),
         canonical_manifest_encoded_checksum: Some(202),
         canonical_manifest_encoded_sha256: Some(digest(2)),
+        checkpoint_block_manifest_format_version: None,
+        checkpoint_block_manifest_encoded_len: None,
+        checkpoint_block_manifest_encoded_sha256: None,
         canonical_adjacency_generation_artifacts: Some(CanonicalAdjacencyGenerationArtifacts {
             generation: 7,
             source_commit_epoch: 42,
@@ -638,4 +641,62 @@ fn independent_adjacency_origin_keeps_checkpoint_replay_boundary() {
     let body = uniform.rsplit_once("checksum\t").unwrap().0;
     let uniform = format!("{body}checksum\t{}\n", checksum_bytes(body.as_bytes()));
     DurableManifest::decode(&uniform).unwrap();
+}
+
+#[test]
+fn round_trips_optional_checkpoint_block_manifest_binding() {
+    let mut manifest = published();
+    manifest.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    manifest.checkpoint_block_manifest_encoded_len =
+        Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
+    manifest.checkpoint_block_manifest_encoded_sha256 = Some(digest(9));
+    let encoded = manifest.encode();
+    assert!(encoded.contains("checkpoint_block_manifest_format_version"));
+    let decoded = DurableManifest::decode(&encoded).unwrap();
+    assert_eq!(
+        decoded.checkpoint_block_manifest_format_version,
+        Some(BLOCK_MANIFEST_FORMAT_VERSION)
+    );
+    assert_eq!(
+        decoded.checkpoint_block_manifest_encoded_len,
+        manifest.checkpoint_block_manifest_encoded_len
+    );
+    assert_eq!(
+        decoded.checkpoint_block_manifest_encoded_sha256,
+        Some(digest(9))
+    );
+
+    let legacy = published().encode();
+    let decoded = DurableManifest::decode(&legacy).unwrap();
+    assert_eq!(decoded.checkpoint_block_manifest_format_version, None);
+    assert_eq!(decoded.checkpoint_block_manifest_encoded_len, None);
+    assert_eq!(decoded.checkpoint_block_manifest_encoded_sha256, None);
+}
+
+#[test]
+fn rejects_incomplete_or_invalid_block_manifest_bindings() {
+    let mut partial = published();
+    partial.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    assert!(partial.validate().is_err());
+
+    let mut wrong_version = published();
+    wrong_version.checkpoint_block_manifest_format_version =
+        Some(BLOCK_MANIFEST_FORMAT_VERSION + 1);
+    wrong_version.checkpoint_block_manifest_encoded_len =
+        Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
+    wrong_version.checkpoint_block_manifest_encoded_sha256 = Some(digest(9));
+    assert!(wrong_version.validate().is_err());
+
+    let mut short = published();
+    short.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    short.checkpoint_block_manifest_encoded_len = Some(BLOCK_MANIFEST_HEADER_BYTES as u64);
+    short.checkpoint_block_manifest_encoded_sha256 = Some(digest(9));
+    assert!(short.validate().is_err());
+
+    let mut zero_digest = published();
+    zero_digest.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    zero_digest.checkpoint_block_manifest_encoded_len =
+        Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
+    zero_digest.checkpoint_block_manifest_encoded_sha256 = Some(digest(0));
+    assert!(zero_digest.validate().is_err());
 }
