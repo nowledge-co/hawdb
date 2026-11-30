@@ -354,11 +354,12 @@ pub use embedded_tokio::{
 };
 pub use error::{
     CheckpointCaptureLimit, CheckpointCaptureLimitError, FileDescriptorError, HawDBError,
-    LiveOverlayKind, LiveOverlayLimitError, ReadBudgetError, ReadBudgetResource,
-    RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind,
-    ResourceBudgetScope, Result, RuntimeAdmissionRefusal, SearchProjectionBatchBudget,
-    SearchProjectionEpochAdvanceRefusal, SearchProjectionRebuildRefusal, StorageFormatError,
-    StoragePermissionReason, TransactionRetryError, TransactionRetryReason, WalRecordLimit,
+    LiveOverlayKind, LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError,
+    ReadBudgetError, ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface,
+    ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
+    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
+    TransactionRetryError, TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit,
     WalRecordLimitError, APPEND_WAL_FORMAT, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
     LOGICAL_DUMP_FORMAT, RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
     RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
@@ -655,12 +656,12 @@ pub use search_route_ownership::{
 };
 pub use storage_recovery_evidence::nowledge_storage_recovery_evidence_json;
 pub use store::{
-    restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
-    AdjacencyConsolidationReport, AdjacencyDirection, AdjacencyGroupConsistencyMismatch,
-    AdjacencyGroupKey, AdjacencyGroupStats, AdjacencyLayout, AppendGeneratedRow,
-    AppendMutationOutcome, AppendOrderMode, AppendSegmentReadOutput, AppendStorageResidencyReport,
-    AppendTableRow, AppendTableSchema, AppendTransaction, AppendWrite,
-    BasicStatisticsConsistencyReport, CheckpointGenerationRetention,
+    restore_storage_backup, storage_pressure_defer_bytes, AdjacencyConsistencyReport,
+    AdjacencyConsolidationPlan, AdjacencyConsolidationReport, AdjacencyDirection,
+    AdjacencyGroupConsistencyMismatch, AdjacencyGroupKey, AdjacencyGroupStats, AdjacencyLayout,
+    AppendGeneratedRow, AppendMutationOutcome, AppendOrderMode, AppendSegmentReadOutput,
+    AppendStorageResidencyReport, AppendTableRow, AppendTableSchema, AppendTransaction,
+    AppendWrite, BasicStatisticsConsistencyReport, CheckpointGenerationRetention,
     ColumnarShadowCheckpointReport, ColumnarShadowCheckpointStatus, ColumnarShadowRecoveryStatus,
     DatabaseDoctor, DegreeStatisticsConsistencyReport, DegreeStatisticsEntry, DegreeStatisticsKey,
     DerivedArtifactBranchSource, DerivedArtifactHealth, DerivedArtifactHealthReport,

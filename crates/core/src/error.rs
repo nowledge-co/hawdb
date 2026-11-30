@@ -30,11 +30,15 @@ pub use storage_format::{
 };
 mod admission;
 mod checkpoint_capture;
+mod out_of_core_delta;
 mod relational;
+mod wal_limit;
 mod wal_record;
 pub use admission::{RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal};
 pub use checkpoint_capture::{CheckpointCaptureLimit, CheckpointCaptureLimitError};
+pub use out_of_core_delta::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 pub use relational::{find_relational_error_kind, RelationalErrorKind, RelationalErrorSurface};
+pub use wal_limit::{WalLimitCause, WalLimitError};
 pub use wal_record::{WalRecordLimit, WalRecordLimitError};
 
 /// Descriptor admission failures are distinct from corrupt storage or a busy
@@ -299,6 +303,73 @@ pub enum HawDBError {
         limit: Box<CheckpointCaptureLimitError>,
         message: String,
     },
+    /// An out-of-core graph mutation refused by delta admission before
+    /// anything was written (#2093): the mutation's estimated increment
+    /// (`limit.mutation_bytes`) on top of the current resident delta
+    /// (`limit.current_bytes`) projects past `max_out_of_core_delta_bytes`
+    /// (`limit.limit_bytes`), or close enough that storage pressure deferred
+    /// it ([`OutOfCoreDeltaLimitCause`]). The same refusal bounds WAL replay
+    /// at open and inside a checkpoint.
+    ///
+    /// Retryable ([`HawDBError::is_retryable`], from
+    /// [`OutOfCoreDeltaLimitError::fits_after_checkpoint`]) exactly when the
+    /// same mutation is admitted once a checkpoint has emptied the delta: on
+    /// a live commit its estimate must stay below the storage-pressure
+    /// deferral threshold (90% of the limit; a mutation between that
+    /// threshold and the limit is deferred even on an empty delta). Then
+    /// checkpoint the database (which folds the delta into the canonical
+    /// base) and retry the same mutation. Otherwise split the batch or raise
+    /// `max_out_of_core_delta_bytes`. A WAL replay refusal, at open or inside
+    /// a checkpoint, is never retryable: the WAL's recovered delta exceeds
+    /// `max_out_of_core_delta_bytes`, and the remedy is to reopen with a
+    /// larger limit (retrying replays the same WAL, and inside a checkpoint
+    /// the refused operation is the checkpoint itself). HawDB never marks the
+    /// store poisoned for this refusal.
+    ///
+    /// Hosts can checkpoint before reaching the limit:
+    /// `live_overlay_report()` (`graph_delta_bytes`, `max_graph_delta_bytes`)
+    /// on `Database` and `EmbeddedStoreHandle`, and
+    /// `storage_residency_report()` (`estimated_delta_resident_bytes`,
+    /// `max_out_of_core_delta_bytes`) on `Database`, `ConcurrentDatabase`
+    /// and `EmbeddedStoreHandle`, report the same estimate and limit that
+    /// admission compares.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed
+    /// (`out-of-core mutation delta admission rejected ...` or
+    /// `out-of-core mutation deferred by storage pressure ...`).
+    OutOfCoreDeltaLimitExceeded {
+        limit: Box<OutOfCoreDeltaLimitError>,
+        message: String,
+    },
+    /// A WAL append refused before anything was written because the WAL
+    /// since the last checkpoint reached `max_wal_bytes` (#2093): the
+    /// append (`limit.append_bytes`) on top of the current WAL
+    /// (`limit.current_bytes`) reaches `limit.limit_bytes`, or comes close
+    /// enough that storage pressure deferred it ([`WalLimitCause`]). WAL
+    /// refusals for other reasons (free space reserve, a poisoned store)
+    /// stay [`HawDBError::Storage`].
+    ///
+    /// Retryable ([`HawDBError::is_retryable`], from
+    /// [`WalLimitError::fits_after_checkpoint`]) exactly when the same append
+    /// is admitted on the fresh WAL a checkpoint starts: its record plus the
+    /// WAL file header stays below the storage-pressure deferral threshold
+    /// (90% of `max_wal_bytes`). Then checkpoint the database and retry the
+    /// same write. Otherwise split the write or raise `max_wal_bytes`.
+    /// HawDB never marks the store poisoned for this refusal.
+    ///
+    /// Hosts can checkpoint before reaching the limit: `live_overlay_report()`
+    /// (`wal_bytes`, `max_wal_bytes`) on `Database` and `EmbeddedStoreHandle`,
+    /// and `storage_pressure_snapshot()` (`wal_bytes`, `max_wal_bytes`) on
+    /// `Database`, `ConcurrentDatabase` and `EmbeddedStoreHandle`.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed
+    /// (`WAL append rejected by storage pressure: ...`).
+    WalLimitExceeded {
+        limit: Box<WalLimitError>,
+        message: String,
+    },
     /// A registered Search target is retained by another native operation.
     ProjectionBusy,
     /// A search projection's resident snapshot disagrees with the immutable
@@ -516,7 +587,9 @@ impl Display for HawDBError {
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
             HawDBError::Storage(message)
             | HawDBError::LiveOverlayLimitExceeded { message, .. }
-            | HawDBError::CheckpointCaptureLimitExceeded { message, .. } => {
+            | HawDBError::CheckpointCaptureLimitExceeded { message, .. }
+            | HawDBError::OutOfCoreDeltaLimitExceeded { message, .. }
+            | HawDBError::WalLimitExceeded { message, .. } => {
                 write!(f, "storage error: {message}")
             }
             HawDBError::StoragePermissionDenied {
@@ -713,6 +786,7 @@ impl std::error::Error for HawDBError {
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
             Self::CheckpointCaptureLimitExceeded { limit, .. } => Some(limit.as_ref()),
+            Self::OutOfCoreDeltaLimitExceeded { limit, .. } => Some(limit.as_ref()),
             Self::ReadBudgetExceeded(error) => Some(error),
             Self::WalRecordLimitExceeded(error) => Some(error.as_ref()),
             Self::RuntimeAdmissionRefused(error) => Some(error),
@@ -768,6 +842,15 @@ impl HawDBError {
         }
     }
 
+    /// An out-of-core delta admission refusal, displayed exactly as the
+    /// untyped storage error it replaces (#2093).
+    pub fn out_of_core_delta_limit_exceeded(limit: OutOfCoreDeltaLimitError) -> Self {
+        Self::OutOfCoreDeltaLimitExceeded {
+            message: limit.to_string(),
+            limit: Box::new(limit),
+        }
+    }
+
     /// Preserve typed storage refusals through nested error wrappers.
     pub fn from_storage_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(error) = (&error as &dyn std::error::Error).downcast_ref::<Self>() {
@@ -806,6 +889,11 @@ impl HawDBError {
                 limit: Box::new(limit),
                 message: error.to_string(),
             }
+        } else if let Some(limit) = out_of_core_delta::find_out_of_core_delta_limit(&error) {
+            Self::OutOfCoreDeltaLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
         } else if let Some(kind) = find_relational_error_kind(&error) {
             Self::relational(kind, RelationalErrorSurface::Storage, error.to_string())
         } else {
@@ -832,6 +920,16 @@ impl HawDBError {
                     message: format!("{context}: {message}"),
                 }
             }
+            Self::OutOfCoreDeltaLimitExceeded { limit, message } => {
+                Self::OutOfCoreDeltaLimitExceeded {
+                    limit,
+                    message: format!("{context}: {message}"),
+                }
+            }
+            Self::WalLimitExceeded { limit, message } => Self::WalLimitExceeded {
+                limit,
+                message: format!("{context}: {message}"),
+            },
             Self::Constraint {
                 surface: surface @ RelationalErrorSurface::Storage,
                 message,
@@ -1748,6 +1846,8 @@ impl HawDBError {
             Self::StoragePermissionDenied { .. } => "storage_permission_denied",
             Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
             Self::CheckpointCaptureLimitExceeded { .. } => "checkpoint_capture_limit_exceeded",
+            Self::OutOfCoreDeltaLimitExceeded { .. } => "out_of_core_delta_limit_exceeded",
+            Self::WalLimitExceeded { .. } => "wal_limit_exceeded",
             Self::Constraint { .. } => "constraint",
             Self::Schema { .. } => "schema",
             Self::FileDescriptors(..) => "file_descriptors",
@@ -1846,6 +1946,8 @@ impl HawDBError {
             | Self::TransactionRetryRequired(_) => true,
             Self::RuntimeAdmissionRefused(refusal) => refusal.retryable,
             Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
+            Self::OutOfCoreDeltaLimitExceeded { limit, .. } => limit.is_retryable(),
+            Self::WalLimitExceeded { limit, .. } => limit.is_retryable(),
             _ => false,
         }
     }
@@ -1914,6 +2016,20 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
                 2,
                 "sample",
             )),
+            message: "sample".into(),
+        },
+        HawDBError::OutOfCoreDeltaLimitExceeded {
+            limit: Box::new(OutOfCoreDeltaLimitError::new(
+                OutOfCoreDeltaLimitCause::OverLimit,
+                3,
+                2,
+                4,
+                true,
+            )),
+            message: "sample".into(),
+        },
+        HawDBError::WalLimitExceeded {
+            limit: Box::new(WalLimitError::new(WalLimitCause::OverLimit, 3, 2, 4, true)),
             message: "sample".into(),
         },
         HawDBError::ProjectionBusy,
@@ -2064,7 +2180,7 @@ impl HawDBError {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 43;
+const VARIANT_COUNT: usize = 45;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2117,6 +2233,8 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::BranchReclamationBlocked { .. } => 40,
         HawDBError::LiveOverlayLimitExceeded { .. } => 41,
         HawDBError::CheckpointCaptureLimitExceeded { .. } => 42,
+        HawDBError::OutOfCoreDeltaLimitExceeded { .. } => 43,
+        HawDBError::WalLimitExceeded { .. } => 44,
     }
 }
 
@@ -2212,6 +2330,56 @@ mod code_tests {
                     message: "x".into(),
                 },
                 "checkpoint_capture_limit_exceeded",
+                false,
+            ),
+            (
+                HawDBError::out_of_core_delta_limit_exceeded(OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    10,
+                    5,
+                    12,
+                    true,
+                )),
+                "out_of_core_delta_limit_exceeded",
+                true,
+            ),
+            (
+                HawDBError::out_of_core_delta_limit_exceeded(OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    0,
+                    13,
+                    12,
+                    false,
+                )),
+                "out_of_core_delta_limit_exceeded",
+                false,
+            ),
+            (
+                HawDBError::WalLimitExceeded {
+                    limit: Box::new(WalLimitError::new(
+                        WalLimitCause::OverLimit,
+                        90,
+                        20,
+                        100,
+                        true,
+                    )),
+                    message: "x".into(),
+                },
+                "wal_limit_exceeded",
+                true,
+            ),
+            (
+                HawDBError::WalLimitExceeded {
+                    limit: Box::new(WalLimitError::new(
+                        WalLimitCause::OverLimit,
+                        0,
+                        101,
+                        100,
+                        false,
+                    )),
+                    message: "x".into(),
+                },
+                "wal_limit_exceeded",
                 false,
             ),
         ];
@@ -2397,6 +2565,137 @@ mod checkpoint_capture_limit_tests {
             ]
             .map(CheckpointCaptureLimit::as_str),
             ["entries", "bytes", "other"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod out_of_core_delta_limit_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapper(OutOfCoreDeltaLimitError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// Both causes display byte-for-byte as the untyped `Storage` refusals
+    /// they replace (#2093), and retryability follows the mutation alone.
+    #[test]
+    fn delta_refusals_are_typed_and_display_as_the_storage_errors_they_replace() {
+        let over =
+            OutOfCoreDeltaLimitError::new(OutOfCoreDeltaLimitCause::OverLimit, 90, 30, 100, true);
+        assert_eq!(over.projected_bytes, 120);
+        let error = HawDBError::out_of_core_delta_limit_exceeded(over.clone());
+        assert_eq!(
+            error.to_string(),
+            HawDBError::Storage(
+                "out-of-core mutation delta admission rejected 120 estimated bytes under the 100 \
+                 byte limit; checkpoint the database or raise max_out_of_core_delta_bytes"
+                    .into()
+            )
+            .to_string()
+        );
+        assert_eq!(error.code(), "out_of_core_delta_limit_exceeded");
+        assert!(error.is_retryable());
+        assert!(!error.is_retryable_transaction_conflict());
+
+        let pressure = OutOfCoreDeltaLimitError::new(
+            OutOfCoreDeltaLimitCause::StoragePressure,
+            40,
+            55,
+            100,
+            true,
+        );
+        assert_eq!(
+            HawDBError::out_of_core_delta_limit_exceeded(pressure).to_string(),
+            "storage error: out-of-core mutation deferred by storage pressure at 95 estimated \
+             bytes under the 100 byte limit; checkpoint the database before retrying"
+        );
+
+        let alone =
+            OutOfCoreDeltaLimitError::new(OutOfCoreDeltaLimitCause::OverLimit, 0, 101, 100, false);
+        assert!(!alone.is_retryable());
+        assert!(!HawDBError::out_of_core_delta_limit_exceeded(alone).is_retryable());
+        // Retryability is what the engine computed, not the hard limit: a
+        // mutation within the limit but past the deferral threshold is not.
+        let deferred_alone = OutOfCoreDeltaLimitError::new(
+            OutOfCoreDeltaLimitCause::StoragePressure,
+            1,
+            95,
+            100,
+            false,
+        );
+        assert!(!deferred_alone.is_retryable());
+        assert!(!HawDBError::out_of_core_delta_limit_exceeded(deferred_alone).is_retryable());
+        let saturated = OutOfCoreDeltaLimitError::new(
+            OutOfCoreDeltaLimitCause::OverLimit,
+            u64::MAX,
+            1,
+            100,
+            true,
+        );
+        assert_eq!(saturated.projected_bytes, u64::MAX);
+
+        // Typed through nested wrappers, with any context kept in the text.
+        let wrapped = HawDBError::from_storage_error(Wrapper(over.clone()));
+        assert_eq!(wrapped, error);
+        let contextual = HawDBError::from_storage_error_with_context(Wrapper(over), "replay");
+        assert!(matches!(
+            &contextual,
+            HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } if limit.projected_bytes == 120
+        ));
+        assert!(contextual
+            .to_string()
+            .starts_with("storage error: replay: out-of-core mutation delta admission rejected"));
+        assert_eq!(
+            [
+                OutOfCoreDeltaLimitCause::OverLimit,
+                OutOfCoreDeltaLimitCause::StoragePressure
+            ]
+            .map(OutOfCoreDeltaLimitCause::as_str),
+            ["over_limit", "storage_pressure"]
+        );
+    }
+
+    /// A WAL limit refusal keeps its untyped text as `message` (#2093).
+    #[test]
+    fn wal_limit_refusals_display_their_message_and_follow_the_append_alone() {
+        let message = "WAL append rejected by storage pressure: state=stop_mutation, \
+                       projected_wal_bytes=120, max_wal_bytes=100, reasons=wal_hard_limit; \
+                       checkpoint the database before retrying";
+        let limit = WalLimitError::new(WalLimitCause::OverLimit, 90, 30, 100, true);
+        assert_eq!(limit.projected_bytes, 120);
+        let error = HawDBError::WalLimitExceeded {
+            limit: Box::new(limit.clone()),
+            message: message.into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            HawDBError::Storage(message.into()).to_string()
+        );
+        assert_eq!(error.code(), "wal_limit_exceeded");
+        assert!(error.is_retryable());
+        assert!(
+            !WalLimitError::new(WalLimitCause::StoragePressure, 0, 101, 100, false).is_retryable()
+        );
+        assert!(HawDBError::WalLimitExceeded {
+            limit: Box::new(limit),
+            message: message.into(),
+        }
+        .is_retryable());
+        assert_eq!(
+            [WalLimitCause::OverLimit, WalLimitCause::StoragePressure].map(WalLimitCause::as_str),
+            ["over_limit", "storage_pressure"]
         );
     }
 }

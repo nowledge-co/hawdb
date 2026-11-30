@@ -563,3 +563,102 @@ fn nested_runtime_admission_refusal_adds_context_only_to_the_message() {
          (in consumer publication permit)"
     );
 }
+
+#[test]
+fn out_of_core_delta_and_wal_limits_carry_their_sizes() {
+    let delta = HawDBError::out_of_core_delta_limit_exceeded(hawdb::OutOfCoreDeltaLimitError::new(
+        hawdb::OutOfCoreDeltaLimitCause::OverLimit,
+        90,
+        30,
+        100,
+        true,
+    ));
+    for delivered_error in [
+        delivered(FfiError::open(&delta)),
+        delivered(FfiError::query(&EmbeddedQueryError::Database(
+            delta.clone(),
+        ))),
+    ] {
+        assert_eq!(delivered_error["kind"], "out_of_core_delta_limit_exceeded");
+        // The message is unchanged from the untyped `storage` refusal.
+        assert_eq!(
+            delivered_error["message"],
+            "storage error: out-of-core mutation delta admission rejected 120 estimated bytes \
+             under the 100 byte limit; checkpoint the database or raise \
+             max_out_of_core_delta_bytes"
+        );
+        assert_eq!(delivered_error["retryable"], true);
+        assert_eq!(
+            delivered_error["out_of_core_delta_limit"],
+            json!({
+                "cause": "over_limit",
+                "current_bytes": 90,
+                "mutation_bytes": 30,
+                "projected_bytes": 120,
+                "limit_bytes": 100,
+            })
+        );
+        assert!(delivered_error.get("wal_limit").is_none());
+    }
+    let alone = delivered(FfiError::open(
+        &HawDBError::out_of_core_delta_limit_exceeded(hawdb::OutOfCoreDeltaLimitError::new(
+            hawdb::OutOfCoreDeltaLimitCause::StoragePressure,
+            0,
+            101,
+            100,
+            false,
+        )),
+    ));
+    assert!(alone.get("retryable").is_none(), "{alone}");
+    assert_eq!(
+        alone["out_of_core_delta_limit"]["cause"],
+        "storage_pressure"
+    );
+
+    let wal = HawDBError::WalLimitExceeded {
+        limit: Box::new(hawdb::WalLimitError::new(
+            hawdb::WalLimitCause::StoragePressure,
+            900,
+            50,
+            1000,
+            true,
+        )),
+        message: "WAL append rejected by storage pressure: x".into(),
+    };
+    let delivered_error = delivered(FfiError::open(&wal));
+    assert_eq!(delivered_error["kind"], "wal_limit_exceeded");
+    assert_eq!(
+        delivered_error["message"],
+        "storage error: WAL append rejected by storage pressure: x"
+    );
+    assert_eq!(delivered_error["retryable"], true);
+    assert_eq!(
+        delivered_error["wal_limit"],
+        json!({
+            "cause": "storage_pressure",
+            "current_bytes": 900,
+            "append_bytes": 50,
+            "projected_bytes": 950,
+            "limit_bytes": 1000,
+        })
+    );
+    assert!(delivered_error.get("out_of_core_delta_limit").is_none());
+    let oversized = delivered(FfiError::open(&HawDBError::WalLimitExceeded {
+        limit: Box::new(hawdb::WalLimitError::new(
+            hawdb::WalLimitCause::OverLimit,
+            0,
+            1001,
+            1000,
+            false,
+        )),
+        message: "x".into(),
+    }));
+    assert!(oversized.get("retryable").is_none(), "{oversized}");
+    // Other errors keep their shape.
+    let storage = delivered(FfiError::open(&HawDBError::Storage("x".into())));
+    assert!(storage.get("wal_limit").is_none(), "{storage}");
+    assert!(
+        storage.get("out_of_core_delta_limit").is_none(),
+        "{storage}"
+    );
+}

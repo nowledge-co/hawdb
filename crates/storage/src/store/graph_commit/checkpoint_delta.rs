@@ -40,14 +40,20 @@ impl GraphStore {
             &mut relationships,
             work,
         )?;
-        let projected = self
-            .estimated_delta_resident_bytes()
-            .saturating_add(additional);
+        let current = self.estimated_delta_resident_bytes();
         work.checkpoint().map_err(HawDBError::from_storage_error)?;
-        if projected > limit {
-            return Err(HawDBError::Storage(format!(
-                "out-of-core mutation delta admission rejected {projected} estimated bytes under the {limit} byte limit; checkpoint the database or raise max_out_of_core_delta_bytes"
-            )));
+        if current.saturating_add(additional) > limit {
+            return Err(HawDBError::out_of_core_delta_limit_exceeded(
+                OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    current,
+                    additional,
+                    limit,
+                    // The refused operation is the checkpoint itself, so a
+                    // replay refusal is never retryable (#2093).
+                    false,
+                ),
+            ));
         }
         Ok(())
     }
