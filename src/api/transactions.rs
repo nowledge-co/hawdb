@@ -2004,7 +2004,11 @@ impl DatabaseTransaction<'_> {
     /// no cap until the commit fits; if the owner reports a memory stall
     /// (`automatic_checkpoint_stall().stalled`) it returns the owner's last
     /// admission denial as the retryable `RuntimeAdmissionRefused` (or
-    /// `BranchBusy`) with `waited`. A task cancelled or past its deadline gets
+    /// `BranchBusy`) with `waited`. For the whole of that wait the commit
+    /// keeps its transaction locks and its host admission permit, so an
+    /// unbounded wait occupies one share of admission capacity indefinitely:
+    /// use `Unbounded` only when the caller really needs to wait. A task
+    /// cancelled or past its deadline gets
     /// `RuntimeTaskStopped` instead, at once. A commit larger than the whole envelope fails at once with the
     /// non-retryable `LiveOverlayLimitExceeded` (#1933).
     pub fn commit(self) -> Result<QueryOutput> {

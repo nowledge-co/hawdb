@@ -592,6 +592,10 @@ pub(super) struct State {
     headroom_demand: Option<RelationalLiveOverlayShortfall>,
     selected: Option<Selected>,
     retired: Option<Retired>,
+    /// The owner's own task for the attempt in progress. It never shares a
+    /// cancellation token with a frontend caller's task: `CancellationWake`
+    /// takes this mutex when a caller's task is cancelled, so cancelling a
+    /// caller's task while holding the mutex would deadlock.
     task: Option<RuntimeTaskContext>,
     governor: Option<RuntimeGovernor>,
     report: AutomaticCheckpointReport,
