@@ -427,7 +427,12 @@ impl ConcurrentDatabase {
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
     /// nothing; hosts must not run in that state (see
     /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
-    /// refusal because other work holds the memory is retryable.
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -482,7 +487,12 @@ impl ConcurrentDatabase {
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
     /// nothing; hosts must not run in that state (see
     /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
-    /// refusal because other work holds the memory is retryable.
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.

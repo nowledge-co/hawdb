@@ -169,6 +169,17 @@ impl Database {
         self.runtime.suspend_automatic_checkpoint()
     }
 
+    /// Reads how many automatic checkpoint suspensions are held, without
+    /// any store guard, so it stays readable while the handle is moved into
+    /// an embedded store or blocked elsewhere.
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(crate) fn automatic_checkpoint_suspensions_probe_for_test(
+        &self,
+    ) -> impl Fn() -> usize + Send + Sync + 'static {
+        let control = self.runtime.checkpoint_control_for_test();
+        move || control.suspensions_for_test()
+    }
+
     /// Freezes the automatic owner's backoff clock at `now`.
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(crate) fn set_automatic_checkpoint_time_for_test(&self, now: std::time::Instant) {
@@ -238,7 +249,12 @@ impl Database {
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
     /// nothing; hosts must not run in that state (see
     /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
-    /// refusal because other work holds the memory is retryable.
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.
@@ -319,7 +335,12 @@ impl Database {
     /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
     /// nothing; hosts must not run in that state (see
     /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
-    /// refusal because other work holds the memory is retryable.
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
     ///
     /// Invariant: while the call waits for admission it holds no runtime
     /// guard or store lock, and the automatic checkpoint is not suspended.

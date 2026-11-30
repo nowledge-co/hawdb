@@ -154,7 +154,12 @@ impl RuntimeGovernor {
     /// but under the caller's admission wait (#2070).
     ///
     /// The owner request is `priority` Maintenance with one CPU slot,
-    /// `owner_memory_bytes` and wave-scoped I/O. `wait` selects the
+    /// `owner_memory_bytes` and `io_slots` task-scoped I/O slots: the slots
+    /// are reserved by this admission for the owner's whole execution, so a
+    /// saturated I/O pool is waited for here (and refused retryably as
+    /// `IoSaturated` once the wait ends), never later at a physical wave.
+    /// The owner's I/O waves draw on that reservation without waiting on the
+    /// governor. `wait` selects the
     /// admission: [`RuntimeAdmissionWait::Refuse`] tries once,
     /// `Until`/`Unbounded` queue through [`Self::admit_waiting`] under
     /// `parent`'s cancellation and deadline. Incremental charges are made at
@@ -217,10 +222,16 @@ impl RuntimeGovernor {
                 waited: None,
             });
         }
+        // Task-scoped I/O (#2070): the slots are reserved by the admission
+        // itself, so an I/O wait happens here, under `wait`, before the
+        // caller suspends anything or takes a lock. The admitted task's I/O
+        // waves then draw on this reservation and never wait on the
+        // governor; wave-scoped slots would defer that wait to the first
+        // physical wave, where a context without a deadline waits forever.
         let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
             .with_cpu_slots(1)
             .with_memory_bytes(owner_memory_bytes.saturating_add(floor_bytes))
-            .with_io_wave_slots(io_slots)
+            .with_io_slots(io_slots)
             .with_blocking(blocking);
         let mut execution = match wait {
             RuntimeAdmissionWait::Refuse => {

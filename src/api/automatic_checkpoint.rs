@@ -695,6 +695,12 @@ impl Control {
         self.changed.notify_all();
     }
 
+    /// How many suspensions of the owner are currently held.
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    pub(super) fn suspensions_for_test(&self) -> usize {
+        self.lock().unwrap().suspensions
+    }
+
     pub(super) fn attach_frontend(&self, runtime: &Arc<super::runtime_cell::SharedBranchRuntime>) {
         self.frontend_runtime
             .set(Arc::downgrade(runtime))

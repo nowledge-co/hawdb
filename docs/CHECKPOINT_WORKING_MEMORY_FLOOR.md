@@ -198,7 +198,11 @@ capacity as an automatic round: `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
 (17,949,600 bytes by default), reported by
 `explicit_checkpoint_capacity_required_bytes()` on `Database`,
 `ConcurrentDatabase` and `EmbeddedStoreHandle`. With capacity equal to it the
-call is admitted; one byte less and it is refused at once as above.
+call is admitted; one byte less and it is refused at once as above. While an
+automatic checkpoint is running, an explicit checkpoint needs a second floor
+of free governor memory to run concurrently, otherwise it is refused
+retryably; `explicit_checkpoint_capacity_required_bytes()` remains the
+minimum capacity at which it can succeed.
 
 | Path | Owner charge | Requirement (default) |
 |---|---|---|

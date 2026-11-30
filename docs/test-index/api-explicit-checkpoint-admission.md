@@ -1,8 +1,8 @@
 # Explicit checkpoint, backup and compaction take governor memory admission (#2070)
 
-Owner: `api::automatic_checkpoint::tests::explicit_admission`; `embedded_store::admission_wait_tests::typed_checkpoint_admits_once_on_a_one_cpu_governor`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_a_handle_query_below_the_floor_is_refused_before_any_work`; `embedded_store::admission_wait_tests::handle_explicit_checkpoint_requirement_is_the_refusal_line`; `runtime::progress_floor_tests` (hawdb-qos); `tests/row_page_compaction.rs::row_page_compaction_admits_before_building_and_shares_shadow_capacity`; `docs/tla/HawDBRuntimeAdmission.tla`
+Owner: `api::automatic_checkpoint::tests::explicit_admission`; `embedded_store::admission_wait_tests::typed_checkpoint_admits_once_on_a_one_cpu_governor`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit`; `embedded_store::admission_wait_tests::cypher_checkpoint_in_a_handle_query_below_the_floor_is_refused_before_any_work`; `embedded_store::admission_wait_tests::handle_explicit_checkpoint_requirement_is_the_refusal_line`; `embedded_store::admission_wait_tests::explicit_checkpoint_waiting_for_a_held_io_slot_suspends_nothing_and_lets_writers_commit`; `checkpoint_contracts::manual_checkpoint::embedded_checkpoint_retains_foreground_io_refusal_and_refunds` (hawdb-test-contracts); `runtime::progress_floor_tests` (hawdb-qos); `tests/row_page_compaction.rs::row_page_compaction_admits_before_building_and_shares_shadow_capacity`; `docs/tla/HawDBRuntimeAdmission.tla`
 Lane: `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`); `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/qos:hawdb_qos_tests` (existing qos lane); `//:hawdb_unit_row_page_compaction_admission_tests` (existing); `//docs/tla:HawDBRuntimeAdmission_check` (existing model check)
-Replay: `cargo test --locked -p hawdb --lib explicit_admission`; `cargo test --locked -p hawdb --lib typed_checkpoint_admits_once`; `cargo test --locked -p hawdb --lib cypher_checkpoint`; `cargo test --locked -p hawdb --lib explicit_checkpoint_requirement_is_the_refusal_line`; `cargo test --locked -p hawdb-qos --lib progress_floor`; `cargo test --locked -p hawdb --test row_page_compaction admits_before_building`; `bazel test //docs/tla:HawDBRuntimeAdmission_check`
+Replay: `cargo test --locked -p hawdb --lib explicit_admission`; `cargo test --locked -p hawdb --lib typed_checkpoint_admits_once`; `cargo test --locked -p hawdb --lib cypher_checkpoint`; `cargo test --locked -p hawdb --lib explicit_checkpoint_requirement_is_the_refusal_line`; `cargo test --locked -p hawdb --lib explicit_checkpoint_waiting_for_a_held_io_slot`; `cargo test --locked -p hawdb-test-contracts --test checkpoint_contracts embedded_checkpoint_retains_foreground_io_refusal`; `cargo test --locked -p hawdb-qos --lib progress_floor`; `cargo test --locked -p hawdb --test row_page_compaction admits_before_building`; `bazel test //docs/tla:HawDBRuntimeAdmission_check`
 
 An explicit `Database::checkpoint` used to prepare with a default work
 context: no checkpoint stage was charged to the runtime governor. Explicit
@@ -13,6 +13,16 @@ admitted as Foreground maintenance with a memory controller: a 64 KiB owner
 blocking-operator memory plus columnar shadow allowance is gone, see below),
 the planner's estimate as
 the incremental ceiling, every allocation charged at Foreground priority.
+Its one I/O slot is reserved by the admission for the whole operation
+(task-scoped, as the typed maintenance permit it replaced did): a held
+Foreground I/O slot is waited for inside the admission, under the caller's
+wait policy, before the automatic owner is suspended or any store guard is
+taken, and the wait ends in the typed retryable `io_saturated` refusal with
+`waited` set. The handle regression pins that such a wait suspends nothing,
+lets a concurrent writer commit and completes once the slot is released;
+with wave-scoped slots it was admitted at once and waited at its first
+physical wave, owner suspended and write guard held, forever on a default
+context.
 
 The family pins, on pinned governors and a durable store without an
 automatic owner: a budget nearly held by another permit refuses

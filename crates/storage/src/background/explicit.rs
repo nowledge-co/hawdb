@@ -61,10 +61,15 @@ pub fn explicit_maintenance_wait(task: &RuntimeTaskContext) -> RuntimeAdmissionW
 /// Admits explicit maintenance as Foreground (lowered by the task's admission
 /// priority) Maintenance with a memory controller: `owner_memory_bytes` and
 /// `floor_bytes` up front, together, and `working_ceiling_bytes` as the
-/// incremental allocation ceiling. When the owner charge plus the floor
-/// exceed the governor's memory capacity it is refused at once with a
-/// non-retryable `RuntimeAdmissionRefused`. Callers must not hold a lock that
-/// a permit holder needs while this waits.
+/// incremental allocation ceiling. Its one I/O slot is reserved by the
+/// admission for the whole operation (task-scoped), so a held I/O slot is
+/// waited for here under `wait` and refused retryably as `io_saturated`
+/// when the wait ends; the operation's I/O waves never wait on the governor
+/// after the caller suspended the automatic owner or took a store lock.
+/// When the owner charge plus the floor exceed the governor's memory
+/// capacity it is refused at once with a non-retryable
+/// `RuntimeAdmissionRefused`. Callers must not hold a lock that a permit
+/// holder needs while this waits.
 pub fn admit_explicit_maintenance(
     governor: &RuntimeGovernor,
     owner_memory_bytes: u64,

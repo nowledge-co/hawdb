@@ -1144,6 +1144,118 @@ fn cypher_checkpoint_in_an_admitted_query_runs_under_the_query_permit() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// Fails (bounded, never hangs) if an explicit checkpoint reserves its I/O per
+// wave: it is then admitted at once and waits for the held slot at its first
+// physical wave, after suspending the automatic owner and under the store
+// write guard, with no deadline on a default context (#2070).
+#[cfg(all(feature = "background-maintenance", not(target_arch = "wasm32")))]
+#[test]
+fn explicit_checkpoint_waiting_for_a_held_io_slot_suspends_nothing_and_lets_writers_commit() {
+    let governor = governor(4, 1);
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-explicit-checkpoint-io-wait-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    // The automatic owner runs; neither its age nor pressure trigger fires.
+    let mut database = Database::open_with_config(
+        &root,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    for id in 0..8 {
+        database
+            .query(&format!("CREATE (:Memory {{id: 'pending-{id}'}})"))
+            .unwrap();
+    }
+    assert!(database.automatic_checkpoint_report().unwrap().is_some());
+    let suspensions = database.automatic_checkpoint_suspensions_probe_for_test();
+    let graph = EmbeddedGraph::from_database_with_runtime_governor(
+        database,
+        GraphMode::WritableCutover,
+        governor.clone(),
+    );
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, None)).unwrap();
+    // The only Foreground I/O slot is held by another caller.
+    let io = governor
+        .try_admit(RuntimeWorkRequest::io(
+            RuntimeWorkPriority::Foreground,
+            1,
+            0,
+        ))
+        .unwrap();
+    let rejections = governor.snapshot().retryable_admission_rejections;
+    let (checkpointed, checkpoint) = mpsc::channel();
+    thread::spawn({
+        let handle = handle.clone();
+        move || {
+            let unbounded = RuntimeTaskContext::default()
+                .with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+            let _ = checkpointed.send(handle.checkpoint_context(&unbounded));
+        }
+    });
+    // Until it is refused in admission and queues, or suspends the owner.
+    let started = Instant::now();
+    while (governor.snapshot().queued_admission_waiters == 0
+        || governor.snapshot().retryable_admission_rejections == rejections)
+        && suspensions() == 0
+        && started.elapsed() < PROMPT
+    {
+        thread::yield_now();
+    }
+    assert_eq!(
+        suspensions(),
+        0,
+        "a checkpoint waiting for I/O must not suspend the automatic owner"
+    );
+    // A concurrent writer still commits: no store guard is held while waiting.
+    let (committed, commit) = mpsc::channel();
+    thread::spawn({
+        let handle = handle.clone();
+        move || {
+            let _ = committed.send(
+                handle.with_transaction_context(&RuntimeTaskContext::default(), |tx| {
+                    tx.query("CREATE (:Memory {id: 'writer'})").map(drop)
+                }),
+            );
+        }
+    });
+    commit
+        .recv_timeout(PROMPT)
+        .expect("a checkpoint waiting for I/O blocked a concurrent writer")
+        .unwrap();
+    // The wait is the admission wait, for the held slot.
+    assert_eq!(governor.snapshot().queued_admission_waiters, 1);
+    assert!(
+        matches!(checkpoint.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "an unbounded checkpoint must wait for the slot"
+    );
+    drop(io);
+    checkpoint
+        .recv_timeout(PROMPT)
+        .expect("the checkpoint must complete once the slot is released")
+        .unwrap();
+    assert_eq!(suspensions(), 0);
+    assert!(handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch
+        .is_some());
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    assert_eq!(
+        count_memories(&handle, &RuntimeTaskContext::default()).unwrap(),
+        9
+    );
+    drop(handle);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A pinned 4-CPU governor on an 8 GiB host (2 GiB capacity) whose dynamic
 /// budget is `budget`, a quarter of the sensed `4 * budget` available.
 fn budget_governor(budget: u64) -> RuntimeGovernor {

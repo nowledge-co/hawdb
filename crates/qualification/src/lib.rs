@@ -58,13 +58,19 @@ use std::time::{Duration, Instant};
 use tokio::sync::Barrier;
 
 pub const MIXED_SOAK_PROTOCOL: &str = "hawdb-mixed-runtime-soak-v1";
-/// Runtime governor memory above [`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]
-/// for the soak's foreground, background and explicit checkpoint reservations.
+/// Runtime governor memory beside two
+/// [`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] floors for the soak's
+/// foreground and background reservations.
 /// A checkpoint admits the floor up front, so a soak budget below it refuses
 /// every automatic checkpoint (#2081).
 pub const MIXED_SOAK_GOVERNOR_MARGIN_BYTES: u64 = 8 * 1024 * 1024;
+/// The soak's runtime governor budget: two checkpoint working-memory floors
+/// plus [`MIXED_SOAK_GOVERNOR_MARGIN_BYTES`]. The automatic owner admits a
+/// floor for each round and an explicit checkpoint admits its own (#2070), so
+/// both can hold a floor at once; with a single floor the explicit
+/// checkpoint is refused retryably for as long as an automatic round runs.
 const MIXED_SOAK_RUNTIME_MEMORY_BYTES: u64 =
-    hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIXED_SOAK_GOVERNOR_MARGIN_BYTES;
+    2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIXED_SOAK_GOVERNOR_MARGIN_BYTES;
 /// The age after which the automatic owner checkpoints the soak's write debt.
 const SOAK_AUTOMATIC_CHECKPOINT_MAX_AGE: Duration = Duration::from_millis(500);
 /// Retries of one refused explicit checkpoint before the soak fails (#2070).
@@ -1258,13 +1264,13 @@ mod tests {
         config.foreground_rounds_per_worker = 2;
         config.background_rounds = 1;
         config.segment_cache_bytes = 64 * 1024;
-        // A checkpoint admits its fixed working memory up front (#2081); the
-        // margin covers the soak's foreground, background and explicit
-        // checkpoint reservations beside it. Keep the raw dataset twice the
-        // governor budget while preserving the small operator and
-        // segment-cache limits.
-        config.runtime_memory_budget_bytes =
-            hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIXED_SOAK_GOVERNOR_MARGIN_BYTES;
+        // A checkpoint admits its fixed working memory up front (#2081). The
+        // automatic owner and an explicit checkpoint can each hold that floor
+        // at once (#2070), so the budget is two floors; the margin covers the
+        // soak's foreground and background reservations beside them. Keep
+        // the raw dataset twice the governor budget while preserving the
+        // small operator and segment-cache limits.
+        config.runtime_memory_budget_bytes = MIXED_SOAK_RUNTIME_MEMORY_BYTES;
         config.node_count = usize::try_from(2 * config.runtime_memory_budget_bytes)
             .unwrap()
             .div_ceil(config.payload_bytes);
