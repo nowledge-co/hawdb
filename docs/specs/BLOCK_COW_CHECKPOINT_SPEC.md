@@ -179,6 +179,20 @@ different block format version, carry a block length outside the block codec's
 minimum/maximum bounds, or contain an empty block/spill identity. The table's
 entry-count and encoded-byte limits MUST be mutually consistent.
 
+A point-read descriptor is a separate content-addressed tree per block kind. Its
+root binds the block kind and the table identity and lists directory pages;
+directory pages list leaf pages; leaf entries map an inclusive
+`[first_key, last_key]` range to a block reference. Pages hold at most 128
+entries, the root at most 1,024 page references, and every page carries a
+trailing SHA-256. A point read MUST load the root, at most one directory page
+and at most one leaf page before the selected block; it MUST NOT read the whole
+table or every descriptor page. A descriptor MUST only be used with the table
+identity recorded in its root, and every parent range MUST equal the first and
+last bounds of its referenced child page; a mismatch is a corruption error, not
+a miss. The manifest MUST bind each required descriptor root alongside the
+table, and a retained generation root MUST keep the whole descriptor tree
+reachable.
+
 A generation manifest MAY reference more than one spill namespace. This is
 required when an unchanged canonical block is carried from an older generation
 while newly written blocks use the current spill artifact. Each block MUST
