@@ -357,3 +357,116 @@ fn abandoned_or_failed_frame_writer_cannot_publish_another_frame() {
     assert!(frame.finish().is_err());
     assert!(encoder.frame(None, Vec::new()).is_err());
 }
+
+const TEST_NATIVE_BYTES: usize = 4 * 1024;
+const TEST_MAGIC: [u8; 4] = 0xfd2fb528u32.to_le_bytes();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestDecoderMode {
+    Premature,
+    Normal,
+    InclusiveAccounting,
+}
+
+struct TestDecoder {
+    mode: TestDecoderMode,
+}
+
+impl CompressionDecoder for TestDecoder {
+    fn reset(&mut self) -> io::Result<()> {
+        self.mode = TestDecoderMode::Normal;
+        Ok(())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        match self.mode {
+            TestDecoderMode::InclusiveAccounting => TEST_NATIVE_BYTES + size_of::<Self>(),
+            TestDecoderMode::Premature | TestDecoderMode::Normal => TEST_NATIVE_BYTES,
+        }
+    }
+
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<CodecProgress> {
+        assert_eq!(
+            input, TEST_MAGIC,
+            "the wrapper must hand the complete buffered magic"
+        );
+        match self.mode {
+            TestDecoderMode::Premature => Ok(CodecProgress {
+                consumed: 0,
+                produced: 0,
+                remaining: 0,
+            }),
+            TestDecoderMode::Normal | TestDecoderMode::InclusiveAccounting => {
+                output[0] = 0x42;
+                Ok(CodecProgress {
+                    consumed: 4,
+                    produced: 1,
+                    remaining: 0,
+                })
+            }
+        }
+    }
+}
+
+#[test]
+fn decoder_rejects_premature_completion_before_the_buffered_magic_is_consumed() {
+    let mut context = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::Premature,
+    });
+    let mut output = [0u8; 8];
+
+    assert_eq!(
+        context.step(&TEST_MAGIC[..2], &mut output).unwrap(),
+        CodecProgress {
+            consumed: 2,
+            produced: 0,
+            remaining: 2,
+        }
+    );
+    let error = context.step(&TEST_MAGIC[2..], &mut output).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "compression decoder completed before consuming the frame prefix"
+    );
+    // A failed context stays fenced until an explicit reset.
+    assert!(context.step(&TEST_MAGIC, &mut output).is_err());
+
+    context.reset().unwrap();
+    assert_eq!(
+        context.step(&TEST_MAGIC, &mut output).unwrap(),
+        CodecProgress {
+            consumed: 4,
+            produced: 1,
+            remaining: 0,
+        }
+    );
+    assert_eq!(&output[..1], &[0x42]);
+}
+
+#[test]
+fn decoder_rejects_premature_completion_of_an_unsplit_magic() {
+    let mut context = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::Premature,
+    });
+    let mut output = [0u8; 8];
+    assert!(context.step(&TEST_MAGIC, &mut output).is_err());
+    context.reset().unwrap();
+    assert_eq!(context.step(&TEST_MAGIC, &mut output).unwrap().remaining, 0);
+}
+
+#[test]
+fn decoder_sizeof_matches_an_exact_context_bound_without_double_counting() {
+    let bound = TEST_NATIVE_BYTES + size_of::<TestDecoder>();
+    let exclusive = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::Normal,
+    });
+    assert_eq!(exclusive.sizeof(), bound);
+
+    // A provider that folds its boxed Rust state into retained_bytes exceeds
+    // the bound because DecoderState accounts that state separately.
+    let inclusive = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::InclusiveAccounting,
+    });
+    assert_eq!(inclusive.sizeof(), bound + size_of::<TestDecoder>());
+}

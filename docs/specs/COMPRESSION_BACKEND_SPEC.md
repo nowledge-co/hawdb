@@ -55,6 +55,15 @@ peak live ownership, including replacement overlap if the implementation does
 not free before replacement. Search reserves before construction/growth and
 checks retained decoder memory after each step.
 
+Decoder accounting splits backend-owned and Rust-owned memory explicitly.
+`CompressionDecoder::retained_bytes` reports native context, workspace and
+bookkeeping, but excludes the decoder value itself;
+`DecoderState` accounts `size_of::<D>()` separately. The
+`decoder_context_bytes` bound must include both the boxed Rust state and every
+byte reported by `retained_bytes`, plus peak replacement overlap. A provider
+that folds `size_of::<Self>()` into `retained_bytes` exceeds that exact bound
+and is rejected rather than double-counted silently.
+
 Checkpoint factories receive the existing `CheckpointWorkContext`; a host
 implementation must acquire and retain its memory permits before allocation,
 release physical ownership before refunding them, and preserve typed refusal.

@@ -45,6 +45,15 @@ rust_library(
 )
 
 rust_test(
+    name = "hawdb_compression_host_backend_tests",
+    size = "small",
+    srcs = ["tests/compression_host_backend.rs"],
+    crate_root = "tests/compression_host_backend.rs",
+    edition = "2024",
+    deps = [":hawdb_storage"],
+)
+
+rust_test(
     name = "hawdb_storage_tests",
     crate_features = windows_native_features("hawdb-storage", ["artifact-mmap"]),
     # Storage recovery coverage runs concurrently with the crate matrix in CI.

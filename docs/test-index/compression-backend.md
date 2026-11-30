@@ -21,7 +21,12 @@ one-byte-short decoder admission, and boxed-state memory callback failures.
 Storage's level-three peak-allocation case counts simultaneous native
 allocations including Rust callback headers against the 8-MiB native
 allowance; Search separately reserves its 32-KiB writer buffer and checks
-retained decoder memory. Both versions remain pinned; other Zstd versions are
+retained decoder memory. Storage unit regressions also reject a provider that
+reports frame completion before consuming the buffered magic (split and
+unsplit prefixes, followed by a valid reset) and pin exact decoder-context
+accounting: `retained_bytes` excludes the boxed Rust decoder state, and a
+provider that folds `size_of::<Self>()` into it is shown to exceed the bound.
+Both versions remain pinned; other Zstd versions are
 rejected until requalified. See
 [allocator qualification](../ALLOCATORS.md#zstd-160-qualification-1988).
 

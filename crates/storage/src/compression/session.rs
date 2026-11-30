@@ -1,6 +1,8 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(test)]
+use super::backend::CompressionDecoder;
 use super::backend::{self, CodecProgress, DecoderState, EncodeOperation, EncoderState};
 use crate::background::CheckpointWorkContext;
 use std::io;
@@ -93,6 +95,8 @@ impl DecompressionContext {
         Ok(())
     }
 
+    /// Retained backend memory plus the boxed Rust decoder state. This is the
+    /// value compared with the backend's `decoder_context_bytes` bound.
     pub fn sizeof(&self) -> usize {
         self.state
             .decoder
@@ -147,6 +151,12 @@ impl DecompressionContext {
                 .step(prefix, output)?
                 .checked(prefix.len(), output.len())?;
             self.prefix_position += progress.consumed;
+            if progress.remaining == 0 && self.prefix_position < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compression decoder completed before consuming the frame prefix",
+                ));
+            }
             self.finished = progress.remaining == 0;
             if consumed > 0 || progress.produced > 0 || self.finished {
                 return Ok(CodecProgress {
@@ -172,5 +182,20 @@ impl DecompressionContext {
             consumed: consumed + progress.consumed,
             ..progress
         })
+    }
+}
+
+#[cfg(test)]
+impl DecompressionContext {
+    pub(super) fn with_test_decoder<D: CompressionDecoder + 'static>(decoder: D) -> Self {
+        Self {
+            state: DecoderState::new(decoder, None)
+                .expect("a test decoder without a work context cannot refuse admission"),
+            failed: false,
+            finished: false,
+            prefix: [0; 4],
+            prefix_length: 0,
+            prefix_position: 0,
+        }
     }
 }

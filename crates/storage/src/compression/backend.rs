@@ -55,7 +55,9 @@ pub trait CompressionEncoder: Send + Sync {
 /// An owned streaming Zstd decoder. Reset must discard all failed/frame state.
 pub trait CompressionDecoder: Send + Sync {
     fn reset(&mut self) -> io::Result<()>;
-    /// Retained backend memory, including context, workspace and bookkeeping.
+    /// Retained backend-owned memory: native context, workspace and
+    /// bookkeeping. Excludes the decoder value itself (`size_of::<Self>()`);
+    /// `DecoderState` accounts that boxed Rust state separately.
     fn retained_bytes(&self) -> usize;
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<CodecProgress>;
 }
@@ -168,6 +170,9 @@ pub trait CompressionBackend: fmt::Debug + Send + Sync + 'static {
         -> io::Result<EncoderState>;
     fn decoder(&self, work: Option<&CheckpointWorkContext>) -> io::Result<DecoderState>;
     fn encoder_workspace_bytes(&self, level: i32) -> io::Result<usize>;
+    /// Upper bound for one decoder context: the boxed Rust decoder state
+    /// (`size_of::<D>()`) plus every byte reported by
+    /// [`CompressionDecoder::retained_bytes`], with peak replacement overlap.
     fn decoder_context_bytes(&self) -> io::Result<usize>;
     /// Additional peak workspace for this frame; previously retained buffers
     /// must fit the maximum of their previous bound and this bound.
