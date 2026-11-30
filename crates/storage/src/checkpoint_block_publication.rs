@@ -30,7 +30,7 @@
 //! manifest integration remains in #2020.
 
 use crate::checkpoint_block::{self, CheckpointBlockKind};
-use crate::checkpoint_block_payload::CheckpointBlockRecord;
+use crate::checkpoint_block_payload::{self, CheckpointBlockPayloadError, CheckpointBlockRecord};
 use crate::checkpoint_block_plan::{CheckpointBlockPlanError, CheckpointBlockPlanner};
 use crate::checkpoint_block_table::{
     self, CheckpointBlockEntry, CheckpointBlockTable, CheckpointBlockTableError,
@@ -171,6 +171,7 @@ pub enum CheckpointBlockPublicationError {
     Plan(CheckpointBlockPlanError),
     Table(CheckpointBlockTableError),
     Block(checkpoint_block::CheckpointBlockError),
+    Payload(CheckpointBlockPayloadError),
     Object(ImmutableObjectError),
     Corrupt(&'static str),
     EntryLimitExceeded { max: usize },
@@ -182,6 +183,7 @@ impl Display for CheckpointBlockPublicationError {
             Self::Plan(error) => Display::fmt(error, formatter),
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Block(error) => Display::fmt(error, formatter),
+            Self::Payload(error) => Display::fmt(error, formatter),
             Self::Object(error) => Display::fmt(error, formatter),
             Self::Corrupt(message) => formatter.write_str(message),
             Self::EntryLimitExceeded { max } => write!(
@@ -209,6 +211,12 @@ impl From<CheckpointBlockTableError> for CheckpointBlockPublicationError {
 impl From<checkpoint_block::CheckpointBlockError> for CheckpointBlockPublicationError {
     fn from(error: checkpoint_block::CheckpointBlockError) -> Self {
         Self::Block(error)
+    }
+}
+
+impl From<CheckpointBlockPayloadError> for CheckpointBlockPublicationError {
+    fn from(error: CheckpointBlockPayloadError) -> Self {
+        Self::Payload(error)
     }
 }
 
@@ -307,6 +315,25 @@ fn authenticate_entry(
     {
         return Err(CheckpointBlockPublicationError::Corrupt(
             "published checkpoint block header does not match its table entry",
+        ));
+    }
+    let payload = checkpoint_block_payload::CheckpointBlockPayload::decode(
+        block.payload(),
+        header.record_count,
+    )?;
+    let mut records = payload.records();
+    let first = records
+        .next()
+        .ok_or(CheckpointBlockPublicationError::Corrupt(
+            "published checkpoint block payload contains no records",
+        ))?;
+    let mut last = first;
+    for record in records {
+        last = record;
+    }
+    if first.key() != entry.first_key || last.key() != entry.last_key {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "published checkpoint block payload key range does not match its table entry",
         ));
     }
     Ok(())

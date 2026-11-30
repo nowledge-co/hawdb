@@ -33,10 +33,13 @@ fn table_entries(entry_count: u64) -> ObjectReference {
 }
 
 fn table_entry(part: u32, byte: u8, namespace: Option<u8>) -> CheckpointBlockEntry {
+    let first_key = u64::from(part) * 2;
     CheckpointBlockEntry {
         kind: CheckpointBlockKind::CanonicalNodes,
         bucket_start: 0,
         bucket_end: 7,
+        first_key,
+        last_key: first_key + 1,
         part,
         record_count: 1,
         block: ObjectReference {

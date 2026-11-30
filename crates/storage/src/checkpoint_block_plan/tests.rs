@@ -105,6 +105,12 @@ fn plans_stable_buckets_and_parts() {
     assert_eq!(keys(&plan.blocks()[0]), vec![0, 1, 2]);
     assert_eq!(keys(&plan.blocks()[1]), vec![4, 5]);
     assert_eq!(keys(&plan.blocks()[2]), vec![9]);
+    assert_eq!(plan.blocks()[0].entry().first_key, 0);
+    assert_eq!(plan.blocks()[0].entry().last_key, 2);
+    assert_eq!(plan.blocks()[1].entry().first_key, 4);
+    assert_eq!(plan.blocks()[1].entry().last_key, 5);
+    assert_eq!(plan.blocks()[2].entry().first_key, 9);
+    assert_eq!(plan.blocks()[2].entry().last_key, 9);
     assert_eq!(plan.table().unwrap().len(), 3);
 }
 
@@ -131,6 +137,10 @@ fn splits_oversized_buckets_into_contiguous_parts() {
     }
     assert_eq!(keys(&plan.blocks()[0]), vec![0, 1]);
     assert_eq!(keys(&plan.blocks()[1]), vec![2]);
+    assert_eq!(plan.blocks()[0].entry().first_key, 0);
+    assert_eq!(plan.blocks()[0].entry().last_key, 1);
+    assert_eq!(plan.blocks()[1].entry().first_key, 2);
+    assert_eq!(plan.blocks()[1].entry().last_key, 2);
     assert_eq!(plan.table().unwrap().len(), 2);
 }
 

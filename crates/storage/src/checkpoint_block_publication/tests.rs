@@ -298,6 +298,21 @@ fn rejects_table_entries_that_disagree_with_the_block_header() {
         ));
     }
 
+    let mut changed_first = published.clone();
+    changed_first[0].first_key += 1;
+    let mut changed_last = published.clone();
+    changed_last[0].last_key -= 1;
+    for changed in [changed_first, changed_last] {
+        let entries = CheckpointBlockEntries::from_entries(changed).unwrap();
+        let error = publish_checkpoint_block_table(&mut store, entries).unwrap_err();
+        assert!(matches!(
+            error,
+            CheckpointBlockPublicationError::Corrupt(
+                "published checkpoint block payload key range does not match its table entry"
+            )
+        ));
+    }
+
     cleanup(&root);
 }
 
