@@ -212,8 +212,9 @@ the local replica closed.
 Coordinator `C` has confirmed position 40. Peers `A`, `B`, and `D` have
 applied positions 40, 39, and 38. While disconnected, `A` commits transaction
 `a7` and `B` commits `b4`; each sees its own write, neither sees the other's.
-`D` can fetch confirmed positions 39–40 from `B` or `C` but cannot fetch
-`a7` or `b4` from either peer. After reconnection, `C` durably admits both
+Assuming those positions are retained, `D` can fetch position 39 from `B`,
+and positions 39–40 from `C`. It cannot fetch `a7` or `b4` from either peer.
+After reconnection, `C` durably admits both
 subject to dependencies, assigning positions 41 and 42. The three peers can
 then obtain the contiguous suffix from `C` or each other; the CRDT rules, not
 arrival order, determine the common projection. Stable position reaches 42
