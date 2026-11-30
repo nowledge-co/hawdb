@@ -327,7 +327,6 @@ pub use source_candidates::{
     KnowledgeSourceCandidateRow, KnowledgeSourceCandidateScanOrigin,
     KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
 };
-pub(crate) use system_schema::validate_system_schema_registries;
 #[cfg(any(test, feature = "test-support", debug_assertions))]
 #[doc(hidden)]
 pub use system_schema::FailSystemSchemaCheckpoint;
@@ -336,6 +335,7 @@ pub use system_schema::{
     SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration,
     SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
+pub(crate) use system_schema::{validate_system_schema_registries, PostSchemaCheckpoint};
 pub use system_variables::QuerySystemVariables;
 
 fn hawdb_lightning_initial_import_source_fingerprint_key(

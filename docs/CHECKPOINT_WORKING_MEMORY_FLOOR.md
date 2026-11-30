@@ -209,6 +209,35 @@ minimum capacity at which it can succeed.
 | Automatic round | 64 KiB | 17,949,600 |
 | `Database` / `ConcurrentDatabase` checkpoint, settle | 64 KiB | 17,949,600 |
 | `EmbeddedStoreHandle` checkpoint, settle | 64 KiB (was 64 MiB blocking-operator memory + columnar shadow reservation) | 17,949,600 (was 84,992,928 with the shadow off, plus at least 208 MiB with it on) |
+| `EmbeddedStoreHandle::apply_schema_migration_registries_context` (writable) | migration working memory (`blocking_operator_bytes`, 64 MiB) + 64 KiB | 85,058,464 (`schema_migration_apply_capacity_required_bytes()`) |
+
+#### Schema migration apply on an open handle
+
+`EmbeddedStoreHandle::apply_schema_migration_registries_context` (#2046)
+writes its migrations under the store write access and may then run the
+post-schema checkpoint that publishes a new graph index's persistent
+projection. It admits once, before it takes the write access and before the
+automatic owner is suspended, and that admission covers both: the migration
+batch's working memory (`execution_memory.blocking_operator_bytes`, as the
+typed maintenance permit charged before) plus the 64 KiB checkpoint owner
+charge, the rest of the floor, and one task-scoped I/O slot. The checkpoint
+then runs under it (`CheckpointAdmission::Admitted`) and admits nothing again.
+The apply therefore needs more than a plain explicit checkpoint, by the
+migration share: `schema_migration_apply_capacity_required_bytes()` =
+`blocking_operator_bytes` + `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
+(85,058,464 bytes by default). It has the same meaning as
+`explicit_checkpoint_capacity_required_bytes()`: below it the apply is refused
+at once, non-retryably, before anything is written; at or above it a refusal
+because other work holds memory, CPU or the I/O slot is retryable (an unset
+admission wait refuses at once, as the apply always did); a running automatic
+checkpoint needs its own floor on top. A charge beyond the floor refused
+partway through the checkpoint (an oversized record) is a retryable
+`ResourceBudgetExceeded` reported in `SchemaMigrationApplyReport::checkpoint_error`
+beside the committed migrations; the next apply retries the checkpoint. A
+read-only handle never checkpoints and reserves only the migration share. The
+`Database` facade's `apply_schema_migration_registries` holds no permit, lock
+or transaction when its post-schema checkpoint admits itself like
+`Database::checkpoint`.
 
 The handle's former 64 MiB charge protected nothing: incremental checkpoint
 allocations draw on the floor and then the governor, never on the fixed owner
