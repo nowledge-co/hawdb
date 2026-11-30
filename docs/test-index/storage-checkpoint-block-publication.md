@@ -13,7 +13,10 @@ identity and decodability, byte-identical reuse on republish, empty tables,
 rejection of an out-of-order mixed-kind table, planner-error propagation,
 missing block objects, header disagreement for kind/bounds/record count/spill
 namespace, payload key-range disagreement, swapped blocks with mismatched part
-ordinals, a combined
+ordinals, complete generation publication (table, descriptors and manifest)
+before and after a store reopen, empty generations, byte-identical object
+reuse, and refusal of a generation whose blocks name an unverified spill
+namespace, a combined
 node/relationship entry budget, and early refusal of the next block before the
 entry limit is exceeded. Plan publication is transactional for the shared
 budget: an error after one or more blocks were published rolls the partial
@@ -21,5 +24,6 @@ entries back, so only complete plans can reach table publication and a retry
 cannot duplicate a published prefix. A failure means a generation could bind a missing,
 corrupt, wrong-header, wrong-key-range or unordered block table, exceed the table entry budget
 after publishing unreferenced objects, or report reuse for different bytes.
-Publication is not wired into checkpoint writing or manifest selection; Phase
-1B integration remains in #2020.
+Publication now composes a complete generation object set, but the durable
+checkpoint manifest does not select it and no writer calls it yet; durable
+selection, root closure and reader integration remain in #2020.
