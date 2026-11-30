@@ -219,6 +219,11 @@ impl CapturedProject {
             .create_owned_control_candidate(&self.files.io_context(), name)
     }
 
+    /// Runs `operation` on the ready catalog under the project's catalog
+    /// metadata lock. The lock is held only briefly by other writers, such as
+    /// the automatic checkpoint owner publishing a checkpoint, so this waits
+    /// for it within a bound instead of refusing at once (#2072); see
+    /// [`with_catalog_lock_wait`].
     pub(crate) fn with_locked_catalog<T>(
         &self,
         operation: impl FnOnce(
@@ -230,13 +235,7 @@ impl CapturedProject {
         let _descriptor_operation = self.files.io_context().internal_operation()?;
         let context = self.files.io_context();
         let branches = self.root.open_directory(&context, BRANCH_DIRECTORY)?;
-        let _lease = CatalogMetadataLease::acquire_captured(&branches).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                HawDBError::branch_busy("branch catalog metadata")
-            } else {
-                error.into()
-            }
-        })?;
+        let _lease = acquire_catalog_metadata_waiting(&branches)?;
         if read_captured_selector(&self.root, &context)? != self.selector {
             return Err(integrity("published project identity changed"));
         }
@@ -538,6 +537,85 @@ fn publish_identity_file(path: &Path, selector: ProjectSelector, header: &str) -
 
 fn integrity(message: impl Into<String>) -> HawDBError {
     HawDBError::StorageIntegrity(message.into())
+}
+
+/// How long a registry operation waits for the branch catalog metadata lock
+/// when its caller set no wait deadline: the same 5 s as a Consumer
+/// publication's admission wait (#2072).
+pub const CATALOG_METADATA_LOCK_WAIT: std::time::Duration =
+    hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT;
+
+/// The longest pause between two attempts to take the catalog metadata lock.
+/// The lock is an OS file lock, which signals no release, so a waiter polls
+/// it, backing off from 1 ms up to this interval.
+const CATALOG_METADATA_LOCK_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
+
+thread_local! {
+    static CATALOG_LOCK_TASK: std::cell::RefCell<Option<hawdb_core::RuntimeTaskContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `operation` with `task` bounding every wait for the branch catalog
+/// metadata lock on this thread (#2072).
+///
+/// A registry operation that finds the lock held waits for it until the
+/// task's wait deadline ([`hawdb_core::RuntimeTaskContext::wait_deadline`]),
+/// or [`CATALOG_METADATA_LOCK_WAIT`] when the caller set none, and then
+/// returns the retryable `BranchBusy { resource: "branch catalog metadata",
+/// waited }`. A task cancelled or past its deadline while waiting gets its
+/// own `RuntimeTaskStopped`. Outside such a scope the default bound applies.
+pub fn with_catalog_lock_wait<T>(
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<hawdb_core::RuntimeTaskContext>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CATALOG_LOCK_TASK.with(|task| *task.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(CATALOG_LOCK_TASK.with(|scoped| scoped.replace(task.cloned())));
+    operation()
+}
+
+/// Takes the catalog metadata lock, waiting for a holder within the bound
+/// described by [`with_catalog_lock_wait`]. No other lock is taken here.
+fn acquire_catalog_metadata_waiting(branches: &SourceDirectory) -> Result<CatalogMetadataLease> {
+    let task = CATALOG_LOCK_TASK.with(|task| task.borrow().clone());
+    let stopped = |task: &Option<hawdb_core::RuntimeTaskContext>| {
+        task.as_ref().map_or(Ok(()), |task| {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
+        })
+    };
+    stopped(&task)?;
+    let mut bound = None;
+    let mut pause = std::time::Duration::from_millis(1);
+    loop {
+        match CatalogMetadataLease::acquire_captured(branches) {
+            Ok(lease) => return Ok(lease),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        let now = hawdb_core::time::Instant::now();
+        let (started, deadline) = *bound.get_or_insert_with(|| {
+            let deadline = task
+                .as_ref()
+                .and_then(hawdb_core::RuntimeTaskContext::wait_deadline)
+                .unwrap_or_else(|| now.checked_add(CATALOG_METADATA_LOCK_WAIT).unwrap_or(now));
+            (now, deadline)
+        });
+        stopped(&task)?;
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(HawDBError::branch_busy_after(
+                "branch catalog metadata",
+                Some(now.saturating_duration_since(started)),
+            ));
+        }
+        std::thread::sleep(pause.min(remaining));
+        pause = pause.saturating_mul(2).min(CATALOG_METADATA_LOCK_POLL_MAX);
+    }
 }
 
 #[cfg(test)]

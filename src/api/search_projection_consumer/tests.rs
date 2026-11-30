@@ -17,6 +17,7 @@ use crate::SearchRebuildOptions;
 use std::any::TypeId;
 use std::num::NonZeroU64;
 
+mod catalog_lock_wait;
 mod covered;
 mod lifecycle;
 mod publication_admission;
