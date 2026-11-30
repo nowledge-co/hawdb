@@ -179,6 +179,36 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             })();
             attributes.err().unwrap_or(exception)
         }),
+        HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } => Python::attach(|py| {
+            // Nothing was written and the store is not poisoned (#2093).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "out_of_core_delta_limit_exceeded")?;
+                value.setattr("cause", limit.cause.as_str())?;
+                value.setattr("current_bytes", limit.current_bytes)?;
+                value.setattr("mutation_bytes", limit.mutation_bytes)?;
+                value.setattr("projected_bytes", limit.projected_bytes)?;
+                value.setattr("limit_bytes", limit.limit_bytes)?;
+                value.setattr("retryable", limit.is_retryable())
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::WalLimitExceeded { limit, .. } => Python::attach(|py| {
+            // Nothing was appended and the store is not poisoned (#2093).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "wal_limit_exceeded")?;
+                value.setattr("cause", limit.cause.as_str())?;
+                value.setattr("current_bytes", limit.current_bytes)?;
+                value.setattr("append_bytes", limit.append_bytes)?;
+                value.setattr("projected_bytes", limit.projected_bytes)?;
+                value.setattr("limit_bytes", limit.limit_bytes)?;
+                value.setattr("retryable", limit.is_retryable())
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::Constraint { surface, .. } => {
             relational_error(message, RelationalErrorKind::Constraint, *surface)
         }
@@ -630,6 +660,77 @@ mod tests {
                 }
             }
             assert!(mismatches.is_empty(), "{mismatches:#?}");
+        });
+    }
+
+    /// Delta and WAL limit refusals (#2093) keep the storage text and expose
+    /// their sizes, cause and retryability.
+    #[test]
+    fn delta_and_wal_limit_refusals_expose_their_sizes() {
+        Python::initialize();
+        Python::attach(|py| {
+            let delta =
+                HawDBError::out_of_core_delta_limit_exceeded(hawdb::OutOfCoreDeltaLimitError::new(
+                    hawdb::OutOfCoreDeltaLimitCause::OverLimit,
+                    90,
+                    30,
+                    100,
+                    true,
+                ));
+            let wal = HawDBError::WalLimitExceeded {
+                limit: Box::new(hawdb::WalLimitError::new(
+                    hawdb::WalLimitCause::OverLimit,
+                    0,
+                    1001,
+                    1000,
+                    false,
+                )),
+                message: "WAL append rejected by storage pressure: x".into(),
+            };
+            for (error, kind, increment, values, retryable) in [
+                (
+                    &delta,
+                    "out_of_core_delta_limit_exceeded",
+                    "mutation_bytes",
+                    [90, 30, 120, 100],
+                    true,
+                ),
+                (
+                    &wal,
+                    "wal_limit_exceeded",
+                    "append_bytes",
+                    [0, 1001, 1001, 1000],
+                    false,
+                ),
+            ] {
+                let exception = format_hawdb_error(error);
+                assert!(exception.is_instance_of::<StorageError>(py));
+                let value = exception.value(py);
+                assert_eq!(value.str().unwrap().to_str().unwrap(), error.to_string());
+                let text = |field: &str| value.getattr(field).unwrap().extract::<String>().unwrap();
+                assert_eq!(text("kind"), kind);
+                assert_eq!(text("code"), kind);
+                assert_eq!(text("cause"), "over_limit");
+                for (field, expected) in
+                    ["current_bytes", increment, "projected_bytes", "limit_bytes"]
+                        .into_iter()
+                        .zip(values)
+                {
+                    assert_eq!(
+                        value.getattr(field).unwrap().extract::<u64>().unwrap(),
+                        expected,
+                        "{field}"
+                    );
+                }
+                assert_eq!(
+                    value
+                        .getattr("retryable")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap(),
+                    retryable
+                );
+            }
         });
     }
 

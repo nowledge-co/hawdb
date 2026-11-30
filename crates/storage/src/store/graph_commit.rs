@@ -18,6 +18,7 @@ use super::*;
 
 #[path = "graph_commit/checkpoint_delta.rs"]
 mod checkpoint_delta;
+use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 use hawdb_storage::version::{VersionConflict, VersionIndex, VersionKey, VersionWriteSet};
 use hawdb_storage::{
     relational::{RelationalError, RelationalWrite},
@@ -2867,10 +2868,24 @@ impl GraphStore {
             &mut touched_relationships,
         )?;
         let projected = current.saturating_add(additional);
+        // Once a checkpoint empties the delta, the same mutation projects to
+        // `additional`: a live commit is admitted below the deferral
+        // threshold, replay up to the limit (#2093).
+        let fits_after_checkpoint = if apply_live_backpressure {
+            additional < hawdb_storage::pressure::storage_pressure_defer_bytes(limit)
+        } else {
+            additional <= limit
+        };
         if projected > limit {
-            return Err(HawDBError::Storage(format!(
-                "out-of-core mutation delta admission rejected {projected} estimated bytes under the {limit} byte limit; checkpoint the database or raise max_out_of_core_delta_bytes"
-            )));
+            return Err(HawDBError::out_of_core_delta_limit_exceeded(
+                OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    current,
+                    additional,
+                    limit,
+                    fits_after_checkpoint,
+                ),
+            ));
         }
         let pressure = StorageDebtController.evaluate(StoragePressureSignals {
             delta_bytes: projected,
@@ -2878,9 +2893,15 @@ impl GraphStore {
             ..StoragePressureSignals::default()
         });
         if apply_live_backpressure && pressure.state == StoragePressureState::DeferMutation {
-            return Err(HawDBError::Storage(format!(
-                "out-of-core mutation deferred by storage pressure at {projected} estimated bytes under the {limit} byte limit; checkpoint the database before retrying"
-            )));
+            return Err(HawDBError::out_of_core_delta_limit_exceeded(
+                OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::StoragePressure,
+                    current,
+                    additional,
+                    limit,
+                    fits_after_checkpoint,
+                ),
+            ));
         }
         Ok(())
     }

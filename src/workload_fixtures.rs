@@ -726,6 +726,8 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::StoragePermissionDenied { .. }
         | crate::HawDBError::LiveOverlayLimitExceeded { .. }
         | crate::HawDBError::CheckpointCaptureLimitExceeded { .. }
+        | crate::HawDBError::OutOfCoreDeltaLimitExceeded { .. }
+        | crate::HawDBError::WalLimitExceeded { .. }
         | crate::HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..

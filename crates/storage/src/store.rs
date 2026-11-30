@@ -336,9 +336,9 @@ pub use hawdb_storage::{
         RelationshipPropertyUpdate, RelationshipSetAssignment, RelationshipTargetNodeDelete,
     },
     pressure::{
-        StorageDebtController, StoragePressureReasonCode, StoragePressureSignals,
-        StoragePressureSnapshot, StoragePressureState, STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION,
-        STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION,
+        storage_pressure_defer_bytes, StorageDebtController, StoragePressureReasonCode,
+        StoragePressureSignals, StoragePressureSnapshot, StoragePressureState,
+        STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION, STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION,
     },
     projection::{
         ProjectedGraphDefinition, ProjectedGraphStatus, PropertyIndexProjectionRebuildAction,

@@ -1226,6 +1226,11 @@ Out-of-core writes copy only touched base records into a mutable delta. Both
 foreground WAL append and recovery replay check
 `max_out_of_core_delta_bytes` before applying a complete mutation batch. The
 admission failure is explicit and never appends or applies a partial batch.
+It is the typed `HawDBError::OutOfCoreDeltaLimitExceeded` (code
+`out_of_core_delta_limit_exceeded`, #2093). It is retryable exactly when the
+same batch is admitted once a checkpoint has emptied the delta: on a live
+commit its estimate alone must stay below the storage-pressure deferral
+threshold (90% of the limit, rounded up), on replay within the limit.
 `StorageResidencyReport` exposes canonical bytes and row counts, delta rows and
 estimated bytes, the configured delta limit, statistics freshness, and cache
 resident, pinned, hit, miss, eviction, admission-rejection, and digest-mismatch
@@ -1239,7 +1244,17 @@ space is sampled on the first append and after each 64 MiB of admitted WAL
 writes; cached samples are reduced by the WAL bytes written since the probe, so
 the hot commit path does not perform one filesystem query per mutation. A probe
 failure or non-admitting pressure state rejects the mutation before the WAL can
-grow and reports a stable pressure reason code.
+grow and reports a stable pressure reason code. A rejection because the WAL reached
+`max_wal_bytes` is the typed `HawDBError::WalLimitExceeded` (code
+`wal_limit_exceeded`, #2093), retryable exactly when the append's record plus
+the WAL file header stays below the WAL deferral threshold, i.e. it is
+admitted on the fresh WAL a checkpoint starts; the other rejections remain
+`Storage`. `storage_pressure_snapshot()` reports both deferral thresholds in
+bytes, `wal_defer_bytes` and `delta_defer_bytes` (`None` without a limit): a
+write whose projected WAL or delta reaches one is deferred, below it is
+admitted as far as that limit goes. Hosts schedule proactive checkpoints
+against these values, not against `max_wal_bytes` /
+`max_out_of_core_delta_bytes`.
 
 The ignored
 `larger_than_cache_query_reports_process_and_storage_resource_evidence` test is

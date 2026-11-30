@@ -428,6 +428,8 @@ impl ExpectedErrorClass {
             | HawDBError::StoragePermissionDenied { .. }
             | HawDBError::LiveOverlayLimitExceeded { .. }
             | HawDBError::CheckpointCaptureLimitExceeded { .. }
+            | HawDBError::OutOfCoreDeltaLimitExceeded { .. }
+            | HawDBError::WalLimitExceeded { .. }
             | HawDBError::Constraint {
                 surface: RelationalErrorSurface::Storage,
                 ..
