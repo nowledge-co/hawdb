@@ -120,6 +120,7 @@ pub enum ObjectKind {
     CheckpointBlock = 6,
     CheckpointBlockTable = 7,
     CheckpointBlockManifest = 8,
+    CheckpointBlockDescriptor = 9,
 }
 
 impl ObjectKind {
@@ -131,7 +132,8 @@ impl ObjectKind {
             | Self::CheckpointArtifact
             | Self::DurableManifest
             | Self::CheckpointBlock
-            | Self::CheckpointBlockManifest => 1,
+            | Self::CheckpointBlockManifest
+            | Self::CheckpointBlockDescriptor => 1,
         }
     }
 
@@ -145,6 +147,7 @@ impl ObjectKind {
             Self::CheckpointBlock => "checkpoint-block",
             Self::CheckpointBlockTable => "checkpoint-block-table",
             Self::CheckpointBlockManifest => "checkpoint-block-manifest",
+            Self::CheckpointBlockDescriptor => "checkpoint-block-descriptor",
         }
     }
 }
@@ -528,7 +531,8 @@ impl ImmutableObjectStore {
             ObjectKind::SealedWal
             | ObjectKind::SealedRoot
             | ObjectKind::DurableManifest
-            | ObjectKind::CheckpointBlockManifest => self.max_object_bytes,
+            | ObjectKind::CheckpointBlockManifest
+            | ObjectKind::CheckpointBlockDescriptor => self.max_object_bytes,
         }
     }
 
@@ -586,6 +590,7 @@ impl ImmutableObjectStore {
             ObjectKind::CheckpointBlock,
             ObjectKind::CheckpointBlockTable,
             ObjectKind::CheckpointBlockManifest,
+            ObjectKind::CheckpointBlockDescriptor,
         ]
         .into_iter()
         .map(|kind| (kind.directory(), Some(kind)))
@@ -1028,6 +1033,7 @@ impl ImmutableObjectStore {
                 ObjectKind::CheckpointBlock,
                 ObjectKind::CheckpointBlockTable,
                 ObjectKind::CheckpointBlockManifest,
+                ObjectKind::CheckpointBlockDescriptor,
             ]
             .into_iter()
             .map(|kind| (kind.directory(), Some(kind)))

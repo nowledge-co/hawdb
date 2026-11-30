@@ -86,6 +86,7 @@ fn kind_directory(kind: ObjectKind) -> &'static str {
         ObjectKind::CheckpointBlock => "checkpoint-block",
         ObjectKind::CheckpointBlockTable => "checkpoint-block-table",
         ObjectKind::CheckpointBlockManifest => "checkpoint-block-manifest",
+        ObjectKind::CheckpointBlockDescriptor => "checkpoint-block-descriptor",
     }
 }
 
