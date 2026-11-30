@@ -114,6 +114,7 @@ impl Memory<'_> {
                             budget: limits.bytes,
                             budget_option: "SearchOutOfCoreConfig.max_matched_span_bytes",
                             message: "search matched-span hydration exceeds its byte budget".into(),
+                            retryable: false,
                         }
                         .into());
                     }

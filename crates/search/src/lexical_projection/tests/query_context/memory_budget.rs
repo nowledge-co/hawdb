@@ -26,6 +26,7 @@ fn assert_memory_refusal(
             budget,
             budget_option: "LexicalProjectionConfig.query_memory_bytes",
             message: message.into(),
+            retryable: false,
         }
     );
 }

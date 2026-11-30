@@ -1261,7 +1261,8 @@ impl CheckpointChangeKeys {
             entry_count: 0,
             resident_bytes: 0,
             limits,
-            memory: crate::background::CheckpointMemoryCharge::new(work, limits.max_bytes.get()),
+            memory: crate::background::CheckpointMemoryCharge::new(work, limits.max_bytes.get())
+                .with_source(crate::background::CheckpointChargeSource::RowCapture),
         }
     }
 

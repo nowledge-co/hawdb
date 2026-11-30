@@ -1,0 +1,168 @@
+# Checkpoint working-memory floor (#2081)
+
+One checkpoint charges a fixed amount of working memory to the runtime
+governor, independent of store size, plus charges that grow with the
+relational rows changed since the last checkpoint. The fixed part is
+`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`; the automatic checkpoint owner
+admits it up front for every round.
+
+## Derivation
+
+The constant is computed from configuration, not measured. With the default
+`CanonicalSegmentConfig` (4 MiB target segment, 16 MiB maximum record) and
+`PropertySpillConfig` (1 MiB spill block) it is 17,949,600 bytes (about
+17.1 MiB; 18,998,176 before the terms that never coincide were removed):
+
+| Term | Formula | Default bytes | Charged by |
+|---|---|---|---|
+| Segment record buffer | 3 x `target_segment_bytes` | 12,582,912 | `accumulator/record_push.rs` capacity copy (old + doubled new) and the encoded record payload (`record.rs`) |
+| Key arrays | 2 arrays x 2 (doubling) x 8 B x ceil(target / 36 B) | 3,728,288 | endpoint keys (`record_push.rs` phases 4-5), node label/property bloom keys (`node_properties.rs`) |
+| Descriptor-tree page | `DEFAULT_GRAPH_DESCRIPTOR_PAGE_BYTES` | 524,288 | descriptor tree builder |
+| Spill block | `PropertySpillConfig::target_block_bytes` | 1,048,576 | `property_spill.rs` pending block |
+| Owner charge | `OWNER_MEMORY_BYTES` | 65,536 | `try_admit_incremental_maintenance_with_floor` |
+
+The canonical stage has two peak moments. During a record-buffer growth copy
+the old buffer (below the target) and its doubled replacement (below twice the
+target) are both live: 3 x target, the record payload included. At a segment
+flush no growth copy is live: the full buffer (at most 2 x target) plus the
+four Bloom filters (512 KiB at most) and the pending descriptor value
+(448 KiB). The flush moment is therefore below the growth moment whenever the
+target is at least 982,016 bytes, and the Bloom and descriptor-value terms add
+nothing at the default target (`CanonicalCheckpointWriterFloor::total` takes
+the larger moment). Key arrays, the open descriptor page and the pending spill
+block persist through both moments. The 64 KiB planning admission ends before
+the owner admission starts and is not added.
+
+The canonical terms are `CanonicalCheckpointWriterFloor`
+(`crates/storage/src/canonical/checkpoint_floor.rs`).
+
+### Reachability and the gap to a typical checkpoint
+
+A measured checkpoint peaks at 6.49 MB, about a third of the floor. The floor
+is the worst case of every term at once; a typical store reaches much less of
+each:
+
+- Record buffer: the buffer doubles from the size of a segment's first
+  record. It holds 3 x target only when a doubling lands just under the
+  target and the segment then fills past it. With 4 KiB nodes the last copy
+  is 2 MiB + 4 MiB plus the payload, 1.52 x target.
+  `writer_record_term_is_reachable` reaches the bound: a first node record
+  of about 32.7 KB (a 32,700-byte string) doubles seven times to just under
+  the target, then 118,000 minimal nodes fill the segment; measured writer-record peak 12,582,187 B
+  (3.000 x target), all fixed sources 14,452,965 B.
+- Key arrays: sized for the smallest relationship record (36 B, two 8-byte
+  endpoint keys each). Nodes carry one key per (label, property): 25,648 B with
+  4 KiB nodes, 1,574,368 B with the 118,000 minimal nodes above.
+- Descriptor page and spill block: at most one open page (512 KiB) and one
+  pending spill block (1 MiB, only with values of 64 KiB or more).
+
+All terms can be live in one segment (a crafted first record, then minimal
+records, with spilled values pending and a full descriptor page), so the sum
+is the canonical stage's real upper bound, not a margin.
+
+### Excluded: records larger than one segment
+
+A record larger than the target segment (up to `max_record_bytes`) is written
+alone into an empty segment: its encoded payload and an exactly sized buffer,
+at most `2 x max_record_bytes` (32 MiB by default). The floor excludes it.
+Before encoding or buffering such a record the writer admits, through the
+owner's memory controller (`RuntimeTaskContext::reserve_working_memory_ahead`),
+the bytes it needs beyond the free part of the up-front floor. The admission
+is refused retryably when the floor plus the extra memory fit the governor's
+capacity (other work holds the memory) and not retryably when they exceed it.
+On a refusal the owner releases everything, as for any memory refusal: 0 bytes
+held. `AutomaticCheckpointReport::oversized_records` counts these records and
+`last_oversized_record` names the latest (node or relationship id, record
+bytes, needed bytes, admitted bytes, refusal); its `Display` is the
+diagnostic text. HawDB has no logging facade; hosts read the report.
+
+Also outside the floor: a spilled value larger than the spill block, and node
+bloom keys of nodes averaging under 18 encoded bytes per (label, property).
+
+## Charges by source (measured)
+
+`api::automatic_checkpoint::tests::working_memory_floor` attributes every
+permit of one automatic checkpoint to the stage that reserved it (peak live
+bytes; 4 KiB nodes, 1 KiB rows; 1x = 6,686 nodes and 2,048 changed rows):
+
+| Source | Scaling | 1x peak | 8x peak |
+|---|---|---|---|
+| Writer records | fixed | 6,374,088 | 6,374,088 |
+| Writer keys | fixed | 25,648 | 25,648 |
+| Writer metadata (flush, descriptor, bloom, manifest) | fixed | 2,920 | 2,920 |
+| Other writer state (dictionary, spill) | fixed | 33,056 | 33,056 |
+| Projection, artifacts, row publication, bootstrap | fixed | 17,661 | 1,019 |
+| Row capture | proportional to rows | 786,432 | 4,227,172 |
+| Row planner | proportional to rows | 262,144 | 2,097,152 |
+| Governor-charged peak (owner + controller) | | 6,493,720 | 6,493,528 |
+
+The row sources are bounded by the #2065 capture envelope instead of the
+floor: each `CheckpointMemoryCharge` is capped at
+`checkpoint_capture_limits(..).max_bytes` (128 MiB by default), so their sum
+stays within twice it. The relational stage runs after the canonical writer
+released its buffers, so the governor peak is the larger of the two stages.
+
+## Uncharged heap (measured)
+
+`measure_uncharged_checkpoint_heap` (ignored; run alone) counts the process
+heap allocated during one automatic checkpoint against the live governor
+charges at every allocation, per stage:
+
+| Stage | Max uncharged at 1x | Max uncharged at 8x | Why it is not charged |
+|---|---|---|---|
+| Row publication (row pages, overflow) | 348,902 | 1,873,101 | row-page encoding buffers; within the row-page dirty-byte budget; follow-up |
+| Artifacts (adjacency, property projection, append) | 237,698 | 1,234,910 | builders sort within their own `memory_budget_bytes` (32 MiB) outside the governor; follow-up |
+| Writer metadata | 101,534 | 487,469 | file write buffers and per-segment descriptor bookkeeping |
+| Projection | 449,540 | 12,689 | in-memory graph projection of a materialized store |
+| Writer records/keys/other | 62,472 | 163,701 | per-segment descriptor list growing with segment count |
+| Bootstrap (mount) | 167,557 | 141,892 | mount bookkeeping |
+| Whole checkpoint | heap 6,487,072 vs charged 6,493,720 | heap 6,588,173 vs charged 6,493,528 | uncharged stages run while the writer buffers are released |
+
+## Admission
+
+The automatic owner admits the floor up front with its owner charge
+(`RuntimeGovernor::try_admit_incremental_maintenance_with_floor`): it admits
+the owner first, then the floor; a refused floor gives the owner's memory,
+CPU, task and I/O slots back at once and reports the floor's refusal.
+Allocations draw on the floor before charging the governor, so other work
+cannot crowd out a started round's fixed memory. The unused floor returns
+once the candidate is published or parked; every memory refusal releases the
+whole round (owner, floor, leases).
+
+`AutomaticCheckpointStall` reports two flags:
+
+- `capacity_below_checkpoint_floor`: governor memory capacity is below the
+  floor. A configuration fact: correct right after open and after a governor
+  is set or replaced, before any attempt (also before deferred branch
+  admission starts the owner), and it changes only with capacity.
+- `budget_below_checkpoint_floor`: the governor's current dynamic budget
+  (capacity bounded by sensed availability) is below the floor, evaluated on
+  every call. Rounds are refused retryably and back off (stalled after 8
+  refusals or 60 s) until the budget recovers.
+
+### What a host sees below the floor
+
+- Every automatic round is refused before planning:
+  `AutomaticCheckpointReport::preparation_admission_denial` is
+  `MemorySaturated` with `requested` = the floor, `available` = capacity,
+  `retryable: false`; the stall counter grows and `stalled` is set after 8
+  refusals or 60 s. The owner retries at its 5 s backoff cap; each retry is
+  a capacity check only. Nothing is held between retries.
+- Ordinary commits are unaffected until a limit that only a checkpoint can
+  free is reached:
+  - a relational write that needs live-overlay headroom fails at once with
+    `HawDBError::LiveOverlayLimitExceeded` (code
+    `live_overlay_limit_exceeded`, not retryable) instead of waiting for a
+    drain that cannot run (`can_drain_for_headroom` is false below the floor);
+    the overlay stays within its limits (100,000 entries / 64 MiB default);
+  - WAL growth is bounded by `max_wal_bytes` (1 GiB default): an append past
+    it fails with `HawDBError::Storage` ("WAL append rejected by storage
+    pressure ... checkpoint the database before retrying", not retryable).
+- An explicit `Database::checkpoint` / `ConcurrentDatabase::checkpoint` still
+  works and drains both: on main today explicit checkpoints are not
+  governor-admitted. #2077 will admit them; it must reserve this floor up
+  front and refuse immediately, not retryable, when the floor exceeds the
+  capacity, so below the floor explicit checkpoints will then also be refused.
+
+Hosts that must not run without automatic checkpoints can compare
+`capacity_below_checkpoint_floor` after open and refuse to start.

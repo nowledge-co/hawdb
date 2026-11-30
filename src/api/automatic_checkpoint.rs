@@ -25,6 +25,7 @@ use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, Task
 use hawdb_storage::background::{
     CheckpointOperationError, CheckpointWorkContext, CheckpointWorkError,
 };
+use hawdb_storage::canonical::CanonicalCheckpointWriterFloor;
 use hawdb_storage::relational::{RelationalLiveOverlayKind, RelationalLiveOverlayShortfall};
 use hawdb_storage::store::{
     CheckpointCandidate, CheckpointDebtSnapshot, CheckpointReclamationContext,
@@ -46,19 +47,53 @@ const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 // once this long has passed since the first of them, whichever comes first.
 const MEMORY_STALL_DENIALS: u64 = 8;
 const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
-/// Provisional per-checkpoint working-memory floor (#2081): the measured stall
-/// threshold, set to four default canonical segments. A #2081 follow-up
-/// derives it from the per-source governor charges instead. Mem measured
-/// automatic checkpoints stalling below 12-16 MiB of governor memory. The
-/// canonical checkpoint writer's segment buffers dominate that charge: one
-/// `CanonicalSegmentConfig::target_segment_bytes` (4 MiB by default) segment,
-/// a doubling record buffer that briefly holds the old and the new allocation,
-/// and the capture/planner state beside them. This is four default target
-/// segments; a unit test keeps it tied to `CanonicalSegmentConfig::default()`.
-/// A follow-up derives it from the actual segment, record, capture and planner
-/// limits. Opening below it is never refused; `AutomaticCheckpointStall`
-/// reports it so hosts can log it.
-const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
+/// The fixed working memory one checkpoint charges to the runtime governor
+/// (#2081): 17,949,600 bytes (about 17.1 MiB) with the default segment and spill
+/// configuration. It is derived from its terms, not measured, so it follows
+/// `CanonicalSegmentConfig::DEFAULT` and `PropertySpillConfig::DEFAULT`:
+///
+/// - Canonical writer, `CanonicalCheckpointWriterFloor::DEFAULT.total()`
+///   (`hawdb_storage::canonical`), each term charged by the canonical
+///   checkpoint stage through `CheckpointWorkContext::reserve_memory`:
+///   - record buffer, `3 x target_segment_bytes` (12 MiB): the old segment
+///     buffer and its doubled replacement during the growth copy, with the
+///     encoded record payload inside the same bound;
+///   - endpoint/bloom key arrays, `2 arrays x 2 (doubling) x 8 B x
+///     ceil(target / 36 B)` (3,728,288 B): the keys of the most records one
+///     segment can hold;
+///   - the open descriptor-tree page (512 KiB);
+///   - the pending property spill block, `target_block_bytes` (1 MiB);
+///   - the four per-segment Bloom filters (512 KiB) and the pending
+///     descriptor value (448 KiB) are built at segment flush, when no growth
+///     copy is live (full buffer 2 x target plus them stays below 3 x target),
+///     so they add nothing at the default target.
+/// - `OWNER_MEMORY_BYTES` (64 KiB): the owner's fixed controller charge,
+///   reserved by `try_admit_incremental_maintenance_with_floor`. The 64 KiB
+///   planning admission ends before the owner admission starts and is not
+///   added.
+///
+/// The bound is reachable: a first record whose doubled capacity lands just
+/// under the target followed by minimal records reaches the 3 x target growth
+/// copy (`writer_record_term_is_reachable`). A typical checkpoint peaks near
+/// 1.5-1.6 x target instead.
+///
+/// Relational row capture and planner charges grow with the rows changed
+/// since the last checkpoint. They are not part of this floor: #2065's
+/// capture envelope (`checkpoint_capture_limits`) bounds them.
+///
+/// A canonical record larger than the target segment is excluded too: the
+/// writer admits its payload and buffer (at most `2 x max_record_bytes`)
+/// before buffering it, beyond what the floor still covers. That admission is
+/// refused retryably when the floor plus the extra memory fit the governor's
+/// capacity (other work holds it) and non-retryably when they do not; the
+/// owner then releases everything as for any memory refusal, and
+/// `AutomaticCheckpointReport::last_oversized_record` names the record.
+///
+/// The automatic owner reserves this floor up front for each round and
+/// refuses to start one, with a non-retryable denial, when the governor's
+/// memory capacity is below it.
+pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
+    CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
 const SCHEDULED_PREPARATION_POLL: Duration = Duration::from_millis(25);
 
 fn preparation_scheduler() -> std::result::Result<Arc<Scheduler>, SchedulerError> {
@@ -90,7 +125,9 @@ const PREPARATION_BACKOFF_LIMIT: Duration = Duration::from_millis(10);
 // preparation is parked. Bound that wait and return a retryable busy result;
 // never bypass the publication fence or start a partially admitted mutation.
 const PREPARATION_CAPACITY_WAIT_LIMIT: Duration = Duration::from_secs(5);
+/// The planning traversal's admission; it keeps only scalar totals.
 const PLANNING_MEMORY_BYTES: u64 = 64 * 1024;
+/// The owner's fixed incremental controller charge.
 const OWNER_MEMORY_BYTES: u64 = 64 * 1024;
 const MAX_OPERATION_FAILURES: u8 = 3;
 // An exhausted circuit stays stopped while nothing presses on capacity. A
@@ -142,6 +179,14 @@ pub struct AutomaticCheckpointReport {
     /// is still pending. Background attempts follow the ordinary operation
     /// failure circuit; an explicit or recovery checkpoint retries (#1593).
     pub relational_schema_checkpoint_pending: Option<String>,
+    /// Canonical records larger than one segment that this owner's
+    /// checkpoints met, refused ones included. The working-memory floor
+    /// excludes them; each admits its extra memory before it is buffered
+    /// (#2081).
+    pub oversized_records: u64,
+    /// The latest such record: its kind and id, size, the memory it needs,
+    /// and the governor's refusal if its admission was refused.
+    pub last_oversized_record: Option<hawdb_storage::background::CheckpointOversizedRecord>,
 }
 
 /// Memory-stall state of the automatic checkpoint owner (#2081).
@@ -168,10 +213,19 @@ pub struct AutomaticCheckpointStall {
     pub last_memory_denial_bytes: Option<u64>,
     /// Wall-clock time of this owner's latest completed automatic checkpoint.
     pub last_completed_at: Option<SystemTime>,
-    /// The owner's runtime governor memory capacity is below the provisional
-    /// per-checkpoint working-memory floor (16 MiB). Automatic checkpoints are
-    /// then likely to be refused memory on every round.
+    /// The owner's runtime governor memory capacity is below
+    /// [`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. Every round is then refused
+    /// before it starts, with a non-retryable `preparation_admission_denial`,
+    /// until a governor with enough capacity replaces it. Derived from the
+    /// configured capacity, so it is correct right after open or a governor
+    /// replacement, before any round, and does not follow host busyness.
     pub capacity_below_checkpoint_floor: bool,
+    /// The governor's current dynamic memory budget (capacity bounded by
+    /// sensed availability) is below the floor, evaluated on every call.
+    /// Rounds are then refused retryably and the owner backs off until the
+    /// budget recovers; with `capacity_below_checkpoint_floor` false this is
+    /// transient.
+    pub budget_below_checkpoint_floor: bool,
 }
 
 #[derive(Debug, Default)]
@@ -206,6 +260,12 @@ struct PreparationReport {
     memory_denial: Option<RuntimeMemoryError>,
     operation_failed: bool,
     progress: Option<Arc<AtomicU64>>,
+    oversized_records: Option<Arc<hawdb_storage::background::CheckpointOversizedRecordLog>>,
+    /// The working-memory floor this round admits up front.
+    floor: u64,
+    /// Attributes this round's working-memory charges by source.
+    #[cfg(test)]
+    charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
 }
 
 impl PreparationReport {
@@ -252,7 +312,19 @@ impl PreparationReport {
         }
     }
 
-    fn track_progress(&self, work: CheckpointWorkContext) -> CheckpointWorkContext {
+    /// `task` as the round's builders use it: unchanged outside tests.
+    fn attributed(&self, task: RuntimeTaskContext) -> RuntimeTaskContext {
+        #[cfg(test)]
+        if let Some(ledger) = &self.charge_ledger {
+            return ledger.attribute(task);
+        }
+        task
+    }
+
+    fn track_progress(&self, mut work: CheckpointWorkContext) -> CheckpointWorkContext {
+        if let Some(log) = &self.oversized_records {
+            work = work.with_oversized_record_log(log.clone());
+        }
         match &self.progress {
             Some(progress) => work.with_progress_counter(progress.clone()),
             None => work,
@@ -541,6 +613,16 @@ pub(super) struct State {
     owner_wait_probe: Option<std::sync::mpsc::Sender<Phase>>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     retry_wait_probe: Option<RetryWaitProbe>,
+    /// Attributes each round's working-memory charges by source.
+    #[cfg(test)]
+    charge_ledger: Option<Arc<hawdb_storage::background::CheckpointChargeLedger>>,
+    /// Replaces the up-front floor, so tests of charges refused beyond it
+    /// can still produce them on small governors (`Some(0)`: no floor).
+    #[cfg(test)]
+    floor_for_test: Option<u64>,
+    /// The owner admission's memory report at the latest completion.
+    #[cfg(test)]
+    completed_memory_report: Option<hawdb_qos::RuntimeMaintenanceMemoryReport>,
 }
 
 #[derive(Debug, Default)]
@@ -548,6 +630,8 @@ pub(super) struct Control {
     #[cfg(test)]
     frontend_clock: Mutex<Option<Instant>>,
     work_progress: Arc<AtomicU64>,
+    /// Oversized canonical records met by this owner's checkpoints (#2081).
+    oversized_records: Arc<hawdb_storage::background::CheckpointOversizedRecordLog>,
     state: Mutex<State>,
     changed: Condvar,
     failed: AtomicBool,
@@ -677,8 +761,18 @@ impl Control {
         if self.failed.load(Ordering::Acquire) {
             return false;
         }
-        self.lock()
-            .is_ok_and(|state| state.enabled && !state.stopping && state.suspensions == 0)
+        let (governor, floor) = match self.lock() {
+            Ok(state) if state.enabled && !state.stopping && state.suspensions == 0 => {
+                (state.governor.clone(), checkpoint_floor(&state))
+            }
+            _ => return false,
+        };
+        // An owner whose governor cannot fit the checkpoint floor never
+        // drains; the writer fails at once instead of waiting (#2081).
+        // Never inspect the governor while holding the owner's mutex.
+        !governor
+            .as_ref()
+            .is_some_and(|governor| checkpoint_floor_denial(governor, floor).is_some())
     }
 
     pub(super) fn completed_checkpoints(&self) -> u64 {
@@ -1144,8 +1238,45 @@ impl Control {
     }
 
     pub(super) fn report(&self) -> Result<Option<AutomaticCheckpointReport>> {
-        let state = self.lock()?;
-        Ok(state.enabled.then_some(state.report.clone()))
+        let mut report = {
+            let state = self.lock()?;
+            if !state.enabled {
+                return Ok(None);
+            }
+            state.report.clone()
+        };
+        (report.oversized_records, report.last_oversized_record) =
+            self.oversized_records.snapshot();
+        Ok(Some(report))
+    }
+
+    /// The stall of an owner that branch admission has not started yet: no
+    /// attempt counted, only the governor's capacity and budget flags.
+    pub(super) fn unarmed_stall(
+        &self,
+        governor: Option<RuntimeGovernor>,
+    ) -> Result<AutomaticCheckpointStall> {
+        let (governor, floor) = {
+            let state = self.lock()?;
+            (
+                state.governor.clone().or(governor),
+                checkpoint_floor(&state),
+            )
+        };
+        let limits = governor
+            .unwrap_or_else(|| {
+                RuntimeGovernor::detect(
+                    hawdb_qos::RuntimeGovernorConfig::shared_host(),
+                    hawdb_qos::IoConcurrencyBudget::shared_host(),
+                )
+            })
+            .snapshot()
+            .limits;
+        Ok(AutomaticCheckpointStall {
+            capacity_below_checkpoint_floor: limits.memory_capacity_bytes < floor,
+            budget_below_checkpoint_floor: limits.memory_budget_bytes < floor,
+            ..AutomaticCheckpointStall::default()
+        })
     }
 
     pub(super) fn stall(&self) -> Result<Option<AutomaticCheckpointStall>> {
@@ -1163,13 +1294,18 @@ impl Control {
                     last_memory_denial_bytes: stall.last_denial_bytes,
                     last_completed_at: stall.last_completed_at,
                     capacity_below_checkpoint_floor: false,
+                    budget_below_checkpoint_floor: false,
                 },
-                state.governor.clone(),
+                (state.governor.clone(), checkpoint_floor(&state)),
             )
         };
+        let (governor, floor) = governor;
         // Never inspect the governor while holding the owner's mutex.
-        stall.capacity_below_checkpoint_floor =
-            governor.as_ref().is_some_and(below_checkpoint_floor);
+        if let Some(governor) = governor {
+            let limits = governor.snapshot().limits;
+            stall.capacity_below_checkpoint_floor = limits.memory_capacity_bytes < floor;
+            stall.budget_below_checkpoint_floor = limits.memory_budget_bytes < floor;
+        }
         Ok(Some(stall))
     }
 }
@@ -1224,6 +1360,18 @@ impl Drop for Suspension {
         state.suspensions -= 1;
         self.control.notify_all();
     }
+}
+
+/// Whether `config` lets a persistent, writable database run the automatic
+/// owner (the store-side conditions are checked when it starts).
+pub(super) fn configured_for_automatic_checkpoints(config: &DatabaseConfig) -> bool {
+    cfg!(all(
+        feature = "background-maintenance",
+        not(target_arch = "wasm32")
+    )) && config
+        .runtime_capabilities
+        .is_enabled(hawdb_core::RuntimeCapability::BackgroundMaintenance)
+        && !config.read_only
 }
 
 #[derive(Debug)]
@@ -1713,9 +1861,19 @@ fn run(
                 };
             }
         };
-        let mut preparation_report = PreparationReport {
-            progress: Some(control.work_progress.clone()),
-            ..Default::default()
+        let mut preparation_report = {
+            let state = control
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            PreparationReport {
+                progress: Some(control.work_progress.clone()),
+                oversized_records: Some(control.oversized_records.clone()),
+                floor: checkpoint_floor(&state),
+                #[cfg(test)]
+                charge_ledger: state.charge_ledger.clone(),
+                ..Default::default()
+            }
         };
         let mut retry_delay = RETRY_DELAY;
         let attempt = match pending {
@@ -1903,9 +2061,11 @@ fn run(
                 if let Some(latest) = latest {
                     source = latest;
                 }
-                let work = CheckpointWorkContext::new(admitted_task.clone())
-                    .with_scheduler(scheduler.clone())
-                    .with_progress_counter(control.work_progress.clone());
+                let work = CheckpointWorkContext::new(
+                    preparation_report.attributed(admitted_task.clone()),
+                )
+                .with_scheduler(scheduler.clone())
+                .with_progress_counter(control.work_progress.clone());
                 candidate.catch_up_with_work_context(&source.store, &work)?;
                 candidate.finish_catch_up_with_work_context(&work)?;
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
@@ -2088,11 +2248,17 @@ fn run(
             // The complete prefix is durable and no builder or publication
             // wave remains active. Frontend adoption needs retained memory,
             // not a CPU or background task slot while the App is idle.
+            // Its unused up-front floor returns now, not after retirement.
             admission.runtime.pause();
+            admission.runtime.release_unused_floor();
             let mut state = control
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            #[cfg(test)]
+            {
+                state.completed_memory_report = Some(admission.runtime.memory_report());
+            }
             state.selected = Some(Selected {
                 store: source.store,
                 expected: expected.expect("durable source identity"),
@@ -2166,7 +2332,9 @@ fn run(
                 // All builders and physical publication waves have returned.
                 // Retain the private candidate's memory while yielding CPU
                 // and the background task slot before waiting for recovery.
+                // A parked candidate holds no unused floor.
                 admission.runtime.pause();
+                admission.runtime.release_unused_floor();
                 let mut state = control
                     .state
                     .lock()
@@ -2510,6 +2678,12 @@ fn prepare(
         report.planning_cache_hits += 1;
         return continue_preparation(source, scheduler, task, report);
     }
+    if let Some(denial) = checkpoint_floor_denial(governor, report.floor) {
+        // A round needs the floor up front; below capacity no round can
+        // ever fit, so refuse before any planning work (#2081).
+        report.admission_denial = Some(denial);
+        return Err(denial.into());
+    }
     let identity = source.store.checkpoint_source_identity();
     let cached = source
         .planned_memory
@@ -2533,7 +2707,7 @@ fn prepare(
             })?;
         let work = report.track_progress(
             hawdb_storage::background::CheckpointWorkContext::new(
-                planning.bind_task_context(task.clone()),
+                report.attributed(planning.bind_task_context(task.clone())),
             )
             .with_scheduler(scheduler.clone()),
         );
@@ -2549,8 +2723,17 @@ fn prepare(
         source.planned_memory = identity.map(|identity| (identity, bytes));
         bytes
     };
+    // The owner charge and the rest of the floor are admitted up front, so
+    // other work cannot crowd out the round's fixed working memory once it
+    // starts (#2081). Charges beyond the floor are admitted incrementally.
     let runtime = governor
-        .try_admit_incremental_maintenance(OWNER_MEMORY_BYTES, memory, 1, task.clone())
+        .try_admit_incremental_maintenance_with_floor(
+            OWNER_MEMORY_BYTES,
+            report.floor.saturating_sub(OWNER_MEMORY_BYTES),
+            memory,
+            1,
+            task.clone(),
+        )
         .map_err(|reason| {
             report.admission_denial = Some(reason);
             HawDBError::from(reason)
@@ -2582,12 +2765,14 @@ fn continue_preparation(
     }
     let work = report.track_progress(
         CheckpointWorkContext::new(
-            preparing
-                .admission
-                .runtime
-                .task_context()
-                .expect("preparation execution is admitted")
-                .clone(),
+            report.attributed(
+                preparing
+                    .admission
+                    .runtime
+                    .task_context()
+                    .expect("preparation execution is admitted")
+                    .clone(),
+            ),
         )
         .with_scheduler(scheduler.clone()),
     );
@@ -2691,10 +2876,31 @@ fn record_operation_failure(state: &mut State, error: &HawDBError, now: Instant)
     state.report.operation_retry_exhausted = exhausted;
 }
 
-fn below_checkpoint_floor(governor: &RuntimeGovernor) -> bool {
-    // Capacity, not the availability-derived dynamic budget: the flag describes
-    // the configuration, which a busy host must not flip.
-    governor.snapshot().limits.memory_capacity_bytes < CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+/// The floor each round admits up front: [`CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`].
+fn checkpoint_floor(state: &State) -> u64 {
+    #[cfg(test)]
+    if let Some(floor) = state.floor_for_test {
+        return floor;
+    }
+    let _ = state;
+    CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+}
+
+/// The non-retryable denial of every round on `governor`: its memory
+/// capacity is below the `floor` that a round admits up front (#2081).
+fn checkpoint_floor_denial(
+    governor: &RuntimeGovernor,
+    floor: u64,
+) -> Option<RuntimeAdmissionError> {
+    // Capacity, not the availability-derived dynamic budget: the refusal
+    // describes the configuration, which a busy host must not flip.
+    let capacity = governor.snapshot().limits.memory_capacity_bytes;
+    (capacity < floor).then_some(RuntimeAdmissionError {
+        code: RuntimeAdmissionCode::MemorySaturated,
+        requested: floor,
+        available: capacity,
+        retryable: false,
+    })
 }
 
 /// Records one memory-refused preparation round and returns its retry delay.
@@ -2833,6 +3039,7 @@ mod tests {
     mod relational_schema_pending;
     mod retirement_io;
     mod schema_checkpoint_settle;
+    mod working_memory_floor;
 
     use super::*;
     use crate::Database;

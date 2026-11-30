@@ -157,7 +157,11 @@ fn memory_refused_owner_holds_nothing_between_rounds_and_reports_stall() {
         report.deferred_attempts > MEMORY_STALL_DENIALS,
         "{report:?}"
     );
-    assert!(report.preparation_memory_denial.is_some());
+    // Below the floor each round is refused before it starts, typed and not
+    // retryable (#2081): the round never charges an allocation.
+    let denial = report.preparation_admission_denial.unwrap();
+    assert_eq!(denial.requested, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    assert!(!denial.retryable);
     // A manual checkpoint needs no background admission; its new checkpoint
     // generation ends the stall at the next frontend submit.
     db.checkpoint().unwrap();
@@ -240,13 +244,6 @@ fn memory_retry_delay_doubles_from_retry_delay_to_its_cap() {
     );
     assert_eq!(MEMORY_RETRY_MAX_DELAY, Duration::from_secs(5));
     assert_eq!(memory_retry_delay(u64::MAX), MEMORY_RETRY_MAX_DELAY);
-    // The interim floor stays tied to the default canonical segment size.
-    assert_eq!(
-        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
-        4 * hawdb_storage::canonical::CanonicalSegmentConfig::default()
-            .target_segment_bytes
-            .get()
-    );
 }
 
 #[test]
@@ -347,6 +344,9 @@ fn prepared_candidate_refused_during_catch_up_releases_memory_and_backs_off() {
     let resources = governor(64 * 1024 * 1024);
     let (probe, observed, resume) = catch_up_probe();
     let (mut db, mut now) = denied_database_with(&fixture, &resources, 256, |state| {
+        // Catch-up refusals are charges beyond the up-front floor; without
+        // one, occupying the governor refuses them on this small store.
+        state.floor_for_test = Some(0);
         state.catch_up_probe = Some(probe.clone());
     });
     let control = db.runtime.checkpoint_control_for_test();
@@ -475,6 +475,7 @@ fn measure_catch_up_refusal_repreparation_cost() {
     let resources = governor(512 * 1024 * 1024);
     let (probe, observed, resume) = catch_up_probe();
     let (mut db, now) = denied_database_with(&fixture, &resources, nodes, |state| {
+        state.floor_for_test = Some(0);
         state.catch_up_probe = Some(probe.clone());
     });
     let control = db.runtime.checkpoint_control_for_test();
@@ -580,6 +581,9 @@ fn refused_catch_up_rounds_do_not_accumulate_checkpoint_objects() {
     let mut published_artifacts = std::collections::BTreeSet::new();
     let mut published_roots = std::collections::BTreeSet::new();
     let (mut db, mut now) = denied_database_with(&fixture, &resources, 256, |state| {
+        // Catch-up refusals are charges beyond the up-front floor; without
+        // one, occupying the governor refuses them on this small store.
+        state.floor_for_test = Some(0);
         // Before the first preparation only published objects exist.
         published = objects(&root);
         published_artifacts = object_names(&root, "checkpoint-artifact");
@@ -675,6 +679,9 @@ fn catch_up_refusal_keeps_writes_committed_during_catch_up_on_a_branch_root_stor
     let mut published_roots = std::collections::BTreeSet::new();
     let mut published_artifacts = std::collections::BTreeSet::new();
     let (mut db, now) = denied_database_with(&fixture, &resources, 256, |state| {
+        // Catch-up refusals are charges beyond the up-front floor; without
+        // one, occupying the governor refuses them on this small store.
+        state.floor_for_test = Some(0);
         published_roots = object_names(&root, "sealed-root");
         published_artifacts = object_names(&root, "checkpoint-artifact");
         state.catch_up_probe = Some(probe.clone());
@@ -751,6 +758,7 @@ fn catch_up_refusal_keeps_writes_committed_during_catch_up_on_a_plain_durable_st
     let now = Instant::now();
     control.set_frontend_time(now);
     control.lock().unwrap().catch_up_probe = Some(probe);
+    control.lock().unwrap().floor_for_test = Some(0);
     let mut owner = Owner::start(
         control.clone(),
         &store,
@@ -818,6 +826,9 @@ fn discard_sweep_never_waits_for_a_held_catalog_metadata_lock() {
     let mut published_artifacts = std::collections::BTreeSet::new();
     let mut published_roots = std::collections::BTreeSet::new();
     let (mut db, mut now) = denied_database_with(&fixture, &resources, 256, |state| {
+        // Catch-up refusals are charges beyond the up-front floor; without
+        // one, occupying the governor refuses them on this small store.
+        state.floor_for_test = Some(0);
         published_artifacts = object_names(&root, "checkpoint-artifact");
         published_roots = object_names(&root, "sealed-root");
         state.catch_up_probe = Some(probe.clone());

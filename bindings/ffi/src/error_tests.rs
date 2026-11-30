@@ -31,6 +31,7 @@ fn resource_fields_survive_embedded_and_direct_error_delivery() {
         budget: u64::MAX,
         budget_option: "ExecutionMemoryConfig.max_total_spill_bytes",
         message: "spill budget refused".into(),
+        retryable: false,
     });
     let errors = [
         FfiError::open(&source),
@@ -49,6 +50,33 @@ fn resource_fields_survive_embedded_and_direct_error_delivery() {
                     "budget_option": "ExecutionMemoryConfig.max_total_spill_bytes",
                 },
             })
+        );
+    }
+}
+
+/// HawDB decides a resource refusal's retryability (0.42): a governor denial
+/// within its capacity carries `"retryable": true`, one above it does not.
+#[test]
+fn retryable_resource_refusal_carries_the_retryable_key() {
+    for retryable in [true, false] {
+        let source = HawDBError::from(ResourceBudgetError {
+            resource: ResourceBudgetKind::MemoryBytes,
+            scope: ResourceBudgetScope::Operator,
+            owner: "relational row checkpoint capture".into(),
+            memory_class: Some("checkpoint_working_memory"),
+            requested: 4096,
+            used: 0,
+            budget: 1024,
+            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            message: "checkpoint memory refused".into(),
+            retryable,
+        });
+        assert_eq!(source.is_retryable(), retryable);
+        let delivered = delivered(FfiError::open(&source));
+        assert_eq!(delivered["kind"], "resource_budget_exceeded");
+        assert_eq!(
+            delivered.get("retryable"),
+            retryable.then_some(&serde_json::Value::Bool(true))
         );
     }
 }

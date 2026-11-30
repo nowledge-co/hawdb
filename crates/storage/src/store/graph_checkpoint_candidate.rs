@@ -915,6 +915,9 @@ impl CheckpointCandidate {
         &mut self,
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<()> {
+        let _stage = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::CatchUp,
+        );
         if self.failed {
             return Err(HawDBError::Storage(
                 "checkpoint candidate has failed".into(),
@@ -1110,6 +1113,9 @@ impl CheckpointCandidate {
         source: &GraphStore,
         work: &crate::background::CheckpointWorkContext,
     ) -> Result<CheckpointWalTail> {
+        let _stage = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::CatchUp,
+        );
         source.ensure_usable()?;
         replay_checkpoint(work)?;
         self.validate_source(source)?;

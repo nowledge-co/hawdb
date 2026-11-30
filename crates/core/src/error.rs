@@ -1818,6 +1818,11 @@ impl HawDBError {
     ///   search consumer; returned before any side effect.
     /// - [`HawDBError::RuntimeAdmissionRefused`] when the refusal itself is
     ///   retryable (transient pressure; nothing ran).
+    /// - [`HawDBError::ResourceBudgetExceeded`] when
+    ///   [`ResourceBudgetError::retryable`] is set: the request fits the
+    ///   runtime governor's memory capacity but other work holds that memory.
+    ///   A request above the capacity, or above a configured or per-query
+    ///   budget, is not retryable (0.42; earlier releases never retried it).
     /// - [`HawDBError::TransactionConflict`] and
     ///   [`HawDBError::TransactionRetryRequired`]: retry the complete
     ///   transaction, never only the failed statement.
@@ -1825,7 +1830,8 @@ impl HawDBError {
     /// Retry with backoff. Everything else is not retryable as is.
     ///
     /// # Scope of the retry
-    /// - `BranchBusy`, `ProjectionBusy` and a retryable admission refusal:
+    /// - `BranchBusy`, `ProjectionBusy`, a retryable admission refusal and a
+    ///   retryable resource-budget refusal:
     ///   repeat the same call unchanged. Inside an explicit transaction the
     ///   refused statement applied nothing, so the transaction may retry
     ///   that statement.
@@ -1839,6 +1845,7 @@ impl HawDBError {
             | Self::TransactionConflict { .. }
             | Self::TransactionRetryRequired(_) => true,
             Self::RuntimeAdmissionRefused(refusal) => refusal.retryable,
+            Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
             _ => false,
         }
     }
@@ -1963,6 +1970,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             budget: 2,
             budget_option: "sample",
             message: "sample".into(),
+            retryable: false,
         }),
         HawDBError::read_budget_exceeded(ReadBudgetResource::Rows, 1, "sample"),
         HawDBError::WalRecordLimitExceeded(Box::new(WalRecordLimitError {

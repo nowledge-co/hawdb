@@ -351,6 +351,7 @@ pub(crate) fn complete_candidate_budget_error(limit: usize, requested: usize) ->
         budget: limit as u64,
         budget_option: "text_search.maxCandidates",
         message: "complete lexical domain exceeds its candidate ceiling".into(),
+        retryable: false,
     }
     .into()
 }

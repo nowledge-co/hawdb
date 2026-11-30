@@ -7892,6 +7892,7 @@ fn query_matches_bounded(
                     message: format!(
                         "search matched-span hydration requires {span_bytes} bytes, exceeding {remaining_bytes}"
                     ),
+                    retryable: false,
                 }
                 .into());
             }
@@ -7997,6 +7998,7 @@ impl MatchedSpanCollector<'_> {
                         "search matched-span hydration requires {} bytes, exceeding {remaining_bytes}",
                         self.span_bytes
                     ),
+                    retryable: false,
                 }
                 .into());
             }

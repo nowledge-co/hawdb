@@ -26,6 +26,10 @@ pub struct RuntimeMaintenanceMemoryReport {
     /// Reserved mode covers allocations within this charge. Incremental mode
     /// charges allocations in addition to this fixed controller reservation.
     pub upfront_reserved_bytes: u64,
+    /// Incremental mode: memory admitted up front with the owner and drawn on
+    /// by allocations before they charge the governor (#2081). Zero once
+    /// released, except for the part live allocations still hold.
+    pub upfront_floor_bytes: u64,
     pub live_accounted_bytes: u64,
     pub peak_accounted_bytes: u64,
 }
@@ -86,6 +90,50 @@ impl RuntimeGovernor {
         )
     }
 
+    /// [`Self::try_admit_incremental_maintenance`] that also admits
+    /// `floor_bytes` up front (#2081). Allocations draw on the floor before
+    /// they charge the governor, so other work cannot crowd out the first
+    /// `floor_bytes` of this owner's working memory; allocations beyond it are
+    /// charged incrementally. Admission fails before any work starts when the
+    /// owner and floor do not fit: not retryable when they exceed the memory
+    /// capacity, retryable when other work holds the memory they need.
+    /// [`RuntimeMaintenanceWork::release_unused_floor`] returns the unused part.
+    pub fn try_admit_incremental_maintenance_with_floor(
+        &self,
+        owner_memory_bytes: u64,
+        floor_bytes: u64,
+        working_ceiling_bytes: u64,
+        io_slots: usize,
+        parent: RuntimeTaskContext,
+    ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionError> {
+        let capacity = self.snapshot().limits.memory_capacity_bytes;
+        let total = owner_memory_bytes.saturating_add(floor_bytes);
+        if total > capacity {
+            // Never queue or start a round that can never fit.
+            return Err(RuntimeAdmissionError {
+                code: RuntimeAdmissionCode::MemorySaturated,
+                requested: total,
+                available: capacity,
+                retryable: false,
+            });
+        }
+        let work = self.try_admit_incremental_maintenance(
+            owner_memory_bytes,
+            working_ceiling_bytes,
+            io_slots,
+            parent,
+        )?;
+        if floor_bytes > 0 {
+            let floor = self.inner.reserve_retained_memory_with_floor(
+                RuntimeWorkPriority::Background,
+                floor_bytes,
+                owner_memory_bytes,
+            )?;
+            work.memory.set_floor(floor);
+        }
+        Ok(work)
+    }
+
     fn try_admit_maintenance_memory(
         &self,
         memory_bytes: u64,
@@ -123,6 +171,13 @@ impl RuntimeGovernor {
 impl RuntimeMaintenanceWork {
     pub fn memory_report(&self) -> RuntimeMaintenanceMemoryReport {
         self.memory.report()
+    }
+
+    /// Returns the part of the up-front floor that no live allocation holds.
+    /// Allocations made afterwards are charged incrementally; the part live
+    /// allocations hold returns as they are destroyed.
+    pub fn release_unused_floor(&self) {
+        self.memory.release_unused_floor();
     }
 
     /// Returns the current admitted context, or `None` while paused.

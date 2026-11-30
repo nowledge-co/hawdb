@@ -93,6 +93,7 @@ fn hydrated_documents_refusal(
         budget: u64::try_from(budget).unwrap_or(u64::MAX),
         budget_option: "SearchOutOfCoreConfig.max_hydrated_documents",
         message,
+        retryable: false,
     }
     .into()
 }

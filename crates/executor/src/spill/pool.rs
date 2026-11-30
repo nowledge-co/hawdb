@@ -255,6 +255,7 @@ impl SpillPool {
                     "{operator} exceeded shared max_total_spill_runs {}",
                     state.limits.max_total_runs
                 ),
+                retryable: false,
             }));
         }
         state.active_runs = state.active_runs.saturating_add(1);
@@ -290,6 +291,7 @@ impl SpillPool {
                     state.limits.max_total_bytes,
                     state.active_bytes.saturating_add(bytes)
                     ),
+                    retryable: false,
                 }));
             }
             let next_active = next_active.expect("validated spill reservation fits u64");
@@ -354,6 +356,7 @@ impl SpillPool {
                     "{operator} cannot preserve min_spill_free_bytes {}: filesystem has {available} bytes available and {bytes} bytes were requested",
                     state.limits.min_free_bytes
                     ),
+                    retryable: false,
                 }));
             }
             state.active_bytes = next_active;

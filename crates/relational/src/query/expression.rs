@@ -723,6 +723,7 @@ pub(super) fn work_budget_exceeded(
         budget: budget as u64,
         budget_option: option,
         message: format!("relational SQL exceeds {option} {budget}"),
+        retryable: false,
     }
     .into()
 }

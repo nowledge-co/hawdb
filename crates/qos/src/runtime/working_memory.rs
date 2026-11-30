@@ -36,6 +36,33 @@ struct WorkingMemoryState {
     charged_bytes: u64,
     peak_charged_bytes: u64,
     reservation: Option<WorkingMemoryReservation>,
+    /// Incremental mode: memory admitted up front for this owner's
+    /// allocations (#2081). Leases draw on it before charging the governor.
+    floor: Option<RuntimeRetainedMemory>,
+    /// Bytes of `floor` that live leases hold.
+    floor_used: u64,
+    /// The unused part of `floor` was returned; leases still holding part of
+    /// it return their share when they drop.
+    floor_released: bool,
+}
+
+impl WorkingMemoryState {
+    fn floor_bytes(&self) -> u64 {
+        self.floor.as_ref().map_or(0, RuntimeRetainedMemory::bytes)
+    }
+
+    /// Returns `bytes` of floor held by a dropped or merged lease.
+    fn return_floor(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.floor_used -= bytes;
+        if self.floor_released
+            && let Some(floor) = &mut self.floor
+        {
+            floor.shrink_to(floor.bytes() - bytes);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,6 +96,9 @@ impl GovernorMemoryController {
                 active: true,
                 charged_bytes: 0,
                 peak_charged_bytes: 0,
+                floor: None,
+                floor_used: 0,
+                floor_released: false,
                 reservation: Some(WorkingMemoryReservation {
                     governor,
                     bytes: request.reserved_memory_bytes(),
@@ -87,12 +117,32 @@ impl GovernorMemoryController {
         self.ceiling
     }
 
+    /// Installs memory admitted up front for this incremental owner.
+    pub(super) fn set_floor(&self, floor: RuntimeRetainedMemory) {
+        let mut state = mutex_lock(&self.state);
+        debug_assert!(state.floor.is_none() && self.incremental);
+        state.floor = Some(floor);
+    }
+
+    /// Returns the part of the up-front floor that no live lease holds.
+    pub(super) fn release_unused_floor(&self) {
+        let mut state = mutex_lock(&self.state);
+        state.floor_released = true;
+        let used = state.floor_used;
+        if let Some(floor) = &mut state.floor
+            && floor.bytes() > used
+        {
+            floor.shrink_to(used);
+        }
+    }
+
     pub(super) fn report(&self) -> RuntimeMaintenanceMemoryReport {
         let state = mutex_lock(&self.state);
         RuntimeMaintenanceMemoryReport {
             incremental: self.incremental,
             working_ceiling_bytes: self.ceiling,
             upfront_reserved_bytes: state.reservation.as_ref().map_or(0, |owner| owner.bytes),
+            upfront_floor_bytes: state.floor_bytes(),
             live_accounted_bytes: state.charged_bytes,
             peak_accounted_bytes: state.peak_charged_bytes,
         }
@@ -115,6 +165,56 @@ impl GovernorMemoryController {
 }
 
 impl RuntimeMemoryController for GovernorMemoryBinding {
+    /// Incremental owners grow their up-front floor by what `bytes` needs
+    /// beyond its free part; the admission is refused, not retryable, when
+    /// the owner, its floor and the extension exceed the memory capacity, and
+    /// retryable when other work holds the memory (#2081). Released floors and
+    /// reserved-mode owners admit nothing in advance.
+    fn reserve_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
+        if !self.0.incremental {
+            return Ok(0);
+        }
+        let mut state = mutex_lock(&self.0.state);
+        if !state.active {
+            return Err(RuntimeMemoryError::Closed);
+        }
+        if state.floor_released {
+            return Ok(0);
+        }
+        let free = state.floor_bytes() - state.floor_used;
+        let Some(extra) = bytes.checked_sub(free).filter(|extra| *extra > 0) else {
+            return Ok(0);
+        };
+        let owner = state.reservation.as_ref().map_or(0, |owner| owner.bytes);
+        let mut extension = self
+            .0
+            .governor
+            .reserve_retained_memory_with_floor(
+                RuntimeWorkPriority::Background,
+                extra,
+                owner + state.floor_bytes(),
+            )
+            .map_err(|error| RuntimeMemoryError::AdmissionDenied {
+                requested_bytes: error.requested,
+                available_bytes: error.available,
+                retryable: error.retryable,
+            })?;
+        match &mut state.floor {
+            Some(floor) => {
+                if !floor.merge(&mut extension) {
+                    // Both come from this governor and its process policy.
+                    return Err(RuntimeMemoryError::AdmissionDenied {
+                        requested_bytes: extra,
+                        available_bytes: 0,
+                        retryable: false,
+                    });
+                }
+            }
+            None => state.floor = Some(extension),
+        }
+        Ok(extra)
+    }
+
     fn reserve(
         &self,
         bytes: u64,

@@ -445,7 +445,22 @@ impl BranchRuntimeCell {
     pub(super) fn automatic_checkpoint_stall(
         &self,
     ) -> Result<Option<super::AutomaticCheckpointStall>> {
-        self.publication.stall()
+        let stall = self.publication.stall()?;
+        if stall.is_some() || self.automatic.get().is_some() {
+            return Ok(stall);
+        }
+        // Branch admission, and with it the owner, is deferred to the first
+        // access. The capacity flags are configuration facts: report them
+        // before that, with no attempt counted (#2081).
+        let Some(pending) = &self.pending else {
+            return Ok(None);
+        };
+        if !super::automatic_checkpoint::configured_for_automatic_checkpoints(&pending.config) {
+            return Ok(None);
+        }
+        self.publication
+            .unarmed_stall(pending.governor.clone())
+            .map(Some)
     }
 
     pub(super) fn suspend_automatic_checkpoint(&mut self) -> Result<Option<Suspension>> {

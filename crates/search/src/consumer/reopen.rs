@@ -63,6 +63,7 @@ impl ConsumerReadSlot {
                 budget,
                 budget_option: "RuntimePermit.request.memory_bytes",
                 message: "Consumer reopen control exceeds working admission".into(),
+                retryable: false,
             }
             .into());
         }

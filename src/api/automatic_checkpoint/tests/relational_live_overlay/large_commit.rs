@@ -240,7 +240,17 @@ fn a_deferred_drain_returns_retryable_busy_and_applies_nothing() {
     let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
     let lines = fill_below_trigger(&mut db);
     let (epoch, checkpoints) = (db.commit_epoch().unwrap(), completed(&db));
-    db.set_runtime_governor(governor(1));
+    // Other work holds the memory the owner's up-front floor needs: its
+    // admission is refused retryably, so the drain is deferred, not
+    // impossible. (A governor below the floor cannot drain at all, and the
+    // writer gets the live-view admission error at once, #2081.)
+    let crowded = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 1024 * 1024);
+    let competing = crowded
+        .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
+        .unwrap();
+    let held = competing.reserve_retained_memory(2 * 1024 * 1024).unwrap();
+    drop(competing);
+    db.set_runtime_governor(crowded);
     let error = insert_line_range(&mut db, lines..lines + LARGE_DISTRICT_LINES).unwrap_err();
     let report = db.automatic_checkpoint_report().unwrap().unwrap();
     assert!(
@@ -259,6 +269,7 @@ fn a_deferred_drain_returns_retryable_busy_and_applies_nothing() {
     assert_eq!(completed(&db), checkpoints);
     assert_within_envelope(&db);
     assert_order_lines(&mut db, lines);
+    drop(held);
     db.set_runtime_governor(governor(8 * 1024 * 1024 * 1024));
     let mut busy_retries = 0;
     commit_with_busy_retries(

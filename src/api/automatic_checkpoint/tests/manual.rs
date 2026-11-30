@@ -406,6 +406,9 @@ fn pending_manual(concurrent: bool) {
     let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
     let control = db.runtime.checkpoint_control_for_test();
     let governor = governor(512 * 1024 * 1024);
+    // Pressure refuses charges beyond the up-front floor; this case needs one
+    // on a small store, so it runs without the floor (#2081).
+    control.lock().unwrap().floor_for_test = Some(0);
     db.set_runtime_governor(governor.clone());
     let (sealed, observation) = std::sync::mpsc::channel();
     let (resume, continuation) = std::sync::mpsc::channel();

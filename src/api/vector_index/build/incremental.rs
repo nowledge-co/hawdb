@@ -203,6 +203,7 @@ fn build_delta(
                     budget: options.max_documents.get() as u64,
                     budget_option: "VectorIndexBuildOptions.max_documents",
                     message: "complete vector delta exceeds candidate admission".into(),
+                    retryable: false,
                 }
                 .into());
             }
@@ -316,6 +317,7 @@ fn relational_id(key: &hawdb_storage::relational::RelationalKey, limit: usize) -
             budget: limit as u64,
             budget_option: "VectorIndexBuildOptions.source.key_bytes",
             message: "vector key exceeds pre-encoding admission".into(),
+            retryable: false,
         }
         .into());
     }

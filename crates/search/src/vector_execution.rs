@@ -556,6 +556,7 @@ fn working_memory_refusal(
         budget: bytes(budget),
         budget_option: "VectorSearchExecutionOptions.max_working_bytes",
         message,
+        retryable: false,
     }
     .into()
 }

@@ -14,7 +14,9 @@
 
 //! Working memory charged by a growing checkpoint structure before it grows.
 
-use super::{CheckpointWorkContext, CheckpointWorkError};
+use super::{
+    CheckpointChargeScope, CheckpointChargeSource, CheckpointWorkContext, CheckpointWorkError,
+};
 use hawdb_core::RuntimeMemoryPermit;
 
 /// Reservation granularity: one permit covers at least this many bytes, so a
@@ -41,6 +43,8 @@ pub struct CheckpointMemoryCharge {
     /// Never reserve beyond this: the structure's own size limit.
     cap: usize,
     permits: Vec<Box<dyn RuntimeMemoryPermit>>,
+    /// Charge attribution of this structure's reservations.
+    source: Option<CheckpointChargeSource>,
 }
 
 impl CheckpointMemoryCharge {
@@ -53,7 +57,15 @@ impl CheckpointMemoryCharge {
             reserved: 0,
             cap,
             permits: Vec::new(),
+            source: None,
         }
+    }
+
+    /// Attributes this structure's reservations to `source` rather than to
+    /// the enclosing checkpoint stage. Diagnostics only.
+    pub(crate) fn with_source(mut self, source: CheckpointChargeSource) -> Self {
+        self.source = Some(source);
+        self
     }
 
     /// Ensures `total` accounted bytes are charged before the structure grows
@@ -64,6 +76,7 @@ impl CheckpointMemoryCharge {
             self.charged = self.charged.max(total);
             return Ok(());
         }
+        let _scope = self.source.map(CheckpointChargeScope::enter);
         let shortfall = total - self.reserved;
         let chunked = shortfall
             .max(CHARGE_CHUNK_BYTES)
