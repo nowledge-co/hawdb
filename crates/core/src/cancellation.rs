@@ -624,6 +624,25 @@ impl RuntimeTaskContext {
         })
     }
 
+    /// The caller's deadline for an engine-internal wait that is not a
+    /// governor admission, such as a commit waiting for the automatic
+    /// checkpoint owner to make room or a registry operation waiting for the
+    /// branch catalog lock: the earlier of the task deadline and an explicit
+    /// [`RuntimeAdmissionWait::Until`] instant, or `None` when the caller set
+    /// neither. Such a wait then applies its own documented default bound;
+    /// it never waits unbounded. `Refuse` and `Unbounded` admission policies
+    /// govern admission only and set no deadline here.
+    pub fn wait_deadline(&self) -> Option<Instant> {
+        let until = match self.admission_wait {
+            Some(RuntimeAdmissionWait::Until(until)) => Some(until),
+            _ => None,
+        };
+        match (self.deadline, until) {
+            (Some(deadline), Some(until)) => Some(deadline.min(until)),
+            (deadline, until) => deadline.or(until),
+        }
+    }
+
     /// Records each runtime admission made for this task, and how long it
     /// queued, in a caller-held trace (see [`RuntimeAdmissionTrace`]).
     pub fn with_admission_trace(mut self, trace: RuntimeAdmissionTrace) -> Self {
@@ -931,6 +950,32 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::task::Wake;
+
+    /// The wait deadline is the earlier of the task deadline and an explicit
+    /// admission wait instant; other policies set none (#1933).
+    #[test]
+    fn wait_deadline_is_the_earlier_caller_bound() {
+        let now = Instant::now();
+        let (early, late) = (now + Duration::from_secs(1), now + Duration::from_secs(9));
+        let token = RuntimeCancellationToken::new();
+        assert_eq!(RuntimeTaskContext::default().wait_deadline(), None);
+        let unbounded = RuntimeTaskContext::default()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+        assert_eq!(unbounded.wait_deadline(), None);
+        let refuse =
+            RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse);
+        assert_eq!(refuse.wait_deadline(), None);
+        let deadline = RuntimeTaskContext::new(token.clone(), Some(early));
+        assert_eq!(deadline.wait_deadline(), Some(early));
+        let until = RuntimeTaskContext::default()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Until(late));
+        assert_eq!(until.wait_deadline(), Some(late));
+        for (deadline, until) in [(early, late), (late, early)] {
+            let both = RuntimeTaskContext::new(token.clone(), Some(deadline))
+                .with_admission_wait_policy(RuntimeAdmissionWait::Until(until));
+            assert_eq!(both.wait_deadline(), Some(early));
+        }
+    }
 
     #[derive(Debug)]
     struct RecordingIoController {

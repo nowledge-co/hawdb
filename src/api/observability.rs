@@ -445,6 +445,10 @@ impl Database {
         .map(|result| result.output)
     }
 
+    /// Executes one SQL statement. An autocommit write too large for the free
+    /// relational live-overlay headroom waits for a drain first, bounded by
+    /// the request task's wait deadline or 5 s, exactly as
+    /// `DatabaseTransaction::commit` documents (#1479, #1933).
     pub fn query_sql_request(
         &mut self,
         request: super::SqlQueryRequest<'_>,
@@ -954,6 +958,7 @@ impl Database {
                     self.runtime.commit_with_live_headroom(
                         compiled.transaction,
                         task_context,
+                        false,
                         |branch_runtime, transaction| {
                             branch_runtime
                                 .store
@@ -963,7 +968,8 @@ impl Database {
                                 )
                         },
                     )
-                }?;
+                }?
+                .committed()?;
                 self.complete_required_relational_row_checkpoint("SQL commit")?;
                 if summary.relational_mutation_outcomes.len() > 1 {
                     return Err(HawDBError::StorageIntegrity(

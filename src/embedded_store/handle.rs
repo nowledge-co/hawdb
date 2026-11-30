@@ -621,16 +621,14 @@ impl EmbeddedStoreHandle {
     ///
     /// Never waits behind a writer: while a write holds (or is queued for)
     /// the store, it returns the retryable
-    /// `HawDBError::BranchBusy { resource: "live overlay report" }` at once,
+    /// `HawDBError::BranchBusy { resource: "live overlay report", .. }` at once,
     /// so a host polling it between pages or from a scheduler is not stalled
     /// by a long write transaction. Reading takes only the store's shared
     /// lock for a few counter reads.
     pub fn live_overlay_report(&self) -> Result<crate::LiveOverlayReport> {
         match self.inner.try_read()? {
             Some(store) => store.graph.database().live_overlay_report(),
-            None => Err(HawDBError::BranchBusy {
-                resource: "live overlay report",
-            }),
+            None => Err(HawDBError::branch_busy("live overlay report")),
         }
     }
 

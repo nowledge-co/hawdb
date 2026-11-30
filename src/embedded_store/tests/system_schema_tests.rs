@@ -559,6 +559,7 @@ fn concurrent_applies_build_the_index_once() {
             }
             Err(HawDBError::BranchBusy {
                 resource: "schema migration apply in progress",
+                ..
             }) => {}
             Err(error) => panic!("unexpected error {error:?}"),
         }
@@ -606,7 +607,8 @@ fn apply_in_progress_refuses_a_second_call_immediately() {
         matches!(
             error,
             HawDBError::BranchBusy {
-                resource: "schema migration apply in progress"
+                resource: "schema migration apply in progress",
+                ..
             }
         ),
         "{error:?}"

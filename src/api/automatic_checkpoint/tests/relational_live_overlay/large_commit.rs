@@ -52,12 +52,62 @@ fn order_line_statements(lines: std::ops::Range<i64>) -> impl Iterator<Item = St
         .map(move |start| order_lines_sql(start..(start + LINES_PER_STATEMENT).min(end)))
 }
 
+/// A task for a commit that may wait for a drain. Its long deadline replaces
+/// the 5 s default bound of that wait, so a drain that takes longer on a
+/// loaded host is still waited for (#1933); only a broken run reaches it.
+fn waiting_task() -> RuntimeTaskContext {
+    RuntimeTaskContext::new(
+        hawdb_core::RuntimeCancellationToken::new(),
+        Some(Instant::now() + Duration::from_secs(600)),
+    )
+}
+
 fn insert_line_range(db: &mut Database, lines: std::ops::Range<i64>) -> Result<()> {
+    insert_line_range_in(db, lines, Some(waiting_task()))
+}
+
+/// Commits `lines` under `task`; `None` keeps the default 5 s drain wait.
+fn insert_line_range_in(
+    db: &mut Database,
+    lines: std::ops::Range<i64>,
+    task: Option<RuntimeTaskContext>,
+) -> Result<()> {
     let mut transaction = db.begin_transaction()?;
     for sql in order_line_statements(lines) {
         transaction.query_sql(&sql)?;
     }
+    transaction.task_context = task;
     transaction.commit().map(|_| ())
+}
+
+/// A host governor with ample memory that admits a district transaction; the
+/// checkpoint owner keeps its own resources.
+fn transaction_governor() -> hawdb_qos::RuntimeGovernor {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(1024 * 1024 * 1024),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 31), Some(1 << 31), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    )
+}
+
+fn district_permit(governor: &hawdb_qos::RuntimeGovernor) -> hawdb_qos::RuntimePermit {
+    use hawdb_qos::{RuntimeWorkPriority, RuntimeWorkRequest};
+    governor
+        .try_admit(
+            RuntimeWorkRequest::mutation(RuntimeWorkPriority::Foreground, 256 * 1024 * 1024)
+                .with_result_bytes(1024 * 1024),
+        )
+        .unwrap()
 }
 
 fn completed(db: &Database) -> u64 {
@@ -186,10 +236,12 @@ fn a_district_commit_retries_while_its_drain_fails_and_succeeds_once_the_fault_c
     let mut busy_retries = 0;
     let mut cleared = false;
     loop {
-        match insert_line_range(&mut db, lines..lines + LARGE_DISTRICT_LINES) {
+        // The default bound: each attempt returns `BranchBusy` within 5 s.
+        match insert_line_range_in(&mut db, lines..lines + LARGE_DISTRICT_LINES, None) {
             Ok(()) => break,
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 100 => busy_retries += 1,
             Err(error) => panic!(
                 "district failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
@@ -230,10 +282,11 @@ fn assert_within_envelope(db: &Database) {
     }
 }
 
-/// The owner can drain but its attempt is deferred (a background admission
-/// denial, as under memory pressure): the commit that needs that drain gets
-/// the retryable `BranchBusy`, not the live-view admission error, applies
-/// nothing, and commits once the owner can drain again (#1637).
+/// The owner can drain but its attempts are deferred (a background admission
+/// denial, as under memory pressure): once the caller's wait deadline passes,
+/// the commit that needs that drain gets the retryable `BranchBusy` with the
+/// time it waited, not the live-view admission error, applies nothing, and
+/// commits once the owner can drain again (#1637, #1933).
 #[test]
 fn a_deferred_drain_returns_retryable_busy_and_applies_nothing() {
     let fixture = Fixture::new();
@@ -251,17 +304,29 @@ fn a_deferred_drain_returns_retryable_busy_and_applies_nothing() {
     let held = competing.reserve_retained_memory(2 * 1024 * 1024).unwrap();
     drop(competing);
     db.set_runtime_governor(crowded);
-    let error = insert_line_range(&mut db, lines..lines + LARGE_DISTRICT_LINES).unwrap_err();
+    // An explicit wait deadline. It is set before the commit's first
+    // attempt, which takes seconds in an unoptimized build on a loaded host,
+    // and must leave the owner time to attempt (and defer) the drain.
+    let wait = Duration::from_secs(20);
+    let error = {
+        let mut transaction = db.begin_transaction().unwrap();
+        for sql in order_line_statements(lines..lines + LARGE_DISTRICT_LINES) {
+            transaction.query_sql(&sql).unwrap();
+        }
+        transaction.task_context = Some(RuntimeTaskContext::default().with_admission_wait(wait));
+        transaction.commit().unwrap_err()
+    };
     let report = db.automatic_checkpoint_report().unwrap().unwrap();
-    assert!(
-        matches!(
-            error,
-            HawDBError::BranchBusy {
-                resource: "automatic checkpoint capacity"
-            }
-        ),
-        "{error}; {report:?}"
-    );
+    let HawDBError::BranchBusy {
+        resource: "automatic checkpoint capacity",
+        waited: Some(waited),
+        ..
+    } = error
+    else {
+        panic!("{error}; {report:?}");
+    };
+    assert!(waited <= wait + Duration::from_secs(60), "{waited:?}");
+    assert!(error.is_retryable());
     assert!(report.deferred_attempts >= 1, "{report:?}");
     assert!(!report.operation_retry_exhausted, "{report:?}");
     assert!(!db.storage_handle_poisoned().unwrap());
@@ -457,6 +522,7 @@ fn a_commit_waiting_on_an_exhausted_owner_re_arms_it_and_commits() {
         Ok(()) => {}
         Err(HawDBError::BranchBusy {
             resource: "automatic checkpoint capacity",
+            ..
         }) => {
             // Rejected before WAL append: nothing applied, retry is safe.
             assert_eq!(db.commit_epoch().unwrap(), epoch);
@@ -532,7 +598,16 @@ fn a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_
             .query_sql(&wide_rows_sql(start..start + WIDE_ROWS_PER_STATEMENT))
             .unwrap();
     }
+    // A long caller deadline does not make a commit that can never fit wait
+    // for a drain: it is refused at once, non-retryably (#1933).
+    transaction.task_context = Some(RuntimeTaskContext::with_timeout(Duration::from_secs(600)));
+    let started = Instant::now();
     let error = transaction.commit().unwrap_err();
+    assert!(
+        started.elapsed() < HEADROOM_DRAIN_WAIT_LIMIT,
+        "{:?}",
+        started.elapsed()
+    );
     assert_never_fits(&db, error, epoch, checkpoints);
     let count = db
         .query_sql("SELECT COUNT(*) AS n FROM wide")
@@ -771,8 +846,9 @@ fn stage_district(
 const TICKS: i64 = 20;
 
 /// While a district commit on a concurrent handle waits for the drain it
-/// requested, readers keep their published view and another writer queues
-/// behind the commit sequencer; both finish once the drain publishes. The
+/// requested, readers keep their published view and another writer waits at
+/// the drain's fence (not behind the commit sequencer, which the waiting
+/// commit released, #1933); both finish once the drain publishes. The
 /// owner holds that drain before publication, so the reads provably happen
 /// during the wait, without free-running threads competing with the drain.
 #[test]
@@ -794,7 +870,11 @@ fn concurrent_writer_and_reader_progress_around_a_pre_drained_commit() {
     std::thread::scope(|scope| {
         let district = scope.spawn(|| {
             let mut transaction = db
-                .begin_transaction(crate::ConcurrentTransactionOptions::default())
+                .begin_admitted_transaction(
+                    crate::ConcurrentTransactionOptions::default(),
+                    district_permit(&transaction_governor()),
+                    waiting_task(),
+                )
                 .unwrap();
             stage_district(&mut transaction, lines..lines + DISTRICT_LINES);
             transaction.commit().map(|_| ())

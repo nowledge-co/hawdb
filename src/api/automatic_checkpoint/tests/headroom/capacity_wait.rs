@@ -86,7 +86,8 @@ fn assert_critical_wait_returns_busy(phase: Phase) {
     assert!(matches!(
         result,
         Err(HawDBError::BranchBusy {
-            resource: "automatic checkpoint capacity"
+            resource: "automatic checkpoint capacity",
+            ..
         })
     ));
     assert_eq!(control.lock().unwrap().phase, phase);
@@ -132,7 +133,8 @@ fn parked_preparation_rejects_no_data_and_a_busy_writer_can_retry_after_checkpoi
     assert!(matches!(
         result,
         Err(HawDBError::BranchBusy {
-            resource: "automatic checkpoint capacity"
+            resource: "automatic checkpoint capacity",
+            ..
         })
     ));
     assert_eq!(after, before);
@@ -287,7 +289,8 @@ fn checkpoint_or_builder_progress_does_not_renew_total_capacity_deadline() {
         assert!(matches!(
             result,
             Err(HawDBError::BranchBusy {
-                resource: "automatic checkpoint capacity"
+                resource: "automatic checkpoint capacity",
+                ..
             })
         ));
     }

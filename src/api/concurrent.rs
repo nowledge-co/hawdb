@@ -45,7 +45,7 @@ use super::{
     commit_prepared_database_transaction_state, execute_database_transaction_prepared_sql,
     Database, DatabaseConfig, DatabaseReadTransaction, DatabaseTransactionRuntime,
     DatabaseTransactionSqlOptions, DatabaseTransactionState, PreparedGraphTransactionRequest,
-    QueryOutput, StatementExecutionContext, TransactionCommitResult,
+    QueryOutput, StatementExecutionContext, TransactionCommitAttempt, TransactionCommitResult,
 };
 use crate::error::{HawDBError, Result};
 use crate::sql::{
@@ -1179,6 +1179,23 @@ impl ConcurrentDatabaseTransaction {
         result
     }
 
+    /// Commits the transaction.
+    ///
+    /// A commit that fits the relational live overlay when empty but not
+    /// beside what it retains is rejected before WAL append, waits for the
+    /// automatic checkpoint owner to drain the overlay, and is committed again
+    /// unchanged (#1479). While it waits it holds no runtime, publication
+    /// barrier or commit sequencer, so other writers keep committing; it
+    /// keeps only its own transaction locks and host admission. A drain
+    /// attempt that completes no checkpoint does not fail it: it asks again
+    /// once the owner's backoff has passed. The wait is bounded by the task's wait deadline
+    /// (`RuntimeTaskContext::wait_deadline`: its deadline, or an explicit
+    /// admission-wait instant) or, when the task sets neither, by **5 s**; it
+    /// then returns the retryable `HawDBError::BranchBusy { resource:
+    /// "automatic checkpoint capacity", waited }` with nothing applied. A task
+    /// cancelled or past its deadline gets `RuntimeTaskStopped` instead, at
+    /// once. A commit larger than the whole envelope fails at once with the
+    /// non-retryable `LiveOverlayLimitExceeded` (#1933).
     pub fn commit(self) -> Result<QueryOutput> {
         self.commit_with_result().map(|result| result.output)
     }
@@ -1233,12 +1250,22 @@ impl ConcurrentDatabaseTransaction {
         prepared.encode_graph_wal(graph_only)?;
         super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
         let committed_result = Arc::new(Mutex::new(None));
-        let result_slot = Arc::clone(&committed_result);
-        let task_context = self.task_context.clone();
-        let result =
-            inner
-                .commits
-                .execute_grouped_with_admission(self.admission.clone(), move |database| {
+        let mut drain =
+            super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
+        let mut pending = Some((state, prepared));
+        let result = loop {
+            let Some((mut state, prepared)) = pending.take() else {
+                break Err(HawDBError::StorageIntegrity(
+                    "concurrent commit lost its yielded transaction".into(),
+                ));
+            };
+            let result_slot = Arc::clone(&committed_result);
+            let yielded = Arc::new(Mutex::new(None));
+            let yield_slot = Arc::clone(&yielded);
+            let task_context = self.task_context.clone();
+            let result = inner.commits.execute_grouped_with_admission(
+                self.admission.clone(),
+                move |database| {
                     // Cancellation before the commit boundary rejects without WAL.
                     // Never turn a durable success into cancellation afterward.
                     super::query_runtime::query_runtime_checkpoint(task_context.as_ref())?;
@@ -1248,13 +1275,31 @@ impl ConcurrentDatabaseTransaction {
                             hook();
                         }
                     });
-                    let result = commit_prepared_database_transaction_state(
+                    let result = match commit_prepared_database_transaction_state(
                         database,
                         &mut state,
                         prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
-                    )?;
+                    )? {
+                        TransactionCommitAttempt::Committed(result) => result,
+                        TransactionCommitAttempt::NeedsDrain {
+                            prepared,
+                            shortfall,
+                        } => {
+                            // Nothing was applied. Hand the transaction back
+                            // so it waits for the drain without holding the
+                            // sequencer other writers need (#1933).
+                            *yield_slot.lock().map_err(|_| {
+                                HawDBError::Execution(
+                                    "concurrent transaction yield slot is poisoned".to_string(),
+                                )
+                            })? = Some((state, *prepared, shortfall));
+                            return Err(HawDBError::branch_busy(
+                                super::automatic_checkpoint::AUTOMATIC_CHECKPOINT_CAPACITY,
+                            ));
+                        }
+                    };
                     let output = result.output.clone();
                     *result_slot.lock().map_err(|_| {
                         HawDBError::Execution(
@@ -1262,7 +1307,30 @@ impl ConcurrentDatabaseTransaction {
                         )
                     })? = Some(result);
                     Ok(output)
-                });
+                },
+            );
+            let yielded = yielded
+                .lock()
+                .map_err(|_| {
+                    HawDBError::Execution(
+                        "concurrent transaction yield slot is poisoned".to_string(),
+                    )
+                })?
+                .take();
+            let Some((state, prepared, shortfall)) = yielded else {
+                break result;
+            };
+            // Wait with no sequencer, runtime or publication barrier held;
+            // this transaction keeps only its own locks and admission.
+            if let Err(error) = inner
+                .commits
+                .checkpoint_control()
+                .wait_for_headroom(&mut drain, shortfall)
+            {
+                break Err(error);
+            }
+            pending = Some((state, prepared));
+        };
         self.inner.locks.release(self.transaction_id);
         self.finished = true;
         result?;

@@ -562,8 +562,27 @@ pub enum HawDBError {
         command: &'static str,
         context: &'static str,
     },
+    /// `resource` is held by other work right now, so the operation was
+    /// refused before it applied anything. Retryable: repeat the same call
+    /// unchanged, with backoff (see [`HawDBError::is_retryable`]).
+    ///
+    /// `waited` is `None` for an immediate refusal. When the engine first
+    /// waited for `resource` within a bound (the caller's
+    /// `RuntimeTaskContext` deadline, or the operation's default wait when
+    /// the caller set none), it is the time spent waiting before the
+    /// refusal. A caller whose own task is cancelled or past its deadline
+    /// while waiting gets [`HawDBError::RuntimeTaskStopped`] instead.
+    ///
+    /// Displays as `branch is busy: {resource}`, followed by
+    /// `, after {N} ms waiting` when `waited` is set.
+    ///
+    /// The variant is `#[non_exhaustive]` (since 0.42.0): build it with
+    /// [`HawDBError::branch_busy`] or [`HawDBError::branch_busy_after`], and
+    /// match it with `HawDBError::BranchBusy { resource, .. }`.
+    #[non_exhaustive]
     BranchBusy {
         resource: &'static str,
+        waited: Option<crate::time::Duration>,
     },
     BranchEvidenceBudgetExceeded {
         resource: &'static str,
@@ -762,7 +781,13 @@ impl Display for HawDBError {
             HawDBError::BranchCommandUnsupported { command, context } => {
                 write!(f, "{command} is unavailable in {context}")
             }
-            HawDBError::BranchBusy { resource } => write!(f, "branch is busy: {resource}"),
+            HawDBError::BranchBusy { resource, waited } => {
+                write!(f, "branch is busy: {resource}")?;
+                if let Some(waited) = waited {
+                    write!(f, ", after {} ms waiting", waited.as_millis())?;
+                }
+                Ok(())
+            }
             HawDBError::BranchEvidenceBudgetExceeded { resource, requested, limit } => write!(
                 f,
                 "branch quarantine evidence {resource} budget exceeded: requested {requested}, limit {limit}"
@@ -800,6 +825,23 @@ impl std::error::Error for HawDBError {
 }
 
 impl HawDBError {
+    /// An immediate [`HawDBError::BranchBusy`] refusal of `resource`.
+    pub const fn branch_busy(resource: &'static str) -> Self {
+        Self::BranchBusy {
+            resource,
+            waited: None,
+        }
+    }
+
+    /// A [`HawDBError::BranchBusy`] refusal of `resource` after waiting
+    /// `waited` for it (`None` for an immediate refusal).
+    pub const fn branch_busy_after(
+        resource: &'static str,
+        waited: Option<crate::time::Duration>,
+    ) -> Self {
+        Self::BranchBusy { resource, waited }
+    }
+
     pub fn read_budget_exceeded(
         resource: ReadBudgetResource,
         limit: usize,
@@ -2146,7 +2188,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             command: "sample",
             context: "sample",
         },
-        HawDBError::BranchBusy { resource: "sample" },
+        HawDBError::branch_busy("sample"),
         HawDBError::BranchEvidenceBudgetExceeded {
             resource: "sample",
             requested: 2,
@@ -2251,14 +2293,51 @@ mod code_tests {
         ))
     }
 
+    /// An immediate refusal keeps its pre-0.42 text; a refusal after a wait
+    /// appends how long it waited, as an admission refusal does (#1933).
+    #[test]
+    fn branch_busy_displays_its_wait_only_when_it_waited() {
+        let immediate = HawDBError::branch_busy("automatic checkpoint capacity");
+        assert_eq!(
+            immediate.to_string(),
+            "branch is busy: automatic checkpoint capacity"
+        );
+        let waited = HawDBError::branch_busy_after(
+            "automatic checkpoint capacity",
+            Some(crate::time::Duration::from_millis(5_250)),
+        );
+        assert_eq!(
+            waited.to_string(),
+            "branch is busy: automatic checkpoint capacity, after 5250 ms waiting"
+        );
+        assert!(matches!(
+            waited,
+            HawDBError::BranchBusy {
+                resource: "automatic checkpoint capacity",
+                waited: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            HawDBError::branch_busy_after("x", None),
+            HawDBError::branch_busy("x")
+        );
+    }
+
     /// Codes are public API: this table may only grow.
     #[test]
     fn codes_are_stable() {
         let cases = [
             (
-                HawDBError::BranchBusy {
-                    resource: "automatic checkpoint capacity",
-                },
+                HawDBError::branch_busy("automatic checkpoint capacity"),
+                "branch_busy",
+                true,
+            ),
+            (
+                HawDBError::branch_busy_after(
+                    "automatic checkpoint capacity",
+                    Some(crate::time::Duration::from_millis(5)),
+                ),
                 "branch_busy",
                 true,
             ),

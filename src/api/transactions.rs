@@ -1717,25 +1717,56 @@ pub(crate) fn commit_database_transaction_state_with_context(
             prepared,
             allow_stale_rebase,
             task_context,
-        )
+            false,
+        )?
+        .committed()
     })();
     db.poison_on_storage_error(&result);
     result
 }
 
+/// Outcome of a transaction commit attempted under a commit sequencer.
+pub(super) enum TransactionCommitAttempt {
+    Committed(TransactionCommitResult),
+    /// The commit needs a live-overlay drain first (#1479). Nothing was
+    /// applied: the transaction state holds its writes again and `prepared`
+    /// is its graph transaction. Release the sequencer, wait in
+    /// `Control::wait_for_headroom`, and commit again (#1933).
+    NeedsDrain {
+        prepared: Box<crate::store::PreparedGraphMutationTransaction>,
+        shortfall: hawdb_storage::relational::RelationalLiveOverlayShortfall,
+    },
+}
+
+impl TransactionCommitAttempt {
+    fn committed(self) -> Result<TransactionCommitResult> {
+        match self {
+            Self::Committed(result) => Ok(result),
+            Self::NeedsDrain { .. } => Err(HawDBError::StorageIntegrity(
+                "a transaction commit that waits in place yielded for a drain".into(),
+            )),
+        }
+    }
+}
+
+/// Commits `prepared` for a caller that holds a commit sequencer: a commit
+/// that needs a live-overlay drain first returns
+/// [`TransactionCommitAttempt::NeedsDrain`] instead of waiting while other
+/// writers queue behind the sequencer.
 pub(super) fn commit_prepared_database_transaction_state(
     db: &mut Database,
     state: &mut DatabaseTransactionState,
     prepared: crate::store::PreparedGraphMutationTransaction,
     allow_stale_rebase: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
-) -> Result<TransactionCommitResult> {
+) -> Result<TransactionCommitAttempt> {
     let result = commit_database_transaction_state_inner(
         db,
         state,
         prepared,
         allow_stale_rebase,
         task_context,
+        true,
     );
     db.poison_on_storage_error(&result);
     result
@@ -1747,7 +1778,8 @@ pub(super) fn commit_database_transaction_state_inner(
     graph_transaction: crate::store::PreparedGraphMutationTransaction,
     allow_stale_rebase: bool,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
-) -> Result<TransactionCommitResult> {
+    yield_for_drain: bool,
+) -> Result<TransactionCommitAttempt> {
     db.ensure_writable()?;
     if let Some(dependencies) = &state.read_dependencies {
         dependencies.validate(db)?;
@@ -1771,7 +1803,7 @@ pub(super) fn commit_database_transaction_state_inner(
     let mutation_limits = db.config.mutation_limits;
     // A commit that fits an empty live overlay but not its remaining headroom
     // waits for a drain and is committed again, unchanged (#1479).
-    let summary = db.runtime.commit_with_live_headroom(
+    let summary = match db.runtime.commit_with_live_headroom(
         crate::store::PreparedTransactionCommit {
             transaction: graph_transaction,
             relational: relational_transaction,
@@ -1779,6 +1811,7 @@ pub(super) fn commit_database_transaction_state_inner(
             capture_relational_mutation_rows,
         },
         task_context,
+        yield_for_drain,
         |branch_runtime, inputs| {
             branch_runtime
                 .store
@@ -1789,7 +1822,19 @@ pub(super) fn commit_database_transaction_state_inner(
                     allow_stale_rebase,
                 )
         },
-    )?;
+    )? {
+        super::runtime_cell::HeadroomCommit::Committed(summary) => summary,
+        super::runtime_cell::HeadroomCommit::Yielded { shortfall, inputs } => {
+            // Nothing was applied: hand the writes back for the next attempt.
+            state.relational_transaction = inputs.relational;
+            state.append_transaction = inputs.append;
+            state.relational_returning = returning;
+            return Ok(TransactionCommitAttempt::NeedsDrain {
+                prepared: Box::new(inputs.transaction),
+                shortfall,
+            });
+        }
+    };
     db.complete_required_relational_row_checkpoint("transaction commit")?;
     if returning.len() != summary.relational_mutation_outcomes.len() {
         return Err(HawDBError::StorageIntegrity(format!(
@@ -1817,11 +1862,13 @@ pub(super) fn commit_database_transaction_state_inner(
     if rows.is_empty() && mutations.len() == 1 {
         rows = mutations[0].rows.clone();
     }
-    Ok(TransactionCommitResult {
-        output: QueryOutput::from_query_rows(rows),
-        mutations,
-        append_mutations: summary.append_mutation_outcomes,
-    })
+    Ok(TransactionCommitAttempt::Committed(
+        TransactionCommitResult {
+            output: QueryOutput::from_query_rows(rows),
+            mutations,
+            append_mutations: summary.append_mutation_outcomes,
+        },
+    ))
 }
 
 impl DatabaseTransaction<'_> {
@@ -1938,6 +1985,22 @@ impl DatabaseTransaction<'_> {
         .map(|result| result.output)
     }
 
+    /// Commits the transaction.
+    ///
+    /// A commit that fits the relational live overlay when empty but not
+    /// beside what it retains is rejected before WAL append, waits for the
+    /// automatic checkpoint owner to drain the overlay, and is committed again
+    /// unchanged (#1479). While it waits it holds no runtime, publication
+    /// barrier. A drain attempt that completes no
+    /// checkpoint does not fail it: it asks again once the owner's backoff
+    /// has passed. The wait is bounded by the task's wait deadline
+    /// (`RuntimeTaskContext::wait_deadline`: its deadline, or an explicit
+    /// admission-wait instant) or, when the task sets neither, by **5 s**; it
+    /// then returns the retryable `HawDBError::BranchBusy { resource:
+    /// "automatic checkpoint capacity", waited }` with nothing applied. A task
+    /// cancelled or past its deadline gets `RuntimeTaskStopped` instead, at
+    /// once. A commit larger than the whole envelope fails at once with the
+    /// non-retryable `LiveOverlayLimitExceeded` (#1933).
     pub fn commit(self) -> Result<QueryOutput> {
         self.commit_with_result().map(|result| result.output)
     }

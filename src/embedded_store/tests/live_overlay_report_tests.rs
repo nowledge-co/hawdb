@@ -23,7 +23,8 @@ fn live_overlay_report_returns_busy_at_once_while_a_writer_holds_the_store() {
         matches!(
             error,
             HawDBError::BranchBusy {
-                resource: "live overlay report"
+                resource: "live overlay report",
+                ..
             }
         ),
         "{error:?}"

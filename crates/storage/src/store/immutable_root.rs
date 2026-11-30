@@ -2828,7 +2828,7 @@ fn ready_branch_record_from_project(
     match project {
         Some(project) => {
             let catalog = project.locked_catalog().map_err(|error| match error {
-                HawDBError::BranchBusy { resource } => BranchAdmissionError::Busy(resource),
+                HawDBError::BranchBusy { resource, .. } => BranchAdmissionError::Busy(resource),
                 error => BranchAdmissionError::Recovery(error),
             })?;
             ready_branch_record_from_catalog(catalog, branch_id, expected_metadata_revision)

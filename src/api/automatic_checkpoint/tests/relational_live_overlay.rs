@@ -103,6 +103,7 @@ fn steady_relational_updates_on_one_handle_never_exhaust_the_live_overlay() {
             // the same round without counting it as an admitted commit.
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 32 => {
                 busy_retries += 1;
                 eprintln!(
@@ -195,6 +196,7 @@ fn relational_update_capacity_refusal_preserves_rows_and_can_retry() {
         result,
         Err(HawDBError::BranchBusy {
             resource: "automatic checkpoint capacity",
+            ..
         })
     ));
     assert_eq!(before, after, "refusal must not append WAL or publish data");
@@ -462,7 +464,7 @@ fn crash_during_pressure_triggered_drain_recovers_whole_acknowledged_rounds() {
                 match update_round(&mut reopened, round) {
                     Ok(()) => break,
                     Err(HawDBError::BranchBusy {
-                        resource: "automatic checkpoint capacity",
+                        resource: "automatic checkpoint capacity", ..
                     }) if busy_retries < 32 => busy_retries += 1,
                     Err(error) => panic!(
                         "post-recovery round {round} failed after {busy_retries} capacity retries at {point}: {error}; {:?}",
@@ -639,6 +641,7 @@ fn steady_inserts_into_a_growing_table_keep_draining_the_live_overlay() {
             // the writer retries it. A live-overlay admission error never is.
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 100 => busy_retries += 1,
             Err(error) => panic!(
                 "commit {commits} failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
@@ -764,6 +767,7 @@ fn steady_inserts_outlast_a_transient_checkpoint_fault_and_keep_draining() {
             // admission error, which no retry can clear, never appears.
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 200 => busy_retries += 1,
             Err(error) => panic!(
                 "commit {commits} failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
@@ -900,6 +904,7 @@ fn live_overlay_drains_publish_a_deferred_schema_checkpoint() {
             Ok(()) => {}
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 32 => {
                 busy_retries += 1;
                 // Let the running drain make progress before retrying.
@@ -990,6 +995,7 @@ fn capacity_refusal_with_a_deferred_schema_checkpoint_retries_after_the_drain() 
             result,
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             })
         ),
         "{result:?}"

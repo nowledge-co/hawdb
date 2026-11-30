@@ -232,9 +232,7 @@ impl CapturedProject {
         let branches = self.root.open_directory(&context, BRANCH_DIRECTORY)?;
         let _lease = CatalogMetadataLease::acquire_captured(&branches).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
-                HawDBError::BranchBusy {
-                    resource: "branch catalog metadata",
-                }
+                HawDBError::branch_busy("branch catalog metadata")
             } else {
                 error.into()
             }

@@ -40,25 +40,40 @@ size exceeds the envelope, the owner treats it as checkpoint pressure, even belo
 the soft ratio, and the writer waits under the existing bounded live-overlay
 capacity waits: a fence until an idle owner starts the drain, then the
 capacity wait while it prepares (renewed by builder progress or publication,
-`BranchBusy` after 5 s without progress). It then adopts the drained generation
-and commits the same inputs, which stage again against the new base. The wait
+`BranchBusy` after 5 s, or at the caller's earlier wait deadline). The wait
 happens before the writer holds the runtime or the barrier, so the drain can
-capture, publish and hand off; on a concurrent handle it holds only the commit
-sequencer, which the owner never takes, so later writers queue behind it in
-order and readers keep their published views. The task context is checked
-before the wait and again after it, once the drained generation is adopted and
-immediately before the retried commit: a task cancelled or past its deadline
-while waiting fails with nothing applied (no WAL append, no new epoch), and its
-runtime, barrier, sequencer and host admission are released. A further retry
-needs a newly completed checkpoint: when the wait completes none while the
-owner can still drain (its attempt was deferred, for example by memory
-pressure, or failed below the retry limit), the commit returns the retryable
-`HawDBError::BranchBusy { resource: "automatic checkpoint capacity" }` with
-nothing applied ([#1637](https://github.com/nowledge-co/hawdb/issues/1637)).
+capture, publish and hand off; the writer then adopts the drained generation
+and commits the same inputs, which stage again against the new base. On a
+concurrent handle the commit first releases the commit sequencer: it waits
+holding only its own transaction locks and host admission, so other writers
+keep committing and readers keep their published views
+([#1933](https://github.com/nowledge-co/hawdb/issues/1933)).
+
+A drain request that completes no checkpoint (the owner's attempt was
+deferred, for example by a memory denial, or failed below the retry limit)
+does not fail the commit. The writer waits on the owner's notifications until
+the owner has acted on that request and any memory backoff it entered has
+expired, then asks again; it never busy-waits and never shortens the owner's
+backoff ([#2091](https://github.com/nowledge-co/hawdb/issues/2091)). It keeps
+asking until the caller's wait deadline (`RuntimeTaskContext::wait_deadline`:
+the task deadline, or an explicit admission-wait instant, whichever is
+earlier) or, when the caller set none, 5 s after the first wait. Then the
+commit returns the retryable
+`HawDBError::BranchBusy { resource: "automatic checkpoint capacity", waited }`
+with nothing applied, `waited` being the time spent waiting
+([#1637](https://github.com/nowledge-co/hawdb/issues/1637)). A host that
+retries `BranchBusy` with its own bounded backoff therefore waits at most its
+own retry budget plus 5 s per attempt without a deadline, or exactly until its
+deadline with one. A task cancelled or past its deadline while waiting always
+gets its own `RuntimeTaskStopped`, never `BranchBusy`: cancellation wakes the
+wait at once, the deadline bounds it, and the task is checked again
+immediately before the retried commit, so it applies nothing (no WAL append,
+no new epoch) and its runtime, barrier, sequencer and host admission are
+released.
 An owner whose operation circuit is exhausted still counts as able to drain,
 because a writer that needs headroom re-arms it after a bounded backoff (below,
 [#1618](https://github.com/nowledge-co/hawdb/issues/1618)); its commit gets the
-same retryable `BranchBusy` until that attempt completes a checkpoint.
+same treatment until that attempt completes a checkpoint.
 A suspended or stopped owner, an owner that failed on integrity, or a build or
 handle without background maintenance, fails closed with the same pre-WAL
 rejection, which states the commit size and that a checkpoint must drain the
@@ -293,8 +308,9 @@ notifications do not reset it. A typed report counts exhausted preparation
 backoffs. At the last tenth of capacity before the existing storage defer
 threshold, callers wait for preparation or generation progress. If a critical
 `Preparing` wait observes no completed builder unit or published checkpoint for
-five seconds, mutation admission returns
-`HawDBError::BranchBusy { resource: "automatic checkpoint capacity" }` before
+five seconds (or by the caller's earlier wait deadline), mutation admission
+returns `HawDBError::BranchBusy { resource: "automatic checkpoint capacity",
+waited }` before
 borrowing the mutable runtime. Notifications, failed admission and classification
 alone cannot extend that stall deadline. The rejected call performs no mutation;
 the application may retry after resource recovery or invoke the synchronous
