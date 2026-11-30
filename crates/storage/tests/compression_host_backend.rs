@@ -12,14 +12,21 @@ use hawdb_storage::compression::{
     DecoderState, DecompressionContext, EncoderState,
 };
 use std::io;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Once};
 
 const NATIVE_BYTES: usize = 4 * 1024;
 const MAGIC: [u8; 4] = 0xfd2fb528u32.to_le_bytes();
+const HEADER: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05];
+const MODE_ZERO: u8 = 0;
+const MODE_AFTER_MAGIC: u8 = 1;
+
+static NEXT_MODE: AtomicU8 = AtomicU8::new(MODE_ZERO);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Premature,
+    PrematureZero,
+    PrematureAfterMagic,
     Normal,
 }
 
@@ -28,10 +35,12 @@ struct HostDecoder {
 }
 
 impl HostDecoder {
-    const fn new() -> Self {
-        Self {
-            mode: Mode::Premature,
-        }
+    fn new() -> Self {
+        let mode = match NEXT_MODE.load(Ordering::Relaxed) {
+            MODE_AFTER_MAGIC => Mode::PrematureAfterMagic,
+            _ => Mode::PrematureZero,
+        };
+        Self { mode }
     }
 }
 
@@ -46,20 +55,25 @@ impl CompressionDecoder for HostDecoder {
     }
 
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<CodecProgress> {
-        assert_eq!(
-            input, MAGIC,
-            "the wrapper passed an incomplete magic prefix"
+        assert!(
+            input.starts_with(&MAGIC),
+            "the wrapper passed an incomplete frame header"
         );
         match self.mode {
-            Mode::Premature => Ok(CodecProgress {
+            Mode::PrematureZero => Ok(CodecProgress {
                 consumed: 0,
+                produced: 0,
+                remaining: 0,
+            }),
+            Mode::PrematureAfterMagic => Ok(CodecProgress {
+                consumed: input.len().min(4),
                 produced: 0,
                 remaining: 0,
             }),
             Mode::Normal => {
                 output[0] = 0x42;
                 Ok(CodecProgress {
-                    consumed: 4,
+                    consumed: input.len(),
                     produced: 1,
                     remaining: 0,
                 })
@@ -125,34 +139,47 @@ fn exact_context_bound_includes_the_boxed_rust_state() {
 }
 
 #[test]
-fn premature_completion_is_rejected_and_reset_recovers() {
+fn decoder_rejects_premature_completion_at_each_header_boundary() {
     install_host();
-    let mut context = DecompressionContext::new().unwrap();
     let mut output = [0u8; 8];
+    let expected = "compression decoder completed before consuming the complete frame header";
 
+    NEXT_MODE.store(MODE_ZERO, Ordering::Relaxed);
+    let mut context = DecompressionContext::new().unwrap();
     assert_eq!(
-        context.step(&MAGIC[..2], &mut output).unwrap(),
+        context.step(&HEADER[..2], &mut output).unwrap(),
         CodecProgress {
             consumed: 2,
             produced: 0,
             remaining: 2,
         }
     );
-    let error = context.step(&MAGIC[2..], &mut output).unwrap_err();
+    let error = context.step(&HEADER[2..], &mut output).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(
-        error.to_string(),
-        "compression decoder completed before consuming the frame prefix"
-    );
-
+    assert_eq!(error.to_string(), expected);
     context.reset().unwrap();
     assert_eq!(
-        context.step(&MAGIC, &mut output).unwrap(),
+        context.step(&HEADER, &mut output).unwrap(),
         CodecProgress {
-            consumed: 4,
+            consumed: 6,
             produced: 1,
             remaining: 0,
         }
     );
     assert_eq!(&output[..1], &[0x42]);
+
+    NEXT_MODE.store(MODE_AFTER_MAGIC, Ordering::Relaxed);
+    let mut context = DecompressionContext::new().unwrap();
+    let error = context.step(&HEADER, &mut output).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), expected);
+    context.reset().unwrap();
+    assert_eq!(
+        context.step(&HEADER, &mut output).unwrap(),
+        CodecProgress {
+            consumed: 6,
+            produced: 1,
+            remaining: 0,
+        }
+    );
 }

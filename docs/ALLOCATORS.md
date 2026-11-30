@@ -135,7 +135,7 @@ poison the process cache. Ordinary uncompressed operations can still run.
 
 ```toml
 [dependencies]
-hawdb = "0.40"
+hawdb = "0.41"
 ```
 
 `test-zstd` enables the old custom-memory implementation only as a test fixture.
