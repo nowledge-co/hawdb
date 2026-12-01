@@ -2779,11 +2779,18 @@ impl GraphStore {
         // Charge before every key/posting, including rejected or deleted entries.
         // String predicates share Value's total order. A strict string cursor
         // can seek past preceding COW index pages. Numeric predicates may mix
-        // Int/Float/Decimal domains, so retain their conservative traversal.
-        let string_cursor =
-            lower.filter(|(value, inclusive)| matches!(value, Value::String(_)) && !inclusive);
-        let _cursor_memory = if let (Some(admission), Some((value, _))) = (admission, string_cursor)
-        {
+        // Int/Float/Decimal domains, so inspect their whole property prefix.
+        // A comparison bound cannot match NULL. Starting after the prefix's
+        // NULL key skips other indexes without excluding an empty String or
+        // any cross-domain numeric match. An entirely unbounded public visit
+        // retains NULL keys too.
+        let prefix_floor = Value::Null;
+        let cursor = match lower {
+            Some((value @ Value::String(_), false)) => Some(value),
+            _ if lower.is_some() || upper.is_some() => Some(&prefix_floor),
+            _ => None,
+        };
+        let _cursor_memory = if let (Some(admission), Some(value)) = (admission, cursor) {
             Some(
                 admission
                     .scratch(
@@ -2798,9 +2805,9 @@ impl GraphStore {
         } else {
             None
         };
-        let mut keys = self.property_index.iter_after(
-            string_cursor.map(|(value, _)| (label_id, property.to_owned(), value.clone())),
-        );
+        let mut keys = self
+            .property_index
+            .iter_after(cursor.map(|value| (label_id, property.to_owned(), value.clone())));
         let mut postings: Option<(&Value, std::collections::btree_set::Iter<'_, NodeId>)> = None;
         let mut live = std::iter::from_fn(|| loop {
             if let Some((value, ids)) = &mut postings {
@@ -2820,10 +2827,14 @@ impl GraphStore {
                 return Some(Err(error));
             }
             let ((label, key, value), ids) = keys.next()?;
+            if (*label, key.as_str()) > (label_id, property) {
+                return None;
+            }
             postings =
                 (*label == label_id && key == property && range_bounds_match(value, lower, upper))
                     .then(|| (value, ids.iter()));
         })
+        .fuse()
         .peekable();
         let integrity_error = |error: PersistentPropertyProjectionError| {
             HawDBError::StorageIntegrity(error.to_string())

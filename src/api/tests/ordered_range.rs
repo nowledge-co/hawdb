@@ -22,15 +22,43 @@ fn ordered_range_pages_preserve_residuals_snapshot_and_result_ceiling() {
         max_read_result_rows: Some(1000),
         ..Default::default()
     });
+    let unrelated_index = |db: &mut Database, label: &str| {
+        db.query(&format!("CREATE RANGE INDEX ON :{label}(rank)"))
+            .unwrap();
+        for start in (0..ROWS * 2).step_by(256) {
+            db.query_with_params(
+                &format!("UNWIND $rows AS r CREATE (:{label} {{rank:r.rank}})"),
+                &BTreeMap::from([(
+                    "rows".into(),
+                    Value::List(
+                        (start..(start + 256).min(ROWS * 2))
+                            .map(|id| {
+                                Value::Map(BTreeMap::from([("rank".into(), Value::Int(id as i64))]))
+                            })
+                            .collect(),
+                    ),
+                )]),
+            )
+            .unwrap();
+        }
+    };
+    unrelated_index(&mut db, "Before");
     for start in (0..ROWS).step_by(256).rev() {
         let rows = (start..(start + 256).min(ROWS))
             .rev()
             .map(|id| {
                 Value::Map(BTreeMap::from([
-                    ("id".into(), Value::String(format!("m-{id:06}"))),
+                    (
+                        "id".into(),
+                        Value::String(if id == 0 {
+                            String::new()
+                        } else {
+                            format!("m-{id:06}")
+                        }),
+                    ),
                     (
                         "created".into(),
-                        Value::Int(if id % 5 == 0 { 0 } else { 100 }),
+                        Value::Int(if id != 0 && id % 5 == 0 { 0 } else { 100 }),
                     ),
                 ]))
             })
@@ -42,6 +70,7 @@ fn ordered_range_pages_preserve_residuals_snapshot_and_result_ceiling() {
         .unwrap();
     }
     db.query("CREATE RANGE INDEX ON :Memory(id)").unwrap();
+    unrelated_index(&mut db, "After");
     let mut read = db.begin_read_transaction().unwrap();
     // A writer after snapshot admission cannot leak into later cursor pages.
     db.query("CREATE (:Memory {id:'m-999999',created_at:100})")
@@ -52,11 +81,15 @@ fn ordered_range_pages_preserve_residuals_snapshot_and_result_ceiling() {
     );
     for order in ["m.id", "id"] {
         let query = format!("MATCH (m:Memory) WHERE m.id > $after AND m.created_at >= $cutoff RETURN m.id AS id, m.created_at AS created_at ORDER BY {order} LIMIT 128");
+        // Empty String is included on the initial page; later pages are strict.
+        let first_query = query.replace("m.id > $after", "m.id >= $after");
         let mut parameters = BTreeMap::from([
             ("after".into(), Value::String(String::new())),
             ("cutoff".into(), Value::Int(100)),
         ]);
-        let explanation = read.explain_query_with_params(&query, &parameters).unwrap();
+        let explanation = read
+            .explain_query_with_params(&first_query, &parameters)
+            .unwrap();
         let plan = explanation.physical_plan.explain(0);
         assert!(plan.contains("IndexNodeRangeSeek"), "{plan}");
         assert!(
@@ -70,10 +103,11 @@ fn ordered_range_pages_preserve_residuals_snapshot_and_result_ceiling() {
             .any(|decision| decision.contains("unproven residual distribution")));
         let mut ids = Vec::new();
         // A full index restart per page exceeds this whole-traversal limit.
-        let context = hawdb_core::RuntimeTaskContext::default().with_work_limit(ROWS * 12);
+        let context = hawdb_core::RuntimeTaskContext::default().with_work_limit(ROWS * 5);
+        let mut statement = &first_query;
         loop {
             let page = read
-                .query_with_params_context(&query, &parameters, &context)
+                .query_with_params_context(statement, &parameters, &context)
                 .unwrap();
             assert!(page.rows.len() <= 128);
             if page.rows.is_empty() {
@@ -84,11 +118,18 @@ fn ordered_range_pages_preserve_residuals_snapshot_and_result_ceiling() {
                 ids.push(row["id"].clone());
             }
             parameters.insert("after".into(), ids.last().unwrap().clone());
+            statement = &query;
             assert!(ids.len() <= ROWS);
         }
         let expected: Vec<_> = (0..ROWS)
-            .filter(|id| id % 5 != 0)
-            .map(|id| Value::String(format!("m-{id:06}")))
+            .filter(|id| *id == 0 || id % 5 != 0)
+            .map(|id| {
+                Value::String(if id == 0 {
+                    String::new()
+                } else {
+                    format!("m-{id:06}")
+                })
+            })
             .collect();
         assert_eq!(ids, expected, "{order}");
         assert!(context.work_units() > ROWS);

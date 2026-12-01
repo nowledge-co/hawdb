@@ -26,7 +26,8 @@ work units under one 1,000,000-unit context. Concurrent compilation was active;
 observed elapsed times are deliberately not treated as speedup or throughput
 qualification. The committed smaller native regression additionally exercises
 reverse insertion, sparse residual matches, a later writer, statement refusal,
-and a traversal-wide work limit that rejects repeated full-index restarts.
+an inclusive initial empty ID, unrelated index prefixes/tails, and a
+traversal-wide work limit that rejects repeated full-index restarts.
 
 Replay from this checkout, using a temporary example name that does not already
 exist, then remove only that temporary file:

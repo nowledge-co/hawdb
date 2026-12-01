@@ -173,6 +173,9 @@ including rejected entries. Caller refusal remains typed and MUST NOT poison
 the persistent index as physical corruption. Exclusive String cursors may
 seek past prior COW index pages; mixed numeric comparisons retain their existing
 cross-domain range semantics.
+Bounded resident visits seek within the selected label/property prefix and
+stop at its end. An inclusive initial String bound retains empty IDs; comparison
+bounds can skip the prefix's NULL key, while unbounded public visits retain it.
 
 Each bounded view MUST expose the process-local `DatabaseInstanceIdentity` of
 the native database that supplied that exact snapshot. Canonical publication
