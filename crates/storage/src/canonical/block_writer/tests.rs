@@ -345,3 +345,111 @@ fn block_reader_fails_closed_on_a_missing_block() {
     assert!(reader.get_node(NodeId(0)).is_err());
     cleanup(&root);
 }
+
+#[test]
+fn block_flush_cancellation_keeps_accumulated_records_for_retry() {
+    use crate::background::CheckpointWorkProbe;
+    use crate::canonical::checkpoint_writer::tests::{governor, local};
+    use hawdb_core::RuntimeTaskContext;
+    use hawdb_qos::RuntimeWorkRequest;
+    use std::sync::Arc;
+
+    let root = test_root("flush-cancel");
+    let descriptor_path = root.join(crate::artifact_files::canonical_artifact_generation_file(9));
+    let object_root = root.join("objects");
+    let (nodes, relationships) = records();
+    let ceiling = 16 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling).with_io_wave_slots(1))
+        .unwrap();
+    let work = CheckpointWorkContext::new(permit.bind_task_context(RuntimeTaskContext::default()))
+        .with_scheduler(local());
+    let mut writer = BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+        object_root: object_root.clone(),
+        descriptor_path: descriptor_path.clone(),
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: config(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: work.clone(),
+    })
+    .unwrap();
+    for node in &nodes {
+        writer.append_node(node, &work).unwrap();
+    }
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    probe
+        .cancel_after
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let denied = probe.context(local());
+    assert!(
+        writer.finish_nodes(&denied).is_err(),
+        "the interrupted flush must be observed"
+    );
+    writer.finish_nodes(&work).unwrap();
+    for relationship in &relationships {
+        writer.append_relationship(relationship, &work).unwrap();
+    }
+    let (manifest, _spill, generation) = writer.finish(&work).unwrap();
+    let store = ImmutableObjectStore::open(object_root).unwrap();
+    let references = checkpoint_block_publication::checkpoint_block_generation_references(
+        &store,
+        generation.manifest(),
+    )
+    .unwrap();
+    let reader = CanonicalSegmentReader::open_blocks(
+        descriptor_path,
+        manifest.manifest,
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    for node in &nodes {
+        assert_eq!(reader.get_node(node.id).unwrap().as_ref(), Some(node));
+    }
+    for relationship in &relationships {
+        assert_eq!(
+            reader.get_relationship(relationship.id).unwrap().as_ref(),
+            Some(relationship)
+        );
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn block_preparation_creation_propagates_filesystem_failures() {
+    let root = test_root("init-failure");
+    std::fs::create_dir_all(&root).unwrap();
+    let object_root = root.join("not-a-directory");
+    std::fs::write(&object_root, b"occupied").unwrap();
+    let descriptor_path = root.join(crate::artifact_files::canonical_artifact_generation_file(9));
+    let result = BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+        object_root,
+        descriptor_path,
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: config(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: CheckpointWorkContext::default(),
+    });
+    assert!(result.is_err(), "object namespace refusal must be returned");
+    cleanup(&root);
+}

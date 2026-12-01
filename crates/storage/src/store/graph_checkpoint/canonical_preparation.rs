@@ -83,6 +83,53 @@ impl CanonicalWriter {
     }
 }
 
+/// Whether every record can be represented by one inline block. Records that
+/// need property spill (for example two 9 MiB properties on one node) keep the
+/// monolithic layout so a checkpoint never loses acknowledged data.
+fn block_records_fit(source: &GraphStore) -> Result<bool> {
+    use crate::checkpoint_block_payload::{
+        CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES, MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES,
+    };
+    let work = crate::background::CheckpointWorkContext::default();
+    let mut nodes = CheckpointOverlayCursor::new(
+        source.canonical_base.as_ref(),
+        &source.nodes,
+        &source.node_tombstones,
+    );
+    while let Some(node) = nodes
+        .peek(&work)
+        .map_err(CanonicalSegmentError::into_checkpoint_read_error)?
+    {
+        let payload = crate::canonical::encode_node_payload_for_block(node)
+            .map_err(HawDBError::from_storage_error)?;
+        if payload.len() as u64 + CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES as u64
+            > MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES
+        {
+            return Ok(false);
+        }
+        nodes.accept();
+    }
+    let mut relationships = CheckpointOverlayCursor::new(
+        source.canonical_base.as_ref(),
+        &source.relationships,
+        &source.relationship_tombstones,
+    );
+    while let Some(relationship) = relationships
+        .peek(&work)
+        .map_err(CanonicalSegmentError::into_checkpoint_read_error)?
+    {
+        let payload = crate::canonical::encode_relationship_payload_for_block(relationship)
+            .map_err(HawDBError::from_storage_error)?;
+        if payload.len() as u64 + CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES as u64
+            > MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES
+        {
+            return Ok(false);
+        }
+        relationships.accept();
+    }
+    Ok(true)
+}
+
 pub(super) struct CanonicalPreparationState {
     writer: CanonicalWriter,
     nodes: CheckpointOverlayCursor<NodeRecord, crate::cow::CowNodeMap>,
@@ -109,7 +156,11 @@ impl std::fmt::Debug for CanonicalPreparationState {
 }
 
 impl CanonicalPreparationState {
-    pub(super) fn new(source: &GraphStore, durable: &DurableStore, generation: u64) -> Self {
+    pub(super) fn new(
+        source: &GraphStore,
+        durable: &DurableStore,
+        generation: u64,
+    ) -> Result<Self> {
         let path = durable
             .root_path()
             .join(canonical_artifact_generation_file(generation));
@@ -127,8 +178,10 @@ impl CanonicalPreparationState {
             ),
             GraphDescriptorTreeBuildConfig::default(),
         );
-        let block_mode = source.checkpoint_block_mode == crate::config::CheckpointBlockMode::Block
-            || durable.checkpoint_block_manifest.is_some();
+        let block_mode = (source.checkpoint_block_mode
+            == crate::config::CheckpointBlockMode::Block
+            || durable.checkpoint_block_manifest.is_some())
+            && block_records_fit(source)?;
         let writer = if block_mode {
             let object_root = durable
                 .branch_runtime
@@ -146,7 +199,7 @@ impl CanonicalPreparationState {
                     spill_tree,
                     work: crate::background::CheckpointWorkContext::default(),
                 })
-                .expect("create canonical block preparation"),
+                .map_err(HawDBError::from_storage_error)?,
             ))
         } else {
             CanonicalWriter::Monolithic(Box::new(CanonicalPreparation::checkpoint(
@@ -160,7 +213,7 @@ impl CanonicalPreparationState {
                 },
             )))
         };
-        Self {
+        Ok(Self {
             writer,
             nodes: CheckpointOverlayCursor::new(
                 source.canonical_base.as_ref(),
@@ -181,7 +234,7 @@ impl CanonicalPreparationState {
             property_published: false,
             block_manifest: None,
             generation,
-        }
+        })
     }
 
     pub(super) fn advance(

@@ -309,11 +309,14 @@ impl BlockPreparation {
         if self.accumulator.is_empty() {
             return Ok(());
         }
-        let accumulator = std::mem::replace(
-            &mut self.accumulator,
-            SegmentAccumulator::new(self.kind, self.generation, self.segment_id, self.config),
-        );
-        let (bytes, mut descriptor) = checkpoint_flush::flush_to_bytes(accumulator, Some(work))?;
+        // Keep the accumulated records until the complete segment, including
+        // its Bloom construction, succeeds. A work denial then resumes from
+        // the same records instead of accepting the overlay cursor and
+        // publishing a generation without them.
+        let (bytes, mut descriptor) =
+            checkpoint_flush::flush_to_bytes(&self.accumulator, Some(work))?;
+        self.accumulator =
+            SegmentAccumulator::new(self.kind, self.generation, self.segment_id, self.config);
         descriptor.offset = self.artifact_len;
         self.artifact_len = self
             .artifact_len

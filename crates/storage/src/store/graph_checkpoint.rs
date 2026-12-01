@@ -1369,7 +1369,10 @@ impl GraphStore {
             let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
                 (bundle.canonical_manifest, bundle.property_spill_manifest)
             } else {
-                let canonical = plan.canonical.get_or_insert_with(|| CanonicalPreparationState::new(self, durable, generation));
+                if plan.canonical.is_none() {
+                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation)?);
+                }
+                let canonical = plan.canonical.as_mut().expect("created canonical preparation");
                 let advance = canonical.advance(durable, work)?;
                 checkpoint_block_manifest = canonical.block_manifest();
                 advance

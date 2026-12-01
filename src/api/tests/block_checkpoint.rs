@@ -17,11 +17,15 @@ use crate::{BranchCreateRequest, BranchSelector, DatabaseConfig};
 use hawdb_storage::config::{CheckpointBlockMode, StorageResidencyMode};
 
 fn block_config() -> DatabaseConfig {
-    DatabaseConfig {
+    let mut config = DatabaseConfig {
         checkpoint_block_mode: CheckpointBlockMode::Block,
         storage_residency_mode: StorageResidencyMode::OutOfCore,
+        max_read_result_payload_bytes: Some(128 * 1024 * 1024),
         ..DatabaseConfig::default()
-    }
+    };
+    config.execution_memory.batch_payload_bytes =
+        std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap();
+    config
 }
 
 #[test]
@@ -75,6 +79,124 @@ fn block_checkpoint_branch_reopens_with_its_own_generation() {
             .len(),
         2
     );
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn block_checkpoint_pruning_keeps_first_record_after_each_boundary() {
+    let path = super::unique_test_dir("block_checkpoint_boundary");
+    let mut database = Database::open_with_config(&path, block_config()).unwrap();
+    for index in 0..1_025 {
+        database
+            .query(&format!("CREATE (:Document {{id: {index}, body: 'x'}})"))
+            .unwrap();
+    }
+    database
+        .query("CREATE (:Unique {id: 1024, marker: 'bucket'})")
+        .unwrap();
+    // A >2 MiB record forces a size-boundary flush before the next record.
+    let large = "y".repeat(2 * 1024 * 1024 + 1);
+    database
+        .query_with_params(
+            "CREATE (:Document {id: 2000, body: $body})",
+            &std::collections::BTreeMap::from([("body".to_string(), Value::String(large))]),
+        )
+        .unwrap();
+    database
+        .query("CREATE (:Unique {id: 2001, marker: 'size'})")
+        .unwrap();
+    database.checkpoint().unwrap();
+    assert_eq!(
+        database
+            .query("MATCH (n:Unique) RETURN n.marker AS marker ORDER BY marker")
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+    assert_eq!(
+        database
+            .query("MATCH (n:Unique) WHERE n.marker = 'size' RETURN n.id")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    drop(database);
+
+    let mut reopened = Database::open_with_config(&path, block_config()).unwrap();
+    assert_eq!(
+        reopened
+            .query("MATCH (n:Unique) RETURN n.marker AS marker ORDER BY marker")
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+    assert_eq!(
+        reopened
+            .query("MATCH (n:Unique) WHERE n.marker = 'bucket' RETURN n.id")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn block_mode_falls_back_for_records_that_need_property_spill() {
+    let path = super::unique_test_dir("block_checkpoint_spill_fallback");
+    let mut database = Database::open_with_config(&path, block_config()).unwrap();
+    let large = "z".repeat(9 * 1024 * 1024);
+    database
+        .query_with_params(
+            "CREATE (:Huge {body: $body})",
+            &std::collections::BTreeMap::from([("body".to_string(), Value::String(large.clone()))]),
+        )
+        .unwrap();
+    database
+        .query_with_params(
+            "MATCH (n:Huge) SET n.second = $body",
+            &std::collections::BTreeMap::from([("body".to_string(), Value::String(large.clone()))]),
+        )
+        .unwrap();
+    database.query("CREATE (:HugeTarget {id: 2})").unwrap();
+    database
+        .query("MATCH (a:Huge), (b:HugeTarget) CREATE (a)-[:HUGE {first: 'x'}]->(b)")
+        .unwrap();
+    database
+        .query_with_params(
+            "MATCH ()-[r:HUGE]->() SET r.second = $body",
+            &std::collections::BTreeMap::from([("body".to_string(), Value::String(large.clone()))]),
+        )
+        .unwrap();
+    database.checkpoint().unwrap();
+    assert_eq!(
+        database
+            .query("MATCH (n:Huge) RETURN size(n.body) AS body, size(n.second) AS second")
+            .unwrap()
+            .rows[0]
+            .values()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>(),
+        vec![(9 * 1024 * 1024).to_string(), (9 * 1024 * 1024).to_string()]
+    );
+    drop(database);
+
+    let mut reopened = Database::open_with_config(&path, block_config()).unwrap();
+    assert_eq!(
+        reopened
+            .query("MATCH ()-[r:HUGE]->() RETURN size(r.second) AS second")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    reopened.query("CREATE (:HugeTarget {id: 3})").unwrap();
+    reopened.checkpoint().unwrap();
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }

@@ -128,12 +128,23 @@ impl PublishedCheckpointBlockDescriptor {
 
 #[derive(Debug)]
 pub enum CheckpointBlockDescriptorError {
-    UnsupportedVersion { found: u16, supported: u16 },
+    UnsupportedVersion {
+        found: u16,
+        supported: u16,
+    },
     Corrupt(&'static str),
-    TooManyEntries { count: usize, max: usize },
-    TooLarge { bytes: u64, max: u64 },
+    TooManyEntries {
+        count: usize,
+        max: usize,
+    },
+    TooLarge {
+        bytes: u64,
+        max: u64,
+    },
     Table(CheckpointBlockTableError),
     Object(ImmutableObjectError),
+    /// The caller's metadata-read budget cannot cover the remaining closure.
+    MetadataBudgetExceeded,
 }
 
 impl Display for CheckpointBlockDescriptorError {
@@ -154,6 +165,9 @@ impl Display for CheckpointBlockDescriptorError {
             ),
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Object(error) => Display::fmt(error, formatter),
+            Self::MetadataBudgetExceeded => {
+                formatter.write_str("checkpoint block descriptor metadata budget exceeded")
+            }
         }
     }
 }
@@ -333,6 +347,21 @@ pub fn verify_closure(
     expected_table: ObjectReference,
     kind: CheckpointBlockKind,
 ) -> Result<CheckpointBlockDescriptorClosure, CheckpointBlockDescriptorError> {
+    let mut budget = u64::MAX;
+    verify_closure_with_budget(store, descriptor, expected_table, kind, &mut budget)
+}
+
+/// [`verify_closure`] charging every metadata object against `budget` before
+/// it is read. The budget is never exceeded; callers retain every block object
+/// when it refuses.
+pub fn verify_closure_with_budget(
+    store: &ImmutableObjectStore,
+    descriptor: ObjectReference,
+    expected_table: ObjectReference,
+    kind: CheckpointBlockKind,
+    budget: &mut u64,
+) -> Result<CheckpointBlockDescriptorClosure, CheckpointBlockDescriptorError> {
+    charge_metadata(budget, descriptor.byte_length)?;
     let root = read_root(store, descriptor)?;
     if root.kind != kind {
         return Err(CheckpointBlockDescriptorError::Corrupt(
@@ -347,6 +376,7 @@ pub fn verify_closure(
     let mut pages = Vec::new();
     let mut block_count = 0u64;
     for directory_entry in &root.directories {
+        charge_metadata(budget, directory_entry.reference.byte_length)?;
         let directory_page = decode_directory(&store.read(directory_entry.reference)?)?;
         if directory_page.kind != kind {
             return Err(CheckpointBlockDescriptorError::Corrupt(
@@ -372,6 +402,7 @@ pub fn verify_closure(
             ));
         }
         for leaf_entry in &directory_page.leaves {
+            charge_metadata(budget, leaf_entry.reference.byte_length)?;
             let leaf_page = decode_leaf(&store.read(leaf_entry.reference)?)?;
             if leaf_page.kind != kind {
                 return Err(CheckpointBlockDescriptorError::Corrupt(
@@ -535,6 +566,14 @@ fn find_range(entries: &[RangeEntry], key: u64) -> Option<&RangeEntry> {
     entries
         .get(index)
         .filter(|entry| entry.first_key <= key && key <= entry.last_key)
+}
+
+fn charge_metadata(budget: &mut u64, bytes: u64) -> Result<(), CheckpointBlockDescriptorError> {
+    if *budget < bytes {
+        return Err(CheckpointBlockDescriptorError::MetadataBudgetExceeded);
+    }
+    *budget -= bytes;
+    Ok(())
 }
 
 fn descriptor_reference(encoded: &[u8]) -> ObjectReference {

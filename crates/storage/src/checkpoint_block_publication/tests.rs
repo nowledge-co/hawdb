@@ -949,3 +949,55 @@ fn checkpoint_block_generation_mutation_campaign() {
     assert!(checkpoint_block_manifest::decode(&extended).is_err());
     cleanup(&root);
 }
+
+#[test]
+fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
+    let root = test_root("bounded-metadata");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut entries = CheckpointBlockEntries::new();
+    let records = (0..300u64)
+        .map(|key| (key, b"payload".as_slice()))
+        .collect::<Vec<_>>();
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(CheckpointBlockKind::CanonicalNodes, records, config(1)),
+        &mut entries,
+    )
+    .unwrap();
+    let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
+    let orphan = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"orphan");
+    store.publish(orphan, b"orphan").unwrap();
+    let inventory = store.inventory(1_000, 64 * 1024 * 1024).unwrap();
+    let budget = crate::immutable_object::ObjectSweepBudget {
+        max_objects: 16,
+        max_bytes: 64 * 1024 * 1024,
+        max_verified_reachable_bytes: 0,
+        max_closure_metadata_bytes: 0,
+        skip_unverifiable: false,
+    };
+    let mut before_first_unlink = || Ok(());
+    let report = store
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &crate::branch_abandonment::QuarantinedObjects::default(),
+            budget,
+            &mut before_first_unlink,
+        )
+        .unwrap();
+    assert_eq!(report.reclaimed_objects, 1);
+    assert_eq!(report.reclaimed_bytes, b"orphan".len() as u64);
+    assert!(report.retained_objects >= 300);
+    for reference in inventory.objects.iter().filter(|reference| {
+        matches!(
+            reference.kind,
+            ObjectKind::CheckpointBlock
+                | ObjectKind::CheckpointBlockTable
+                | ObjectKind::CheckpointBlockManifest
+                | ObjectKind::CheckpointBlockDescriptor
+        )
+    }) {
+        store.verify_stored(*reference).unwrap();
+    }
+    assert!(store.verify_stored(orphan).is_err());
+    cleanup(&root);
+}

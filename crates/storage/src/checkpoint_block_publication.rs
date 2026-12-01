@@ -352,6 +352,7 @@ pub enum CheckpointBlockPublicationError {
     SpillClosureUnavailable,
     Corrupt(&'static str),
     EntryLimitExceeded { max: usize },
+    MetadataBudgetExceeded,
 }
 
 impl Display for CheckpointBlockPublicationError {
@@ -372,6 +373,9 @@ impl Display for CheckpointBlockPublicationError {
                 formatter,
                 "checkpoint block table would exceed its {max}-entry limit"
             ),
+            Self::MetadataBudgetExceeded => {
+                formatter.write_str("checkpoint block generation metadata budget exceeded")
+            }
         }
     }
 }
@@ -569,6 +573,14 @@ pub fn publish_checkpoint_block_generation(
     })
 }
 
+fn charge_metadata(budget: &mut u64, bytes: u64) -> Result<(), CheckpointBlockPublicationError> {
+    if *budget < bytes {
+        return Err(CheckpointBlockPublicationError::MetadataBudgetExceeded);
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
 /// Enumerates a generation closure without reading data blocks. Manifest,
 /// table identity, descriptor roots and every descriptor page are verified;
 /// the returned block references are the reachability set for reclamation and
@@ -576,6 +588,19 @@ pub fn publish_checkpoint_block_generation(
 pub fn checkpoint_block_generation_references(
     store: &ImmutableObjectStore,
     manifest_reference: ObjectReference,
+) -> Result<CheckpointBlockGenerationReferences, CheckpointBlockPublicationError> {
+    let mut budget = u64::MAX;
+    checkpoint_block_generation_references_with_budget(store, manifest_reference, &mut budget)
+}
+
+/// [`checkpoint_block_generation_references`] charging every manifest, table
+/// and descriptor-page byte against `budget` before reading it. Exhaustion
+/// returns [`CheckpointBlockPublicationError::MetadataBudgetExceeded`] without
+/// reading the remaining closure.
+pub fn checkpoint_block_generation_references_with_budget(
+    store: &ImmutableObjectStore,
+    manifest_reference: ObjectReference,
+    budget: &mut u64,
 ) -> Result<CheckpointBlockGenerationReferences, CheckpointBlockPublicationError> {
     let minimum_manifest_bytes = (BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64;
     if manifest_reference.kind != ObjectKind::CheckpointBlockManifest
@@ -588,7 +613,9 @@ pub fn checkpoint_block_generation_references(
             "checkpoint block generation manifest reference is outside the manifest bounds",
         ));
     }
+    charge_metadata(budget, manifest_reference.byte_length)?;
     let manifest = checkpoint_block_manifest::decode(&store.read(manifest_reference)?)?;
+    charge_metadata(budget, manifest.table().byte_length)?;
     let table_bytes = store.read(manifest.table())?;
     let table = checkpoint_block_table::decode(&table_bytes)?;
     manifest.verify(store, &table)?;
@@ -602,11 +629,12 @@ pub fn checkpoint_block_generation_references(
     let mut descriptor_pages = Vec::new();
     let mut block_count = 0u64;
     for descriptor in manifest.descriptors() {
-        let closure = checkpoint_block_descriptor::verify_closure(
+        let closure = checkpoint_block_descriptor::verify_closure_with_budget(
             store,
             descriptor.reference(),
             manifest.table(),
             descriptor.kind(),
+            budget,
         )?;
         descriptor_pages.extend_from_slice(closure.pages());
         block_count = block_count.checked_add(closure.block_count()).ok_or(

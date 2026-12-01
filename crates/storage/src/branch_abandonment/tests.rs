@@ -590,6 +590,7 @@ fn automatic_evidence_verifies_each_archive_once_and_protects_unverifiable_sourc
                 max_objects: 100,
                 max_bytes: 1 << 20,
                 max_verified_reachable_bytes: 0,
+                max_closure_metadata_bytes: 0,
                 skip_unverifiable: true,
             },
             &mut || Ok(()),

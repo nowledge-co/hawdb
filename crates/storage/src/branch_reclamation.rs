@@ -317,6 +317,10 @@ pub(crate) fn reclaim_owned_project(
                 ReclamationTrigger::Explicit => limits.max_bytes,
                 ReclamationTrigger::Automatic => 0,
             },
+            max_closure_metadata_bytes: match trigger {
+                ReclamationTrigger::Explicit => u64::MAX,
+                ReclamationTrigger::Automatic => 4 * 1024 * 1024,
+            },
             skip_unverifiable: trigger == ReclamationTrigger::Automatic,
         };
         let swept =

@@ -27,6 +27,15 @@ Coverage:
   namespaces, including the first-checkpoint copy into branch objects;
 - failpoints after block, table, descriptor page and generation-manifest
   publication, each verified to leave the previous complete generation;
+- bounded automatic reclamation with a zero block-metadata budget: the complete
+  block closure is retained, an unrelated orphan is reclaimed, and no
+  descriptor or table read occurs;
+- cancellation during a block flush: the accumulated records survive, the
+  retry publishes them, and reopen returns every original record;
+- first-record pruning after both a bucket and a size boundary, including
+  unique label/property filters and reopen;
+- oversized node/relationship properties that require property spill fall back
+  to the monolithic layout and checkpoint successfully;
 - a deterministic mutation campaign over the block, table, descriptor page,
   generation manifest and closure objects, including truncation/extension
   refusal for every decoder.

@@ -376,6 +376,10 @@ pub(crate) struct ObjectSweepBudget {
     pub max_bytes: u64,
     /// Reachable non-root bytes whose content is re-hashed during mark.
     pub max_verified_reachable_bytes: u64,
+    /// Bytes of block-generation metadata (block manifest, table and every
+    /// descriptor page) read during mark. When exhausted, every block object
+    /// is retained for this pass. `0` disables block closure expansion.
+    pub max_closure_metadata_bytes: u64,
     /// Automatic passes retain and report an unreachable object that fails
     /// verification and is not preserved by quarantine evidence, and keep
     /// sweeping. Explicit passes fail closed on it, as before.
@@ -452,6 +456,21 @@ pub struct ImmutableObjectStore {
     poisoned: bool,
     synchronized_kinds: BTreeSet<ObjectKind>,
     namespace_synchronized: bool,
+}
+
+#[derive(Debug)]
+struct ReclamationClosureBudget {
+    remaining: u64,
+    retain_all_block_objects: bool,
+}
+
+impl ReclamationClosureBudget {
+    const fn new(remaining: u64) -> Self {
+        Self {
+            remaining,
+            retain_all_block_objects: false,
+        }
+    }
 }
 
 impl ImmutableObjectStore {
@@ -761,6 +780,7 @@ impl ImmutableObjectStore {
         root_index: usize,
         reference: ObjectReference,
         pending: &mut Vec<(usize, ObjectReference)>,
+        closure: &mut ReclamationClosureBudget,
     ) -> Result<bool, ImmutableObjectError> {
         if reference.kind == ObjectKind::SealedRoot {
             let bytes = self.read(reference)?;
@@ -799,27 +819,38 @@ impl ImmutableObjectStore {
                 manifest.checkpoint_block_manifest_encoded_len,
                 manifest.checkpoint_block_manifest_encoded_sha256,
             ) {
-                pending.push((
-                    root_index,
-                    ObjectReference {
-                        kind: ObjectKind::CheckpointBlockManifest,
-                        format_version: version,
-                        byte_length: len,
-                        sha256,
-                    },
-                ));
+                let block_manifest = ObjectReference {
+                    kind: ObjectKind::CheckpointBlockManifest,
+                    format_version: version,
+                    byte_length: len,
+                    sha256,
+                };
+                if closure.remaining == 0 {
+                    closure.retain_all_block_objects = true;
+                } else {
+                    pending.push((root_index, block_manifest));
+                }
             }
             return Ok(true);
         }
         if reference.kind == ObjectKind::CheckpointBlockManifest {
-            let references =
-                crate::checkpoint_block_publication::checkpoint_block_generation_references(
-                    self, reference,
-                )
-                .map_err(|source| ImmutableObjectError::Io {
-                    operation: "expand block generation reclamation closure",
-                    source: io::Error::other(source),
-                })?;
+            let references = match crate::checkpoint_block_publication::checkpoint_block_generation_references_with_budget(
+                self,
+                reference,
+                &mut closure.remaining,
+            ) {
+                Ok(references) => references,
+                Err(crate::checkpoint_block_publication::CheckpointBlockPublicationError::MetadataBudgetExceeded) => {
+                    closure.retain_all_block_objects = true;
+                    return Ok(true);
+                }
+                Err(source) => {
+                    return Err(ImmutableObjectError::Io {
+                        operation: "expand block generation reclamation closure",
+                        source: io::Error::other(source),
+                    });
+                }
+            };
             pending.push((root_index, references.table()));
             for descriptor in references.descriptors() {
                 pending.push((root_index, descriptor.reference()));
@@ -872,7 +903,13 @@ impl ImmutableObjectStore {
                 continue;
             }
             let validation = (|| {
-                if !self.expand_reclamation_closure(root_index, reference, &mut pending)? {
+                let mut closure = ReclamationClosureBudget::new(u64::MAX);
+                if !self.expand_reclamation_closure(
+                    root_index,
+                    reference,
+                    &mut pending,
+                    &mut closure,
+                )? {
                     self.verify(reference)?;
                 }
                 Ok(())
@@ -1042,6 +1079,7 @@ impl ImmutableObjectStore {
         let mut reachable = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut verify_budget = budget.max_verified_reachable_bytes;
+        let mut closure_budget = ReclamationClosureBudget::new(budget.max_closure_metadata_bytes);
         let mut pending: Vec<_> = roots.iter().copied().enumerate().collect();
         while let Some((root_index, reference)) = pending.pop() {
             if !visited.insert(reference) {
@@ -1049,7 +1087,12 @@ impl ImmutableObjectStore {
             }
             reachable.insert((reference.kind, reference.sha256));
             let validation = (|| {
-                if !self.expand_reclamation_closure(root_index, reference, &mut pending)? {
+                if !self.expand_reclamation_closure(
+                    root_index,
+                    reference,
+                    &mut pending,
+                    &mut closure_budget,
+                )? {
                     if reference.byte_length <= verify_budget {
                         verify_budget -= reference.byte_length;
                         self.verify(reference)?;
@@ -1117,7 +1160,16 @@ impl ImmutableObjectStore {
                     }
                     report.store_objects += 1;
                     report.store_bytes = report.store_bytes.saturating_add(metadata.len());
-                    if reachable.contains(&(kind, sha256)) {
+                    if reachable.contains(&(kind, sha256))
+                        || (closure_budget.retain_all_block_objects
+                            && matches!(
+                                kind,
+                                ObjectKind::CheckpointBlock
+                                    | ObjectKind::CheckpointBlockTable
+                                    | ObjectKind::CheckpointBlockManifest
+                                    | ObjectKind::CheckpointBlockDescriptor
+                            ))
+                    {
                         report.retained_objects += 1;
                         continue;
                     }

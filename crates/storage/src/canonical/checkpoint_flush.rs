@@ -97,7 +97,7 @@ pub(super) fn flush(
 /// are exactly the header and record frames the file writer produces, so a
 /// block publication can later reconstruct the same synthetic artifact.
 pub(super) fn flush_to_bytes(
-    source: SegmentAccumulator,
+    source: &SegmentAccumulator,
     work: Option<&CheckpointWorkContext>,
 ) -> Result<(Vec<u8>, CanonicalSegmentDescriptor), CanonicalSegmentError> {
     let mut header = [0u8; segment_header_len()];
