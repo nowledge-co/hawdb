@@ -35,7 +35,24 @@
 //! held snapshot, a retired store) keeps the data but not the charge, and
 //! dropping a released lease later releases nothing a second time. A refused
 //! or discarded handoff releases too, so no path keeps the charge alive.
+//!
+//! What one release can free. Only a candidate's catch-up work context records
+//! here (the automatic owner's catch-up and `catch_up_with_task_context`;
+//! never preparation, which builds the base), and a debug assertion refuses
+//! any reservation outside the `CatchUp` charge stage. So at the release the
+//! live recorded leases are the caught-up tail only: its decoded values, the
+//! map pages copied or grown to hold it, and decode cells the allocation
+//! inventory keeps admitted conservatively after their transient backing was
+//! replaced. None is a round's own buffer or base-building memory: those are
+//! reserved in other stages and stay charged. The release is therefore not
+//! bounded by the delta estimate (`delta_bytes`): with 4 KiB values it was
+//! about 1.9x the estimate, and about 56x for a tail of 4,096 tiny nodes
+//! (19,064,656 B against 339,968 B), the page copies and conservative cells
+//! dominating. That is the charge the tail had before #2124 too; it then
+//! never ended. Open-time WAL recovery replays without a work context, so its
+//! decoded values never enter a decode inventory or this tracker.
 
+use super::attribution::CheckpointChargeSource;
 use hawdb_core::{
     RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeTaskContext,
 };
@@ -129,6 +146,15 @@ impl RuntimeMemoryController for ServedController {
         bytes: u64,
         ceiling: u64,
     ) -> Result<Box<dyn RuntimeMemoryPermit>, RuntimeMemoryError> {
+        // Only catch-up replay may record here: what it reserves becomes the
+        // candidate's resident delta. A round's own buffers or base-building
+        // memory recorded here would lose their charge at adoption while
+        // still in use (#2124).
+        debug_assert_eq!(
+            CheckpointChargeSource::current(),
+            CheckpointChargeSource::CatchUp,
+            "only checkpoint catch-up may reserve through served charges"
+        );
         let permit = self.inner.reserve(bytes, ceiling)?;
         let lease = Arc::new(Mutex::new(Some(permit)));
         self.charges.record(&lease);
@@ -209,6 +235,7 @@ mod tests {
         let charges = CheckpointServedCharges::new();
         let task = charges
             .attribute(RuntimeTaskContext::default().with_memory_controller(controller.clone()));
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
         let kept = task.reserve_working_memory(100).unwrap().unwrap();
         let other = task.reserve_working_memory(50).unwrap().unwrap();
         drop(task.reserve_working_memory(7).unwrap());
@@ -227,5 +254,21 @@ mod tests {
         assert_eq!(charges.release(), 5);
         drop(later);
         assert_eq!(controller.live.load(Ordering::SeqCst), 0);
+    }
+
+    /// Memory reserved outside catch-up (a round's own buffers, the base
+    /// being built) must never be recorded: adoption would un-charge it
+    /// while it is still in use.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "only checkpoint catch-up may reserve through served charges")]
+    fn reservations_outside_catch_up_are_refused() {
+        let controller = BudgetController::new(1 << 20);
+        let charges = CheckpointServedCharges::new();
+        let task = charges
+            .attribute(RuntimeTaskContext::default().with_memory_controller(controller.clone()));
+        let _writer =
+            super::super::CheckpointChargeScope::enter(CheckpointChargeSource::WriterRecords);
+        drop(task.reserve_working_memory(1));
     }
 }

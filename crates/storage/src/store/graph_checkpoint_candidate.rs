@@ -614,11 +614,16 @@ impl GraphStore {
     /// runtime governor, so it must not overshoot it silently. This is the
     /// last point a round can refuse: publication makes the candidate disk
     /// authority, after which a refused adoption fails closed. Here nothing
-    /// has been published, the source WAL still holds the whole tail and the
-    /// candidate stays reusable, so a later round catches up again. Replay
-    /// admission already refuses each tail transaction that would cross the
-    /// limit and the frontend's commits respect it, so this only fires when
-    /// the candidate's limit is lower than what it already holds.
+    /// has been published and the source WAL still holds the whole tail.
+    /// A direct publication caller keeps the candidate and may catch it up
+    /// again; the automatic owner releases the round, records the refusal
+    /// (stall counters, `last_delta_limit_refusal`) and retries from scratch
+    /// after the stall backoff.
+    ///
+    /// Rare by construction: replay admission refuses each tail transaction
+    /// that would cross the limit, and the tail is a subset of the frontend's
+    /// own delta, which its commits keep below the limit. This only fires
+    /// when the candidate's limit is lower than what it already holds.
     fn ensure_caught_up_delta_fits(next: &Self) -> Result<()> {
         if !next.canonical_base_out_of_core {
             return Ok(());
@@ -1171,6 +1176,17 @@ impl CheckpointCandidate {
         crate::background::CheckpointOperationError<HawDBError>,
     > {
         work.classify(|work| self.catch_up_checked(source, work))
+    }
+
+    /// Overrides this unpublished candidate's `max_out_of_core_delta_bytes`,
+    /// so a test can force the publication refusal (#2124).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_max_out_of_core_delta_bytes_for_test(&mut self, limit: Option<u64>) {
+        self.store
+            .as_mut()
+            .expect("an unpublished candidate owns its runtime")
+            .max_out_of_core_delta_bytes = limit;
     }
 
     /// The catch-up leases of this candidate, created on first use. A

@@ -248,12 +248,14 @@ fn direct_publication_releases_the_decoded_tail_charge() {
     tail.finish();
 }
 
-/// A caught-up delta over `max_out_of_core_delta_bytes` refuses publication
-/// with the typed delta refusal, before anything is published. The source
-/// WAL keeps the whole tail and the same candidate catches up again and
-/// publishes once the delta fits.
+/// A caught-up delta over `max_out_of_core_delta_bytes` refuses the direct
+/// publication with the typed delta refusal, before anything is published.
+/// The source WAL keeps the whole tail; this caller keeps its candidate,
+/// catches it up again and publishes once the delta fits. (The automatic
+/// owner instead releases the round and retries from scratch after the
+/// stall backoff: `delta_limit_refusal` in the owner tests.)
 #[test]
-fn over_limit_caught_up_delta_refuses_publication_typed_and_retries() {
+fn over_limit_delta_refuses_direct_publication_typed_then_caught_up_candidate_publishes() {
     let mut tail = caught_up_tail();
     let generation_before = tail.store.checkpoint_source_identity().unwrap();
     tail.candidate
@@ -287,7 +289,7 @@ fn over_limit_caught_up_delta_refuses_publication_typed_and_retries() {
         .unwrap();
     tail.catalog = catalog;
 
-    // Relieved: the next round catches the same candidate up again.
+    // Relieved: the same candidate catches up again and publishes.
     tail.candidate
         .store
         .as_mut()

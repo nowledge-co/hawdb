@@ -291,7 +291,10 @@ limit (plus caches under their own budgets, such as the segment cache).
 `storage_pressure_snapshot().delta_bytes` (with `max_delta_bytes` and
 `delta_defer_bytes`) reports the resident delta against its limit;
 `StorageResidencyReport::estimated_delta_resident_bytes` is the same
-estimate. The governor snapshot never includes it.
+estimate. The governor snapshot never includes it: since #2124 its
+`admitted_memory_bytes` no longer includes a checkpoint's caught-up tail
+once a store serves that data; the tail then shows only in
+`StoragePressureSnapshot.delta_bytes`.
 
 A round captures its source, builds the new base and then catches up the
 commits made meanwhile, replaying them onto its private candidate. While the
@@ -315,6 +318,19 @@ still uses as working memory stays charged: a round's own buffers, a
 candidate that has not been published or adopted, a parked candidate
 (`Pending`), and any lease reserved after the release.
 
+What one release can free: only the catch-up work context records leases,
+and a debug assertion refuses any reservation outside the `CatchUp` charge
+stage, so the live leases at a release are the tail only (decoded values,
+map pages copied or grown to hold them, and decode cells the allocation
+inventory keeps admitted after their transient backing was replaced), never
+a round's buffers or base-building memory. The release is not bounded by the
+delta estimate: with 4 KiB values it was about 1.9x `delta_bytes`, and about
+56x for 4,096 tiny nodes (19,064,656 B against 339,968 B), the page copies
+and conservative cells dominating; that is the charge such a tail held
+before #2124, when it never ended. Open-time WAL recovery replays without a
+work context, so its decoded values were never charged and are not part of
+any release.
+
 Before #2124 the leases stayed with a store-wide inventory that every
 snapshot and every later candidate inherited and that nothing trimmed: a
 checkpoint folded the delta into the base, yet the charge stayed for the
@@ -326,8 +342,17 @@ again (permanent stall, reproduced on the mixed soak at 2 floors + 24 MiB).
 Publication refuses a candidate whose caught-up delta exceeds its
 `max_out_of_core_delta_bytes` with the typed `OutOfCoreDeltaLimitExceeded`
 (`fits_after_checkpoint = false`), before anything is published: the source
-WAL still holds the whole tail and the candidate stays reusable, so a later
-round catches up again once the delta fits. Adoption itself cannot grow the
+WAL still holds the whole tail. A direct `publish_checkpoint_candidate`
+caller keeps its candidate and may catch it up again. The automatic owner
+treats this refusal, at catch-up replay or at publication, like a memory
+denial and not as an operation failure: it releases the round (holding
+nothing while it waits), counts it in
+`AutomaticCheckpointStall::consecutive_delta_limit_refusals` (8 refused
+rounds, memory and delta together, or 60 s since the first set `stalled` and
+`stalled_since`; a published checkpoint clears them), keeps the typed
+refusal in `AutomaticCheckpointReport::last_delta_limit_refusal` and its code
+in `last_operation_error_code`, and retries from scratch after the stall
+backoff (100 ms doubling to 5 s). Adoption itself cannot grow the
 delta (it requires the frontend to be exactly the captured source), and after
 publication a refused adoption would fail closed, so the guard sits at the
 last point a round can still be refused. Replay admission already refuses
