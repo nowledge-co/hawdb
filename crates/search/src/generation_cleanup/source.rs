@@ -49,6 +49,7 @@ impl<'a> VerifiedRetention<'a> {
                         out_of_core: Some(current.active_generation),
                         retained_lexical: current.lexical_generations,
                         retained_out_of_core: current.out_of_core_generations,
+                        retained_mutation_runs: current.mutation_run_generations,
                         // Only the captured, verified closure can name retained
                         // standalone vector generations.
                         rabitq,

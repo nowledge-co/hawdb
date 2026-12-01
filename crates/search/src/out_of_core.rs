@@ -5077,7 +5077,13 @@ fn load_artifact_closure_with_context(
 pub(super) struct PublishedArtifactGenerations {
     pub(super) active_generation: u64,
     pub(super) lexical_generations: BTreeSet<u64>,
+    /// Generations of the content segments the manifest references.
     pub(super) out_of_core_generations: BTreeSet<u64>,
+    /// Generations of the mutation runs the manifest references. Kept apart
+    /// from content: a compaction that rewrites the mutation closure drops a
+    /// run whose generation may still name a live content segment, and that
+    /// run must not be retained by it (#2116).
+    pub(super) mutation_run_generations: BTreeSet<u64>,
     pub(super) rabitq_generations: BTreeSet<u64>,
 }
 
@@ -5424,11 +5430,15 @@ fn artifact_generations(closure: &LoadedArtifactClosure) -> PublishedArtifactGen
             rabitq_generations.insert(artifact.generation);
         }
     }
-    out_of_core_generations.extend(manifest.mutation_runs.iter().map(|run| run.generation));
     PublishedArtifactGenerations {
         active_generation: manifest.generation,
         lexical_generations,
         out_of_core_generations,
+        mutation_run_generations: manifest
+            .mutation_runs
+            .iter()
+            .map(|run| run.generation)
+            .collect(),
         rabitq_generations,
     }
 }
@@ -7836,7 +7846,8 @@ mod tests {
             .unwrap();
         assert_eq!(generations.active_generation, 2);
         assert_eq!(generations.lexical_generations, BTreeSet::from([1]));
-        assert_eq!(generations.out_of_core_generations, BTreeSet::from([1, 2]));
+        assert_eq!(generations.out_of_core_generations, BTreeSet::from([1]));
+        assert_eq!(generations.mutation_run_generations, BTreeSet::from([2]));
 
         let cleanup = index.retry_projection_cleanup(SearchProjectionCleanupOptions::default());
         assert_eq!(cleanup.generation_discovery_failures, 0);
@@ -9382,6 +9393,7 @@ mod tests {
         assert_eq!(generations.active_generation, 2);
         assert_eq!(generations.lexical_generations, BTreeSet::from([1, 2]));
         assert_eq!(generations.out_of_core_generations, BTreeSet::from([1, 2]));
+        assert!(generations.mutation_run_generations.is_empty());
         #[cfg(feature = "vector-search")]
         assert_eq!(generations.rabitq_generations, BTreeSet::from([1, 2]));
         #[cfg(not(feature = "vector-search"))]
