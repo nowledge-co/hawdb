@@ -37,10 +37,10 @@ pub(crate) use checkpoint::{
     CheckpointWorkUnit,
 };
 pub(crate) use checkpoint::{decode_vector, validate_vector};
+pub(crate) use checkpoint::{reserve_checkpoint_vector, CheckpointSharedValues, CheckpointValues};
 pub(crate) use checkpoint::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
-pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
 #[doc(hidden)]
 pub use explicit::{
     admit_explicit_maintenance, checkpoint_memory_refusal, classify_explicit_checkpoint,

@@ -22,7 +22,7 @@
 //! generations without a spill closure.
 
 use super::*;
-use crate::background::CheckpointAllocationOwner;
+use crate::background::{reserve_checkpoint_vector, CheckpointAllocationOwner};
 use crate::checkpoint_block::{self, CheckpointBlockKind, CheckpointBlockSpec};
 use crate::checkpoint_block_plan::{
     CheckpointBlockPlanConfig, DEFAULT_CHECKPOINT_BLOCK_BUCKET_KEYS,
@@ -36,6 +36,7 @@ use crate::property_spill::{
     PersistentPropertySpillDescriptorTree, PropertySpillConfig, PropertySpillManifest,
     PropertySpillWriter,
 };
+use hawdb_core::RuntimeMemoryPermit;
 
 /// Inputs for one canonical block generation.
 pub(crate) struct BlockPreparationOptions {
@@ -47,6 +48,16 @@ pub(crate) struct BlockPreparationOptions {
     pub(crate) spill_path: PathBuf,
     pub(crate) spill_tree: PersistentPropertySpillDescriptorTree,
     pub(crate) work: CheckpointWorkContext,
+}
+
+#[derive(Default)]
+struct BlockMemory {
+    records: Option<Box<dyn RuntimeMemoryPermit>>,
+    keys: [Option<Box<dyn RuntimeMemoryPermit>>; 4],
+    descriptors: Option<Box<dyn RuntimeMemoryPermit>>,
+    entries: Option<Box<dyn RuntimeMemoryPermit>>,
+    blooms: CheckpointAllocationOwner,
+    pending_bloom_bytes: usize,
 }
 
 /// One canonical block generation prepared from ordered records.
@@ -75,6 +86,8 @@ pub(crate) struct BlockPreparation {
     spill_writer: PropertySpillWriter,
     spill_path: PathBuf,
     finished: bool,
+    // All associated buffers are declared above and drop before these leases.
+    memory: BlockMemory,
 }
 
 impl BlockPreparation {
@@ -96,7 +109,13 @@ impl BlockPreparation {
         let config = CanonicalSegmentConfig {
             target_segment_bytes: NonZeroU64::new(target)
                 .expect("checkpoint block target size is non-zero"),
-            max_record_bytes: config.max_record_bytes,
+            max_record_bytes: NonZeroU64::new(
+                config
+                    .max_record_bytes
+                    .get()
+                    .min(crate::checkpoint_block_payload::MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES),
+            )
+            .expect("block payload ceiling is nonzero"),
         };
         let store = ImmutableObjectStore::open(object_root)?;
         let spill_writer = PropertySpillWriter::create_checkpoint(
@@ -139,6 +158,7 @@ impl BlockPreparation {
             spill_writer,
             spill_path,
             finished: false,
+            memory: BlockMemory::default(),
         })
     }
 
@@ -148,12 +168,60 @@ impl BlockPreparation {
         work: &CheckpointWorkContext,
     ) -> Result<(), CanonicalSegmentError> {
         self.bind_attempt(work)?;
-        let unit = work.start_unit()?;
-        let payload = encode_node_with_property_spills(node, None, None)?;
-        unit.finish();
+        let payload = super::block_encode::node(node, self.config.max_record_bytes.get(), work)?;
         self.select_destination(node.id.0, payload.len())?;
-        self.accumulator.add_node_properties(node, Some(work))?;
+        self.reserve_record(payload.len(), false, work)?;
+        let key_count = node
+            .labels
+            .len()
+            .checked_mul(node.properties.len())
+            .ok_or_else(|| {
+                CanonicalSegmentError::Corrupt("node Bloom key count overflows usize".into())
+            })?;
+        let required = self
+            .accumulator
+            .node_property_keys
+            .len()
+            .saturating_add(key_count);
+        reserve_checkpoint_vector(
+            &mut self.accumulator.node_property_keys,
+            required,
+            &mut self.memory.keys[2],
+            work,
+        )?;
+        let required = self
+            .accumulator
+            .node_label_keys
+            .len()
+            .saturating_add(node.labels.len());
+        reserve_checkpoint_vector(
+            &mut self.accumulator.node_label_keys,
+            required,
+            &mut self.memory.keys[3],
+            work,
+        )?;
+        // Compute every fallible hash before mutating either the sorted label
+        // synopsis or the accepted record. A stop must not remove prior labels
+        // or append duplicate keys on retry.
+        let mut keys = crate::background::CheckpointValues::new(key_count, work)?;
+        for label in &node.labels {
+            for (property, value) in &node.properties {
+                let key = super::checkpoint_bloom::key(*label, property, value, Some(work))?;
+                keys.push(key, work)?;
+            }
+        }
+        let unit = work.start_unit()?;
         self.accumulator.push(node.id.0, &payload, None)?;
+        for label in &node.labels {
+            let key = u64::from(label.0);
+            if let Err(index) = self.accumulator.node_label_keys.binary_search(&key) {
+                self.accumulator.node_label_keys.insert(index, key);
+            }
+        }
+        self.accumulator
+            .node_property_keys
+            .extend_from_slice(keys.as_slice());
+        unit.finish();
         Ok(())
     }
 
@@ -163,13 +231,16 @@ impl BlockPreparation {
         work: &CheckpointWorkContext,
     ) -> Result<(), CanonicalSegmentError> {
         self.bind_attempt(work)?;
-        let unit = work.start_unit()?;
-        let payload = encode_relationship_with_property_spills(relationship, None, None)?;
-        unit.finish();
+        let payload = super::block_encode::relationship(
+            relationship,
+            self.config.max_record_bytes.get(),
+            work,
+        )?;
         self.append_record(
             relationship.id.0,
             &payload,
             Some((relationship.source.0, relationship.target.0)),
+            work,
         )?;
         Ok(())
     }
@@ -189,6 +260,9 @@ impl BlockPreparation {
         self.bucket_end = self.bucket_keys.saturating_sub(1);
         self.accumulator =
             SegmentAccumulator::new(self.kind, self.generation, self.segment_id, self.config);
+        self.memory.records = None;
+        self.memory.keys = Default::default();
+        self.memory.pending_bloom_bytes = 0;
         Ok(())
     }
 
@@ -212,6 +286,38 @@ impl BlockPreparation {
             ));
         }
         self.flush(work)?;
+        // Publication codecs retain table encodings and descriptor-page build
+        // scratch. Eight entry-sized and eight wire-sized copies per entry
+        // bound those temporaries; the largest data-block read and two
+        // descriptor-value scratch buffers are separate simultaneous terms.
+        let per_entry = 8
+            * (std::mem::size_of::<CheckpointBlockEntry>()
+                + crate::checkpoint_block_table::BLOCK_TABLE_ENTRY_BYTES);
+        let block_read = self
+            .entries
+            .entries()
+            .iter()
+            .map(|entry| entry.block.byte_length)
+            .max()
+            .unwrap_or(0);
+        let publication_bytes = self
+            .entries
+            .len()
+            .checked_mul(per_entry)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    2 * crate::graph_descriptor_page::DEFAULT_GRAPH_DESCRIPTOR_VALUE_BYTES,
+                )
+            })
+            .and_then(|bytes| bytes.checked_add(usize::try_from(block_read).ok()?))
+            .and_then(|bytes| bytes.checked_add(64 * 1024))
+            .ok_or_else(|| {
+                CanonicalSegmentError::Corrupt(
+                    "block publication memory bound overflows usize".into(),
+                )
+            })?;
+        let _publication_memory = work.reserve_memory(publication_bytes)?;
+
         let mut tree = create_canonical_descriptor_tree(
             &self.descriptor_path,
             self.generation,
@@ -254,6 +360,12 @@ impl BlockPreparation {
             self.source_commit_epoch,
             std::mem::take(&mut self.entries),
         )?;
+        // Later checkpoint stages share the same working-memory floor.
+        // Release the canonical metadata buffers before returning their leases.
+        self.descriptors = Vec::new();
+        self.memory.descriptors = None;
+        self.memory.entries = None;
+        self.memory.blooms = CheckpointAllocationOwner::default();
         self.finished = true;
         Ok((
             CheckpointCanonicalManifest {
@@ -280,9 +392,58 @@ impl BlockPreparation {
         id: u64,
         payload: &[u8],
         endpoints: Option<(u64, u64)>,
+        work: &CheckpointWorkContext,
     ) -> Result<(), CanonicalSegmentError> {
         self.select_destination(id, payload.len())?;
+        self.reserve_record(payload.len(), endpoints.is_some(), work)?;
+        let unit = work.start_unit()?;
         self.accumulator.push(id, payload, endpoints)?;
+        unit.finish();
+        Ok(())
+    }
+
+    fn reserve_record(
+        &mut self,
+        payload_len: usize,
+        endpoints: bool,
+        work: &CheckpointWorkContext,
+    ) -> Result<(), CanonicalSegmentError> {
+        let required = self
+            .accumulator
+            .records
+            .len()
+            .saturating_add(12)
+            .saturating_add(payload_len);
+        reserve_checkpoint_vector(
+            &mut self.accumulator.records,
+            required,
+            &mut self.memory.records,
+            work,
+        )?;
+        if endpoints {
+            let required = self
+                .accumulator
+                .source_endpoint_keys
+                .len()
+                .saturating_add(1);
+            reserve_checkpoint_vector(
+                &mut self.accumulator.source_endpoint_keys,
+                required,
+                &mut self.memory.keys[0],
+                work,
+            )?;
+            let required = self
+                .accumulator
+                .target_endpoint_keys
+                .len()
+                .saturating_add(1);
+            reserve_checkpoint_vector(
+                &mut self.accumulator.target_endpoint_keys,
+                required,
+                &mut self.memory.keys[1],
+                work,
+            )?;
+        }
         Ok(())
     }
 
@@ -318,6 +479,44 @@ impl BlockPreparation {
         if self.accumulator.is_empty() {
             return Ok(());
         }
+        let keys = [
+            &self.accumulator.source_endpoint_keys,
+            &self.accumulator.target_endpoint_keys,
+            &self.accumulator.node_property_keys,
+            &self.accumulator.node_label_keys,
+        ];
+        let bloom_bytes = keys
+            .iter()
+            .map(|keys| {
+                CanonicalEndpointBloom::word_count_for_keys(keys.len()) * std::mem::size_of::<u64>()
+            })
+            .sum::<usize>();
+        if bloom_bytes > self.memory.pending_bloom_bytes {
+            self.memory
+                .blooms
+                .reserve(bloom_bytes - self.memory.pending_bloom_bytes, work)?;
+            self.memory.pending_bloom_bytes = bloom_bytes;
+        }
+        let required = self.descriptors.len().saturating_add(1);
+        reserve_checkpoint_vector(
+            &mut self.descriptors,
+            required,
+            &mut self.memory.descriptors,
+            work,
+        )?;
+        self.entries
+            .reserve_next_with_work(&mut self.memory.entries, work)?;
+        // Segment framing and block framing coexist with the admitted input.
+        let scratch = self
+            .accumulator
+            .records
+            .len()
+            .saturating_add(segment_header_len())
+            .saturating_mul(2)
+            .saturating_add(crate::checkpoint_block::BLOCK_HEADER_BYTES)
+            .saturating_add(crate::checkpoint_block::BLOCK_DIGEST_BYTES)
+            .saturating_add(64 * 1024);
+        let _scratch_memory = work.reserve_memory(scratch)?;
         // Keep the accumulated records until the complete segment, including
         // its Bloom construction, succeeds. A work denial then resumes from
         // the same records instead of accepting the overlay cursor and
@@ -383,6 +582,9 @@ impl BlockPreparation {
         self.segment_id = self.segment_id.saturating_add(1);
         self.accumulator =
             SegmentAccumulator::new(self.kind, self.generation, self.segment_id, self.config);
+        self.memory.records = None;
+        self.memory.keys = Default::default();
+        self.memory.pending_bloom_bytes = 0;
         Ok(())
     }
 }

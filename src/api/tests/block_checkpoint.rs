@@ -276,3 +276,45 @@ fn block_checkpoint_candidate_publishes_a_valid_sealed_root() {
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn block_mode_falls_back_for_large_relationships_with_only_small_nodes() {
+    let path = super::unique_test_dir("block_checkpoint_relationship_spill");
+    let mut database = Database::open_with_config(&path, block_config()).unwrap();
+    database
+        .query("CREATE (:Small)-[:BIG {first: 'x'}]->(:Small)")
+        .unwrap();
+    let params = std::collections::BTreeMap::from([(
+        "body".to_string(),
+        Value::String("z".repeat(9 * 1024 * 1024)),
+    )]);
+    // Each acknowledged write fits the WAL record limit; their combined
+    // relationship record requires the monolithic property-spill path.
+    database
+        .query_with_params("MATCH ()-[r:BIG]->() SET r.first = $body", &params)
+        .unwrap();
+    database
+        .query_with_params("MATCH ()-[r:BIG]->() SET r.second = $body", &params)
+        .unwrap();
+    database.checkpoint().unwrap();
+    drop(database);
+    for round in 0..2 {
+        let mut reopened = Database::open_with_config(&path, block_config()).unwrap();
+        let rows = reopened
+            .query("MATCH ()-[r:BIG]->() RETURN size(r.first) AS first, size(r.second) AS second")
+            .unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(
+            rows.rows[0]
+                .values()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+            vec![(9 * 1024 * 1024).to_string(); 2]
+        );
+        if round == 0 {
+            reopened.query("CREATE (:Small)").unwrap();
+            reopened.checkpoint().unwrap();
+        }
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}

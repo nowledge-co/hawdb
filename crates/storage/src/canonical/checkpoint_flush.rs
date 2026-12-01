@@ -335,11 +335,7 @@ fn bloom(
         return Ok(CanonicalEndpointBloom::from_keys(keys));
     };
     let unit = work.start_unit()?;
-    let word_count = keys
-        .len()
-        .saturating_mul(BLOOM_BITS_PER_ITEM)
-        .div_ceil(u64::BITS as usize)
-        .clamp(BLOOM_MIN_WORDS, BLOOM_MAX_WORDS);
+    let word_count = CanonicalEndpointBloom::word_count_for_keys(keys.len());
     let mut bloom = CanonicalEndpointBloom {
         words: vec![0; word_count].into_boxed_slice(),
         hash_count: BLOOM_HASHES,

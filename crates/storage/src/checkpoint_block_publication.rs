@@ -163,6 +163,23 @@ impl CheckpointBlockEntries {
         self.limit.saturating_sub(self.entries.len())
     }
 
+    pub(crate) fn reserve_next_with_work(
+        &mut self,
+        memory: &mut Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<(), crate::background::CheckpointWorkError> {
+        if self.entries.len() < self.limit {
+            let required = self.entries.len().saturating_add(1);
+            crate::background::reserve_checkpoint_vector(
+                &mut self.entries,
+                required,
+                memory,
+                work,
+            )?;
+        }
+        Ok(())
+    }
+
     fn ensure_capacity(&self) -> Result<(), CheckpointBlockPublicationError> {
         if self.entries.len() >= self.limit {
             return Err(CheckpointBlockPublicationError::EntryLimitExceeded { max: self.limit });

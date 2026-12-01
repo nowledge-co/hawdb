@@ -34,7 +34,7 @@ pub(crate) use buffer::CheckpointBytes;
 pub use buffer::CheckpointSharedBytes;
 
 mod values;
-pub(crate) use values::{CheckpointSharedValues, CheckpointValues};
+pub(crate) use values::{reserve_checkpoint_vector, CheckpointSharedValues, CheckpointValues};
 
 mod allocation;
 mod attribution;

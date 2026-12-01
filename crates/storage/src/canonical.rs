@@ -25,6 +25,7 @@ mod checkpoint_decode;
 mod checkpoint_descriptor_memory_tests;
 mod record_decode;
 
+mod block_encode;
 mod block_reader;
 mod block_writer;
 #[cfg(test)]
@@ -234,10 +235,7 @@ impl CanonicalEndpointBloom {
         if keys.is_empty() {
             return Self::default();
         }
-        let requested_bits = keys.len().saturating_mul(BLOOM_BITS_PER_ITEM);
-        let word_count = requested_bits
-            .div_ceil(u64::BITS as usize)
-            .clamp(BLOOM_MIN_WORDS, BLOOM_MAX_WORDS);
+        let word_count = Self::word_count_for_keys(keys.len());
         let mut bloom = Self {
             words: vec![0; word_count].into_boxed_slice(),
             hash_count: BLOOM_HASHES,
@@ -246,6 +244,13 @@ impl CanonicalEndpointBloom {
             bloom.insert(*key);
         }
         bloom
+    }
+
+    fn word_count_for_keys(count: usize) -> usize {
+        count
+            .saturating_mul(BLOOM_BITS_PER_ITEM)
+            .div_ceil(u64::BITS as usize)
+            .clamp(BLOOM_MIN_WORDS, BLOOM_MAX_WORDS)
     }
 
     fn insert(&mut self, id: u64) {
@@ -1546,24 +1551,25 @@ impl SegmentAccumulator {
                 max_bytes: self.config.max_record_bytes.get(),
             });
         }
-        self.records.extend_from_slice(&record_id.to_le_bytes());
-        self.records
-            .extend_from_slice(&u32_len(payload.len(), "canonical record")?.to_le_bytes());
-        self.records.extend_from_slice(payload);
-        self.min_record_id.get_or_insert(record_id);
+        let payload_len = u32_len(payload.len(), "canonical record")?;
+        let next_count = self.record_count.checked_add(1).ok_or_else(|| {
+            CanonicalSegmentError::Corrupt("canonical segment record count overflow".to_string())
+        })?;
         if record_id < self.max_record_id && self.record_count > 0 {
             return Err(CanonicalSegmentError::Corrupt(
                 "canonical records must be ordered by id".to_string(),
             ));
         }
+        self.records.extend_from_slice(&record_id.to_le_bytes());
+        self.records.extend_from_slice(&payload_len.to_le_bytes());
+        self.records.extend_from_slice(payload);
+        self.min_record_id.get_or_insert(record_id);
         self.max_record_id = record_id;
         if let Some((source, target)) = endpoints {
             self.source_endpoint_keys.push(source);
             self.target_endpoint_keys.push(target);
         }
-        self.record_count = self.record_count.checked_add(1).ok_or_else(|| {
-            CanonicalSegmentError::Corrupt("canonical segment record count overflow".to_string())
-        })?;
+        self.record_count = next_count;
         Ok(())
     }
 

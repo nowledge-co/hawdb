@@ -18,6 +18,12 @@ generations.
 Coverage:
 
 - differential point/scan reads against the monolithic canonical reader;
+- inline node/relationship codec agreement for nested typed values;
+- memory refusal before inline encoding, flush and generation publication,
+  preserving accepted records/table entries for retry and exact reopen reads;
+  the block writer's retained metadata and publication scratch are admitted
+  separately from the default working-memory floor (see
+  `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`);
 - a Mem-shaped fixture (100,000 nodes, 1,300-byte bodies): a 1,000-node
   update publishes one new block (76,200 bytes) against 98 full-generation
   blocks / 133,710,976 bytes;
@@ -50,7 +56,9 @@ Coverage:
 - metadata-budget refusal after the table and inside descriptor pages remains
   a budget outcome rather than a damaged-root error;
 - oversized node/relationship properties that require property spill fall back
-  to the monolithic layout and checkpoint successfully;
+  to the monolithic layout and checkpoint successfully, including a
+  relationship-only oversized fixture with small nodes so the node preflight
+  cannot select fallback before the relationship sizing pass is exercised;
 - a deterministic mutation campaign over the block, table, descriptor page,
   generation manifest and closure objects, including truncation/extension
   refusal for every decoder.

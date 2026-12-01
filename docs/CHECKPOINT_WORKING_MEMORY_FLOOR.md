@@ -1,8 +1,8 @@
 # Checkpoint working-memory floor (#2081)
 
-One checkpoint charges a fixed amount of working memory to the runtime
-governor, independent of store size, plus charges that grow with the
-relational rows changed since the last checkpoint. The fixed part is
+The default monolithic checkpoint charges a fixed amount of working memory to
+the runtime governor, independent of store size, plus charges that grow with
+the relational rows changed since the last checkpoint. The fixed part is
 `hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`; the automatic checkpoint owner
 admits it up front for every round.
 
@@ -78,6 +78,32 @@ diagnostic text. HawDB has no logging facade; hosts read the report.
 
 Also outside the floor: a spilled value larger than the spill block, and node
 bloom keys of nodes averaging under 18 encoded bytes per (label, property).
+
+### Opt-in canonical block layout
+
+`CheckpointBlockMode::Block` keeps the same up-front floor; that floor is not
+an upper bound or a sufficient capacity guarantee for this opt-in layout.
+Its inline record encoder admits the exact payload before encoding. Retained
+record/key arrays admit both old and replacement capacity before growth;
+their leases survive preparation pauses and are released after a successful
+block flush. Flush scratch covers the simultaneous segment and block
+encodings plus the object-store hash buffer. Bloom words, descriptors and
+block-table entries retain their leases until generation publication.
+
+Unlike the default writer's paged descriptor pipeline, the block writer
+retains generation metadata proportional to the number of blocks. Before
+publication it also admits a conservative temporary bound: eight times the
+sum of in-memory and wire entry sizes per block, two descriptor-value scratch
+buffers, the largest block authentication read, and 64 KiB for hashing.
+These reservations draw on the unused floor first, then request additional
+governor memory. A refusal occurs before the corresponding allocation or
+publication consumes the entry list; the automatic owner releases the round
+as described below. Large inline records and a large block count may therefore
+require capacity above the default floor. Records exceeding the inline codec
+limit select the monolithic property-spill path during sizing preflight.
+
+The measurements below describe the default monolithic layout, not block-mode
+memory qualification.
 
 ## Charges by source (measured)
 

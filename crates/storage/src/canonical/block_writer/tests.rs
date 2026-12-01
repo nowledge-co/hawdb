@@ -514,3 +514,142 @@ fn block_publication_failure_retries_the_same_segment() {
     }
     cleanup(&root);
 }
+
+#[test]
+fn block_writer_refuses_payload_allocation_when_governor_denies_new_memory() {
+    use hawdb_core::{
+        RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeTaskContext,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[derive(Debug, Default)]
+    struct Gate {
+        deny: AtomicBool,
+        refused: AtomicUsize,
+    }
+    #[derive(Debug)]
+    struct Permit(u64);
+    impl RuntimeMemoryPermit for Permit {
+        fn bytes(&self) -> u64 {
+            self.0
+        }
+    }
+    impl RuntimeMemoryController for Gate {
+        fn reserve(
+            &self,
+            bytes: u64,
+            _ceiling: u64,
+        ) -> Result<Box<dyn RuntimeMemoryPermit>, RuntimeMemoryError> {
+            if self.deny.load(Ordering::SeqCst) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: bytes,
+                    available_bytes: 0,
+                    retryable: true,
+                });
+            }
+            Ok(Box::new(Permit(bytes)))
+        }
+    }
+    let root = test_root("denied-record-memory");
+    let gate = Arc::new(Gate::default());
+    let work = CheckpointWorkContext::new(
+        RuntimeTaskContext::default().with_memory_controller(gate.clone()),
+    );
+    let mut writer = BlockPreparation::new(BlockPreparationOptions {
+        object_root: root.join("objects"),
+        descriptor_path: root.join("canonical.hawdb"),
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: CanonicalSegmentConfig::default(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: work.clone(),
+    })
+    .unwrap();
+    let node = NodeRecord {
+        id: NodeId(0),
+        labels: BTreeSet::from([LabelId(3)]),
+        properties: BTreeMap::from([("body".into(), Value::String("x".repeat(1024 * 1024)))]),
+    };
+    gate.deny.store(true, Ordering::SeqCst);
+    let result = writer.append_node(&node, &work);
+    assert!(matches!(
+        result,
+        Err(CanonicalSegmentError::Work(CheckpointWorkError::Memory(_)))
+    ));
+    assert_eq!(gate.refused.load(Ordering::SeqCst), 1);
+    assert!(writer.accumulator.is_empty());
+    gate.deny.store(false, Ordering::SeqCst);
+    let retry = CheckpointWorkContext::new(
+        RuntimeTaskContext::default().with_memory_controller(gate.clone()),
+    );
+    writer.append_node(&node, &retry).unwrap();
+    assert_eq!(writer.accumulator.record_count, 1);
+    gate.deny.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer.finish_nodes(&retry),
+        Err(CanonicalSegmentError::Work(CheckpointWorkError::Memory(_)))
+    ));
+    assert_eq!(writer.accumulator.record_count, 1);
+    gate.deny.store(false, Ordering::SeqCst);
+    writer.finish_nodes(&retry).unwrap();
+    let relationship = RelRecord {
+        id: RelId(1),
+        source: node.id,
+        target: node.id,
+        rel_type: RelTypeId(5),
+        properties: BTreeMap::from([("body".into(), Value::String("y".repeat(1024 * 1024)))]),
+    };
+    gate.deny.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer.append_relationship(&relationship, &retry),
+        Err(CanonicalSegmentError::Work(CheckpointWorkError::Memory(_)))
+    ));
+    assert!(writer.accumulator.is_empty());
+    gate.deny.store(false, Ordering::SeqCst);
+    writer.append_relationship(&relationship, &retry).unwrap();
+    writer.flush(&retry).unwrap();
+    gate.deny.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer.finish(&retry),
+        Err(CanonicalSegmentError::Work(CheckpointWorkError::Memory(_)))
+    ));
+    assert_eq!(
+        writer.entries.len(),
+        2,
+        "publication refusal must not consume the table entries"
+    );
+    gate.deny.store(false, Ordering::SeqCst);
+    let (manifest, _, generation) = writer.finish(&retry).unwrap();
+    assert_eq!(manifest.manifest.node_count, 1);
+    assert_eq!(manifest.manifest.relationship_count, 1);
+    let store = ImmutableObjectStore::open(root.join("objects")).unwrap();
+    let references = checkpoint_block_publication::checkpoint_block_generation_references(
+        &store,
+        generation.manifest(),
+    )
+    .unwrap();
+    let reader = CanonicalSegmentReader::open_blocks(
+        root.join("canonical.hawdb"),
+        manifest.manifest,
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(4 * 1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(4 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reader.get_node(node.id).unwrap(), Some(node));
+    assert_eq!(
+        reader.get_relationship(relationship.id).unwrap(),
+        Some(relationship)
+    );
+    drop(writer);
+    cleanup(&root);
+}
