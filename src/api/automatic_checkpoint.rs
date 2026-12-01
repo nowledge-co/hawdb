@@ -3574,6 +3574,7 @@ mod tests {
     mod retirement_io;
     mod schema_checkpoint_settle;
     mod tail_release;
+    mod tail_residency;
     mod working_memory_floor;
 
     use super::*;
