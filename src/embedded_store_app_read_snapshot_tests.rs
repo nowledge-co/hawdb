@@ -1428,9 +1428,15 @@ fn user_read_transaction_context_stops_before_the_callback_and_releases_admissio
         .clone();
     let cancellation = RuntimeCancellationToken::new();
     assert!(cancellation.cancel());
-    for context in [
-        RuntimeTaskContext::without_deadline(cancellation),
-        RuntimeTaskContext::with_timeout(std::time::Duration::ZERO),
+    for (context, expected) in [
+        (
+            RuntimeTaskContext::without_deadline(cancellation),
+            crate::RuntimeCancellationReason::Cancelled,
+        ),
+        (
+            RuntimeTaskContext::with_timeout(std::time::Duration::ZERO),
+            crate::RuntimeCancellationReason::DeadlineExceeded,
+        ),
     ] {
         let mut called = false;
         let result = handle.with_read_transaction_context(4096, &context, |_| {
@@ -1438,8 +1444,7 @@ fn user_read_transaction_context_stops_before_the_callback_and_releases_admissio
             Ok(())
         });
         assert!(
-            result.is_err(),
-            "stopped admission must reject the operation"
+            matches!(result, Err(crate::HawDBError::RuntimeTaskStopped(reason)) if reason == expected)
         );
         assert!(!called, "stopped admission entered the host callback");
         let resources = governor.snapshot();
@@ -1468,8 +1473,12 @@ fn user_read_transaction_context_is_inherited_by_later_page_queries() {
         assert_eq!(read.query(query)?.rows.len(), 1);
         assert!(cancellation.cancel());
         // The caller need not remember to attach the context to each page.
-        read.query(query)?;
-        Ok(())
+        let error = read.query(query).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled)
+        ));
+        Err::<(), _>(error)
     });
     assert!(result.is_err(), "a cancelled continuation must not succeed");
     let after = governor.snapshot();
@@ -1545,14 +1554,15 @@ fn user_read_transaction_context_cannot_publish_a_stopped_host_result() {
     });
     assert!(result.is_err());
     // A terminal caller error remains the cause even if cancellation also lands.
-    let result: crate::Result<()> =
-        handle.with_read_transaction_context(4096, &RuntimeTaskContext::default(), |_| {
-            Err(crate::HawDBError::Execution("host decode failed".into()))
-        });
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("host decode failed"));
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let result: crate::Result<()> = handle.with_read_transaction_context(4096, &context, |_| {
+        assert!(cancellation.cancel());
+        Err(crate::HawDBError::Execution("host decode failed".into()))
+    });
+    assert!(
+        matches!(result, Err(crate::HawDBError::Execution(message)) if message == "host decode failed")
+    );
 }
 
 fn read_canonical_pair(
