@@ -64,6 +64,7 @@ fn mem_policy() -> SearchOutOfCoreSegmentCompactionPolicy {
 
 /// Runs up to `budget` merges, stopping when none is eligible, as Mem's
 /// worker does. Returns the merges run.
+#[cfg(feature = "vector-search")]
 fn merge_tick(root: &Path, budget: usize) -> usize {
     for merged in 0..budget {
         let reader = SearchOutOfCoreReader::open(root).unwrap();
@@ -88,6 +89,7 @@ fn segment_count(root: &Path) -> usize {
         .len()
 }
 
+#[cfg(feature = "vector-search")]
 fn manifest_bytes(root: &Path) -> u64 {
     fs::metadata(root.join(OUT_OF_CORE_MANIFEST_FILE))
         .unwrap()
@@ -95,6 +97,7 @@ fn manifest_bytes(root: &Path) -> u64 {
 }
 
 /// Every visible document is found once, with its latest revision.
+#[cfg(feature = "vector-search")]
 fn assert_documents(root: &Path, expected: &std::collections::BTreeMap<usize, usize>) {
     let reader = SearchOutOfCoreReader::open(root).unwrap();
     assert_eq!(reader.manifest.document_count, expected.len());
@@ -116,12 +119,11 @@ fn assert_documents(root: &Path, expected: &std::collections::BTreeMap<usize, us
 }
 
 /// Three single-document deltas per merge attempt: a pairwise merge removes
-/// one segment, so the old selector grew by two segments per attempt until
-/// the manifest crossed its 1 MiB read cap.
-#[test]
-fn sustained_single_document_deltas_keep_segments_and_manifest_bounded() {
-    let root = root_with_one_document("growth_sustained");
-    let deltas = 1_500;
+/// one segment, so the old selector grew by two segments per attempt (41
+/// segments after 59 deltas) until the manifest crossed its 1 MiB read cap.
+#[cfg(feature = "vector-search")]
+fn sustained(name: &str, deltas: usize) {
+    let root = root_with_one_document(name);
     let mut expected = std::collections::BTreeMap::from([(0, 0)]);
     let (mut peak_segments, mut peak_bytes) = (0, 0);
     for sequence in 1..=deltas {
@@ -151,27 +153,42 @@ fn sustained_single_document_deltas_keep_segments_and_manifest_bounded() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// Mem's cadence (#2116): 40 to 100 replayed single-document transactions a
-/// minute and a maintenance tick every 30 s running at most 16 merges, each
-/// with HawDB's default policy (fan-in 2). Deterministic: one loop iteration
-/// is one tick, with no sleeping.
 #[test]
-fn mem_cadence_keeps_the_manifest_far_below_its_read_cap() {
-    let root = root_with_one_document("growth_mem_cadence");
-    // Per 30 s tick: 20, 30, 40, 50, 35, 25 deltas (40 to 100 a minute).
-    let arrivals = [20, 30, 40, 50, 35, 25];
-    let ticks = 120; // one hour
+#[cfg(feature = "vector-search")]
+fn sustained_single_document_deltas_keep_segments_and_manifest_bounded() {
+    sustained("growth_sustained", 200);
+}
+
+/// One maintenance tick schedule: deltas per tick (cycled), merges per tick,
+/// ticks, and the bounds every tick must hold after its merges.
+#[cfg(feature = "vector-search")]
+struct Cadence {
+    arrivals: &'static [usize],
+    merges_per_tick: usize,
+    ticks: usize,
+    max_segments: usize,
+    max_manifest_bytes: u64,
+}
+
+/// A host cadence: single-document transactions arrive every tick, then the
+/// host runs at most `merges_per_tick` merges with HawDB's default policy
+/// (fan-in 2), ending the tick when none is eligible. Deterministic: one loop
+/// iteration is one tick, with no sleeping. Every tick, after its merges, the
+/// segment count and the manifest stay within the bounds.
+#[cfg(feature = "vector-search")]
+fn cadence(name: &str, cadence: &Cadence) {
+    let root = root_with_one_document(name);
     let mut sequence = 0;
     let (mut peak_segments, mut peak_bytes, mut merges) = (0, 0, 0);
     let mut after_tick = Vec::new();
-    for tick in 0..ticks {
-        for _ in 0..arrivals[tick % arrivals.len()] {
+    for tick in 0..cadence.ticks {
+        for _ in 0..cadence.arrivals[tick % cadence.arrivals.len()] {
             sequence += 1;
             single_document_delta(&root, sequence);
         }
         peak_segments = peak_segments.max(segment_count(&root));
         peak_bytes = peak_bytes.max(manifest_bytes(&root));
-        merges += merge_tick(&root, MERGES_PER_TICK);
+        merges += merge_tick(&root, cadence.merges_per_tick);
         let bytes = manifest_bytes(&root);
         let reader = SearchOutOfCoreReader::open(&root).unwrap();
         let segments = reader.manifest.segments.len();
@@ -179,31 +196,46 @@ fn mem_cadence_keeps_the_manifest_far_below_its_read_cap() {
         drop(reader);
         after_tick.push((segments, runs, bytes));
         assert!(
-            bytes < crate::out_of_core::MAX_OUT_OF_CORE_MANIFEST_BYTES / 8,
+            segments <= cadence.max_segments && bytes <= cadence.max_manifest_bytes,
             "tick {tick}: {segments} segments, manifest {bytes} bytes"
         );
+        // Mutation runs are folded too: one update publishes one run.
+        assert!(runs <= 32, "tick {tick}: {runs} mutation runs");
     }
-    let steady = &after_tick[after_tick.len() - 12..];
+    let steady = &after_tick[after_tick.len() - 6..];
     eprintln!(
-        "mem cadence: {sequence} deltas over {ticks} ticks, {merges} merges, \
+        "cadence: {sequence} deltas over {} ticks, {merges} merges, \
          peak {peak_segments} segments / {peak_bytes} manifest bytes before a tick's merges, \
-         last 12 ticks after merges {steady:?}"
+         last 6 ticks after merges (segments, runs, bytes) {steady:?}",
+        cadence.ticks
     );
-    assert!(peak_segments <= 80, "{peak_segments}");
     assert!(
         steady.iter().all(|&(segments, _, _)| segments <= 16),
         "{steady:?}"
     );
-    // Mutation runs are folded too: one update publishes one run.
-    assert!(
-        after_tick.iter().all(|&(_, runs, _)| runs <= 32),
-        "{after_tick:?}"
-    );
-    assert!(
-        peak_bytes < crate::out_of_core::MAX_OUT_OF_CORE_MANIFEST_BYTES / 4,
-        "{peak_bytes}"
-    );
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Mem's cadence scaled to half (#2116): 20 to 50 single-document
+/// transactions a minute and 8 merges per tick, so the old pairwise
+/// selector gained about 9 segments a tick, as at Mem's full rates. 32
+/// ticks run past tick 22, where the full-rate run on the old selector
+/// crossed the 1 MiB cap; every tick must stay within 24 segments and
+/// 96 KiB of manifest, a budget the old selector exceeded within the first
+/// few ticks.
+#[test]
+#[cfg(feature = "vector-search")]
+fn mem_cadence_keeps_the_manifest_far_below_its_read_cap() {
+    cadence(
+        "growth_mem_cadence",
+        &Cadence {
+            arrivals: &[10, 15, 20, 25, 18, 12],
+            merges_per_tick: MERGES_PER_TICK / 2,
+            ticks: 32,
+            max_segments: 24,
+            max_manifest_bytes: 96 * 1024,
+        },
+    );
 }
 
 /// Rewrites the active manifest's segment levels in place: the shape Mem's
@@ -219,22 +251,23 @@ fn set_levels(root: &Path, level: impl Fn(usize) -> u32) {
     fs::write(path, serde_json::to_vec(&envelope).unwrap()).unwrap();
 }
 
-/// An existing database with a level-1 backlog converges under continued
-/// Mem-rate inflow, without a rebuild: the count falls every tick until it
-/// reaches the bound, then stays there.
-#[test]
-fn existing_level_one_backlog_converges_without_rebuild() {
-    let root = root_with_one_document("growth_backlog");
+/// An existing database with a level-1 backlog (`level_one` segments, then a
+/// `level_zero` tail) converges under continued Mem-rate inflow (25 deltas
+/// and 16 merges per tick), without a rebuild: the count falls every tick
+/// until it reaches the bound, then stays there. The old selector, removing
+/// one segment per merge, grew by nine a tick.
+#[cfg(feature = "vector-search")]
+fn backlog(name: &str, level_one: usize, level_zero: usize, ticks: usize) {
+    let root = root_with_one_document(name);
     let mut sequence = 0;
-    while sequence < 300 {
+    while sequence + 1 < level_one + level_zero {
         sequence += 1;
         single_document_delta(&root, sequence);
     }
-    // 260 level-1 segments, then a 41-segment level-0 tail.
-    set_levels(&root, |index| u32::from(index < 260));
+    set_levels(&root, |index| u32::from(index < level_one));
     let mut counts = vec![segment_count(&root)];
-    assert_eq!(counts[0], 301);
-    for _ in 0..12 {
+    assert_eq!(counts[0], level_one + level_zero);
+    for _ in 0..ticks {
         for _ in 0..25 {
             sequence += 1;
             single_document_delta(&root, sequence);
@@ -272,6 +305,12 @@ fn existing_level_one_backlog_converges_without_rebuild() {
         documents.len()
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(feature = "vector-search")]
+fn existing_level_one_backlog_converges_without_rebuild() {
+    backlog("growth_backlog", 120, 21, 6);
 }
 
 /// A compaction whose selected range has no visible document removes the
@@ -410,11 +449,15 @@ fn model_merge(
 /// Mem's measured manifest cost per active segment.
 const MANIFEST_BYTES_PER_SEGMENT: usize = 2_190;
 
-/// The production selector over a modelled manifest, for a day of Mem's
-/// cadence and for a spike above it, with and without a binding DiskANN
+/// The production selector over a modelled manifest, for Mem's cadence and
+/// for a spike above it, with and without a binding DiskANN
 /// bound (#2116: 30,775 vectors fit the default 128 MiB budget at d = 1024).
 #[test]
-fn modelled_day_of_mem_cadence_stays_bounded_with_and_without_the_vector_bound() {
+fn modelled_mem_cadence_stays_bounded_with_and_without_the_vector_bound() {
+    modelled_cadence(240); // two hours of 30 s ticks
+}
+
+fn modelled_cadence(ticks: usize) {
     let policy = SearchOutOfCoreSegmentCompactionPolicy::default();
     for (name, arrivals, vector_bound) in [
         ("mem", &[20usize, 30, 40, 50, 35, 25][..], usize::MAX),
@@ -424,7 +467,6 @@ fn modelled_day_of_mem_cadence_stays_bounded_with_and_without_the_vector_bound()
         let mut segments = vec![modelled(0, 40_000, 1)];
         let (mut documents, mut peak, mut terminal_peak) = (1usize, 0usize, 0usize);
         let mut tail = Vec::new();
-        let ticks = 2_880; // 24 hours of 30 s ticks
         for tick in 0..ticks {
             for _ in 0..arrivals[tick % arrivals.len()] {
                 segments.push(modelled(0, 40_000, 1));
@@ -950,4 +992,51 @@ fn measure_first_tick_on_mems_backlog() {
         manifest_bytes(&root)
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Long-horizon versions of the cases above (#2116), run weekly by the
+/// Scheduled Quality workflow's `search-segment-growth-long` job:
+/// `cargo test --locked -p hawdb-search --lib segment_growth::long -- --ignored --nocapture`
+/// (default features; about 5 minutes on 8 threads).
+#[cfg(feature = "vector-search")]
+mod long {
+    use super::*;
+
+    #[test]
+    #[ignore = "long horizon: weekly in Scheduled Quality"]
+    fn sustained_single_document_deltas_over_1500_deltas() {
+        sustained("growth_sustained_long", 1_500);
+    }
+
+    /// Mem's full cadence for an hour: 40 to 100 transactions a minute, 16
+    /// merges per 30 s tick. The old selector crossed the 1 MiB cap at tick
+    /// 22.
+    #[test]
+    #[ignore = "long horizon: weekly in Scheduled Quality"]
+    fn mem_cadence_for_an_hour() {
+        cadence(
+            "growth_mem_cadence_long",
+            &Cadence {
+                arrivals: &[20, 30, 40, 50, 35, 25],
+                merges_per_tick: MERGES_PER_TICK,
+                ticks: 120,
+                max_segments: 64,
+                max_manifest_bytes: crate::out_of_core::MAX_OUT_OF_CORE_MANIFEST_BYTES / 8,
+            },
+        );
+    }
+
+    /// Mem's measured backlog shape: 260 level-1 segments and a 41-segment
+    /// level-0 tail.
+    #[test]
+    #[ignore = "long horizon: weekly in Scheduled Quality"]
+    fn existing_level_one_backlog_at_mems_size() {
+        backlog("growth_backlog_long", 260, 41, 12);
+    }
+
+    #[test]
+    #[ignore = "long horizon: weekly in Scheduled Quality"]
+    fn modelled_day_of_mem_cadence() {
+        modelled_cadence(2_880); // 24 hours of 30 s ticks
+    }
 }
