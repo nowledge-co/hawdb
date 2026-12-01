@@ -8080,6 +8080,7 @@ mod schema_checkpoint_settle_tests;
 mod schema_maintenance_tests;
 mod search_catch_up_probe_tests;
 mod search_cleanup_ceiling_tests;
+mod search_compaction_2098_tests;
 mod search_epoch_advance_tests;
 mod search_marker_tests;
 mod search_projection_document_lookup_tests;

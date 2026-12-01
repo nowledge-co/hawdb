@@ -370,6 +370,53 @@ existing higher level. The hard input limit remains 256 MiB by default and
 includes lexical artifacts and any rewritten mutation closure. Reader, writer,
 output-artifact and operation-memory limits remain independent.
 
+Selection also respects the vector index build (#2098). A DiskANN output
+builds its complete graph in memory under `rabitq_build_memory_bytes` (128 MiB
+by default, about 4.36 KB per vector at d = 1024, so at most 30,775 vectors:
+two full 8,192-document segments merge, four do not) and refuses a larger
+source without a retry. A run is therefore eligible only if the stored
+vectors of its segments fit `DiskAnnIndex::build_memory_bound` for the build
+options, the active backend (an inherited backend or vector index binding
+wins) and the embedding dimension, with the budget capped by what the task's
+memory reservation leaves beside `lexical_build_memory_bytes`. A run within
+the byte limits whose vectors do not fit shrinks to its longest fitting prefix
+of at least two segments (which promotes like any merge), or is skipped;
+crisis pairs follow the same rule. When nothing fits the attempt does no work
+and reports `NoEligibleSegments` with `skipped_for_vector_budget` > 0 (0 means
+there is simply nothing to merge). That outcome stays stable until the
+manifest, the policy or the build options change, so a host calling
+compaction periodically does not reselect and re-refuse the same merge.
+Segments that cannot merge within the bound remain separate (searches fan out
+over them); raising `rabitq_build_memory_bytes` lets them merge. RaBitQ builds
+stream fixed-size row segments and have no count-dependent bound. The work
+plan (`segment_compaction_work_plan_with_options`) applies the same rule as
+the compaction it describes.
+
+The DiskANN budget is a cap inside the build's admitted memory, not extra
+memory. The embedded handle admits `max(blocking_operator_bytes,
+working_memory_bytes)` (256 MiB by default) before it selects anything; a
+crowded governor refuses at once (retryable) under the default admission
+policy. The build charges the complete DiskANN construction bound, the
+lexical build memory and its other buffers to one ledger capped at
+`working_memory_bytes` and refuses with `ResourceBudgetExceeded` rather than
+growing past it. At the defaults 256 MiB covers 128 MiB of DiskANN
+construction, 32 MiB of lexical build memory and the remaining encoder and
+copy buffers (about 13 MB at small scale). Hosts that lower
+`working_memory_bytes` get a correspondingly smaller selection bound.
+
+The embedded handle's `compact_search_projection_segments_with_context` runs
+the build under its Background Maintenance permit
+(`SearchGenerationAdmission::from_permit`, as incremental deltas do), so the
+compaction's own generation cleanup verifies the new closure and reclaims the
+superseded generations. It compacts the store's pinned reader snapshot,
+refreshed first (a no-op when the durable head is unchanged), rather than
+opening a second reader. The store write lock covers only the two reader
+refreshes (before admission and after publication), never admission or the
+build, and waiting for it honours the caller's task: cancellation or the
+deadline stops the wait with `RuntimeTaskStopped`. A stop at the closing
+refresh still returns the compaction's result; the merge does not change
+search results, and the next refresh attaches it.
+
 Hosts run attempts through the existing scheduled background API. A busy
 scheduler defers before staging; cancellation or a budget failure preserves the
 active generation. One call performs at most one merge, rather than synchronously

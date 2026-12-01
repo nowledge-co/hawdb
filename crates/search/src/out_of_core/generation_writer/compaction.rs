@@ -44,6 +44,33 @@ mod streaming;
 /// bounded pair merge when normal tier selection cannot reduce fan-out. Crisis
 /// selection may cross levels and chooses the pair with the smallest complete
 /// input. Promotion starts from the highest selected level.
+///
+/// Selection also respects the vector index build (#2098). When the output
+/// would be built with DiskANN (the default backend, or the one inherited from
+/// the active generation), a run is eligible only if its stored vectors fit
+/// `DiskAnnIndex::build_memory_bound` for the backend's degree, beam and LSG
+/// settings, the projection's embedding dimension and a construction budget
+/// of `rabitq_build_memory_bytes` (128 MiB by default; 30,775 vectors at
+/// d = 1024), capped by what the task's memory reservation leaves beside
+/// `lexical_build_memory_bytes`. A run within the byte limits whose vectors
+/// exceed the bound shrinks to its longest fitting prefix of at least two
+/// segments, or is skipped; crisis pairs follow the same rule. If no run fits,
+/// there is nothing to do: the compaction returns `None`, and the scheduled
+/// form reports
+/// [`SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments`] with
+/// [`ScheduledSearchOutOfCoreSegmentCompactionReport::skipped_for_vector_budget`]
+/// counting the runs the bound blocked, instead of selecting a merge that the
+/// build would refuse. The count is the stored vectors of the selected
+/// segments, an upper bound on the visible vectors the build receives. RaBitQ
+/// builds stream fixed-size row segments and have no count-dependent bound.
+///
+/// A shrunk run promotes to the next level like any merge. Levels record merge
+/// generations and scale the per-level byte limit; keeping a shrunk output at
+/// its source level would let the next attempt reselect it with the same
+/// neighbours and rewrite it again. A segment holding more than half the
+/// vector bound cannot pair with any neighbour and stays terminal at whatever
+/// level it reaches; its peers at the next level are outputs of the same size
+/// class, which may still merge with each other while they fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOutOfCoreSegmentCompactionPolicy {
     level_fan_in: NonZeroUsize,
@@ -169,7 +196,11 @@ pub struct SearchOutOfCoreSegmentCompactionReport {
 /// The terminal outcome of one host-scheduled segment compaction attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchOutOfCoreSegmentCompactionStopReason {
-    /// The current manifest has no bounded range eligible for compaction.
+    /// The current manifest has no bounded range eligible for compaction:
+    /// none within the policy's level and byte limits whose vectors also fit
+    /// the vector index build bound. Stable until the manifest, the policy or
+    /// the build options change, so a periodic host can treat it as "nothing
+    /// to do".
     NoEligibleSegments,
     /// The QoS scheduler deferred the work before it began.
     Deferred(QosAdmissionCode),
@@ -188,6 +219,7 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
 pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
     compaction: Option<SearchOutOfCoreSegmentCompactionReport>,
     stop_reason: SearchOutOfCoreSegmentCompactionStopReason,
+    skipped_for_vector_budget: usize,
 }
 
 /// A staged, bounded immutable segment compaction.
@@ -243,6 +275,16 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     pub const fn stop_reason(&self) -> SearchOutOfCoreSegmentCompactionStopReason {
         self.stop_reason
     }
+
+    /// Candidate runs within the level and byte limits that selection shrank
+    /// or skipped because their vectors exceed the vector index build bound
+    /// (#2098). With `NoEligibleSegments`, zero means there is nothing to
+    /// merge and a positive count means merges are blocked by the build
+    /// budget (`rabitq_build_memory_bytes`, capped by the task's memory
+    /// reservation).
+    pub const fn skipped_for_vector_budget(&self) -> usize {
+        self.skipped_for_vector_budget
+    }
 }
 
 #[derive(Debug)]
@@ -263,12 +305,26 @@ struct Selection {
 pub(super) fn segment_background_work_plan(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
+    inputs: VectorBuildInputs,
     hint: BackgroundWorkHint,
 ) -> Result<Option<BackgroundWorkPlan>> {
+    Ok(plan_with_skips(reader, policy, inputs, hint)?.0)
+}
+
+/// The work plan and the number of runs the vector bound shrank or skipped.
+fn plan_with_skips(
+    reader: &SearchOutOfCoreReader,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    inputs: VectorBuildInputs,
+    hint: BackgroundWorkHint,
+) -> Result<(Option<BackgroundWorkPlan>, usize)> {
     let task = RuntimeTaskContext::default();
-    Ok(select(reader, policy, &task)?.map(|selection| {
+    let limit = VectorBuildLimit::resolve(reader, inputs)?;
+    let mut skipped = 0;
+    let plan = select(reader, policy, limit.as_ref(), &mut skipped, &task)?.map(|selection| {
         BackgroundWorkPlan::background(WorkClass::Projection, selection.document_count, hint)
-    }))
+    });
+    Ok((plan, skipped))
 }
 
 pub(super) fn compact(
@@ -276,10 +332,15 @@ pub(super) fn compact(
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
+    host_admission: Option<HostAdmission>,
 ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-    prepare(reader, policy, options, task)?
+    prepare(reader, policy, options, task, host_admission)?
         .map_or(Ok(None), |compaction| compaction.finish().map(Some))
 }
+
+/// The host permit that admitted a governed compaction (#2098). Build memory
+/// carries it so generation cleanup and verification reads run under it.
+pub(super) type HostAdmission = std::sync::Arc<hawdb_qos::RuntimePermit>;
 
 pub(super) fn scheduled(
     reader: &SearchOutOfCoreReader,
@@ -288,15 +349,19 @@ pub(super) fn scheduled(
     hint: BackgroundWorkHint,
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
+    host_admission: Option<HostAdmission>,
 ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
     reader
         .runtime_capabilities
         .require(RuntimeCapability::BackgroundMaintenance)?;
     checkpoint(&task)?;
 
-    let Some(plan) = segment_background_work_plan(reader, policy, hint)? else {
+    let inputs = VectorBuildInputs::of(&options).within(&task);
+    let (plan, skipped_for_vector_budget) = plan_with_skips(reader, policy, inputs, hint)?;
+    let Some(plan) = plan else {
         return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
             compaction: None,
+            skipped_for_vector_budget,
             stop_reason: SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments,
         });
     };
@@ -305,12 +370,14 @@ pub(super) fn scheduled(
         QosAdmission::Defer { code, .. } => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
             });
         }
         QosAdmission::Reject { code, .. } => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
             });
         }
@@ -321,21 +388,24 @@ pub(super) fn scheduled(
         Err(QosAdmission::Defer { code, .. }) => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
             });
         }
         Err(QosAdmission::Reject { code, .. }) => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
             });
         }
         Err(QosAdmission::Admit) => unreachable!("admitted work returns a permit"),
     };
-    let result = compact(reader, policy, options, task);
+    let result = compact(reader, policy, options, task, host_admission);
     permit.finish_with_outcome(result.is_ok());
     Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
         compaction: result?,
+        skipped_for_vector_budget,
         stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Completed,
     })
 }
@@ -345,16 +415,34 @@ pub(super) fn prepare(
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
+    host_admission: Option<HostAdmission>,
 ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
     checkpoint(&task)?;
-    let Some(selection) = select(reader, policy, &task)? else {
+    let mut memory = BuildMemory::new(&task)?;
+    // Without the originating permit, a governor-bound task cannot verify or
+    // clean up the generation it publishes (#2098, as #1755 for deltas).
+    memory.host_admission = host_admission;
+    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(&options).within(&task))?;
+    let Some(selection) = select(reader, policy, limit.as_ref(), &mut 0, &task)? else {
         return Ok(None);
     };
 
-    let memory = BuildMemory::new(&task)?;
     let mutation_rewrite = prepare_mutation_rewrite(reader, &selection, &memory, &task)?;
     let mut options = Options::new(options, &memory, &task)?;
     options.bind_delta_identity(reader, reader.source_graph_commit_epoch())?;
+    #[cfg(all(debug_assertions, feature = "vector-search"))]
+    if let Some(limit) = limit {
+        // Selection and the output builder must agree on the bound.
+        debug_assert_eq!(
+            VectorBuildLimit::bound_backend(&options)
+                .and_then(|backend| crate::vector_index::diskann_build_config(
+                    backend,
+                    options.rabitq_build_memory_bytes.get()
+                ))
+                .map(|config| (config.max_degree, config.build_beam)),
+            Some((limit.config.max_degree, limit.config.build_beam))
+        );
+    }
     let mut writer = SearchOutOfCoreGenerationWriter::create_with_memory(
         &reader.root,
         options,
@@ -392,26 +480,248 @@ pub(super) fn prepare(
     }))
 }
 
+/// The vector-count bound one compaction output must fit (#2098).
+///
+/// A DiskANN output builds its complete graph in memory under
+/// `rabitq_build_memory_bytes` and refuses a larger source without a retry, so
+/// selection admits only merges whose stored vectors fit that bound with the
+/// active backend, its build options and the projection's dimension. RaBitQ
+/// streams fixed-size row segments: its working memory does not grow with the
+/// vector count, so it imposes no such limit.
+#[cfg(feature = "vector-search")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VectorBuildLimit {
+    dimension: usize,
+    config: hawdb_vector_projection::diskann::DiskAnnBuildConfig,
+}
+
+/// Uninhabited: without vector search no compaction builds a vector index.
+#[cfg(not(feature = "vector-search"))]
+#[derive(Debug, Clone, Copy)]
+pub(super) enum VectorBuildLimit {}
+
+/// The build options that decide the vector build bound, copied so a work
+/// plan need not construct or clone complete build options.
+#[cfg(feature = "vector-search")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VectorBuildInputs {
+    has_vector_index_descriptor: bool,
+    vector_backend: Option<hawdb_core::VectorIndexBackend>,
+    rabitq_build_memory_bytes: usize,
+    lexical_build_memory_bytes: usize,
+    /// The build ledger's cap: the task's memory reservation, if any.
+    reservation_bytes: Option<usize>,
+}
+
+/// Without vector search no compaction builds a vector index.
+#[cfg(not(feature = "vector-search"))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VectorBuildInputs;
+
+impl VectorBuildInputs {
+    /// As `SearchOutOfCoreGenerationBuildOptions::default()`.
+    #[cfg(feature = "vector-search")]
+    pub(super) fn default_options() -> Self {
+        Self {
+            has_vector_index_descriptor: false,
+            vector_backend: Some(hawdb_core::VectorIndexBackend::default()),
+            rabitq_build_memory_bytes: super::DEFAULT_RABITQ_BUILD_MEMORY_BYTES,
+            lexical_build_memory_bytes: super::DEFAULT_LEXICAL_BUILD_MEMORY_BYTES,
+            reservation_bytes: None,
+        }
+    }
+
+    #[cfg(feature = "vector-search")]
+    pub(super) fn of(options: &SearchOutOfCoreGenerationBuildOptions) -> Self {
+        Self {
+            has_vector_index_descriptor: options.vector_index_descriptor.is_some(),
+            vector_backend: options.vector_backend,
+            rabitq_build_memory_bytes: options.rabitq_build_memory_bytes.get(),
+            lexical_build_memory_bytes: usize::try_from(options.lexical_build_memory_bytes.get())
+                .unwrap_or(usize::MAX),
+            reservation_bytes: None,
+        }
+    }
+
+    /// Caps the bound by the ledger the build will run under.
+    #[cfg(feature = "vector-search")]
+    pub(super) fn within(mut self, task: &RuntimeTaskContext) -> Self {
+        self.reservation_bytes = task
+            .memory_reservation()
+            .map(|reservation| usize::try_from(reservation.memory_bytes()).unwrap_or(usize::MAX));
+        self
+    }
+
+    /// The DiskANN construction budget selection may assume: the configured
+    /// `rabitq_build_memory_bytes`, but never more than the build ledger
+    /// leaves beside the concurrently live lexical build memory. The rest of
+    /// the build (encoders, spool and copy buffers) must fit what remains; the
+    /// ledger refuses rather than over-allocates if it does not. A reservation
+    /// that cannot even hold the lexical build memory is a misconfiguration
+    /// the build reports itself (typed `ResourceBudgetExceeded`), so it does
+    /// not cap selection to nothing.
+    #[cfg(feature = "vector-search")]
+    fn diskann_budget(self) -> usize {
+        match self
+            .reservation_bytes
+            .map(|reservation| reservation.saturating_sub(self.lexical_build_memory_bytes))
+        {
+            Some(headroom) if headroom != 0 => self.rabitq_build_memory_bytes.min(headroom),
+            _ => self.rabitq_build_memory_bytes,
+        }
+    }
+
+    #[cfg(not(feature = "vector-search"))]
+    pub(super) fn default_options() -> Self {
+        Self
+    }
+
+    #[cfg(not(feature = "vector-search"))]
+    pub(super) fn of(_: &SearchOutOfCoreGenerationBuildOptions) -> Self {
+        Self
+    }
+
+    #[cfg(not(feature = "vector-search"))]
+    pub(super) fn within(self, _: &RuntimeTaskContext) -> Self {
+        self
+    }
+}
+
+impl VectorBuildLimit {
+    /// The limit for the output `options` would build against `reader`.
+    ///
+    /// Resolves the backend as the build binds it
+    /// (`Options::bind_delta_identity`): the active vector index binding wins,
+    /// otherwise the backend inherited from the pinned segments, otherwise the
+    /// configured one. It copies no options, so a pre-admission work plan stays
+    /// cheap.
+    #[cfg(feature = "vector-search")]
+    fn resolve(reader: &SearchOutOfCoreReader, options: VectorBuildInputs) -> Result<Option<Self>> {
+        let Some(dimension) = reader.manifest.embedding_dimension else {
+            return Ok(None);
+        };
+        let backend = if reader.manifest.vector_index_binding.is_some()
+            || options.has_vector_index_descriptor
+        {
+            reader
+                .manifest
+                .vector_index_binding
+                .as_deref()
+                .map(crate::vector_index::decode)
+                .transpose()?
+                .map(|definition| definition.backend())
+        } else if let Some(projection) = reader
+            .segments
+            .iter()
+            .find_map(|artifact| artifact.rabitq_projection.as_ref())
+        {
+            Some(projection.backend()?)
+        } else {
+            options.vector_backend
+        };
+        let budget = options.diskann_budget();
+        Ok(backend
+            .and_then(|backend| crate::vector_index::diskann_build_config(backend, budget))
+            .map(|mut config| {
+                // As the DiskANN output builder's preflight, which caps the
+                // configured budget the same way.
+                config.max_working_bytes = config.max_working_bytes.min(budget);
+                Self { dimension, config }
+            }))
+    }
+
+    #[cfg(not(feature = "vector-search"))]
+    fn resolve(_: &SearchOutOfCoreReader, _: VectorBuildInputs) -> Result<Option<Self>> {
+        Ok(None)
+    }
+
+    /// The backend `options`, once bound, actually build with.
+    #[cfg(all(debug_assertions, feature = "vector-search"))]
+    fn bound_backend(
+        options: &SearchOutOfCoreGenerationBuildOptions,
+    ) -> Option<hawdb_core::VectorIndexBackend> {
+        options
+            .vector_index_descriptor
+            .as_ref()
+            .map_or(options.vector_backend, |definition| {
+                Some(definition.backend())
+            })
+    }
+
+    /// Whether a DiskANN build over `vectors` source vectors is admitted.
+    #[cfg(feature = "vector-search")]
+    fn fits(&self, vectors: usize) -> Result<bool> {
+        if vectors == 0 {
+            return Ok(true);
+        }
+        if vectors > u32::MAX as usize {
+            return Ok(false);
+        }
+        match hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            vectors,
+            self.dimension,
+            self.config,
+        ) {
+            Ok(_) => Ok(true),
+            Err(hawdb_vector_projection::ProjectionError::ResourceBudgetExceeded { .. }) => {
+                Ok(false)
+            }
+            // An invalid configuration fails every build; report it rather
+            // than silently selecting nothing forever.
+            Err(error) => Err(super::diskann::error(error)),
+        }
+    }
+
+    #[cfg(not(feature = "vector-search"))]
+    fn fits(&self, _: usize) -> Result<bool> {
+        match *self {}
+    }
+}
+
+/// Stored vectors in one active segment: an upper bound on the vectors its
+/// visible documents contribute to a compaction output.
+fn segment_vectors(reader: &SearchOutOfCoreReader, index: usize) -> Result<usize> {
+    reader.segments[index]
+        .layout
+        .segments
+        .iter()
+        .try_fold(0usize, |total, segment| {
+            total
+                .checked_add(segment.vectors.entry_count)
+                .ok_or_else(|| HawDBError::Storage("search segment vector count overflows".into()))
+        })
+}
+
 fn select(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
+    limit: Option<&VectorBuildLimit>,
+    skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Selection>> {
     let fan_in = policy.level_fan_in.get();
-    if let Some(selection) = select_with_fan_in(reader, policy, fan_in, true, task)? {
+    if let Some(selection) = select_with_fan_in(reader, policy, fan_in, true, limit, skipped, task)?
+    {
         return Ok(Some(selection));
     }
     if reader.manifest.segments.len() >= policy.crisis_segment_count.get() {
-        return select_with_fan_in(reader, policy, 2, false, task);
+        return select_with_fan_in(reader, policy, 2, false, limit, skipped, task);
     }
     Ok(None)
 }
 
+/// Selects one adjacent run. A run passes the level and byte limits as a
+/// whole; when its stored vectors exceed the DiskANN build bound, the run
+/// shrinks to its longest prefix of at least two segments that fits, and a
+/// run with no fitting prefix is skipped. Selection never returns a merge the
+/// vector build would refuse. `skipped` counts the shrunk or skipped runs.
 fn select_with_fan_in(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     fan_in: usize,
     normal_tier: bool,
+    limit: Option<&VectorBuildLimit>,
+    skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Selection>> {
     if reader.manifest.segments.len() < fan_in {
@@ -420,120 +730,182 @@ fn select_with_fan_in(
     let mut selected = None;
     for start in 0..=reader.manifest.segments.len() - fan_in {
         checkpoint(task)?;
-        let candidates = &reader.manifest.segments[start..start + fan_in];
-        let contains_segment = |id| candidates.iter().any(|segment| segment.segment_id == id);
-        // A compacted artifact gets a new content-segment identity. Targets in
-        // this range are absorbed; retain only entries targeting segments that
-        // remain active outside the range and publish them as a new run.
-        let contains_target = candidates
-            .iter()
-            .any(|segment| reader.visibility.has_target_segment(segment.segment_id));
-        let source_level = candidates
+        let window = &reader.manifest.segments[start..start + fan_in];
+        let source_level = window
             .iter()
             .fold(0, |level, segment| level.max(segment.level));
-        if normal_tier
-            && candidates
-                .iter()
-                .any(|segment| segment.level != source_level)
+        if normal_tier && window.iter().any(|segment| segment.level != source_level) {
+            continue;
+        }
+        let window_bytes = source_bytes(reader, start, fan_in)?;
+        if window_bytes > policy.max_input_bytes.get()
+            || (normal_tier && window_bytes > policy.level_input_limit(source_level))
         {
             continue;
         }
-        let source_bytes =
-            candidates
-                .iter()
-                .enumerate()
-                .try_fold(0u64, |total, (offset, segment)| {
-                    let lexical_artifact_bytes = reader.segments[start + offset]
-                        .lexical_projection
-                        .artifact_len();
-                    total
-                        .checked_add(segment_bytes(segment, lexical_artifact_bytes)?)
-                        .ok_or_else(|| {
-                            HawDBError::Storage("search segment byte count overflows".into())
-                        })
-                })?;
-        // A target rewrite serializes the complete retained mutation closure.
-        // Its input runs belong to the same admission as the selected content.
-        let source_bytes = if contains_target {
-            reader
-                .manifest
-                .mutation_runs
-                .iter()
-                .try_fold(source_bytes, |total, run| {
-                    total.checked_add(run.len).ok_or_else(|| {
-                        HawDBError::Storage("search mutation source byte count overflows".into())
+        let mut len = fan_in;
+        if let Some(limit) = limit {
+            let mut vectors = (start..start + fan_in).try_fold(0usize, |total, index| {
+                total
+                    .checked_add(segment_vectors(reader, index)?)
+                    .ok_or_else(|| {
+                        HawDBError::Storage("search segment vector count overflows".into())
                     })
-                })?
-        } else {
-            source_bytes
-        };
-        if source_bytes > policy.max_input_bytes.get()
-            || (normal_tier && source_bytes > policy.level_input_limit(source_level))
-        {
-            continue;
-        }
-        let document_count = candidates.iter().try_fold(0usize, |total, segment| {
-            total.checked_add(segment.document_count).ok_or_else(|| {
-                HawDBError::Storage("search segment document count overflows".into())
-            })
-        })?;
-        let logical_document_count = document_count
-            .checked_sub(
-                reader
-                    .visibility
-                    .retractions()
-                    .filter(|entry| contains_segment(entry.target_segment_id))
-                    .count(),
-            )
-            .ok_or_else(|| {
-                HawDBError::Storage("search segment compaction visible count underflows".into())
             })?;
-        let logical_documents_digest = reader
-            .visibility
-            .retractions()
-            .filter(|entry| contains_segment(entry.target_segment_id))
-            .fold(
-                candidates.iter().fold(0u64, |digest, segment| {
-                    crate::lexical_projection::DocumentsDigest::combine(
-                        digest,
-                        segment.documents_digest,
-                    )
-                }),
-                |digest, entry| {
-                    crate::lexical_projection::DocumentsDigest::replace(
-                        digest,
-                        entry.retraction.documents_digest,
-                        0,
-                    )
-                },
-            );
-        let max_level = (policy.level_count.get() - 1).max(source_level);
-        let target_level = source_level.saturating_add(1).min(max_level);
-        let candidate = Selection {
-            start,
-            end: start + fan_in,
-            first_segment_id: candidates[0].segment_id,
-            last_segment_id: candidates[candidates.len() - 1].segment_id,
-            source_level,
-            target_level,
-            document_count,
-            logical_document_count,
-            logical_documents_digest,
-            rewrite_mutations: contains_target,
-            source_bytes,
+            if !limit.fits(vectors)? {
+                *skipped += 1;
+            }
+            while !limit.fits(vectors)? {
+                if len == 2 {
+                    len = 0;
+                    break;
+                }
+                len -= 1;
+                vectors -= segment_vectors(reader, start + len)?;
+            }
+            if len == 0 {
+                continue;
+            }
+        }
+        let bytes = if len == fan_in {
+            window_bytes
+        } else {
+            source_bytes(reader, start, len)?
         };
+        let candidate = candidate(reader, policy, start, len, bytes)?;
         if selected.as_ref().is_none_or(|current: &Selection| {
             if normal_tier {
-                source_level < current.source_level
+                candidate.source_level < current.source_level
             } else {
                 // Reduce descriptor fan-out with the least admitted rewrite IO.
-                source_bytes < current.source_bytes
+                candidate.source_bytes < current.source_bytes
             }
         }) {
             selected = Some(candidate);
         }
     }
     Ok(selected)
+}
+
+/// Every selected immutable artifact, plus the complete mutation closure when
+/// the range holds a target: that closure is rewritten in the same publication.
+fn source_bytes(reader: &SearchOutOfCoreReader, start: usize, len: usize) -> Result<u64> {
+    let candidates = &reader.manifest.segments[start..start + len];
+    let contains_target = candidates
+        .iter()
+        .any(|segment| reader.visibility.has_target_segment(segment.segment_id));
+    let source_bytes =
+        candidates
+            .iter()
+            .enumerate()
+            .try_fold(0u64, |total, (offset, segment)| {
+                let lexical_artifact_bytes = reader.segments[start + offset]
+                    .lexical_projection
+                    .artifact_len();
+                total
+                    .checked_add(segment_bytes(segment, lexical_artifact_bytes)?)
+                    .ok_or_else(|| {
+                        HawDBError::Storage("search segment byte count overflows".into())
+                    })
+            })?;
+    if !contains_target {
+        return Ok(source_bytes);
+    }
+    reader
+        .manifest
+        .mutation_runs
+        .iter()
+        .try_fold(source_bytes, |total, run| {
+            total.checked_add(run.len).ok_or_else(|| {
+                HawDBError::Storage("search mutation source byte count overflows".into())
+            })
+        })
+}
+
+fn candidate(
+    reader: &SearchOutOfCoreReader,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    start: usize,
+    len: usize,
+    source_bytes: u64,
+) -> Result<Selection> {
+    let candidates = &reader.manifest.segments[start..start + len];
+    let contains_segment = |id| candidates.iter().any(|segment| segment.segment_id == id);
+    // A compacted artifact gets a new content-segment identity. Targets in
+    // this range are absorbed; retain only entries targeting segments that
+    // remain active outside the range and publish them as a new run.
+    let contains_target = candidates
+        .iter()
+        .any(|segment| reader.visibility.has_target_segment(segment.segment_id));
+    let source_level = candidates
+        .iter()
+        .fold(0, |level, segment| level.max(segment.level));
+    let document_count = candidates.iter().try_fold(0usize, |total, segment| {
+        total
+            .checked_add(segment.document_count)
+            .ok_or_else(|| HawDBError::Storage("search segment document count overflows".into()))
+    })?;
+    let logical_document_count = document_count
+        .checked_sub(
+            reader
+                .visibility
+                .retractions()
+                .filter(|entry| contains_segment(entry.target_segment_id))
+                .count(),
+        )
+        .ok_or_else(|| {
+            HawDBError::Storage("search segment compaction visible count underflows".into())
+        })?;
+    let logical_documents_digest = reader
+        .visibility
+        .retractions()
+        .filter(|entry| contains_segment(entry.target_segment_id))
+        .fold(
+            candidates.iter().fold(0u64, |digest, segment| {
+                crate::lexical_projection::DocumentsDigest::combine(
+                    digest,
+                    segment.documents_digest,
+                )
+            }),
+            |digest, entry| {
+                crate::lexical_projection::DocumentsDigest::replace(
+                    digest,
+                    entry.retraction.documents_digest,
+                    0,
+                )
+            },
+        );
+    let max_level = (policy.level_count.get() - 1).max(source_level);
+    let target_level = source_level.saturating_add(1).min(max_level);
+    Ok(Selection {
+        start,
+        end: start + len,
+        first_segment_id: candidates[0].segment_id,
+        last_segment_id: candidates[candidates.len() - 1].segment_id,
+        source_level,
+        target_level,
+        document_count,
+        logical_document_count,
+        logical_documents_digest,
+        rewrite_mutations: contains_target,
+        source_bytes,
+    })
+}
+
+/// The `[first, last]` content segment IDs the policy selects for `options`,
+/// and how many runs the vector bound shrank or skipped.
+#[cfg(all(test, feature = "vector-search"))]
+pub(super) fn selected_segment_ids(
+    reader: &SearchOutOfCoreReader,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    options: &SearchOutOfCoreGenerationBuildOptions,
+    task: &RuntimeTaskContext,
+) -> Result<(Option<(u64, u64)>, usize)> {
+    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(options).within(task))?;
+    let mut skipped = 0;
+    let selected = select(reader, policy, limit.as_ref(), &mut skipped, task)?
+        .map(|selection| (selection.first_segment_id, selection.last_segment_id));
+    Ok((selected, skipped))
 }
 
 fn prepare_mutation_rewrite(

@@ -2541,6 +2541,51 @@ impl EmbeddedStoreHandle {
         })
     }
 
+    /// Like [`Self::write_store`], but waits no longer than `task` allows: a
+    /// cancelled task or one past its deadline gets
+    /// `HawDBError::RuntimeTaskStopped` instead of the guard. Both the
+    /// database lease and the store lock are polled under the task.
+    pub(super) fn write_store_with_task(
+        &self,
+        task: &RuntimeTaskContext,
+    ) -> Result<EmbeddedStoreWriteGuard<'_>> {
+        let poisoned =
+            || HawDBError::StorageIntegrity("canonical read publication is poisoned".into());
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let exclusive = self.concurrent.exclusive_database_lease_with_task(task)?;
+        // A shared-owner publication can hold the store lock without the
+        // lease; poll it so the wait stays inside the task's deadline.
+        let mut pause = std::time::Duration::from_micros(100);
+        let store = loop {
+            match self.inner.try_write() {
+                Ok(store) => break store,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(HawDBError::Execution(
+                        "nowledge mem embedded store write lock poisoned".to_string(),
+                    ));
+                }
+            }
+        };
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        Ok(EmbeddedStoreWriteGuard {
+            store,
+            _exclusive: Some(exclusive),
+            retired: None,
+            published: &self.published_read,
+            read_publication_failed: &self.read_publication_failed,
+        })
+    }
+
     pub(super) fn write_store(&self) -> Result<EmbeddedStoreWriteGuard<'_>> {
         if self.read_publication_failed.load(Ordering::Acquire) {
             return Err(HawDBError::StorageIntegrity(

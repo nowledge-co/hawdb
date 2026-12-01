@@ -721,6 +721,249 @@ fn compaction_promotes_only_complete_same_level_runs() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Level-0 segments holding `vectors[i]` 2-d vectors each, oldest first.
+#[cfg(feature = "vector-search")]
+fn vector_segments_root(name: &str, vectors: &[usize]) -> PathBuf {
+    let root = test_dir(name);
+    let mut next = 0;
+    {
+        let mut writer =
+            SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        for _ in 0..vectors[0] {
+            writer.push(document(next)).unwrap();
+            next += 1;
+        }
+        writer.finish().unwrap();
+    }
+    for &count in &vectors[1..] {
+        let reader = SearchOutOfCoreReader::open(&root).unwrap();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            SearchProjectionDelta {
+                upserts: (next..next + count).map(appended_row).collect(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        next += count;
+    }
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.manifest.segments.len(), vectors.len());
+    root
+}
+
+/// The DiskANN build bound of `vectors` 2-d vectors with the default backend.
+#[cfg(feature = "vector-search")]
+fn diskann_bound(vectors: usize) -> usize {
+    let backend = SearchOutOfCoreGenerationBuildOptions::default()
+        .vector_backend
+        .unwrap();
+    let config = crate::vector_index::diskann_build_config(backend, usize::MAX)
+        .expect("the default backend is DiskANN");
+    let bound = |count| {
+        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(count, 2, config)
+            .unwrap()
+    };
+    assert!(bound(vectors + 1) > bound(vectors));
+    bound(vectors)
+}
+
+/// Default build options whose DiskANN budget admits exactly `vectors`
+/// 2-d vectors.
+#[cfg(feature = "vector-search")]
+fn diskann_budget_options(vectors: usize) -> SearchOutOfCoreGenerationBuildOptions {
+    SearchOutOfCoreGenerationBuildOptions {
+        rabitq_build_memory_bytes: NonZeroUsize::new(diskann_bound(vectors)).unwrap(),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "vector-search")]
+fn segment_ids(root: &Path) -> Vec<u64> {
+    let reader = SearchOutOfCoreReader::open(root).unwrap();
+    reader
+        .manifest
+        .segments
+        .iter()
+        .map(|segment| segment.segment_id)
+        .collect()
+}
+
+#[cfg(feature = "vector-search")]
+fn fan_in(fan_in: usize) -> SearchOutOfCoreSegmentCompactionPolicy {
+    SearchOutOfCoreSegmentCompactionPolicy::new(
+        NonZeroUsize::new(fan_in).unwrap(),
+        NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap()
+}
+
+/// #2098: selection only picks a merge whose vectors fit the DiskANN build
+/// bound. A pair that fits is chosen, a pair that does not is skipped, a wider
+/// run shrinks to its fitting prefix, and when nothing fits no merge is
+/// selected (rather than one the build would refuse). Each shrunk or skipped
+/// run is counted.
+#[test]
+#[cfg(feature = "vector-search")]
+fn compaction_selects_only_merges_that_fit_the_diskann_build_bound() {
+    let unbounded = RuntimeTaskContext::default();
+    let selected = |root: &Path,
+                    policy,
+                    options: &SearchOutOfCoreGenerationBuildOptions,
+                    task: &RuntimeTaskContext| {
+        let reader = SearchOutOfCoreReader::open(root).unwrap();
+        super::super::compaction::selected_segment_ids(&reader, policy, options, task).unwrap()
+    };
+    let fits_three = diskann_budget_options(3);
+
+    // Vectors per segment: 1, 6, 1, 1.
+    let root = vector_segments_root("compaction_diskann_pairs", &[1, 6, 1, 1]);
+    let ids = segment_ids(&root);
+    // Unlimited by the bound (128 MiB default), the first pair is chosen.
+    assert_eq!(
+        selected(&root, fan_in(2), &Default::default(), &unbounded),
+        (Some((ids[0], ids[1])), 0)
+    );
+    // With room for three vectors, both pairs touching the 6-vector segment
+    // are skipped and the fitting pair is chosen.
+    assert_eq!(
+        selected(&root, fan_in(2), &fits_three, &unbounded),
+        (Some((ids[2], ids[3])), 2)
+    );
+    // The default 128 MiB budget is capped by the build ledger: a reservation
+    // leaving room for three vectors beside the lexical build memory selects
+    // exactly as the three-vector budget does.
+    let defaults = SearchOutOfCoreGenerationBuildOptions::default();
+    let reserved = RuntimeTaskContext::default().with_memory_reservation(
+        hawdb_core::RuntimeMemoryReservation::new(
+            defaults.lexical_build_memory_bytes.get() + diskann_bound(3) as u64,
+            0,
+        ),
+    );
+    assert_eq!(
+        selected(&root, fan_in(2), &defaults, &reserved),
+        (Some((ids[2], ids[3])), 2)
+    );
+    // Neither three-segment run has a fitting prefix: no merge.
+    assert_eq!(
+        selected(&root, fan_in(3), &fits_three, &unbounded),
+        (None, 2)
+    );
+    // The work plan agrees with the compaction it describes.
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert!(
+        SearchOutOfCoreGenerationWriter::segment_compaction_work_plan_with_options(
+            &reader,
+            fan_in(3),
+            &fits_three,
+            BackgroundWorkHint::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        fan_in(3),
+        fits_three.clone()
+    )
+    .unwrap()
+    .is_none());
+    // The selected pair builds within the bound; afterwards the remaining
+    // runs either exceed it or mix levels, so selection stops cleanly.
+    let report =
+        SearchOutOfCoreGenerationWriter::compact_segments(&reader, fan_in(2), fits_three.clone())
+            .unwrap()
+            .expect("the fitting pair compacts");
+    assert_eq!(report.source_segment_count(), 2);
+    assert_eq!(report.build().vector_document_count, 2);
+    drop(reader);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.manifest.segments.len(), 3);
+    assert!(SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        fan_in(2),
+        fits_three.clone()
+    )
+    .unwrap()
+    .is_none());
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+
+    // Vectors per segment: 1, 1, 6. The three-segment run shrinks to the
+    // fitting pair at its start, which promotes like any merge.
+    let root = vector_segments_root("compaction_diskann_shrink", &[1, 1, 6]);
+    let ids = segment_ids(&root);
+    assert_eq!(
+        selected(&root, fan_in(3), &Default::default(), &unbounded),
+        (Some((ids[0], ids[2])), 0)
+    );
+    assert_eq!(
+        selected(&root, fan_in(3), &fits_three, &unbounded),
+        (Some((ids[0], ids[1])), 1)
+    );
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(&reader, fan_in(3), fits_three)
+        .unwrap()
+        .expect("the shrunk run compacts");
+    assert_eq!(report.source_segment_count(), 2);
+    drop(reader);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(
+        reader
+            .manifest
+            .segments
+            .iter()
+            .map(|segment| segment.level)
+            .collect::<Vec<_>>(),
+        [1, 0]
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// #2098: the scheduled report tells "nothing to merge" from "blocked by the
+/// vector build budget".
+#[test]
+#[cfg(all(feature = "vector-search", feature = "background-maintenance"))]
+fn scheduled_compaction_reports_runs_skipped_for_the_vector_budget() {
+    let scheduled = |root: &Path, options: SearchOutOfCoreGenerationBuildOptions| {
+        let reader = SearchOutOfCoreReader::open(root).unwrap();
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
+            &reader,
+            &LocalQosScheduler::new(LocalQosPolicy::default()),
+            fan_in(2),
+            BackgroundWorkHint::default(),
+            options,
+        )
+        .unwrap()
+    };
+    // Vectors per segment: 2, 2. A pair needs 4.
+    let root = vector_segments_root("compaction_diskann_skip_report", &[2, 2]);
+    let blocked = scheduled(&root, diskann_budget_options(3));
+    assert_eq!(
+        blocked.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+    );
+    assert!(blocked.compaction().is_none());
+    assert_eq!(blocked.skipped_for_vector_budget(), 1);
+    let merged = scheduled(&root, diskann_budget_options(4));
+    assert_eq!(
+        merged.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    assert_eq!(merged.skipped_for_vector_budget(), 0);
+    let idle = scheduled(&root, diskann_budget_options(4));
+    assert_eq!(
+        idle.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+    );
+    assert_eq!(idle.skipped_for_vector_budget(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn compaction_defers_when_the_selected_artifacts_exceed_its_byte_budget() {
     let root = append_only_root("compaction_budget", 2);
