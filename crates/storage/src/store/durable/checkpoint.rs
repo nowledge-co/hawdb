@@ -546,6 +546,9 @@ impl DurableStore {
             GraphManifestOpenBudget::new(self.max_graph_manifest_open_bytes);
         self.canonical_segments = load_published_canonical_segments(
             &self.root_path,
+            self.branch_runtime
+                .as_ref()
+                .map(|branch| branch.immutable_store_root()),
             manifest,
             Arc::clone(&self.segment_cache),
             self.store_id,

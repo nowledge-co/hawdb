@@ -23,6 +23,8 @@ Coverage:
   blocks / 133,710,976 bytes;
 - reopen, second checkpoint, format-version admission and deep scrub;
 - backup, restore and post-restore reopen with the block closure copied;
+- branch create/write/checkpoint/reopen through the project and branch object
+  namespaces, including the first-checkpoint copy into branch objects;
 - failpoints after block, table, descriptor page and generation-manifest
   publication, each verified to leave the previous complete generation;
 - a deterministic mutation campaign over the block, table, descriptor page,

@@ -330,7 +330,7 @@ impl PropertyProjectionBudgetRefusals {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct DurableStoreOpenOptions {
     read_only: bool,
     initialize_if_empty: bool,
@@ -342,6 +342,10 @@ struct DurableStoreOpenOptions {
     max_batch_operations: Option<usize>,
     checkpoint_generation_retention: CheckpointGenerationRetention,
     automatic_tail_repair: Option<WalReplayConfig>,
+    /// Immutable object namespace for a branch-backed store. Ordinary stores
+    /// derive it from `artifact_path`; branch materialization keeps objects in
+    /// a sibling directory instead.
+    immutable_object_root: Option<PathBuf>,
 }
 
 pub(super) use hawdb_storage::artifact_binding::{
@@ -460,6 +464,7 @@ impl DurableStore {
                 automatic_tail_repair: (replay_config.recovery_mode
                     == hawdb_storage::config::RecoveryMode::AutoRepairTornTail)
                     .then_some(replay_config),
+                immutable_object_root: None,
             },
         )
     }
@@ -488,6 +493,7 @@ impl DurableStore {
                 max_record_bytes,
                 max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
+                immutable_object_root: None,
             },
         )
     }
@@ -537,6 +543,7 @@ impl DurableStore {
                 max_record_bytes,
                 max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
+                immutable_object_root: None,
             },
         )
     }
@@ -557,11 +564,20 @@ impl DurableStore {
         read_only: bool,
         load_rebuildable_artifacts: bool,
     ) -> Result<Self> {
+        let mut options =
+            Self::branch_runtime_open_options(read_only, load_rebuildable_artifacts, replay_config);
+        options.immutable_object_root = Some(
+            artifact_path
+                .parent()
+                .and_then(|parent| parent.parent())
+                .unwrap_or(artifact_path)
+                .join("objects"),
+        );
         let mut store = Self::open_existing_with_artifacts(
             runtime_path,
             artifact_path,
             durability,
-            Self::branch_runtime_open_options(read_only, load_rebuildable_artifacts, replay_config),
+            options,
             None,
         )?;
         // Recovery may persist row-delta artifacts only for a writable owner;
@@ -609,6 +625,7 @@ impl DurableStore {
             max_batch_operations: replay_config.max_batch_operations,
             checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
             automatic_tail_repair: None,
+            immutable_object_root: None,
         }
     }
 
@@ -630,6 +647,7 @@ impl DurableStore {
             max_batch_operations,
             checkpoint_generation_retention,
             automatic_tail_repair,
+            immutable_object_root,
         } = options;
         if max_graph_manifest_open_bytes == 0 {
             return Err(HawDBError::Storage(
@@ -688,6 +706,7 @@ impl DurableStore {
         let mut graph_manifest_budget = GraphManifestOpenBudget::new(max_graph_manifest_open_bytes);
         let canonical_segments = load_published_canonical_segments(
             artifact_path,
+            immutable_object_root.as_deref(),
             manifest,
             Arc::clone(&segment_cache),
             store_id,

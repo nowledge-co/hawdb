@@ -645,10 +645,10 @@ impl ImmutableObjectStore {
     /// Reopen paths use this instead of trusting an object filename or length.
     pub fn read(&self, reference: ObjectReference) -> Result<Vec<u8>, ImmutableObjectError> {
         let path = self.object_path(reference);
-        let metadata = map_io(
-            "read immutable object metadata",
-            fs::symlink_metadata(&path),
-        )?;
+        let metadata = fs::symlink_metadata(&path).map_err(|source| ImmutableObjectError::Io {
+            operation: "read immutable object metadata",
+            source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
+        })?;
         if !metadata.file_type().is_file()
             || metadata.len() != reference.byte_length
             || metadata.len() > self.max_object_bytes

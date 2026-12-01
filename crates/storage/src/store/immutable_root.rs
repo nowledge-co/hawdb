@@ -325,11 +325,37 @@ impl GraphStore {
         let mut checkpoint_references = closure.references;
         if let Some(block_manifest) = block_manifest {
             let references =
-                crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                match crate::checkpoint_block_publication::checkpoint_block_generation_references(
                     &objects,
                     block_manifest,
-                )
-                .map_err(HawDBError::from_storage_error)?;
+                ) {
+                    Ok(references) => references,
+                    Err(_) => {
+                        // A database that published its first checkpoint before
+                        // branch admission keeps that block closure in the project
+                        // object namespace. Copy the complete closure into the
+                        // branch namespace before sealing the branch root.
+                        let project_root = branch
+                            .catalog_path()
+                            .parent()
+                            .and_then(|parent| parent.parent())
+                            .ok_or_else(|| {
+                                HawDBError::StorageIntegrity(
+                                    "branch catalog is missing its project root".into(),
+                                )
+                            })?;
+                        copy_block_generation_into_store(
+                            project_root,
+                            &mut objects,
+                            block_manifest,
+                        )?;
+                        crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                            &objects,
+                            block_manifest,
+                        )
+                        .map_err(HawDBError::from_storage_error)?
+                    }
+                };
             checkpoint_references.push(references.table());
             checkpoint_references.push(references.manifest());
             checkpoint_references.extend(references.descriptors().iter().map(|d| d.reference()));
@@ -2725,6 +2751,39 @@ fn publish_sealed_root(
         .publish(root_reference, &encoded)
         .map_err(HawDBError::from_storage_error)?;
     Ok(root)
+}
+
+/// Copies one complete block generation closure from the project object
+/// namespace into the branch object namespace. Identities are content
+/// addressed, so the copy preserves every reference and table binding.
+fn copy_block_generation_into_store(
+    project_root: &std::path::Path,
+    destination: &mut ImmutableObjectStore,
+    block_manifest: ObjectReference,
+) -> Result<()> {
+    let source =
+        ImmutableObjectStore::open(project_root).map_err(HawDBError::from_storage_error)?;
+    let references = crate::checkpoint_block_publication::checkpoint_block_generation_references(
+        &source,
+        block_manifest,
+    )
+    .map_err(HawDBError::from_storage_error)?;
+    let mut objects = vec![block_manifest, references.table(), references.manifest()];
+    objects.extend(references.descriptors().iter().map(|d| d.reference()));
+    objects.extend(references.descriptor_pages().iter().copied());
+    objects.extend(references.blocks().iter().copied());
+    for reference in objects {
+        match destination.publish(
+            reference,
+            &source
+                .read(reference)
+                .map_err(HawDBError::from_storage_error)?,
+        ) {
+            Ok(_) => {}
+            Err(error) => return Err(HawDBError::from_storage_error(error)),
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::store) fn checkpoint_artifact_relative_path<'path>(

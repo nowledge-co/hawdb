@@ -499,8 +499,33 @@ impl DurableStore {
 pub(super) use hawdb_storage::artifact_binding::admit_graph_manifest_binding;
 use hawdb_storage::artifact_binding::read_bound_graph_manifest;
 
+fn open_block_reader(
+    root: &Path,
+    canonical_manifest: crate::canonical::CanonicalSegmentManifest,
+    objects: crate::immutable_object::ImmutableObjectStore,
+    table: &crate::checkpoint_block_table::CheckpointBlockTable,
+    cache: Arc<SegmentCache>,
+    store_id: StoreId,
+    max_segment_bytes: NonZeroU64,
+) -> Result<Option<CanonicalSegmentReader>> {
+    CanonicalSegmentReader::open_blocks(
+        root.join(canonical_artifact_generation_file(
+            canonical_manifest.generation.0,
+        )),
+        canonical_manifest,
+        objects,
+        table,
+        cache,
+        store_id,
+        max_segment_bytes,
+    )
+    .map(Some)
+    .map_err(HawDBError::from_storage_error)
+}
+
 pub(super) fn load_published_canonical_segments(
     root: &Path,
+    immutable_object_root: Option<&Path>,
     durable_manifest: DurableManifest,
     cache: Arc<SegmentCache>,
     store_id: StoreId,
@@ -564,30 +589,62 @@ pub(super) fn load_published_canonical_segments(
                 "checkpoint block manifest format version is unsupported".into(),
             ));
         }
-        let objects = crate::immutable_object::ImmutableObjectStore::open(root)
+        let object_root = immutable_object_root.unwrap_or(root);
+        let objects = crate::immutable_object::ImmutableObjectStore::open(object_root)
             .map_err(HawDBError::from_storage_error)?;
         let references =
-            crate::checkpoint_block_publication::checkpoint_block_generation_references(
+            match crate::checkpoint_block_publication::checkpoint_block_generation_references(
                 &objects,
                 block_manifest,
-            )
-            .map_err(HawDBError::from_storage_error)?;
+            ) {
+                Ok(references) => references,
+                Err(_) if immutable_object_root.is_some() => {
+                    // The first checkpoint can precede branch admission and
+                    // keep its block closure in the project object namespace.
+                    let project_root = root
+                        .parent()
+                        .and_then(|parent| parent.parent())
+                        .and_then(|parent| parent.parent())
+                        .ok_or_else(|| {
+                            HawDBError::StorageIntegrity(
+                                "branch artifact path is missing its project root".into(),
+                            )
+                        })?;
+                    let fallback =
+                        crate::immutable_object::ImmutableObjectStore::open(project_root)
+                            .map_err(HawDBError::from_storage_error)?;
+                    let references =
+                        crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                            &fallback,
+                            block_manifest,
+                        )
+                        .map_err(HawDBError::from_storage_error)?;
+                    return open_block_reader(
+                        root,
+                        canonical_manifest,
+                        fallback,
+                        references.table_data(),
+                        cache,
+                        store_id,
+                        max_segment_bytes,
+                    );
+                }
+                Err(error) => return Err(HawDBError::from_storage_error(error)),
+            };
         if references.generation() != canonical_manifest.generation.0 {
             return Err(HawDBError::StorageIntegrity(
                 "checkpoint block generation does not match the canonical manifest".into(),
             ));
         }
-        return CanonicalSegmentReader::open_blocks(
-            root.join(canonical_artifact_generation_file(generation)),
+        return open_block_reader(
+            root,
             canonical_manifest,
             objects,
             references.table_data(),
             cache,
             store_id,
             max_segment_bytes,
-        )
-        .map(Some)
-        .map_err(HawDBError::from_storage_error);
+        );
     }
     let property_spills = load_published_property_spills(
         root,
