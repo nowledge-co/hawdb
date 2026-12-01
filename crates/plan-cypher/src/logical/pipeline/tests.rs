@@ -1841,3 +1841,157 @@ fn relationship_set_filters_storage_cannot_evaluate_bind_over_rows() {
         LogicalPlan::SetRelationshipProperty { .. }
     ));
 }
+
+/// The residual filter above a node product and each product leaf's own
+/// filter, keyed by the leaf's node variable.
+fn node_product_filters(
+    plan: &LogicalPlan,
+) -> (Option<Predicate>, BTreeMap<String, Option<Predicate>>) {
+    fn leaves(plan: &LogicalPlan, out: &mut BTreeMap<String, Option<Predicate>>) {
+        match plan {
+            LogicalPlan::NodeCartesianProduct { left, right } => {
+                leaves(left, out);
+                leaves(right, out);
+            }
+            LogicalPlan::NodeScan { variable, .. } => {
+                out.insert(variable.clone(), None);
+            }
+            LogicalPlan::Filter { predicate, input } => {
+                let LogicalPlan::NodeScan { variable, .. } = input.as_ref() else {
+                    panic!("product leaf is not a filtered scan: {plan:?}");
+                };
+                out.insert(variable.clone(), Some(predicate.clone()));
+            }
+            plan => panic!("unexpected product leaf: {plan:?}"),
+        }
+    }
+    let mut plan = plan;
+    loop {
+        match plan {
+            LogicalPlan::Project { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Distinct { input } => plan = input,
+            LogicalPlan::Filter { predicate, input }
+                if matches!(input.as_ref(), LogicalPlan::NodeCartesianProduct { .. }) =>
+            {
+                let mut out = BTreeMap::new();
+                leaves(input, &mut out);
+                return (Some(predicate.clone()), out);
+            }
+            LogicalPlan::NodeCartesianProduct { .. } => {
+                let mut out = BTreeMap::new();
+                leaves(plan, &mut out);
+                return (None, out);
+            }
+            plan => panic!("no node product in {plan:?}"),
+        }
+    }
+}
+
+fn filter_variables(predicate: &Option<Predicate>) -> BTreeSet<String> {
+    predicate
+        .as_ref()
+        .map(predicate_variables)
+        .unwrap_or_default()
+}
+
+#[test]
+fn node_product_applies_single_node_conjuncts_on_each_scan() {
+    let plan = |query: &str| {
+        let parameters = BTreeMap::from([("limit".to_string(), Value::Int(3))]);
+        node_product_filters(&plan_normalized_pipeline_query(query, &parameters).unwrap())
+    };
+    let sides = |names: &[&str]| -> BTreeMap<String, BTreeSet<String>> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), BTreeSet::from([name.to_string()])))
+            .collect()
+    };
+    let leaf_variables = |leaves: &BTreeMap<String, Option<Predicate>>| {
+        leaves
+            .iter()
+            .map(|(name, predicate)| (name.clone(), filter_variables(predicate)))
+            .collect::<BTreeMap<_, _>>()
+    };
+
+    // #2125: both bounds filter their own scan; nothing remains above.
+    let (residual, leaves) =
+        plan("MATCH (a:L), (b:L) WHERE a.id < 32 AND b.id < 32 RETURN a.id, b.id");
+    assert_eq!(residual, None);
+    assert_eq!(leaf_variables(&leaves), sides(&["a", "b"]));
+
+    // Cross-side equality stays above the product for hash-join lowering.
+    let (residual, leaves) =
+        plan("MATCH (a:L), (b:L) WHERE a.id < 3 AND b.id < 3 AND a.x = b.x RETURN a.id, b.id");
+    assert_eq!(
+        filter_variables(&residual),
+        BTreeSet::from(["a".to_string(), "b".to_string()])
+    );
+    assert!(!matches!(residual, Some(Predicate::And(_))), "{residual:?}");
+    assert_eq!(leaf_variables(&leaves), sides(&["a", "b"]));
+
+    // Inline property maps and WHERE conjuncts share the leaf filter;
+    // nested ANDs, NOT, IS NULL and parameters move too.
+    let (residual, leaves) = plan(
+        "MATCH (a:L {kind: 'x'}), (b:L) WHERE (a.id < $limit AND NOT b.id = 1) AND b.name IS NULL RETURN a.id, b.id",
+    );
+    assert_eq!(residual, None);
+    assert!(matches!(&leaves["a"], Some(Predicate::And(c)) if c.len() == 2));
+    assert!(matches!(&leaves["b"], Some(Predicate::And(c)) if c.len() == 2));
+
+    // Single-node relationship existence moves with the node.
+    let (residual, leaves) =
+        plan("MATCH (a:L), (b:L) WHERE (a)-[:R]->() AND b.id < 3 RETURN a.id, b.id");
+    assert_eq!(residual, None);
+    assert!(matches!(
+        &leaves["a"],
+        Some(Predicate::RelationshipExists { variable, .. }) if variable == "a"
+    ));
+
+    // A disjunction across sides cannot be split.
+    let (residual, leaves) =
+        plan("MATCH (a:L), (b:L) WHERE a.id < 3 OR b.id < 3 RETURN a.id, b.id");
+    assert!(matches!(residual, Some(Predicate::Or(_))));
+    assert!(leaves.values().all(Option::is_none), "{leaves:?}");
+
+    // Three inputs: each conjunct lands on its own scan; the cross conjunct
+    // stays above.
+    let (residual, leaves) = plan(
+        "MATCH (a:L), (b:L), (c:L) WHERE a.id < 2 AND b.id < 2 AND c.id < 2 AND a.x = c.x RETURN a.id, b.id, c.id",
+    );
+    assert_eq!(
+        filter_variables(&residual),
+        BTreeSet::from(["a".to_string(), "c".to_string()])
+    );
+    assert_eq!(leaf_variables(&leaves), sides(&["a", "b", "c"]));
+
+    // A conjunct over a variable bound by an earlier MATCH stays above.
+    let (residual, leaves) =
+        plan("MATCH (a:L) MATCH (b:L) WHERE a.id < 3 AND b.id < 3 RETURN a.id, b.id");
+    assert_eq!(
+        filter_variables(&residual),
+        BTreeSet::from(["a".to_string()])
+    );
+    assert_eq!(
+        leaf_variables(&leaves)["b"],
+        BTreeSet::from(["b".to_string()])
+    );
+}
+
+#[test]
+fn node_product_keeps_whole_predicate_above_when_a_conjunct_can_fail() {
+    // Pushing `b.id < 3` below would drop rows before `a.id + 1 > 2` could
+    // raise an error on them, and a pushed conjunct runs even when the other
+    // side is empty, so a fallible conjunct anywhere keeps the original plan.
+    for query in [
+        "MATCH (a:L), (b:L) WHERE a.id + 1 > 2 AND b.id < 3 RETURN a.id, b.id",
+        "MATCH (a:L), (b:L) WHERE b.id < 3 AND toInteger(a.name) > 2 RETURN a.id, b.id",
+        "MATCH (a:L), (b:L) WHERE a.id < 3 AND a.x < b.x RETURN a.id, b.id",
+    ] {
+        let (residual, leaves) =
+            node_product_filters(&plan_normalized_pipeline_query(query, &BTreeMap::new()).unwrap());
+        assert!(matches!(residual, Some(Predicate::And(_))), "{query}");
+        assert!(leaves.values().all(Option::is_none), "{query}");
+    }
+}

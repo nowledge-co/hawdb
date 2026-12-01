@@ -53,6 +53,7 @@ mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
 mod background_maintenance;
 mod canonical_snapshot;
+mod cartesian_predicate_pushdown;
 #[cfg(feature = "background-maintenance")]
 mod checkpoint_beside_queued_waiters;
 #[cfg(feature = "background-maintenance")]
