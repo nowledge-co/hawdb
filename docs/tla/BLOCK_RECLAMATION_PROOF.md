@@ -42,6 +42,17 @@ is not made selected or available by reclamation. This exercises reclamation
 with active readers and prepared publication, rather than disabling
 reclamation whenever either exists.
 
+Before a block preparation has a complete root to register, it owns a native
+`root-pins/unpublished` lease. The registered owner remains opaque to other
+collectors, so they defer project reclamation without holding the catalog
+metadata lock across preparation pauses. The guard follows the owned
+preparation into its candidate and retires only after a complete candidate
+root pin is registered, selector publication completes, or the preparation is
+abandoned. A crashed process loses this transient lease; branch existence and
+the authoritative head still come from durable catalog/head state. This maps
+the model's exclusion of `Reclaim` while the writer is building unpublished
+dependencies, rather than treating those dependencies as unreferenced garbage.
+
 ## Checked invariants
 
 | Invariant | Obligation |

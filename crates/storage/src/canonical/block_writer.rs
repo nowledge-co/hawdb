@@ -58,6 +58,8 @@ struct BlockMemory {
     entries: Option<Box<dyn RuntimeMemoryPermit>>,
     blooms: CheckpointAllocationOwner,
     pending_bloom_bytes: usize,
+    publication_bound: Option<usize>,
+    publication: Option<Box<dyn RuntimeMemoryPermit>>,
 }
 
 /// One canonical block generation prepared from ordered records.
@@ -77,13 +79,21 @@ pub(crate) struct BlockPreparation {
     artifact_digest: IntegrityHasher,
     artifact_len: u64,
     descriptors: Vec<CanonicalSegmentDescriptor>,
+    descriptor_tree: Option<GraphDescriptorTreeBuilder>,
+    descriptor_cursor: usize,
+    prepared_descriptor_tree: Option<crate::graph_descriptor_tree::PreparedGraphDescriptorTree>,
+    manifest: Option<CanonicalSegmentManifest>,
     entries: CheckpointBlockEntries,
+    generation_preparation: Option<checkpoint_block_publication::GenerationPreparation>,
+    max_block_bytes: u64,
     node_count: u64,
     relationship_count: u64,
     node_segment_count: u64,
     relationship_segment_count: u64,
     work: CheckpointWorkContext,
     spill_writer: PropertySpillWriter,
+    prepared_spill: Option<crate::property_spill::PreparedPropertySpillArtifact>,
+    spill_manifest: Option<PropertySpillManifest>,
     spill_path: PathBuf,
     finished: bool,
     // All associated buffers are declared above and drop before these leases.
@@ -149,13 +159,21 @@ impl BlockPreparation {
             artifact_digest,
             artifact_len: ARTIFACT_HEADER.len() as u64 + 8,
             descriptors: Vec::new(),
+            descriptor_tree: None,
+            descriptor_cursor: 0,
+            prepared_descriptor_tree: None,
+            manifest: None,
             entries: CheckpointBlockEntries::new(),
+            generation_preparation: None,
+            max_block_bytes: 0,
             node_count: 0,
             relationship_count: 0,
             node_segment_count: 0,
             relationship_segment_count: 0,
             work,
             spill_writer,
+            prepared_spill: None,
+            spill_manifest: None,
             spill_path,
             finished: false,
             memory: BlockMemory::default(),
@@ -293,86 +311,131 @@ impl BlockPreparation {
         let per_entry = 8
             * (std::mem::size_of::<CheckpointBlockEntry>()
                 + crate::checkpoint_block_table::BLOCK_TABLE_ENTRY_BYTES);
-        let block_read = self
-            .entries
-            .entries()
-            .iter()
-            .map(|entry| entry.block.byte_length)
-            .max()
-            .unwrap_or(0);
-        let publication_bytes = self
-            .entries
-            .len()
-            .checked_mul(per_entry)
-            .and_then(|bytes| {
-                bytes.checked_add(
-                    2 * crate::graph_descriptor_page::DEFAULT_GRAPH_DESCRIPTOR_VALUE_BYTES,
-                )
-            })
-            .and_then(|bytes| bytes.checked_add(usize::try_from(block_read).ok()?))
-            .and_then(|bytes| bytes.checked_add(64 * 1024))
-            .ok_or_else(|| {
-                CanonicalSegmentError::Corrupt(
-                    "block publication memory bound overflows usize".into(),
-                )
-            })?;
-        let _publication_memory = work.reserve_memory(publication_bytes)?;
-
-        let mut tree = create_canonical_descriptor_tree(
-            &self.descriptor_path,
-            self.generation,
-            self.source_commit_epoch,
-            work,
-            true,
-        )?;
-        for descriptor in &self.descriptors {
-            tree.push(
-                descriptor.descriptor_tree_key(),
-                descriptor.encode_descriptor_tree_value()?,
-            )?;
-        }
-        let tree = tree.finish_with_work_context(work)?;
-        let mut tree = tree;
-        let published_tree = tree.publish_with_work_context(work)?;
-        let integrity = self.artifact_digest.clone().finish();
-        let manifest = CanonicalSegmentManifest {
-            generation: self.generation,
-            source_commit_epoch: self.source_commit_epoch,
-            artifact_id: ARTIFACT_ID,
-            artifact_len: self.artifact_len,
-            artifact_digest: ContentDigest(integrity.crc32c.as_u64()),
-            artifact_sha256: integrity.sha256,
-            node_count: self.node_count,
-            relationship_count: self.relationship_count,
-            segment_count: self.descriptors.len() as u64,
-            node_segment_count: self.node_segment_count,
-            relationship_segment_count: self.relationship_segment_count,
-            descriptor_root_artifact: published_tree.root_artifact,
-            property_keys: Vec::new(),
+        let publication_bytes = if let Some(bound) = self.memory.publication_bound {
+            bound
+        } else {
+            let bound = self
+                .entries
+                .len()
+                .checked_mul(per_entry)
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        2 * crate::graph_descriptor_page::DEFAULT_GRAPH_DESCRIPTOR_VALUE_BYTES,
+                    )
+                })
+                .and_then(|bytes| bytes.checked_add(usize::try_from(self.max_block_bytes).ok()?))
+                .and_then(|bytes| bytes.checked_add(64 * 1024))
+                .ok_or_else(|| {
+                    CanonicalSegmentError::Corrupt(
+                        "block publication memory bound overflows usize".into(),
+                    )
+                })?;
+            self.memory.publication_bound = Some(bound);
+            bound
         };
-        manifest.validate()?;
-        let prepared_spill = self.spill_writer.finish_with_work_context(work)?;
-        let mut prepared_spill = prepared_spill;
-        let spill_output = prepared_spill.publish_with_work_context(&self.spill_path, work)?;
-        let generation = checkpoint_block_publication::publish_checkpoint_block_generation(
-            &mut self.store,
-            self.generation.0,
-            self.source_commit_epoch,
-            std::mem::take(&mut self.entries),
-        )?;
+        if self.memory.publication.is_none() {
+            self.memory.publication = work.reserve_memory(publication_bytes)?;
+        }
+
+        if self.manifest.is_none() {
+            if self.descriptor_tree.is_none() && self.prepared_descriptor_tree.is_none() {
+                self.descriptor_tree = Some(create_canonical_descriptor_tree(
+                    &self.descriptor_path,
+                    self.generation,
+                    self.source_commit_epoch,
+                    work,
+                    true,
+                )?);
+            }
+            if self.prepared_descriptor_tree.is_none() {
+                let tree = self
+                    .descriptor_tree
+                    .as_mut()
+                    .expect("owned descriptor builder");
+                tree.bind_checkpoint_attempt(work);
+                while self.descriptor_cursor < self.descriptors.len() {
+                    let descriptor = &self.descriptors[self.descriptor_cursor];
+                    tree.push(
+                        descriptor.descriptor_tree_key(),
+                        descriptor.encode_descriptor_tree_value()?,
+                    )?;
+                    self.descriptor_cursor += 1;
+                }
+                self.prepared_descriptor_tree = Some(tree.finish_with_work_context(work)?);
+                self.descriptor_tree = None;
+            }
+            let published_tree = self
+                .prepared_descriptor_tree
+                .as_mut()
+                .expect("finished descriptor tree remains owned until publication")
+                .publish_with_work_context(work)?;
+            let integrity = self.artifact_digest.clone().finish();
+            let manifest = CanonicalSegmentManifest {
+                generation: self.generation,
+                source_commit_epoch: self.source_commit_epoch,
+                artifact_id: ARTIFACT_ID,
+                artifact_len: self.artifact_len,
+                artifact_digest: ContentDigest(integrity.crc32c.as_u64()),
+                artifact_sha256: integrity.sha256,
+                node_count: self.node_count,
+                relationship_count: self.relationship_count,
+                segment_count: self.descriptors.len() as u64,
+                node_segment_count: self.node_segment_count,
+                relationship_segment_count: self.relationship_segment_count,
+                descriptor_root_artifact: published_tree.root_artifact,
+                property_keys: Vec::new(),
+            };
+            manifest.validate_with_work_context(work)?;
+            self.manifest = Some(manifest);
+            self.prepared_descriptor_tree = None;
+        }
+        if self.prepared_spill.is_none() && self.spill_manifest.is_none() {
+            self.prepared_spill = Some(self.spill_writer.finish_with_work_context(work)?);
+        }
+        if self.spill_manifest.is_none() {
+            let output = self
+                .prepared_spill
+                .as_mut()
+                .expect("finished spill remains owned until publication")
+                .publish_with_work_context(&self.spill_path, work)?;
+            self.spill_manifest = Some(output.manifest);
+            self.prepared_spill = None;
+        }
+        if self.generation_preparation.is_none() {
+            self.generation_preparation =
+                Some(checkpoint_block_publication::GenerationPreparation::new(
+                    self.generation.0,
+                    self.source_commit_epoch,
+                    std::mem::take(&mut self.entries),
+                )?);
+        }
+        let generation = loop {
+            if let Some(generation) = self
+                .generation_preparation
+                .as_mut()
+                .expect("owned generation publication")
+                .advance(&mut self.store, work)?
+            {
+                break generation;
+            }
+        };
+        self.generation_preparation = None;
         // Later checkpoint stages share the same working-memory floor.
         // Release the canonical metadata buffers before returning their leases.
         self.descriptors = Vec::new();
         self.memory.descriptors = None;
         self.memory.entries = None;
         self.memory.blooms = CheckpointAllocationOwner::default();
+        self.memory.publication = None;
         self.finished = true;
         Ok((
             CheckpointCanonicalManifest {
-                manifest,
+                manifest: self.manifest.take().expect("published canonical manifest"),
                 memory: CheckpointAllocationOwner::default(),
             },
-            spill_output.manifest,
+            self.spill_manifest
+                .take()
+                .expect("published spill manifest remains owned until completion"),
             generation,
         ))
     }
@@ -562,6 +625,7 @@ impl BlockPreparation {
         )? {
             PublishOutcome::Published | PublishOutcome::Reused => {}
         }
+        self.max_block_bytes = self.max_block_bytes.max(entry.block.byte_length);
         self.artifact_len = next_artifact_len;
         self.artifact_digest = next_artifact_digest;
         match self.kind {
@@ -610,7 +674,12 @@ impl From<crate::checkpoint_block::CheckpointBlockError> for CanonicalSegmentErr
 
 impl From<checkpoint_block_publication::CheckpointBlockPublicationError> for CanonicalSegmentError {
     fn from(error: checkpoint_block_publication::CheckpointBlockPublicationError) -> Self {
-        CanonicalSegmentError::Corrupt(error.to_string())
+        match error {
+            checkpoint_block_publication::CheckpointBlockPublicationError::Work(error) => {
+                Self::Work(error)
+            }
+            other => CanonicalSegmentError::Corrupt(other.to_string()),
+        }
     }
 }
 

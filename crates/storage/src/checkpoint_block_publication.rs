@@ -51,6 +51,9 @@ use crate::immutable_object::{
 };
 use std::fmt::{self, Display, Formatter};
 
+mod preparation;
+pub(crate) use preparation::{GenerationPreparation, InlineTableReceipt};
+
 /// Test faults at each block-generation publication boundary. Each fires once.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +226,7 @@ impl PublishedCheckpointBlocks {
 
 /// A published block generation: table, per-kind descriptors and generation
 /// manifest. The durable checkpoint manifest does not select it yet.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PublishedCheckpointBlockGeneration {
     generation: u64,
     table: ObjectReference,
@@ -360,6 +363,7 @@ impl PublishedCheckpointBlockTable {
 
 #[derive(Debug)]
 pub enum CheckpointBlockPublicationError {
+    Work(crate::background::CheckpointWorkError),
     Plan(CheckpointBlockPlanError),
     Table(CheckpointBlockTableError),
     Block(checkpoint_block::CheckpointBlockError),
@@ -376,6 +380,7 @@ pub enum CheckpointBlockPublicationError {
 impl Display for CheckpointBlockPublicationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Work(error) => Display::fmt(error, formatter),
             Self::Plan(error) => Display::fmt(error, formatter),
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Block(error) => Display::fmt(error, formatter),
@@ -399,6 +404,12 @@ impl Display for CheckpointBlockPublicationError {
 }
 
 impl std::error::Error for CheckpointBlockPublicationError {}
+
+impl From<crate::background::CheckpointWorkError> for CheckpointBlockPublicationError {
+    fn from(error: crate::background::CheckpointWorkError) -> Self {
+        Self::Work(error)
+    }
+}
 
 impl From<CheckpointBlockPlanError> for CheckpointBlockPublicationError {
     fn from(error: CheckpointBlockPlanError) -> Self {
@@ -728,7 +739,14 @@ fn authenticate_entry(
     entry: &CheckpointBlockEntry,
 ) -> Result<(), CheckpointBlockPublicationError> {
     let bytes = store.read(entry.block)?;
-    let block = checkpoint_block::decode(&bytes)?;
+    authenticate_entry_bytes(entry, &bytes)
+}
+
+fn authenticate_entry_bytes(
+    entry: &CheckpointBlockEntry,
+    bytes: &[u8],
+) -> Result<(), CheckpointBlockPublicationError> {
+    let block = checkpoint_block::decode(bytes)?;
     let header = block.header();
     if header.kind != entry.kind
         || header.bucket_start != entry.bucket_start

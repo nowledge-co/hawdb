@@ -226,6 +226,7 @@ pub(super) use hawdb_storage::checkpoint::CheckpointImage;
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedCheckpoint {
+    pub(super) _unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
     pub(super) checkpoint_graph_catalog: super::Catalog,
     pub(super) source_commit_epoch: u64,
     pub(super) source_checkpoint_epoch: u64,
@@ -559,6 +560,7 @@ impl DurableStore {
     pub(super) fn open_branch_runtime(
         runtime_path: &Path,
         artifact_path: &Path,
+        immutable_object_root: &Path,
         durability: DurabilityPolicy,
         replay_config: WalReplayConfig,
         read_only: bool,
@@ -566,13 +568,7 @@ impl DurableStore {
     ) -> Result<Self> {
         let mut options =
             Self::branch_runtime_open_options(read_only, load_rebuildable_artifacts, replay_config);
-        options.immutable_object_root = Some(
-            artifact_path
-                .parent()
-                .and_then(|parent| parent.parent())
-                .unwrap_or(artifact_path)
-                .join("objects"),
-        );
+        options.immutable_object_root = Some(immutable_object_root.to_path_buf());
         let mut store = Self::open_existing_with_artifacts(
             runtime_path,
             artifact_path,
@@ -595,16 +591,20 @@ impl DurableStore {
     pub(super) fn open_branch_runtime_read_only(
         runtime_path: &Path,
         artifact_path: &Path,
+        immutable_object_root: &Path,
         durability: DurabilityPolicy,
         replay_config: WalReplayConfig,
         load_rebuildable_artifacts: bool,
         mount: ReadOnlyBranchMount,
     ) -> Result<Self> {
+        let mut options =
+            Self::branch_runtime_open_options(true, load_rebuildable_artifacts, replay_config);
+        options.immutable_object_root = Some(immutable_object_root.to_path_buf());
         Self::open_existing_with_artifacts(
             runtime_path,
             artifact_path,
             durability,
-            Self::branch_runtime_open_options(true, load_rebuildable_artifacts, replay_config),
+            options,
             Some(mount),
         )
     }

@@ -653,3 +653,94 @@ fn block_writer_refuses_payload_allocation_when_governor_denies_new_memory() {
     drop(writer);
     cleanup(&root);
 }
+
+#[test]
+fn block_finish_resumes_every_io_cut_with_owned_spill_publication() {
+    use crate::background::CheckpointWorkProbe;
+    use crate::canonical::checkpoint_writer::tests::local;
+    use std::sync::atomic::Ordering;
+
+    let node = records().0.remove(0);
+    let make = |root: &Path| {
+        let work = CheckpointWorkContext::default();
+        let mut writer = BlockPreparation::new(BlockPreparationOptions {
+            object_root: root.join("objects"),
+            descriptor_path: root.join("canonical.hawdb"),
+            generation: ManifestGeneration(9),
+            source_commit_epoch: 11,
+            config: CanonicalSegmentConfig::default(),
+            spill_path: root.join("property-spill.hawdb"),
+            spill_tree: PersistentPropertySpillDescriptorTree::new(
+                crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                    root.join("property-spill.pages.hawdb"),
+                    root.join("property-spill.root.hawdb"),
+                ),
+                crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+            ),
+            work: work.clone(),
+        })
+        .unwrap();
+        writer.append_node(&node, &work).unwrap();
+        writer.finish_nodes(&work).unwrap();
+        writer
+    };
+    let baseline_root = test_root("finish-io-baseline");
+    let mut baseline = make(&baseline_root);
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let scheduler = local();
+    baseline.finish(&probe.context(scheduler.clone())).unwrap();
+    probe.assert_released(&scheduler);
+    let waves = probe.io_waves.load(Ordering::SeqCst);
+    assert!(waves > 1);
+    drop(baseline);
+    cleanup(&baseline_root);
+    let mut before_data = false;
+    let mut after_data = false;
+    for cut in 1..=waves {
+        let root = test_root(&format!("finish-io-{cut}"));
+        let mut writer = make(&root);
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        probe.cancel_on_io_wave.store(cut, Ordering::SeqCst);
+        let scheduler = local();
+        let stopped = probe.context(scheduler.clone());
+        assert!(writer.finish(&stopped).is_err(), "cut={cut}");
+        probe.assert_released(&scheduler);
+        if let Some(spill) = &writer.prepared_spill {
+            if spill.data_published_for_test() {
+                after_data = true;
+            } else {
+                before_data = true;
+            }
+        }
+        let fresh = CheckpointWorkContext::default();
+        let (manifest, spill, generation) = writer.finish(&fresh).unwrap();
+        assert_eq!(spill.value_count, 0);
+        let store = ImmutableObjectStore::open(root.join("objects")).unwrap();
+        let references = checkpoint_block_publication::checkpoint_block_generation_references(
+            &store,
+            generation.manifest(),
+        )
+        .unwrap();
+        let reader = CanonicalSegmentReader::open_blocks(
+            root.join("canonical.hawdb"),
+            manifest.manifest,
+            store,
+            references.table_data(),
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(1),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reader.get_node(node.id).unwrap(), Some(node.clone()));
+        drop(writer);
+        cleanup(&root);
+    }
+    assert!(
+        before_data,
+        "must stop after spill finish before data rename"
+    );
+    assert!(
+        after_data,
+        "must stop after data rename before descriptor publication"
+    );
+}

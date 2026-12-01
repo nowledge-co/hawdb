@@ -709,6 +709,14 @@ impl GraphStore {
             .store
             .take()
             .expect("published candidate owns its runtime");
+        drop(
+            candidate
+                .prepared
+                .as_mut()
+                .expect("published candidate owns its base")
+                ._unpublished
+                .take(),
+        );
         // These maps may contain many sealed run descriptors. Move their
         // ownership out of the serving store; the job drops them off the gate.
         candidate.retired_recovery_builders = Some((
@@ -813,6 +821,17 @@ impl CheckpointCandidate {
             let store = self.store.as_mut().expect("candidate owns a runtime");
             let manifest = self.bootstrap_manifest.expect("mounted candidate manifest");
             self.branch_root = store.prepare_checkpoint_branch_root(manifest, Some(work))?;
+            if self.branch_root.is_some() {
+                // Complete candidate root custody replaces the conservative
+                // unpublished lease before potentially long suffix replay.
+                drop(
+                    self.prepared
+                        .as_mut()
+                        .expect("candidate owns its base")
+                        ._unpublished
+                        .take(),
+                );
+            }
             self.bootstrap_stage = BootstrapStage::BranchPrepared;
         }
         if self.bootstrap_stage == BootstrapStage::BranchPrepared {

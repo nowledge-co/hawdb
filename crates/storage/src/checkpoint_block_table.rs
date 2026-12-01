@@ -25,6 +25,9 @@ use crate::immutable_object::{ObjectKind, ObjectReference};
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::fmt::{self, Display, Formatter};
 
+mod preparation;
+pub(crate) use preparation::TablePreparation;
+
 pub const BLOCK_TABLE_MAGIC: &[u8; 8] = b"SKNBLT01";
 pub const BLOCK_TABLE_FORMAT_VERSION: u16 = 2;
 pub const BLOCK_TABLE_HEADER_BYTES: usize = 16;
@@ -260,22 +263,7 @@ pub fn encode(table: &CheckpointBlockTable) -> Result<Vec<u8>, CheckpointBlockTa
     encoded.extend_from_slice(&entry_count.to_le_bytes());
     encoded.extend_from_slice(&0u16.to_le_bytes());
     for entry in &table.entries {
-        encoded.push(entry.kind as u8);
-        encoded.push(u8::from(entry.spill_namespace.is_some()) * FLAG_SPILL_NAMESPACE);
-        encoded.extend_from_slice(&entry.bucket_start.to_le_bytes());
-        encoded.extend_from_slice(&entry.bucket_end.to_le_bytes());
-        encoded.extend_from_slice(&entry.first_key.to_le_bytes());
-        encoded.extend_from_slice(&entry.last_key.to_le_bytes());
-        encoded.extend_from_slice(&entry.part.to_le_bytes());
-        encoded.extend_from_slice(&entry.record_count.to_le_bytes());
-        encoded.extend_from_slice(&entry.block.format_version.to_le_bytes());
-        encoded.extend_from_slice(&entry.block.byte_length.to_le_bytes());
-        encoded.extend_from_slice(entry.block.sha256.as_bytes());
-        encoded.extend_from_slice(
-            &entry
-                .spill_namespace
-                .map_or([0; SHA256_BYTES], |digest| *digest.as_bytes()),
-        );
+        preparation::append_entry(entry, &mut encoded);
     }
     debug_assert_eq!(
         encoded.len(),

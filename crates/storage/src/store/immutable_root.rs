@@ -1512,6 +1512,7 @@ impl GraphStore {
                 super::durable::DurableStore::open_branch_runtime_read_only(
                     &runtime_directory,
                     &artifact_directory,
+                    request.immutable_store_root,
                     request.durability,
                     request.replay_config,
                     true,
@@ -1532,6 +1533,7 @@ impl GraphStore {
                 super::durable::DurableStore::open_branch_runtime(
                     &runtime_directory,
                     &artifact_directory,
+                    request.immutable_store_root,
                     request.durability,
                     request.replay_config,
                     read_only,
@@ -4395,6 +4397,7 @@ pub(super) mod tests {
 
     mod branch_wal_reclamation;
     mod object_reclamation;
+    mod unpublished_block_publication;
 
     fn write_row(branch: &mut AdmittedBranchStore, body: &str) {
         let (store, catalog) = branch.store_and_catalog_mut();

@@ -21,8 +21,8 @@
 //! [`ObjectKind::CheckpointBlockDescriptor`] object, and the root binds the
 //! table identity it was built from.
 //!
-//! The descriptor is not selected by production checkpoints or readers yet.
-//! Manifest binding and reader routing remain Phase 1B work in #2020.
+//! Opt-in canonical block checkpoints bind these descriptors in their durable
+//! generation manifest; the default checkpoint layout remains monolithic.
 
 use crate::checkpoint_block::{
     CheckpointBlockKind, BLOCK_FORMAT_VERSION, MAX_CHECKPOINT_BLOCK_BYTES,
@@ -38,6 +38,9 @@ use crate::immutable_object::{
 };
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::fmt::{self, Display, Formatter};
+
+mod preparation;
+pub(crate) use preparation::{DescriptorPreparation, DescriptorReceipt};
 
 pub const BLOCK_DESCRIPTOR_MAGIC: &[u8; 8] = b"SKNBDS01";
 pub const BLOCK_DESCRIPTOR_FORMAT_VERSION: u16 = 1;

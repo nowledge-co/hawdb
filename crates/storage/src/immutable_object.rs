@@ -35,7 +35,9 @@ use std::sync::atomic::Ordering;
 
 mod block_mark;
 pub(crate) use block_mark::BlockMarkProgress;
+mod preparation;
 mod published;
+pub(crate) use preparation::{ObjectAuthentication, ObjectPublication};
 mod sealed;
 pub(crate) use published::skip_rehash as skip_published_rehash;
 pub(crate) use published::WrittenStamp as ObjectStamp;
@@ -1352,6 +1354,10 @@ impl ImmutableObjectStore {
             }
         }
         for (path, bytes) in staging {
+            if preparation::staging_is_live(&path)? {
+                report.retry_required = true;
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => {
                     report.reclaimed_staging_files += 1;

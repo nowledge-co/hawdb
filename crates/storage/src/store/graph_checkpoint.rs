@@ -73,6 +73,7 @@ struct PreparationStage {
     generation: u64,
     path: PathBuf,
     armed: bool,
+    unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
 }
 
 impl Drop for PreparationStage {
@@ -1290,12 +1291,41 @@ impl GraphStore {
         };
         if plan.stage.is_none() {
             let generation = durable.next_checkpoint_generation()?;
+            let unpublished = if self.checkpoint_block_mode
+                == crate::config::CheckpointBlockMode::Block
+                || durable.checkpoint_block_manifest.is_some()
+            {
+                self.branch_root_pin
+                    .as_ref()
+                    .map(|pin| {
+                        crate::immutable_object::BlockWork(Some(work)).block(
+                            HawDBError::from_storage_error,
+                            || {
+                                pin.registry().unpublished().map_err(|error| {
+                                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                                        HawDBError::from_storage_error(work.record_failure(
+                                            crate::background::CheckpointWorkError::Contended(
+                                                "unpublished checkpoint root custody",
+                                            ),
+                                        ))
+                                    } else {
+                                        HawDBError::from_storage_error(error)
+                                    }
+                                })
+                            },
+                        )
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let path = durable.prepare_checkpoint_staging(generation)?;
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
                 path,
                 armed: true,
+                unpublished,
             });
         }
         let stage = plan.stage.as_ref().expect("owned preparation generation");
@@ -1762,6 +1792,7 @@ impl GraphStore {
             // step. A denied step must leave its earlier plans in this state.
             let artifacts = plan.projected.take().expect("completed projection plan").1;
             Ok(PreparedCheckpoint {
+                _unpublished: plan.stage.as_mut().expect("owned preparation stage").unpublished.take(),
                 checkpoint_graph_catalog: catalog.clone(),
                 source_commit_epoch: commit_epoch,
                 source_checkpoint_epoch: durable.checkpoint_epoch,
@@ -1986,6 +2017,7 @@ impl GraphStore {
             self.publish_admitted_branch_root()?;
             checkpoint_publish_failpoint(CheckpointPublishStage::BranchHeadPublished)?;
         }
+        drop(prepared._unpublished.take());
         // Generation reclamation is post-commit maintenance. It must run only
         // after every in-memory view has adopted the published generation, and
         // its failure must not change the checkpoint outcome.

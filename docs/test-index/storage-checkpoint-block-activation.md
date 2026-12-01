@@ -34,6 +34,15 @@ Coverage:
 - candidate checkpoint publication seals a valid legacy artifact list and
   reaches blocks through the bound durable manifest rather than flattening
   block references into its 4,096-entry list;
+- two admitted branches interleave foreign reclamation with a work-refused
+  preparation after data-block or complete generation-manifest publication,
+  before candidate pinning. Both durability modes cover resume/publication and
+  abandonment, exact graph/relational read-write and read-only reopen through
+  the supplied object namespace, and replacement of unpublished
+  native custody by the completed candidate root pin. Owner:
+  `store::immutable_root::tests::unpublished_block_publication`, existing storage
+  unit lane; replay with
+  `cargo test --locked -p hawdb-storage --lib foreign_reclamation_preserves_block_preparation_before_candidate_pin`;
 - failpoints after block, table, descriptor page and generation-manifest
   publication, each verified to leave the previous complete generation;
 - bounded automatic reclamation with a zero block-metadata budget: the complete
@@ -47,6 +56,21 @@ Coverage:
   isolate mark behavior; this is not publication/power-loss evidence;
 - cancellation during a block flush: the accumulated records survive, the
   retry publishes them, and reopen returns every original record;
+- every I/O cut during canonical/spill finish and publication retains the
+  prepared builders and publication phases, including after spill data
+  publication; a fresh context completes and reopens the original node;
+- immutable-object publication and reuse keep 64 KiB progress through I/O
+  stops, complete under one admitted I/O wave per attempt, and protect their
+  original native staging files from an intervening bounded sweep
+  (`immutable_object::preparation::tests`, same storage unit lane; replay:
+  `cargo test --locked -p hawdb-storage --lib immutable_object::preparation::tests`);
+- a 129-block generation spanning descriptor leaves resumes with two I/O
+  admissions per attempt, including a stop partway through block authentication.
+  Every refusal retains the previous complete generation and releases active
+  I/O permits; completion passes full descriptor/table authentication and exact
+  typed node reads (`checkpoint_block_publication::preparation::tests`, same
+  storage unit lane; replay:
+  `cargo test --locked -p hawdb-storage --lib many_block_generation_resumes_small_io_reservations_without_restarting`);
 - first-record pruning after both a bucket and a size boundary, using distinct
   labels/property keys per boundary so earlier Bloom entries cannot mask loss,
   including reopen;
