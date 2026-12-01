@@ -272,3 +272,64 @@ admission (`checkpoint_context`) instead.
 
 Hosts that must not run without automatic checkpoints can compare
 `capacity_below_checkpoint_floor` after open and refuse to start.
+
+## The catch-up tail and resident delta (#2124)
+
+Memory is accounted in two separate budgets:
+
+- The runtime governor (`RuntimeGovernorConfig::memory_budget_bytes`) admits
+  the working memory of running tasks: query and checkpoint working memory,
+  the checkpoint floor, retained results.
+- Resident out-of-core delta, the graph changes not yet folded into the
+  canonical base, is bounded by `max_out_of_core_delta_bytes`, whether a
+  foreground commit wrote it or a checkpoint catch-up replayed it. Mutation
+  and replay admission refuse with `OutOfCoreDeltaLimitExceeded` before the
+  delta would cross it.
+
+A process therefore holds at most the runtime memory budget plus the delta
+limit (plus caches under their own budgets, such as the segment cache).
+`storage_pressure_snapshot().delta_bytes` (with `max_delta_bytes` and
+`delta_defer_bytes`) reports the resident delta against its limit;
+`StorageResidencyReport::estimated_delta_resident_bytes` is the same
+estimate. The governor snapshot never includes it.
+
+A round captures its source, builds the new base and then catches up the
+commits made meanwhile, replaying them onto its private candidate. While the
+candidate is private, that decoded tail duplicates records the serving store
+still holds, so it is the owner's working memory and the governor charges
+it: decoded values, rows copied out of shared pages and page growth, every
+lease reserved through the catch-up's work context
+(`CheckpointServedCharges`). The charge ends in the step that makes a store
+serve the candidate's data:
+
+| Path | Released when |
+|---|---|
+| Automatic round | the frontend adopts the selected store (`adopt_selected_checkpoint`) |
+| Direct publication into the caller's store | `publish_checkpoint_candidate` swaps the store |
+| Adoption refused (stale selection), or the handoff discarded on stop | at the refusal / discard |
+
+From then on the tail is ordinary resident delta. A snapshot or retired store
+that still shares those allocations keeps the values but not the charge;
+dropping it later releases nothing a second time. Everything a running task
+still uses as working memory stays charged: a round's own buffers, a
+candidate that has not been published or adopted, a parked candidate
+(`Pending`), and any lease reserved after the release.
+
+Before #2124 the leases stayed with a store-wide inventory that every
+snapshot and every later candidate inherited and that nothing trimmed: a
+checkpoint folded the delta into the base, yet the charge stayed for the
+life of the store. With writes overlapping a round, the charged tail alone
+could leave less than a floor of the budget free with no task running, so
+neither the automatic owner nor an explicit checkpoint could ever start
+again (permanent stall, reproduced on the mixed soak at 2 floors + 24 MiB).
+
+Publication refuses a candidate whose caught-up delta exceeds its
+`max_out_of_core_delta_bytes` with the typed `OutOfCoreDeltaLimitExceeded`
+(`fits_after_checkpoint = false`), before anything is published: the source
+WAL still holds the whole tail and the candidate stays reusable, so a later
+round catches up again once the delta fits. Adoption itself cannot grow the
+delta (it requires the frontend to be exactly the captured source), and after
+publication a refused adoption would fail closed, so the guard sits at the
+last point a round can still be refused. Replay admission already refuses
+each tail transaction that would cross the limit, so the guard only fires
+when the candidate's limit is lower than what it already holds.

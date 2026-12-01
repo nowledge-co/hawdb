@@ -1479,26 +1479,33 @@ impl Control {
             return Ok(());
         };
         self.handoff_ready.store(false, Ordering::Release);
-        let (old, reclamation) =
-            match selected
-                .store
-                .checkpoint_reclamation_context()
-                .and_then(|context| {
-                    store
-                        .adopt_selected_checkpoint(selected.store, selected.expected)
-                        .map(|old| (old, context))
-                }) {
-                Ok(value) => value,
-                Err(error) => {
-                    state.phase = Phase::Idle;
-                    state.stopping = true;
-                    state.report.waiting_for_handoff = false;
-                    state.report.failed_attempts += 1;
-                    self.failed.store(true, Ordering::Release);
-                    self.notify_all();
-                    return Err(error);
-                }
-            };
+        // Adoption makes the frontend serve the selected store, and with it
+        // the caught-up tail as resident delta: `adopt_selected_checkpoint`
+        // releases the tail's governor charge in that same step, and on its
+        // refusal path (#2124). A store refused before it is offered is
+        // released here.
+        let mut selected_store = selected.store;
+        let (old, reclamation) = match selected_store
+            .checkpoint_reclamation_context()
+            .inspect_err(|_| {
+                selected_store.release_decoded_checkpoint_charges();
+            })
+            .and_then(|context| {
+                store
+                    .adopt_selected_checkpoint(selected_store, selected.expected)
+                    .map(|old| (old, context))
+            }) {
+            Ok(value) => value,
+            Err(error) => {
+                state.phase = Phase::Idle;
+                state.stopping = true;
+                state.report.waiting_for_handoff = false;
+                state.report.failed_attempts += 1;
+                self.failed.store(true, Ordering::Release);
+                self.notify_all();
+                return Err(error);
+            }
+        };
         state.retired = Some(Retired {
             old,
             selected: reclamation,
@@ -1925,6 +1932,12 @@ impl Owner {
         // Joining the worker is insufficient when observers retain Control.
         // Release COW snapshots, open locks and builders outside the gate;
         // Selected/Retired retain admission until their storage is destroyed.
+        let mut owned = owned;
+        if let Some(selected) = &mut owned.2 {
+            // A discarded handoff never serves its tail: release the decoded
+            // tail's governor charge even if a reader still shares it (#2124).
+            selected.store.release_decoded_checkpoint_charges();
+        }
         drop(owned);
         let mut state = self
             .control
@@ -2471,9 +2484,12 @@ fn run(
                 if let Some(latest) = latest {
                     source = latest;
                 }
+                // The candidate's decoded tail is this owner's working memory
+                // until the frontend serves it; adoption releases it (#2124).
                 let work = CheckpointWorkContext::new(
                     preparation_report.attributed(admitted_task.clone()),
                 )
+                .with_served_charges(candidate.served_charges())
                 .with_scheduler(scheduler.clone())
                 .with_progress_counter(control.work_progress.clone());
                 candidate.catch_up_with_work_context(&source.store, &work)?;
@@ -3450,6 +3466,7 @@ mod tests {
     mod relational_schema_pending;
     mod retirement_io;
     mod schema_checkpoint_settle;
+    mod tail_release;
     mod working_memory_floor;
 
     use super::*;
@@ -3755,8 +3772,10 @@ mod tests {
         assert_eq!(governor.snapshot().active_background_tasks, 0);
         assert_eq!(governor.snapshot().active_background_io_slots, 0);
         assert_eq!(governor.snapshot().active_cpu_slots, 0);
-        // Stopping execution cannot uncharge decoded values in the adopted store.
-        assert!(governor.snapshot().admitted_memory_bytes > 0);
+        // Adoption released the decoded tail's charge: the adopted store
+        // serves those values as resident delta, which the delta limit
+        // bounds, not the governor (#2124).
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
         assert_eq!(store.commit_epoch(), 3);
         assert_eq!(store.node_count_for_label(None), 3);
         drop(owner);

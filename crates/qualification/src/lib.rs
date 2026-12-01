@@ -1418,8 +1418,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn small_mixed_soak_emits_non_production_typed_evidence() {
+    /// The small soak: two checkpoint floors plus the margin, over a raw
+    /// dataset twice that budget.
+    fn small_soak_config() -> (PathBuf, MixedSoakConfig) {
         let id = TEST_ID.fetch_add(1, Ordering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("hawdb-qualification-{}-{id}", std::process::id()));
@@ -1447,7 +1448,12 @@ mod tests {
         // Avoid treating shared-runner scheduling delays as workload failures.
         config.task_timeout = Duration::from_secs(120);
         assert!(raw_dataset_bytes(&config) >= 2 * config.runtime_memory_budget_bytes);
+        (root, config)
+    }
 
+    #[test]
+    fn small_mixed_soak_emits_non_production_typed_evidence() {
+        let (root, config) = small_soak_config();
         let report = run_mixed_soak(&config).unwrap();
 
         assert_eq!(report.protocol, MIXED_SOAK_PROTOCOL);
@@ -1505,5 +1511,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
+    }
+
+    /// Tasks that exceed their deadline release their permits: a soak whose
+    /// tasks time out ends with no task and no memory admitted (#2124).
+    #[test]
+    fn mixed_soak_task_timeouts_release_runtime_permits() {
+        let (root, mut config) = small_soak_config();
+        config.task_timeout = Duration::from_millis(1);
+        let report = run_mixed_soak(&config);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
+        let report = report.unwrap();
+
+        assert!(
+            report.runtime.deadline_exceeded_delta > 0,
+            "{:?}",
+            report.runtime
+        );
+        assert_eq!(report.runtime.final_active_foreground_tasks, 0);
+        assert_eq!(report.runtime.final_active_background_tasks, 0);
+        assert_eq!(report.runtime.final_active_blocking_tasks, 0);
+        assert_eq!(report.runtime.final_admitted_memory_bytes, 0);
+        assert!(
+            !report
+                .blocker_codes
+                .iter()
+                .any(|code| code == "runtime_permit_leak"),
+            "{:?}",
+            report.blocker_codes
+        );
     }
 }

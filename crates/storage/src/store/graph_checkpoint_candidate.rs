@@ -18,6 +18,7 @@ use super::durable::CheckpointReplayBoundary;
 use super::immutable_root::PreparedCheckpointBranchRoot;
 use super::*;
 use crate::relational::RelationalRecoverySourceBuilder;
+use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 use std::io::Write;
 
 #[path = "graph_checkpoint_candidate/reclamation.rs"]
@@ -55,6 +56,10 @@ mod unit_qos_tests;
 #[cfg(test)]
 #[path = "graph_checkpoint_candidate/incremental_memory_tests.rs"]
 mod incremental_memory_tests;
+
+#[cfg(test)]
+#[path = "graph_checkpoint_candidate/decoded_tail_release_tests.rs"]
+mod decoded_tail_release_tests;
 
 /// Identity of the complete foreground prefix from which a worker publishes.
 /// Opaque fields prevent a facade caller from manufacturing a partial receipt.
@@ -438,14 +443,21 @@ impl GraphStore {
             });
         if !valid {
             // A selected checkpoint is already disk authority. Never continue
-            // appending to an old WAL after a failed frontend handoff.
+            // appending to an old WAL after a failed frontend handoff. The
+            // refused store is dropped with its decoded tail: release that
+            // charge now, whoever else still shares the values (#2124).
+            selected.release_decoded_checkpoint_charges();
             self.integrity_poisoned.store(true, AtomicOrdering::Release);
             return Err(HawDBError::StorageIntegrity(
                 "selected checkpoint does not match the complete foreground prefix".into(),
             ));
         }
         selected.inherit_live_checkpoint_ownership(self);
-        Ok(std::mem::replace(self, selected))
+        let old = std::mem::replace(self, selected);
+        // This store now serves the caught-up tail as resident delta, bounded
+        // by `max_out_of_core_delta_bytes`, not by the governor (#2124).
+        self.release_decoded_checkpoint_charges();
+        Ok(old)
     }
 
     fn inherit_live_checkpoint_ownership(&mut self, source: &mut Self) {
@@ -595,6 +607,42 @@ impl GraphStore {
         self.publish_checkpoint_candidate_inner(candidate, oldest_reader_commit_epoch, None)
     }
 
+    /// Refuses to publish a candidate whose caught-up resident delta exceeds
+    /// `max_out_of_core_delta_bytes` (#2124).
+    ///
+    /// After adoption the tail is governed by that limit alone, not by the
+    /// runtime governor, so it must not overshoot it silently. This is the
+    /// last point a round can refuse: publication makes the candidate disk
+    /// authority, after which a refused adoption fails closed. Here nothing
+    /// has been published, the source WAL still holds the whole tail and the
+    /// candidate stays reusable, so a later round catches up again. Replay
+    /// admission already refuses each tail transaction that would cross the
+    /// limit and the frontend's commits respect it, so this only fires when
+    /// the candidate's limit is lower than what it already holds.
+    fn ensure_caught_up_delta_fits(next: &Self) -> Result<()> {
+        if !next.canonical_base_out_of_core {
+            return Ok(());
+        }
+        let Some(limit) = next.max_out_of_core_delta_bytes else {
+            return Ok(());
+        };
+        let current = next.estimated_delta_resident_bytes();
+        if current > limit {
+            return Err(HawDBError::out_of_core_delta_limit_exceeded(
+                OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    current,
+                    0,
+                    limit,
+                    // The refused operation is the checkpoint itself, as for
+                    // a replay refusal (#2093).
+                    false,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn publish_checkpoint_candidate_inner(
         &mut self,
         candidate: &mut CheckpointCandidate,
@@ -626,6 +674,12 @@ impl GraphStore {
             ));
         }
         candidate.finish_catch_up()?;
+        Self::ensure_caught_up_delta_fits(
+            candidate
+                .store
+                .as_ref()
+                .expect("validated candidate owns its runtime"),
+        )?;
         let prepared = candidate
             .prepared
             .as_ref()
@@ -742,6 +796,13 @@ impl GraphStore {
             .expect("published candidate owns its catalog");
         let old = std::mem::replace(self, next);
         candidate.retired_store = Some(old);
+        if pinned_reader_generations.is_some() {
+            // The caller's store serves the published candidate at once:
+            // its caught-up tail is resident delta from here on (#2124). The
+            // deferred entry publishes into the automatic owner's captured
+            // source instead; the frontend releases there on adoption.
+            self.release_decoded_checkpoint_charges();
+        }
         if let Some(pinned_reader_generations) = pinned_reader_generations {
             let owner = self.branch_lease.clone();
             if let Some(durable) = &mut self.durable {
@@ -1088,7 +1149,8 @@ impl CheckpointCandidate {
         source: &GraphStore,
         task: &RuntimeTaskContext,
     ) -> Result<CheckpointWalTail> {
-        let mut work = crate::background::CheckpointWorkContext::new(task.clone());
+        let mut work = crate::background::CheckpointWorkContext::new(task.clone())
+            .with_served_charges(self.served_charges());
         if let Some(scheduler) = &self.scheduler {
             work = work.with_scheduler(scheduler.clone());
         }
@@ -1111,6 +1173,22 @@ impl CheckpointCandidate {
         work.classify(|work| self.catch_up_checked(source, work))
     }
 
+    /// The catch-up leases of this candidate, created on first use. A
+    /// caller passing its own work context records into these with
+    /// [`crate::background::CheckpointWorkContext::with_served_charges`]
+    /// (#2124).
+    #[doc(hidden)]
+    pub fn served_charges(&mut self) -> Arc<crate::background::CheckpointServedCharges> {
+        let store = self
+            .store
+            .as_mut()
+            .expect("an unpublished candidate owns its runtime");
+        store
+            .checkpoint_served_charges
+            .get_or_insert_with(crate::background::CheckpointServedCharges::new)
+            .clone()
+    }
+
     fn catch_up_checked(
         &mut self,
         source: &GraphStore,
@@ -1119,6 +1197,11 @@ impl CheckpointCandidate {
         let _stage = crate::background::CheckpointChargeScope::enter(
             crate::background::CheckpointChargeSource::CatchUp,
         );
+        if let Some(charges) = work.served_charges()
+            && let Some(store) = self.store.as_mut()
+        {
+            store.checkpoint_served_charges.get_or_insert(charges);
+        }
         source.ensure_usable()?;
         replay_checkpoint(work)?;
         self.validate_source(source)?;
