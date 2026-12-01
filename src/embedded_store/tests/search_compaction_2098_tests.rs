@@ -24,7 +24,7 @@ use crate::search::{
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const BOOTSTRAP_DOCUMENTS: usize = 8;
+pub(super) const BOOTSTRAP_DOCUMENTS: usize = 8;
 
 fn row(id: usize) -> SearchProjectionRow {
     SearchProjectionRow {
@@ -38,7 +38,7 @@ fn row(id: usize) -> SearchProjectionRow {
     }
 }
 
-fn delta(id: usize) -> SearchProjectionDelta {
+pub(super) fn delta(id: usize) -> SearchProjectionDelta {
     SearchProjectionDelta {
         upserts: vec![row(id)],
         max_operations: Some(1),
@@ -46,7 +46,7 @@ fn delta(id: usize) -> SearchProjectionDelta {
     }
 }
 
-fn files(root: &Path) -> BTreeSet<String> {
+pub(super) fn files(root: &Path) -> BTreeSet<String> {
     std::fs::read_dir(root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -98,7 +98,9 @@ fn pairwise() -> SearchOutOfCoreSegmentCompactionPolicy {
 }
 
 /// Bootstrap segment plus three single-document delta segments, all level 0.
-fn four_segment_store(name: &str) -> (PathBuf, EmbeddedStoreHandle, EmbeddedStoreOpenOptions) {
+pub(super) fn four_segment_store(
+    name: &str,
+) -> (PathBuf, EmbeddedStoreHandle, EmbeddedStoreOpenOptions) {
     let root = unique_embedded_store_test_dir(name);
     bootstrap(&root.join("search"));
     let (handle, options) = open_maintained(&root);
@@ -131,7 +133,7 @@ fn all_ids() -> Vec<String> {
         .collect()
 }
 
-fn check_search(handle: &EmbeddedStoreHandle, label: &str) {
+pub(super) fn check_search(handle: &EmbeddedStoreHandle, label: &str) {
     for id in [0, BOOTSTRAP_DOCUMENTS + 1, BOOTSTRAP_DOCUMENTS + 3] {
         let hits = text_hits(handle, &format!("compactiontoken{id}"));
         eprintln!("{label}: compactiontoken{id} -> {hits:?}");

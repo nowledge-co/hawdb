@@ -781,13 +781,19 @@ fn delta_finish_rechecks_consumer_ownership_before_publication() {
             } else {
                 Some(SearchProjectionPublishLease::acquire_for_consumer(&root.0).unwrap())
             };
-            let expected = if binding.is_some() {
-                "registered projection requires its consumer owner"
-            } else {
-                "another search projection publication is active"
-            };
             let error = update.finish().unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
+            if binding.is_some() {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("registered projection requires its consumer owner"),
+                    "{error}"
+                );
+            } else {
+                // A live publisher is a typed, retryable busy refusal.
+                assert!(matches!(error, HawDBError::ProjectionBusy), "{error:?}");
+                assert!(error.is_retryable());
+            }
             assert_eq!(memory.ledger.snapshot().used_bytes, 0);
             assert_no_stage(&root.0);
             assert_eq!(std::fs::read(&manifest).unwrap(), before);
@@ -859,4 +865,74 @@ fn vectorless_compaction_preserves_dimension_of_unselected_segments() {
         vec![vector_row.into_document()]
     );
     assert_eq!(reopened.document_count(), 5);
+}
+
+/// Two publishers race for one projection's publication lease (for example a
+/// compaction and a vector delta). The loser gets the typed, retryable
+/// `ProjectionBusy`, never an untyped `Storage` error a host would treat as
+/// corruption; it changes no file, and the same delta succeeds once retried.
+#[test]
+fn racing_publisher_gets_retryable_projection_busy_and_retry_publishes() {
+    use crate::out_of_core::{SearchProjectionPublishLease, OUT_OF_CORE_MANIFEST_FILE};
+
+    fn listing(root: &std::path::Path) -> BTreeSet<String> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    for with_context in [false, true] {
+        let root = Fixture::new();
+        let manifest = root.0.join(OUT_OF_CORE_MANIFEST_FILE);
+        let prepare = || {
+            let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+            if with_context {
+                SearchOutOfCoreGenerationWriter::prepare_delta_with_context(
+                    &reader,
+                    delta(),
+                    Default::default(),
+                    RuntimeTaskContext::default().with_memory_reservation(
+                        RuntimeMemoryReservation::new(32 * 1024 * 1024, 0),
+                    ),
+                )
+            } else {
+                SearchOutOfCoreGenerationWriter::prepare_delta(&reader, delta(), Default::default())
+            }
+            .unwrap()
+        };
+        let base_generation = SearchOutOfCoreReader::open(&root.0).unwrap().generation();
+        let before_manifest = std::fs::read(&manifest).unwrap();
+        let before_files = listing(&root.0);
+        let update = prepare();
+        let memory = update.writer.memory.clone();
+
+        // The winning publisher holds the lease across its publication.
+        let winner = SearchProjectionPublishLease::acquire(&root.0).unwrap();
+        let error = update.finish().unwrap_err();
+        assert!(matches!(error, HawDBError::ProjectionBusy), "{error:?}");
+        assert!(error.is_retryable());
+        assert_eq!(error.code(), "projection_busy");
+        assert_eq!(memory.ledger.snapshot().used_bytes, 0);
+        assert_no_stage(&root.0);
+        assert_eq!(std::fs::read(&manifest).unwrap(), before_manifest);
+        assert_eq!(listing(&root.0), before_files);
+        assert_eq!(
+            SearchOutOfCoreReader::open(&root.0).unwrap().generation(),
+            base_generation
+        );
+        drop(winner);
+
+        // Retrying the refused delta after the winner releases publishes it.
+        let (_, build, _) = prepare().finish().unwrap();
+        let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+        assert!(build.generation > base_generation);
+        assert_eq!(reader.generation(), build.generation);
+        assert_eq!(reader.source_graph_commit_epoch(), Some(19));
+        let ids = ["a", "b", "c", "z"].map(|id| format!("memory:{id}"));
+        assert_eq!(
+            reader.hydrate_documents(&ids).unwrap().documents,
+            ["a", "b", "c", "z"].map(|id| row(id).into_document())
+        );
+    }
 }

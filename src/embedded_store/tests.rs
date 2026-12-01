@@ -8086,6 +8086,7 @@ mod search_manifest_limit_tests;
 mod search_marker_tests;
 mod search_projection_document_lookup_tests;
 mod search_projection_rebuild_tests;
+mod search_publication_busy_tests;
 mod stale_memory_pressure_tests;
 mod storage_pressure_tests;
 mod system_schema_tests;

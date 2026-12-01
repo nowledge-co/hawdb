@@ -31,6 +31,18 @@ Public query APIs, logical limits, defaults and persisted encodings are unchange
   the native exclusive handle lock; [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
   excludes overlapping exclusive locks, including separately opened handles.
 
+## Contention
+
+Publication is exclusive per projection root. A publisher (generation writer,
+delta or catch-up, compaction, cleanup, consumer owner) that finds the lease,
+the source-root process lock or an initializing/retiring root held by another
+operation is refused with the typed `HawDBError::ProjectionBusy` (code
+`projection_busy`, `is_retryable()` true) before any side effect: no stage
+survives and the active manifest and files are unchanged. Retry the same call
+after the holder finishes. Contention is never reported as `Storage` or
+`StorageIntegrity`; hosts must not treat it as corruption or poison their
+runtime. Cleanup that cannot take the lease defers (`retry_required`) instead.
+
 ## Consumer control-record admission
 
 The consumer binding check remains inside the same publication lease. Its joined
