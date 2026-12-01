@@ -1342,6 +1342,32 @@ impl EmbeddedStoreHandle {
         self.finish_canonical_read(result)
     }
 
+    /// Executes caller-owned reads on one immutable view under one admission
+    /// context. Individual statements retain their configured result limits.
+    /// The transaction inherits cancellation, deadline and admitted resources;
+    /// callers need not attach them again to each query. Hosts that page must
+    /// additionally bound cumulative scan work and discard partial aggregates
+    /// when the callback fails. A stopped context cannot publish success.
+    pub fn with_read_transaction_context<T>(
+        &self,
+        max_estimated_payload_bytes: usize,
+        task_context: &RuntimeTaskContext,
+        operation: impl FnOnce(&mut crate::DatabaseReadTransaction) -> Result<T>,
+    ) -> Result<T> {
+        task_context.checkpoint()?;
+        let (_permit, mut transaction) = self.canonical_read_transaction_with_context(
+            max_estimated_payload_bytes,
+            None,
+            task_context,
+        )?;
+        task_context.checkpoint()?;
+        let result = operation(&mut transaction).and_then(|output| {
+            task_context.checkpoint()?;
+            Ok(output)
+        });
+        self.finish_canonical_read(result)
+    }
+
     /// Executes App-owned Cypher and PostgreSQL reads against one immutable
     /// graph/relational snapshot while the search projection is pinned.
     /// Budgets are cumulative across every statement in the callback.
