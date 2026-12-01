@@ -11,6 +11,12 @@
 //! skips merges whose vectors exceed the DiskANN build bound instead of
 //! selecting them and being refused on every call.
 
+// Helpers serve the `background-maintenance` tests; the minimal build omits them.
+#![cfg_attr(
+    not(feature = "background-maintenance"),
+    allow(dead_code, unused_imports)
+)]
+
 use super::*;
 use crate::search::{
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionStopReason,
@@ -339,7 +345,7 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .clone();
     let snapshot = governor.snapshot();
     let free = snapshot.limits.memory_budget_bytes - snapshot.admitted_memory_bytes;
-    let reservation = super::super::IncrementalSearchMaintenanceOptions::default()
+    let reservation = super::super::super::IncrementalSearchMaintenanceOptions::default()
         .working_memory_bytes
         .get();
     assert!(free > reservation, "{snapshot:?}");
@@ -485,333 +491,342 @@ fn issue_2098_direct_unbound_compaction_reclaims_superseded_generations() {
 // Suspicion B: DiskANN construction budget for compaction outputs.
 // ---------------------------------------------------------------------------
 
-/// Mem's embedding width (Qwen3-Embedding-0.6B).
-const DIMENSION: usize = 1024;
+// The DiskANN bound lives in `hawdb-vector-projection`, which only builds
+// with `vector-search` (the minimal unit-test binary omits it).
+#[cfg(feature = "vector-search")]
+mod diskann_budget {
+    use super::*;
 
-fn diskann_default_config(
-    max_working_bytes: usize,
-) -> hawdb_vector_projection::diskann::DiskAnnBuildConfig {
-    // The out-of-core writer maps `VectorIndexBackend::default()` (DiskANN,
-    // degree 32, beam 128, alpha 1.2, no LSG) and caps the bound by
-    // `rabitq_build_memory_bytes`.
-    let hawdb_core::VectorIndexBackend::DiskAnn {
-        max_degree,
-        build_beam,
-        alpha_milli,
-        lsg,
-    } = hawdb_core::VectorIndexBackend::default()
-    else {
-        panic!("default vector backend is not DiskANN");
-    };
-    assert!(lsg.is_none());
-    hawdb_vector_projection::diskann::DiskAnnBuildConfig {
-        max_degree: max_degree as usize,
-        build_beam: build_beam as usize,
-        alpha: f64::from(alpha_milli) / 1000.0,
-        lsg: None,
-        max_working_bytes,
-        max_build_threads: std::num::NonZeroUsize::MAX,
-    }
-}
+    /// Mem's embedding width (Qwen3-Embedding-0.6B).
+    const DIMENSION: usize = 1024;
 
-fn fits(count: usize, dimension: usize, budget: usize) -> bool {
-    hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
-        count,
-        dimension,
-        diskann_default_config(budget),
-    )
-    .is_ok()
-}
-
-fn max_fitting(dimension: usize, budget: usize) -> usize {
-    let (mut low, mut high) = (0usize, budget);
-    while low < high {
-        let middle = low + (high - low).div_ceil(2);
-        if fits(middle, dimension, budget) {
-            low = middle;
-        } else {
-            high = middle - 1;
+    fn diskann_default_config(
+        max_working_bytes: usize,
+    ) -> hawdb_vector_projection::diskann::DiskAnnBuildConfig {
+        // The out-of-core writer maps `VectorIndexBackend::default()` (DiskANN,
+        // degree 32, beam 128, alpha 1.2, no LSG) and caps the bound by
+        // `rabitq_build_memory_bytes`.
+        let hawdb_core::VectorIndexBackend::DiskAnn {
+            max_degree,
+            build_beam,
+            alpha_milli,
+            lsg,
+        } = hawdb_core::VectorIndexBackend::default()
+        else {
+            panic!("default vector backend is not DiskANN");
+        };
+        assert!(lsg.is_none());
+        hawdb_vector_projection::diskann::DiskAnnBuildConfig {
+            max_degree: max_degree as usize,
+            build_beam: build_beam as usize,
+            alpha: f64::from(alpha_milli) / 1000.0,
+            lsg: None,
+            max_working_bytes,
+            max_build_threads: std::num::NonZeroUsize::MAX,
         }
     }
-    low
-}
 
-/// Characterizes the preflight the compaction writer runs before reading any
-/// source vector (`DiskAnnArtifactBuilder::new`).
-#[test]
-fn issue_2098_diskann_bound_at_default_budget_and_mem_dimension() {
-    let defaults = crate::SearchOutOfCoreGenerationBuildOptions::default();
-    let maintenance = super::super::IncrementalSearchMaintenanceOptions::default();
-    assert_eq!(maintenance.build_options, defaults);
-    assert!(matches!(
-        defaults.vector_backend,
-        Some(hawdb_core::VectorIndexBackend::DiskAnn { .. })
-    ));
-    let budget = defaults.rabitq_build_memory_bytes.get();
-    let segment = defaults.max_content_documents.get();
-    let maximum = max_fitting(DIMENSION, budget);
-    let config = diskann_default_config(budget);
-    let bound = |count| {
-        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(count, DIMENSION, config)
-    };
-    let unbounded = |count| {
+    fn fits(count: usize, dimension: usize, budget: usize) -> bool {
         hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
             count,
+            dimension,
+            diskann_default_config(budget),
+        )
+        .is_ok()
+    }
+
+    fn max_fitting(dimension: usize, budget: usize) -> usize {
+        let (mut low, mut high) = (0usize, budget);
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            if fits(middle, dimension, budget) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        low
+    }
+
+    /// Characterizes the preflight the compaction writer runs before reading any
+    /// source vector (`DiskAnnArtifactBuilder::new`).
+    #[test]
+    fn issue_2098_diskann_bound_at_default_budget_and_mem_dimension() {
+        let defaults = crate::SearchOutOfCoreGenerationBuildOptions::default();
+        let maintenance = super::super::super::IncrementalSearchMaintenanceOptions::default();
+        assert_eq!(maintenance.build_options, defaults);
+        assert!(matches!(
+            defaults.vector_backend,
+            Some(hawdb_core::VectorIndexBackend::DiskAnn { .. })
+        ));
+        let budget = defaults.rabitq_build_memory_bytes.get();
+        let segment = defaults.max_content_documents.get();
+        let maximum = max_fitting(DIMENSION, budget);
+        let config = diskann_default_config(budget);
+        let bound = |count| {
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+                count, DIMENSION, config,
+            )
+        };
+        let unbounded = |count| {
+            hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+                count,
+                DIMENSION,
+                diskann_default_config(usize::MAX),
+            )
+            .unwrap()
+        };
+        eprintln!(
+            "budget {budget} bytes, d {DIMENSION}, max_content_documents {segment}: \
+             max fitting vectors {maximum}; bound({maximum}) = {:?}; bound({}) = {:?}; \
+             bound({segment}) = {:?}; bound({}) = {:?}; per-vector delta = {}",
+            bound(maximum),
+            maximum + 1,
+            bound(maximum + 1),
+            bound(segment),
+            2 * segment,
+            bound(2 * segment),
+            unbounded(10_001) - unbounded(10_000),
+        );
+        // 128 MiB (#2098): two full 8,192-document segments merge; four do not.
+        assert_eq!(budget, 128 * 1024 * 1024);
+        assert!(fits(2 * segment, DIMENSION, budget));
+        assert!(!fits(4 * segment, DIMENSION, budget));
+        assert!(fits(maximum, DIMENSION, budget));
+        assert!(!fits(maximum + 1, DIMENSION, budget));
+        // The default maintenance reservation leaves the full budget beside the
+        // lexical build memory.
+        assert!(
+            maintenance.working_memory_bytes.get()
+                >= (budget as u64) + defaults.lexical_build_memory_bytes.get()
+        );
+    }
+
+    fn unit_vector(id: usize) -> Vec<f32> {
+        let mut state = (id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut vector: Vec<f32> = (0..DIMENSION)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+            })
+            .collect();
+        let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+        vector.iter_mut().for_each(|value| *value /= norm);
+        vector
+    }
+
+    fn vector_row(id: usize) -> SearchProjectionRow {
+        SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("v{id}"),
+            title: format!("vector {id}"),
+            body: format!("vectortoken{id} shared body"),
+            embedding: Some(unit_vector(id)),
+            source_id: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// Segment descriptor files on disk (one per content segment generation;
+    /// superseded ones count until cleanup removes them).
+    fn segment_files(root: &Path) -> usize {
+        files(root)
+            .iter()
+            .filter(|name| {
+                name.strip_prefix("search_projection_segments.")
+                    .and_then(|rest| rest.strip_suffix(".hawdb"))
+                    .is_some_and(|number| number.parse::<u64>().is_ok())
+            })
+            .count()
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Outcome {
+        Completed {
+            sources: usize,
+            documents: usize,
+            vectors: usize,
+        },
+        Stopped {
+            reason: String,
+            skipped_for_vector_budget: usize,
+        },
+        Refused {
+            error: String,
+            retryable: bool,
+        },
+    }
+
+    /// Builds `deltas` delta publications of `per_delta` 1024-d vectors on top of
+    /// a small vector-free bootstrap, then calls handle compaction repeatedly.
+    fn run_vector_compactions(
+        name: &str,
+        maintenance: super::super::super::IncrementalSearchMaintenanceOptions,
+        per_delta: usize,
+        deltas: usize,
+        calls: usize,
+    ) -> Vec<Outcome> {
+        let root = unique_embedded_store_test_dir(name);
+        let search_path = root.join("search");
+        {
+            let mut index = SearchIndex::open(&search_path).unwrap();
+            for id in 0..BOOTSTRAP_DOCUMENTS {
+                let mut bootstrap = row(id);
+                bootstrap.embedding = None;
+                index.upsert_projection_row(bootstrap).unwrap();
+            }
+            index.checkpoint().unwrap();
+        }
+        let options = EmbeddedStoreOpenOptions::with_search_projection(
+            root.join("graph"),
+            search_path.clone(),
+            GraphMode::WritableCutover,
+        )
+        .with_incremental_search_maintenance(maintenance);
+        let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+        for publication in 0..deltas {
+            let started = std::time::Instant::now();
+            let first = publication * per_delta;
+            let report = handle
+                .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
+                    upserts: (first..first + per_delta).map(vector_row).collect(),
+                    max_operations: Some(per_delta),
+                    ..Default::default()
+                })
+                .unwrap();
+            eprintln!(
+                "{name}: delta {publication} upserted {} in {:?}; segment files now {}",
+                report.upserted_documents,
+                started.elapsed(),
+                segment_files(&search_path)
+            );
+        }
+        let mut outcomes = Vec::new();
+        for call in 0..calls {
+            let started = std::time::Instant::now();
+            let outcome = match handle.compact_search_projection_segments_with_context(
+                SearchOutOfCoreSegmentCompactionPolicy::default(),
+                Default::default(),
+                Default::default(),
+            ) {
+                Ok(report) => match report.compaction() {
+                    Some(compaction) => Outcome::Completed {
+                        sources: compaction.source_segment_count(),
+                        documents: compaction.build().document_count,
+                        vectors: compaction.build().vector_document_count,
+                    },
+                    None => Outcome::Stopped {
+                        reason: format!("{:?}", report.stop_reason()),
+                        skipped_for_vector_budget: report.skipped_for_vector_budget(),
+                    },
+                },
+                Err(error) => Outcome::Refused {
+                    retryable: error.is_retryable(),
+                    error: format!("{error} | {error:?}"),
+                },
+            };
+            eprintln!(
+                "{name}: compaction call {call} ({:?}): {outcome:?}; segment files now {}",
+                started.elapsed(),
+                segment_files(&search_path)
+            );
+            let stop = matches!(outcome, Outcome::Stopped { .. });
+            outcomes.push(outcome);
+            if stop {
+                break;
+            }
+        }
+        let hits = handle
+            .search_candidates(&SearchCandidateRequest::text("vectortoken3", 3))
+            .unwrap()
+            .into_bounded()
+            .result
+            .hits
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>();
+        eprintln!("{name}: vectortoken3 -> {hits:?}");
+        assert_eq!(hits.first().map(String::as_str), Some("memory:v3"));
+        let snapshot = handle.runtime_governor_snapshot().unwrap();
+        assert_eq!(snapshot.admissions, snapshot.completions);
+        drop(handle);
+        std::fs::remove_dir_all(&root).unwrap();
+        outcomes
+    }
+
+    fn assert_never_refused(outcomes: &[Outcome]) {
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| !matches!(outcome, Outcome::Refused { .. })),
+            "{outcomes:#?}"
+        );
+    }
+
+    /// Same shape as Mem at full size: default maintenance options, 1024-d
+    /// vectors, delta publications of `max_content_documents` (8192) each.
+    /// Observed: one 8192-vector delta publishes as two ~4096-document segments
+    /// (the 64 MiB `max_content_artifact_bytes` target) and took ~1113 s on one
+    /// admitted CPU slot, so this full-size run is opt-in.
+    #[test]
+    #[cfg(feature = "background-maintenance")]
+    #[ignore = "full size, ~1 hour (#2098)"]
+    fn issue_2098_full_size_compaction_of_full_segments_fits_diskann_budget() {
+        let segment = crate::SearchOutOfCoreGenerationBuildOptions::default()
+            .max_content_documents
+            .get();
+        let outcomes = run_vector_compactions(
+            "issue_2098_full_size_diskann",
+            Default::default(),
+            segment,
+            3,
+            4,
+        );
+        assert_never_refused(&outcomes);
+    }
+
+    /// The same crossing at 1/16 scale: 512-vector segments with the DiskANN
+    /// budget shrunk so that 512 fit and 1024 (a two-segment merge) do not.
+    #[test]
+    #[cfg(feature = "background-maintenance")]
+    fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
+        const PER_DELTA: usize = 512;
+        let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
+            PER_DELTA + PER_DELTA / 2,
             DIMENSION,
             diskann_default_config(usize::MAX),
         )
-        .unwrap()
-    };
-    eprintln!(
-        "budget {budget} bytes, d {DIMENSION}, max_content_documents {segment}: \
-         max fitting vectors {maximum}; bound({maximum}) = {:?}; bound({}) = {:?}; \
-         bound({segment}) = {:?}; bound({}) = {:?}; per-vector delta = {}",
-        bound(maximum),
-        maximum + 1,
-        bound(maximum + 1),
-        bound(segment),
-        2 * segment,
-        bound(2 * segment),
-        unbounded(10_001) - unbounded(10_000),
-    );
-    // 128 MiB (#2098): two full 8,192-document segments merge; four do not.
-    assert_eq!(budget, 128 * 1024 * 1024);
-    assert!(fits(2 * segment, DIMENSION, budget));
-    assert!(!fits(4 * segment, DIMENSION, budget));
-    assert!(fits(maximum, DIMENSION, budget));
-    assert!(!fits(maximum + 1, DIMENSION, budget));
-    // The default maintenance reservation leaves the full budget beside the
-    // lexical build memory.
-    assert!(
-        maintenance.working_memory_bytes.get()
-            >= (budget as u64) + defaults.lexical_build_memory_bytes.get()
-    );
-}
-
-fn unit_vector(id: usize) -> Vec<f32> {
-    let mut state = (id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut vector: Vec<f32> = (0..DIMENSION)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect();
-    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    vector.iter_mut().for_each(|value| *value /= norm);
-    vector
-}
-
-fn vector_row(id: usize) -> SearchProjectionRow {
-    SearchProjectionRow {
-        kind: SearchProjectionKind::Memory,
-        external_id: format!("v{id}"),
-        title: format!("vector {id}"),
-        body: format!("vectortoken{id} shared body"),
-        embedding: Some(unit_vector(id)),
-        source_id: None,
-        metadata: BTreeMap::new(),
-    }
-}
-
-/// Segment descriptor files on disk (one per content segment generation;
-/// superseded ones count until cleanup removes them).
-fn segment_files(root: &Path) -> usize {
-    files(root)
-        .iter()
-        .filter(|name| {
-            name.strip_prefix("search_projection_segments.")
-                .and_then(|rest| rest.strip_suffix(".hawdb"))
-                .is_some_and(|number| number.parse::<u64>().is_ok())
-        })
-        .count()
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Outcome {
-    Completed {
-        sources: usize,
-        documents: usize,
-        vectors: usize,
-    },
-    Stopped {
-        reason: String,
-        skipped_for_vector_budget: usize,
-    },
-    Refused {
-        error: String,
-        retryable: bool,
-    },
-}
-
-/// Builds `deltas` delta publications of `per_delta` 1024-d vectors on top of
-/// a small vector-free bootstrap, then calls handle compaction repeatedly.
-fn run_vector_compactions(
-    name: &str,
-    maintenance: super::super::IncrementalSearchMaintenanceOptions,
-    per_delta: usize,
-    deltas: usize,
-    calls: usize,
-) -> Vec<Outcome> {
-    let root = unique_embedded_store_test_dir(name);
-    let search_path = root.join("search");
-    {
-        let mut index = SearchIndex::open(&search_path).unwrap();
-        for id in 0..BOOTSTRAP_DOCUMENTS {
-            let mut bootstrap = row(id);
-            bootstrap.embedding = None;
-            index.upsert_projection_row(bootstrap).unwrap();
-        }
-        index.checkpoint().unwrap();
-    }
-    let options = EmbeddedStoreOpenOptions::with_search_projection(
-        root.join("graph"),
-        search_path.clone(),
-        GraphMode::WritableCutover,
-    )
-    .with_incremental_search_maintenance(maintenance);
-    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
-    for publication in 0..deltas {
-        let started = std::time::Instant::now();
-        let first = publication * per_delta;
-        let report = handle
-            .apply_search_projection_delta_and_checkpoint(SearchProjectionDelta {
-                upserts: (first..first + per_delta).map(vector_row).collect(),
-                max_operations: Some(per_delta),
-                ..Default::default()
-            })
-            .unwrap();
-        eprintln!(
-            "{name}: delta {publication} upserted {} in {:?}; segment files now {}",
-            report.upserted_documents,
-            started.elapsed(),
-            segment_files(&search_path)
+        .unwrap();
+        assert!(fits(PER_DELTA + 8, DIMENSION, budget));
+        assert!(!fits(2 * PER_DELTA, DIMENSION, budget));
+        let mut maintenance = super::super::super::IncrementalSearchMaintenanceOptions::default();
+        maintenance.build_options.rabitq_build_memory_bytes =
+            std::num::NonZeroUsize::new(budget).unwrap();
+        let outcomes =
+            run_vector_compactions("issue_2098_scaled_diskann", maintenance, PER_DELTA, 3, 4);
+        assert_never_refused(&outcomes);
+        // The vector-free bootstrap merges with the first delta (512 vectors fit).
+        // The two remaining level-0 deltas would need 1024 and are never selected:
+        // the next call stops cleanly instead of being refused every time.
+        assert_eq!(
+            outcomes,
+            [
+                Outcome::Completed {
+                    sources: 2,
+                    documents: BOOTSTRAP_DOCUMENTS + 3 * PER_DELTA,
+                    vectors: PER_DELTA,
+                },
+                // Blocked by the budget, not idle: the level-0 pair was skipped.
+                Outcome::Stopped {
+                    reason: format!(
+                        "{:?}",
+                        SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+                    ),
+                    skipped_for_vector_budget: 1,
+                },
+            ]
         );
     }
-    let mut outcomes = Vec::new();
-    for call in 0..calls {
-        let started = std::time::Instant::now();
-        let outcome = match handle.compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
-            Default::default(),
-            Default::default(),
-        ) {
-            Ok(report) => match report.compaction() {
-                Some(compaction) => Outcome::Completed {
-                    sources: compaction.source_segment_count(),
-                    documents: compaction.build().document_count,
-                    vectors: compaction.build().vector_document_count,
-                },
-                None => Outcome::Stopped {
-                    reason: format!("{:?}", report.stop_reason()),
-                    skipped_for_vector_budget: report.skipped_for_vector_budget(),
-                },
-            },
-            Err(error) => Outcome::Refused {
-                retryable: error.is_retryable(),
-                error: format!("{error} | {error:?}"),
-            },
-        };
-        eprintln!(
-            "{name}: compaction call {call} ({:?}): {outcome:?}; segment files now {}",
-            started.elapsed(),
-            segment_files(&search_path)
-        );
-        let stop = matches!(outcome, Outcome::Stopped { .. });
-        outcomes.push(outcome);
-        if stop {
-            break;
-        }
-    }
-    let hits = handle
-        .search_candidates(&SearchCandidateRequest::text("vectortoken3", 3))
-        .unwrap()
-        .into_bounded()
-        .result
-        .hits
-        .into_iter()
-        .map(|hit| hit.id)
-        .collect::<Vec<_>>();
-    eprintln!("{name}: vectortoken3 -> {hits:?}");
-    assert_eq!(hits.first().map(String::as_str), Some("memory:v3"));
-    let snapshot = handle.runtime_governor_snapshot().unwrap();
-    assert_eq!(snapshot.admissions, snapshot.completions);
-    drop(handle);
-    std::fs::remove_dir_all(&root).unwrap();
-    outcomes
-}
-
-fn assert_never_refused(outcomes: &[Outcome]) {
-    assert!(
-        outcomes
-            .iter()
-            .all(|outcome| !matches!(outcome, Outcome::Refused { .. })),
-        "{outcomes:#?}"
-    );
-}
-
-/// Same shape as Mem at full size: default maintenance options, 1024-d
-/// vectors, delta publications of `max_content_documents` (8192) each.
-/// Observed: one 8192-vector delta publishes as two ~4096-document segments
-/// (the 64 MiB `max_content_artifact_bytes` target) and took ~1113 s on one
-/// admitted CPU slot, so this full-size run is opt-in.
-#[test]
-#[cfg(feature = "background-maintenance")]
-#[ignore = "full size, ~1 hour (#2098)"]
-fn issue_2098_full_size_compaction_of_full_segments_fits_diskann_budget() {
-    let segment = crate::SearchOutOfCoreGenerationBuildOptions::default()
-        .max_content_documents
-        .get();
-    let outcomes = run_vector_compactions(
-        "issue_2098_full_size_diskann",
-        Default::default(),
-        segment,
-        3,
-        4,
-    );
-    assert_never_refused(&outcomes);
-}
-
-/// The same crossing at 1/16 scale: 512-vector segments with the DiskANN
-/// budget shrunk so that 512 fit and 1024 (a two-segment merge) do not.
-#[test]
-#[cfg(feature = "background-maintenance")]
-fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
-    const PER_DELTA: usize = 512;
-    let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
-        PER_DELTA + PER_DELTA / 2,
-        DIMENSION,
-        diskann_default_config(usize::MAX),
-    )
-    .unwrap();
-    assert!(fits(PER_DELTA + 8, DIMENSION, budget));
-    assert!(!fits(2 * PER_DELTA, DIMENSION, budget));
-    let mut maintenance = super::super::IncrementalSearchMaintenanceOptions::default();
-    maintenance.build_options.rabitq_build_memory_bytes =
-        std::num::NonZeroUsize::new(budget).unwrap();
-    let outcomes =
-        run_vector_compactions("issue_2098_scaled_diskann", maintenance, PER_DELTA, 3, 4);
-    assert_never_refused(&outcomes);
-    // The vector-free bootstrap merges with the first delta (512 vectors fit).
-    // The two remaining level-0 deltas would need 1024 and are never selected:
-    // the next call stops cleanly instead of being refused every time.
-    assert_eq!(
-        outcomes,
-        [
-            Outcome::Completed {
-                sources: 2,
-                documents: BOOTSTRAP_DOCUMENTS + 3 * PER_DELTA,
-                vectors: PER_DELTA,
-            },
-            // Blocked by the budget, not idle: the level-0 pair was skipped.
-            Outcome::Stopped {
-                reason: format!(
-                    "{:?}",
-                    SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
-                ),
-                skipped_for_vector_budget: 1,
-            },
-        ]
-    );
 }
