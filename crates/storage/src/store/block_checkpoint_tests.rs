@@ -348,3 +348,73 @@ fn block_publication_faults_leave_the_previous_complete_generation() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+#[test]
+#[ignore = "manual Mem-shaped COW measurement"]
+fn block_checkpoint_mem_shaped_cow_measurement() {
+    use crate::mutation::GraphMutation;
+    const NODES: usize = 100_000;
+    const UPDATES: usize = 1_000;
+    const BODY_BYTES: usize = 1_300;
+    let path = unique_dir("mem-shaped");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        block_config(),
+    )
+    .unwrap();
+    let body = "x".repeat(BODY_BYTES);
+    let mut ids = Vec::with_capacity(NODES);
+    for chunk in 0..NODES.div_ceil(512) {
+        let count = 512.min(NODES - chunk * 512);
+        let mutations = (0..count)
+            .map(|_| GraphMutation::CreateNode {
+                label: "Document".into(),
+                properties: BTreeMap::from([("body".to_string(), Value::String(body.clone()))]),
+            })
+            .collect();
+        store.commit_mutations(&mut catalog, mutations).unwrap();
+    }
+    ids.extend(store.nodes.values().map(|node| node.id));
+    ids.sort();
+    assert_eq!(ids.len(), NODES);
+    store.checkpoint(&catalog).unwrap();
+    let block_directory = path.join("objects").join("checkpoint-block");
+    let full_blocks = std::fs::read_dir(&block_directory).unwrap().count();
+    let full_bytes: u64 = std::fs::read_dir(&block_directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    store
+        .set_node_properties_by_ids(
+            &mut catalog,
+            &ids[..UPDATES],
+            &[crate::mutation::NodeSetAssignment {
+                property: "body".to_string(),
+                value: crate::mutation::NodeSetValue::Value(Value::String("updated".into())),
+            }],
+        )
+        .unwrap();
+    store.checkpoint(&catalog).unwrap();
+    let delta_blocks = std::fs::read_dir(&block_directory).unwrap().count() - full_blocks;
+    let total_bytes: u64 = std::fs::read_dir(&block_directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    let delta_bytes = total_bytes - full_bytes;
+    println!(
+        "mem-shaped block fixture: nodes={NODES} updates={UPDATES} body={BODY_BYTES} full_blocks={full_blocks} full_bytes={full_bytes} delta_blocks={delta_blocks} delta_bytes={delta_bytes}"
+    );
+    assert!(
+        delta_blocks <= 2,
+        "one stable bucket must not rewrite the graph"
+    );
+    assert!(
+        delta_bytes < full_bytes / 4,
+        "one-percent update wrote {delta_bytes} of {full_bytes} full bytes"
+    );
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}

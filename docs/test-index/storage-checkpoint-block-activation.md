@@ -18,6 +18,9 @@ generations.
 Coverage:
 
 - differential point/scan reads against the monolithic canonical reader;
+- a Mem-shaped fixture (100,000 nodes, 1,300-byte bodies): a 1,000-node
+  update publishes one new block (76,200 bytes) against 98 full-generation
+  blocks / 133,710,976 bytes;
 - reopen, second checkpoint, format-version admission and deep scrub;
 - backup, restore and post-restore reopen with the block closure copied;
 - failpoints after block, table, descriptor page and generation-manifest
