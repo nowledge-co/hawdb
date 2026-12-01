@@ -24,29 +24,17 @@
 use super::{MAX_OUT_OF_CORE_MANIFEST_BYTES, OUT_OF_CORE_MANIFEST_FILE};
 use crate::error::{HawDBError, Result};
 use hawdb_core::SearchProjectionRebuildReason;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
-
-/// Lowered limits for test roots; empty in production.
-static OVERRIDES: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
-static OVERRIDE_COUNT: AtomicUsize = AtomicUsize::new(0);
+use std::path::Path;
 
 /// The manifest limit of the projection rooted at `root`.
 pub(crate) fn limit_bytes(root: Option<&Path>) -> u64 {
-    if OVERRIDE_COUNT.load(Ordering::Acquire) == 0 {
-        return MAX_OUT_OF_CORE_MANIFEST_BYTES;
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(limit) = test_override::limit(root) {
+        return limit;
     }
-    let Some(root) = root.and_then(|root| hawdb_storage::file_io::canonicalize(root).ok()) else {
-        return MAX_OUT_OF_CORE_MANIFEST_BYTES;
-    };
-    OVERRIDES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .rev()
-        .find(|(path, _)| *path == root)
-        .map_or(MAX_OUT_OF_CORE_MANIFEST_BYTES, |(_, limit)| *limit)
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = root;
+    MAX_OUT_OF_CORE_MANIFEST_BYTES
 }
 
 /// Refuses publishing an active manifest of `manifest_bytes` under `root`.
@@ -112,37 +100,62 @@ fn error(
     }
 }
 
-/// Lowers the manifest limit of one projection root until dropped, so tests
-/// can reach it with a handful of segments. Test support, not API: the
-/// production limit is fixed.
-#[doc(hidden)]
-#[must_use = "the override ends when the guard drops"]
-pub struct SearchManifestLimitOverride {
-    root: PathBuf,
-}
+/// Lowered limits for test roots. Compiled only for this crate's tests and
+/// the `test-support` feature, never into release builds.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod test_override {
+    use crate::error::Result;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-#[doc(hidden)]
-pub fn override_out_of_core_manifest_limit_for_tests(
-    root: &Path,
-    limit_bytes: u64,
-) -> Result<SearchManifestLimitOverride> {
-    let root = hawdb_storage::file_io::canonicalize(root)?;
-    OVERRIDES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((root.clone(), limit_bytes));
-    OVERRIDE_COUNT.fetch_add(1, Ordering::AcqRel);
-    Ok(SearchManifestLimitOverride { root })
-}
+    static OVERRIDES: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+    static OVERRIDE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-impl Drop for SearchManifestLimitOverride {
-    fn drop(&mut self) {
-        let mut overrides = OVERRIDES
+    pub(super) fn limit(root: Option<&Path>) -> Option<u64> {
+        if OVERRIDE_COUNT.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let root = hawdb_storage::file_io::canonicalize(root?).ok()?;
+        OVERRIDES
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(position) = overrides.iter().rposition(|(path, _)| *path == self.root) {
-            overrides.remove(position);
-            OVERRIDE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(path, _)| *path == root)
+            .map(|(_, limit)| *limit)
+    }
+
+    /// Lowers the manifest limit of one projection root until dropped, so
+    /// tests can reach it with a handful of segments. Test support, not API:
+    /// the production limit is fixed.
+    #[must_use = "the override ends when the guard drops"]
+    pub struct SearchManifestLimitOverride {
+        root: PathBuf,
+    }
+
+    pub fn override_out_of_core_manifest_limit_for_tests(
+        root: &Path,
+        limit_bytes: u64,
+    ) -> Result<SearchManifestLimitOverride> {
+        let root = hawdb_storage::file_io::canonicalize(root)?;
+        OVERRIDES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((root.clone(), limit_bytes));
+        OVERRIDE_COUNT.fetch_add(1, Ordering::AcqRel);
+        Ok(SearchManifestLimitOverride { root })
+    }
+
+    impl Drop for SearchManifestLimitOverride {
+        fn drop(&mut self) {
+            let mut overrides = OVERRIDES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(position) = overrides.iter().rposition(|(path, _)| *path == self.root) {
+                overrides.remove(position);
+                OVERRIDE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }

@@ -50,7 +50,10 @@ detaches the projection: the store keeps serving its previous immutable reader
 and reports the failure in `runtime_status().search_projection_refresh_failure`
 (`code`, `message`, `failed_at_unix_ms`, `consecutive_failures`,
 `serving_generation`; JSON `projection.refresh_failure`). Maintenance keeps
-refusing until a refresh succeeds, which clears the report.
+refusing until a refresh succeeds, which clears the report. A
+`search_projection_rebuild_required` refresh failure cannot heal by itself, so
+it also adds the `search_projection_rebuild_required` blocker to
+`production_status()`; other refresh failures do not block cutover.
 
 ## API
 

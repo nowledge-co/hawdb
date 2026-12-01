@@ -48,6 +48,8 @@ background-maintenance = []
 full-text-search = []
 graph-analytics = []
 qualification = []
+# Test hooks for dependents' tests (#2117); never enable in release builds.
+test-support = []
 vector-search = ["dep:hawdb-vector-projection", "hawdb-vector-projection/storage-io"]
 
 [dev-dependencies]

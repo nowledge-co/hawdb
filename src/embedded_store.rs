@@ -2836,20 +2836,20 @@ impl EmbeddedStore {
             let graph_commit_epoch = self.graph.database().commit_epoch()?;
             let (externally_owned_kinds, externally_owned_rows_required) =
                 self.externally_owned_search_state()?;
-            EmbeddedRuntimeStatus {
-                protocol: RUNTIME_STATUS_PROTOCOL.to_string(),
+            let mut status = EmbeddedRuntimeStatus::new(
                 graph_commit_epoch,
-                graph_change_commit_epoch: self.graph.database().graph_change_commit_epoch()?,
-                changefeed: self
-                    .graph
+                self.graph.database().graph_change_commit_epoch()?,
+                self.graph
                     .database()
                     .search_projection_changefeed_status()?,
-                projection_freshness: self.search_projection_freshness(),
-                file_descriptors: self.graph.database().file_descriptor_metrics(),
-                externally_owned_search_kinds: externally_owned_kinds.into_iter().collect(),
-                externally_owned_rows_required,
-                search_projection_refresh_failure: self.search_projection_refresh_failure.clone(),
-            }
+            );
+            status.projection_freshness = self.search_projection_freshness();
+            status.file_descriptors = self.graph.database().file_descriptor_metrics();
+            status.externally_owned_search_kinds = externally_owned_kinds.into_iter().collect();
+            status.externally_owned_rows_required = externally_owned_rows_required;
+            status.search_projection_refresh_failure =
+                self.search_projection_refresh_failure.clone();
+            status
         })
     }
 

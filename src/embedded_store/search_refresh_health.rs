@@ -43,13 +43,13 @@ impl EmbeddedStore {
             .as_ref()
             .map_or(0, |failure| failure.consecutive_failures)
             .saturating_add(1);
-        self.search_projection_refresh_failure = Some(SearchProjectionRefreshFailure {
-            code: error.code().to_string(),
-            message: error.to_string(),
+        self.search_projection_refresh_failure = Some(SearchProjectionRefreshFailure::new(
+            error.code(),
+            error.to_string(),
             failed_at_unix_ms,
             consecutive_failures,
             serving_generation,
-        });
+        ));
         Err(error)
     }
 }

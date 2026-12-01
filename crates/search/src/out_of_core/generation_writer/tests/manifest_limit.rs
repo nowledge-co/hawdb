@@ -15,7 +15,7 @@
 //! The active manifest limit is the same on publication and read (#2117).
 
 use super::*;
-use crate::out_of_core::manifest_limit::override_out_of_core_manifest_limit_for_tests;
+use crate::out_of_core::manifest_limit::test_override::override_out_of_core_manifest_limit_for_tests;
 use crate::SearchOutOfCoreReader;
 use hawdb_core::SearchProjectionRebuildReason;
 use std::sync::Arc;
