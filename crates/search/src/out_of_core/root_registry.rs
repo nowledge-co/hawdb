@@ -115,11 +115,9 @@ impl PublicationRegistration {
                     }
                     Some(RootRef(Some(entry.state.clone())))
                 }
-                Some(_) => {
-                    return Err(HawDBError::Storage(
-                        "source root is initializing or retiring".into(),
-                    ))
-                }
+                // Another operation is opening or closing this root: a
+                // transient, retryable refusal, never corruption.
+                Some(_) => return Err(HawDBError::ProjectionBusy),
                 None => None,
             };
             registry.publishers.push_back(PublisherEntry {
@@ -144,10 +142,9 @@ impl PublicationRegistration {
                 )?;
                 #[cfg(test)]
                 tests::after_process_open(&file);
+                // Another process holds the root: retryable once it releases.
                 let file = file.try_lock_owned().map_err(|error| match error {
-                    std::fs::TryLockError::WouldBlock => {
-                        HawDBError::Storage("source root is owned by another process".into())
-                    }
+                    std::fs::TryLockError::WouldBlock => HawDBError::ProjectionBusy,
                     std::fs::TryLockError::Error(error) => error.into(),
                 })?;
                 PublicationCustody::Native(NativeResources {
@@ -517,18 +514,17 @@ impl RootRef {
                     }
                     Some(entry.state.clone())
                 }
-                Some(_) => {
-                    return Err(HawDBError::Storage(
-                        "source root is initializing or retiring".into(),
-                    ))
-                }
+                // Another operation is opening or closing this root: a
+                // transient, retryable refusal, never corruption.
+                Some(_) => return Err(HawDBError::ProjectionBusy),
                 None => {
                     if roots
                         .publishers
                         .iter()
                         .any(|entry| entry.identity == identity)
                     {
-                        return Err(HawDBError::Storage("publication owns source custody; borrow its existing root or retry after publication".into()));
+                        // A publication owns source custody; retry after it.
+                        return Err(HawDBError::ProjectionBusy);
                     }
                     roots.push_back(Entry {
                         state: state.clone(),
@@ -565,10 +561,9 @@ impl RootRef {
             )?;
             #[cfg(test)]
             tests::after_process_open(&lock);
+            // Another process holds the root: retryable once it releases.
             native.process_lock = Some(lock.try_lock_owned().map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => {
-                    HawDBError::Storage("source root is owned by another process".into())
-                }
+                std::fs::TryLockError::WouldBlock => HawDBError::ProjectionBusy,
                 std::fs::TryLockError::Error(error) => error.into(),
             })?);
         }

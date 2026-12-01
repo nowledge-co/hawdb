@@ -73,6 +73,7 @@ impl hawdb_storage::background::BackgroundWorkAdmission for RuntimeGovernorBackg
                 io_slots: request.io_slots,
                 io_reservation_scope: hawdb_qos::RuntimeIoReservationScope::Task,
                 result_bytes: 0,
+                label: Some("storage_background"),
                 blocking: false,
             })
             .map(|permit| {
@@ -1121,6 +1122,12 @@ pub struct GraphStore {
     read_summary_collapses: Arc<AtomicU64>,
     /// Full logical-record byte walks; shared by snapshots (#2032).
     logical_record_byte_walks: Arc<AtomicU64>,
+    /// Adjacency groups visited by consolidation planning walks; shared by
+    /// snapshots. Storage pressure reads must not add to it (#2112).
+    adjacency_consolidation_groups_visited: Arc<AtomicU64>,
+    /// Planning walks that corrected drifted maintained adjacency debt;
+    /// shared by snapshots (#2112).
+    adjacency_debt_corrections: Arc<AtomicU64>,
     nodes: crate::cow::CowNodeMap,
     relationships: crate::cow::CowRelMap,
     basic_statistics: BasicStatisticsState,
@@ -1188,6 +1195,10 @@ pub struct GraphStore {
     durable: Option<DurableStore>,
     // Data/COW runtime owners above must drop before decoded allocation leases.
     checkpoint_allocations: crate::background::CheckpointAllocationOwner,
+    /// A checkpoint candidate's catch-up leases, wherever they sit in this
+    /// store; released when this store starts serving them (#2124). Never
+    /// inherited by snapshots.
+    checkpoint_served_charges: Option<Arc<crate::background::CheckpointServedCharges>>,
 }
 
 impl hawdb_storage::graph_engine::GraphMutationEngine for GraphStore {
@@ -2172,6 +2183,8 @@ impl GraphStore {
             read_dependency_validation_failures: Arc::new(Default::default()),
             read_summary_collapses: Arc::new(AtomicU64::new(0)),
             logical_record_byte_walks: Arc::new(AtomicU64::new(0)),
+            adjacency_consolidation_groups_visited: Arc::new(AtomicU64::new(0)),
+            adjacency_debt_corrections: Arc::new(AtomicU64::new(0)),
             nodes: crate::cow::CowNodeMap::default(),
             relationships: crate::cow::CowRelMap::default(),
             basic_statistics: BasicStatisticsState::default(),
@@ -2233,6 +2246,7 @@ impl GraphStore {
             snapshot_residency_observer: None,
             durable: Some(durable),
             checkpoint_allocations: Default::default(),
+            checkpoint_served_charges: None,
         };
         if replay_config
             .relational_index_mode
@@ -2713,6 +2727,10 @@ impl GraphStore {
             ),
             read_summary_collapses: Arc::clone(&self.read_summary_collapses),
             logical_record_byte_walks: Arc::clone(&self.logical_record_byte_walks),
+            adjacency_consolidation_groups_visited: Arc::clone(
+                &self.adjacency_consolidation_groups_visited,
+            ),
+            adjacency_debt_corrections: Arc::clone(&self.adjacency_debt_corrections),
             nodes: self.nodes.clone(),
             relationships: self.relationships.clone(),
             basic_statistics: self.basic_statistics.clone(),
@@ -2778,6 +2796,7 @@ impl GraphStore {
             snapshot_residency_observer: self.residency_observer(),
             durable: None,
             checkpoint_allocations: self.checkpoint_allocations.clone(),
+            checkpoint_served_charges: None,
         }
     }
 
@@ -5072,6 +5091,7 @@ mod tests {
     include!("store/tests/graph_store_cases_1.rs");
     include!("store/tests/graph_store_cases_2.rs");
     include!("store/tests/logical_record_bytes.rs");
+    include!("store/tests/adjacency_debt_correction.rs");
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

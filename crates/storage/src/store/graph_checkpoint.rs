@@ -2084,8 +2084,9 @@ impl GraphStore {
             self.relationships = crate::cow::CowRelMap::default();
             self.node_tombstones = CowSegment::default();
             self.relationship_tombstones = CowSegment::default();
-            self.outgoing = CowSegmentedMap::default();
-            self.incoming = CowSegmentedMap::default();
+            // Keep the adjacency maps' saturation counters (#2112).
+            self.outgoing = self.outgoing.emptied();
+            self.incoming = self.incoming.emptied();
             self.property_index = CowSegmentedMap::default();
             self.composite_property_index = CowSegmentedMap::default();
             self.full_text_property_index = CowSegmentedMap::default();
@@ -2487,7 +2488,7 @@ impl GraphStore {
             } else {
                 None
             },
-            adjacency_debt_entries: self.adjacency_consolidation_plan().estimated_entries,
+            adjacency_debt_entries: self.adjacency_debt_entries(),
             projection_debt_operations: property_projection_debt,
             generation_reclamation_retry_required,
             generation_reclamation_pending_files,

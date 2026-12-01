@@ -239,8 +239,10 @@ The typed refresh report counts opened/shared content artifacts and validated
 and reused retractions. This cache
 belongs to the reader and uses its existing closure; it adds no process-wide
 cache or persistent trust record. Artifacts must remain immutable while pinned.
-Regressed heads or changed identities at the same generation fail closed, and
-the Mem maintenance adapter detaches its serving reader after a refresh error.
+Regressed heads or changed identities at the same generation fail closed. The
+embedded store keeps serving its previous reader after a refresh error and
+reports the failure in `runtime_status()` (#2117); maintenance refuses until a
+refresh succeeds.
 
 Incremental and compaction writers also retain an operation-local view of the
 validated input closure for post-publication cleanup discovery. The operation
@@ -361,7 +363,46 @@ files. Compaction reduces the active owner's fan-out; old readers keep their
 complete immutable closures until released, so merging does not immediately
 release every old handle.
 
-Normal selection merges adjacent same-level owners. If no normal selection is
+Normal selection merges adjacent same-level owners. A merge folds the longest
+window it can (#2116): from the first owner of a run of adjacent same-level
+owners it keeps adding the next one while the complete input stays within the
+level's byte limit, the vectors fit the DiskANN build bound (below) and it
+holds at most `max_merge_segments` (64 by default); it needs at least
+`level_fan_in` owners. The window removing the most owners wins, then the
+lower level, then the earlier one. Merges of exactly `level_fan_in` owners
+remove `level_fan_in - 1` each, so with fan-in 2 a host running fewer merges
+than it publishes single-document deltas (Mem: 40 to 100 a minute against 16
+merges per 30 s tick) grew the count without bound whatever the level order,
+until the manifest crossed its 1 MiB read cap. Folding whole runs removes every
+owner that arrived since the previous merge at that level, and each merge adds
+one owner to the next level, so a few merges per tick restore at most
+`level_fan_in - 1` owners per level, and the crisis pass folds the rest below
+`crisis_segment_count`. Owners that cannot merge with a neighbour within
+`max_input_bytes` or the vector bound are the exception: any two adjacent ones
+exceed a limit together, so there are at most `2 * total / limit + 1`, a count
+set by the data, not the update rate. Two caps bound one window beyond its
+bytes. Memory: an overlapping merge keeps one cursor and one admitted document
+header per source live, so a window holds at most
+`(reservation - lexical_build_memory_bytes) / (max_document_header_bytes +
+16 KiB)` sources (never fewer than two; about 210 at the defaults, so the
+64-segment cap binds first). Time: copying checks the task's cancellation and
+deadline per document, and a stopped merge publishes nothing (its private
+stage is dropped). After a stop the root's input cap becomes half the stopped
+merge's input bytes, so the next attempt picks a smaller window instead of
+stopping on the same one while new segments arrive; each completed merge
+raises the cap to a quarter above its own input, and when the cap would
+exclude every merge, the smallest adjacent pair is tried. The cap is process
+state and advisory. On Mem's backlog shape (260 two-document level-1
+segments, 41 level-0, 1024-d Memory documents of about 1.5 KB, default
+DiskANN options) the first 16-merge tick takes about 6 s against Mem's 30 s
+deadline (four 64-segment merges of about 0.5 s each, then the level-0 run
+and the cascade). A compaction whose range holds no
+visible document publishes nothing in its place: the range is removed and its
+retractions are absorbed (unless the range holds the highest segment ID or
+would leave no segment, when the empty owner is kept so that IDs are never
+reused).
+
+If no normal selection is
 eligible and the active owner count reaches `crisis_segment_count` (default 16),
 one attempt selects the smallest complete input among bounded adjacent pairs,
 including pairs at different levels. The output promotes from the highest
@@ -369,6 +410,53 @@ selected level without exceeding the configured top level or demoting an
 existing higher level. The hard input limit remains 256 MiB by default and
 includes lexical artifacts and any rewritten mutation closure. Reader, writer,
 output-artifact and operation-memory limits remain independent.
+
+Selection also respects the vector index build (#2098). A DiskANN output
+builds its complete graph in memory under `rabitq_build_memory_bytes` (128 MiB
+by default, about 4.36 KB per vector at d = 1024, so at most 30,775 vectors:
+two full 8,192-document segments merge, four do not) and refuses a larger
+source without a retry. A run is therefore eligible only if the stored
+vectors of its segments fit `DiskAnnIndex::build_memory_bound` for the build
+options, the active backend (an inherited backend or vector index binding
+wins) and the embedding dimension, with the budget capped by what the task's
+memory reservation leaves beside `lexical_build_memory_bytes`. A window stops
+at its longest fitting prefix, which merges (and promotes like any merge) when
+it holds at least two segments;
+crisis pairs follow the same rule. When nothing fits the attempt does no work
+and reports `NoEligibleSegments` with `skipped_for_vector_budget` > 0 (0 means
+there is simply nothing to merge). That outcome stays stable until the
+manifest, the policy or the build options change, so a host calling
+compaction periodically does not reselect and re-refuse the same merge.
+Segments that cannot merge within the bound remain separate (searches fan out
+over them); raising `rabitq_build_memory_bytes` lets them merge. RaBitQ builds
+stream fixed-size row segments and have no count-dependent bound. The work
+plan (`segment_compaction_work_plan_with_options`) applies the same rule as
+the compaction it describes.
+
+The DiskANN budget is a cap inside the build's admitted memory, not extra
+memory. The embedded handle admits `max(blocking_operator_bytes,
+working_memory_bytes)` (256 MiB by default) before it selects anything; a
+crowded governor refuses at once (retryable) under the default admission
+policy. The build charges the complete DiskANN construction bound, the
+lexical build memory and its other buffers to one ledger capped at
+`working_memory_bytes` and refuses with `ResourceBudgetExceeded` rather than
+growing past it. At the defaults 256 MiB covers 128 MiB of DiskANN
+construction, 32 MiB of lexical build memory and the remaining encoder and
+copy buffers (about 13 MB at small scale). Hosts that lower
+`working_memory_bytes` get a correspondingly smaller selection bound.
+
+The embedded handle's `compact_search_projection_segments_with_context` runs
+the build under its Background Maintenance permit
+(`SearchGenerationAdmission::from_permit`, as incremental deltas do), so the
+compaction's own generation cleanup verifies the new closure and reclaims the
+superseded generations. It compacts the store's pinned reader snapshot,
+refreshed first (a no-op when the durable head is unchanged), rather than
+opening a second reader. The store write lock covers only the two reader
+refreshes (before admission and after publication), never admission or the
+build, and waiting for it honours the caller's task: cancellation or the
+deadline stops the wait with `RuntimeTaskStopped`. A stop at the closing
+refresh still returns the compaction's result; the merge does not change
+search results, and the next refresh attaches it.
 
 Hosts run attempts through the existing scheduled background API. A busy
 scheduler defers before staging; cancellation or a budget failure preserves the

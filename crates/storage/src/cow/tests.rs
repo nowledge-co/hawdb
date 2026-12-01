@@ -170,3 +170,104 @@ fn checkpoint_delta_pressure_unwind_updates_mutated_values_and_retains_a_searcha
     assert_eq!(map.get(&0).unwrap().bytes, 99);
     verify(&map);
 }
+
+/// The maintained consolidation debt equals the per-posting walk through every
+/// map mutation path, on live maps and on the snapshots they share pivots
+/// with (#2112).
+#[test]
+fn adjacency_consolidation_debt_tracks_every_mutation_path_and_snapshot() {
+    use crate::adjacency::{
+        OrderedAdjacencyEntry, ADJACENCY_DELTA_CONSOLIDATION_ENTRIES, ADJACENCY_PIVOT_MIN_DEGREE,
+    };
+    fn walked(map: &CowSegmentedMap<u64, AdjacencyPostingList>) -> u64 {
+        map.values()
+            .map(|posting| posting.consolidation_estimated_entries() as u64)
+            .sum()
+    }
+    fn entry(value: u64) -> OrderedAdjacencyEntry {
+        OrderedAdjacencyEntry {
+            neighbor_id: NodeId(value),
+            relationship_id: RelId(value),
+        }
+    }
+    // Deterministic xorshift: no test-only dependency.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let groups = 8u64;
+    let mut map: CowSegmentedMap<u64, AdjacencyPostingList> = (0..groups)
+        .map(|key| {
+            let degree = if key % 2 == 0 {
+                ADJACENCY_PIVOT_MIN_DEGREE as u64 + key
+            } else {
+                key
+            };
+            (key, (0..degree).map(entry).collect::<BTreeSet<_>>().into())
+        })
+        .collect::<BTreeMap<_, AdjacencyPostingList>>()
+        .into();
+    assert_eq!(map.consolidation_debt_entries(), walked(&map));
+    let mut snapshots = Vec::new();
+    let mut max_debt = 0;
+    for step in 0..8_000u64 {
+        let key = next(groups + 1);
+        // Mostly posting edits; structural changes are rare enough that
+        // shared hub pivots accumulate mini-deltas past the threshold.
+        match next(1_000) {
+            // Snapshots share pivots, so hub mutations become mini-deltas.
+            0..=4 => snapshots.push((map.clone(), walked(&map))),
+            5..=6 if !snapshots.is_empty() => {
+                snapshots.swap_remove(next(snapshots.len() as u64) as usize);
+            }
+            7 => {
+                if let Some(mut posting) = map.get_mut(&key) {
+                    posting.consolidate();
+                }
+            }
+            8 => {
+                map.remove(&key);
+            }
+            9 => {
+                map.insert(
+                    key,
+                    (0..next(200)).map(entry).collect::<BTreeSet<_>>().into(),
+                );
+            }
+            10 => map.retain(|key, posting| {
+                if key % 3 == step % 3 {
+                    posting.consolidate();
+                }
+                key % 5 != step % 5
+            }),
+            11..=400 => {
+                let value = next(900);
+                map.entry_or_default(key).remove(&entry(value));
+            }
+            _ => {
+                let value = next(900);
+                map.entry_or_default(key).insert(entry(value));
+            }
+        }
+        assert_eq!(
+            map.consolidation_debt_entries(),
+            walked(&map),
+            "step {step}"
+        );
+        for (snapshot, debt) in &snapshots {
+            assert_eq!(snapshot.consolidation_debt_entries(), *debt);
+        }
+        max_debt = max_debt.max(map.consolidation_debt_entries());
+    }
+    for (snapshot, debt) in &snapshots {
+        assert_eq!(walked(snapshot), *debt);
+    }
+    // The run reached real consolidation debt, not only zeros.
+    assert!(
+        max_debt >= ADJACENCY_DELTA_CONSOLIDATION_ENTRIES as u64,
+        "{max_debt}"
+    );
+}

@@ -172,6 +172,33 @@ impl SearchGenerationAdmission {
         )
     }
 
+    /// Runs one host-scheduled segment compaction under this admission
+    /// (#2098). The build memory carries the permit, so the compaction's
+    /// generation cleanup verifies and reclaims superseded generations under
+    /// it, as a governed delta does, instead of refusing for want of the
+    /// originating admission. This admission's reference to the permit is
+    /// released when this returns.
+    pub fn compact_scheduled_background_segments(
+        self,
+        reader: &SearchOutOfCoreReader,
+        scheduler: &hawdb_qos::LocalQosScheduler,
+        policy: super::SearchOutOfCoreSegmentCompactionPolicy,
+        hint: hawdb_qos::BackgroundWorkHint,
+        options: SearchOutOfCoreGenerationBuildOptions,
+        task: RuntimeTaskContext,
+    ) -> Result<super::ScheduledSearchOutOfCoreSegmentCompactionReport> {
+        let task = self.permit.bind_task_context(task);
+        super::compaction::scheduled(
+            reader,
+            scheduler,
+            policy,
+            hint,
+            options,
+            task,
+            Some(self.permit.clone()),
+        )
+    }
+
     /// Prepares a governed update with a default task context.
     pub fn prepare_update(
         self,

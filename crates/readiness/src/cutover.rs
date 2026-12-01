@@ -252,6 +252,7 @@ mod tests {
                 file_descriptors: None,
                 externally_owned_search_kinds: Vec::new(),
                 externally_owned_rows_required: None,
+                search_projection_refresh_failure: None,
             },
             None,
         );

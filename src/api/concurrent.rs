@@ -893,6 +893,27 @@ impl ConcurrentDatabase {
             .and_then(|mut database| execute(&mut database))
     }
 
+    /// Like [`Self::exclusive_database_lease`], but the wait also stops when
+    /// `task` is cancelled or passes its deadline, with
+    /// `HawDBError::RuntimeTaskStopped`.
+    pub(crate) fn exclusive_database_lease_with_task(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<ExclusiveDatabaseLease> {
+        let transaction_id = self.inner.transaction_ids.allocate()?;
+        self.inner.locks.acquire_with_task(
+            transaction_id,
+            &[LockRequest::database(LockMode::Exclusive)],
+            Instant::now(),
+            DEFAULT_PESSIMISTIC_LOCK_TIMEOUT,
+            Some(task),
+        )?;
+        Ok(ExclusiveDatabaseLease {
+            inner: Arc::clone(&self.inner),
+            transaction_id,
+        })
+    }
+
     pub(crate) fn exclusive_database_lease(&self) -> Result<ExclusiveDatabaseLease> {
         let transaction_id = self.inner.transaction_ids.allocate()?;
         self.inner.locks.acquire(

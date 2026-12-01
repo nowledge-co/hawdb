@@ -18,8 +18,8 @@ use super::{Catalog, DatabaseConfig, GraphStore, LocalQosScheduler, ReaderPins};
 use crate::error::{HawDBError, Result};
 use hawdb_core::{RuntimeMemoryError, RuntimeTaskContext};
 use hawdb_qos::{
-    RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeGovernor, RuntimeMaintenanceWork,
-    RuntimeWorkRequest,
+    RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeGovernor,
+    RuntimeMaintenanceWork, RuntimeWorkRequest,
 };
 use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, TaskKey};
 use hawdb_storage::background::{
@@ -37,6 +37,24 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long the owner's Background-pool admissions (planning, the round
+/// owner, execution resumes and retirement) queue before they are refused.
+/// Queueing joins the governor's FIFO admission queue at Background rank, so
+/// host maintenance that re-admits back to back with immediate requests
+/// yields to the queued owner (`queued_ahead`) instead of starving it. The
+/// window outlasts a typical single Background hold (a search delta or
+/// compaction, a statistics pass), yet a stalled owner still reports the
+/// refusal and backs off with its usual deferral and stall accounting. No
+/// store or control lock is held while queued; stop and suspension cancel
+/// the owner task and end the wait at once.
+const CHECKPOINT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+
+/// The automatic owner's label in `RuntimeGovernor::active_background_tasks`.
+const AUTOMATIC_CHECKPOINT_LABEL: &str = "automatic_checkpoint";
+
+fn checkpoint_admission_until() -> Option<Instant> {
+    Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
+}
 // A round refused memory, in preparation or a prepared candidate's catch-up,
 // releases all of its working memory and starts again from scratch. The retry delay doubles from RETRY_DELAY up to
 // this cap while every round is refused (#2081). No governor release wakes the owner, so once memory frees the
@@ -168,6 +186,17 @@ pub struct AutomaticCheckpointReport {
     /// The diagnostic of the latest operation failure, kept after later
     /// successes so a stopped circuit can be explained (#1618).
     pub last_operation_error: Option<String>,
+    /// The stable code (`HawDBError::code`) of the latest operation failure
+    /// or delta-limit refusal, kept after later successes like
+    /// `last_operation_error`; e.g. `out_of_core_delta_limit_exceeded`
+    /// (#2124).
+    pub last_operation_error_code: Option<&'static str>,
+    /// The latest round refused because its caught-up resident delta would
+    /// exceed `max_out_of_core_delta_bytes`, kept after recovery (#2124).
+    /// Such a refusal is not an operation failure: like a memory denial it
+    /// releases the round, counts into [`AutomaticCheckpointStall`] and
+    /// retries from scratch after the stall backoff.
+    pub last_delta_limit_refusal: Option<hawdb_core::error::OutOfCoreDeltaLimitError>,
     /// The owner released its private candidate after three operation failures
     /// in one durable WAL generation. A completed checkpoint, automatic or
     /// manual, resets this circuit. While it is set, background work stops
@@ -216,9 +245,15 @@ pub struct AutomaticCheckpointStall {
     /// owner or explicitly. Other deferrals, and WAL generation changes that
     /// publish no checkpoint, neither count nor reset it.
     pub consecutive_memory_denials: u64,
-    /// Set after 8 consecutive memory denials or 60 s since the first of them,
-    /// whichever comes first. Cleared, with the counter and the backoff, by a
-    /// published checkpoint.
+    /// Rounds refused since a checkpoint was last published because their
+    /// caught-up resident delta would exceed `max_out_of_core_delta_bytes`
+    /// (#2124); `AutomaticCheckpointReport::last_delta_limit_refusal` keeps
+    /// the latest. They back off and stall like memory denials.
+    pub consecutive_delta_limit_refusals: u64,
+    /// Set after 8 consecutive refused rounds (memory denials and delta-limit
+    /// refusals together) or 60 s since the first of them, whichever comes
+    /// first. Cleared, with the counters and the backoff, by a published
+    /// checkpoint.
     pub stalled: bool,
     /// Wall-clock time at which `stalled` was last set.
     pub stalled_since: Option<SystemTime>,
@@ -247,6 +282,8 @@ pub struct AutomaticCheckpointStall {
 #[derive(Debug, Default)]
 struct MemoryStall {
     denials: u64,
+    /// Rounds refused over the delta limit; they share the backoff (#2124).
+    delta_limit_refusals: u64,
     first_denied_at: Option<Instant>,
     stalled_since: Option<SystemTime>,
     last_denial_bytes: Option<u64>,
@@ -600,6 +637,15 @@ pub(super) struct State {
     governor: Option<RuntimeGovernor>,
     report: AutomaticCheckpointReport,
     memory_stall: MemoryStall,
+    /// Lowers each caught-up candidate's delta limit before publication.
+    /// Needs `hawdb-storage/test-support` for the candidate setter.
+    #[cfg(all(
+        test,
+        feature = "background-maintenance",
+        feature = "test-support",
+        not(target_arch = "wasm32")
+    ))]
+    candidate_delta_limit_for_test: Option<u64>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     prefix_seal_probe: Option<Arc<PrefixSealProbe>>,
     /// Pauses a prepared candidate before each catch-up admission.
@@ -1479,26 +1525,33 @@ impl Control {
             return Ok(());
         };
         self.handoff_ready.store(false, Ordering::Release);
-        let (old, reclamation) =
-            match selected
-                .store
-                .checkpoint_reclamation_context()
-                .and_then(|context| {
-                    store
-                        .adopt_selected_checkpoint(selected.store, selected.expected)
-                        .map(|old| (old, context))
-                }) {
-                Ok(value) => value,
-                Err(error) => {
-                    state.phase = Phase::Idle;
-                    state.stopping = true;
-                    state.report.waiting_for_handoff = false;
-                    state.report.failed_attempts += 1;
-                    self.failed.store(true, Ordering::Release);
-                    self.notify_all();
-                    return Err(error);
-                }
-            };
+        // Adoption makes the frontend serve the selected store, and with it
+        // the caught-up tail as resident delta: `adopt_selected_checkpoint`
+        // releases the tail's governor charge in that same step, and on its
+        // refusal path (#2124). A store refused before it is offered is
+        // released here.
+        let mut selected_store = selected.store;
+        let (old, reclamation) = match selected_store
+            .checkpoint_reclamation_context()
+            .inspect_err(|_| {
+                selected_store.release_decoded_checkpoint_charges();
+            })
+            .and_then(|context| {
+                store
+                    .adopt_selected_checkpoint(selected_store, selected.expected)
+                    .map(|old| (old, context))
+            }) {
+            Ok(value) => value,
+            Err(error) => {
+                state.phase = Phase::Idle;
+                state.stopping = true;
+                state.report.waiting_for_handoff = false;
+                state.report.failed_attempts += 1;
+                self.failed.store(true, Ordering::Release);
+                self.notify_all();
+                return Err(error);
+            }
+        };
         state.retired = Some(Retired {
             old,
             selected: reclamation,
@@ -1696,6 +1749,7 @@ impl Control {
             (
                 AutomaticCheckpointStall {
                     consecutive_memory_denials: stall.denials,
+                    consecutive_delta_limit_refusals: stall.delta_limit_refusals,
                     stalled: stall.stalled_since.is_some(),
                     stalled_since: stall.stalled_since,
                     last_memory_denial_bytes: stall.last_denial_bytes,
@@ -1925,6 +1979,12 @@ impl Owner {
         // Joining the worker is insufficient when observers retain Control.
         // Release COW snapshots, open locks and builders outside the gate;
         // Selected/Retired retain admission until their storage is destroyed.
+        let mut owned = owned;
+        if let Some(selected) = &mut owned.2 {
+            // A discarded handoff never serves its tail: release the decoded
+            // tail's governor charge even if a reader still shares it (#2124).
+            selected.store.release_decoded_checkpoint_charges();
+        }
         drop(owned);
         let mut state = self
             .control
@@ -2433,23 +2493,43 @@ fn run(
                         probe.observe();
                     }
                 }
-                admission
-                    .runtime
-                    .try_resume(task.clone())
-                    .map_err(|reason| {
-                        CheckpointOperationError::Work(match reason.code {
-                            // Memory refusals release the candidate (#2081).
-                            RuntimeAdmissionCode::MemorySaturated
-                            | RuntimeAdmissionCode::MemoryPressure => {
-                                CheckpointWorkError::Memory(RuntimeMemoryError::AdmissionDenied {
-                                    requested_bytes: reason.requested,
-                                    available_bytes: reason.available,
-                                    retryable: reason.retryable,
-                                })
-                            }
-                            _ => CheckpointWorkError::Contended("checkpoint execution admission"),
-                        })
-                    })?;
+                // Queue only before writers are asked to yield: once a
+                // publication is requested, waiting here would stall them,
+                // so a denial releases the round as before.
+                let resumed = if publication_request.is_none() {
+                    admission
+                        .runtime
+                        .resume_queued(task.clone(), checkpoint_admission_until())
+                } else {
+                    admission.runtime.try_resume(task.clone()).map_err(|error| {
+                        RuntimeAdmissionWaitError::Refused {
+                            error,
+                            waited: None,
+                        }
+                    })
+                };
+                resumed.map_err(|error| {
+                    let reason = match error {
+                        RuntimeAdmissionWaitError::Refused { error, .. } => error,
+                        RuntimeAdmissionWaitError::Stopped(reason) => {
+                            return CheckpointOperationError::Work(CheckpointWorkError::Stopped(
+                                reason,
+                            ));
+                        }
+                    };
+                    CheckpointOperationError::Work(match reason.code {
+                        // Memory refusals release the candidate (#2081).
+                        RuntimeAdmissionCode::MemorySaturated
+                        | RuntimeAdmissionCode::MemoryPressure => {
+                            CheckpointWorkError::Memory(RuntimeMemoryError::AdmissionDenied {
+                                requested_bytes: reason.requested,
+                                available_bytes: reason.available,
+                                retryable: reason.retryable,
+                            })
+                        }
+                        _ => CheckpointWorkError::Contended("checkpoint execution admission"),
+                    })
+                })?;
                 let mut admitted_task = admission
                     .runtime
                     .task_context()
@@ -2471,13 +2551,25 @@ fn run(
                 if let Some(latest) = latest {
                     source = latest;
                 }
+                // The candidate's decoded tail is this owner's working memory
+                // until the frontend serves it; adoption releases it (#2124).
                 let work = CheckpointWorkContext::new(
                     preparation_report.attributed(admitted_task.clone()),
                 )
+                .with_served_charges(candidate.served_charges())
                 .with_scheduler(scheduler.clone())
                 .with_progress_counter(control.work_progress.clone());
                 candidate.catch_up_with_work_context(&source.store, &work)?;
                 candidate.finish_catch_up_with_work_context(&work)?;
+                #[cfg(all(
+                    test,
+                    feature = "background-maintenance",
+                    feature = "test-support",
+                    not(target_arch = "wasm32")
+                ))]
+                if let Some(limit) = control.lock()?.candidate_delta_limit_for_test {
+                    candidate.set_max_out_of_core_delta_bytes_for_test(Some(limit));
+                }
                 #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
                 {
                     let probe = control.lock()?.prefix_seal_probe.clone();
@@ -2689,12 +2781,57 @@ fn run(
                     .state
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                if let Err(CheckpointOperationError::Operation(error)) = &result {
+                if let Err(CheckpointOperationError::Operation(error)) = &result
+                    && delta_limit_refusal(&result).is_none()
+                {
                     let now = control.frontend_now();
                     record_operation_failure(&mut state, error, now);
                 }
                 state.report.operation_retry_exhausted
             };
+            if let Some(refusal) = delta_limit_refusal(&result) {
+                // The caught-up delta would exceed `max_out_of_core_delta_bytes`
+                // (#2124): at catch-up replay, or at publication. Rare, since
+                // replay admission refuses each tail transaction that would
+                // cross the limit and the frontend's own commits keep its
+                // delta, a superset of the tail, below it. Like a memory
+                // denial it is a resource refusal, not a fault: release the
+                // round (hold nothing while queued), keep the WAL/delta, count
+                // it into the stall and retry from scratch after the stall
+                // backoff, instead of rerunning every RETRY_DELAY or opening
+                // the operation-failure circuit.
+                {
+                    let mut state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.phase = Phase::Discarding;
+                    state.report.preparing = false;
+                    control.notify_all();
+                }
+                drop(candidate);
+                drop(admission);
+                source.store.reclaim_discarded_checkpoint_objects();
+                let mut state = control
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if state.latest.is_none() {
+                    state.latest = Some(source);
+                }
+                state.phase = Phase::Idle;
+                state.task = None;
+                state.report.deferred_attempts += 1;
+                let now = control.frontend_now();
+                let delay = record_delta_limit_refusal(&mut state, refusal, now);
+                control.notify_all();
+                let (state, _) = control
+                    .changed
+                    .wait_timeout(state, delay)
+                    .unwrap_or_else(|error| error.into_inner());
+                drop(state);
+                continue;
+            }
             if let Some((denial, bytes)) = catch_up_memory_denial(&result) {
                 // A prepared candidate refused memory during catch-up keeps
                 // nothing either ("hold nothing while queued", #2081): its
@@ -3112,13 +3249,13 @@ fn prepare(
         // Its traversal is admitted in bounded units. The estimate limits
         // live allocation ownership; it is not an upfront reservation.
         let planning = governor
-            .try_admit(RuntimeWorkRequest::background_maintenance(
-                PLANNING_MEMORY_BYTES,
-            ))
-            .map_err(|reason| {
-                report.admission_denial = Some(reason);
-                HawDBError::from(reason)
-            })?;
+            .admit_waiting_beside(
+                RuntimeWorkRequest::background_maintenance(PLANNING_MEMORY_BYTES)
+                    .with_label(AUTOMATIC_CHECKPOINT_LABEL),
+                task,
+                checkpoint_admission_until(),
+            )
+            .map_err(|error| queued_admission_error(error, report))?;
         let work = report.track_progress(
             hawdb_storage::background::CheckpointWorkContext::new(
                 report.attributed(planning.bind_task_context(task.clone())),
@@ -3141,17 +3278,16 @@ fn prepare(
     // other work cannot crowd out the round's fixed working memory once it
     // starts (#2081). Charges beyond the floor are admitted incrementally.
     let runtime = governor
-        .try_admit_incremental_maintenance_with_floor(
-            OWNER_MEMORY_BYTES,
+        .admit_incremental_maintenance_with_floor_queued(
+            RuntimeWorkRequest::background_maintenance(OWNER_MEMORY_BYTES)
+                .with_io_wave_slots(1)
+                .with_label(AUTOMATIC_CHECKPOINT_LABEL),
             report.floor.saturating_sub(OWNER_MEMORY_BYTES),
             memory,
-            1,
             task.clone(),
+            checkpoint_admission_until(),
         )
-        .map_err(|reason| {
-            report.admission_denial = Some(reason);
-            HawDBError::from(reason)
-        })?;
+        .map_err(|error| queued_admission_error(error, report))?;
     let Some(frame) = source.store.begin_checkpoint_preparation(&source.catalog)? else {
         return Ok(None);
     };
@@ -3172,10 +3308,14 @@ fn continue_preparation(
         .preparing
         .as_mut()
         .expect("source owns its preparation");
-    if let Err(reason) = preparing.admission.runtime.try_resume(task.clone()) {
-        report.admission_denial = Some(reason);
+    if let Err(error) = preparing
+        .admission
+        .runtime
+        .resume_queued(task.clone(), checkpoint_admission_until())
+    {
+        let error = queued_admission_error(error, report);
         release_denied_preparation(source, report);
-        return Err(reason.into());
+        return Err(error);
     }
     let work = report.track_progress(
         CheckpointWorkContext::new(
@@ -3215,6 +3355,22 @@ fn discard_reclamation_work() -> CheckpointWorkContext {
         RuntimeTaskContext::default()
             .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0)),
     )
+}
+
+/// Maps a queued owner admission failure: a refusal once the wait ended
+/// keeps the existing denial accounting; a stop (owner stop or suspension)
+/// is reported as such.
+fn queued_admission_error(
+    error: RuntimeAdmissionWaitError,
+    report: &mut PreparationReport,
+) -> HawDBError {
+    match error {
+        RuntimeAdmissionWaitError::Refused { error, .. } => {
+            report.admission_denial = Some(error);
+            HawDBError::from(error)
+        }
+        RuntimeAdmissionWaitError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
+    }
 }
 
 /// A memory-refused round releases all of its working memory before the
@@ -3289,6 +3445,7 @@ fn catch_up_memory_denial(
 fn record_operation_failure(state: &mut State, error: &HawDBError, now: Instant) {
     state.report.operation_failures += 1;
     state.report.last_operation_error = Some(error.to_string());
+    state.report.last_operation_error_code = Some(error.code());
     state.operation_failures_in_generation =
         state.operation_failures_in_generation.saturating_add(1);
     let exhausted = state.operation_failures_in_generation >= MAX_OPERATION_FAILURES;
@@ -3333,16 +3490,48 @@ fn checkpoint_floor_denial(
 fn record_memory_denial(state: &mut State, bytes: Option<u64>, now: Instant) -> Duration {
     let stall = &mut state.memory_stall;
     stall.denials = stall.denials.saturating_add(1);
-    stall.retry_streak = stall.retry_streak.saturating_add(1);
     if bytes.is_some() {
         stall.last_denial_bytes = bytes;
     }
+    advance_stall(state, now)
+}
+
+/// The refusal of a round whose caught-up resident delta would exceed
+/// `max_out_of_core_delta_bytes`, at catch-up replay or at publication.
+fn delta_limit_refusal(
+    result: &std::result::Result<(), CheckpointOperationError<HawDBError>>,
+) -> Option<&HawDBError> {
+    match result {
+        Err(CheckpointOperationError::Operation(
+            error @ HawDBError::OutOfCoreDeltaLimitExceeded { .. },
+        )) => Some(error),
+        _ => None,
+    }
+}
+
+/// Records one round refused over the delta limit and returns its retry
+/// delay, the memory-denial backoff (#2124).
+fn record_delta_limit_refusal(state: &mut State, error: &HawDBError, now: Instant) -> Duration {
+    state.report.last_operation_error = Some(error.to_string());
+    state.report.last_operation_error_code = Some(error.code());
+    if let HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } = error {
+        state.report.last_delta_limit_refusal = Some((**limit).clone());
+    }
+    let stall = &mut state.memory_stall;
+    stall.delta_limit_refusals = stall.delta_limit_refusals.saturating_add(1);
+    advance_stall(state, now)
+}
+
+/// Advances the shared stall clock and backoff after one refused round.
+fn advance_stall(state: &mut State, now: Instant) -> Duration {
+    let stall = &mut state.memory_stall;
+    stall.retry_streak = stall.retry_streak.saturating_add(1);
     let first = *stall.first_denied_at.get_or_insert(now);
     if stall.denied_checkpoint_epoch.is_none() {
         stall.denied_checkpoint_epoch = state.debt.map(|debt| debt.checkpoint_commit_epoch);
     }
     if stall.stalled_since.is_none()
-        && (stall.denials >= MEMORY_STALL_DENIALS
+        && (stall.denials.saturating_add(stall.delta_limit_refusals) >= MEMORY_STALL_DENIALS
             || now.saturating_duration_since(first) >= MEMORY_STALL_AFTER)
     {
         stall.stalled_since = Some(SystemTime::now());
@@ -3356,6 +3545,7 @@ fn record_memory_denial(state: &mut State, bytes: Option<u64>, now: Instant) -> 
 fn clear_memory_stall(state: &mut State) {
     let stall = &mut state.memory_stall;
     stall.denials = 0;
+    stall.delta_limit_refusals = 0;
     stall.first_denied_at = None;
     stall.stalled_since = None;
     stall.retry_streak = 0;
@@ -3398,7 +3588,13 @@ fn admit_retirement(
     if matches!(scope, RetirementScope::CallerRequested) {
         return Ok(RetirementAdmission::Granted(None));
     }
-    if retired.admission.runtime.try_resume(task.clone()).is_ok() {
+    // Off-gate: the caller released the control lock before admission.
+    if retired
+        .admission
+        .runtime
+        .resume_queued(task.clone(), checkpoint_admission_until())
+        .is_ok()
+    {
         let context = retired
             .admission
             .runtime
@@ -3456,6 +3652,9 @@ fn release_retired_state(retired: Retired) {
 mod tests {
     mod branch_wal_reclamation;
     mod coalesced_capture;
+    // Lowers a candidate's delta limit through a `hawdb-storage/test-support` hook.
+    #[cfg(feature = "test-support")]
+    mod delta_limit_refusal;
     mod discard;
     mod execution_progress;
     mod explicit_admission;
@@ -3478,6 +3677,8 @@ mod tests {
     mod relational_schema_pending;
     mod retirement_io;
     mod schema_checkpoint_settle;
+    mod tail_release;
+    mod tail_residency;
     mod working_memory_floor;
 
     use super::*;
@@ -3783,8 +3984,10 @@ mod tests {
         assert_eq!(governor.snapshot().active_background_tasks, 0);
         assert_eq!(governor.snapshot().active_background_io_slots, 0);
         assert_eq!(governor.snapshot().active_cpu_slots, 0);
-        // Stopping execution cannot uncharge decoded values in the adopted store.
-        assert!(governor.snapshot().admitted_memory_bytes > 0);
+        // Adoption released the decoded tail's charge: the adopted store
+        // serves those values as resident delta, which the delta limit
+        // bounds, not the governor (#2124).
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
         assert_eq!(store.commit_epoch(), 3);
         assert_eq!(store.node_count_for_label(None), 3);
         drop(owner);

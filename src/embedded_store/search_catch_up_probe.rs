@@ -36,12 +36,12 @@ pub(super) enum MaintainedSearchProjection<'a> {
 }
 
 impl EmbeddedStore {
-    /// Resolves the projection that catch-up maintains. A missing, detached,
+    /// Resolves the projection that catch-up maintains. A missing,
     /// unmaintained or ambiguous projection is a state or configuration
     /// condition, not storage damage, so it is a non-poisoning `Semantic`
     /// error rather than `Storage` (#1924). An incremental reader that failed
-    /// to attach its durable head is detached and reported as not attached;
-    /// the attach failure itself was returned by the call that hit it.
+    /// to attach its durable head stays attached and serving (#2117); the
+    /// attach failure itself was returned by the call that hit it.
     pub(super) fn maintained_search_projection(&self) -> Result<MaintainedSearchProjection<'_>> {
         match (
             self.search_projection.as_ref(),
@@ -77,9 +77,8 @@ impl EmbeddedStore {
     /// `max_operations` is refused with the typed
     /// [`HawDBError::SearchProjectionBatchBudgetExceeded`], exactly as
     /// catch-up would refuse it. Neither refusal is a storage failure. A
-    /// store without a maintained projection (none attached, a detached
-    /// incremental reader, or a qualified read-only out-of-core projection)
-    /// is a non-poisoning `Semantic` error.
+    /// store without a maintained projection (none attached, or a qualified
+    /// read-only out-of-core projection) is a non-poisoning `Semantic` error.
     pub fn search_projection_change_batch_probe(
         &self,
         max_operations: usize,

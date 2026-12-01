@@ -65,6 +65,12 @@ pub(crate) struct HeapPeaks {
     pub gap_by_source: [i64; SOURCES],
 }
 
+/// Live bytes counted since [`start`]: allocations minus frees, so frees of
+/// older allocations count too and the value can go negative.
+pub(crate) fn live() -> i64 {
+    LIVE.load(Ordering::SeqCst)
+}
+
 /// Starts counting from zero live bytes.
 pub(crate) fn start() {
     LIVE.store(0, Ordering::Relaxed);

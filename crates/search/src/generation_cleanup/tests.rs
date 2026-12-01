@@ -77,6 +77,7 @@ fn retained_generation_sets_preserve_manifest_referenced_artifacts() {
         rabitq: Some(10),
         retained_lexical: retained.clone(),
         retained_out_of_core: retained.clone(),
+        retained_mutation_runs: retained.clone(),
         retained_rabitq: retained,
         ..Default::default()
     };
@@ -418,4 +419,41 @@ fn unverified_resident_vector_retention_preserves_artifacts_and_reports_retry() 
         assert_eq!(fs::read(root.join(name)).unwrap(), b"retained evidence");
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// #2116: a mutation run is retained by the manifest's mutation-run
+/// references alone, not by a content segment of the same generation, and a
+/// run at or beyond the previous generation (being written, or not yet
+/// published) is never a candidate.
+#[test]
+fn mutation_runs_are_judged_by_their_own_references() {
+    let generations = SearchProjectionGenerations {
+        out_of_core: Some(10),
+        retained_out_of_core: std::collections::BTreeSet::from([3, 5]),
+        retained_mutation_runs: std::collections::BTreeSet::from([5]),
+        ..Default::default()
+    };
+    let run = |generation: u64| {
+        CleanupCandidate::parse(format!("search_projection_mutation_run.{generation}.hawdb"))
+            .unwrap()
+    };
+    let content = |generation: u64| {
+        CleanupCandidate::parse(format!("search_projection_segments.{generation}.hawdb")).unwrap()
+    };
+    assert_eq!(run(3).kind, CleanupArtifactKind::MutationRun);
+    // Content of generation 3 is live; the run of generation 3 is not.
+    assert!(!content(3).is_obsolete(&generations));
+    assert!(run(3).is_obsolete(&generations));
+    assert!(!run(5).is_obsolete(&generations));
+    assert!(run(8).is_obsolete(&generations));
+    // Previous, current and newer generations: never candidates.
+    for generation in [9, 10, 11, 12, 1_000] {
+        assert!(!run(generation).is_obsolete(&generations), "{generation}");
+    }
+    // Without a verified closure nothing is a candidate.
+    let unverified = SearchProjectionGenerations {
+        out_of_core_discovery_failed: true,
+        ..generations
+    };
+    assert!(!run(3).is_obsolete(&unverified));
 }

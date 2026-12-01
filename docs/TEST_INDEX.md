@@ -2152,8 +2152,9 @@ including `max_batches` retries without concurrent writes, host-derived rows
 over `max_projection_operations_per_batch` (resident and incremental), a write between a
 covering probe and catch-up, the incremental durable cursor and the read-only
 `search_projection_change_batch_probe`. A covering retry then completes. The
-probe and changefeed readiness report a missing, detached (failed incremental
-reattach), unmaintained or ambiguous projection as non-poisoning `Semantic`.
+probe and changefeed readiness report a missing, unmaintained or ambiguous
+projection as non-poisoning `Semantic`; after a failed incremental reattach
+they keep answering from the reader that still serves (#2117).
 Replay with `cargo test --locked -p hawdb --lib catch_up_refusals` and
 `cargo test --locked -p hawdb --lib search_catch_up_probe`; existing root lane.
 The `embedded_store::tests::qualified_search_epoch_tests` root unit family
@@ -3865,11 +3866,12 @@ A missing search projection is a non-poisoning `Semantic` refusal, not
 `Storage` damage ([#1927](https://github.com/nowledge-co/hawdb/issues/1927)).
 The root general owner runs
 `embedded_store::tests::missing_search_projection_tests`. On a handle opened
-without a projection, and on an incremental handle whose reader was detached by
-a failed re-attach (its durable selector removed), candidate search, knowledge
-retrieval, document hydration and sampled recall validation (and, without a
-projection, cleanup retry) refuse with `Semantic`. The handle is not poisoned
-and keeps serving graph reads and writes.
+without a projection, candidate search, knowledge retrieval, document
+hydration, sampled recall validation and cleanup retry refuse with `Semantic`.
+The handle is not poisoned and keeps serving graph reads and writes. An
+incremental handle whose re-attach fails (its durable selector removed) keeps
+serving its previous reader and reports the failure in `runtime_status()`
+([#2117](https://github.com/nowledge-co/hawdb/issues/2117)).
 
 No lane, feature matrix or timeout changes. Local replay:
 `cargo test --locked -p hawdb --lib missing_search_projection`.

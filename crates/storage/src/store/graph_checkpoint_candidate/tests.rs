@@ -179,7 +179,9 @@ fn checkpoint_units_wal_framing_actual_suffix_denies_memory_and_fully_retries() 
     drop(candidate);
     drop(task);
     drop(permit);
-    assert_eq!(allowed.snapshot().admitted_memory_bytes, 2 * 1024 * 1024);
+    // The serving store owns the decoded suffix as resident delta, which the
+    // delta limit bounds: publication released its governor charge (#2124).
+    assert_eq!(allowed.snapshot().admitted_memory_bytes, 0);
     assert_eq!(source.checkpoint_source_identity(), source_identity);
     drop(source);
     drop(store);
@@ -476,7 +478,9 @@ fn checkpoint_units_wal_payload_actual_suffix_denies_unaccounted_overlap_and_ful
     drop(candidate);
     drop(task);
     drop(permit);
-    assert_eq!(allowed.snapshot().admitted_memory_bytes, 2 * 1024 * 1024);
+    // The serving store owns the decoded suffix as resident delta, which the
+    // delta limit bounds: publication released its governor charge (#2124).
+    assert_eq!(allowed.snapshot().admitted_memory_bytes, 0);
     assert_eq!(source.checkpoint_source_identity(), source_identity);
     drop(source);
     drop(store);
@@ -638,9 +642,11 @@ fn checkpoint_units_wal_cursor_actual_suffix_admits_read_buffer_before_payload_w
         .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
         .unwrap();
     drop(candidate);
-    // Publication transfers these same data owners into the serving runtime.
+    // Publication transfers these same data owners into the serving runtime,
+    // which serves them as resident delta: their governor charge ended there
+    // (#2124), so the whole ceiling is available again.
     assert!(
-        matches!(task.reserve_working_memory(ceiling), Err(RuntimeMemoryError::ReservationExceeded { available_bytes, .. }) if available_bytes <= ceiling - retained_payload_bytes)
+        matches!(task.reserve_working_memory(ceiling), Err(RuntimeMemoryError::ReservationExceeded { available_bytes, .. }) if available_bytes == ceiling)
     );
     assert_eq!(source.checkpoint_source_identity(), source_identity);
     drop(source);

@@ -535,6 +535,14 @@ verification refusals are the typed, non-storage
 `HawDBError::SearchProjectionRebuildRefused`. See
 [`SEARCH_PROJECTION_REBUILD.md`](SEARCH_PROJECTION_REBUILD.md).
 
+A projection whose active manifest (one entry per segment and mutation run)
+reaches the 1 MiB limit readers admit needs that rebuild too. Publication
+refuses such a manifest before writing anything, and reading one written by an
+earlier release fails the same way, with the typed, non-storage
+`HawDBError::SearchProjectionRebuildRequired` (#2117). A failed incremental
+reader refresh keeps the previous reader serving and is reported in
+`runtime_status()`.
+
 A projection whose source epoch must catch up with graph commits that changed
 nothing it indexes (import bookkeeping, additive schema statements) is moved
 with `EmbeddedStoreHandle::advance_search_projection_source_epoch`. It
@@ -1244,6 +1252,11 @@ threshold (90% of the limit, rounded up). A replay refusal, at open or inside
 a checkpoint, is never retryable: the WAL's recovered delta exceeds
 `max_out_of_core_delta_bytes`, so reopen with a larger limit instead of
 retrying.
+The resident delta is bounded by this limit alone, not by the runtime
+governor, including the tail a checkpoint catch-up replays: its governor
+charge ends when the frontend adopts it. See "The catch-up tail and resident
+delta" in [CHECKPOINT_WORKING_MEMORY_FLOOR.md](CHECKPOINT_WORKING_MEMORY_FLOOR.md)
+(#2124).
 `StorageResidencyReport` exposes canonical bytes and row counts, delta rows and
 estimated bytes, the configured delta limit, statistics freshness, and cache
 resident, pinned, hit, miss, eviction, admission-rejection, and digest-mismatch

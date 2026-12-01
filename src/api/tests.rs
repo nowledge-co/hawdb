@@ -56,6 +56,8 @@ mod block_checkpoint;
 mod canonical_snapshot;
 #[cfg(feature = "background-maintenance")]
 mod checkpoint_beside_queued_waiters;
+#[cfg(feature = "background-maintenance")]
+mod checkpoint_owner_queue;
 mod community_assignments;
 mod community_cleanup;
 mod community_lifecycle;
@@ -173,6 +175,7 @@ mod pattern_expressions;
 mod pattern_identity_imports;
 mod point_read_reuse;
 mod predicates;
+mod pressure_snapshot_cost;
 mod projected_graph_artifacts;
 mod projected_graph_execution;
 mod projection_generations;

@@ -635,6 +635,15 @@ mismatch) raises `ExecutionError` with
 `retryable == False`. It is not a storage failure: the graph and the current
 projection directory are untouched; fix the reason and rebuild again.
 
+An out-of-core search projection that must be rebuilt from the graph raises
+`ExecutionError` with `kind == "search_projection_rebuild_required"`, `reason`
+(`"manifest_limit_exceeded"`: the active manifest, one entry per segment and
+mutation run, reached the manifest limit), `manifest_bytes`, `limit_bytes`,
+`projection` (the directory, or `None`) and `retryable == False`. It is not
+storage corruption: a refused publication published nothing and the current
+generation keeps serving. Rebuild the projection into a new directory and
+reopen on it (see `docs/SEARCH_PROJECTION_REBUILD.md`).
+
 A metadata-only search projection epoch advance that published nothing raises
 `ExecutionError` with `kind == "search_projection_epoch_advance_refused"`,
 `reason` (`"projection_changed"`, `"change_log_gap"`, `"range_unavailable"` or

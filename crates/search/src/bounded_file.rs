@@ -50,6 +50,7 @@ fn read_open_file(
     expected_bytes: Option<(u64, &str)>,
 ) -> Result<Vec<u8>> {
     let length = file.metadata()?.len();
+    crate::out_of_core::manifest_limit::admit_read(path, length)?;
     if length > max_bytes {
         return Err(HawDBError::Storage(format!(
             "search artifact {} requires {length} bytes, exceeding {max_bytes}",

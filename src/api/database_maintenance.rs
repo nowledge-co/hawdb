@@ -1674,9 +1674,12 @@ impl Database {
         let Some(governor) = &self.runtime_governor else {
             return Ok(Some(None));
         };
-        match governor.try_admit(hawdb_qos::RuntimeWorkRequest::background_maintenance(
-            u64::try_from(options.memory_budget_bytes).unwrap_or(u64::MAX),
-        )) {
+        match governor.try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(
+                u64::try_from(options.memory_budget_bytes).unwrap_or(u64::MAX),
+            )
+            .with_label("optimizer_statistics"),
+        ) {
             Ok(permit) => Ok(Some(Some(permit))),
             Err(_) => {
                 self.runtime
@@ -1773,6 +1776,17 @@ impl Database {
 
     pub fn adjacency_consolidation_plan(&self) -> Result<AdjacencyConsolidationPlan> {
         Ok(self.runtime.get()?.store.adjacency_consolidation_plan())
+    }
+
+    /// Corrections of the incrementally maintained adjacency debt
+    /// (`StoragePressureSnapshot::adjacency_debt_entries`): each time a
+    /// consolidation planning walk found a direction's maintained total
+    /// different from the walked value and corrected it, and each time a
+    /// write found a direction's total below the value it removed and
+    /// saturated it at zero instead of wrapping. Zero unless that maintenance
+    /// has a bug; nonzero values are worth reporting (#2112).
+    pub fn adjacency_debt_corrections(&self) -> Result<u64> {
+        Ok(self.runtime.get()?.store.adjacency_debt_corrections())
     }
 
     pub fn storage_checkpoint_background_work_plan(

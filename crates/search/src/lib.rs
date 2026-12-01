@@ -102,6 +102,12 @@ mod lexical_snapshot_test_gate;
 mod lexical_source_policy;
 mod lexical_term_policy;
 mod out_of_core;
+/// Test support (#2117): only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use out_of_core::manifest_limit::test_override::{
+    override_out_of_core_manifest_limit_for_tests, SearchManifestLimitOverride,
+};
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]

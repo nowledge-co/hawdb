@@ -607,6 +607,14 @@ impl EmbeddedStoreHandle {
         Ok(self.read_store()?.runtime_governor_snapshot())
     }
 
+    /// The Background-pool tasks admitted right now (label, kind, start and
+    /// elapsed time), oldest first: who holds the Background slots that
+    /// maintenance and the automatic checkpoint share. Read-only. See
+    /// [`hawdb_qos::RuntimeGovernor::active_background_tasks`].
+    pub fn active_background_tasks(&self) -> Result<Vec<hawdb_qos::ActiveBackgroundTask>> {
+        Ok(self.read_store()?.active_background_tasks())
+    }
+
     /// Returns a point-in-time storage residency snapshot through the admitted
     /// embedded facade. Qualification uses this to prove cancellation does not
     /// leak cache pins without reaching through to the storage engine.
@@ -1342,6 +1350,32 @@ impl EmbeddedStoreHandle {
         self.finish_canonical_read(result)
     }
 
+    /// Executes caller-owned reads on one immutable view under one admission
+    /// context. Individual statements retain their configured result limits.
+    /// The transaction inherits cancellation, deadline and admitted resources;
+    /// callers need not attach them again to each query. Hosts that page must
+    /// additionally bound cumulative scan work and discard partial aggregates
+    /// when the callback fails. A stopped context cannot publish success.
+    pub fn with_read_transaction_context<T>(
+        &self,
+        max_estimated_payload_bytes: usize,
+        task_context: &RuntimeTaskContext,
+        operation: impl FnOnce(&mut crate::DatabaseReadTransaction) -> Result<T>,
+    ) -> Result<T> {
+        task_context.checkpoint()?;
+        let (_permit, mut transaction) = self.canonical_read_transaction_with_context(
+            max_estimated_payload_bytes,
+            None,
+            task_context,
+        )?;
+        task_context.checkpoint()?;
+        let result = operation(&mut transaction).and_then(|output| {
+            task_context.checkpoint()?;
+            Ok(output)
+        });
+        self.finish_canonical_read(result)
+    }
+
     /// Executes App-owned Cypher and PostgreSQL reads against one immutable
     /// graph/relational snapshot while the search projection is pinned.
     /// Budgets are cumulative across every statement in the callback.
@@ -1566,8 +1600,45 @@ impl EmbeddedStoreHandle {
             self.admit_search_projection_maintenance(search_projection_delta_bytes(&delta))?;
         let mut store = self.write_store()?;
         if store.incremental_search_enabled() {
-            store.apply_incremental_search_delta(delta, std::sync::Arc::new(permit))
+            store.apply_incremental_search_delta(
+                delta,
+                std::sync::Arc::new(permit),
+                &RuntimeTaskContext::default(),
+            )
         } else {
+            store.apply_search_projection_delta_and_checkpoint(delta)
+        }
+    }
+
+    /// [`Self::apply_search_projection_delta_and_checkpoint`] under a caller
+    /// chosen [`SearchMaintenanceAdmission`]: the call may queue in the
+    /// Background pool for up to its wait window instead of being refused at
+    /// once, and its deadline and cancellation bound the admission wait, the
+    /// store lock wait and the build. Stopping while queued returns
+    /// `RuntimeTaskStopped` and applies nothing. The pool is always
+    /// Background; pass a wait window at least as long as the longest single
+    /// Background hold. `SearchMaintenanceAdmission::default()` behaves like
+    /// the plain entry point.
+    ///
+    /// The permit is admitted before the store lock is taken, so a queued
+    /// call never blocks the writer whose capacity it waits for; once
+    /// admitted it may hold its slot while it waits for the store lock.
+    pub fn apply_search_projection_delta_and_checkpoint_with_admission(
+        &self,
+        delta: SearchProjectionDelta,
+        admission: &SearchMaintenanceAdmission,
+    ) -> Result<SearchProjectionDeltaReport> {
+        let task = admission.task_context();
+        let permit = self.admit_search_projection_maintenance_context(
+            RuntimeWorkPriority::Background,
+            search_projection_delta_bytes(&delta),
+            &task,
+        )?;
+        let mut store = self.write_store_with_task(&task)?;
+        if store.incremental_search_enabled() {
+            store.apply_incremental_search_delta(delta, std::sync::Arc::new(permit), &task)
+        } else {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
             store.apply_search_projection_delta_and_checkpoint(delta)
         }
     }
@@ -2201,6 +2272,69 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// [`Self::catch_up_search_projection_with_batch_hydrator`] under a
+    /// caller chosen [`SearchMaintenanceAdmission`] (see
+    /// [`Self::apply_search_projection_delta_and_checkpoint_with_admission`]
+    /// for the queueing, deadline and pool rules). The deadline and
+    /// cancellation also stop the batch loop between batches.
+    pub fn catch_up_search_projection_with_batch_hydrator_and_admission<F>(
+        &self,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        admission: &SearchMaintenanceAdmission,
+        batch_hydrator: F,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        self.catch_up_search_projection_with_batch_hydrator_admitted(
+            RuntimeWorkPriority::Background,
+            (
+                max_change_operations_per_batch,
+                max_projection_operations_per_batch,
+                max_batches,
+            ),
+            None::<fn(&mut DatabaseReadTransaction) -> Result<()>>,
+            batch_hydrator,
+            Some(&admission.task_context()),
+        )
+    }
+
+    /// [`Self::catch_up_search_projection_with_guard_and_batch_hydrator`]
+    /// under a caller chosen [`SearchMaintenanceAdmission`].
+    pub fn catch_up_search_projection_with_guard_batch_hydrator_and_admission<G, F>(
+        &self,
+        max_change_operations_per_batch: usize,
+        max_projection_operations_per_batch: usize,
+        max_batches: usize,
+        admission: &SearchMaintenanceAdmission,
+        guard: G,
+        batch_hydrator: F,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        G: FnOnce(&mut DatabaseReadTransaction) -> Result<()>,
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        self.catch_up_search_projection_with_batch_hydrator_admitted(
+            RuntimeWorkPriority::Background,
+            (
+                max_change_operations_per_batch,
+                max_projection_operations_per_batch,
+                max_batches,
+            ),
+            Some(guard),
+            batch_hydrator,
+            Some(&admission.task_context()),
+        )
+    }
+
     pub(super) fn catch_up_search_projection_with_batch_hydrator_inner<G, F>(
         &self,
         priority: RuntimeWorkPriority,
@@ -2217,14 +2351,56 @@ impl EmbeddedStoreHandle {
             &SearchProjectionChangeBatch,
         ) -> Result<SearchProjectionRelationalDelta>,
     {
+        self.catch_up_search_projection_with_batch_hydrator_admitted(
+            priority,
+            (
+                max_change_operations_per_batch,
+                max_projection_operations_per_batch,
+                max_batches,
+            ),
+            guard,
+            batch_hydrator,
+            None,
+        )
+    }
+
+    /// `limits` are (change operations per batch, projection operations per
+    /// batch, batches). `admission` is `None` for the plain entry points,
+    /// which keep their immediate admission and unbounded store lock wait.
+    fn catch_up_search_projection_with_batch_hydrator_admitted<G, F>(
+        &self,
+        priority: RuntimeWorkPriority,
+        limits: (usize, usize, usize),
+        guard: Option<G>,
+        batch_hydrator: F,
+        admission: Option<&RuntimeTaskContext>,
+    ) -> Result<SearchProjectionCatchUpReport>
+    where
+        G: FnOnce(&mut DatabaseReadTransaction) -> Result<()>,
+        F: FnMut(
+            &mut DatabaseReadTransaction,
+            &SearchProjectionChangeBatch,
+        ) -> Result<SearchProjectionRelationalDelta>,
+    {
+        let (max_change_operations_per_batch, max_projection_operations_per_batch, max_batches) =
+            limits;
         let estimated_operations = max_change_operations_per_batch
             .max(max_projection_operations_per_batch)
             .saturating_mul(max_batches);
         let estimated_input_bytes =
             estimated_operations.saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
-        let permit = self
-            .admit_search_projection_maintenance_with_priority(priority, estimated_input_bytes)?;
-        let mut store = self.write_store()?;
+        let default_task = RuntimeTaskContext::default();
+        let task = admission.unwrap_or(&default_task);
+        let permit = self.admit_search_projection_maintenance_labelled(
+            priority,
+            estimated_input_bytes,
+            task,
+            "search_catch_up",
+        )?;
+        let mut store = match admission {
+            Some(task) => self.write_store_with_task(task)?,
+            None => self.write_store()?,
+        };
         if let Some(guard) = guard {
             store.store.validate(guard)?;
         }
@@ -2235,8 +2411,10 @@ impl EmbeddedStoreHandle {
                 max_batches,
                 batch_hydrator,
                 std::sync::Arc::new(permit),
+                task,
             )
         } else {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
             store.catch_up_search_projection_with_batch_hydrator(
                 max_change_operations_per_batch,
                 max_projection_operations_per_batch,
@@ -2475,7 +2653,8 @@ impl EmbeddedStoreHandle {
                 .with_cpu_slots(1)
                 .with_memory_bytes(working_memory_bytes.saturating_add(estimated_input_bytes))
                 .with_io_slots(io_slots)
-                .with_blocking(true),
+                .with_blocking(true)
+                .with_label("embedded_typed_maintenance"),
             task_context,
         )
     }
@@ -2538,6 +2717,51 @@ impl EmbeddedStoreHandle {
     ) -> Result<crate::api::publication::DatabasePublicationReadGuard<'_, EmbeddedStore>> {
         self.inner.read().map_err(|_| {
             HawDBError::Execution("nowledge mem embedded store read lock poisoned".to_string())
+        })
+    }
+
+    /// Like [`Self::write_store`], but waits no longer than `task` allows: a
+    /// cancelled task or one past its deadline gets
+    /// `HawDBError::RuntimeTaskStopped` instead of the guard. Both the
+    /// database lease and the store lock are polled under the task.
+    pub(super) fn write_store_with_task(
+        &self,
+        task: &RuntimeTaskContext,
+    ) -> Result<EmbeddedStoreWriteGuard<'_>> {
+        let poisoned =
+            || HawDBError::StorageIntegrity("canonical read publication is poisoned".into());
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        let exclusive = self.concurrent.exclusive_database_lease_with_task(task)?;
+        // A shared-owner publication can hold the store lock without the
+        // lease; poll it so the wait stays inside the task's deadline.
+        let mut pause = std::time::Duration::from_micros(100);
+        let store = loop {
+            match self.inner.try_write() {
+                Ok(store) => break store,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(HawDBError::Execution(
+                        "nowledge mem embedded store write lock poisoned".to_string(),
+                    ));
+                }
+            }
+        };
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        Ok(EmbeddedStoreWriteGuard {
+            store,
+            _exclusive: Some(exclusive),
+            retired: None,
+            published: &self.published_read,
+            read_publication_failed: &self.read_publication_failed,
         })
     }
 
@@ -2671,7 +2895,14 @@ pub(super) fn typed_read_request(
     )
 }
 
-pub(super) fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
+/// The bytes HawDB charges for `delta` when it admits a search projection
+/// delta (`apply_search_projection_delta*`, incremental search maintenance):
+/// each upsert's fixed row size plus its id, title, body, source id,
+/// embedding (`f32` per dimension) and metadata keys and values, and each
+/// delete's fixed `String` size plus its id. Hosts that split deltas to fit a
+/// capacity budget should size them with this function rather than a copy of
+/// the rule, so the two cannot drift apart.
+pub fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
     let upsert_bytes = delta.upserts.iter().fold(0usize, |total, row| {
         let embedding_bytes = row.embedding.as_ref().map_or(0, |embedding| {
             embedding.len().saturating_mul(size_of::<f32>())
