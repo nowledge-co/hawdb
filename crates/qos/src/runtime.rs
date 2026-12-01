@@ -1240,6 +1240,33 @@ impl RuntimeGovernor {
         context: &RuntimeTaskContext,
         wait_until: Option<Instant>,
     ) -> Result<RuntimePermit, RuntimeAdmissionWaitError> {
+        self.admit_waiting_inner(request, context, wait_until, false)
+    }
+
+    /// [`Self::admit_waiting`] whose every attempt may also take capacity
+    /// the way an immediate request does: past a selected waiter it does not
+    /// compete with (#1947). Its own queue entry still makes immediate
+    /// requests that compete with it yield (`queued_ahead`) once it is
+    /// selected, and it stays FIFO behind earlier waiters short of the same
+    /// resource. For maintenance that previously retried immediately and must
+    /// keep progressing beside waiters short of capacity it never uses (the
+    /// automatic checkpoint owner).
+    pub fn admit_waiting_beside(
+        &self,
+        request: RuntimeWorkRequest,
+        context: &RuntimeTaskContext,
+        wait_until: Option<Instant>,
+    ) -> Result<RuntimePermit, RuntimeAdmissionWaitError> {
+        self.admit_waiting_inner(request, context, wait_until, true)
+    }
+
+    fn admit_waiting_inner(
+        &self,
+        request: RuntimeWorkRequest,
+        context: &RuntimeTaskContext,
+        wait_until: Option<Instant>,
+        beside: bool,
+    ) -> Result<RuntimePermit, RuntimeAdmissionWaitError> {
         let waker = Waker::from(Arc::new(ThreadUnparker(std::thread::current())));
         let mut task = std::task::Context::from_waker(&waker);
         let mut waiter = self.admission_waiter_ranked(
@@ -1263,7 +1290,26 @@ impl RuntimeGovernor {
                 self.record_cancellation(reason);
                 return Err(RuntimeAdmissionWaitError::Stopped(reason));
             }
-            let refusal = match self.try_admit_waiter(&waiter, request) {
+            let attempt = match self.try_admit_waiter(&waiter, request) {
+                Err(error)
+                    if beside
+                        && error.is_retryable()
+                        && error.code == RuntimeAdmissionCode::QueuedAhead =>
+                {
+                    // Not selected: proceed like an immediate request when
+                    // that does not compete with the selected waiter.
+                    self.try_admit_inner(None, request, waiter.rank)
+                        .map_err(|immediate| {
+                            if immediate.is_retryable() {
+                                error
+                            } else {
+                                immediate
+                            }
+                        })
+                }
+                attempt => attempt,
+            };
+            let refusal = match attempt {
                 Ok(permit) => {
                     context.record_admission(finish(waited).unwrap_or_default());
                     return Ok(permit);

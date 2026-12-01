@@ -130,6 +130,52 @@ impl RuntimeGovernor {
         Ok(work)
     }
 
+    /// [`Self::try_admit_incremental_maintenance_with_floor`] that queues for
+    /// its execution admission until `wait_until` instead of refusing at once
+    /// when the Background pool is short. The request is unchanged
+    /// (Background maintenance, wave-scoped I/O) and queues at the rank of
+    /// `parent` through [`Self::admit_waiting_beside`]: FIFO behind earlier
+    /// waiters short of the same capacity, immediate requests that compete
+    /// with it yield (`queued_ahead`), and it still proceeds past a selected
+    /// waiter it does not compete with. Cancellation or the
+    /// deadline of `parent` while queued returns
+    /// [`RuntimeAdmissionWaitError::Stopped`]. Nothing is held while queued;
+    /// callers must not hold locks a permit holder needs.
+    pub fn admit_incremental_maintenance_with_floor_queued(
+        &self,
+        owner_memory_bytes: u64,
+        floor_bytes: u64,
+        working_ceiling_bytes: u64,
+        io_slots: usize,
+        parent: RuntimeTaskContext,
+        wait_until: Option<Instant>,
+    ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
+        let refused = |error| RuntimeAdmissionWaitError::Refused {
+            error,
+            waited: None,
+        };
+        if let Some(refusal) = self.maintenance_floor_refusal(owner_memory_bytes, floor_bytes) {
+            return Err(refused(refusal));
+        }
+        let request = RuntimeWorkRequest::background_maintenance(owner_memory_bytes)
+            .with_io_wave_slots(io_slots);
+        let execution = self.admit_waiting_beside(request, &parent, wait_until)?;
+        let work = self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent);
+        if floor_bytes > 0 {
+            let floor = self
+                .inner
+                .reserve_retained_memory_with_floor(
+                    RuntimeWorkPriority::Background,
+                    floor_bytes,
+                    owner_memory_bytes,
+                    false,
+                )
+                .map_err(refused)?;
+            work.memory.set_floor(floor);
+        }
+        Ok(work)
+    }
+
     /// The non-retryable refusal of a maintenance owner whose fixed charge
     /// plus up-front floor exceed the governor's memory capacity: such an
     /// owner can never be admitted, so it is refused before it queues or
@@ -382,6 +428,27 @@ impl RuntimeMaintenanceWork {
         if self.execution.is_none() {
             let request = self.request.with_memory_bytes(0);
             self.execution = Some(self.governor.try_admit(request)?);
+            self.bind(parent);
+        }
+        Ok(())
+    }
+
+    /// [`Self::try_resume`] that queues until `wait_until` for execution
+    /// capacity instead of refusing at once, under `parent`'s cancellation
+    /// and deadline. A refusal or stop leaves this owner paused with its
+    /// retained memory charges. Callers must not hold locks a permit holder
+    /// needs while it waits.
+    pub fn resume_queued(
+        &mut self,
+        parent: RuntimeTaskContext,
+        wait_until: Option<Instant>,
+    ) -> Result<(), RuntimeAdmissionWaitError> {
+        if self.execution.is_none() {
+            let request = self.request.with_memory_bytes(0);
+            self.execution = Some(
+                self.governor
+                    .admit_waiting_beside(request, &parent, wait_until)?,
+            );
             self.bind(parent);
         }
         Ok(())

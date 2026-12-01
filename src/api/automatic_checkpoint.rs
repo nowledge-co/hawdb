@@ -18,8 +18,8 @@ use super::{Catalog, DatabaseConfig, GraphStore, LocalQosScheduler, ReaderPins};
 use crate::error::{HawDBError, Result};
 use hawdb_core::{RuntimeMemoryError, RuntimeTaskContext};
 use hawdb_qos::{
-    RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeGovernor, RuntimeMaintenanceWork,
-    RuntimeWorkRequest,
+    RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeGovernor,
+    RuntimeMaintenanceWork, RuntimeWorkRequest,
 };
 use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, TaskKey};
 use hawdb_storage::background::{
@@ -37,6 +37,21 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long the owner's Background-pool admissions (planning, the round
+/// owner, execution resumes and retirement) queue before they are refused.
+/// Queueing joins the governor's FIFO admission queue at Background rank, so
+/// host maintenance that re-admits back to back with immediate requests
+/// yields to the queued owner (`queued_ahead`) instead of starving it. The
+/// window outlasts a typical single Background hold (a search delta or
+/// compaction, a statistics pass), yet a stalled owner still reports the
+/// refusal and backs off with its usual deferral and stall accounting. No
+/// store or control lock is held while queued; stop and suspension cancel
+/// the owner task and end the wait at once.
+const CHECKPOINT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
+
+fn checkpoint_admission_until() -> Option<Instant> {
+    Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
+}
 // A round refused memory, in preparation or a prepared candidate's catch-up,
 // releases all of its working memory and starts again from scratch. The retry delay doubles from RETRY_DELAY up to
 // this cap while every round is refused (#2081). No governor release wakes the owner, so once memory frees the
@@ -2475,23 +2490,43 @@ fn run(
                         probe.observe();
                     }
                 }
-                admission
-                    .runtime
-                    .try_resume(task.clone())
-                    .map_err(|reason| {
-                        CheckpointOperationError::Work(match reason.code {
-                            // Memory refusals release the candidate (#2081).
-                            RuntimeAdmissionCode::MemorySaturated
-                            | RuntimeAdmissionCode::MemoryPressure => {
-                                CheckpointWorkError::Memory(RuntimeMemoryError::AdmissionDenied {
-                                    requested_bytes: reason.requested,
-                                    available_bytes: reason.available,
-                                    retryable: reason.retryable,
-                                })
-                            }
-                            _ => CheckpointWorkError::Contended("checkpoint execution admission"),
-                        })
-                    })?;
+                // Queue only before writers are asked to yield: once a
+                // publication is requested, waiting here would stall them,
+                // so a denial releases the round as before.
+                let resumed = if publication_request.is_none() {
+                    admission
+                        .runtime
+                        .resume_queued(task.clone(), checkpoint_admission_until())
+                } else {
+                    admission.runtime.try_resume(task.clone()).map_err(|error| {
+                        RuntimeAdmissionWaitError::Refused {
+                            error,
+                            waited: None,
+                        }
+                    })
+                };
+                resumed.map_err(|error| {
+                    let reason = match error {
+                        RuntimeAdmissionWaitError::Refused { error, .. } => error,
+                        RuntimeAdmissionWaitError::Stopped(reason) => {
+                            return CheckpointOperationError::Work(CheckpointWorkError::Stopped(
+                                reason,
+                            ));
+                        }
+                    };
+                    CheckpointOperationError::Work(match reason.code {
+                        // Memory refusals release the candidate (#2081).
+                        RuntimeAdmissionCode::MemorySaturated
+                        | RuntimeAdmissionCode::MemoryPressure => {
+                            CheckpointWorkError::Memory(RuntimeMemoryError::AdmissionDenied {
+                                requested_bytes: reason.requested,
+                                available_bytes: reason.available,
+                                retryable: reason.retryable,
+                            })
+                        }
+                        _ => CheckpointWorkError::Contended("checkpoint execution admission"),
+                    })
+                })?;
                 let mut admitted_task = admission
                     .runtime
                     .task_context()
@@ -3207,13 +3242,12 @@ fn prepare(
         // Its traversal is admitted in bounded units. The estimate limits
         // live allocation ownership; it is not an upfront reservation.
         let planning = governor
-            .try_admit(RuntimeWorkRequest::background_maintenance(
-                PLANNING_MEMORY_BYTES,
-            ))
-            .map_err(|reason| {
-                report.admission_denial = Some(reason);
-                HawDBError::from(reason)
-            })?;
+            .admit_waiting_beside(
+                RuntimeWorkRequest::background_maintenance(PLANNING_MEMORY_BYTES),
+                task,
+                checkpoint_admission_until(),
+            )
+            .map_err(|error| queued_admission_error(error, report))?;
         let work = report.track_progress(
             hawdb_storage::background::CheckpointWorkContext::new(
                 report.attributed(planning.bind_task_context(task.clone())),
@@ -3236,17 +3270,15 @@ fn prepare(
     // other work cannot crowd out the round's fixed working memory once it
     // starts (#2081). Charges beyond the floor are admitted incrementally.
     let runtime = governor
-        .try_admit_incremental_maintenance_with_floor(
+        .admit_incremental_maintenance_with_floor_queued(
             OWNER_MEMORY_BYTES,
             report.floor.saturating_sub(OWNER_MEMORY_BYTES),
             memory,
             1,
             task.clone(),
+            checkpoint_admission_until(),
         )
-        .map_err(|reason| {
-            report.admission_denial = Some(reason);
-            HawDBError::from(reason)
-        })?;
+        .map_err(|error| queued_admission_error(error, report))?;
     let Some(frame) = source.store.begin_checkpoint_preparation(&source.catalog)? else {
         return Ok(None);
     };
@@ -3267,10 +3299,14 @@ fn continue_preparation(
         .preparing
         .as_mut()
         .expect("source owns its preparation");
-    if let Err(reason) = preparing.admission.runtime.try_resume(task.clone()) {
-        report.admission_denial = Some(reason);
+    if let Err(error) = preparing
+        .admission
+        .runtime
+        .resume_queued(task.clone(), checkpoint_admission_until())
+    {
+        let error = queued_admission_error(error, report);
         release_denied_preparation(source, report);
-        return Err(reason.into());
+        return Err(error);
     }
     let work = report.track_progress(
         CheckpointWorkContext::new(
@@ -3299,6 +3335,22 @@ fn continue_preparation(
             release_denied_preparation(source, report);
             other.map(|_| None)
         }
+    }
+}
+
+/// Maps a queued owner admission failure: a refusal once the wait ended
+/// keeps the existing denial accounting; a stop (owner stop or suspension)
+/// is reported as such.
+fn queued_admission_error(
+    error: RuntimeAdmissionWaitError,
+    report: &mut PreparationReport,
+) -> HawDBError {
+    match error {
+        RuntimeAdmissionWaitError::Refused { error, .. } => {
+            report.admission_denial = Some(error);
+            HawDBError::from(error)
+        }
+        RuntimeAdmissionWaitError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
     }
 }
 
@@ -3515,7 +3567,13 @@ fn admit_retirement(
     if matches!(scope, RetirementScope::CallerRequested) {
         return Ok(RetirementAdmission::Granted(None));
     }
-    if retired.admission.runtime.try_resume(task.clone()).is_ok() {
+    // Off-gate: the caller released the control lock before admission.
+    if retired
+        .admission
+        .runtime
+        .resume_queued(task.clone(), checkpoint_admission_until())
+        .is_ok()
+    {
         let context = retired
             .admission
             .runtime

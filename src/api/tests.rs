@@ -55,6 +55,8 @@ mod background_maintenance;
 mod canonical_snapshot;
 #[cfg(feature = "background-maintenance")]
 mod checkpoint_beside_queued_waiters;
+#[cfg(feature = "background-maintenance")]
+mod checkpoint_owner_queue;
 mod community_assignments;
 mod community_cleanup;
 mod community_lifecycle;
