@@ -45,6 +45,42 @@ pub struct EmbeddedRuntimeStatus {
     /// resupply its externally owned rows, or `None` when nothing is required
     /// (#1814).
     pub externally_owned_rows_required: Option<ExternallyOwnedRowsToken>,
+    /// The incremental out-of-core search projection could not attach its
+    /// durable head at the latest refresh, and the store keeps serving the
+    /// previous immutable reader (#2117). `None` once a refresh succeeds and
+    /// for every other projection mode.
+    pub search_projection_refresh_failure: Option<SearchProjectionRefreshFailure>,
+}
+
+/// The latest failed refresh of an incremental out-of-core search projection
+/// (#2117). Search keeps serving generation `serving_generation`, which may
+/// lag the durable head; maintenance (deltas, catch-up, compaction) refuses
+/// until a refresh succeeds. `code` is the failure's stable
+/// `HawDBError::code()`: `search_projection_rebuild_required` means rebuild
+/// the projection from the graph, `file_descriptors` means release open
+/// files and retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchProjectionRefreshFailure {
+    pub code: String,
+    pub message: String,
+    /// When the latest refresh failed, in milliseconds since the Unix epoch.
+    pub failed_at_unix_ms: u64,
+    /// Refreshes that failed since the last successful one, at least 1.
+    pub consecutive_failures: u64,
+    /// The generation of the reader that keeps serving search.
+    pub serving_generation: u64,
+}
+
+impl SearchProjectionRefreshFailure {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": self.code,
+            "message": self.message,
+            "failed_at_unix_ms": self.failed_at_unix_ms,
+            "consecutive_failures": self.consecutive_failures,
+            "serving_generation": self.serving_generation,
+        })
+    }
 }
 
 impl EmbeddedRuntimeStatus {
@@ -106,6 +142,10 @@ impl EmbeddedRuntimeStatus {
                 })),
                 "commit_lag": self.projection_commit_lag(),
                 "stale": self.projection_stale(),
+                "refresh_failure": self
+                    .search_projection_refresh_failure
+                    .as_ref()
+                    .map(SearchProjectionRefreshFailure::json),
             },
         })
     }
@@ -310,6 +350,7 @@ mod tests {
             }),
             externally_owned_search_kinds: Vec::new(),
             externally_owned_rows_required: None,
+            search_projection_refresh_failure: None,
         };
 
         assert_eq!(status.projection_commit_lag(), 8);
@@ -342,6 +383,7 @@ mod tests {
                 file_descriptors: None,
                 externally_owned_search_kinds: Vec::new(),
                 externally_owned_rows_required: None,
+                search_projection_refresh_failure: None,
             },
             None,
         );

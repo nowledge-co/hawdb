@@ -239,8 +239,10 @@ The typed refresh report counts opened/shared content artifacts and validated
 and reused retractions. This cache
 belongs to the reader and uses its existing closure; it adds no process-wide
 cache or persistent trust record. Artifacts must remain immutable while pinned.
-Regressed heads or changed identities at the same generation fail closed, and
-the Mem maintenance adapter detaches its serving reader after a refresh error.
+Regressed heads or changed identities at the same generation fail closed. The
+embedded store keeps serving its previous reader after a refresh error and
+reports the failure in `runtime_status()` (#2117); maintenance refuses until a
+refresh succeeds.
 
 Incremental and compaction writers also retain an operation-local view of the
 validated input closure for post-publication cleanup discovery. The operation

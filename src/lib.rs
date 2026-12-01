@@ -328,7 +328,7 @@ pub use embedded_store::{
     SearchProjectionDocumentLookup, SearchProjectionOpenMode, SearchProjectionRebuildOptions,
     SearchProjectionRebuildPhase, SearchProjectionRebuildProgress, SearchProjectionRebuildReport,
     SearchProjectionRebuildSource, SearchProjectionRebuildVerification,
-    SearchProjectionRole, SlowQueryReport, SlowQueryReportRecord,
+    SearchProjectionRefreshFailure, SearchProjectionRole, SlowQueryReport, SlowQueryReportRecord,
     SourceMutationDualWriteEvidence, SourceMutationDualWriteReadinessReport,
     SourceMutationFamilyRequirement, StorageLifecycleActionKind, StorageLifecycleDecision,
     WorkControl, BOUNDED_READ_EVIDENCE_PROTOCOL, CUTOVER_CONTROLS_PROTOCOL,
