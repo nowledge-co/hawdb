@@ -74,15 +74,15 @@ impl IncrementalSearchMaintenanceOptions {
 /// - `deadline` and `cancellation`: bound the whole call. Stopping while
 ///   queued returns `RuntimeTaskStopped` and applies nothing; the store lock
 ///   wait honours them too.
-/// - `queue_priority`: the queue rank among waiters (default `Background`).
-///   The governor never ranks a request above its pool, so a Background-pool
-///   admission currently ranks `Background` even when `Foreground` is set.
+///
+/// The queue rank is also fixed at `Background`: the governor never ranks a
+/// request above its pool, so waiters for this call queue FIFO with other
+/// Background maintenance.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct SearchMaintenanceAdmission {
     pub wait: RuntimeAdmissionWait,
     pub deadline: Option<Instant>,
-    pub queue_priority: RuntimeWorkPriority,
     pub cancellation: Option<hawdb_core::RuntimeCancellationToken>,
 }
 
@@ -91,7 +91,6 @@ impl Default for SearchMaintenanceAdmission {
         Self {
             wait: RuntimeAdmissionWait::Refuse,
             deadline: None,
-            queue_priority: RuntimeWorkPriority::Background,
             cancellation: None,
         }
     }
@@ -121,22 +120,17 @@ impl SearchMaintenanceAdmission {
         self
     }
 
-    pub fn with_queue_priority(mut self, priority: RuntimeWorkPriority) -> Self {
-        self.queue_priority = priority;
-        self
-    }
-
     pub fn with_cancellation(mut self, cancellation: hawdb_core::RuntimeCancellationToken) -> Self {
         self.cancellation = Some(cancellation);
         self
     }
 
     /// The task context the admission and the maintenance run under. Its
-    /// admission priority is pinned to `Background`.
+    /// admission priority and queue rank are pinned to `Background`.
     pub(super) fn task_context(&self) -> RuntimeTaskContext {
         RuntimeTaskContext::new(self.cancellation.clone().unwrap_or_default(), self.deadline)
             .with_admission_priority(RuntimeWorkPriority::Background)
-            .with_admission_queue_priority(self.queue_priority)
+            .with_admission_queue_priority(RuntimeWorkPriority::Background)
             .with_admission_wait_policy(self.wait)
     }
 }
