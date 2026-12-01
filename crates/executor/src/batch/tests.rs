@@ -24,6 +24,7 @@ mod dispatch;
 mod fixtures;
 mod graph_match;
 mod handlers;
+mod scan_permits;
 mod source_memory;
 mod store;
 
