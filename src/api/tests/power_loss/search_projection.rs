@@ -820,12 +820,17 @@ fn qualify_publication(publication: Publication) {
             Publication::Append => append(&root),
             Publication::Mutation => mutate_component(&root),
             Publication::Compaction => {
+                // Exactly one pair, so the cut covers a selected closure
+                // beside an unselected segment (#2116 folds whole runs by
+                // default).
                 let report = SearchOutOfCoreGenerationWriter::compact_segments(
                     &old,
                     SearchOutOfCoreSegmentCompactionPolicy::new(
                         NonZeroUsize::new(2).unwrap(),
                         NonZeroU64::new(256 * 1024 * 1024).unwrap(),
                     )
+                    .unwrap()
+                    .with_max_merge_segments(NonZeroUsize::new(2).unwrap())
                     .unwrap(),
                     Default::default(),
                 )

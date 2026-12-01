@@ -380,9 +380,16 @@ fn model_merge(
 ) -> bool {
     let task = hawdb_core::RuntimeTaskContext::default();
     let mut fits = |vectors: usize| Ok(vectors <= vector_bound);
-    let Some(window) =
-        super::super::compaction::choose(segments, 0, policy, &mut fits, &mut 0, &task).unwrap()
-    else {
+    let Some(window) = super::super::compaction::choose(
+        segments,
+        0,
+        policy,
+        super::super::compaction::WindowCaps::NONE,
+        &mut fits,
+        &mut 0,
+        &task,
+    )
+    .unwrap() else {
         return false;
     };
     let range = window.start..window.start + window.len;
@@ -576,6 +583,371 @@ fn diskann_terminal_segments_stay_bounded_by_the_data_at_1024_dimensions() {
     assert!(
         counts.iter().all(|&count| count <= terminal_bound),
         "{counts:?} exceeds {terminal_bound}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn root_files(root: &Path) -> std::collections::BTreeSet<String> {
+    fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// A merge stopped mid-copy (the deadline or cancellation, checked per
+/// document) publishes nothing and leaves no file behind, and the next
+/// attempt selects a smaller window instead of the same one (#2116 review:
+/// no livelock while level-0 segments keep arriving). The hook stops any
+/// attempt that copies more than ten documents, as a deadline would stop a
+/// merge larger than the time allows.
+#[test]
+fn stopped_merges_leave_no_output_and_shrink_until_they_complete() {
+    let root = root_with_one_document("growth_stopped_merges");
+    let mut sequence = 0;
+    for _ in 0..47 {
+        sequence += 1;
+        single_document_delta(&root, sequence);
+    }
+    let mut counts = vec![segment_count(&root)];
+    let (mut stopped, mut completed) = (0, 0);
+    for _tick in 0..14 {
+        for _ in 0..3 {
+            sequence += 1;
+            single_document_delta(&root, sequence);
+        }
+        // Mem's worker: up to 16 attempts, ending the tick at the first
+        // attempt that does not publish.
+        for _ in 0..MERGES_PER_TICK {
+            let manifest = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+            let files = root_files(&root);
+            let token = hawdb_core::RuntimeCancellationToken::new();
+            let task = hawdb_core::RuntimeTaskContext::without_deadline(token.clone());
+            super::super::compaction::stop_after::arm(10, token);
+            let reader = SearchOutOfCoreReader::open(&root).unwrap();
+            let result = SearchOutOfCoreGenerationWriter::compact_segments_with_context(
+                &reader,
+                mem_policy(),
+                Default::default(),
+                task,
+            );
+            super::super::compaction::stop_after::disarm();
+            drop(reader);
+            match result {
+                Ok(Some(report)) => {
+                    // At most the eleventh document trips the stop after the copy's
+                    // last checkpoint.
+                    assert!(report.source_read_metrics().streamed_documents <= 11);
+                    completed += 1;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    assert!(
+                        matches!(error, crate::HawDBError::RuntimeTaskStopped(_)),
+                        "{error:?}"
+                    );
+                    stopped += 1;
+                    // Nothing published, nothing left behind.
+                    assert_eq!(
+                        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+                        manifest
+                    );
+                    assert_eq!(root_files(&root), files);
+                    assert_eq!(stage_directories(&root), 0);
+                    break;
+                }
+            }
+        }
+        counts.push(segment_count(&root));
+    }
+    eprintln!(
+        "stopped merges: {stopped} stopped, {completed} completed, segments after each tick \
+         {counts:?}, window cap now {}",
+        super::super::compaction::window_cap_for_tests(&root)
+    );
+    assert!(stopped >= 3, "{stopped}");
+    // The backlog falls every tick once the window has shrunk below what an
+    // attempt can finish, although three segments arrive per tick.
+    assert!(
+        counts[2..=5].windows(2).all(|pair| pair[1] < pair[0]),
+        "{counts:?}"
+    );
+    // Afterwards, only segments too large to merge within one attempt's
+    // work (any two adjacent ones exceed it together) stay apart: at most
+    // 2 * documents / 10 + 1 of them, beside fewer than 16 others.
+    let bound = 2 * (sequence + 1) / 10 + 1 + 15;
+    assert!(
+        counts[5..].iter().all(|&count| count <= bound),
+        "{counts:?} > {bound}"
+    );
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let expected: std::collections::BTreeSet<_> = std::iter::once(0)
+        .chain((1..=sequence).map(|sequence| {
+            if sequence % 5 == 4 {
+                sequence / 2
+            } else {
+                sequence
+            }
+        }))
+        .collect();
+    assert_eq!(reader.manifest.document_count, expected.len());
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The window never holds more sources than the task's memory reservation
+/// admits beside the lexical build memory (one admitted document header
+/// and cursor per source while an overlapping merge interleaves them), and
+/// the merge chosen under that reservation builds within it.
+#[test]
+#[cfg(feature = "vector-search")]
+fn merge_window_fits_the_memory_reservation() {
+    let root = root_with_one_document("growth_memory_window");
+    for sequence in 1..=19 {
+        // Out-of-order IDs, so the merge interleaves overlapping sources.
+        single_document_delta(&root, 1_000 - sequence);
+    }
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let options = SearchOutOfCoreGenerationBuildOptions::default();
+    let per_source = reader.config.max_document_header_bytes.get() + 16 * 1024;
+    let reserved = |sources: usize| {
+        hawdb_core::RuntimeTaskContext::default().with_memory_reservation(
+            hawdb_core::RuntimeMemoryReservation::new(
+                (options.lexical_build_memory_bytes.get() as usize + sources * per_source) as u64,
+                0,
+            ),
+        )
+    };
+    let ids: Vec<_> = reader
+        .manifest
+        .segments
+        .iter()
+        .map(|segment| segment.segment_id)
+        .collect();
+    let select = |task: &hawdb_core::RuntimeTaskContext| {
+        super::super::compaction::selected_segment_ids(&reader, mem_policy(), &options, task)
+            .unwrap()
+            .0
+    };
+    // Unreserved: the whole level-0 run.
+    assert_eq!(
+        select(&hawdb_core::RuntimeTaskContext::default()),
+        Some((ids[0], ids[19]))
+    );
+    // Room for four sources: four.
+    assert_eq!(select(&reserved(4)), Some((ids[0], ids[3])));
+    // Never below a pair, even when the headroom holds one source.
+    assert_eq!(select(&reserved(1)), Some((ids[0], ids[1])));
+    let report = SearchOutOfCoreGenerationWriter::compact_segments_with_context(
+        &reader,
+        mem_policy(),
+        options.clone(),
+        reserved(4),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.source_segment_count(), 4);
+    drop(reader);
+    assert_eq!(segment_count(&root), 17);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Folding mutation runs on a range that holds no retracted target (the
+/// path forced once 16 runs accumulate) leaves visibility unchanged: the
+/// same retractions, document count and digest, and the same documents
+/// found or hidden.
+#[test]
+fn folding_mutation_runs_without_a_target_preserves_visibility() {
+    let root = test_dir("growth_fold_runs");
+    {
+        let mut writer =
+            SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        for number in 0..30 {
+            writer.push(document(number)).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    // Sixteen delete-only deltas: sixteen runs, all targeting segment 0.
+    for number in 0..16 {
+        let reader = SearchOutOfCoreReader::open(&root).unwrap();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            SearchProjectionDelta {
+                deletes: vec![format!("memory:{number:06}")],
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+    }
+    for sequence in [101, 102, 103] {
+        single_document_delta(&root, sequence);
+    }
+    // Segment 0 at level 1: the only window is the untargeted level-0 tail.
+    set_levels(&root, |index| u32::from(index == 0));
+    let snapshot = |root: &Path| {
+        let reader = SearchOutOfCoreReader::open(root).unwrap();
+        let mut retractions: Vec<_> = reader
+            .visibility
+            .retractions()
+            .map(|entry| (entry.document_id.clone(), entry.target_segment_id))
+            .collect();
+        retractions.sort();
+        let ids: Vec<String> = (0..30)
+            .chain([101, 102, 103])
+            .map(|number| format!("memory:{number:06}"))
+            .collect();
+        let lookup = reader.lookup_documents(&ids).unwrap();
+        let found: Vec<_> = lookup
+            .documents
+            .iter()
+            .map(|document| (document.id.clone(), document.content.clone()))
+            .collect();
+        (
+            retractions,
+            reader.manifest.document_count,
+            reader.manifest.documents_digest,
+            found,
+            lookup.missing_document_ids,
+            reader.manifest.mutation_runs.len(),
+        )
+    };
+    let before = snapshot(&root);
+    assert_eq!(before.5, 16);
+    assert_eq!(before.0.len(), 16);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        mem_policy(),
+        Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.source_segment_count(), 3);
+    drop(reader);
+    let after = snapshot(&root);
+    // One folded run, every retraction and every visible document intact.
+    assert_eq!(after.5, 1);
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1, before.1);
+    assert_eq!(after.2, before.2);
+    assert_eq!(after.3, before.3);
+    assert_eq!(after.4, before.4);
+    assert_eq!(after.4.len(), 16);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Opt-in measurement (#2116 review): the first maintenance tick on Mem's
+/// backlog shape (260 level-1 segments of two documents, then 41 level-0
+/// single-document segments) with Mem-like Memory documents (about 1.5 KB of
+/// text, metadata, 1024-d vectors, default DiskANN options), up to 16 merges
+/// under Mem's 30 s attempt deadline.
+#[test]
+#[ignore = "measurement, about a minute"]
+#[cfg(feature = "vector-search")]
+fn measure_first_tick_on_mems_backlog() {
+    const DIMENSION: usize = 1024;
+    let body = "Remembered context about a project decision, the people involved, \
+                follow-ups and links to earlier notes. "
+        .repeat(14);
+    let memory_row = |number: usize| {
+        let mut embedding: Vec<f32> = (0..DIMENSION)
+            .map(|index| ((number * 31 + index * 7) % 97) as f32 / 97.0)
+            .collect();
+        embedding[number % DIMENSION] += 1.0;
+        SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("{number:06}"),
+            title: format!("Memory {number}: weekly planning notes"),
+            body: format!("{body} #{number}"),
+            embedding: Some(embedding),
+            source_id: Some(format!("source-{}", number % 17)),
+            metadata: [
+                ("space_id".to_string(), "default".to_string()),
+                ("importance".to_string(), format!("{}", number % 5)),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    };
+    let root = test_dir("growth_measure_backlog");
+    {
+        let mut writer =
+            SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        for number in 0..2 {
+            writer.push(memory_row(number).into_document()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let started = std::time::Instant::now();
+    let mut next = 2;
+    for segment in 1..301 {
+        let count = if segment < 260 { 2 } else { 1 };
+        let reader = SearchOutOfCoreReader::open(&root).unwrap();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            SearchProjectionDelta {
+                upserts: (next..next + count).map(memory_row).collect(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        next += count;
+    }
+    set_levels(&root, |index| u32::from(index < 260));
+    eprintln!(
+        "backlog fixture: {} segments, {next} documents, manifest {} bytes, built in {:?}",
+        segment_count(&root),
+        manifest_bytes(&root),
+        started.elapsed()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let tick = std::time::Instant::now();
+    for merge in 0..MERGES_PER_TICK {
+        let task = hawdb_core::RuntimeTaskContext::new(
+            hawdb_core::RuntimeCancellationToken::new(),
+            Some(deadline),
+        );
+        let reader = SearchOutOfCoreReader::open(&root).unwrap();
+        let started = std::time::Instant::now();
+        let result = SearchOutOfCoreGenerationWriter::compact_segments_with_context(
+            &reader,
+            mem_policy(),
+            Default::default(),
+            task,
+        );
+        drop(reader);
+        match result {
+            Ok(Some(report)) => eprintln!(
+                "merge {merge}: {} sources, {} documents, {} input bytes in {:?}; {} segments",
+                report.source_segment_count(),
+                report.source_read_metrics().streamed_documents,
+                report.source_bytes(),
+                started.elapsed(),
+                segment_count(&root)
+            ),
+            Ok(None) => {
+                eprintln!("merge {merge}: nothing eligible");
+                break;
+            }
+            Err(error) => {
+                eprintln!(
+                    "merge {merge}: stopped after {:?}: {error}",
+                    started.elapsed()
+                );
+                break;
+            }
+        }
+    }
+    eprintln!(
+        "first tick: {:?}, {} segments, manifest {} bytes",
+        tick.elapsed(),
+        segment_count(&root),
+        manifest_bytes(&root)
     );
     fs::remove_dir_all(root).unwrap();
 }

@@ -351,7 +351,30 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .graph
         .runtime_governor()
         .clone();
-    let snapshot = governor.snapshot();
+    // Background work the deltas started (the automatic checkpoint, and
+    // since #2124 the release of a caught-up tail's charge at adoption) can
+    // free admitted memory after the crowd is sized, leaving room for the
+    // compaction after all. Size the crowd only once the governor is quiet:
+    // no task running and admitted memory unchanged over consecutive polls.
+    let quiet = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut stable = 0;
+    let mut previous = None;
+    let snapshot = loop {
+        let snapshot = governor.snapshot();
+        let idle = snapshot.active_foreground_tasks == 0
+            && snapshot.active_background_tasks == 0
+            && snapshot.active_blocking_tasks == 0;
+        if idle && previous == Some(snapshot.admitted_memory_bytes) {
+            stable += 1;
+        } else {
+            stable = 0;
+        }
+        previous = Some(snapshot.admitted_memory_bytes);
+        if stable >= 3 || std::time::Instant::now() >= quiet {
+            break snapshot;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
     let free = snapshot.limits.memory_budget_bytes - snapshot.admitted_memory_bytes;
     let reservation = super::super::super::IncrementalSearchMaintenanceOptions::default()
         .working_memory_bytes
@@ -367,6 +390,14 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
             .with_memory_bytes(free - reservation / 2),
         )
         .unwrap();
+    // The premise, checked right before the call: the compaction's
+    // reservation does not fit. (Admission precedes selection, so the
+    // window the policy would pick does not change what is requested.)
+    let crowded = governor.snapshot();
+    assert!(
+        crowded.limits.memory_budget_bytes - crowded.admitted_memory_bytes < reservation,
+        "{crowded:?}"
+    );
     let error = handle
         .compact_search_projection_segments_with_context(
             pairwise(),
@@ -380,6 +411,21 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         "{error:?}"
     );
     assert!(error.is_retryable(), "{error:?}");
+    assert_eq!(manifest_bytes(&search_path), manifest);
+    assert_eq!(files(&search_path), files_before);
+    // The default policy's wider window (#2116) is refused the same way:
+    // the reservation is admitted before anything is selected.
+    let error = handle
+        .compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, HawDBError::RuntimeAdmissionRefused(_)),
+        "{error:?}"
+    );
     assert_eq!(manifest_bytes(&search_path), manifest);
     assert_eq!(files(&search_path), files_before);
     drop(crowd);

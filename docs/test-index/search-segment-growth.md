@@ -1,8 +1,8 @@
 # Search segment count and manifest stay bounded under sustained single-document deltas (#2116)
 
-Owner: `out_of_core::generation_writer::tests::segment_growth` (hawdb-search); `out_of_core::generation_writer::tests::compaction::compaction_promotes_only_complete_same_level_runs` (hawdb-search); `out_of_core::generation_writer::tests::compaction::compaction_selects_only_merges_that_fit_the_diskann_build_bound` (hawdb-search)
-Lane: `//crates/search:hawdb_search_tests` (existing search unit lane)
-Replay: `cargo test --locked -p hawdb-search --lib segment_growth -- --nocapture`; `cargo test --locked -p hawdb-search --lib generation_writer::tests::compaction`
+Owner: `out_of_core::generation_writer::tests::segment_growth` (hawdb-search); `embedded_store::tests::search_compaction_2098_tests::issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succeeds` (hawdb); `out_of_core::generation_writer::tests::compaction::compaction_promotes_only_complete_same_level_runs` (hawdb-search); `out_of_core::generation_writer::tests::compaction::compaction_selects_only_merges_that_fit_the_diskann_build_bound` (hawdb-search)
+Lane: `//crates/search:hawdb_search_tests` (existing search unit lane); `//:hawdb_unit_general_tests` and `//:hawdb_unit_test_support_tests` (the 2098 case)
+Replay: `cargo test --locked -p hawdb-search --lib segment_growth -- --nocapture`; `cargo test --locked -p hawdb-search --lib generation_writer::tests::compaction`; measurement (opt-in): `cargo test --locked -p hawdb-search --lib measure_first_tick_on_mems_backlog -- --ignored --nocapture`
 
 Mem replays one single-document delta (one level-0 segment) per transaction,
 40 to 100 a minute, and runs at most 16 merges per 30 s tick with the default
@@ -38,6 +38,28 @@ published and rewritten):
 - `diskann_terminal_segments_stay_bounded_by_the_data_at_1024_dimensions`:
   1024-d vectors with a DiskANN budget for six; no refused merge, and the
   count stays within `max(15, 2N/6 + 1)`.
+
+- `stopped_merges_leave_no_output_and_shrink_until_they_complete`: a test
+  hook cancels any attempt that copies more than ten documents (the same
+  per-document checkpoint a deadline trips). A stopped merge leaves the
+  manifest, the root's files and the stage count unchanged; the next attempts
+  select smaller windows, and the 48-segment backlog falls every tick (to 8)
+  although three segments arrive per tick, then stays within the work bound.
+- `merge_window_fits_the_memory_reservation`: with a reservation for four
+  sources beside the lexical build memory the window holds four (never fewer
+  than two), and that merge builds within the reservation.
+- `folding_mutation_runs_without_a_target_preserves_visibility`: 16
+  delete-only runs folded by a merge whose range holds no target leave the
+  retractions, document count, digest and found/missing documents unchanged.
+- `measure_first_tick_on_mems_backlog` (ignored, about 25 s): the first
+  16-merge tick on Mem's backlog shape with 1024-d Memory documents; about 6 s
+  measured, below Mem's 30 s deadline.
+
+`embedded_store::tests::search_compaction_2098_tests::issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succeeds`
+now sizes its crowd only once the governor is quiet (background work such as
+a caught-up checkpoint tail's release, #2124, could free memory after the
+crowd was sized), checks the premise right before the call, and also refuses
+the default policy's wider window.
 
 The real-root cases take about 3.5 minutes together on 8 test threads
 (`mem_cadence` and `sustained` dominate).

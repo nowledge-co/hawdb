@@ -380,7 +380,23 @@ one owner to the next level, so a few merges per tick restore at most
 `crisis_segment_count`. Owners that cannot merge with a neighbour within
 `max_input_bytes` or the vector bound are the exception: any two adjacent ones
 exceed a limit together, so there are at most `2 * total / limit + 1`, a count
-set by the data, not the update rate. A compaction whose range holds no
+set by the data, not the update rate. Two caps bound one window beyond its
+bytes. Memory: an overlapping merge keeps one cursor and one admitted document
+header per source live, so a window holds at most
+`(reservation - lexical_build_memory_bytes) / (max_document_header_bytes +
+16 KiB)` sources (never fewer than two; about 210 at the defaults, so the
+64-segment cap binds first). Time: copying checks the task's cancellation and
+deadline per document, and a stopped merge publishes nothing (its private
+stage is dropped). After a stop the root's input cap becomes half the stopped
+merge's input bytes, so the next attempt picks a smaller window instead of
+stopping on the same one while new segments arrive; each completed merge
+raises the cap to a quarter above its own input, and when the cap would
+exclude every merge, the smallest adjacent pair is tried. The cap is process
+state and advisory. On Mem's backlog shape (260 two-document level-1
+segments, 41 level-0, 1024-d Memory documents of about 1.5 KB, default
+DiskANN options) the first 16-merge tick takes about 6 s against Mem's 30 s
+deadline (four 64-segment merges of about 0.5 s each, then the level-0 run
+and the cascade). A compaction whose range holds no
 visible document publishes nothing in its place: the range is removed and its
 retractions are absorbed (unless the range holds the highest segment ID or
 would leave no segment, when the empty owner is kept so that IDs are never
