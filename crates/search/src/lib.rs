@@ -102,6 +102,10 @@ mod lexical_snapshot_test_gate;
 mod lexical_source_policy;
 mod lexical_term_policy;
 mod out_of_core;
+#[doc(hidden)]
+pub use out_of_core::manifest_limit::{
+    override_out_of_core_manifest_limit_for_tests, SearchManifestLimitOverride,
+};
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]

@@ -652,6 +652,8 @@ pub(super) fn install_generation(
         Some(task),
         "search out-of-core manifest",
     )?;
+    // Readers admit the same limit: never publish a head they would refuse.
+    super::super::manifest_limit::admit_publication(input.root, manifest.len() as u64)?;
     drop(_validation);
     let content_generation_bytes = [
         descriptor_len,
