@@ -167,6 +167,22 @@ impl MixedSoakConfig {
                 "mixed soak {name} must be greater than zero"
             )));
         }
+        // Every checkpoint reserves the working-memory floor up front, and the
+        // automatic owner and an explicit checkpoint can each hold one at once
+        // (#2091, #2070). Below two floors a checkpoint is refused partway
+        // through the soak; refuse the configuration up front instead (#2121).
+        let minimum_budget = 2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+        if self.runtime_memory_budget_bytes < minimum_budget {
+            return Err(MixedSoakError::new(format!(
+                "mixed soak runtime_memory_budget_bytes {} is below the minimum {minimum_budget}: \
+                 the automatic checkpoint owner and an explicit checkpoint each reserve the \
+                 checkpoint working-memory floor ({} bytes) up front; use at least \
+                 2 x floor plus a margin for the workload (the default is {})",
+                self.runtime_memory_budget_bytes,
+                hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+                MIXED_SOAK_RUNTIME_MEMORY_BYTES,
+            )));
+        }
         if self.source_revision.trim().is_empty() {
             return Err(MixedSoakError::new(
                 "mixed soak source_revision must not be empty",
@@ -1348,6 +1364,23 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn mixed_soak_refuses_a_runtime_budget_below_two_checkpoint_floors() {
+        let mut config = MixedSoakConfig::scheduled(
+            std::env::temp_dir().join("hawdb-soak-2121-does-not-exist"),
+            "test-revision",
+        );
+        config.runtime_memory_budget_bytes = 2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1;
+        config.node_count =
+            usize::try_from(4 * config.runtime_memory_budget_bytes).unwrap() / config.payload_bytes;
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("below the minimum"), "{error}");
+        config.runtime_memory_budget_bytes = 2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+        config.node_count =
+            usize::try_from(4 * config.runtime_memory_budget_bytes).unwrap() / config.payload_bytes;
+        config.validate().unwrap();
+    }
 
     #[test]
     fn refused_checkpoint_publication_rule_allows_only_automatic_publications() {
