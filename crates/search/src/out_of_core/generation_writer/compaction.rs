@@ -37,7 +37,30 @@ mod streaming;
 ///
 /// Normal compaction selects adjacent segments with the same level, rewrites
 /// their complete ordered document range, and publishes one segment at the next
-/// level. `max_input_bytes` accounts for every selected immutable artifact,
+/// level. A merge folds the longest window it can (#2116): starting from the
+/// first segment of a run of adjacent same-level segments, it keeps adding the
+/// next one while the complete input stays within the level's byte limit, the
+/// vectors fit the vector build bound (below) and it holds at most
+/// `max_merge_segments` (64 by default). A window needs at least
+/// `level_fan_in` segments. Among eligible windows the one removing the most
+/// segments wins, then the lower level, then the earlier one.
+///
+/// Folding whole runs is what bounds the segment count when segments arrive
+/// faster than merges run: a merge of exactly `level_fan_in` segments removes
+/// only `level_fan_in - 1`, so a host that admits fewer merges than single
+/// document deltas grows without bound however it orders levels. Folding a run
+/// removes every segment that arrived since the previous merge at that level,
+/// and each merge adds one segment to the next level, so a level's run grows
+/// only by one per merge below it. Once a host's merges keep up (a few per
+/// tick suffice; every merge reduces the count), at most `level_fan_in - 1`
+/// segments remain per level, and the crisis pass below folds the rest to
+/// fewer than `crisis_segment_count`. The exceptions are segments that cannot
+/// merge with a neighbour within `max_input_bytes` or the vector bound: any
+/// two adjacent such segments together exceed one of those limits, so there
+/// are at most `2 * total / limit + 1` of them, a count that grows with the
+/// data, not with the update rate.
+///
+/// `max_input_bytes` accounts for every selected immutable artifact,
 /// including descriptor, payload, lexical, layout, metadata, and vector files.
 /// `level_zero_target_bytes` scales by `level_size_ratio` until the hard input
 /// limit; `level_count` caps promotion; and `crisis_segment_count` permits a
@@ -53,8 +76,8 @@ mod streaming;
 /// of `rabitq_build_memory_bytes` (128 MiB by default; 30,775 vectors at
 /// d = 1024), capped by what the task's memory reservation leaves beside
 /// `lexical_build_memory_bytes`. A run within the byte limits whose vectors
-/// exceed the bound shrinks to its longest fitting prefix of at least two
-/// segments, or is skipped; crisis pairs follow the same rule. If no run fits,
+/// exceed the bound stops at its longest fitting prefix, which merges when it
+/// holds at least two segments; crisis pairs follow the same rule. If no run fits,
 /// there is nothing to do: the compaction returns `None`, and the scheduled
 /// form reports
 /// [`SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments`] with
@@ -79,7 +102,11 @@ pub struct SearchOutOfCoreSegmentCompactionPolicy {
     level_zero_target_bytes: NonZeroU64,
     level_size_ratio: NonZeroU64,
     crisis_segment_count: NonZeroUsize,
+    max_merge_segments: NonZeroUsize,
 }
+
+/// Default for [`SearchOutOfCoreSegmentCompactionPolicy::max_merge_segments`].
+const DEFAULT_MAX_MERGE_SEGMENTS: usize = 64;
 
 impl SearchOutOfCoreSegmentCompactionPolicy {
     pub fn new(level_fan_in: NonZeroUsize, max_input_bytes: NonZeroU64) -> Result<Self> {
@@ -102,6 +129,7 @@ impl SearchOutOfCoreSegmentCompactionPolicy {
             level_zero_target_bytes: max_input_bytes,
             level_size_ratio: NonZeroU64::new(2).unwrap(),
             crisis_segment_count: NonZeroUsize::new(16).unwrap(),
+            max_merge_segments: NonZeroUsize::new(DEFAULT_MAX_MERGE_SEGMENTS).unwrap(),
         })
     }
 
@@ -127,6 +155,12 @@ impl SearchOutOfCoreSegmentCompactionPolicy {
 
     pub const fn crisis_segment_count(self) -> NonZeroUsize {
         self.crisis_segment_count
+    }
+
+    /// The most segments one normal merge folds together (64 by default;
+    /// never fewer than `level_fan_in`).
+    pub const fn max_merge_segments(self) -> NonZeroUsize {
+        self.max_merge_segments
     }
 
     pub const fn with_level_count(mut self, level_count: NonZeroU32) -> Self {
@@ -159,6 +193,21 @@ impl SearchOutOfCoreSegmentCompactionPolicy {
         self
     }
 
+    /// Caps how many adjacent same-level segments one normal merge folds
+    /// together. Selection never uses a cap below `level_fan_in`. With
+    /// `level_fan_in` here, every normal merge holds exactly `level_fan_in`
+    /// segments, which cannot keep pace when segments arrive faster than
+    /// `level_fan_in - 1` per merge the host runs (#2116).
+    pub fn with_max_merge_segments(mut self, max: NonZeroUsize) -> Result<Self> {
+        if max.get() < 2 {
+            return Err(HawDBError::Storage(
+                "search segment compaction must merge at least two segments".into(),
+            ));
+        }
+        self.max_merge_segments = max;
+        Ok(self)
+    }
+
     fn level_input_limit(self, level: u32) -> u64 {
         let mut limit = self.level_zero_target_bytes.get();
         for _ in 0..level {
@@ -180,6 +229,7 @@ impl Default for SearchOutOfCoreSegmentCompactionPolicy {
             level_zero_target_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap(),
             level_size_ratio: NonZeroU64::new(2).unwrap(),
             crisis_segment_count: NonZeroUsize::new(16).unwrap(),
+            max_merge_segments: NonZeroUsize::new(DEFAULT_MAX_MERGE_SEGMENTS).unwrap(),
         }
     }
 }
@@ -232,6 +282,7 @@ pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
 #[derive(Debug)]
 pub struct SearchOutOfCoreSegmentCompaction {
     writer: SearchOutOfCoreGenerationWriter,
+    root: std::path::PathBuf,
     source_segment_count: usize,
     source_bytes: u64,
     source_read_metrics: SearchOutOfCoreMetrics,
@@ -239,7 +290,8 @@ pub struct SearchOutOfCoreSegmentCompaction {
 
 impl SearchOutOfCoreSegmentCompaction {
     pub fn finish(self) -> Result<SearchOutOfCoreSegmentCompactionReport> {
-        let build = self.writer.finish()?;
+        let build =
+            window_throttle::observe(&self.root, self.source_bytes, true, self.writer.finish())?;
         Ok(SearchOutOfCoreSegmentCompactionReport {
             build,
             source_segment_count: self.source_segment_count,
@@ -294,7 +346,6 @@ struct Selection {
     end: usize,
     first_segment_id: u64,
     last_segment_id: u64,
-    source_level: u32,
     target_level: u32,
     document_count: usize,
     logical_document_count: usize,
@@ -322,9 +373,11 @@ fn plan_with_skips(
     let task = RuntimeTaskContext::default();
     let limit = VectorBuildLimit::resolve(reader, inputs)?;
     let mut skipped = 0;
-    let plan = select(reader, policy, limit.as_ref(), &mut skipped, &task)?.map(|selection| {
-        BackgroundWorkPlan::background(WorkClass::Projection, selection.document_count, hint)
-    });
+    let window = inputs.window_cap(reader);
+    let plan =
+        select(reader, policy, limit.as_ref(), window, &mut skipped, &task)?.map(|selection| {
+            BackgroundWorkPlan::background(WorkClass::Projection, selection.document_count, hint)
+        });
     Ok((plan, skipped))
 }
 
@@ -423,10 +476,36 @@ pub(super) fn prepare(
     // Without the originating permit, a governor-bound task cannot verify or
     // clean up the generation it publishes (#2098, as #1755 for deltas).
     memory.host_admission = host_admission;
-    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(&options).within(&task))?;
-    let Some(selection) = select(reader, policy, limit.as_ref(), &mut 0, &task)? else {
+    let inputs = VectorBuildInputs::of(&options).within(&task);
+    let limit = VectorBuildLimit::resolve(reader, inputs)?;
+    let window = inputs.window_cap(reader);
+    let Some(selection) = select(reader, policy, limit.as_ref(), window, &mut 0, &task)? else {
         return Ok(None);
     };
+    let source_bytes = selection.source_bytes;
+    window_throttle::observe(
+        &reader.root,
+        source_bytes,
+        false,
+        stage(reader, selection, limit, options, memory, task),
+    )
+    .map(Some)
+}
+
+/// Stages the selected merge: copies every visible source document into a
+/// private stage. Nothing is published until `finish`; an error or a stop
+/// (cancellation or the task deadline, checked per document) drops the stage
+/// and its files.
+fn stage(
+    reader: &SearchOutOfCoreReader,
+    selection: Selection,
+    limit: Option<VectorBuildLimit>,
+    options: SearchOutOfCoreGenerationBuildOptions,
+    memory: BuildMemory,
+    task: RuntimeTaskContext,
+) -> Result<SearchOutOfCoreSegmentCompaction> {
+    #[cfg(not(all(debug_assertions, feature = "vector-search")))]
+    let _ = limit;
 
     let mutation_rewrite = prepare_mutation_rewrite(reader, &selection, &memory, &task)?;
     let mut options = Options::new(options, &memory, &task)?;
@@ -473,12 +552,13 @@ pub(super) fn prepare(
     let task_context = writer.task_context.clone();
     let source_read_metrics =
         streaming::copy(reader, &selection, &mut writer, &memory, &task_context)?;
-    Ok(Some(SearchOutOfCoreSegmentCompaction {
+    Ok(SearchOutOfCoreSegmentCompaction {
         writer,
+        root: reader.root.clone(),
         source_segment_count: selection.end - selection.start,
         source_bytes: selection.source_bytes,
         source_read_metrics,
-    }))
+    })
 }
 
 /// The vector-count bound one compaction output must fit (#2098).
@@ -514,10 +594,19 @@ pub(super) struct VectorBuildInputs {
     reservation_bytes: Option<usize>,
 }
 
-/// Without vector search no compaction builds a vector index.
+/// Without vector search no compaction builds a vector index; the inputs
+/// still bound how many sources one merge may open.
 #[cfg(not(feature = "vector-search"))]
 #[derive(Debug, Clone, Copy)]
-pub(super) struct VectorBuildInputs;
+pub(super) struct VectorBuildInputs {
+    lexical_build_memory_bytes: usize,
+    reservation_bytes: Option<usize>,
+}
+
+/// Build memory one merge source may hold at once beside its admitted
+/// document header: spool cursor and record state, its open source file, the
+/// previous document ID and decode scratch.
+const MERGE_SOURCE_OVERHEAD_BYTES: usize = 16 * 1024;
 
 impl VectorBuildInputs {
     /// As `SearchOutOfCoreGenerationBuildOptions::default()`.
@@ -574,19 +663,118 @@ impl VectorBuildInputs {
 
     #[cfg(not(feature = "vector-search"))]
     pub(super) fn default_options() -> Self {
-        Self
+        Self {
+            lexical_build_memory_bytes: super::DEFAULT_LEXICAL_BUILD_MEMORY_BYTES,
+            reservation_bytes: None,
+        }
     }
 
     #[cfg(not(feature = "vector-search"))]
-    pub(super) fn of(_: &SearchOutOfCoreGenerationBuildOptions) -> Self {
-        Self
+    pub(super) fn of(options: &SearchOutOfCoreGenerationBuildOptions) -> Self {
+        Self {
+            lexical_build_memory_bytes: usize::try_from(options.lexical_build_memory_bytes.get())
+                .unwrap_or(usize::MAX),
+            reservation_bytes: None,
+        }
     }
 
     #[cfg(not(feature = "vector-search"))]
-    pub(super) fn within(self, _: &RuntimeTaskContext) -> Self {
+    pub(super) fn within(mut self, task: &RuntimeTaskContext) -> Self {
+        self.reservation_bytes = task
+            .memory_reservation()
+            .map(|reservation| usize::try_from(reservation.memory_bytes()).unwrap_or(usize::MAX));
         self
     }
+
+    /// The most sources one merge may hold open within the task's memory
+    /// reservation (#2116). An overlapping merge keeps one cursor and one
+    /// admitted document header per source live while it interleaves them,
+    /// beside the lexical build memory; each header is bounded by the
+    /// reader's `max_document_header_bytes`. Without a reservation, or with
+    /// one that cannot even hold the lexical build memory (a misconfiguration
+    /// the build reports itself), the window is not capped here.
+    pub(super) fn window_cap(self, reader: &SearchOutOfCoreReader) -> usize {
+        let per_source = reader
+            .config
+            .max_document_header_bytes
+            .get()
+            .saturating_add(MERGE_SOURCE_OVERHEAD_BYTES);
+        match self
+            .reservation_bytes
+            .map(|reservation| reservation.saturating_sub(self.lexical_build_memory_bytes))
+        {
+            Some(headroom) if headroom != 0 => (headroom / per_source).max(2),
+            _ => usize::MAX,
+        }
+    }
 }
+
+/// Feedback from staged merges to the next selection over the same root
+/// (#2116). A merge stopped by the task's deadline or cancellation would be
+/// reselected unchanged by the next attempt and stop again while new
+/// segments keep arriving. (Memory is bounded before selection instead, by
+/// `VectorBuildInputs::window_cap`.) After such
+/// a stop the root's input cap becomes half the stopped merge's input bytes,
+/// so the next attempt selects a smaller window (or other, smaller runs);
+/// each completed merge raises the cap to a quarter above its own input, and
+/// the cap is dropped once it no longer binds. Bytes rather than segment
+/// counts, because the work a merge does follows its input: a pair of large
+/// segments can exceed a deadline that dozens of small ones fit. The state
+/// is per process and advisory: a restart only forgets it, and selection
+/// stays valid at any cap.
+mod window_throttle {
+    use super::{HawDBError, Result};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// Roots with a binding cap. Bounded by the roots this process compacts.
+    static CAPS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+    /// Above any input byte limit a policy can admit: the cap is dropped.
+    const RELEASED: u64 = 1 << 40;
+
+    pub(in super::super) fn cap(root: &Path) -> u64 {
+        CAPS.lock()
+            .map_or(u64::MAX, |caps| caps.get(root).copied().unwrap_or(u64::MAX))
+    }
+
+    /// Records the outcome of staging (`published == false`) or publishing
+    /// a merge of `bytes` input. Only a publication counts as completed.
+    pub(super) fn observe<T>(
+        root: &Path,
+        bytes: u64,
+        published: bool,
+        result: Result<T>,
+    ) -> Result<T> {
+        let Ok(mut caps) = CAPS.lock() else {
+            return result;
+        };
+        match &result {
+            Err(HawDBError::RuntimeTaskStopped(_)) => {
+                let halved = bytes / 2;
+                let cap = caps.entry(root.to_path_buf()).or_insert(halved);
+                *cap = (*cap).min(halved);
+            }
+            Ok(_) if published => {
+                if let Some(cap) = caps.get_mut(root) {
+                    let grown = bytes.saturating_add(bytes / 4);
+                    *cap = (*cap).max(grown);
+                    if *cap >= RELEASED {
+                        caps.remove(root);
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {}
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+pub(super) use streaming::stop_after;
+#[cfg(test)]
+pub(super) use window_throttle::cap as window_cap_for_tests;
 
 impl VectorBuildLimit {
     /// The limit for the output `options` would build against `reader`.
@@ -697,130 +885,316 @@ fn select(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     limit: Option<&VectorBuildLimit>,
+    memory_window: usize,
     skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Selection>> {
-    let fan_in = policy.level_fan_in.get();
-    if let Some(selection) = select_with_fan_in(reader, policy, fan_in, true, limit, skipped, task)?
-    {
-        return Ok(Some(selection));
+    let caps = WindowCaps {
+        sources: memory_window,
+        bytes: window_throttle::cap(&reader.root),
+    };
+    let facts = segment_facts(reader, limit.is_some(), task)?;
+    let mutation_bytes = reader
+        .manifest
+        .mutation_runs
+        .iter()
+        .try_fold(0u64, |total, run| {
+            total.checked_add(run.len).ok_or_else(|| {
+                HawDBError::Storage("search mutation source byte count overflows".into())
+            })
+        })?;
+    let mut fits = |vectors: usize| limit.map_or(Ok(true), |limit| limit.fits(vectors));
+    let Some(window) = choose(
+        &facts,
+        mutation_bytes,
+        policy,
+        caps,
+        &mut fits,
+        skipped,
+        task,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut selection = candidate(reader, policy, window.start, window.len, window.bytes)?;
+    // Every update publishes one mutation run, and runs are folded only by a
+    // merge whose range holds a target. Updates target older, larger
+    // segments that merge rarely, so the run list (and the manifest naming
+    // each run) grew with the update count (#2116). Past a small count, a
+    // merge that can afford it also folds every run into one.
+    let consolidated = selection
+        .source_bytes
+        .checked_add(mutation_bytes)
+        .filter(|bytes| *bytes <= policy.max_input_bytes.get());
+    if let Some(bytes) = consolidated.filter(|_| {
+        !selection.rewrite_mutations
+            && reader.manifest.mutation_runs.len() >= MUTATION_RUN_CONSOLIDATION_COUNT
+            && mutation_bytes <= reader.config.max_mutation_run_bytes.get()
+    }) {
+        selection.rewrite_mutations = true;
+        selection.source_bytes = bytes;
     }
-    if reader.manifest.segments.len() >= policy.crisis_segment_count.get() {
-        return select_with_fan_in(reader, policy, 2, false, limit, skipped, task);
+    Ok(Some(selection))
+}
+
+/// Active mutation runs at which a merge also folds them into one.
+const MUTATION_RUN_CONSOLIDATION_COUNT: usize = 16;
+
+/// What selection needs to know about one active segment, in manifest order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SegmentFacts {
+    pub(super) level: u32,
+    /// Every immutable artifact of the segment, as `segment_bytes` counts it.
+    pub(super) bytes: u64,
+    /// Stored vectors: an upper bound on the vectors its visible documents
+    /// contribute to an output. Zero when no vector bound applies.
+    pub(super) vectors: usize,
+    /// A retraction targets this segment, so merging it rewrites (and counts)
+    /// the complete mutation closure.
+    pub(super) has_target: bool,
+}
+
+/// An adjacent manifest range `[start, start + len)` and its complete input
+/// bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Window {
+    pub(super) start: usize,
+    pub(super) len: usize,
+    pub(super) bytes: u64,
+}
+
+fn segment_facts(
+    reader: &SearchOutOfCoreReader,
+    with_vectors: bool,
+    task: &RuntimeTaskContext,
+) -> Result<Vec<SegmentFacts>> {
+    let targets = reader
+        .visibility
+        .retractions()
+        .map(|entry| entry.target_segment_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    reader
+        .manifest
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            checkpoint(task)?;
+            Ok(SegmentFacts {
+                level: segment.level,
+                bytes: segment_bytes(
+                    segment,
+                    reader.segments[index].lexical_projection.artifact_len(),
+                )?,
+                vectors: if with_vectors {
+                    segment_vectors(reader, index)?
+                } else {
+                    0
+                },
+                has_target: targets.contains(&segment.segment_id),
+            })
+        })
+        .collect()
+}
+
+/// Chooses at most one merge over `facts` (#2116).
+///
+/// Normal selection partitions every maximal run of adjacent same-level
+/// segments into greedy windows: each window grows from its first segment
+/// while the complete input stays within the level's byte limit, the stored
+/// vectors fit the vector build bound and it holds at most
+/// `max_merge_segments`. A window is eligible when it holds at least
+/// `level_fan_in` segments, or at least two when the vector bound stopped it
+/// (#2098). Among eligible windows the one removing the most segments wins,
+/// then the lower level, then the earlier position. A backed-up level is
+/// therefore folded in one merge instead of one pair at a time, and no level
+/// starves another: whichever level holds the longest mergeable run goes
+/// first.
+///
+/// Only when no normal window is eligible and the manifest holds at least
+/// `crisis_segment_count` segments, the smallest adjacent pair of any levels
+/// that fits the same limits is chosen.
+///
+/// `skipped` counts each window the vector bound stopped before the end of
+/// its run, and each crisis pair it refused.
+/// Caps on one window beyond the policy: the sources the memory reservation
+/// admits, and the input bytes after an earlier merge of this root stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WindowCaps {
+    pub(super) sources: usize,
+    pub(super) bytes: u64,
+}
+
+impl WindowCaps {
+    #[cfg(test)]
+    pub(super) const NONE: Self = Self {
+        sources: usize::MAX,
+        bytes: u64::MAX,
+    };
+}
+
+pub(super) fn choose(
+    facts: &[SegmentFacts],
+    mutation_bytes: u64,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    caps: WindowCaps,
+    fits: &mut dyn FnMut(usize) -> Result<bool>,
+    skipped: &mut usize,
+    task: &RuntimeTaskContext,
+) -> Result<Option<Window>> {
+    if let Some(window) = choose_run(facts, mutation_bytes, policy, caps, fits, skipped, task)? {
+        return Ok(Some(window));
+    }
+    let crisis = if facts.len() >= policy.crisis_segment_count.get() {
+        choose_crisis_pair(facts, mutation_bytes, policy, caps, fits, skipped, task)?
+    } else {
+        None
+    };
+    if crisis.is_some() {
+        return Ok(crisis);
+    }
+    if caps.bytes != u64::MAX {
+        // Never let a stop-derived cap exclude every merge: fall back to the
+        // least work there is, the smallest adjacent pair within the policy.
+        // Skips were already counted by the passes above.
+        let uncapped = WindowCaps {
+            bytes: u64::MAX,
+            ..caps
+        };
+        return choose_crisis_pair(facts, mutation_bytes, policy, uncapped, fits, &mut 0, task);
     }
     Ok(None)
 }
 
-/// Selects one adjacent run. A run passes the level and byte limits as a
-/// whole; when its stored vectors exceed the DiskANN build bound, the run
-/// shrinks to its longest prefix of at least two segments that fits, and a
-/// run with no fitting prefix is skipped. Selection never returns a merge the
-/// vector build would refuse. `skipped` counts the shrunk or skipped runs.
-fn select_with_fan_in(
-    reader: &SearchOutOfCoreReader,
+fn window_bytes(facts: &[SegmentFacts], mutation_bytes: u64) -> Result<u64> {
+    let overflow = || HawDBError::Storage("search segment byte count overflows".into());
+    let bytes = facts.iter().try_fold(0u64, |total, segment| {
+        total.checked_add(segment.bytes).ok_or_else(overflow)
+    })?;
+    if facts.iter().any(|segment| segment.has_target) {
+        bytes.checked_add(mutation_bytes).ok_or_else(overflow)
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn add_vectors(total: usize, vectors: usize) -> Result<usize> {
+    total
+        .checked_add(vectors)
+        .ok_or_else(|| HawDBError::Storage("search segment vector count overflows".into()))
+}
+
+fn choose_run(
+    facts: &[SegmentFacts],
+    mutation_bytes: u64,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
-    fan_in: usize,
-    normal_tier: bool,
-    limit: Option<&VectorBuildLimit>,
+    caps: WindowCaps,
+    fits: &mut dyn FnMut(usize) -> Result<bool>,
     skipped: &mut usize,
     task: &RuntimeTaskContext,
-) -> Result<Option<Selection>> {
-    if reader.manifest.segments.len() < fan_in {
-        return Ok(None);
-    }
-    let mut selected = None;
-    for start in 0..=reader.manifest.segments.len() - fan_in {
-        checkpoint(task)?;
-        let window = &reader.manifest.segments[start..start + fan_in];
-        let source_level = window
+) -> Result<Option<Window>> {
+    let fan_in = policy.level_fan_in.get();
+    // The memory admission and a stopped earlier attempt may cap a window
+    // below `level_fan_in`; such a window still merges (as a vector-bound
+    // prefix does), so a cap never stops compaction altogether.
+    let max_len = policy
+        .max_merge_segments
+        .get()
+        .max(fan_in)
+        .min(caps.sources.max(2));
+    let mut selected: Option<(Window, u32)> = None;
+    let mut run_start = 0;
+    while run_start < facts.len() {
+        let level = facts[run_start].level;
+        let run_end = facts[run_start..]
             .iter()
-            .fold(0, |level, segment| level.max(segment.level));
-        if normal_tier && window.iter().any(|segment| segment.level != source_level) {
-            continue;
-        }
-        let window_bytes = source_bytes(reader, start, fan_in)?;
-        if window_bytes > policy.max_input_bytes.get()
-            || (normal_tier && window_bytes > policy.level_input_limit(source_level))
-        {
-            continue;
-        }
-        let mut len = fan_in;
-        if let Some(limit) = limit {
-            let mut vectors = (start..start + fan_in).try_fold(0usize, |total, index| {
-                total
-                    .checked_add(segment_vectors(reader, index)?)
-                    .ok_or_else(|| {
-                        HawDBError::Storage("search segment vector count overflows".into())
-                    })
-            })?;
-            if !limit.fits(vectors)? {
-                *skipped += 1;
-            }
-            while !limit.fits(vectors)? {
-                if len == 2 {
-                    len = 0;
+            .position(|segment| segment.level != level)
+            .map_or(facts.len(), |offset| run_start + offset);
+        let level_limit = policy.level_input_limit(level);
+        let byte_limit = level_limit.min(caps.bytes);
+        let mut start = run_start;
+        while run_end - start >= 2 {
+            checkpoint(task)?;
+            // Grow greedily. The first segment alone is never refused: a
+            // window of one is not a merge.
+            let mut len = 1;
+            let mut vectors = facts[start].vectors;
+            let mut bytes = window_bytes(&facts[start..start + 1], mutation_bytes)?;
+            let mut vector_stopped = false;
+            let mut throttled = false;
+            while start + len < run_end && len < max_len {
+                let next_bytes = window_bytes(&facts[start..=start + len], mutation_bytes)?;
+                if next_bytes > byte_limit {
+                    throttled = next_bytes <= level_limit;
                     break;
                 }
-                len -= 1;
-                vectors -= segment_vectors(reader, start + len)?;
+                let next_vectors = add_vectors(vectors, facts[start + len].vectors)?;
+                if !fits(next_vectors)? {
+                    vector_stopped = true;
+                    break;
+                }
+                len += 1;
+                vectors = next_vectors;
+                bytes = next_bytes;
             }
-            if len == 0 {
-                continue;
+            if vector_stopped {
+                *skipped += 1;
+            }
+            let capped = len == max_len || throttled;
+            if len >= fan_in || ((vector_stopped || capped) && len >= 2) {
+                let window = Window { start, len, bytes };
+                if selected.as_ref().is_none_or(|(current, current_level)| {
+                    window.len > current.len
+                        || (window.len == current.len && level < *current_level)
+                }) {
+                    selected = Some((window, level));
+                }
+                start += len;
+            } else {
+                start += 1;
             }
         }
-        let bytes = if len == fan_in {
-            window_bytes
-        } else {
-            source_bytes(reader, start, len)?
-        };
-        let candidate = candidate(reader, policy, start, len, bytes)?;
-        if selected.as_ref().is_none_or(|current: &Selection| {
-            if normal_tier {
-                candidate.source_level < current.source_level
-            } else {
-                // Reduce descriptor fan-out with the least admitted rewrite IO.
-                candidate.source_bytes < current.source_bytes
-            }
-        }) {
-            selected = Some(candidate);
+        run_start = run_end;
+    }
+    Ok(selected.map(|(window, _)| window))
+}
+
+/// The smallest complete adjacent pair, across levels, within the hard input
+/// limit and the vector build bound.
+fn choose_crisis_pair(
+    facts: &[SegmentFacts],
+    mutation_bytes: u64,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    caps: WindowCaps,
+    fits: &mut dyn FnMut(usize) -> Result<bool>,
+    skipped: &mut usize,
+    task: &RuntimeTaskContext,
+) -> Result<Option<Window>> {
+    let mut selected: Option<Window> = None;
+    for start in 0..facts.len().saturating_sub(1) {
+        checkpoint(task)?;
+        let pair = &facts[start..start + 2];
+        let bytes = window_bytes(pair, mutation_bytes)?;
+        if bytes > policy.max_input_bytes.get().min(caps.bytes) {
+            continue;
+        }
+        if !fits(add_vectors(pair[0].vectors, pair[1].vectors)?)? {
+            *skipped += 1;
+            continue;
+        }
+        // Reduce descriptor fan-out with the least admitted rewrite IO.
+        if selected
+            .as_ref()
+            .is_none_or(|current| bytes < current.bytes)
+        {
+            selected = Some(Window {
+                start,
+                len: 2,
+                bytes,
+            });
         }
     }
     Ok(selected)
-}
-
-/// Every selected immutable artifact, plus the complete mutation closure when
-/// the range holds a target: that closure is rewritten in the same publication.
-fn source_bytes(reader: &SearchOutOfCoreReader, start: usize, len: usize) -> Result<u64> {
-    let candidates = &reader.manifest.segments[start..start + len];
-    let contains_target = candidates
-        .iter()
-        .any(|segment| reader.visibility.has_target_segment(segment.segment_id));
-    let source_bytes =
-        candidates
-            .iter()
-            .enumerate()
-            .try_fold(0u64, |total, (offset, segment)| {
-                let lexical_artifact_bytes = reader.segments[start + offset]
-                    .lexical_projection
-                    .artifact_len();
-                total
-                    .checked_add(segment_bytes(segment, lexical_artifact_bytes)?)
-                    .ok_or_else(|| {
-                        HawDBError::Storage("search segment byte count overflows".into())
-                    })
-            })?;
-    if !contains_target {
-        return Ok(source_bytes);
-    }
-    reader
-        .manifest
-        .mutation_runs
-        .iter()
-        .try_fold(source_bytes, |total, run| {
-            total.checked_add(run.len).ok_or_else(|| {
-                HawDBError::Storage("search mutation source byte count overflows".into())
-            })
-        })
 }
 
 fn candidate(
@@ -883,7 +1257,6 @@ fn candidate(
         end: start + len,
         first_segment_id: candidates[0].segment_id,
         last_segment_id: candidates[candidates.len() - 1].segment_id,
-        source_level,
         target_level,
         document_count,
         logical_document_count,
@@ -902,9 +1275,11 @@ pub(super) fn selected_segment_ids(
     options: &SearchOutOfCoreGenerationBuildOptions,
     task: &RuntimeTaskContext,
 ) -> Result<(Option<(u64, u64)>, usize)> {
-    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(options).within(task))?;
+    let inputs = VectorBuildInputs::of(options).within(task);
+    let limit = VectorBuildLimit::resolve(reader, inputs)?;
     let mut skipped = 0;
-    let selected = select(reader, policy, limit.as_ref(), &mut skipped, task)?
+    let window = inputs.window_cap(reader);
+    let selected = select(reader, policy, limit.as_ref(), window, &mut skipped, task)?
         .map(|selection| (selection.first_segment_id, selection.last_segment_id));
     Ok((selected, skipped))
 }

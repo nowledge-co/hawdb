@@ -1117,9 +1117,11 @@ impl SearchOutOfCoreGenerationWriter {
             vector_payload_bytes: content_bytes(segment_output.vector_payload_bytes),
             lexical_artifact_bytes: content_bytes(lexical_artifact_bytes),
             lexical_manifest_bytes: content_bytes(lexical_manifest_bytes),
-            rabitq_artifact_bytes: rabitq
-                .as_ref()
-                .map_or(0, |artifact| artifact.artifact_bytes),
+            rabitq_artifact_bytes: content_bytes(
+                rabitq
+                    .as_ref()
+                    .map_or(0, |artifact| artifact.artifact_bytes),
+            ),
             rabitq_source_digest: rabitq.as_ref().map(|artifact| artifact.source_digest),
             rabitq_peak_build_working_bytes: rabitq
                 .as_ref()

@@ -24,7 +24,7 @@ use crate::search::{
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const BOOTSTRAP_DOCUMENTS: usize = 8;
+pub(super) const BOOTSTRAP_DOCUMENTS: usize = 8;
 
 fn row(id: usize) -> SearchProjectionRow {
     SearchProjectionRow {
@@ -38,7 +38,7 @@ fn row(id: usize) -> SearchProjectionRow {
     }
 }
 
-fn delta(id: usize) -> SearchProjectionDelta {
+pub(super) fn delta(id: usize) -> SearchProjectionDelta {
     SearchProjectionDelta {
         upserts: vec![row(id)],
         max_operations: Some(1),
@@ -46,7 +46,7 @@ fn delta(id: usize) -> SearchProjectionDelta {
     }
 }
 
-fn files(root: &Path) -> BTreeSet<String> {
+pub(super) fn files(root: &Path) -> BTreeSet<String> {
     std::fs::read_dir(root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -89,8 +89,18 @@ fn open_maintained(root: &Path) -> (EmbeddedStoreHandle, EmbeddedStoreOpenOption
     (handle, options)
 }
 
+/// Pairwise merges, so two compactions over the four level-0 segments each
+/// supersede a pair. The default policy folds all four at once (#2116).
+fn pairwise() -> SearchOutOfCoreSegmentCompactionPolicy {
+    SearchOutOfCoreSegmentCompactionPolicy::default()
+        .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap()
+}
+
 /// Bootstrap segment plus three single-document delta segments, all level 0.
-fn four_segment_store(name: &str) -> (PathBuf, EmbeddedStoreHandle, EmbeddedStoreOpenOptions) {
+pub(super) fn four_segment_store(
+    name: &str,
+) -> (PathBuf, EmbeddedStoreHandle, EmbeddedStoreOpenOptions) {
     let root = unique_embedded_store_test_dir(name);
     bootstrap(&root.join("search"));
     let (handle, options) = open_maintained(&root);
@@ -123,7 +133,7 @@ fn all_ids() -> Vec<String> {
         .collect()
 }
 
-fn check_search(handle: &EmbeddedStoreHandle, label: &str) {
+pub(super) fn check_search(handle: &EmbeddedStoreHandle, label: &str) {
     for id in [0, BOOTSTRAP_DOCUMENTS + 1, BOOTSTRAP_DOCUMENTS + 3] {
         let hits = text_hits(handle, &format!("compactiontoken{id}"));
         eprintln!("{label}: compactiontoken{id} -> {hits:?}");
@@ -164,7 +174,7 @@ fn compact_through_handle(
     let before = files(search_path);
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -282,7 +292,7 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     let manifest_before = manifest_bytes(&search_path);
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -343,7 +353,44 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .graph
         .runtime_governor()
         .clone();
-    let snapshot = governor.snapshot();
+    // The automatic checkpoint owner is the background work that admits and
+    // releases governor memory on this store (since #2124 also the release
+    // of a caught-up tail's charge at adoption). Keep it from starting an
+    // attempt for the crowded phase, then wait for any attempt already
+    // running to finish: once the governor is idle with unchanged admitted
+    // memory, nothing else can release memory before the call, so the crowd
+    // sized below stays a crowd.
+    let suspension = handle
+        .write_store()
+        .unwrap()
+        .graph
+        .database_mut()
+        .suspend_automatic_checkpoint_for_test()
+        .unwrap();
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut stable = 0;
+    let mut previous = None;
+    let snapshot = loop {
+        let snapshot = governor.snapshot();
+        let idle = snapshot.active_foreground_tasks == 0
+            && snapshot.active_background_tasks == 0
+            && snapshot.active_blocking_tasks == 0
+            && snapshot.queued_admission_waiters == 0;
+        if idle && previous == Some(snapshot.admitted_memory_bytes) {
+            stable += 1;
+        } else {
+            stable = 0;
+        }
+        previous = Some(snapshot.admitted_memory_bytes);
+        if stable >= 5 {
+            break snapshot;
+        }
+        assert!(
+            std::time::Instant::now() < give_up,
+            "governor never settled: {snapshot:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let free = snapshot.limits.memory_budget_bytes - snapshot.admitted_memory_bytes;
     let reservation = super::super::super::IncrementalSearchMaintenanceOptions::default()
         .working_memory_bytes
@@ -359,9 +406,17 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
             .with_memory_bytes(free - reservation / 2),
         )
         .unwrap();
+    // The premise, checked right before the call: the compaction's
+    // reservation does not fit. (Admission precedes selection, so the
+    // window the policy would pick does not change what is requested.)
+    let crowded = governor.snapshot();
+    assert!(
+        crowded.limits.memory_budget_bytes - crowded.admitted_memory_bytes < reservation,
+        "{crowded:?}"
+    );
     let error = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -374,10 +429,27 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
     assert!(error.is_retryable(), "{error:?}");
     assert_eq!(manifest_bytes(&search_path), manifest);
     assert_eq!(files(&search_path), files_before);
-    drop(crowd);
-    let report = handle
+    // The default policy's wider window (#2116) is refused the same way:
+    // the reservation is admitted before anything is selected.
+    let error = handle
         .compact_search_projection_segments_with_context(
             SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, HawDBError::RuntimeAdmissionRefused(_)),
+        "{error:?}"
+    );
+    assert_eq!(manifest_bytes(&search_path), manifest);
+    assert_eq!(files(&search_path), files_before);
+    drop(crowd);
+    // Automatic checkpoints may run again for the retry.
+    drop(suspension);
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -412,7 +484,7 @@ fn issue_2098_store_lock_wait_honours_the_compaction_deadline() {
                 .spawn(|| {
                     let started = std::time::Instant::now();
                     let outcome = handle.compact_search_projection_segments_with_context(
-                        SearchOutOfCoreSegmentCompactionPolicy::default(),
+                        pairwise(),
                         Default::default(),
                         crate::RuntimeTaskContext::with_timeout(deadline),
                     );
@@ -439,7 +511,7 @@ fn issue_2098_store_lock_wait_honours_the_compaction_deadline() {
     // Unblocked, the same call completes.
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -463,7 +535,7 @@ fn issue_2098_direct_unbound_compaction_reclaims_superseded_generations() {
     let reader = crate::SearchOutOfCoreReader::open(&search_path).unwrap();
     let report = crate::SearchOutOfCoreGenerationWriter::compact_segments(
         &reader,
-        SearchOutOfCoreSegmentCompactionPolicy::default(),
+        pairwise(),
         Default::default(),
     )
     .unwrap()

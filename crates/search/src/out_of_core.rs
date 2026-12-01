@@ -8956,9 +8956,13 @@ mod tests {
 
         install_delete_mutation_runs(&path, &[(&first, 0), (&outside, 2)], 3);
         let reader = SearchOutOfCoreReader::open(&path).unwrap();
+        // Pairwise, so the outside segment stays unselected (#2116 folds
+        // whole runs by default).
         let policy =
             crate::out_of_core::generation_writer::SearchOutOfCoreSegmentCompactionPolicy::default(
-            );
+            )
+            .with_max_merge_segments(NonZeroUsize::new(2).unwrap())
+            .unwrap();
         let report =
             SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
                 .unwrap()

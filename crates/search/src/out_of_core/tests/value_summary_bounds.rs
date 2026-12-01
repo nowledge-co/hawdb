@@ -454,10 +454,14 @@ fn compaction_requires_the_rewritten_and_carried_segment_features() {
         let reader = SearchOutOfCoreReader::open(&root).unwrap();
         SearchOutOfCoreGenerationWriter::compact_segments(
             &reader,
+            // Pairwise, so the third segment is carried (#2116 folds whole
+            // runs by default).
             crate::SearchOutOfCoreSegmentCompactionPolicy::new(
                 NonZeroUsize::new(2).unwrap(),
                 std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
             )
+            .unwrap()
+            .with_max_merge_segments(NonZeroUsize::new(2).unwrap())
             .unwrap(),
             SearchOutOfCoreGenerationBuildOptions {
                 source_graph_commit_epoch: Some(3),
