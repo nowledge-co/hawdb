@@ -4096,6 +4096,38 @@ pub(crate) fn decode_relationship(
     decode_relationship_with_property_spills(id, payload, None, None)
 }
 
+/// Encode one canonical node for a checkpoint block payload with values inline.
+pub(crate) fn encode_node_payload_for_block(
+    node: &NodeRecord,
+) -> Result<Vec<u8>, CanonicalSegmentError> {
+    encode_node_with_property_spills(node, None, None)
+}
+
+/// Decode one canonical node from a checkpoint block payload with inline values.
+pub(crate) fn decode_node_payload_from_block(
+    id: u64,
+    payload: &[u8],
+) -> Result<NodeRecord, CanonicalSegmentError> {
+    decode_node_with_property_spills(id, payload, None, None)
+}
+
+/// Encode one canonical relationship for a checkpoint block payload with values
+/// inline.
+pub(crate) fn encode_relationship_payload_for_block(
+    relationship: &RelRecord,
+) -> Result<Vec<u8>, CanonicalSegmentError> {
+    encode_relationship(relationship)
+}
+
+/// Decode one canonical relationship from a checkpoint block payload with
+/// inline values.
+pub(crate) fn decode_relationship_payload_from_block(
+    id: u64,
+    payload: &[u8],
+) -> Result<RelRecord, CanonicalSegmentError> {
+    decode_relationship(id, payload)
+}
+
 fn decode_relationship_with_property_spills(
     id: u64,
     payload: &[u8],
