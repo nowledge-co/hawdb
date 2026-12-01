@@ -43,6 +43,7 @@ pub(in crate::canonical) fn node_with_preparation(
         preparation,
     )?;
     let plan = preparation.as_mut().expect("completed record plan");
+    admit_oversized(plan, "node", node.id.0, config, &work)?;
     body::encode(
         plan,
         config,
@@ -81,6 +82,7 @@ pub(in crate::canonical) fn relationship_with_preparation(
     header[8..16].copy_from_slice(&relationship.target.0.to_le_bytes());
     header[16..].copy_from_slice(&relationship.rel_type.0.to_le_bytes());
     let plan = preparation.as_mut().expect("completed record plan");
+    admit_oversized(plan, "relationship", relationship.id.0, config, &work)?;
     body::encode(
         plan,
         config,
@@ -105,8 +107,45 @@ pub(in crate::canonical) struct Planning {
     current_property: Option<crate::background::CheckpointText>,
     ids: Vec<u32>,
     complete: bool,
+    /// A record larger than one segment had its memory admitted (#2081).
+    oversized_admitted: bool,
     body: body::Progress,
     allocation: crate::background::CheckpointDecodeContext,
+}
+
+/// A record larger than the target segment is written alone into an empty
+/// segment: its encoded payload and an exactly sized segment buffer. The
+/// working-memory floor excludes it, so its memory is admitted here, before
+/// the payload is encoded or buffered (#2081). A refusal is retryable when
+/// the floor plus the extra memory fit the governor's capacity.
+fn admit_oversized(
+    plan: &mut Planning,
+    kind: &'static str,
+    id: u64,
+    config: CanonicalSegmentConfig,
+    work: &CheckpointWorkContext,
+) -> Result<(), CanonicalSegmentError> {
+    if plan.oversized_admitted {
+        return Ok(());
+    }
+    let record_bytes = plan.length.saturating_add(12);
+    let target = config.target_segment_bytes.get();
+    if (crate::canonical::segment_header_len() as u64).saturating_add(record_bytes) > target
+        && record_bytes <= config.max_record_bytes.get()
+    {
+        work.admit_oversized_record(crate::background::CheckpointOversizedRecord {
+            kind,
+            id,
+            record_bytes,
+            target_segment_bytes: target,
+            needed_bytes: plan.length.saturating_add(record_bytes),
+            admitted_bytes: 0,
+            refusal: None,
+        })
+        .map_err(CanonicalSegmentError::Work)?;
+    }
+    plan.oversized_admitted = true;
+    Ok(())
 }
 
 fn length(
@@ -129,6 +168,7 @@ fn length(
         current_property: None,
         ids: Vec::new(),
         complete: false,
+        oversized_admitted: false,
         body: body::Progress::default(),
         allocation: crate::background::CheckpointDecodeContext {
             work: work.clone(),

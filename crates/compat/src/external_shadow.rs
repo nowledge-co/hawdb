@@ -537,6 +537,32 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
             });
             response
         }
+        HawDBError::OutOfCoreDeltaLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "out_of_core_delta_limit_exceeded",
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "mutation_bytes": limit.mutation_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+                "retryable": limit.is_retryable(),
+            });
+            response
+        }
+        HawDBError::WalLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "wal_limit_exceeded",
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "append_bytes": limit.append_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+                "retryable": limit.is_retryable(),
+            });
+            response
+        }
         HawDBError::ProjectionBusy => json_error("storage", "search projection operation is busy"),
         HawDBError::SearchProjectionMismatch { message, .. } => json_error("storage", message),
         HawDBError::StorageIntegrity(message) => json_error("storage", message),
@@ -609,7 +635,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
             response
         }
         HawDBError::RuntimeAdmissionRefused(cause) => {
-            let mut response = json_error("execution", cause);
+            let mut response = json_error("execution", &cause);
             response["error"]["details"] = serde_json::json!({
                 "kind": "runtime_admission_refused",
                 "code": cause.code,

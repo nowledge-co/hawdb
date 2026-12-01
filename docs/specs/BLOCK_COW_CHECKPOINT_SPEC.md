@@ -153,7 +153,8 @@ A generation manifest MUST bind:
 
 - the generation identity and source commit epoch;
 - the ordered block-reference table, including kind, bucket bounds, part,
-  record count, byte length, digest and spill namespace identity;
+  the part's first and last record key, record count, byte length, digest and
+  spill namespace identity;
 - every immutable spill namespace referenced by a block, with its authenticated
   object identity and complete closure;
 - the descriptor tree root and its identity;
@@ -168,12 +169,37 @@ through the bounded block cache.
 The ordered block table is itself an immutable content-addressed
 `CheckpointBlockTable` object. Its entries are sorted by
 `(block kind, bucket start, part)`; entries of one kind have non-overlapping
-bucket ranges, and multiple parts of one range start at zero and are contiguous.
+bucket ranges, and multiple parts of one range start at zero, are contiguous,
+and have strictly increasing, non-overlapping first/last record key bounds
+inside the bucket. The table records each part's actual first and last record
+key so a point read can select at most one part without scanning block payloads.
 The generation manifest binds the table object reference and MUST reject a table
 whose entries overlap, are unordered, reference a non-block object, use a
 different block format version, carry a block length outside the block codec's
 minimum/maximum bounds, or contain an empty block/spill identity. The table's
 entry-count and encoded-byte limits MUST be mutually consistent.
+
+A point-read descriptor is a separate content-addressed tree per block kind. Its
+root binds the block kind and the table identity and lists directory pages;
+directory pages list leaf pages; leaf entries map an inclusive
+`[first_key, last_key]` range to a block reference. Pages hold at most 128
+entries, the root at most 1,024 page references, and every page carries a
+trailing SHA-256. A point read MUST load the root, at most one directory page
+and at most one leaf page before the selected block; it MUST NOT read the whole
+table or every descriptor page. A descriptor MUST only be used with the table
+identity recorded in its root, and every parent range MUST equal the first and
+last bounds of its referenced child page; a mismatch is a corruption error, not
+a miss. The manifest MUST bind one descriptor root per block kind present in the
+table, and a retained generation root MUST keep the whole descriptor tree
+reachable. Selecting a generation MUST verify the complete page closure and every
+referenced data block; a missing, corrupt or unreachable block or descriptor
+page fails closed. A generation that names a spill namespace MUST NOT be
+selected until that artifact and its complete closure are authenticated. A manifest whose descriptor set does not exactly match the table
+block kinds, whose descriptor root is bound to another table, or whose
+descriptor reference is outside the descriptor bounds MUST be rejected before
+selection. Because descriptor construction is deterministic, the bound root
+MUST also equal the descriptor rebuilt from the authenticated table; a
+self-consistent root that omits or substitutes blocks MUST be rejected.
 
 A generation manifest MAY reference more than one spill namespace. This is
 required when an unchanged canonical block is carried from an older generation

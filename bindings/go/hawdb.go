@@ -51,7 +51,11 @@ type DB struct {
 // live overlay cannot hold (nothing was written; the error JSON adds a
 // "live_overlay_limit" object whose "single_commit" is true when the commit
 // must be split and false when a checkpoint that drains the overlay makes
-// room),
+// room), "out_of_core_delta_limit_exceeded" and "wal_limit_exceeded" for a
+// write the out-of-core delta or the WAL byte limit refused (nothing was
+// written; the error JSON adds an "out_of_core_delta_limit" or "wal_limit"
+// object with the byte sizes, and "retryable" is true when a checkpoint makes
+// room for the same write),
 // "search_projection_mismatch" for a search
 // projection that must be rebuilt from the graph,
 // "search_projection_rebuild_refused" for a rebuild that installed nothing, or

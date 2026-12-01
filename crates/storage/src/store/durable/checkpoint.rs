@@ -261,11 +261,40 @@ impl DurableStore {
         }
     }
 
+    /// Refuses to discard a generation published state references (#2081).
+    /// `self` is the candidate's private mount, so on-disk state is the
+    /// authority: the branch head's sealed-root manifest for a branch-root
+    /// store (which has no local manifest), else the local `manifest.hawdb`.
+    /// A prepared generation is always newer than the published one; a crash
+    /// before or during the removal leaves only unreferenced files, which the
+    /// next preparation of that generation replaces.
+    fn ensure_prepared_generation_unpublished(&self, generation: u64) -> Result<()> {
+        let manifest = match &self.branch_runtime {
+            Some(branch) => Some(branch.published_manifest()?),
+            None if self.manifest_path.try_exists()? => {
+                Some(DurableManifest::load(&self.manifest_path)?)
+            }
+            None => None,
+        };
+        if manifest.is_some_and(|manifest| {
+            manifest.checkpoint_generation == Some(generation)
+                || manifest.graph_artifact_generation == Some(generation)
+                || manifest.wal_generation == generation
+        }) {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "refusing to discard checkpoint generation {generation}: published state \
+                 references it"
+            )));
+        }
+        Ok(())
+    }
+
     pub(in crate::store) fn discard_prepared_checkpoint(
         &self,
         generation: u64,
         staging_path: &Path,
     ) -> Result<()> {
+        self.ensure_prepared_generation_unpublished(generation)?;
         let _descriptor_operation = self.file_descriptor_context().internal_operation()?;
         for file in [
             checkpoint_generation_file(generation),

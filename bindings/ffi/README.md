@@ -82,6 +82,18 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   previous checkpoint and the WAL stay authoritative, and it is not storage
   damage (not retryable as-is; the message is unchanged from the `storage`
   error it used to be);
+  an out-of-core graph mutation the bounded delta cannot admit is
+  `out_of_core_delta_limit_exceeded`, and a write refused because the WAL
+  reached `max_wal_bytes` is `wal_limit_exceeded`; nothing was written, the
+  handle is not poisoned, and the message is unchanged from the `storage`
+  error it used to be. They carry an `"out_of_core_delta_limit"` or
+  `"wal_limit"` object: `cause` (`over_limit` or `storage_pressure`),
+  `current_bytes`, `mutation_bytes` (delta) or `append_bytes` (WAL),
+  `projected_bytes` and `limit_bytes`. They are `"retryable": true` exactly
+  when the same write is admitted after a checkpoint (it stays below the
+  storage-pressure deferral threshold, 90% of `limit_bytes`, on an empty
+  delta or a fresh WAL): checkpoint the database, then retry it. Otherwise
+  split the write or raise the limit;
   a resident search snapshot that disagrees with its published projection is
   `search_projection_mismatch` (not retryable: rebuild the search projection
   from the graph, see

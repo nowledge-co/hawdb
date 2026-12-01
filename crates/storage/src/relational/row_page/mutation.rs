@@ -230,7 +230,8 @@ impl<'a> RelationalRowPageMutationPlanner<'a> {
         let mut change_memory = crate::background::CheckpointMemoryCharge::new(
             &self.change_memory,
             self.change_limits.max_bytes.get(),
-        );
+        )
+        .with_source(crate::background::CheckpointChargeSource::RowPlanner);
         let changes = collect_changes_with_limits(
             table,
             changes,

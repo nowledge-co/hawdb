@@ -54,8 +54,21 @@ pub enum RuntimeAdmissionWait {
     /// permit (inside a transaction or read-snapshot callback) can wait for
     /// itself: on a one-CPU governor without a task deadline it never
     /// returns. Prefer [`Self::Until`] there.
+    ///
+    /// A commit that waits for the automatic checkpoint owner to make room
+    /// under `Unbounded` keeps its transaction locks and its admission permit
+    /// for the whole wait, so it occupies one share of admission capacity
+    /// for as long as it waits. Use it only when the caller really needs to
+    /// wait.
     Unbounded,
 }
+
+/// How long an operation that applies its own default admission wait queues
+/// when the caller's task context sets no policy (see
+/// `RuntimeTaskContext::admission_wait_or_default`): Consumer publication
+/// (#2073) and explicit checkpoint, backup and compaction (#2070). On expiry
+/// the operation returns the retryable `RuntimeAdmissionRefused`.
+pub const DEFAULT_MAINTENANCE_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 
 /// Caller-held record of how long a task's runtime admissions queued.
 ///

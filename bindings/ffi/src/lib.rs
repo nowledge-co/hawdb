@@ -47,6 +47,17 @@
 //! commit is at least that large), `retained_entries` and
 //! `retained_bytes` (what the overlay already holds; `null` for a single
 //! commit), and `max_entries` and `max_bytes`.
+//! An `out_of_core_delta_limit_exceeded` error (an out-of-core graph
+//! mutation the bounded delta could not admit; nothing was written) also
+//! carries an `"out_of_core_delta_limit"` object, and a `wal_limit_exceeded`
+//! error (a write refused because the WAL reached `max_wal_bytes`; nothing
+//! was appended) a `"wal_limit"` object. Both hold `cause` (`over_limit` or
+//! `storage_pressure`), `current_bytes`, `projected_bytes` and `limit_bytes`,
+//! plus what the write adds: `mutation_bytes` for the delta, `append_bytes`
+//! for the WAL. They are retryable (checkpoint, then retry the same write)
+//! exactly when the write is admitted after a checkpoint, i.e. stays below
+//! the storage-pressure deferral threshold (90% of `limit_bytes`) on an empty
+//! delta or a fresh WAL; otherwise split the write or raise the limit.
 //! Hosts must ignore keys they do not know. A failed statement leaves the
 //! database handle usable. Passing NULL for an out parameter discards that
 //! output.
@@ -192,6 +203,10 @@ struct FfiError {
     /// The typed limit of a `live_overlay_limit_exceeded` refusal. Boxed to
     /// keep the error small.
     live_overlay_limit: Option<Box<hawdb::LiveOverlayLimitError>>,
+    /// The typed limit of an `out_of_core_delta_limit_exceeded` or
+    /// `wal_limit_exceeded` refusal: its JSON key and object. Boxed to keep
+    /// the error small.
+    storage_limit: Option<Box<(&'static str, serde_json::Value)>>,
 }
 
 impl FfiError {
@@ -205,6 +220,7 @@ impl FfiError {
             resource_budget: None,
             reason_fields: None,
             live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -217,6 +233,7 @@ impl FfiError {
             resource_budget: None,
             reason_fields: None,
             live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -229,6 +246,7 @@ impl FfiError {
             resource_budget: None,
             reason_fields: None,
             live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -240,6 +258,7 @@ impl FfiError {
             resource_budget: None,
             reason_fields: None,
             live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -269,6 +288,10 @@ impl FfiError {
                 EmbeddedQueryError::Database(inner) => live_overlay_limit(inner),
                 _ => None,
             },
+            storage_limit: match error {
+                EmbeddedQueryError::Database(inner) => storage_limit(inner),
+                _ => None,
+            },
         }
     }
 
@@ -280,6 +303,7 @@ impl FfiError {
             resource_budget: resource_budget_json(error),
             reason_fields: reason_fields(error),
             live_overlay_limit: live_overlay_limit(error),
+            storage_limit: storage_limit(error),
         }
     }
 }
@@ -307,6 +331,32 @@ fn reason_fields(error: &HawDBError) -> Option<Box<ReasonFields>> {
 fn live_overlay_limit(error: &HawDBError) -> Option<Box<hawdb::LiveOverlayLimitError>> {
     match error {
         HawDBError::LiveOverlayLimitExceeded { limit, .. } => Some(limit.clone()),
+        _ => None,
+    }
+}
+
+fn storage_limit(error: &HawDBError) -> Option<Box<(&'static str, serde_json::Value)>> {
+    match error {
+        HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } => Some(Box::new((
+            "out_of_core_delta_limit",
+            json!({
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "mutation_bytes": limit.mutation_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+            }),
+        ))),
+        HawDBError::WalLimitExceeded { limit, .. } => Some(Box::new((
+            "wal_limit",
+            json!({
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "append_bytes": limit.append_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+            }),
+        ))),
         _ => None,
     }
 }
@@ -398,6 +448,10 @@ unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
             "max_entries": limit.max_entries,
             "max_bytes": limit.max_bytes,
         });
+    }
+    if let Some(limit) = error.storage_limit {
+        let (key, value) = *limit;
+        payload[key] = value;
     }
     unsafe { set_buffer(err_out, payload) };
 }

@@ -30,11 +30,15 @@ pub use storage_format::{
 };
 mod admission;
 mod checkpoint_capture;
+mod out_of_core_delta;
 mod relational;
+mod wal_limit;
 mod wal_record;
 pub use admission::{RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionRefusal};
 pub use checkpoint_capture::{CheckpointCaptureLimit, CheckpointCaptureLimitError};
+pub use out_of_core_delta::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 pub use relational::{find_relational_error_kind, RelationalErrorKind, RelationalErrorSurface};
+pub use wal_limit::{WalLimitCause, WalLimitError};
 pub use wal_record::{WalRecordLimit, WalRecordLimitError};
 
 /// Descriptor admission failures are distinct from corrupt storage or a busy
@@ -299,6 +303,73 @@ pub enum HawDBError {
         limit: Box<CheckpointCaptureLimitError>,
         message: String,
     },
+    /// An out-of-core graph mutation refused by delta admission before
+    /// anything was written (#2093): the mutation's estimated increment
+    /// (`limit.mutation_bytes`) on top of the current resident delta
+    /// (`limit.current_bytes`) projects past `max_out_of_core_delta_bytes`
+    /// (`limit.limit_bytes`), or close enough that storage pressure deferred
+    /// it ([`OutOfCoreDeltaLimitCause`]). The same refusal bounds WAL replay
+    /// at open and inside a checkpoint.
+    ///
+    /// Retryable ([`HawDBError::is_retryable`], from
+    /// [`OutOfCoreDeltaLimitError::fits_after_checkpoint`]) exactly when the
+    /// same mutation is admitted once a checkpoint has emptied the delta: on
+    /// a live commit its estimate must stay below the storage-pressure
+    /// deferral threshold (90% of the limit; a mutation between that
+    /// threshold and the limit is deferred even on an empty delta). Then
+    /// checkpoint the database (which folds the delta into the canonical
+    /// base) and retry the same mutation. Otherwise split the batch or raise
+    /// `max_out_of_core_delta_bytes`. A WAL replay refusal, at open or inside
+    /// a checkpoint, is never retryable: the WAL's recovered delta exceeds
+    /// `max_out_of_core_delta_bytes`, and the remedy is to reopen with a
+    /// larger limit (retrying replays the same WAL, and inside a checkpoint
+    /// the refused operation is the checkpoint itself). HawDB never marks the
+    /// store poisoned for this refusal.
+    ///
+    /// Hosts can checkpoint before reaching the limit:
+    /// `live_overlay_report()` (`graph_delta_bytes`, `max_graph_delta_bytes`)
+    /// on `Database` and `EmbeddedStoreHandle`, and
+    /// `storage_residency_report()` (`estimated_delta_resident_bytes`,
+    /// `max_out_of_core_delta_bytes`) on `Database`, `ConcurrentDatabase`
+    /// and `EmbeddedStoreHandle`, report the same estimate and limit that
+    /// admission compares.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed
+    /// (`out-of-core mutation delta admission rejected ...` or
+    /// `out-of-core mutation deferred by storage pressure ...`).
+    OutOfCoreDeltaLimitExceeded {
+        limit: Box<OutOfCoreDeltaLimitError>,
+        message: String,
+    },
+    /// A WAL append refused before anything was written because the WAL
+    /// since the last checkpoint reached `max_wal_bytes` (#2093): the
+    /// append (`limit.append_bytes`) on top of the current WAL
+    /// (`limit.current_bytes`) reaches `limit.limit_bytes`, or comes close
+    /// enough that storage pressure deferred it ([`WalLimitCause`]). WAL
+    /// refusals for other reasons (free space reserve, a poisoned store)
+    /// stay [`HawDBError::Storage`].
+    ///
+    /// Retryable ([`HawDBError::is_retryable`], from
+    /// [`WalLimitError::fits_after_checkpoint`]) exactly when the same append
+    /// is admitted on the fresh WAL a checkpoint starts: its record plus the
+    /// WAL file header stays below the storage-pressure deferral threshold
+    /// (90% of `max_wal_bytes`). Then checkpoint the database and retry the
+    /// same write. Otherwise split the write or raise `max_wal_bytes`.
+    /// HawDB never marks the store poisoned for this refusal.
+    ///
+    /// Hosts can checkpoint before reaching the limit: `live_overlay_report()`
+    /// (`wal_bytes`, `max_wal_bytes`) on `Database` and `EmbeddedStoreHandle`,
+    /// and `storage_pressure_snapshot()` (`wal_bytes`, `max_wal_bytes`) on
+    /// `Database`, `ConcurrentDatabase` and `EmbeddedStoreHandle`.
+    ///
+    /// Displays as `storage error: {message}`, exactly the text these
+    /// refusals rendered as [`HawDBError::Storage`] before they were typed
+    /// (`WAL append rejected by storage pressure: ...`).
+    WalLimitExceeded {
+        limit: Box<WalLimitError>,
+        message: String,
+    },
     /// A registered Search target is retained by another native operation.
     ProjectionBusy,
     /// A search projection's resident snapshot disagrees with the immutable
@@ -491,8 +562,27 @@ pub enum HawDBError {
         command: &'static str,
         context: &'static str,
     },
+    /// `resource` is held by other work right now, so the operation was
+    /// refused before it applied anything. Retryable: repeat the same call
+    /// unchanged, with backoff (see [`HawDBError::is_retryable`]).
+    ///
+    /// `waited` is `None` for an immediate refusal. When the engine first
+    /// waited for `resource` within a bound (the caller's
+    /// `RuntimeTaskContext` deadline, or the operation's default wait when
+    /// the caller set none), it is the time spent waiting before the
+    /// refusal. A caller whose own task is cancelled or past its deadline
+    /// while waiting gets [`HawDBError::RuntimeTaskStopped`] instead.
+    ///
+    /// Displays as `branch is busy: {resource}`, followed by
+    /// `, after {N} ms waiting` when `waited` is set.
+    ///
+    /// The variant is `#[non_exhaustive]` (since 0.42.0): build it with
+    /// [`HawDBError::branch_busy`] or [`HawDBError::branch_busy_after`], and
+    /// match it with `HawDBError::BranchBusy { resource, .. }`.
+    #[non_exhaustive]
     BranchBusy {
         resource: &'static str,
+        waited: Option<crate::time::Duration>,
     },
     BranchEvidenceBudgetExceeded {
         resource: &'static str,
@@ -516,7 +606,9 @@ impl Display for HawDBError {
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
             HawDBError::Storage(message)
             | HawDBError::LiveOverlayLimitExceeded { message, .. }
-            | HawDBError::CheckpointCaptureLimitExceeded { message, .. } => {
+            | HawDBError::CheckpointCaptureLimitExceeded { message, .. }
+            | HawDBError::OutOfCoreDeltaLimitExceeded { message, .. }
+            | HawDBError::WalLimitExceeded { message, .. } => {
                 write!(f, "storage error: {message}")
             }
             HawDBError::StoragePermissionDenied {
@@ -689,7 +781,13 @@ impl Display for HawDBError {
             HawDBError::BranchCommandUnsupported { command, context } => {
                 write!(f, "{command} is unavailable in {context}")
             }
-            HawDBError::BranchBusy { resource } => write!(f, "branch is busy: {resource}"),
+            HawDBError::BranchBusy { resource, waited } => {
+                write!(f, "branch is busy: {resource}")?;
+                if let Some(waited) = waited {
+                    write!(f, ", after {} ms waiting", waited.as_millis())?;
+                }
+                Ok(())
+            }
             HawDBError::BranchEvidenceBudgetExceeded { resource, requested, limit } => write!(
                 f,
                 "branch quarantine evidence {resource} budget exceeded: requested {requested}, limit {limit}"
@@ -713,6 +811,7 @@ impl std::error::Error for HawDBError {
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
             Self::CheckpointCaptureLimitExceeded { limit, .. } => Some(limit.as_ref()),
+            Self::OutOfCoreDeltaLimitExceeded { limit, .. } => Some(limit.as_ref()),
             Self::ReadBudgetExceeded(error) => Some(error),
             Self::WalRecordLimitExceeded(error) => Some(error.as_ref()),
             Self::RuntimeAdmissionRefused(error) => Some(error),
@@ -726,6 +825,23 @@ impl std::error::Error for HawDBError {
 }
 
 impl HawDBError {
+    /// An immediate [`HawDBError::BranchBusy`] refusal of `resource`.
+    pub const fn branch_busy(resource: &'static str) -> Self {
+        Self::BranchBusy {
+            resource,
+            waited: None,
+        }
+    }
+
+    /// A [`HawDBError::BranchBusy`] refusal of `resource` after waiting
+    /// `waited` for it (`None` for an immediate refusal).
+    pub const fn branch_busy_after(
+        resource: &'static str,
+        waited: Option<crate::time::Duration>,
+    ) -> Self {
+        Self::BranchBusy { resource, waited }
+    }
+
     pub fn read_budget_exceeded(
         resource: ReadBudgetResource,
         limit: usize,
@@ -768,6 +884,15 @@ impl HawDBError {
         }
     }
 
+    /// An out-of-core delta admission refusal, displayed exactly as the
+    /// untyped storage error it replaces (#2093).
+    pub fn out_of_core_delta_limit_exceeded(limit: OutOfCoreDeltaLimitError) -> Self {
+        Self::OutOfCoreDeltaLimitExceeded {
+            message: limit.to_string(),
+            limit: Box::new(limit),
+        }
+    }
+
     /// Preserve typed storage refusals through nested error wrappers.
     pub fn from_storage_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(error) = (&error as &dyn std::error::Error).downcast_ref::<Self>() {
@@ -806,6 +931,11 @@ impl HawDBError {
                 limit: Box::new(limit),
                 message: error.to_string(),
             }
+        } else if let Some(limit) = out_of_core_delta::find_out_of_core_delta_limit(&error) {
+            Self::OutOfCoreDeltaLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
         } else if let Some(kind) = find_relational_error_kind(&error) {
             Self::relational(kind, RelationalErrorSurface::Storage, error.to_string())
         } else {
@@ -832,6 +962,16 @@ impl HawDBError {
                     message: format!("{context}: {message}"),
                 }
             }
+            Self::OutOfCoreDeltaLimitExceeded { limit, message } => {
+                Self::OutOfCoreDeltaLimitExceeded {
+                    limit,
+                    message: format!("{context}: {message}"),
+                }
+            }
+            Self::WalLimitExceeded { limit, message } => Self::WalLimitExceeded {
+                limit,
+                message: format!("{context}: {message}"),
+            },
             Self::Constraint {
                 surface: surface @ RelationalErrorSurface::Storage,
                 message,
@@ -905,6 +1045,13 @@ impl HawDBError {
     /// Preserve task stops, runtime admission refusals and I/O-wave
     /// reservation mismatches through error wrappers; all other causes keep
     /// their existing execution diagnostic.
+    ///
+    /// A runtime admission refusal found under wrapping errors keeps their
+    /// text as its [`RuntimeAdmissionRefusal::context`], shown only in the
+    /// `Display` text: `execution error: runtime admission
+    /// background_task_saturated: requested 1, available 0 (in consumer
+    /// publication permit)`. A refusal that is `error` itself displays
+    /// exactly as before.
     pub fn from_execution_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
@@ -1226,33 +1373,91 @@ fn find_runtime_io_wave_reservation(
     None
 }
 
-/// The cancellation reason of a stopped runtime task in `error`'s cause chain.
+/// The runtime admission refusal in `error`'s cause chain, if any.
+///
+/// A refusal that is `error` itself (a `RuntimeAdmissionError`, a
+/// `RuntimeAdmissionRefusal` or `HawDBError::RuntimeAdmissionRefused`) is
+/// returned unchanged. A refusal found nested under outer errors gains their
+/// context ([`RuntimeAdmissionRefusal::context`]) by this rule, applied to
+/// each outer layer from the outermost inwards:
+///
+/// - the layer's own text is its `Display` with the `Display` of the next
+///   layer down (its cause) removed: when it ends with the cause's text (the
+///   usual `"<context>: <cause>"`), the prefix; when it contains the cause's
+///   text elsewhere, the text before it; otherwise its whole `Display`;
+/// - trailing whitespace and `:`, `,`, `;`, `-`, `(` and `[` are trimmed,
+///   and a layer left empty (a transparent wrapper such as
+///   `io::Error::other`) or repeating the previous layer's text is skipped;
+/// - the remaining texts are joined with `": "` and prepended to any context
+///   the refusal already carried.
+///
+/// So the context never repeats the refusal's own text. An `io::Error`'s
+/// cause is its boxed inner error, which `Error::source` hides.
 fn find_runtime_admission_refusal(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<RuntimeAdmissionRefusal> {
+    let mut outer: Vec<&(dyn std::error::Error + 'static)> = Vec::new();
     let mut current = Some(error);
     while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<RuntimeAdmissionError>() {
-            return Some(error.refusal());
-        }
-        if let Some(refusal) = error.downcast_ref::<RuntimeAdmissionRefusal>() {
-            return Some(*refusal);
-        }
-        if let Some(HawDBError::RuntimeAdmissionRefused(refusal)) =
+        let refusal = if let Some(error) = error.downcast_ref::<RuntimeAdmissionError>() {
+            Some(error.refusal())
+        } else if let Some(refusal) = error.downcast_ref::<RuntimeAdmissionRefusal>() {
+            Some(refusal.clone())
+        } else if let Some(HawDBError::RuntimeAdmissionRefused(refusal)) =
             error.downcast_ref::<HawDBError>()
         {
-            return Some(*refusal);
+            Some(refusal.clone())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Some(refusal.within(&outer_admission_context(&outer, error)));
         }
-        // io::Error hides its boxed cause from Error::source.
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(refusal) = find_runtime_admission_refusal(inner)
-        {
-            return Some(refusal);
-        }
-        current = error.source();
+        outer.push(error);
+        current = match error.downcast_ref::<std::io::Error>() {
+            Some(io) => match io.get_ref() {
+                Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+                None => error.source(),
+            },
+            None => error.source(),
+        };
     }
     None
+}
+
+/// The context of the `outer` layers (outermost first) that wrapped the
+/// refusal carried by `refusal_layer`; see [`find_runtime_admission_refusal`].
+fn outer_admission_context(
+    outer: &[&(dyn std::error::Error + 'static)],
+    refusal_layer: &(dyn std::error::Error + 'static),
+) -> String {
+    const SEPARATORS: &[char] = &[':', ',', ';', '-', '(', '['];
+    let mut displays: Vec<String> = outer.iter().map(ToString::to_string).collect();
+    displays.push(refusal_layer.to_string());
+    let mut context = String::new();
+    let mut previous = "";
+    for pair in displays.windows(2) {
+        let (text, cause) = (pair[0].as_str(), pair[1].as_str());
+        let own = if cause.is_empty() {
+            text
+        } else if let Some(prefix) = text.strip_suffix(cause) {
+            prefix
+        } else if let Some(at) = text.find(cause) {
+            &text[..at]
+        } else {
+            text
+        };
+        let own = own.trim_end_matches(|c: char| c.is_whitespace() || SEPARATORS.contains(&c));
+        if own.is_empty() || own == previous {
+            continue;
+        }
+        if !context.is_empty() {
+            context.push_str(": ");
+        }
+        context.push_str(own);
+        previous = own;
+    }
+    context
 }
 
 fn find_runtime_task_stop(
@@ -1390,21 +1595,80 @@ mod runtime_io_wave_tests {
 #[cfg(test)]
 mod runtime_admission_tests {
     use super::*;
+    use crate::time::Duration;
 
+    #[test]
+    fn long_outer_context_is_bounded_at_a_char_boundary() {
+        let max = RuntimeAdmissionRefusal::MAX_CONTEXT_BYTES;
+        let base = RuntimeAdmissionRefusal::new("memory_saturated", 2, 1, true);
+        // Multi-byte characters straddle the limit.
+        let long = "é".repeat(max);
+        let bounded = base.clone().with_context(long.as_str());
+        let context = bounded.context.as_deref().unwrap();
+        assert!(context.len() <= max, "{}", context.len());
+        assert!(context.ends_with('…'));
+        assert!(long.starts_with(context.trim_end_matches('…')));
+        // A context within the limit is kept unchanged.
+        let exact = "a".repeat(max);
+        assert_eq!(
+            base.with_context(exact.as_str()).context.as_deref(),
+            Some(exact.as_str())
+        );
+    }
+
+    /// An error whose `Display` is `"<context>: <cause>"`.
     #[derive(Debug)]
-    struct Wrapper(RuntimeAdmissionError);
+    struct Wrapper<E>(&'static str, E);
 
-    impl Display for Wrapper {
+    impl<E: std::error::Error> Display for Wrapper<E> {
         fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "publication refused: {}", self.0)
+            write!(formatter, "{}: {}", self.0, self.1)
         }
     }
 
-    impl std::error::Error for Wrapper {
+    impl<E: std::error::Error + 'static> std::error::Error for Wrapper<E> {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
+            Some(&self.1)
         }
     }
+
+    /// An error whose `Display` does not repeat its cause.
+    #[derive(Debug)]
+    struct Opaque<E>(&'static str, E);
+
+    impl<E> Display for Opaque<E> {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(self.0)
+        }
+    }
+
+    impl<E: std::error::Error + 'static> std::error::Error for Opaque<E> {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.1)
+        }
+    }
+
+    /// An error whose `Display` puts its cause in parentheses.
+    #[derive(Debug)]
+    struct Parenthesized<E>(&'static str, E);
+
+    impl<E: std::error::Error> Display for Parenthesized<E> {
+        fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "{} ({})", self.0, self.1)
+        }
+    }
+
+    impl<E: std::error::Error + 'static> std::error::Error for Parenthesized<E> {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.1)
+        }
+    }
+
+    const DIRECT: &str =
+        "execution error: runtime admission background_task_saturated: requested 1, available 0";
+    const NESTED: &str = "execution error: runtime admission background_task_saturated: \
+                          requested 1, available 0 (in consumer publication permit)";
+    const REFUSAL_TEXT: &str = "runtime admission background_task_saturated";
 
     fn refusal(retryable: bool) -> RuntimeAdmissionError {
         RuntimeAdmissionError {
@@ -1415,30 +1679,188 @@ mod runtime_admission_tests {
         }
     }
 
+    fn expected(retryable: bool) -> RuntimeAdmissionRefusal {
+        RuntimeAdmissionRefusal::new("background_task_saturated", 1, 0, retryable)
+    }
+
+    fn context(error: &HawDBError) -> Option<&str> {
+        match error {
+            HawDBError::RuntimeAdmissionRefused(refusal) => refusal.context.as_deref(),
+            other => panic!("expected a typed admission refusal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn admission_refusal_in_the_cause_chain_stays_typed() {
         for retryable in [true, false] {
-            let expected = HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
-                code: "background_task_saturated",
-                requested: 1,
-                available: 0,
-                retryable,
-                waited: None,
-            });
-            for error in [
-                HawDBError::from(refusal(retryable)),
-                HawDBError::from_execution_error(refusal(retryable)),
-                HawDBError::from_execution_error(Wrapper(refusal(retryable))),
-                HawDBError::from_execution_error(std::io::Error::other(refusal(retryable))),
-                HawDBError::from_execution_error(std::io::Error::other(HawDBError::from(refusal(
-                    retryable,
-                )))),
+            let direct = HawDBError::RuntimeAdmissionRefused(expected(retryable));
+            let nested = HawDBError::RuntimeAdmissionRefused(
+                expected(retryable).with_context("publication refused"),
+            );
+            for (error, expected) in [
+                (HawDBError::from(refusal(retryable)), &direct),
+                (
+                    HawDBError::from_execution_error(refusal(retryable)),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(expected(retryable)),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(HawDBError::from(refusal(retryable))),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(std::io::Error::other(refusal(retryable))),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(std::io::Error::other(HawDBError::from(
+                        refusal(retryable),
+                    ))),
+                    &direct,
+                ),
+                (
+                    HawDBError::from_execution_error(Wrapper(
+                        "publication refused",
+                        refusal(retryable),
+                    )),
+                    &nested,
+                ),
             ] {
-                assert_eq!(error, expected);
+                assert_eq!(&error, expected);
                 assert_eq!(error.code(), "runtime_admission_refused");
                 assert_eq!(error.is_retryable(), retryable);
             }
         }
+    }
+
+    #[test]
+    fn direct_refusal_display_is_unchanged() {
+        for error in [
+            HawDBError::from(refusal(true)),
+            HawDBError::from_execution_error(refusal(true)),
+            HawDBError::from_execution_error(expected(true)),
+            HawDBError::from_execution_error(HawDBError::from(refusal(true))),
+            HawDBError::from_execution_error(std::io::Error::other(refusal(true))),
+        ] {
+            assert_eq!(error.to_string(), DIRECT);
+            assert_eq!(context(&error), None);
+        }
+        assert_eq!(
+            expected(true)
+                .with_waited(Some(Duration::from_millis(250)))
+                .to_string(),
+            "runtime admission background_task_saturated: requested 1, available 0, \
+             after 250 ms queued"
+        );
+    }
+
+    #[test]
+    fn nested_refusal_display_keeps_the_outer_context_once() {
+        for retryable in [true, false] {
+            let error = HawDBError::from_execution_error(Wrapper(
+                "consumer publication permit",
+                refusal(retryable),
+            ));
+            assert_eq!(
+                error,
+                HawDBError::RuntimeAdmissionRefused(
+                    expected(retryable).with_context("consumer publication permit")
+                )
+            );
+            assert_eq!(error.code(), "runtime_admission_refused");
+            assert_eq!(error.is_retryable(), retryable);
+            let HawDBError::RuntimeAdmissionRefused(refusal) = &error else {
+                unreachable!()
+            };
+            assert_eq!(refusal.code, "background_task_saturated");
+            let text = error.to_string();
+            assert_eq!(text, NESTED);
+            assert_eq!(text.matches("consumer publication permit").count(), 1);
+            assert_eq!(text.matches(REFUSAL_TEXT).count(), 1);
+        }
+    }
+
+    #[test]
+    fn nested_refusal_context_composes_with_waited_and_existing_context() {
+        let waited = expected(true).with_waited(Some(Duration::from_millis(250)));
+        let error = HawDBError::from_execution_error(Wrapper(
+            "consumer publication permit",
+            HawDBError::RuntimeAdmissionRefused(waited.clone()),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "execution error: runtime admission background_task_saturated: requested 1, \
+             available 0, after 250 ms queued (in consumer publication permit)"
+        );
+        // Several wrappers: outermost first, each layer's own text once.
+        let error = HawDBError::from_execution_error(Wrapper(
+            "search projection",
+            Wrapper("consumer publication permit", waited.clone()),
+        ));
+        assert_eq!(
+            context(&error),
+            Some("search projection: consumer publication permit")
+        );
+        // Re-wrapping an already contextualised refusal prepends the new
+        // outer context without repeating the old one.
+        let inner = HawDBError::from_execution_error(Wrapper(
+            "consumer publication permit",
+            waited.clone(),
+        ));
+        let error = HawDBError::from_execution_error(Wrapper("search projection", inner));
+        assert_eq!(
+            context(&error),
+            Some("search projection: consumer publication permit")
+        );
+        let text = error.to_string();
+        assert_eq!(text.matches("consumer publication permit").count(), 1);
+        assert_eq!(text.matches("search projection").count(), 1);
+        assert_eq!(text.matches(REFUSAL_TEXT).count(), 1);
+        assert!(
+            text.contains(", after 250 ms queued (in search projection: "),
+            "{text}"
+        );
+        // A refusal that is the top-level error keeps its context as is.
+        let error = HawDBError::from_execution_error(waited.clone().with_context("step"));
+        assert_eq!(context(&error), Some("step"));
+        assert_eq!(error.code(), "runtime_admission_refused");
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn io_wrapped_refusal_keeps_the_outer_context() {
+        // A context inside the io::Error.
+        let error = HawDBError::from_execution_error(std::io::Error::other(Wrapper(
+            "consumer publication permit",
+            refusal(true),
+        )));
+        assert_eq!(error.to_string(), NESTED);
+        // A context around a transparent io::Error.
+        let error = HawDBError::from_execution_error(Wrapper(
+            "consumer publication permit",
+            std::io::Error::other(refusal(true)),
+        ));
+        assert_eq!(error.to_string(), NESTED);
+        assert_eq!(error.code(), "runtime_admission_refused");
+        assert!(error.is_retryable());
+    }
+
+    #[test]
+    fn outer_context_never_repeats_the_refusal_text() {
+        // A wrapper that does not print its cause contributes its whole text.
+        let error =
+            HawDBError::from_execution_error(Opaque("consumer publication permit", refusal(false)));
+        assert_eq!(error.to_string(), NESTED);
+        // A wrapper that prints its cause mid-text contributes the text before.
+        let error = HawDBError::from_execution_error(Parenthesized(
+            "consumer publication permit",
+            refusal(false),
+        ));
+        assert_eq!(error.to_string(), NESTED);
+        assert!(!error.is_retryable());
     }
 
     #[test]
@@ -1466,6 +1888,8 @@ impl HawDBError {
             Self::StoragePermissionDenied { .. } => "storage_permission_denied",
             Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
             Self::CheckpointCaptureLimitExceeded { .. } => "checkpoint_capture_limit_exceeded",
+            Self::OutOfCoreDeltaLimitExceeded { .. } => "out_of_core_delta_limit_exceeded",
+            Self::WalLimitExceeded { .. } => "wal_limit_exceeded",
             Self::Constraint { .. } => "constraint",
             Self::Schema { .. } => "schema",
             Self::FileDescriptors(..) => "file_descriptors",
@@ -1536,6 +1960,11 @@ impl HawDBError {
     ///   search consumer; returned before any side effect.
     /// - [`HawDBError::RuntimeAdmissionRefused`] when the refusal itself is
     ///   retryable (transient pressure; nothing ran).
+    /// - [`HawDBError::ResourceBudgetExceeded`] when
+    ///   [`ResourceBudgetError::retryable`] is set: the request fits the
+    ///   runtime governor's memory capacity but other work holds that memory.
+    ///   A request above the capacity, or above a configured or per-query
+    ///   budget, is not retryable (0.42; earlier releases never retried it).
     /// - [`HawDBError::TransactionConflict`] and
     ///   [`HawDBError::TransactionRetryRequired`]: retry the complete
     ///   transaction, never only the failed statement.
@@ -1543,7 +1972,8 @@ impl HawDBError {
     /// Retry with backoff. Everything else is not retryable as is.
     ///
     /// # Scope of the retry
-    /// - `BranchBusy`, `ProjectionBusy` and a retryable admission refusal:
+    /// - `BranchBusy`, `ProjectionBusy`, a retryable admission refusal and a
+    ///   retryable resource-budget refusal:
     ///   repeat the same call unchanged. Inside an explicit transaction the
     ///   refused statement applied nothing, so the transaction may retry
     ///   that statement.
@@ -1557,6 +1987,9 @@ impl HawDBError {
             | Self::TransactionConflict { .. }
             | Self::TransactionRetryRequired(_) => true,
             Self::RuntimeAdmissionRefused(refusal) => refusal.retryable,
+            Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
+            Self::OutOfCoreDeltaLimitExceeded { limit, .. } => limit.is_retryable(),
+            Self::WalLimitExceeded { limit, .. } => limit.is_retryable(),
             _ => false,
         }
     }
@@ -1627,6 +2060,20 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             )),
             message: "sample".into(),
         },
+        HawDBError::OutOfCoreDeltaLimitExceeded {
+            limit: Box::new(OutOfCoreDeltaLimitError::new(
+                OutOfCoreDeltaLimitCause::OverLimit,
+                3,
+                2,
+                4,
+                true,
+            )),
+            message: "sample".into(),
+        },
+        HawDBError::WalLimitExceeded {
+            limit: Box::new(WalLimitError::new(WalLimitCause::OverLimit, 3, 2, 4, true)),
+            message: "sample".into(),
+        },
         HawDBError::ProjectionBusy,
         HawDBError::SearchProjectionMismatch {
             projection: Some("/sample".into()),
@@ -1681,6 +2128,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             budget: 2,
             budget_option: "sample",
             message: "sample".into(),
+            retryable: false,
         }),
         HawDBError::read_budget_exceeded(ReadBudgetResource::Rows, 1, "sample"),
         HawDBError::WalRecordLimitExceeded(Box::new(WalRecordLimitError {
@@ -1688,13 +2136,12 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             requested: 2,
             maximum: 1,
         })),
-        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
-            code: "memory_tight",
-            requested: 2,
-            available: 1,
-            retryable: true,
-            waited: None,
-        }),
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal::new(
+            "memory_tight",
+            2,
+            1,
+            true,
+        )),
         HawDBError::RuntimeIoWaveReservationExceeded {
             requested_slots: 2,
             reserved_slots: 1,
@@ -1741,7 +2188,7 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             command: "sample",
             context: "sample",
         },
-        HawDBError::BranchBusy { resource: "sample" },
+        HawDBError::branch_busy("sample"),
         HawDBError::BranchEvidenceBudgetExceeded {
             resource: "sample",
             requested: 2,
@@ -1775,7 +2222,7 @@ impl HawDBError {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 43;
+const VARIANT_COUNT: usize = 45;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -1828,6 +2275,8 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::BranchReclamationBlocked { .. } => 40,
         HawDBError::LiveOverlayLimitExceeded { .. } => 41,
         HawDBError::CheckpointCaptureLimitExceeded { .. } => 42,
+        HawDBError::OutOfCoreDeltaLimitExceeded { .. } => 43,
+        HawDBError::WalLimitExceeded { .. } => 44,
     }
 }
 
@@ -1836,13 +2285,43 @@ mod code_tests {
     use super::*;
 
     fn admission(retryable: bool) -> HawDBError {
-        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal {
-            code: "memory_tight",
-            requested: 2,
-            available: 1,
+        HawDBError::RuntimeAdmissionRefused(RuntimeAdmissionRefusal::new(
+            "memory_tight",
+            2,
+            1,
             retryable,
-            waited: None,
-        })
+        ))
+    }
+
+    /// An immediate refusal keeps its pre-0.42 text; a refusal after a wait
+    /// appends how long it waited, as an admission refusal does (#1933).
+    #[test]
+    fn branch_busy_displays_its_wait_only_when_it_waited() {
+        let immediate = HawDBError::branch_busy("automatic checkpoint capacity");
+        assert_eq!(
+            immediate.to_string(),
+            "branch is busy: automatic checkpoint capacity"
+        );
+        let waited = HawDBError::branch_busy_after(
+            "automatic checkpoint capacity",
+            Some(crate::time::Duration::from_millis(5_250)),
+        );
+        assert_eq!(
+            waited.to_string(),
+            "branch is busy: automatic checkpoint capacity, after 5250 ms waiting"
+        );
+        assert!(matches!(
+            waited,
+            HawDBError::BranchBusy {
+                resource: "automatic checkpoint capacity",
+                waited: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            HawDBError::branch_busy_after("x", None),
+            HawDBError::branch_busy("x")
+        );
     }
 
     /// Codes are public API: this table may only grow.
@@ -1850,9 +2329,15 @@ mod code_tests {
     fn codes_are_stable() {
         let cases = [
             (
-                HawDBError::BranchBusy {
-                    resource: "automatic checkpoint capacity",
-                },
+                HawDBError::branch_busy("automatic checkpoint capacity"),
+                "branch_busy",
+                true,
+            ),
+            (
+                HawDBError::branch_busy_after(
+                    "automatic checkpoint capacity",
+                    Some(crate::time::Duration::from_millis(5)),
+                ),
                 "branch_busy",
                 true,
             ),
@@ -1924,6 +2409,56 @@ mod code_tests {
                     message: "x".into(),
                 },
                 "checkpoint_capture_limit_exceeded",
+                false,
+            ),
+            (
+                HawDBError::out_of_core_delta_limit_exceeded(OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    10,
+                    5,
+                    12,
+                    true,
+                )),
+                "out_of_core_delta_limit_exceeded",
+                true,
+            ),
+            (
+                HawDBError::out_of_core_delta_limit_exceeded(OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    0,
+                    13,
+                    12,
+                    false,
+                )),
+                "out_of_core_delta_limit_exceeded",
+                false,
+            ),
+            (
+                HawDBError::WalLimitExceeded {
+                    limit: Box::new(WalLimitError::new(
+                        WalLimitCause::OverLimit,
+                        90,
+                        20,
+                        100,
+                        true,
+                    )),
+                    message: "x".into(),
+                },
+                "wal_limit_exceeded",
+                true,
+            ),
+            (
+                HawDBError::WalLimitExceeded {
+                    limit: Box::new(WalLimitError::new(
+                        WalLimitCause::OverLimit,
+                        0,
+                        101,
+                        100,
+                        false,
+                    )),
+                    message: "x".into(),
+                },
+                "wal_limit_exceeded",
                 false,
             ),
         ];
@@ -2109,6 +2644,137 @@ mod checkpoint_capture_limit_tests {
             ]
             .map(CheckpointCaptureLimit::as_str),
             ["entries", "bytes", "other"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod out_of_core_delta_limit_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Wrapper(OutOfCoreDeltaLimitError);
+
+    impl Display for Wrapper {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            Display::fmt(&self.0, f)
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// Both causes display byte-for-byte as the untyped `Storage` refusals
+    /// they replace (#2093), and retryability follows the mutation alone.
+    #[test]
+    fn delta_refusals_are_typed_and_display_as_the_storage_errors_they_replace() {
+        let over =
+            OutOfCoreDeltaLimitError::new(OutOfCoreDeltaLimitCause::OverLimit, 90, 30, 100, true);
+        assert_eq!(over.projected_bytes, 120);
+        let error = HawDBError::out_of_core_delta_limit_exceeded(over.clone());
+        assert_eq!(
+            error.to_string(),
+            HawDBError::Storage(
+                "out-of-core mutation delta admission rejected 120 estimated bytes under the 100 \
+                 byte limit; checkpoint the database or raise max_out_of_core_delta_bytes"
+                    .into()
+            )
+            .to_string()
+        );
+        assert_eq!(error.code(), "out_of_core_delta_limit_exceeded");
+        assert!(error.is_retryable());
+        assert!(!error.is_retryable_transaction_conflict());
+
+        let pressure = OutOfCoreDeltaLimitError::new(
+            OutOfCoreDeltaLimitCause::StoragePressure,
+            40,
+            55,
+            100,
+            true,
+        );
+        assert_eq!(
+            HawDBError::out_of_core_delta_limit_exceeded(pressure).to_string(),
+            "storage error: out-of-core mutation deferred by storage pressure at 95 estimated \
+             bytes under the 100 byte limit; checkpoint the database before retrying"
+        );
+
+        let alone =
+            OutOfCoreDeltaLimitError::new(OutOfCoreDeltaLimitCause::OverLimit, 0, 101, 100, false);
+        assert!(!alone.is_retryable());
+        assert!(!HawDBError::out_of_core_delta_limit_exceeded(alone).is_retryable());
+        // Retryability is what the engine computed, not the hard limit: a
+        // mutation within the limit but past the deferral threshold is not.
+        let deferred_alone = OutOfCoreDeltaLimitError::new(
+            OutOfCoreDeltaLimitCause::StoragePressure,
+            1,
+            95,
+            100,
+            false,
+        );
+        assert!(!deferred_alone.is_retryable());
+        assert!(!HawDBError::out_of_core_delta_limit_exceeded(deferred_alone).is_retryable());
+        let saturated = OutOfCoreDeltaLimitError::new(
+            OutOfCoreDeltaLimitCause::OverLimit,
+            u64::MAX,
+            1,
+            100,
+            true,
+        );
+        assert_eq!(saturated.projected_bytes, u64::MAX);
+
+        // Typed through nested wrappers, with any context kept in the text.
+        let wrapped = HawDBError::from_storage_error(Wrapper(over.clone()));
+        assert_eq!(wrapped, error);
+        let contextual = HawDBError::from_storage_error_with_context(Wrapper(over), "replay");
+        assert!(matches!(
+            &contextual,
+            HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } if limit.projected_bytes == 120
+        ));
+        assert!(contextual
+            .to_string()
+            .starts_with("storage error: replay: out-of-core mutation delta admission rejected"));
+        assert_eq!(
+            [
+                OutOfCoreDeltaLimitCause::OverLimit,
+                OutOfCoreDeltaLimitCause::StoragePressure
+            ]
+            .map(OutOfCoreDeltaLimitCause::as_str),
+            ["over_limit", "storage_pressure"]
+        );
+    }
+
+    /// A WAL limit refusal keeps its untyped text as `message` (#2093).
+    #[test]
+    fn wal_limit_refusals_display_their_message_and_follow_the_append_alone() {
+        let message = "WAL append rejected by storage pressure: state=stop_mutation, \
+                       projected_wal_bytes=120, max_wal_bytes=100, reasons=wal_hard_limit; \
+                       checkpoint the database before retrying";
+        let limit = WalLimitError::new(WalLimitCause::OverLimit, 90, 30, 100, true);
+        assert_eq!(limit.projected_bytes, 120);
+        let error = HawDBError::WalLimitExceeded {
+            limit: Box::new(limit.clone()),
+            message: message.into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            HawDBError::Storage(message.into()).to_string()
+        );
+        assert_eq!(error.code(), "wal_limit_exceeded");
+        assert!(error.is_retryable());
+        assert!(
+            !WalLimitError::new(WalLimitCause::StoragePressure, 0, 101, 100, false).is_retryable()
+        );
+        assert!(HawDBError::WalLimitExceeded {
+            limit: Box::new(limit),
+            message: message.into(),
+        }
+        .is_retryable());
+        assert_eq!(
+            [WalLimitCause::OverLimit, WalLimitCause::StoragePressure].map(WalLimitCause::as_str),
+            ["over_limit", "storage_pressure"]
         );
     }
 }

@@ -10,8 +10,8 @@ contiguous part ordinals and encodes each part through the block, payload and
 block-table codecs. `CheckpointBlockPlanner` yields finished blocks to the
 caller and retains only the in-flight part, while `plan_blocks` collects a
 complete plan for tests and small inputs. Tests protect bucket boundaries
-(including `u64::MAX`), part contiguity and sizes, soft-target handling for one
-large record, the hard block maximum, spill-namespace binding, empty input,
+(including `u64::MAX`), part contiguity and sizes, the actual first and last
+record key recorded for each part, soft-target handling for one large record, the hard block maximum, spill-namespace binding, empty input,
 unsupported block kinds, non-increasing keys and empty record payloads shared
 with the payload codec. They also pin the COW property that changing one bucket
 keeps every other bucket's content identity unchanged, and that streaming

@@ -31,6 +31,7 @@ fn resource_fields_survive_embedded_and_direct_error_delivery() {
         budget: u64::MAX,
         budget_option: "ExecutionMemoryConfig.max_total_spill_bytes",
         message: "spill budget refused".into(),
+        retryable: false,
     });
     let errors = [
         FfiError::open(&source),
@@ -49,6 +50,33 @@ fn resource_fields_survive_embedded_and_direct_error_delivery() {
                     "budget_option": "ExecutionMemoryConfig.max_total_spill_bytes",
                 },
             })
+        );
+    }
+}
+
+/// HawDB decides a resource refusal's retryability (0.42): a governor denial
+/// within its capacity carries `"retryable": true`, one above it does not.
+#[test]
+fn retryable_resource_refusal_carries_the_retryable_key() {
+    for retryable in [true, false] {
+        let source = HawDBError::from(ResourceBudgetError {
+            resource: ResourceBudgetKind::MemoryBytes,
+            scope: ResourceBudgetScope::Operator,
+            owner: "relational row checkpoint capture".into(),
+            memory_class: Some("checkpoint_working_memory"),
+            requested: 4096,
+            used: 0,
+            budget: 1024,
+            budget_option: "RuntimeTaskContext.memory_reservation.memory_bytes",
+            message: "checkpoint memory refused".into(),
+            retryable,
+        });
+        assert_eq!(source.is_retryable(), retryable);
+        let delivered = delivered(FfiError::open(&source));
+        assert_eq!(delivered["kind"], "resource_budget_exceeded");
+        assert_eq!(
+            delivered.get("retryable"),
+            retryable.then_some(&serde_json::Value::Bool(true))
         );
     }
 }
@@ -299,13 +327,12 @@ fn read_only_is_delivered_as_its_own_kind() {
 
 #[test]
 fn runtime_admission_refusal_is_delivered_as_its_own_kind() {
-    let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal {
-        code: "memory_saturated",
-        requested: 4096,
-        available: 0,
-        retryable: true,
-        waited: None,
-    });
+    let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal::new(
+        "memory_saturated",
+        4096,
+        0,
+        true,
+    ));
     let delivered = delivered(FfiError::open(&error));
     assert_eq!(
         delivered["kind"], "runtime_admission_refused",
@@ -339,9 +366,11 @@ fn runtime_task_stop_is_delivered_as_its_own_kind() {
 #[test]
 fn retryable_errors_say_so_and_keep_their_kind() {
     for error in [
-        HawDBError::BranchBusy {
-            resource: "automatic checkpoint capacity",
-        },
+        HawDBError::branch_busy("automatic checkpoint capacity"),
+        HawDBError::branch_busy_after(
+            "automatic checkpoint capacity",
+            Some(std::time::Duration::from_millis(5_000)),
+        ),
         HawDBError::ProjectionBusy,
     ] {
         let code = error.code();
@@ -499,4 +528,139 @@ fn runtime_admission_refusal_carries_its_reason_code() {
     assert_eq!(delivered_error["kind"], "runtime_admission_refused");
     assert_eq!(delivered_error["reason"], refusal.code, "{delivered_error}");
     assert!(delivered_error.get("path").is_none(), "{delivered_error}");
+}
+
+/// A nested refusal's outer context reaches hosts only in `message` (#2088):
+/// it adds no field and changes no other field.
+#[test]
+fn nested_runtime_admission_refusal_adds_context_only_to_the_message() {
+    let direct = hawdb::RuntimeAdmissionRefusal::new("background_task_saturated", 1, 0, true);
+    let nested = direct.clone().with_context("consumer publication permit");
+    let direct = delivered(FfiError::open(&HawDBError::RuntimeAdmissionRefused(direct)));
+    let nested = delivered(FfiError::open(&HawDBError::RuntimeAdmissionRefused(nested)));
+    let keys = |value: &serde_json::Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&nested), keys(&direct), "{nested}");
+    for (key, value) in direct.as_object().unwrap() {
+        if key != "message" {
+            assert_eq!(&nested[key], value, "{key}: {nested}");
+        }
+    }
+    assert_eq!(nested["kind"], "runtime_admission_refused");
+    assert_eq!(nested["reason"], "background_task_saturated");
+    assert_eq!(nested["retryable"], true);
+    assert_eq!(
+        direct["message"],
+        "execution error: runtime admission background_task_saturated: requested 1, available 0"
+    );
+    assert_eq!(
+        nested["message"],
+        "execution error: runtime admission background_task_saturated: requested 1, available 0 \
+         (in consumer publication permit)"
+    );
+}
+
+#[test]
+fn out_of_core_delta_and_wal_limits_carry_their_sizes() {
+    let delta = HawDBError::out_of_core_delta_limit_exceeded(hawdb::OutOfCoreDeltaLimitError::new(
+        hawdb::OutOfCoreDeltaLimitCause::OverLimit,
+        90,
+        30,
+        100,
+        true,
+    ));
+    for delivered_error in [
+        delivered(FfiError::open(&delta)),
+        delivered(FfiError::query(&EmbeddedQueryError::Database(
+            delta.clone(),
+        ))),
+    ] {
+        assert_eq!(delivered_error["kind"], "out_of_core_delta_limit_exceeded");
+        // The message is unchanged from the untyped `storage` refusal.
+        assert_eq!(
+            delivered_error["message"],
+            "storage error: out-of-core mutation delta admission rejected 120 estimated bytes \
+             under the 100 byte limit; checkpoint the database or raise \
+             max_out_of_core_delta_bytes"
+        );
+        assert_eq!(delivered_error["retryable"], true);
+        assert_eq!(
+            delivered_error["out_of_core_delta_limit"],
+            json!({
+                "cause": "over_limit",
+                "current_bytes": 90,
+                "mutation_bytes": 30,
+                "projected_bytes": 120,
+                "limit_bytes": 100,
+            })
+        );
+        assert!(delivered_error.get("wal_limit").is_none());
+    }
+    let alone = delivered(FfiError::open(
+        &HawDBError::out_of_core_delta_limit_exceeded(hawdb::OutOfCoreDeltaLimitError::new(
+            hawdb::OutOfCoreDeltaLimitCause::StoragePressure,
+            0,
+            101,
+            100,
+            false,
+        )),
+    ));
+    assert!(alone.get("retryable").is_none(), "{alone}");
+    assert_eq!(
+        alone["out_of_core_delta_limit"]["cause"],
+        "storage_pressure"
+    );
+
+    let wal = HawDBError::WalLimitExceeded {
+        limit: Box::new(hawdb::WalLimitError::new(
+            hawdb::WalLimitCause::StoragePressure,
+            900,
+            50,
+            1000,
+            true,
+        )),
+        message: "WAL append rejected by storage pressure: x".into(),
+    };
+    let delivered_error = delivered(FfiError::open(&wal));
+    assert_eq!(delivered_error["kind"], "wal_limit_exceeded");
+    assert_eq!(
+        delivered_error["message"],
+        "storage error: WAL append rejected by storage pressure: x"
+    );
+    assert_eq!(delivered_error["retryable"], true);
+    assert_eq!(
+        delivered_error["wal_limit"],
+        json!({
+            "cause": "storage_pressure",
+            "current_bytes": 900,
+            "append_bytes": 50,
+            "projected_bytes": 950,
+            "limit_bytes": 1000,
+        })
+    );
+    assert!(delivered_error.get("out_of_core_delta_limit").is_none());
+    let oversized = delivered(FfiError::open(&HawDBError::WalLimitExceeded {
+        limit: Box::new(hawdb::WalLimitError::new(
+            hawdb::WalLimitCause::OverLimit,
+            0,
+            1001,
+            1000,
+            false,
+        )),
+        message: "x".into(),
+    }));
+    assert!(oversized.get("retryable").is_none(), "{oversized}");
+    // Other errors keep their shape.
+    let storage = delivered(FfiError::open(&HawDBError::Storage("x".into())));
+    assert!(storage.get("wal_limit").is_none(), "{storage}");
+    assert!(
+        storage.get("out_of_core_delta_limit").is_none(),
+        "{storage}"
+    );
 }

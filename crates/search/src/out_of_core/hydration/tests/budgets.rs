@@ -70,6 +70,7 @@ fn hydration_byte_refusal_preserves_the_complete_operation_budget() {
             "search hydration requires {} bytes, exceeding {remaining}",
             previous_document + requested
         ),
+        retryable: false,
     });
     for _ in 0..2 {
         assert_eq!(reader.hydrate_documents(&ids).unwrap_err(), expected_error);

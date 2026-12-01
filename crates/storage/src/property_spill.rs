@@ -70,16 +70,21 @@ pub struct PropertySpillConfig {
     pub max_value_bytes: NonZeroU64,
 }
 
+impl PropertySpillConfig {
+    /// The default configuration, usable in constant expressions.
+    pub const DEFAULT: Self = Self {
+        spill_threshold_bytes: NonZeroU64::new(64 * 1024)
+            .expect("default property spill threshold is non-zero"),
+        target_block_bytes: NonZeroU64::new(1024 * 1024)
+            .expect("default property spill block size is non-zero"),
+        max_value_bytes: NonZeroU64::new(1024 * 1024 * 1024)
+            .expect("default property spill value limit is non-zero"),
+    };
+}
+
 impl Default for PropertySpillConfig {
     fn default() -> Self {
-        Self {
-            spill_threshold_bytes: NonZeroU64::new(64 * 1024)
-                .expect("default property spill threshold is non-zero"),
-            target_block_bytes: NonZeroU64::new(1024 * 1024)
-                .expect("default property spill block size is non-zero"),
-            max_value_bytes: NonZeroU64::new(1024 * 1024 * 1024)
-                .expect("default property spill value limit is non-zero"),
-        }
+        Self::DEFAULT
     }
 }
 

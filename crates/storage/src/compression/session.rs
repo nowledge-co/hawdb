@@ -71,6 +71,8 @@ pub struct DecompressionContext {
     prefix_length: usize,
     header_length: usize,
     prefix_position: usize,
+    frame_consumed: u64,
+    minimum_frame_bytes: u64,
 }
 
 impl DecompressionContext {
@@ -87,6 +89,8 @@ impl DecompressionContext {
             prefix_length: 0,
             header_length: 0,
             prefix_position: 0,
+            frame_consumed: 0,
+            minimum_frame_bytes: 0,
         })
     }
 
@@ -96,6 +100,8 @@ impl DecompressionContext {
         self.prefix_length = 0;
         self.header_length = 0;
         self.prefix_position = 0;
+        self.frame_consumed = 0;
+        self.minimum_frame_bytes = 0;
         self.finished = false;
         self.failed = false;
         Ok(())
@@ -173,6 +179,15 @@ impl DecompressionContext {
                 });
             }
             crate::compression::frame::parse_frame_header(&self.prefix[..self.header_length])?;
+            let magic = u32::from_le_bytes(self.prefix[..4].try_into().expect("fixed magic"));
+            self.minimum_frame_bytes = if magic & 0xfffffff0 == 0x184d2a50 {
+                let payload = u32::from_le_bytes(self.prefix[4..8].try_into().expect("skip size"));
+                8 + u64::from(payload)
+            } else {
+                // An ordinary frame always contains at least one block header;
+                // a frame with the checksum flag also contains a four-byte checksum.
+                self.header_length as u64 + 3 + if self.prefix[4] & 0x04 != 0 { 4 } else { 0 }
+            };
         }
         while self.prefix_position < self.header_length {
             let prefix = &self.prefix[self.prefix_position..self.header_length];
@@ -188,6 +203,7 @@ impl DecompressionContext {
                     "compression decoder completed before consuming the complete frame header",
                 ));
             }
+            self.validate_completion(progress)?;
             self.finished = progress.remaining == 0;
             if consumed > 0 || progress.produced > 0 || self.finished {
                 return Ok(CodecProgress {
@@ -208,11 +224,26 @@ impl DecompressionContext {
             .decoder
             .step(remaining_input, output)?
             .checked(remaining_input.len(), output.len())?;
+        self.validate_completion(progress)?;
         self.finished = progress.remaining == 0;
         Ok(CodecProgress {
             consumed: consumed + progress.consumed,
             ..progress
         })
+    }
+
+    fn validate_completion(&mut self, progress: CodecProgress) -> io::Result<()> {
+        self.frame_consumed = self
+            .frame_consumed
+            .checked_add(progress.consumed as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame size overflow"))?;
+        if progress.remaining == 0 && self.frame_consumed < self.minimum_frame_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compression decoder completed before the minimum frame length",
+            ));
+        }
+        Ok(())
     }
 
     fn fill_prefix(&mut self, input: &[u8], consumed: &mut usize, target: usize) -> bool {
@@ -241,6 +272,8 @@ impl DecompressionContext {
             prefix_length: 0,
             header_length: 0,
             prefix_position: 0,
+            frame_consumed: 0,
+            minimum_frame_bytes: 0,
         }
     }
 }

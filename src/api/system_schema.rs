@@ -30,6 +30,92 @@ pub use hawdb_relational::{
 };
 use hawdb_storage::relational::RelationalState;
 
+/// The outcome of applying system schema registries through
+/// [`crate::EmbeddedStoreHandle::apply_schema_migration_registry_context`] or
+/// [`crate::EmbeddedStoreHandle::apply_system_schema_registries_context`] on
+/// an already-open database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaMigrationApplyReport {
+    /// One report per supplied registry, in slice order, exactly as
+    /// [`Database::apply_system_schema_registries`] returns them: the
+    /// installed version before and after, the versions this call applied
+    /// (empty when nothing was pending) and the commit epochs around it.
+    pub registries: Vec<SystemSchemaUpgradeReport>,
+    /// Whether the post-schema checkpoint ran: on an out-of-core store a
+    /// registry graph index whose persistent projection is not published
+    /// yet is checkpointed before the call returns (#2030), so seeks can use
+    /// it at once. Always false on a resident or in-memory store, whose
+    /// indexes are served from memory without one, and false when nothing
+    /// awaited a projection. It can be true with nothing applied: a
+    /// checkpoint that failed after an earlier apply committed is retried.
+    /// A commit that rewrites existing SQL rows may
+    /// also run the canonical row checkpoint inside that commit (#1942); this
+    /// flag does not report that one.
+    pub checkpointed: bool,
+    /// Why the post-schema checkpoint failed, when it ran after the
+    /// migrations had already committed. The migrations and their records
+    /// are then durable (`registries` shows them applied), `checkpointed` is
+    /// false, and the next apply retries the checkpoint. A host must not treat
+    /// this as a failed apply.
+    pub checkpoint_error: Option<HawDBError>,
+    /// Time queued in the runtime governor's maintenance admission. The
+    /// database write access is never held during it.
+    pub admission_wait: std::time::Duration,
+    /// Time spent acquiring the handle's exclusive database write access
+    /// after admission (waiting for in-flight writers and readers of the
+    /// store guard to finish).
+    pub write_lock_wait: std::time::Duration,
+    /// Time the exclusive write access was held while planning, applying,
+    /// committing and (when `checkpointed`) checkpointing, excluding the
+    /// admission and lock waits above. Other readers and writers of the
+    /// handle may wait for this long, plus the read publication refresh on
+    /// release.
+    pub write_lock_held: std::time::Duration,
+}
+
+impl SchemaMigrationApplyReport {
+    /// Whether any registry applied at least one migration.
+    pub fn applied_any(&self) -> bool {
+        self.registries
+            .iter()
+            .any(|report| !report.applied_versions.is_empty())
+    }
+}
+
+/// What applying registries committed, and whether it checkpointed.
+pub(crate) struct SchemaMigrationApplyOutcome {
+    pub(crate) reports: Vec<SystemSchemaUpgradeReport>,
+    pub(crate) checkpointed: bool,
+    /// The post-schema checkpoint failed after the migrations committed.
+    pub(crate) checkpoint_error: Option<HawDBError>,
+}
+
+/// How the post-schema checkpoint of an apply is admitted (#2070).
+///
+/// An apply commits its migrations first and may then run one checkpoint
+/// that publishes the persistent projection of a new graph index on an
+/// out-of-core store. That checkpoint is either admitted by itself, like
+/// [`Database::checkpoint`], or runs under an explicit maintenance admission
+/// the caller already made for the whole apply.
+pub(crate) enum PostSchemaCheckpoint<'a> {
+    /// [`Database::checkpoint`]: one explicit maintenance admission of its
+    /// own (the 64 KiB owner charge plus the working-memory floor, under the
+    /// default 5 s maintenance wait), made before the automatic owner is
+    /// suspended. The caller must hold no runtime permit, store lock or
+    /// transaction at that point: the `Database` facade and the open-time
+    /// applies, which hold none. On a read-only database no checkpoint ever
+    /// runs, so this mode is never exercised there.
+    SelfAdmitting,
+    /// The caller made the apply's single explicit maintenance admission
+    /// before it took the write access (the embedded store handle): the
+    /// migration working memory as the owner charge, plus the checkpoint
+    /// working-memory floor and the task-scoped I/O slot. The checkpoint
+    /// runs under it with `CheckpointAdmission::Admitted` and admits nothing
+    /// again; it re-estimates its working ceiling on the source captured
+    /// after the migrations and raises it without re-admitting.
+    Admitted(&'a mut hawdb_storage::background::ExplicitCheckpointAdmission),
+}
+
 /// A registry's pending suffix, verified before any write.
 struct SystemSchemaPlan<'a> {
     registry: &'a SchemaMigrationRegistry,
@@ -227,8 +313,14 @@ impl Database {
     }
 
     pub(super) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
-        let mut reports =
-            self.apply_system_schema_registries_inner(&[&engine_system_schema_registry()])?;
+        let mut reports = self
+            // The engine registry is SQL-only, so it never makes a
+            // post-schema checkpoint due: nothing is admitted here.
+            .apply_system_schema_registries_inner(
+                &[&engine_system_schema_registry()],
+                &mut PostSchemaCheckpoint::SelfAdmitting,
+            )?
+            .reports;
         Ok(reports
             .pop()
             .expect("one system schema report per registry"))
@@ -296,22 +388,61 @@ impl Database {
         &mut self,
         registries: &[SchemaMigrationRegistry],
     ) -> Result<Vec<SchemaMigrationReport>> {
+        // No permit, lock or transaction is held when the post-schema
+        // checkpoint admits itself (#2070).
+        let outcome = self.apply_schema_migration_registries_with_outcome(
+            registries,
+            &mut PostSchemaCheckpoint::SelfAdmitting,
+        )?;
+        // `Database` callers keep the historical contract: a failed
+        // post-schema checkpoint is returned as the error (the migrations
+        // are committed and the next apply retries the checkpoint).
+        if let Some(error) = outcome.checkpoint_error {
+            return Err(error);
+        }
+        Ok(outcome.reports)
+    }
+
+    /// [`Self::apply_schema_migration_registries`], also reporting whether the
+    /// post-schema checkpoint ran.
+    ///
+    /// `checkpoint` selects how that checkpoint is admitted (#2070):
+    /// [`PostSchemaCheckpoint::SelfAdmitting`] for a caller that holds no
+    /// permit, lock or transaction, or [`PostSchemaCheckpoint::Admitted`]
+    /// with the explicit maintenance admission the caller made for the whole
+    /// apply (as [`crate::EmbeddedStoreHandle::apply_schema_migration_registries_context`]
+    /// does), under which it runs without admitting again. At most one
+    /// checkpoint runs per call: the engine registry is SQL-only and never
+    /// makes one due. An enabled columnar shadow build admits its own
+    /// builder reservation after publication in both modes.
+    pub(crate) fn apply_schema_migration_registries_with_outcome(
+        &mut self,
+        registries: &[SchemaMigrationRegistry],
+        checkpoint: &mut PostSchemaCheckpoint<'_>,
+    ) -> Result<SchemaMigrationApplyOutcome> {
         let engine_registry = engine_system_schema_registry();
         validate_system_schema_registries(registries)?;
         // Application registries are recorded in the engine registry table,
         // so the engine schema must be current before they are planned.
-        let engine_report = self
-            .apply_system_schema_registries_inner(&[&engine_registry])?
-            .pop()
+        let engine_outcome =
+            self.apply_system_schema_registries_inner(&[&engine_registry], checkpoint)?;
+        let engine_report = engine_outcome
+            .reports
+            .into_iter()
+            .next()
             .expect("one system schema report per registry");
         let application = registries
             .iter()
             .filter(|registry| registry.owner() != ENGINE_SYSTEM_SCHEMA_OWNER)
             .collect::<Vec<_>>();
-        let mut application_reports = self
-            .apply_system_schema_registries_inner(&application)?
-            .into_iter();
-        Ok(registries
+        let application_outcome =
+            self.apply_system_schema_registries_inner(&application, checkpoint)?;
+        let checkpointed = engine_outcome.checkpointed || application_outcome.checkpointed;
+        let checkpoint_error = engine_outcome
+            .checkpoint_error
+            .or(application_outcome.checkpoint_error);
+        let mut application_reports = application_outcome.reports.into_iter();
+        let reports = registries
             .iter()
             .map(|registry| {
                 if registry.owner() == ENGINE_SYSTEM_SCHEMA_OWNER {
@@ -322,7 +453,12 @@ impl Database {
                         .expect("one system schema report per application registry")
                 }
             })
-            .collect())
+            .collect();
+        Ok(SchemaMigrationApplyOutcome {
+            reports,
+            checkpointed: checkpointed && checkpoint_error.is_none(),
+            checkpoint_error,
+        })
     }
 
     /// Reports the installed and expected versions of the engine's system
@@ -384,7 +520,8 @@ impl Database {
     fn apply_system_schema_registries_inner(
         &mut self,
         registries: &[&SchemaMigrationRegistry],
-    ) -> Result<Vec<SchemaMigrationReport>> {
+        checkpoint: &mut PostSchemaCheckpoint<'_>,
+    ) -> Result<SchemaMigrationApplyOutcome> {
         let commit_epoch_before = self.commit_epoch()?;
         let mut plans = Vec::with_capacity(registries.len());
         for registry in registries {
@@ -441,14 +578,33 @@ impl Database {
         // now, before the host's first write, so that write does not scan the
         // label. The check also runs when nothing is pending, so a checkpoint
         // that failed after an earlier commit is retried on the next apply.
-        if !self.config.read_only && self.registry_graph_indexes_await_checkpoint(registries)? {
-            // The migration is already recorded; a failure here propagates
-            // unchanged and the next apply retries the checkpoint.
-            self.checkpoint()?;
+        let checkpoint_due =
+            !self.config.read_only && self.registry_graph_indexes_await_checkpoint(registries)?;
+        let mut checkpoint_error = None;
+        if checkpoint_due {
+            // The migrations are already recorded. A failure here is reported
+            // beside them, not as a failed apply; the next apply retries it.
+            #[cfg(any(test, feature = "test-support", debug_assertions))]
+            let injected = fail_system_schema_checkpoint_hook();
+            #[cfg(not(any(test, feature = "test-support", debug_assertions)))]
+            let injected = Ok(());
+            // A refusal of an incremental charge beyond the admitted floor
+            // (an oversized record) is a typed `ResourceBudgetExceeded`, as
+            // for any explicit checkpoint, and is reported the same way.
+            let result = injected.and_then(|()| match checkpoint {
+                PostSchemaCheckpoint::SelfAdmitting => self.checkpoint(),
+                PostSchemaCheckpoint::Admitted(admission) => {
+                    self.checkpoint_with_admission(super::CheckpointAdmission::Admitted(admission))
+                }
+            });
+            if let Err(error) = result {
+                checkpoint_error = Some(error);
+            }
         }
+        let checkpointed = checkpoint_due && checkpoint_error.is_none();
 
         let commit_epoch_after = self.commit_epoch()?;
-        Ok(plans
+        let reports = plans
             .into_iter()
             .zip(applied_versions)
             .map(|(plan, applied_versions)| {
@@ -470,7 +626,12 @@ impl Database {
                     },
                 }
             })
-            .collect())
+            .collect();
+        Ok(SchemaMigrationApplyOutcome {
+            reports,
+            checkpointed,
+            checkpoint_error,
+        })
     }
 
     /// Whether an out-of-core handle holds a registry graph index that seeks
@@ -618,4 +779,46 @@ mod facade_tests {
             |value| value;
         let _: fn(SchemaMigrationReport) -> hawdb_relational::SchemaMigrationReport = |value| value;
     }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+thread_local! {
+    static FAIL_SYSTEM_SCHEMA_CHECKPOINT: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// While alive, the next `count` post-schema checkpoints on this thread fail
+/// before running, so tests can observe a checkpoint failure that follows
+/// committed migrations (#2046).
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+#[must_use]
+pub struct FailSystemSchemaCheckpoint(());
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+impl FailSystemSchemaCheckpoint {
+    pub fn arm(count: u32) -> Self {
+        FAIL_SYSTEM_SCHEMA_CHECKPOINT.with(|left| left.set(count));
+        Self(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+impl Drop for FailSystemSchemaCheckpoint {
+    fn drop(&mut self) {
+        FAIL_SYSTEM_SCHEMA_CHECKPOINT.with(|left| left.set(0));
+    }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+fn fail_system_schema_checkpoint_hook() -> Result<()> {
+    FAIL_SYSTEM_SCHEMA_CHECKPOINT.with(|left| {
+        if left.get() == 0 {
+            return Ok(());
+        }
+        left.set(left.get() - 1);
+        Err(HawDBError::Execution(
+            "injected post-schema checkpoint failure".to_string(),
+        ))
+    })
 }

@@ -17,9 +17,12 @@ use std::sync::{Arc, Once};
 
 const NATIVE_BYTES: usize = 4 * 1024;
 const MAGIC: [u8; 4] = 0xfd2fb528u32.to_le_bytes();
-const HEADER: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x05];
+const HEADER: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x01];
+// Last raw block with the one-byte payload B.
+const TEST_BLOCK: [u8; 4] = [9, 0, 0, 0x42];
 const MODE_ZERO: u8 = 0;
 const MODE_AFTER_MAGIC: u8 = 1;
+const MODE_AFTER_HEADER: u8 = 2;
 
 static NEXT_MODE: AtomicU8 = AtomicU8::new(MODE_ZERO);
 
@@ -27,26 +30,33 @@ static NEXT_MODE: AtomicU8 = AtomicU8::new(MODE_ZERO);
 enum Mode {
     PrematureZero,
     PrematureAfterMagic,
+    PrematureAfterHeader,
     Normal,
 }
 
 struct HostDecoder {
     mode: Mode,
+    header_seen: bool,
 }
 
 impl HostDecoder {
     fn new() -> Self {
         let mode = match NEXT_MODE.load(Ordering::Relaxed) {
             MODE_AFTER_MAGIC => Mode::PrematureAfterMagic,
+            MODE_AFTER_HEADER => Mode::PrematureAfterHeader,
             _ => Mode::PrematureZero,
         };
-        Self { mode }
+        Self {
+            mode,
+            header_seen: false,
+        }
     }
 }
 
 impl CompressionDecoder for HostDecoder {
     fn reset(&mut self) -> io::Result<()> {
         self.mode = Mode::Normal;
+        self.header_seen = false;
         Ok(())
     }
 
@@ -55,10 +65,6 @@ impl CompressionDecoder for HostDecoder {
     }
 
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<CodecProgress> {
-        assert!(
-            input.starts_with(&MAGIC),
-            "the wrapper passed an incomplete frame header"
-        );
         match self.mode {
             Mode::PrematureZero => Ok(CodecProgress {
                 consumed: 0,
@@ -70,7 +76,22 @@ impl CompressionDecoder for HostDecoder {
                 produced: 0,
                 remaining: 0,
             }),
+            Mode::PrematureAfterHeader => Ok(CodecProgress {
+                consumed: input.len(),
+                produced: 0,
+                remaining: 0,
+            }),
             Mode::Normal => {
+                if !self.header_seen {
+                    assert!(input.starts_with(&MAGIC));
+                    self.header_seen = true;
+                    return Ok(CodecProgress {
+                        consumed: input.len(),
+                        produced: 0,
+                        remaining: TEST_BLOCK.len(),
+                    });
+                }
+                assert_eq!(input, TEST_BLOCK);
                 output[0] = 0x42;
                 Ok(CodecProgress {
                     consumed: input.len(),
@@ -162,10 +183,11 @@ fn decoder_rejects_premature_completion_at_each_header_boundary() {
         context.step(&HEADER, &mut output).unwrap(),
         CodecProgress {
             consumed: 6,
-            produced: 1,
-            remaining: 0,
+            produced: 0,
+            remaining: 4,
         }
     );
+    assert_eq!(context.step(&TEST_BLOCK, &mut output).unwrap().remaining, 0);
     assert_eq!(&output[..1], &[0x42]);
 
     NEXT_MODE.store(MODE_AFTER_MAGIC, Ordering::Relaxed);
@@ -178,8 +200,21 @@ fn decoder_rejects_premature_completion_at_each_header_boundary() {
         context.step(&HEADER, &mut output).unwrap(),
         CodecProgress {
             consumed: 6,
-            produced: 1,
-            remaining: 0,
+            produced: 0,
+            remaining: 4,
         }
     );
+    assert_eq!(context.step(&TEST_BLOCK, &mut output).unwrap().remaining, 0);
+
+    NEXT_MODE.store(MODE_AFTER_HEADER, Ordering::Relaxed);
+    let mut context = DecompressionContext::new().unwrap();
+    let error = context.step(&HEADER, &mut output).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "compression decoder completed before the minimum frame length"
+    );
+    context.reset().unwrap();
+    assert_eq!(context.step(&HEADER, &mut output).unwrap().remaining, 4);
+    assert_eq!(context.step(&TEST_BLOCK, &mut output).unwrap().remaining, 0);
 }

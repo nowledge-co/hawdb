@@ -46,6 +46,7 @@ fn assert_deferred(db: &mut Database, error: &HawDBError) {
                 available: 0,
                 retryable: true,
                 waited: None,
+                ..
             })
         ),
         "{error}"

@@ -123,6 +123,9 @@ fn resume(
         unit.finish();
     }
     let progress = output.pending_push.as_mut().expect("validated record");
+    let charge = crate::background::CheckpointChargeScope::enter(
+        crate::background::CheckpointChargeSource::WriterRecords,
+    );
     if progress.phase == 0 {
         if let Some(capacity) = &mut progress.capacity {
             if !capacity.located {
@@ -182,6 +185,7 @@ fn resume(
         progress.offset = 0;
         progress.phase += 1;
     }
+    charge.switch(crate::background::CheckpointChargeSource::WriterKeys);
     if progress.phase == 4 {
         context
             .resume_push(&mut segment.source_endpoint_keys, &mut progress.source)

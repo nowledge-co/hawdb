@@ -154,6 +154,7 @@ fn charge(reader: &SearchOutOfCoreReader, used: &mut u64, bytes: u64) -> Result<
             budget: limit,
             budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
             message: "selected hit sidecars exceed hydration byte budget".into(),
+            retryable: false,
         }
         .into());
     }

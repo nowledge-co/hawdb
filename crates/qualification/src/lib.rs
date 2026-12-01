@@ -58,6 +58,45 @@ use std::time::{Duration, Instant};
 use tokio::sync::Barrier;
 
 pub const MIXED_SOAK_PROTOCOL: &str = "hawdb-mixed-runtime-soak-v1";
+/// Runtime governor memory beside two
+/// [`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] floors for the soak's
+/// foreground and background reservations.
+/// A checkpoint admits the floor up front, so a soak budget below it refuses
+/// every automatic checkpoint (#2081). The margin covers the soak's own
+/// foreground and background work beside the checkpoints: CI observed up to
+/// about 14.3 MB of it held while an explicit checkpoint waited (#2070), so
+/// 8 MiB starved the explicit checkpoint on smaller runners.
+pub const MIXED_SOAK_GOVERNOR_MARGIN_BYTES: u64 = 24 * 1024 * 1024;
+/// The soak's runtime governor budget: two checkpoint working-memory floors
+/// plus [`MIXED_SOAK_GOVERNOR_MARGIN_BYTES`]. The automatic owner admits a
+/// floor for each round and an explicit checkpoint admits its own (#2070), so
+/// both can hold a floor at once; with a single floor the explicit
+/// checkpoint is refused retryably for as long as an automatic round runs.
+const MIXED_SOAK_RUNTIME_MEMORY_BYTES: u64 =
+    2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + MIXED_SOAK_GOVERNOR_MARGIN_BYTES;
+/// The age after which the automatic owner checkpoints the soak's write debt.
+const SOAK_AUTOMATIC_CHECKPOINT_MAX_AGE: Duration = Duration::from_millis(500);
+/// Retries of one refused explicit checkpoint before the soak fails (#2070).
+/// Explicit checkpoints are admission-controlled; a host such as Mem sets its
+/// own policy from the recorded retry counts.
+pub const MIXED_SOAK_CHECKPOINT_MAX_RETRIES: u32 = 5;
+/// Backoff before retry `n` (1-based) is `n` times this.
+const MIXED_SOAK_CHECKPOINT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The host retry policy for an explicit checkpoint (#2070), decided on the
+/// error's type and its typed `retryable` decision, never on its text: a
+/// retryable admission refusal, or a retryable refused checkpoint
+/// working-memory charge. A refusal that can never fit (the checkpoint
+/// working-memory floor above the governor's capacity) is not retryable.
+pub fn explicit_checkpoint_refusal_is_retryable(error: &hawdb::HawDBError) -> bool {
+    match error {
+        hawdb::HawDBError::RuntimeAdmissionRefused(refusal) => refusal.retryable,
+        hawdb::HawDBError::ResourceBudgetExceeded(budget) => {
+            budget.memory_class == Some("checkpoint_working_memory") && budget.retryable
+        }
+        _ => false,
+    }
+}
 pub const MIXED_SOAK_WORKLOAD: &str =
     "foreground-point-read+background-distinct-cartesian+background-checkpoint-v2";
 
@@ -87,13 +126,14 @@ impl MixedSoakConfig {
             database_path: database_path.into(),
             source_revision: source_revision.into(),
             dataset_id: "scheduled-synthetic-v1".to_string(),
-            node_count: 4_096,
+            // The raw dataset stays four times the runtime memory budget.
+            node_count: (4 * MIXED_SOAK_RUNTIME_MEMORY_BYTES / 4_096) as usize,
             payload_bytes: 4_096,
             foreground_workers: 4,
             foreground_rounds_per_worker: 8,
             background_rounds: 2,
             segment_cache_bytes: 1024 * 1024,
-            runtime_memory_budget_bytes: 4 * 1024 * 1024,
+            runtime_memory_budget_bytes: MIXED_SOAK_RUNTIME_MEMORY_BYTES,
             result_budget_bytes: 512 * 1024,
             blocking_operator_bytes: 64 * 1024,
             task_timeout: Duration::from_secs(300),
@@ -286,7 +326,16 @@ pub struct MixedSoakStorageReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct MixedSoakCheckpointReport {
     pub completed: bool,
+    /// Automatic checkpoints the owner completed while the fixture loaded,
+    /// under the soak's runtime governor (#2081).
+    pub automatic_completed: u64,
     pub latency_micros: u64,
+    /// Explicit checkpoints the soak ran (fixture preparation and workload).
+    pub explicit_checkpoints: u32,
+    /// Retries of refused explicit checkpoints, in total and for the one that
+    /// needed the most (#2070). Exhausting them fails the soak.
+    pub budget_retries_total: u32,
+    pub budget_retries_max: u32,
     pub graph_commit_epoch_before: u64,
     pub graph_commit_epoch_after: u64,
     pub canonical_generation_advanced: bool,
@@ -321,7 +370,13 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     config.validate()?;
     let configuration = configuration_report(config);
     let configuration_digest = stable_digest(&serde_json::to_vec(&configuration).map_err(error)?);
-    let (prepared_storage, prepared_epoch, dataset_fingerprint) = prepare_fixture(config)?;
+    let (
+        prepared_storage,
+        prepared_epoch,
+        dataset_fingerprint,
+        automatic_completed,
+        fixture_retries,
+    ) = prepare_fixture(config)?;
     let options = embedded_options(config);
     let database = HawDBTokioEmbedded::open_owned(options).map_err(error)?;
     let start_process = ProcessMemorySnapshot::capture().map_err(error)?;
@@ -352,9 +407,15 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     let background = aggregate_execution(&outcomes.background_durations, &outcomes.background);
     let runtime = runtime_report(runtime_before, runtime_after);
     let storage = storage_report(config, &storage_before, &storage_after, &prepared_storage);
+    let mut checkpoint_retries = fixture_retries;
+    checkpoint_retries.merge(outcomes.checkpoint_retries);
     let checkpoint = MixedSoakCheckpointReport {
         completed: outcomes.checkpoint_completed,
+        automatic_completed,
         latency_micros: outcomes.checkpoint_latency_micros,
+        explicit_checkpoints: checkpoint_retries.checkpoints,
+        budget_retries_total: checkpoint_retries.total,
+        budget_retries_max: checkpoint_retries.max,
         graph_commit_epoch_before: prepared_epoch,
         graph_commit_epoch_after: final_epoch,
         canonical_generation_advanced: storage_after.canonical_generation
@@ -387,6 +448,9 @@ pub fn run_mixed_soak(config: &MixedSoakConfig) -> Result<MixedSoakReport, Mixed
     }
     if !checkpoint.completed {
         blocker_codes.push("checkpoint_not_completed".to_string());
+    }
+    if checkpoint.automatic_completed == 0 {
+        blocker_codes.push("automatic_checkpoint_not_completed".to_string());
     }
     if !checkpoint.canonical_generation_advanced {
         blocker_codes.push("checkpoint_generation_not_advanced".to_string());
@@ -449,6 +513,7 @@ struct WorkloadOutcomes {
     background_durations: Vec<u64>,
     checkpoint_completed: bool,
     checkpoint_latency_micros: u64,
+    checkpoint_retries: CheckpointRetries,
     errors: Vec<String>,
 }
 
@@ -587,16 +652,48 @@ async fn run_concurrent_workload(
             .await
             .map_err(error)?;
         let started = Instant::now();
-        checkpoint_database
-            .query_with_request(
-                "CHECKPOINT",
-                BTreeMap::new(),
-                RuntimeWorkRequest::background_maintenance(1024 * 1024),
-                RuntimeTaskContext::with_timeout(checkpoint_config.task_timeout),
-            )
-            .await
-            .map_err(error)?;
-        Ok::<_, MixedSoakError>(elapsed_micros(started))
+        let mut retries = 0;
+        loop {
+            let before = checkpoint_database
+                .with_embedded(|embedded| checkpoint_state(embedded.database()))?;
+            // A CHECKPOINT inside an admitted query runs under the query's
+            // permit and charges its memory reservation, with no floor of
+            // its own (#2070): reserve the checkpoint working-memory floor,
+            // waiting for it within the task timeout.
+            let result = checkpoint_database
+                .query_with_request(
+                    "CHECKPOINT",
+                    BTreeMap::new(),
+                    RuntimeWorkRequest::background_maintenance(
+                        hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+                    ),
+                    RuntimeTaskContext::with_timeout(checkpoint_config.task_timeout)
+                        .with_admission_wait(checkpoint_config.task_timeout),
+                )
+                .await;
+            let Err(failure) = result else {
+                break;
+            };
+            // Retry on the error type only (#2070), never on its text.
+            match failure.database_error() {
+                Some(refusal) if explicit_checkpoint_refusal_is_retryable(&refusal) => {
+                    checkpoint_database.with_embedded(|embedded| {
+                        verify_clean_after_refusal(
+                            embedded.database(),
+                            before,
+                            &checkpoint_config.database_path,
+                        )
+                    })?;
+                    retries += 1;
+                    let backoff = checkpoint_retry_backoff(retries, &refusal, || {
+                        checkpoint_database.with_embedded(governor_memory_holders)
+                    })?;
+                    tokio::time::sleep(backoff).await;
+                }
+                _ => return Err(error(failure)),
+            }
+        }
+        Ok::<_, MixedSoakError>((elapsed_micros(started), retries))
     });
 
     let mut outcomes = WorkloadOutcomes::default();
@@ -621,9 +718,10 @@ async fn run_concurrent_workload(
         Err(error) => outcomes.errors.push(format!("background join: {error}")),
     }
     match checkpoint_handle.await {
-        Ok(Ok(duration)) => {
+        Ok(Ok((duration, retries))) => {
             outcomes.checkpoint_completed = true;
             outcomes.checkpoint_latency_micros = duration;
+            outcomes.checkpoint_retries.record(retries);
         }
         Ok(Err(error)) => outcomes.errors.push(format!("checkpoint: {error}")),
         Err(error) => outcomes.errors.push(format!("checkpoint join: {error}")),
@@ -654,7 +752,7 @@ async fn stream_query(
 
 fn prepare_fixture(
     config: &MixedSoakConfig,
-) -> Result<(StorageResidencyReport, u64, String), MixedSoakError> {
+) -> Result<(StorageResidencyReport, u64, String, u64, CheckpointRetries), MixedSoakError> {
     let mut embedded = HawDBEmbedded::open_with_options(embedded_options(config)).map_err(error)?;
     let mut fingerprint = StableHasher::new();
     fingerprint.update(config.dataset_id.as_bytes());
@@ -675,13 +773,45 @@ fn prepare_fixture(
         fingerprint.update(&stable_id.to_le_bytes());
         fingerprint.update(payload.as_bytes());
     }
-    embedded.database_mut().checkpoint().map_err(error)?;
+    // The automatic owner checkpoints the loaded data under the soak's
+    // governor before the explicit checkpoint below (#2081).
+    let automatic_completed = wait_for_automatic_checkpoint(&embedded, config.task_timeout)?;
+    let mut retries = CheckpointRetries::default();
+    retries.record(fixture_checkpoint_with_retries(
+        &mut embedded,
+        &config.database_path,
+    )?);
     let report = embedded
         .database()
         .storage_residency_report()
         .map_err(error)?;
     let epoch = embedded.database().commit_epoch().map_err(error)?;
-    Ok((report, epoch, fingerprint.finish()))
+    Ok((
+        report,
+        epoch,
+        fingerprint.finish(),
+        automatic_completed,
+        retries,
+    ))
+}
+
+/// Completed automatic checkpoints, waiting up to `timeout` for the first.
+fn wait_for_automatic_checkpoint(
+    embedded: &HawDBEmbedded,
+    timeout: Duration,
+) -> Result<u64, MixedSoakError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let completed = embedded
+            .database()
+            .automatic_checkpoint_report()
+            .map_err(error)?
+            .map_or(0, |report| report.completed_checkpoints);
+        if completed > 0 || Instant::now() >= deadline {
+            return Ok(completed);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
@@ -724,6 +854,8 @@ fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
         max_out_of_core_delta_bytes: Some(raw_bytes.saturating_mul(2)),
         max_wal_replay_entries: Some(config.node_count.saturating_add(1024)),
         max_wal_replay_bytes: Some(raw_bytes.saturating_mul(4)),
+        // The fixture's write debt is checkpointed by the automatic owner.
+        automatic_checkpoint_max_age: SOAK_AUTOMATIC_CHECKPOINT_MAX_AGE,
         ..DatabaseConfig::default()
     };
     let concurrency = config.foreground_workers.saturating_add(2).max(1);
@@ -934,6 +1066,237 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct CheckpointRetries {
+    checkpoints: u32,
+    total: u32,
+    max: u32,
+}
+
+impl CheckpointRetries {
+    fn record(&mut self, retries: u32) {
+        self.checkpoints += 1;
+        self.total += retries;
+        self.max = self.max.max(retries);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.checkpoints += other.checkpoints;
+        self.total += other.total;
+        self.max = self.max.max(other.max);
+    }
+}
+
+/// What a refused explicit checkpoint must leave behind: the same published
+/// checkpoint, no lost commits (still pending for the next checkpoint), an
+/// unpoisoned handle and no half-written checkpoint candidate (#2070).
+///
+/// The automatic checkpoint owner keeps running beside the soak, so it may
+/// publish checkpoints (or be preparing one) between the refusal and this
+/// check. The published checkpoint epoch counts publications, so it must
+/// advance by exactly the number of checkpoints the owner completed in that
+/// window: any extra publication came from the refused explicit checkpoint.
+/// While the owner is preparing, the check waits (bounded) until it stops,
+/// then checks the epoch rule and the staged candidates: none may remain,
+/// except the one candidate a prepared owner keeps staged while it waits for
+/// the frontend to adopt it (a refused explicit checkpoint and that owner
+/// candidate would claim the same generation, so they cannot both exist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckpointState {
+    commit_epoch: u64,
+    checkpoint_epoch: Option<u64>,
+    automatic_completed: u64,
+    automatic_preparing: bool,
+    automatic_handoff: bool,
+}
+
+fn checkpoint_state(database: &hawdb::Database) -> Result<CheckpointState, MixedSoakError> {
+    let automatic = database.automatic_checkpoint_report().map_err(error)?;
+    Ok(CheckpointState {
+        commit_epoch: database.commit_epoch().map_err(error)?,
+        checkpoint_epoch: database
+            .storage_reclamation_watermark()
+            .map_err(error)?
+            .checkpoint_epoch,
+        automatic_completed: automatic
+            .as_ref()
+            .map_or(0, |report| report.completed_checkpoints),
+        automatic_preparing: automatic.as_ref().is_some_and(|report| report.preparing),
+        automatic_handoff: automatic
+            .as_ref()
+            .is_some_and(|report| report.waiting_for_handoff),
+    })
+}
+
+fn verify_clean_after_refusal(
+    database: &hawdb::Database,
+    before: CheckpointState,
+    root: &std::path::Path,
+) -> Result<(), MixedSoakError> {
+    let mut after = checkpoint_state(database)?;
+    // The owner's own candidate is staged while it prepares: wait for it to
+    // finish (bounded), then check for a leftover candidate.
+    let deadline = Instant::now() + MIXED_SOAK_OWNER_SETTLE_TIMEOUT;
+    while after.automatic_preparing {
+        if Instant::now() >= deadline {
+            return Err(MixedSoakError::new(format!(
+                "the automatic checkpoint owner was still preparing {:?} after a refused \
+                 explicit checkpoint; cannot check for a leftover candidate",
+                MIXED_SOAK_OWNER_SETTLE_TIMEOUT
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        after = checkpoint_state(database)?;
+    }
+    refused_checkpoint_published_nothing(before, after)?;
+    if after.commit_epoch < before.commit_epoch {
+        return Err(MixedSoakError::new(format!(
+            "a refused checkpoint lost committed work: {before:?} -> {after:?}"
+        )));
+    }
+    if database.storage_handle_poisoned().map_err(error)? {
+        return Err(MixedSoakError::new(
+            "a refused checkpoint poisoned the handle",
+        ));
+    }
+    let staged = checkpoint_candidate_artifacts(root)?;
+    let owner_staged = usize::from(after.automatic_handoff);
+    if staged.len() > owner_staged {
+        return Err(MixedSoakError::new(format!(
+            "a refused checkpoint left a candidate artifact: {staged:?} \
+             (the automatic owner accounts for {owner_staged})"
+        )));
+    }
+    Ok(())
+}
+
+/// The published checkpoint epoch counts publications: across a refused
+/// explicit checkpoint it must advance by exactly the number of checkpoints
+/// the automatic owner completed meanwhile.
+fn refused_checkpoint_published_nothing(
+    before: CheckpointState,
+    after: CheckpointState,
+) -> Result<(), MixedSoakError> {
+    let published = after
+        .checkpoint_epoch
+        .unwrap_or(0)
+        .checked_sub(before.checkpoint_epoch.unwrap_or(0));
+    let automatic = after
+        .automatic_completed
+        .saturating_sub(before.automatic_completed);
+    if published != Some(automatic) {
+        return Err(MixedSoakError::new(format!(
+            "a refused checkpoint changed the published checkpoint: {before:?} -> {after:?} \
+             ({automatic} automatic checkpoints completed meanwhile)"
+        )));
+    }
+    Ok(())
+}
+
+/// How long a refusal check waits for the automatic owner to stop preparing
+/// before it checks for a leftover checkpoint candidate.
+const MIXED_SOAK_OWNER_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Every checkpoint staging directory (`.checkpoint.<generation>.prepare`)
+/// under `root`.
+fn checkpoint_candidate_artifacts(root: &std::path::Path) -> Result<Vec<PathBuf>, MixedSoakError> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(error(source)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(error)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".checkpoint.") && name.ends_with(".prepare") {
+                found.push(entry.path());
+            } else if entry.file_type().map_err(error)?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The backoff before retry `retries` of a refused explicit checkpoint, or
+/// the soak failure once the bounded retries are exhausted. The failure
+/// carries who held the governor's memory at that moment (`holders`), so a
+/// budget shortfall can be diagnosed from the log alone (#2070).
+fn checkpoint_retry_backoff(
+    retries: u32,
+    refusal: &hawdb::HawDBError,
+    holders: impl FnOnce() -> String,
+) -> Result<Duration, MixedSoakError> {
+    if retries > MIXED_SOAK_CHECKPOINT_MAX_RETRIES {
+        return Err(MixedSoakError::new(format!(
+            "explicit checkpoint still refused after {MIXED_SOAK_CHECKPOINT_MAX_RETRIES} retries: \
+             {refusal}; memory holders at exhaustion: {}",
+            holders()
+        )));
+    }
+    Ok(MIXED_SOAK_CHECKPOINT_RETRY_BACKOFF * retries)
+}
+
+/// Who holds the governor's memory: its admitted bytes against the budget
+/// and capacity, the active tasks by kind, queued waiters, and what the
+/// automatic checkpoint owner is doing (a running round holds a floor).
+fn governor_memory_holders(embedded: &HawDBEmbedded) -> String {
+    let governor = embedded.runtime_governor().snapshot();
+    let automatic = embedded.database().automatic_checkpoint_report();
+    let stall = embedded.database().automatic_checkpoint_stall();
+    format!(
+        "admitted_memory_bytes={} memory_budget_bytes={} memory_capacity_bytes={} \
+         active_foreground_tasks={} active_background_tasks={} active_blocking_tasks={} \
+         active_cpu_slots={} queued_admission_waiters={} overcommitted={} \
+         automatic_report={:?} automatic_stall={:?}",
+        governor.admitted_memory_bytes,
+        governor.limits.memory_budget_bytes,
+        governor.limits.memory_capacity_bytes,
+        governor.active_foreground_tasks,
+        governor.active_background_tasks,
+        governor.active_blocking_tasks,
+        governor.active_cpu_slots,
+        governor.queued_admission_waiters,
+        governor.overcommitted,
+        automatic.ok().flatten().map(|report| (
+            report.preparing,
+            report.waiting_for_handoff,
+            report.completed_checkpoints,
+            report.deferred_attempts,
+            report.preparation_admission_denial,
+        )),
+        stall.ok().flatten(),
+    )
+}
+
+/// Runs the fixture's explicit checkpoint under the bounded host retry
+/// policy; before each retry the store is verified clean.
+fn fixture_checkpoint_with_retries(
+    embedded: &mut HawDBEmbedded,
+    root: &std::path::Path,
+) -> Result<u32, MixedSoakError> {
+    let mut retries = 0;
+    loop {
+        let before = checkpoint_state(embedded.database())?;
+        match embedded.database_mut().checkpoint() {
+            Ok(()) => return Ok(retries),
+            Err(refusal) if explicit_checkpoint_refusal_is_retryable(&refusal) => {
+                verify_clean_after_refusal(embedded.database(), before, root)?;
+                retries += 1;
+                std::thread::sleep(checkpoint_retry_backoff(retries, &refusal, || {
+                    governor_memory_holders(embedded)
+                })?);
+            }
+            Err(other) => return Err(error(other)),
+        }
+    }
+}
+
 fn error(error: impl Display) -> MixedSoakError {
     MixedSoakError::new(error.to_string())
 }
@@ -971,6 +1334,29 @@ mod tests {
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn refused_checkpoint_publication_rule_allows_only_automatic_publications() {
+        let state = |checkpoint_epoch, automatic_completed| CheckpointState {
+            commit_epoch: 10,
+            checkpoint_epoch: Some(checkpoint_epoch),
+            automatic_completed,
+            automatic_preparing: false,
+            automatic_handoff: false,
+        };
+        // Nothing published, or exactly the owner's publications: clean.
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 7)).is_ok());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(4, 8)).is_ok());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(5, 9)).is_ok());
+        // One publication more than the owner completed: the refused
+        // explicit checkpoint published.
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(4, 7)).is_err());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(5, 8)).is_err());
+        // The owner completed one but nothing was published, or the epoch
+        // went backwards.
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 8)).is_err());
+        assert!(refused_checkpoint_published_nothing(state(3, 7), state(2, 7)).is_err());
+    }
+
+    #[test]
     fn latency_percentiles_use_nearest_rank() {
         let latency = latency_percentiles(&[50, 10, 40, 20, 30]);
 
@@ -999,24 +1385,28 @@ mod tests {
             std::env::temp_dir().join(format!("hawdb-qualification-{}-{id}", std::process::id()));
         let mut config = MixedSoakConfig::scheduled(root.join("database"), "test-revision");
         config.dataset_id = "test-dataset".to_string();
-        config.node_count = 768;
-        config.payload_bytes = 8 * 1024;
+        // Larger payloads keep the node count, and with it the background
+        // DISTINCT result, within the 64 KiB result budget.
+        config.payload_bytes = 32 * 1024;
         config.foreground_workers = 2;
         config.foreground_rounds_per_worker = 2;
         config.background_rounds = 1;
         config.segment_cache_bytes = 64 * 1024;
-        // Retained preparation, the execution/rebuild reservation and bounded
-        // stream buffers coexist. Keep the raw dataset twice the governor budget
-        // while preserving the small operator and segment-cache limits.
-        config.runtime_memory_budget_bytes = 3 * 1024 * 1024;
+        // A checkpoint admits its fixed working memory up front (#2081). The
+        // automatic owner and an explicit checkpoint can each hold that floor
+        // at once (#2070), so the budget is two floors; the margin covers the
+        // soak's foreground and background reservations beside them. Keep
+        // the raw dataset twice the governor budget while preserving the
+        // small operator and segment-cache limits.
+        config.runtime_memory_budget_bytes = MIXED_SOAK_RUNTIME_MEMORY_BYTES;
+        config.node_count = usize::try_from(2 * config.runtime_memory_budget_bytes)
+            .unwrap()
+            .div_ceil(config.payload_bytes);
         config.result_budget_bytes = 64 * 1024;
         config.blocking_operator_bytes = 32 * 1024;
         // Avoid treating shared-runner scheduling delays as workload failures.
         config.task_timeout = Duration::from_secs(120);
-        assert_eq!(
-            raw_dataset_bytes(&config),
-            2 * config.runtime_memory_budget_bytes
-        );
+        assert!(raw_dataset_bytes(&config) >= 2 * config.runtime_memory_budget_bytes);
 
         let report = run_mixed_soak(&config).unwrap();
 
@@ -1044,7 +1434,19 @@ mod tests {
             "checkpoint errors: {:?}",
             report.errors
         );
+        assert!(
+            report.checkpoint.automatic_completed >= 1,
+            "automatic checkpoint: {:?} {:?}",
+            report.blocker_codes,
+            report.errors
+        );
         assert!(report.checkpoint.canonical_generation_advanced);
+        // #2070: the fixture and workload checkpoints are explicit and
+        // admission-controlled; refusals are retried on their type within the
+        // bound, and the store stays clean between retries.
+        assert_eq!(report.checkpoint.explicit_checkpoints, 2);
+        assert!(report.checkpoint.budget_retries_max <= MIXED_SOAK_CHECKPOINT_MAX_RETRIES);
+        assert!(report.checkpoint.budget_retries_total >= report.checkpoint.budget_retries_max);
         assert!(
             report.errors.is_empty(),
             "workload errors: {:?}",

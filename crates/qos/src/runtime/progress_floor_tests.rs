@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::{RuntimeMemorySnapshot, RuntimeResourceBudget};
+use hawdb_core::RuntimeMemoryError;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -240,4 +241,215 @@ fn progress_floor_needs_sensed_available_memory() {
         &mutex_lock(&sensed.inner.state),
         TYPED_READ
     ));
+}
+
+/// Explicit (caller-requested) maintenance: a Foreground owner with a memory
+/// controller, admitted at once, whose charges may take the incremental floor.
+fn foreground_incremental_owner(governor: &RuntimeGovernor) -> RuntimeMaintenanceWork {
+    governor
+        .admit_incremental_maintenance_waiting(
+            RuntimeWorkPriority::Foreground,
+            64 * 1024,
+            2 * GIB,
+            1,
+            false,
+            RuntimeTaskContext::default(),
+            RuntimeAdmissionWait::Refuse,
+        )
+        .unwrap()
+}
+
+fn charge(work: &RuntimeMaintenanceWork, bytes: u64) -> Result<(), RuntimeMemoryError> {
+    work.task_context()
+        .expect("owner is running")
+        .reserve_working_memory(bytes)
+        .map(|permit| std::mem::forget(permit.expect("governed owner returns a lease")))
+}
+
+fn assert_retryable_memory_denial(error: RuntimeMemoryError) {
+    assert!(
+        matches!(
+            error,
+            RuntimeMemoryError::AdmissionDenied {
+                retryable: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn sole_foreground_incremental_owner_may_exceed_the_dynamic_budget() {
+    // 1 GiB free: a 256 MiB dynamic budget, 2 GiB capacity.
+    let governor = governor(GIB);
+    let work = foreground_incremental_owner(&governor);
+    assert_eq!(governor.snapshot().active_foreground_tasks, 1);
+    let lease = work
+        .task_context()
+        .unwrap()
+        .reserve_working_memory(512 * MIB)
+        .unwrap()
+        .unwrap();
+    assert!(governor.snapshot().admitted_memory_bytes > 512 * MIB);
+    // The floor stops at the sensed available memory, counting everything
+    // this governor already admitted.
+    assert_retryable_memory_denial(charge(&work, 512 * MIB).unwrap_err());
+    drop(lease);
+    drop(work);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn incremental_floor_never_exceeds_capacity() {
+    // 8 GiB free: a 2 GiB dynamic budget equal to capacity, so a charge
+    // above capacity is non-retryable whatever the floor.
+    let governor = governor(8 * GIB);
+    let work = foreground_incremental_owner(&governor);
+    let error = charge(&work, 2 * GIB).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RuntimeMemoryError::AdmissionDenied {
+                retryable: false,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn incremental_floor_requires_the_owner_to_be_the_only_active_task() {
+    let governor = governor(GIB);
+    let work = foreground_incremental_owner(&governor);
+    let other = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(0, 0).with_blocking(false))
+        .unwrap();
+    assert_retryable_memory_denial(charge(&work, 512 * MIB).unwrap_err());
+    drop(other);
+    let background = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(0))
+        .unwrap();
+    assert_retryable_memory_denial(charge(&work, 512 * MIB).unwrap_err());
+    drop(background);
+    // Within the dynamic budget a shared governor still admits the charge.
+    let other = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(0, 0).with_blocking(false))
+        .unwrap();
+    drop(
+        work.task_context()
+            .unwrap()
+            .reserve_working_memory(128 * MIB)
+            .unwrap(),
+    );
+    drop(other);
+}
+
+#[test]
+fn incremental_floor_does_not_apply_to_background_owners() {
+    let governor = governor(GIB);
+    let work = governor
+        .try_admit_incremental_maintenance(64 * 1024, 2 * GIB, 1, RuntimeTaskContext::default())
+        .unwrap();
+    assert_eq!(governor.snapshot().active_background_tasks, 1);
+    assert_retryable_memory_denial(charge(&work, 512 * MIB).unwrap_err());
+    // A Background owner within the dynamic budget is admitted as before.
+    drop(
+        work.task_context()
+            .unwrap()
+            .reserve_working_memory(128 * MIB)
+            .unwrap(),
+    );
+}
+
+#[test]
+fn explicit_maintenance_refuses_at_once_or_waits_for_its_deadline() {
+    let governor = governor(GIB);
+    let held = governor.try_admit(TYPED_READ).unwrap();
+    let admit = |wait| {
+        governor.admit_incremental_maintenance_waiting(
+            RuntimeWorkPriority::Foreground,
+            64 * 1024,
+            GIB,
+            1,
+            false,
+            RuntimeTaskContext::default(),
+            wait,
+        )
+    };
+    match admit(RuntimeAdmissionWait::Refuse).unwrap_err() {
+        RuntimeAdmissionWaitError::Refused { error, waited } => {
+            assert_retryable_memory_saturated(error);
+            assert_eq!(waited, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    let started = Instant::now();
+    match admit(RuntimeAdmissionWait::Until(
+        started + Duration::from_millis(50),
+    ))
+    .unwrap_err()
+    {
+        RuntimeAdmissionWaitError::Refused { error, waited } => {
+            assert_retryable_memory_saturated(error);
+            assert!(waited.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    let error = hawdb_core::HawDBError::from(RuntimeAdmissionWaitError::Refused {
+        error: admission_error_value(RuntimeAdmissionCode::MemorySaturated, 2, 1, true),
+        waited: Some(Duration::from_millis(7)),
+    });
+    assert!(
+        matches!(
+            &error,
+            hawdb_core::HawDBError::RuntimeAdmissionRefused(refusal)
+                if refusal.waited == Some(Duration::from_millis(7))
+        ),
+        "{error:?}"
+    );
+    drop(held);
+    let work = admit(RuntimeAdmissionWait::Refuse).unwrap();
+    assert_eq!(governor.snapshot().active_foreground_tasks, 1);
+    assert!(work.memory_report().incremental);
+}
+
+#[test]
+fn raising_the_working_ceiling_rebinds_without_a_new_admission() {
+    let governor = governor(8 * GIB);
+    let mut work = governor
+        .admit_incremental_maintenance_waiting(
+            RuntimeWorkPriority::Foreground,
+            64 * 1024,
+            MIB,
+            1,
+            false,
+            RuntimeTaskContext::default(),
+            RuntimeAdmissionWait::Refuse,
+        )
+        .unwrap();
+    let admissions = governor.snapshot().admissions;
+    // The 1 MiB self-cap refuses a 4 MiB charge as exceeding the reservation.
+    assert!(matches!(
+        charge(&work, 4 * MIB).unwrap_err(),
+        RuntimeMemoryError::ReservationExceeded { .. }
+    ));
+    assert!(!work.raise_working_ceiling(MIB / 2), "never lowers");
+    assert!(work.raise_working_ceiling(8 * MIB));
+    assert!(!work.raise_working_ceiling(8 * MIB));
+    assert_eq!(work.memory_report().working_ceiling_bytes, 8 * MIB);
+    // The rebound context admits the charge individually against the governor.
+    let lease = work
+        .task_context()
+        .unwrap()
+        .reserve_working_memory(4 * MIB)
+        .unwrap()
+        .unwrap();
+    assert!(governor.snapshot().admitted_memory_bytes >= 4 * MIB);
+    assert_eq!(governor.snapshot().admissions, admissions);
+    drop(lease);
+    drop(work);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }

@@ -197,6 +197,7 @@ fn memory_limit(requested: u64, budget: u64) -> HawDBError {
         budget,
         budget_option: "RegisteredConsumerLimits.resident_bytes",
         message: "compared Consumer documents exceed resident admission".into(),
+        retryable: false,
     }
     .into()
 }
@@ -215,6 +216,7 @@ fn retain(permit: &RuntimePermit, bytes: u64) -> Result<RuntimeRetainedMemory> {
             budget: error.available,
             budget_option: "RuntimeGovernor.available_retained_memory_bytes",
             message: error.to_string(),
+            retryable: false,
         }
         .into()
     })

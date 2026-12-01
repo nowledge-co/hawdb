@@ -225,6 +225,23 @@ impl From<HawDBError> for HawDBTokioEmbeddedError {
     }
 }
 
+impl HawDBTokioEmbeddedError {
+    /// The typed database error behind this facade error: a database or
+    /// operation error, or a governor admission refusal as
+    /// `RuntimeAdmissionRefused`. Hosts decide retries on this type, never
+    /// on the message text (#2070). `None` for runtime, join, stop and
+    /// streaming-contract failures.
+    pub fn database_error(&self) -> Option<HawDBError> {
+        match self {
+            Self::Database(error) | Self::Task(TokioTaskError::Operation(error)) => {
+                Some(error.clone())
+            }
+            Self::Task(TokioTaskError::Admission(refusal)) => Some(HawDBError::from(*refusal)),
+            _ => None,
+        }
+    }
+}
+
 impl From<TokioRuntimeError> for HawDBTokioEmbeddedError {
     fn from(error: TokioRuntimeError) -> Self {
         Self::Runtime(error)

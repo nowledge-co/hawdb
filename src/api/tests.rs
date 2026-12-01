@@ -163,6 +163,7 @@ mod optional_match;
 mod order_by_expressions;
 mod ordered_composite;
 mod ordered_range;
+mod out_of_core_delta_and_wal_limit_errors;
 mod out_of_core_labeled_expand;
 mod out_of_core_relationship_set;
 mod pagerank;
@@ -2833,13 +2834,12 @@ fn idempotent_raw_insert_and_dirty_mark_commit_atomically_on_both_paths() {
 fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
     assert_eq!(
         error,
-        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal {
-            code: "background_task_saturated",
+        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal::new(
+            "background_task_saturated",
             requested,
             available,
-            retryable,
-            waited: None,
-        }),
+            retryable
+        )),
         "{error}"
     );
 }

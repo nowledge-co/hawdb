@@ -535,6 +535,23 @@ Reader actions map to `Database::begin_read_transaction` and `ReaderPin::drop`.
 Publication and reclamation map to `DurableStore::publish_checkpoint_manifest`
 and `DurableStore::reclaim_old_generations`.
 
+## Block Checkpoint Reclamation
+
+`HawDBBlockReclamation.tla` models block-level COW checkpoint generations. A
+manifest may become durable only after every block it references is published,
+and selecting that manifest is the generation commit point. The selected
+manifest and every retained or reader-pinned manifest are block roots:
+reclamation may remove only blocks that no retained manifest references, so
+blocks shared by generations survive and a live block is never swept. A crash
+keeps the selected generation, retained manifests and published blocks while
+dropping transient writer and reader state, so it cannot select an incomplete
+generation. Reclamation is disabled while a reader exists. The active
+retention policy is chosen nondeterministically in `Init`: `current-and-previous`
+keeps the selected generation and its immediate predecessor, while
+`current-only` may drop the predecessor and its exclusive blocks. The
+[action mapping, inductive safety argument, mutation controls and proof
+limits](BLOCK_RECLAMATION_PROOF.md) are recorded separately.
+
 ## External Search Projection Changefeed
 
 `HawDBProjectionChangefeed.tla` models the unified graph and relational
@@ -1336,6 +1353,19 @@ Foreground priority and a request no larger than sensed available memory.
 `BudgetOvercommitOnlyFromIdle` checks that admission exceeds the budget only
 from an idle governor; the capacity properties above are unchanged. Dropping
 the idle condition from `FloorAdmits` reports `BudgetOvercommitOnlyFromIdle`.
+
+The incremental floor ([#2070](https://github.com/nowledge-co/hawdb/issues/2070))
+extends the floor to allocation charges of an admitted owner (`Grow`): a
+charge within the uncommitted budget is admitted, and above it only when the
+owner is the only admitted one and the total stays within capacity. The
+implementation further requires a running Foreground owner with a memory
+controller (explicit checkpoint, backup and compaction) and a total no larger
+than sensed available memory. `BudgetOvercommitOnlyFromIdle` now allows an
+over-budget step only from at most one admitted owner, and
+`SharedGovernorNeverGrowsAboveBudget` checks that a step growing the
+admitted bytes of a governor with two or more admitted owners never ends
+above the budget. Dropping
+`SoleOwner` from `GrowFloorAdmits` reports `BudgetOvercommitOnlyFromIdle`.
 
 Mutation testing sizes the instance (`MaxCapacity = 3`, two waiters): skipping
 the static capacity check reports `SubmissionNeverWaitsAboveCapacity`, letting

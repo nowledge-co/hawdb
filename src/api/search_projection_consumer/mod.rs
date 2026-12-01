@@ -57,7 +57,8 @@ pub use definition::{
 /// the automatic checkpoint, holds the background slot only briefly, so a
 /// publication waits for it instead of refusing at once; on expiry it returns
 /// the retryable `RuntimeAdmissionRefused` (`background_task_saturated`).
-const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration =
+    hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT;
 
 /// The admission wait policy for a Consumer publication under `task`: the
 /// task's own policy when the caller set one (an explicit
@@ -67,14 +68,7 @@ const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration = std::time::Dura
 ///
 /// [`RuntimeAdmissionWait::Refuse`]: hawdb_core::RuntimeAdmissionWait::Refuse
 fn consumer_publication_wait(task: &RuntimeTaskContext) -> hawdb_core::RuntimeAdmissionWait {
-    task.explicit_admission_wait().unwrap_or_else(|| {
-        hawdb_core::time::Instant::now()
-            .checked_add(CONSUMER_PUBLICATION_ADMISSION_WAIT)
-            .map_or(
-                hawdb_core::RuntimeAdmissionWait::Unbounded,
-                hawdb_core::RuntimeAdmissionWait::Until,
-            )
-    })
+    task.admission_wait_or_default(CONSUMER_PUBLICATION_ADMISSION_WAIT)
 }
 
 /// Admits `request` for a Consumer publication under `task`, waiting in the
@@ -293,6 +287,10 @@ impl Database {
     /// Unavailable publication returns `HawDBError::CapabilityUnavailable`
     /// with `RuntimeCapability::SearchProjectionPublication`
     /// before initialization, checkpoint, directory creation, or registration.
+    /// A registry update that finds the branch catalog metadata lock held
+    /// (for example by the automatic checkpoint owner publishing a
+    /// checkpoint) waits up to 5 s for it, then returns the retryable
+    /// `BranchBusy { resource: "branch catalog metadata", waited }` (#2072).
     pub fn create_search_projection_consumer<F>(
         &mut self,
         id: SearchProjectionConsumerId,
@@ -331,7 +329,41 @@ impl Database {
         )
     }
 
+    /// Creates and registers a Consumer. A registry update that finds the
+    /// branch catalog metadata lock held (for example by the automatic
+    /// checkpoint owner) waits for it until `task`'s wait deadline, or 5 s
+    /// when it sets none, before returning the retryable `BranchBusy`
+    /// (#2072).
     pub(super) fn create_consumer_with_initializer<const CAPACITY: usize, F>(
+        &mut self,
+        id: SearchProjectionConsumerId,
+        destination: &Path,
+        options: SearchProjectionConsumerOptions,
+        task: RuntimeTaskContext,
+        projector: hawdb_search::consumer::RegisteredConsumerProjector,
+        initialize: F,
+    ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
+    where
+        F: FnOnce(
+            &mut DatabaseReadTransaction,
+            &mut SearchIndex,
+            &hawdb_qos::RuntimePermit,
+        ) -> Result<()>,
+    {
+        let scope = task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.create_consumer_with_initializer_in_scope::<CAPACITY, F>(
+                id,
+                destination,
+                options,
+                task,
+                projector,
+                initialize,
+            )
+        })
+    }
+
+    fn create_consumer_with_initializer_in_scope<const CAPACITY: usize, F>(
         &mut self,
         id: SearchProjectionConsumerId,
         destination: &Path,
@@ -644,10 +676,26 @@ impl Database {
     /// The task must be unbound. Its memory reservation is admitted against the
     /// host governor; an absent reservation retains the 64 MiB default.
     /// Generation and resident compatibility limits remain unchanged.
+    ///
+    /// A registry update that finds the branch catalog metadata lock held
+    /// waits for it until the task's wait deadline, or 5 s when it sets
+    /// none, before returning the retryable `BranchBusy` (#2072).
     pub fn open_search_projection_consumer_with_task(
         &mut self,
         id: &SearchProjectionConsumerId,
         projection_directory: impl AsRef<Path>,
+        task: RuntimeTaskContext,
+    ) -> SearchProjectionConsumerResult<SearchProjectionConsumer> {
+        let scope = task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.open_search_projection_consumer_in_scope(id, projection_directory.as_ref(), task)
+        })
+    }
+
+    fn open_search_projection_consumer_in_scope(
+        &mut self,
+        id: &SearchProjectionConsumerId,
+        projection_directory: &Path,
         task: RuntimeTaskContext,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer> {
         if task.has_resource_controllers() {
@@ -669,7 +717,7 @@ impl Database {
             .recovery
             .contains_key(id.as_str())
         {
-            let destination = normalize_consumer_target(projection_directory.as_ref())?;
+            let destination = normalize_consumer_target(projection_directory)?;
             let permit = self.consumer_publication_permit_with_limits(working_bytes, 0)?;
             let recovery = self
                 .runtime
@@ -706,7 +754,7 @@ impl Database {
                 return Err(Error::RebuildRequired(reason));
             }
         }
-        let destination = normalize_consumer_target(projection_directory.as_ref())?;
+        let destination = normalize_consumer_target(projection_directory)?;
         if self
             .runtime
             .get()?
@@ -1394,10 +1442,7 @@ impl Database {
             .map(Arc::new)
             .map_err(|error| match error {
                 hawdb_qos::RuntimeAdmissionWaitError::Refused { error, waited } => {
-                    HawDBError::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal {
-                        waited,
-                        ..error.refusal()
-                    })
+                    HawDBError::RuntimeAdmissionRefused(error.refusal().with_waited(waited))
                 }
                 hawdb_qos::RuntimeAdmissionWaitError::Stopped(reason) => {
                     HawDBError::RuntimeTaskStopped(reason)

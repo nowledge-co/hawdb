@@ -38,6 +38,9 @@ pub(super) fn add(
     node: &NodeRecord,
     work: &CheckpointWorkContext,
 ) -> Result<(), CanonicalSegmentError> {
+    let _charge = crate::background::CheckpointChargeScope::enter(
+        crate::background::CheckpointChargeSource::WriterKeys,
+    );
     work.classify(|scoped| {
         let context = CheckpointDecodeContext {
             work: scoped.clone(),

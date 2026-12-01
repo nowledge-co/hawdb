@@ -89,6 +89,7 @@ fn check_candidate_budget(resource: ResourceBudgetKind) {
             message: format!(
                 "search candidate block for layer 0 segment {segment_id} requires 44 bytes, exceeding 43"
             ),
+            retryable: false,
         },
         ResourceBudgetKind::SpillBytes => ResourceBudgetError {
             resource,
@@ -100,6 +101,7 @@ fn check_candidate_budget(resource: ResourceBudgetKind) {
             budget: 109,
             budget_option: "SearchOutOfCoreConfig.max_candidate_spill_bytes",
             message: "search candidate spill requires 110 bytes, exceeding 109".to_string(),
+            retryable: false,
         },
         ResourceBudgetKind::SpillRuns | ResourceBudgetKind::MetadataEntries | ResourceBudgetKind::WorkUnits => unreachable!(),
     };

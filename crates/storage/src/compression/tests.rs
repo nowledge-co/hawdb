@@ -360,23 +360,28 @@ fn abandoned_or_failed_frame_writer_cannot_publish_another_frame() {
 
 const TEST_NATIVE_BYTES: usize = 4 * 1024;
 const TEST_MAGIC: [u8; 4] = 0xfd2fb528u32.to_le_bytes();
-const TEST_HEADER: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00];
+const TEST_HEADER: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x01];
+// Last raw block with the one-byte payload B.
+const TEST_BLOCK: [u8; 4] = [9, 0, 0, 0x42];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestDecoderMode {
     PrematureZero,
     PrematureAfterMagic,
+    PrematureAfterHeader,
     Normal,
     InclusiveAccounting,
 }
 
 struct TestDecoder {
     mode: TestDecoderMode,
+    header_seen: bool,
 }
 
 impl CompressionDecoder for TestDecoder {
     fn reset(&mut self) -> io::Result<()> {
         self.mode = TestDecoderMode::Normal;
+        self.header_seen = false;
         Ok(())
     }
 
@@ -385,15 +390,12 @@ impl CompressionDecoder for TestDecoder {
             TestDecoderMode::InclusiveAccounting => TEST_NATIVE_BYTES + size_of::<Self>(),
             TestDecoderMode::PrematureZero
             | TestDecoderMode::PrematureAfterMagic
+            | TestDecoderMode::PrematureAfterHeader
             | TestDecoderMode::Normal => TEST_NATIVE_BYTES,
         }
     }
 
     fn step(&mut self, input: &[u8], output: &mut [u8]) -> io::Result<CodecProgress> {
-        assert!(
-            input.starts_with(&TEST_MAGIC),
-            "the wrapper must hand a complete frame header"
-        );
         match self.mode {
             TestDecoderMode::PrematureZero => Ok(CodecProgress {
                 consumed: 0,
@@ -405,7 +407,22 @@ impl CompressionDecoder for TestDecoder {
                 produced: 0,
                 remaining: 0,
             }),
+            TestDecoderMode::PrematureAfterHeader => Ok(CodecProgress {
+                consumed: input.len(),
+                produced: 0,
+                remaining: 0,
+            }),
             TestDecoderMode::Normal | TestDecoderMode::InclusiveAccounting => {
+                if !self.header_seen {
+                    assert!(input.starts_with(&TEST_MAGIC));
+                    self.header_seen = true;
+                    return Ok(CodecProgress {
+                        consumed: input.len(),
+                        produced: 0,
+                        remaining: TEST_BLOCK.len(),
+                    });
+                }
+                assert_eq!(input, TEST_BLOCK);
                 output[0] = 0x42;
                 Ok(CodecProgress {
                     consumed: input.len(),
@@ -421,6 +438,7 @@ impl CompressionDecoder for TestDecoder {
 fn decoder_rejects_premature_completion_before_the_buffered_magic_is_consumed() {
     let mut context = DecompressionContext::with_test_decoder(TestDecoder {
         mode: TestDecoderMode::PrematureZero,
+        header_seen: false,
     });
     let mut output = [0u8; 8];
 
@@ -446,10 +464,11 @@ fn decoder_rejects_premature_completion_before_the_buffered_magic_is_consumed() 
         context.step(&TEST_HEADER, &mut output).unwrap(),
         CodecProgress {
             consumed: 6,
-            produced: 1,
-            remaining: 0,
+            produced: 0,
+            remaining: 4,
         }
     );
+    assert_eq!(context.step(&TEST_BLOCK, &mut output).unwrap().remaining, 0);
     assert_eq!(&output[..1], &[0x42]);
 }
 
@@ -457,6 +476,7 @@ fn decoder_rejects_premature_completion_before_the_buffered_magic_is_consumed() 
 fn decoder_rejects_completion_after_magic_but_before_the_header_is_consumed() {
     let mut context = DecompressionContext::with_test_decoder(TestDecoder {
         mode: TestDecoderMode::PrematureAfterMagic,
+        header_seen: false,
     });
     let mut output = [0u8; 8];
     let error = context.step(&TEST_HEADER, &mut output).unwrap_err();
@@ -467,7 +487,92 @@ fn decoder_rejects_completion_after_magic_but_before_the_header_is_consumed() {
     context.reset().unwrap();
     assert_eq!(
         context.step(&TEST_HEADER, &mut output).unwrap().remaining,
-        0
+        4
+    );
+    assert_eq!(context.step(&TEST_BLOCK, &mut output).unwrap().remaining, 0);
+}
+
+#[test]
+fn decoder_rejects_completion_after_header_before_a_block() {
+    for split in [false, true] {
+        let mut context = DecompressionContext::with_test_decoder(TestDecoder {
+            mode: TestDecoderMode::PrematureAfterHeader,
+            header_seen: false,
+        });
+        let mut output = [0; 8];
+        if split {
+            context.step(&TEST_HEADER[..2], &mut output).unwrap();
+        }
+        let header = if split {
+            &TEST_HEADER[2..]
+        } else {
+            &TEST_HEADER[..]
+        };
+        let error = context.step(header, &mut output).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "compression decoder completed before the minimum frame length"
+        );
+        assert!(context.step(&TEST_HEADER, &mut output).is_err());
+        context.reset().unwrap();
+        assert_eq!(
+            context.step(&TEST_HEADER, &mut output).unwrap().remaining,
+            4
+        );
+        assert_eq!(context.step(&TEST_BLOCK, &mut output).unwrap().remaining, 0);
+    }
+}
+
+#[test]
+fn decoder_rejects_skippable_frame_before_declared_payload() {
+    let mut context = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::PrematureAfterHeader,
+        header_seen: false,
+    });
+    let mut output = [0; 8];
+    let header = [0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0];
+    let error = context.step(&header, &mut output).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "compression decoder completed before the minimum frame length"
+    );
+}
+
+#[test]
+fn decoder_accepts_empty_skippable_frame_at_header_boundary() {
+    let mut context = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::PrematureAfterHeader,
+        header_seen: false,
+    });
+    let mut output = [0; 8];
+    let header = [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+    assert_eq!(
+        context.step(&header, &mut output).unwrap(),
+        CodecProgress {
+            consumed: header.len(),
+            produced: 0,
+            remaining: 0,
+        }
+    );
+}
+
+#[test]
+fn decoder_rejects_completion_before_declared_checksum() {
+    let mut context = DecompressionContext::with_test_decoder(TestDecoder {
+        mode: TestDecoderMode::Normal,
+        header_seen: false,
+    });
+    let mut output = [0; 8];
+    let mut header = TEST_HEADER;
+    header[4] |= 0x04;
+    assert_eq!(context.step(&header, &mut output).unwrap().remaining, 4);
+    let error = context.step(&TEST_BLOCK, &mut output).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "compression decoder completed before the minimum frame length"
     );
 }
 
@@ -475,6 +580,7 @@ fn decoder_rejects_completion_after_magic_but_before_the_header_is_consumed() {
 fn magic_only_input_remains_incomplete() {
     let mut context = DecompressionContext::with_test_decoder(TestDecoder {
         mode: TestDecoderMode::Normal,
+        header_seen: false,
     });
     let mut output = [0u8; 8];
     assert_eq!(
@@ -492,6 +598,7 @@ fn decoder_sizeof_matches_an_exact_context_bound_without_double_counting() {
     let bound = TEST_NATIVE_BYTES + size_of::<TestDecoder>();
     let exclusive = DecompressionContext::with_test_decoder(TestDecoder {
         mode: TestDecoderMode::Normal,
+        header_seen: false,
     });
     assert_eq!(exclusive.sizeof(), bound);
 
@@ -499,6 +606,7 @@ fn decoder_sizeof_matches_an_exact_context_bound_without_double_counting() {
     // the bound because DecoderState accounts that state separately.
     let inclusive = DecompressionContext::with_test_decoder(TestDecoder {
         mode: TestDecoderMode::InclusiveAccounting,
+        header_seen: false,
     });
     assert_eq!(inclusive.sizeof(), bound + size_of::<TestDecoder>());
 }

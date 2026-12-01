@@ -22,15 +22,24 @@
 //! can reach table publication. [`publish_checkpoint_block_table`] then
 //! authenticates every entry against its stored block header and publishes one
 //! ordered [`CheckpointBlockTable`] object.
+//! [`publish_checkpoint_block_generation`] composes the complete generation:
+//! table, one paged descriptor per block kind and the generation
+//! manifest binding them.
 //!
 //! Encoded block bytes are dropped as soon as their publication returns; only
 //! table entries (block identity, range, part, count and spill namespace) are
-//! retained. Nothing here selects a generation or binds the table into a
-//! durable manifest. Publication is not wired into checkpoint writing yet;
-//! manifest integration remains in #2020.
+//! retained. The durable checkpoint manifest does not select the generation
+//! yet. Publication is not wired into checkpoint writing; durable selection,
+//! root closure and reader integration remain in #2020.
 
 use crate::checkpoint_block::{self, CheckpointBlockKind};
-use crate::checkpoint_block_payload::CheckpointBlockRecord;
+use crate::checkpoint_block_descriptor::{self, CheckpointBlockDescriptorError};
+use crate::checkpoint_block_manifest::{
+    self, CheckpointBlockDescriptorReference, CheckpointBlockManifest,
+    CheckpointBlockManifestError, BLOCK_MANIFEST_DIGEST_BYTES, BLOCK_MANIFEST_FORMAT_VERSION,
+    BLOCK_MANIFEST_HEADER_BYTES, MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES,
+};
+use crate::checkpoint_block_payload::{self, CheckpointBlockPayloadError, CheckpointBlockRecord};
 use crate::checkpoint_block_plan::{CheckpointBlockPlanError, CheckpointBlockPlanner};
 use crate::checkpoint_block_table::{
     self, CheckpointBlockEntry, CheckpointBlockTable, CheckpointBlockTableError,
@@ -150,6 +159,78 @@ impl PublishedCheckpointBlocks {
     }
 }
 
+/// A published block generation: table, per-kind descriptors and generation
+/// manifest. The durable checkpoint manifest does not select it yet.
+#[derive(Debug)]
+pub struct PublishedCheckpointBlockGeneration {
+    generation: u64,
+    table: ObjectReference,
+    descriptors: Vec<CheckpointBlockDescriptorReference>,
+    manifest: ObjectReference,
+}
+
+impl PublishedCheckpointBlockGeneration {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+
+    pub fn descriptors(&self) -> &[CheckpointBlockDescriptorReference] {
+        &self.descriptors
+    }
+
+    pub fn manifest(&self) -> ObjectReference {
+        self.manifest
+    }
+}
+
+/// A fully enumerated and verified generation closure. Descriptor pages are
+/// the extra objects that backup, scrub and reclamation must retain.
+#[derive(Debug)]
+pub struct VerifiedCheckpointBlockGeneration {
+    generation: u64,
+    table: ObjectReference,
+    descriptors: Vec<CheckpointBlockDescriptorReference>,
+    manifest: ObjectReference,
+    descriptor_pages: Vec<ObjectReference>,
+    blocks: Vec<ObjectReference>,
+    block_count: u64,
+}
+
+impl VerifiedCheckpointBlockGeneration {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+
+    pub fn descriptors(&self) -> &[CheckpointBlockDescriptorReference] {
+        &self.descriptors
+    }
+
+    pub fn manifest(&self) -> ObjectReference {
+        self.manifest
+    }
+
+    pub fn descriptor_pages(&self) -> &[ObjectReference] {
+        &self.descriptor_pages
+    }
+
+    /// Content-addressed data blocks referenced by the table, deduplicated.
+    pub fn blocks(&self) -> &[ObjectReference] {
+        &self.blocks
+    }
+
+    pub fn block_count(&self) -> u64 {
+        self.block_count
+    }
+}
+
 #[derive(Debug)]
 pub struct PublishedCheckpointBlockTable {
     table: CheckpointBlockTable,
@@ -171,7 +252,11 @@ pub enum CheckpointBlockPublicationError {
     Plan(CheckpointBlockPlanError),
     Table(CheckpointBlockTableError),
     Block(checkpoint_block::CheckpointBlockError),
+    Payload(CheckpointBlockPayloadError),
+    Descriptor(CheckpointBlockDescriptorError),
+    Manifest(CheckpointBlockManifestError),
     Object(ImmutableObjectError),
+    SpillClosureUnavailable,
     Corrupt(&'static str),
     EntryLimitExceeded { max: usize },
 }
@@ -182,7 +267,13 @@ impl Display for CheckpointBlockPublicationError {
             Self::Plan(error) => Display::fmt(error, formatter),
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Block(error) => Display::fmt(error, formatter),
+            Self::Payload(error) => Display::fmt(error, formatter),
+            Self::Descriptor(error) => Display::fmt(error, formatter),
+            Self::Manifest(error) => Display::fmt(error, formatter),
             Self::Object(error) => Display::fmt(error, formatter),
+            Self::SpillClosureUnavailable => {
+                formatter.write_str("checkpoint block generation has unverified spill namespaces")
+            }
             Self::Corrupt(message) => formatter.write_str(message),
             Self::EntryLimitExceeded { max } => write!(
                 formatter,
@@ -209,6 +300,24 @@ impl From<CheckpointBlockTableError> for CheckpointBlockPublicationError {
 impl From<checkpoint_block::CheckpointBlockError> for CheckpointBlockPublicationError {
     fn from(error: checkpoint_block::CheckpointBlockError) -> Self {
         Self::Block(error)
+    }
+}
+
+impl From<CheckpointBlockPayloadError> for CheckpointBlockPublicationError {
+    fn from(error: CheckpointBlockPayloadError) -> Self {
+        Self::Payload(error)
+    }
+}
+
+impl From<CheckpointBlockDescriptorError> for CheckpointBlockPublicationError {
+    fn from(error: CheckpointBlockDescriptorError) -> Self {
+        Self::Descriptor(error)
+    }
+}
+
+impl From<CheckpointBlockManifestError> for CheckpointBlockPublicationError {
+    fn from(error: CheckpointBlockManifestError) -> Self {
+        Self::Manifest(error)
     }
 }
 
@@ -273,6 +382,131 @@ where
 /// the referenced blocks until this returns; the object store performs no
 /// concurrent reclamation, and carried blocks from an older generation are
 /// authenticated the same way as newly published ones.
+/// Publishes one complete block generation: the ordered table, one paged
+/// descriptor per block kind, and the generation manifest binding all of them.
+/// Blocks must already be published through `publish_checkpoint_block_plan`.
+/// The table is published first, then descriptor pages, then the manifest; a
+/// failure leaves only unreferenced objects behind.
+///
+/// Generations whose blocks name an immutable spill namespace are refused
+/// until spill-artifact publication and closure verification are available;
+/// the manifest binding alone cannot authenticate that dependency.
+pub fn publish_checkpoint_block_generation(
+    store: &mut ImmutableObjectStore,
+    generation: u64,
+    source_commit_epoch: u64,
+    entries: CheckpointBlockEntries,
+) -> Result<PublishedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+    if entries
+        .entries()
+        .iter()
+        .any(|entry| entry.spill_namespace.is_some())
+    {
+        // Spill namespaces are content-addressed artifacts with their own
+        // authenticated closure. Until that closure can be published and
+        // retained here, a generation must not claim to be complete.
+        return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
+    }
+    let published_table = publish_checkpoint_block_table(store, entries)?;
+    let table_reference = published_table.reference();
+    let table = published_table.table();
+    let kinds: std::collections::BTreeSet<_> =
+        table.entries().iter().map(|entry| entry.kind).collect();
+    let mut descriptors = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let built = checkpoint_block_descriptor::build(kind, table)?;
+        let published = checkpoint_block_descriptor::publish(store, built)?;
+        descriptors.push(CheckpointBlockDescriptorReference::new(
+            kind,
+            published.root(),
+        ));
+    }
+    let manifest = CheckpointBlockManifest::from_table_and_descriptors(
+        store,
+        generation,
+        source_commit_epoch,
+        table,
+        descriptors.clone(),
+    )?;
+    let encoded = checkpoint_block_manifest::encode(&manifest)?;
+    let manifest_reference = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlockManifest,
+        BLOCK_MANIFEST_FORMAT_VERSION,
+        &encoded,
+    );
+    store.publish(manifest_reference, &encoded)?;
+    Ok(PublishedCheckpointBlockGeneration {
+        generation,
+        table: table_reference,
+        descriptors,
+        manifest: manifest_reference,
+    })
+}
+
+/// Reads and verifies a complete generation closure: manifest, table, every
+/// referenced data block, descriptor roots and every directory/leaf page.
+/// The returned block and page lists are the reclamation and backup closure
+/// for the selected generation. Generations that name a spill namespace are
+/// refused until the artifact and its complete closure can be verified.
+pub fn verify_checkpoint_block_generation(
+    store: &ImmutableObjectStore,
+    manifest_reference: ObjectReference,
+) -> Result<VerifiedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+    let minimum_manifest_bytes = (BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64;
+    if manifest_reference.kind != ObjectKind::CheckpointBlockManifest
+        || manifest_reference.format_version != BLOCK_MANIFEST_FORMAT_VERSION
+        || manifest_reference.byte_length < minimum_manifest_bytes
+        || manifest_reference.byte_length > MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES
+        || manifest_reference.sha256.as_bytes() == &[0; hawdb_integrity::SHA256_BYTES]
+    {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "checkpoint block generation manifest reference is outside the manifest bounds",
+        ));
+    }
+    let manifest = checkpoint_block_manifest::decode(&store.read(manifest_reference)?)?;
+    let table_bytes = store.read(manifest.table())?;
+    let table = checkpoint_block_table::decode(&table_bytes)?;
+    manifest.verify(store, &table)?;
+    if !manifest.spill_namespaces().is_empty() {
+        return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
+    }
+    let mut blocks = std::collections::BTreeSet::new();
+    for entry in table.entries() {
+        authenticate_entry(store, entry)?;
+        blocks.insert(entry.block);
+    }
+    let mut descriptor_pages = Vec::new();
+    let mut block_count = 0u64;
+    for descriptor in manifest.descriptors() {
+        let closure = checkpoint_block_descriptor::verify_closure(
+            store,
+            descriptor.reference(),
+            manifest.table(),
+            descriptor.kind(),
+        )?;
+        descriptor_pages.extend_from_slice(closure.pages());
+        block_count = block_count.checked_add(closure.block_count()).ok_or(
+            CheckpointBlockPublicationError::Corrupt(
+                "checkpoint block generation block count overflows u64",
+            ),
+        )?;
+    }
+    if block_count != table.entries().len() as u64 {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "checkpoint block generation descriptors do not cover the complete table",
+        ));
+    }
+    Ok(VerifiedCheckpointBlockGeneration {
+        generation: manifest.generation(),
+        table: manifest.table(),
+        descriptors: manifest.descriptors().to_vec(),
+        manifest: manifest_reference,
+        descriptor_pages,
+        blocks: blocks.into_iter().collect(),
+        block_count,
+    })
+}
+
 pub fn publish_checkpoint_block_table(
     store: &mut ImmutableObjectStore,
     entries: CheckpointBlockEntries,
@@ -307,6 +541,25 @@ fn authenticate_entry(
     {
         return Err(CheckpointBlockPublicationError::Corrupt(
             "published checkpoint block header does not match its table entry",
+        ));
+    }
+    let payload = checkpoint_block_payload::CheckpointBlockPayload::decode(
+        block.payload(),
+        header.record_count,
+    )?;
+    let mut records = payload.records();
+    let first = records
+        .next()
+        .ok_or(CheckpointBlockPublicationError::Corrupt(
+            "published checkpoint block payload contains no records",
+        ))?;
+    let mut last = first;
+    for record in records {
+        last = record;
+    }
+    if first.key() != entry.first_key || last.key() != entry.last_key {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "published checkpoint block payload key range does not match its table entry",
         ));
     }
     Ok(())

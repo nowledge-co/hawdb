@@ -608,6 +608,19 @@ damage. The message is unchanged from the plain storage error it used to be.
 `requested` and `maximum` are the refused size and the limit (`None` for
 `"other"`).
 
+An out-of-core graph mutation the bounded delta cannot admit raises
+`StorageError` with `kind == "out_of_core_delta_limit_exceeded"`, and a write
+refused because the WAL reached `max_wal_bytes` raises `StorageError` with
+`kind == "wal_limit_exceeded"`. Nothing was written, the database is not
+poisoned, and the message is unchanged from the plain storage error it used
+to be. Both carry `cause` (`"over_limit"` or `"storage_pressure"`),
+`current_bytes`, `projected_bytes` and `limit_bytes`, plus `mutation_bytes`
+(delta) or `append_bytes` (WAL). `retryable == True` exactly when the same
+write is admitted after a checkpoint (it stays below the storage-pressure
+deferral threshold, 90% of `limit_bytes`, on an empty delta or a fresh WAL):
+checkpoint the database, then retry it. Otherwise split the write or raise
+the limit.
+
 A resident search snapshot that disagrees with its published projection
 raises `StorageError` with `kind == "search_projection_mismatch"`,
 `projection` (the directory, or `None`) and `retryable == False`. Reopening

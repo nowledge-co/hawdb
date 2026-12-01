@@ -129,6 +129,7 @@ impl RuntimeWorkBudget {
                     budget_option: "RuntimeTaskContext.work_limit",
                     message: "query input exceeds its work limit; no partial domain is returned"
                         .into(),
+                    retryable: false,
                 };
                 let mut refusal = self.refusal.lock().expect("work refusal lock");
                 if refusal.is_none() {

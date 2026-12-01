@@ -21,12 +21,10 @@ fn setup_consumer_with_governor(
         .unwrap();
     db.query_sql("CREATE TABLE unrelated (id TEXT PRIMARY KEY)")
         .unwrap();
-    // Settle the empty table's schema checkpoint now, as an embedder's open
-    // flow does (#2063). Otherwise the automatic owner settles it while
-    // `create_search_projection_consumer` below takes the branch catalog
-    // lock, which is non-blocking and refuses with the retryable
-    // `BranchBusy { "branch catalog metadata" }` on a one-slot host (#2072).
-    db.settle_pending_schema_checkpoints().unwrap();
+    // The automatic owner may settle the empty table's schema checkpoint
+    // (#2063) while `create_search_projection_consumer` below takes the
+    // branch catalog lock; the creation waits for the lock instead of
+    // refusing with `BranchBusy` (#2072).
     if cold {
         db.checkpoint().unwrap();
         drop(db);

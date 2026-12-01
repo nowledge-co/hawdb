@@ -462,6 +462,7 @@ fn select_block_records(
                 budget: budget.limit,
                 budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
                 message: "selected documents exceed hydration byte budget".into(),
+                retryable: false,
             }
             .into());
         }
@@ -561,6 +562,7 @@ fn select_records(
                     budget: budget.limit,
                     budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
                     message: "selected documents exceed hydration byte budget".into(),
+                    retryable: false,
                 }
                 .into());
             }

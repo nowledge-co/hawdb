@@ -132,6 +132,10 @@ impl CanonicalPreparationState {
             }
             self.phase = 2;
         }
+        // Manifest encoding and publication (#2081 follow-up attribution).
+        let _charge = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::WriterMetadata,
+        );
         if self.manifests.is_none() {
             let (canonical, spill) = self
                 .writer

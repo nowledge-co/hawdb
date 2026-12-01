@@ -55,6 +55,8 @@ pub use sql_session::{SqlSession, SqlSessionTransaction};
 
 #[cfg(test)]
 mod store_facade_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_heap;
 
 pub mod telemetry;
 pub mod workload_fixtures;
@@ -99,7 +101,10 @@ pub use analytics::{
     PageRankOptions, PageRankProcedureOptions, PageRankScore, ProjectedGraph, ProjectionLayout,
     ProjectionMemoryAdmissionError, ProjectionMemoryBudget, ProjectionMemoryEstimate,
 };
+pub use api::AutomaticCheckpointStall;
+pub use api::CheckpointOversizedRecord;
 pub use api::SearchProjectionEpochAdvanceVerification;
+pub use api::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 pub use api::{
     engine_system_schema_expected_version, hawdb_lightning_initial_import_advance_checkpoint,
     hawdb_lightning_initial_import_advance_durable_state_streaming,
@@ -200,29 +205,30 @@ pub use api::{
     RelationalMutationResult, RelationalOperatorCardinalityProfile, RelationalOperatorId,
     RelationalOperatorKind, RelationalSqlIndexReadProfile, RelationalSqlReadProfile,
     RelationalSqlRowReadProfile, RelationalSqlStageTimings, ScheduledSearchProjectionCatchUpReport,
-    SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
-    ScoreFeature, ScoringCombination, ScoringEvaluation, ScoringFeatureSource, ScoringProgram,
-    ScoringProgramError, ScoringProgramShape, ScoringRequest, ScoringSpec, ScoringSpecError,
-    ScoringTerm, SearchIndexScanEvidence, SearchProjectionCatchUpReport,
-    SearchProjectionCatchUpStopReason, SearchProjectionChangeBatch, SearchProjectionConsumer,
-    SearchProjectionConsumerCatchUpReport, SearchProjectionConsumerError,
+    SchemaMigration, SchemaMigrationApplyReport, SchemaMigrationRegistry, SchemaMigrationReport,
+    SchemaMigrationStatus, ScoreFeature, ScoringCombination, ScoringEvaluation,
+    ScoringFeatureSource, ScoringProgram, ScoringProgramError, ScoringProgramShape, ScoringRequest,
+    ScoringSpec, ScoringSpecError, ScoringTerm, SearchIndexScanEvidence,
+    SearchProjectionCatchUpReport, SearchProjectionCatchUpStopReason, SearchProjectionChangeBatch,
+    SearchProjectionConsumer, SearchProjectionConsumerCatchUpReport, SearchProjectionConsumerError,
     SearchProjectionConsumerId, SearchProjectionConsumerOptions, SearchProjectionConsumerReadPin,
     SearchProjectionConsumerReadiness, SearchProjectionConsumerRebuildReason,
     SearchProjectionConsumerResult, SearchProjectionConsumerState, SearchProjectionConsumerStatus,
     SearchProjectionDefinition, SearchProjectionGraphDeltaRequest, SearchProjectionInitializer,
     SearchProjectionRelationalDelta, SessionConfig, SlowQueryLogExportOptions,
     SlowQueryLogRecordSummary, SqlQueryRequest, SqlStatementResult, StorageResourceProfileLimits,
-    StorageResourceProfileReport, SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaStatus,
-    SystemSchemaUpgradeReport, TransactionCommitResult, TransactionIsolation,
-    TransactionReadDependencyLimits, TransactionReadDependencyUsage, WalGroupCommitActivation,
-    WalGroupCommitAdaptiveColdStartEvidence, WalGroupCommitAdaptivePolicyEvidence,
-    WalGroupCommitAdaptiveSteadyStateEvidence, WalGroupCommitConfig, WalGroupCommitDelayPolicy,
-    WalGroupCommitEvidence, WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence,
-    WalGroupCommitWaitDecision, DEFAULT_MAX_READ_INTERMEDIATE_ROWS,
-    DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES, DEFAULT_MAX_READ_RESULT_ROWS,
-    DEFAULT_PESSIMISTIC_LOCK_TIMEOUT, DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES,
-    DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY, DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
-    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION, HAWDB_LIGHTNING_GRAPH_STREAM_FORMAT_VERSION,
+    StorageResourceProfileReport, SynchronousSchemaCheckpointMemoryReport, SystemSchemaMigration,
+    SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport, TransactionCommitResult,
+    TransactionIsolation, TransactionReadDependencyLimits, TransactionReadDependencyUsage,
+    WalGroupCommitActivation, WalGroupCommitAdaptiveColdStartEvidence,
+    WalGroupCommitAdaptivePolicyEvidence, WalGroupCommitAdaptiveSteadyStateEvidence,
+    WalGroupCommitConfig, WalGroupCommitDelayPolicy, WalGroupCommitEvidence,
+    WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence, WalGroupCommitWaitDecision,
+    DEFAULT_MAX_READ_INTERMEDIATE_ROWS, DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES,
+    DEFAULT_MAX_READ_RESULT_ROWS, DEFAULT_PESSIMISTIC_LOCK_TIMEOUT,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES, DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES, HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION,
+    HAWDB_LIGHTNING_GRAPH_STREAM_FORMAT_VERSION,
     HAWDB_LIGHTNING_INITIAL_IMPORT_DURABLE_STATE_PROTOCOL,
     HAWDB_LIGHTNING_RELATIONAL_STREAM_FORMAT_VERSION, SLOW_QUERY_LOG_EVENT_PROTOCOL,
     STORAGE_RESOURCE_PROFILE_PROTOCOL,
@@ -361,11 +367,12 @@ pub use embedded_tokio::{
 };
 pub use error::{
     CheckpointCaptureLimit, CheckpointCaptureLimitError, FileDescriptorError, HawDBError,
-    LiveOverlayKind, LiveOverlayLimitError, ReadBudgetError, ReadBudgetResource,
-    RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind,
-    ResourceBudgetScope, Result, RuntimeAdmissionRefusal, SearchProjectionBatchBudget,
-    SearchProjectionEpochAdvanceRefusal, SearchProjectionRebuildRefusal, StorageFormatError,
-    StoragePermissionReason, TransactionRetryError, TransactionRetryReason, WalRecordLimit,
+    LiveOverlayKind, LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError,
+    ReadBudgetError, ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface,
+    ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
+    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
+    TransactionRetryError, TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit,
     WalRecordLimitError, APPEND_WAL_FORMAT, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY,
     LOGICAL_DUMP_FORMAT, RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
     RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
@@ -662,12 +669,12 @@ pub use search_route_ownership::{
 };
 pub use storage_recovery_evidence::nowledge_storage_recovery_evidence_json;
 pub use store::{
-    restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
-    AdjacencyConsolidationReport, AdjacencyDirection, AdjacencyGroupConsistencyMismatch,
-    AdjacencyGroupKey, AdjacencyGroupStats, AdjacencyLayout, AppendGeneratedRow,
-    AppendMutationOutcome, AppendOrderMode, AppendSegmentReadOutput, AppendStorageResidencyReport,
-    AppendTableRow, AppendTableSchema, AppendTransaction, AppendWrite,
-    BasicStatisticsConsistencyReport, CheckpointGenerationRetention,
+    restore_storage_backup, storage_pressure_defer_bytes, AdjacencyConsistencyReport,
+    AdjacencyConsolidationPlan, AdjacencyConsolidationReport, AdjacencyDirection,
+    AdjacencyGroupConsistencyMismatch, AdjacencyGroupKey, AdjacencyGroupStats, AdjacencyLayout,
+    AppendGeneratedRow, AppendMutationOutcome, AppendOrderMode, AppendSegmentReadOutput,
+    AppendStorageResidencyReport, AppendTableRow, AppendTableSchema, AppendTransaction,
+    AppendWrite, BasicStatisticsConsistencyReport, CheckpointGenerationRetention,
     ColumnarShadowCheckpointReport, ColumnarShadowCheckpointStatus, ColumnarShadowRecoveryStatus,
     DatabaseDoctor, DegreeStatisticsConsistencyReport, DegreeStatisticsEntry, DegreeStatisticsKey,
     DerivedArtifactBranchSource, DerivedArtifactHealth, DerivedArtifactHealthReport,

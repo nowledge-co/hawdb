@@ -104,6 +104,13 @@ impl CommitSequencer {
         }
     }
 
+    /// The checkpoint control of the sequenced database: a commit that
+    /// yielded for a live-overlay drain waits on it after releasing the
+    /// sequencer (#1933).
+    pub(super) fn checkpoint_control(&self) -> &Arc<super::super::automatic_checkpoint::Control> {
+        &self.checkpoint_control
+    }
+
     pub(super) fn lock(&self) -> Result<CommitGuard<'_>> {
         let waiting = self.metrics.sequencer_wait.start();
         let database = self.database.lock()?;

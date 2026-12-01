@@ -77,6 +77,14 @@ resource kind, refusing scope, owner, memory class, additional request, current
 usage, effective budget, and `budget_option`. Rejected reservations do not charge
 the account. Query-level ownership transfers report their net additional charge.
 
+Since 0.42 HawDB decides whether such a refusal is retryable and stores the
+answer in `ResourceBudgetError::retryable`; `HawDBError::is_retryable()` and
+the FFI/Python `retryable` field report it. It is true only when the request
+fits the runtime governor's memory capacity and other work holds that memory
+(for example a checkpoint working-memory charge refused by a busy governor).
+A request above the capacity, and every configured, per-query or per-operator
+budget refusal, stays not retryable, as before 0.42.
+
 Sort, TopN, Distinct and aggregation retain their blocking configuration origin
 for tracker and oversized-item refusals. Derived single-item merge allowances
 report the actual smaller limit (for example, one third of the blocking budget

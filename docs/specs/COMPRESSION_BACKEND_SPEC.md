@@ -34,6 +34,12 @@ Persisted data must remain readable after a backend change across process
 restarts. Modern concatenated and skippable frames retain their existing
 semantics; pre-1.0 legacy frames remain refused.
 
+The wrapper rejects reported completion before the minimum possible frame
+length: an ordinary frame requires a block header and any declared checksum;
+a skippable frame requires its declared payload. This is a lower-bound check,
+not complete validation of block structure or payload. The host decoder remains
+responsible for validating the entire frame and reporting its true boundary.
+
 Object-safe encoder/decoder contexts consume bounded input/output slices and
 report consumed bytes, produced bytes and completion. The wrapper validates
 reported positions before slicing, rejects stalled operations and incomplete

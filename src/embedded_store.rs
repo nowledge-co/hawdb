@@ -72,6 +72,7 @@ mod search_markers;
 pub use search_markers::MAX_SEARCH_PROJECTION_MARKER_REASON_BYTES;
 mod search_projection_rebuild;
 mod search_read;
+mod system_schema;
 use resident_read::ResidentProjectionRef;
 mod handle;
 mod registered_search;
@@ -79,9 +80,9 @@ use handle::*;
 pub use handle::{EmbeddedReadSnapshot, EmbeddedStoreHandle};
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
-    IoConcurrencyBudget, RuntimeAdmissionWaitError, RuntimeGovernor, RuntimeGovernorConfig,
-    RuntimeGovernorSnapshot, RuntimePermit, RuntimeWorkKind, RuntimeWorkPriority,
-    RuntimeWorkRequest, StorageDeviceProfile, WorkPriority,
+    IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorSnapshot,
+    RuntimePermit, RuntimeWorkKind, RuntimeWorkPriority, RuntimeWorkRequest, StorageDeviceProfile,
+    WorkPriority,
 };
 pub use hawdb_readiness::bounded_read_evidence::{
     bounded_read_evidence_json, bounded_read_evidence_json_with_route_readiness,
@@ -210,6 +211,10 @@ mod admission_wait_tests;
 mod app_read_snapshot_tests;
 #[cfg(test)]
 mod candidate_facade_tests;
+#[cfg(test)]
+mod checkpoint_stall_measure;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+mod checkpoint_stall_tests;
 #[cfg(test)]
 mod exact_candidate_tests;
 #[cfg(test)]

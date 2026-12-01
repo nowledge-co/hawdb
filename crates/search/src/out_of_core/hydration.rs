@@ -716,6 +716,7 @@ fn admit_selected(
                 "search hydration requires {} bytes, exceeding {remaining_bytes}",
                 selected.bytes
             ),
+            retryable: false,
         }
         .into());
     }
