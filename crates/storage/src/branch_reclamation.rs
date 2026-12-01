@@ -195,6 +195,11 @@ pub(crate) fn object_reclamation_failpoint(point: ObjectReclamationFailpoint) ->
     Ok(())
 }
 
+pub(crate) struct BlockReclamationWork<'a> {
+    pub(crate) progress: &'a std::sync::Mutex<crate::immutable_object::BlockMarkProgress>,
+    pub(crate) work: Option<&'a crate::background::CheckpointWorkContext>,
+}
+
 pub(crate) fn reclaim_owned_project(
     catalog_path: &Path,
     object_root: &Path,
@@ -202,7 +207,7 @@ pub(crate) fn reclaim_owned_project(
     head: &BranchHead,
     limits: BranchReclamationLimits,
     trigger: ReclamationTrigger,
-    progress: &std::sync::Mutex<crate::immutable_object::BlockMarkProgress>,
+    block_work: BlockReclamationWork<'_>,
 ) -> Result<BranchReclamationReport> {
     let directory = catalog_path.parent().ok_or_else(|| {
         HawDBError::StorageIntegrity("branch catalog has no project directory".into())
@@ -327,9 +332,13 @@ pub(crate) fn reclaim_owned_project(
             },
             skip_unverifiable: trigger == ReclamationTrigger::Automatic,
         };
-        let mut progress = progress.lock().map_err(|_| {
+        let mut progress = block_work.progress.lock().map_err(|_| {
             HawDBError::StorageIntegrity("block mark progress mutex poisoned".into())
         })?;
+        progress.configure(
+            crate::immutable_object::BlockMarkProgress::DEFAULT_MEMORY_BYTES,
+            block_work.work.cloned().unwrap_or_default(),
+        );
         let progress = (trigger == ReclamationTrigger::Automatic).then_some(&mut *progress);
         let swept = match store.sweep_unreachable_bounded(
             &retained_roots,

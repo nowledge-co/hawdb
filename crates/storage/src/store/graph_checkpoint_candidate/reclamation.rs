@@ -52,6 +52,24 @@ impl CheckpointCandidate {
         context: &mut CheckpointReclamationContext,
         pinned_reader_generations: &crate::read_view::PhysicalGenerationPins,
     ) -> Result<()> {
+        self.reclaim_published_generations_with_context_and_work(
+            context,
+            pinned_reader_generations,
+            &crate::background::CheckpointWorkContext::default(),
+        )
+    }
+
+    /// The same post-publication cleanup with the caller's memory admission
+    /// for retained automatic block marks. Refusals become retry debt and do
+    /// not change the already committed publication outcome. Existing sweep
+    /// I/O and closure-read budgets continue to apply independently.
+    #[doc(hidden)]
+    pub fn reclaim_published_generations_with_context_and_work(
+        &self,
+        context: &mut CheckpointReclamationContext,
+        pinned_reader_generations: &crate::read_view::PhysicalGenerationPins,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<()> {
         let (durable, generation, previous) =
             self.reclamation_durable_runtime(&mut context.durable)?;
         durable.reclaim_old_generations(
@@ -59,6 +77,7 @@ impl CheckpointCandidate {
             previous,
             Some(pinned_reader_generations),
             context._branch_lease.as_deref(),
+            Some(work),
         );
         Ok(())
     }

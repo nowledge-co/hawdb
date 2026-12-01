@@ -48,12 +48,33 @@ Coverage:
 - bounded automatic reclamation with a zero block-metadata budget: the complete
   block closure is retained, an unrelated orphan is reclaimed, and no
   descriptor or table read occurs;
+- allocation-free table decoding agrees with the full codec at one-byte and
+  header/entry/digest boundary cuts, and rejects every single-byte mutation of
+  the small empty/ordered fixtures (`checkpoint_block_table::stream::tests`,
+  existing storage unit lane; replay:
+  `cargo test --locked -p hawdb-storage --lib checkpoint_block_table::`);
 - automatic 4 MiB metadata reads resume across object-store reopen on a
   37,000-block generation whose table alone exceeds the allowance. Every
   partial pass retains live blocks, completion removes an orphan block and an obsolete generation with its metadata, and
   a later same-length metadata mutation invalidates the cached mark before
   any unlink. Fixture data files are installed without per-block sync to
-  isolate mark behavior; this is not publication/power-loss evidence;
+  isolate mark behavior; this is not publication/power-loss evidence. Table
+  bytes are streamed through a 64 KiB buffer and one wire frame;
+- the same 37,000-block fixture keeps two live generation roots under one
+  shared memory ledger and runtime controller. It refuses inside table decode
+  at both the aggregate cap and the controller, retains the unaccepted entry
+  and read offset, then resumes after admission recovers. Assertions cover
+  charged peak/live bytes, actual buffer capacity, orphan retention/removal,
+  measured-to-governed cache replacement, zero-ceiling eviction/rebuild,
+  root removal with a smaller budget, and release of every controller permit.
+  Owner: `checkpoint_block_publication::tests`; existing storage unit lane,
+  unchanged 4 MiB pass allowance and fixture scope. Replay:
+  `cargo test --locked -p hawdb-storage --lib automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget`;
+- shared mark-ledger ownership rejects a second root before allocation,
+  distinguishes local-cap refusal from controller refusal, resumes after
+  either limit recovers, and releases both owners' permits
+  (`immutable_object::block_mark::memory::tests`, existing storage unit lane;
+  replay: `cargo test --locked -p hawdb-storage --lib immutable_object::block_mark::`);
 - cancellation during a block flush: the accumulated records survive, the
   retry publishes them, and reopen returns every original record;
 - every I/O cut during canonical/spill finish and publication retains the

@@ -1098,36 +1098,71 @@ impl ImmutableObjectStore {
         let mut verify_budget = budget.max_verified_reachable_bytes;
         let mut closure_budget = ReclamationClosureBudget::new(budget.max_closure_metadata_bytes);
         closure_budget.progress = progress;
+        let mut _root_scan_memory = None;
+        let mut collect_block_roots = closure_budget.progress.is_some();
+        let mut block_roots = Vec::new();
         let mut pending: Vec<_> = roots.iter().copied().enumerate().collect();
-        while let Some((root_index, reference)) = pending.pop() {
-            if !visited.insert(reference) {
+        loop {
+            while let Some((root_index, reference)) = pending.pop() {
+                if !visited.insert(reference) {
+                    continue;
+                }
+                reachable.insert((reference.kind, reference.sha256));
+                if collect_block_roots && reference.kind == ObjectKind::CheckpointBlockManifest {
+                    if _root_scan_memory.is_none() {
+                        _root_scan_memory = Some(
+                            closure_budget
+                                .progress
+                                .as_mut()
+                                .expect("resumable root inventory")
+                                .root_scan_memory(roots.len())?,
+                        );
+                    }
+                    if block_roots.len() == roots.len() {
+                        return Err(ImmutableObjectError::BranchMetadataIncomplete(
+                            "block root inventory exceeds its admitted input envelope",
+                        ));
+                    }
+                    block_roots.push((root_index, reference));
+                    continue;
+                }
+                let validation = (|| {
+                    if !self.expand_reclamation_closure(
+                        root_index,
+                        reference,
+                        &mut pending,
+                        &mut closure_budget,
+                    )? {
+                        if reference.byte_length <= verify_budget {
+                            verify_budget -= reference.byte_length;
+                            self.verify(reference)?;
+                        } else {
+                            self.check_present(reference)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                validation.map_err(|source| ImmutableObjectError::ReclamationRoot {
+                    root: roots[root_index],
+                    source: Box::new(source),
+                })?;
+            }
+
+            if collect_block_roots {
+                // Discover the entire live root inventory before growing any mark.
+                // In particular, an admission refusal must not leave stale root
+                // charges permanently ahead of a newly selected generation.
+                if let Some(progress) = closure_budget.progress.as_mut() {
+                    progress.retain_roots(&visited);
+                }
+                for (_, root) in &block_roots {
+                    visited.remove(root);
+                }
+                pending = std::mem::take(&mut block_roots);
+                collect_block_roots = false;
                 continue;
             }
-            reachable.insert((reference.kind, reference.sha256));
-            let validation = (|| {
-                if !self.expand_reclamation_closure(
-                    root_index,
-                    reference,
-                    &mut pending,
-                    &mut closure_budget,
-                )? {
-                    if reference.byte_length <= verify_budget {
-                        verify_budget -= reference.byte_length;
-                        self.verify(reference)?;
-                    } else {
-                        self.check_present(reference)?;
-                    }
-                }
-                Ok(())
-            })();
-            validation.map_err(|source| ImmutableObjectError::ReclamationRoot {
-                root: roots[root_index],
-                source: Box::new(source),
-            })?;
-        }
-
-        if let Some(progress) = closure_budget.progress.as_mut() {
-            progress.retain_roots(&visited);
+            break;
         }
         let mut report = ObjectSweepReport {
             retry_required: closure_budget.retain_all_block_objects,

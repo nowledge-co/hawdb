@@ -502,7 +502,10 @@ impl GraphStore {
             &branch.head,
             limits,
             crate::branch_reclamation::ReclamationTrigger::Explicit,
-            &branch.block_mark_progress,
+            crate::branch_reclamation::BlockReclamationWork {
+                progress: &branch.block_mark_progress,
+                work: None,
+            },
         )?;
         durable.record_object_reclamation(&report);
         Ok(report)
@@ -513,12 +516,23 @@ impl GraphStore {
     /// Like every automatic pass, a failure is recorded, never returned.
     #[doc(hidden)]
     pub fn retry_pending_object_reclamation(&self) {
+        self.retry_pending_object_reclamation_with_work_context(
+            &crate::background::CheckpointWorkContext::default(),
+        );
+    }
+
+    /// Retry object debt with caller memory admission for retained block marks.
+    #[doc(hidden)]
+    pub fn retry_pending_object_reclamation_with_work_context(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+    ) {
         if self.ensure_usable().is_err() {
             return;
         }
         if let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
         {
-            durable.retry_object_reclamation(owner);
+            durable.retry_object_reclamation(owner, Some(work));
         }
     }
 
@@ -538,6 +552,19 @@ impl GraphStore {
     /// Returns how long the pass held the catalog metadata lock, if it ran.
     #[doc(hidden)]
     pub fn reclaim_discarded_checkpoint_objects(&self) -> Option<std::time::Duration> {
+        self.reclaim_discarded_checkpoint_objects_with_work_context(
+            &crate::background::CheckpointWorkContext::default(),
+        )
+    }
+
+    /// Discard cleanup with caller memory admission for retained block marks.
+    /// A zero memory ceiling evicts cached marks and defers any block closure
+    /// that needs allocation; ordinary monolithic cleanup can still proceed.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_checkpoint_objects_with_work_context(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Option<std::time::Duration> {
         if self.ensure_usable().is_err() {
             return None;
         }
@@ -546,7 +573,7 @@ impl GraphStore {
             return None;
         };
         durable
-            .reclaim_unreachable_objects_now(owner)
+            .reclaim_unreachable_objects_now(owner, Some(work))
             .map(std::time::Duration::from_micros)
     }
 

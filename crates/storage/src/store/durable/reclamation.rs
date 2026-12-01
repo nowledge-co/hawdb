@@ -129,6 +129,7 @@ impl DurableStore {
         previous_checkpoint_generation: u64,
         pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
         owner: Option<&DatabaseDirectoryLease>,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) {
         let mut debt = self.try_reclaim_old_generations(
             current_generation,
@@ -136,7 +137,7 @@ impl DurableStore {
             pinned_reader_generations,
         );
         debt.objects = match owner {
-            Some(owner) => self.try_reclaim_unreachable_objects(owner),
+            Some(owner) => self.try_reclaim_unreachable_objects_timed(owner, work).0,
             None => self.generation_reclamation_debt().objects,
         };
         // Filesystem work stays outside this lock. Publish the complete debt
@@ -152,8 +153,9 @@ impl DurableStore {
     pub(in crate::store) fn reclaim_unreachable_objects_now(
         &self,
         owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Option<u64> {
-        let (objects, lock_micros) = self.try_reclaim_unreachable_objects_timed(owner);
+        let (objects, lock_micros) = self.try_reclaim_unreachable_objects_timed(owner, work);
         self.generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -163,11 +165,15 @@ impl DurableStore {
 
     /// Retries only the immutable-object sweep, for a checkpoint request that
     /// found nothing new to publish while object debt remains.
-    pub(in crate::store) fn retry_object_reclamation(&self, owner: &DatabaseDirectoryLease) {
+    pub(in crate::store) fn retry_object_reclamation(
+        &self,
+        owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) {
         if !self.generation_reclamation_debt().objects.retry_required {
             return;
         }
-        let objects = self.try_reclaim_unreachable_objects(owner);
+        let objects = self.try_reclaim_unreachable_objects_timed(owner, work).0;
         self.generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -201,18 +207,12 @@ impl DurableStore {
     /// head and the catalog are synchronized before the first removal. Any
     /// deferral or failure keeps all objects and is recorded as retryable
     /// debt for the next checkpoint or reclamation call.
-    fn try_reclaim_unreachable_objects(
-        &self,
-        owner: &DatabaseDirectoryLease,
-    ) -> ObjectReclamationDebt {
-        self.try_reclaim_unreachable_objects_timed(owner).0
-    }
-
     /// The automatic pass, and how long it held the catalog metadata lock
     /// (`None` if it did not run under the lock).
     fn try_reclaim_unreachable_objects_timed(
         &self,
         owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> (ObjectReclamationDebt, Option<u64>) {
         let previous = self.generation_reclamation_debt().objects;
         if self.read_only {
@@ -235,7 +235,10 @@ impl DurableStore {
             &branch.head,
             crate::branch_reclamation::BranchReclamationLimits::automatic(),
             crate::branch_reclamation::ReclamationTrigger::Automatic,
-            &branch.block_mark_progress,
+            crate::branch_reclamation::BlockReclamationWork {
+                progress: &branch.block_mark_progress,
+                work,
+            },
         ) {
             Ok(report) => (
                 object_debt_from_report(&report, previous),

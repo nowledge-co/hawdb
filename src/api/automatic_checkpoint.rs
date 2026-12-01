@@ -2097,7 +2097,7 @@ fn run(
                             if let Some(probe) = probe {
                                 probe.observe();
                             }
-                            let result = reclaim_retired_generations(&mut retired, &pins);
+                            let result = reclaim_retired_generations(&mut retired, &pins, &task);
                             drop(wave);
                             state = control
                                 .state
@@ -2716,7 +2716,11 @@ fn run(
                 // Its content-addressed objects are not overwritten by a
                 // later preparation: reclaim them now, not at the next
                 // publication, or a store that never publishes leaks them.
-                source.store.reclaim_discarded_checkpoint_objects();
+                source
+                    .store
+                    .reclaim_discarded_checkpoint_objects_with_work_context(
+                        &discard_reclamation_work(),
+                    );
                 let mut state = control
                     .state
                     .lock()
@@ -3203,6 +3207,16 @@ fn continue_preparation(
     }
 }
 
+fn discard_reclamation_work() -> CheckpointWorkContext {
+    // The denied preparation/candidate has released its maintenance admission.
+    // Do not allocate new block-mark state outside that admission. Ordinary
+    // monolithic cleanup remains available; block cleanup records retry debt.
+    CheckpointWorkContext::new(
+        RuntimeTaskContext::default()
+            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0)),
+    )
+}
+
 /// A memory-refused round releases all of its working memory before the
 /// owner defers: the paused frame, its retained-memory leases and the fixed
 /// owner charge. Retrying a frame that keeps its memory can hold the governor
@@ -3216,7 +3230,9 @@ fn release_denied_preparation(source: &mut Source, report: &PreparationReport) {
         drop(preparing);
         // Partial content-addressed objects are reclaimed now, not at the
         // next publication.
-        source.store.reclaim_discarded_checkpoint_objects();
+        source
+            .store
+            .reclaim_discarded_checkpoint_objects_with_work_context(&discard_reclamation_work());
     }
 }
 
@@ -3401,14 +3417,26 @@ fn admit_retirement(
     Ok(RetirementAdmission::Deferred)
 }
 
-fn reclaim_retired_generations(retired: &mut Retired, pins: &Mutex<ReaderPins>) -> Result<()> {
+fn reclaim_retired_generations(
+    retired: &mut Retired,
+    pins: &Mutex<ReaderPins>,
+    task: &RuntimeTaskContext,
+) -> Result<()> {
     let pinned = pins
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .pinned_physical_generations();
+    let work = hawdb_storage::background::CheckpointWorkContext::new(
+        retired
+            .admission
+            .runtime
+            .task_context()
+            .cloned()
+            .unwrap_or_else(|| task.clone()),
+    );
     retired
         .candidate
-        .reclaim_published_generations_with_context(&mut retired.selected, &pinned)
+        .reclaim_published_generations_with_context_and_work(&mut retired.selected, &pinned, &work)
 }
 
 fn release_retired_state(retired: Retired) {

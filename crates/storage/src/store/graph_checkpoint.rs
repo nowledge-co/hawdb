@@ -1792,6 +1792,7 @@ impl GraphStore {
             // step. A denied step must leave its earlier plans in this state.
             let artifacts = plan.projected.take().expect("completed projection plan").1;
             Ok(PreparedCheckpoint {
+                reclamation_work: work.clone(),
                 _unpublished: plan.stage.as_mut().expect("owned preparation stage").unpublished.take(),
                 checkpoint_graph_catalog: catalog.clone(),
                 source_commit_epoch: commit_epoch,
@@ -2028,6 +2029,7 @@ impl GraphStore {
                 prepared.source_checkpoint_epoch,
                 pinned_reader_generations,
                 owner.as_deref(),
+                Some(&prepared.reclamation_work),
             );
         }
         self.reclaim_version_history();

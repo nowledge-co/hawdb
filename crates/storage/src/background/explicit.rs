@@ -197,6 +197,7 @@ impl CheckpointMemoryMeter {
         CheckpointWorkContext::new(
             RuntimeTaskContext::default().with_memory_controller(std::sync::Arc::new(self.clone())),
         )
+        .with_measured_memory()
     }
 }
 

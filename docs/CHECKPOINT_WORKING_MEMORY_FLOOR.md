@@ -102,6 +102,31 @@ as described below. Large inline records and a large block count may therefore
 require capacity above the default floor. Records exceeding the inline codec
 limit select the monolithic property-spill path during sizing preflight.
 
+Automatic block reclamation reads a table through one 64 KiB buffer and a
+116-byte wire frame. It never retains the full table encoding, a decoded table
+vector or a second block-reference vector. All cached roots of one admitted
+branch share a 256 MiB admission ledger. Its conservative envelope includes a
+256 KiB root allowance, 384 bytes per retained reference (including temporary
+sweep copies), bounded non-table decode scratch, and allocation-owner metadata.
+Allocator bookkeeping and the pinned standard-library tree layout remain
+platform assumptions; ledger peaks are admitted envelopes, not RSS measurements.
+The caller's maintenance memory controller also admits each growth before it
+allocates. Permits stay with partial/completed marks until eviction or runtime
+closure, without retaining execution slots. Root inventory is collected and
+stale marks are removed before new marks grow. A resource refusal keeps the
+pending table entry and offset and authorizes no removal; automatic maintenance
+records retry debt. A closure exceeding this cache budget may need root release
+or explicit reclamation, which retains full binding verification. The cache
+budget is a maintenance resource policy, not an on-disk table validity limit.
+
+An exempt measured-only pass cannot supply governor admission for a later
+admitted pass: that cache is freed and rebuilt under the governor. Cleanup after
+a memory-denied preparation has released its maintenance admission uses a zero
+memory ceiling, releases cached marks and defers block cleanup instead of
+allocating outside admission. Ordinary monolithic cleanup still runs; a later
+admitted pass can rebuild the block mark. These post-commit refusals do not
+change the selected generation or the checkpoint acknowledgement.
+
 The measurements below describe the default monolithic layout, not block-mode
 memory qualification.
 

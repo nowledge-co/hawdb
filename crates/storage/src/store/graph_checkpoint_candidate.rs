@@ -755,6 +755,7 @@ impl GraphStore {
                     previous_generation,
                     Some(pinned_reader_generations),
                     owner.as_deref(),
+                    None,
                 );
             }
             self.reclaim_version_history();
@@ -1009,6 +1010,7 @@ impl CheckpointCandidate {
             previous,
             Some(pinned_reader_generations),
             owner.as_deref(),
+            None,
         );
         Ok(())
     }

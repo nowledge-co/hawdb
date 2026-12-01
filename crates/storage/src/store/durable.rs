@@ -226,6 +226,7 @@ pub(super) use hawdb_storage::checkpoint::CheckpointImage;
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedCheckpoint {
+    pub(super) reclamation_work: crate::background::CheckpointWorkContext,
     pub(super) _unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
     pub(super) checkpoint_graph_catalog: super::Catalog,
     pub(super) source_commit_epoch: u64,

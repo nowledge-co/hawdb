@@ -1129,7 +1129,31 @@ fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
         )
         .is_err());
     assert!(store.object_path(orphan).exists());
+    let controller =
+        crate::background::checkpoint_charge_tests::BudgetController::new(64 * 1024 * 1024);
     let mut progress = BlockMarkProgress::default();
+    let meter = crate::background::CheckpointMemoryMeter::default();
+    progress.configure(64 * 1024 * 1024, meter.work_context());
+    assert!(
+        store
+            .sweep_unreachable_bounded(
+                &[published.manifest()],
+                &Default::default(),
+                budget,
+                &mut || Ok(()),
+                Some(&mut progress)
+            )
+            .unwrap()
+            .retry_required
+    );
+    assert!(progress.memory_metrics().0 > 0);
+    assert!(meter.peak_bytes() > 0);
+    progress.configure(64 * 1024 * 1024, controller.work());
+    assert_eq!(
+        progress.memory_metrics().0,
+        0,
+        "measured-only cache was adopted without governor admission"
+    );
     let mut finished = false;
     for pass in 0..8 {
         // Production reopens the object-store facade each automatic pass;
@@ -1171,6 +1195,179 @@ fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
         "automatic mark did not complete with its unchanged finite budget"
     );
     verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+    // A second live generation shares the data/table but owns a distinct
+    // manifest. Both retained marks must be charged to the same governor and
+    // ledger; a refusal inside its table retains the unaccepted child/offset.
+    let binding = CheckpointBlockManifest::from_table_and_descriptors(
+        &store,
+        8,
+        10,
+        &CheckpointBlockTable::new(plan.entries().copied().collect()).unwrap(),
+        published.descriptors().to_vec(),
+    )
+    .unwrap();
+    let encoded = checkpoint_block_manifest::encode(&binding).unwrap();
+    let second_root = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlockManifest,
+        BLOCK_MANIFEST_FORMAT_VERSION,
+        &encoded,
+    );
+    store.publish(second_root, &encoded).unwrap();
+    store.publish(orphan, b"orphan block").unwrap();
+    let first_charge = controller.live.load(std::sync::atomic::Ordering::SeqCst);
+    let denied_ceiling = first_charge + 2 * 1024 * 1024;
+    progress.configure(denied_ceiling as usize, controller.work());
+    let error = store
+        .sweep_unreachable_bounded(
+            &[second_root, published.manifest()],
+            &Default::default(),
+            budget,
+            &mut || Ok(()),
+            Some(&mut progress),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("remaining reservation"),
+        "{error}"
+    );
+    assert!(
+        progress.pending_table_child(second_root).is_some(),
+        "hard ledger refusal lost the pending entry"
+    );
+    assert!(store.object_path(orphan).exists());
+    controller
+        .budget
+        .store(denied_ceiling, std::sync::atomic::Ordering::SeqCst);
+    progress.configure(64 * 1024 * 1024, controller.work());
+    let error = store
+        .sweep_unreachable_bounded(
+            &[second_root, published.manifest()],
+            &Default::default(),
+            budget,
+            &mut || Ok(()),
+            Some(&mut progress),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("admission denied"), "{error}");
+    let (stopped_offset, _) = progress
+        .pending_table_child(second_root)
+        .expect("refusal must retain a consumed table entry");
+    assert!(stopped_offset >= 64 * 1024);
+    assert!(store.object_path(orphan).exists());
+    let (live, peak, buffered) = progress.memory_metrics();
+    assert_eq!(
+        live as u64,
+        controller.live.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(live > first_charge as usize);
+    assert!(peak <= 64 * 1024 * 1024);
+    assert!(buffered <= 64 * 1024, "retained a whole table: {buffered}");
+    assert!(controller.peak.load(std::sync::atomic::Ordering::SeqCst) <= denied_ceiling);
+    controller
+        .budget
+        .store(64 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+    let mut resumed = false;
+    for _ in 0..8 {
+        progress.configure(64 * 1024 * 1024, controller.work());
+        let report = store
+            .sweep_unreachable_bounded(
+                &[second_root, published.manifest()],
+                &Default::default(),
+                budget,
+                &mut || Ok(()),
+                Some(&mut progress),
+            )
+            .unwrap();
+        if !report.retry_required {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(
+        resumed,
+        "multiple live roots did not resume after memory refusal"
+    );
+    assert!(!store.object_path(orphan).exists());
+    verify_checkpoint_block_generation(&store, second_root).unwrap();
+    let (live, peak, _) = progress.memory_metrics();
+    assert!(
+        live > first_charge as usize * 3 / 2,
+        "second root was not admitted"
+    );
+    assert!(peak <= 64 * 1024 * 1024);
+    assert_eq!(
+        live as u64,
+        controller.live.load(std::sync::atomic::Ordering::SeqCst)
+    );
+    // Memory-denied automatic preparation has already dropped its admission.
+    // A zero-ceiling cleanup must evict retained charges and defer block GC,
+    // then a fresh admitted pass must rebuild and complete safely.
+    store.publish(orphan, b"orphan block").unwrap();
+    progress.configure(
+        64 * 1024 * 1024,
+        crate::background::CheckpointWorkContext::new(
+            hawdb_core::RuntimeTaskContext::default()
+                .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0)),
+        ),
+    );
+    assert_eq!(controller.live.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(store
+        .sweep_unreachable_bounded(
+            &[second_root, published.manifest()],
+            &Default::default(),
+            budget,
+            &mut || Ok(()),
+            Some(&mut progress)
+        )
+        .is_err());
+    assert!(store.object_path(orphan).exists());
+    let mut rebuilt = false;
+    for _ in 0..8 {
+        progress.configure(64 * 1024 * 1024, controller.work());
+        if !store
+            .sweep_unreachable_bounded(
+                &[second_root, published.manifest()],
+                &Default::default(),
+                budget,
+                &mut || Ok(()),
+                Some(&mut progress),
+            )
+            .unwrap()
+            .retry_required
+        {
+            rebuilt = true;
+            break;
+        }
+    }
+    assert!(rebuilt);
+    assert!(!store.object_path(orphan).exists());
+    // Dropping a retained root must free its charge before a smaller root
+    // inventory grows a new mark, even when the old cache fills that budget.
+    let smaller_limit = first_charge as usize + 1024 * 1024;
+    let mut pruned = false;
+    for _ in 0..8 {
+        progress.configure(smaller_limit, controller.work());
+        if !store
+            .sweep_unreachable_bounded(
+                &[published.manifest()],
+                &Default::default(),
+                budget,
+                &mut || Ok(()),
+                Some(&mut progress),
+            )
+            .unwrap()
+            .retry_required
+        {
+            pruned = true;
+            break;
+        }
+    }
+    assert!(pruned, "stale roots prevented bounded-cache reclamation");
+    assert!(progress.memory_metrics().0 <= smaller_limit);
+    assert_eq!(
+        progress.memory_metrics().0 as u64,
+        controller.live.load(std::sync::atomic::Ordering::SeqCst)
+    );
     // A same-length metadata mutation invalidates the completed mark. No
     // cached closure may authorize unlink after the native stamp changes.
     let path = store.object_path(references.table());
@@ -1178,15 +1375,23 @@ fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
     bytes[20] ^= 1;
     std::fs::write(&path, bytes).unwrap();
     store.publish(orphan, b"orphan block").unwrap();
-    assert!(store
+    // Streaming validates the first corrupt entry immediately, before the
+    // whole-table digest is available on the next bounded pass.
+    let error = store
         .sweep_unreachable_bounded(
             &[published.manifest()],
             &Default::default(),
             budget,
             &mut || Ok(()),
-            Some(&mut progress)
+            Some(&mut progress),
         )
-        .is_ok());
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("bucket range endpoints are inverted"),
+        "{error}"
+    );
     assert!(store.object_path(orphan).exists());
     assert!(store
         .sweep_unreachable_bounded(
@@ -1198,5 +1403,7 @@ fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
         )
         .is_err());
     assert!(store.object_path(orphan).exists());
+    drop(progress);
+    assert_eq!(controller.live.load(std::sync::atomic::Ordering::SeqCst), 0);
     cleanup(&root);
 }
