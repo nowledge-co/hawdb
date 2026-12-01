@@ -163,6 +163,9 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub cleanup_options: SearchProjectionCleanupOptions,
 }
 
+/// Default `rabitq_build_memory_bytes`: the vector index build budget.
+const DEFAULT_RABITQ_BUILD_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
 impl Default for SearchOutOfCoreGenerationBuildOptions {
     fn default() -> Self {
         Self {
@@ -187,7 +190,8 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             lexical_max_document_source_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
             lexical_max_document_tokens: NonZeroUsize::new(1_000_000).unwrap(),
             rabitq_segment_rows: NonZeroUsize::new(1_024).unwrap(),
-            rabitq_build_memory_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            rabitq_build_memory_bytes: NonZeroUsize::new(DEFAULT_RABITQ_BUILD_MEMORY_BYTES)
+                .unwrap(),
             rabitq_transform_seed: 0x534b_4549_4e56_5134,
             vector_backend: Some(Default::default()),
             #[cfg(feature = "vector-search")]
@@ -677,7 +681,10 @@ impl SearchOutOfCoreGenerationWriter {
 
     /// Compacts one bounded run of adjacent immutable segments at the same level.
     ///
-    /// The policy selects at most its configured input-byte budget. The staged
+    /// The policy selects at most its configured input-byte budget, and only
+    /// a run whose vectors fit the vector index build bound of `options` (see
+    /// [`SearchOutOfCoreSegmentCompactionPolicy`]); `None` means no run is
+    /// eligible. The staged
     /// replacement is published only if the reader generation remains active;
     /// cancellation or a stale generation leaves the active manifest unchanged.
     pub fn compact_segments(
@@ -688,17 +695,43 @@ impl SearchOutOfCoreGenerationWriter {
         Self::compact_segments_with_context(reader, policy, options, RuntimeTaskContext::default())
     }
 
-    /// Returns the QoS work plan for the next bounded segment compaction.
+    /// Returns the QoS work plan for the next bounded segment compaction
+    /// under default build options.
     ///
     /// The plan performs only manifest selection; it does not read or stage
-    /// source artifacts. If the manifest has no eligible same-level run within
-    /// the policy budget, this returns `None`.
+    /// source artifacts. If the manifest has no eligible run within the policy
+    /// budget and the vector build bound (see
+    /// [`SearchOutOfCoreSegmentCompactionPolicy`]), this returns `None`. Use
+    /// [`Self::segment_compaction_work_plan_with_options`] when the
+    /// compaction will run with other build options.
     pub fn segment_compaction_work_plan(
         reader: &super::SearchOutOfCoreReader,
         policy: SearchOutOfCoreSegmentCompactionPolicy,
         hint: hawdb_qos::BackgroundWorkHint,
     ) -> Result<Option<hawdb_qos::BackgroundWorkPlan>> {
-        compaction::segment_background_work_plan(reader, policy, hint)
+        compaction::segment_background_work_plan(
+            reader,
+            policy,
+            compaction::VectorBuildInputs::default_options(),
+            hint,
+        )
+    }
+
+    /// Returns the QoS work plan for the compaction that `options` would run.
+    /// The vector build bound comes from `options` bound to the active
+    /// generation, exactly as the compaction itself selects.
+    pub fn segment_compaction_work_plan_with_options(
+        reader: &super::SearchOutOfCoreReader,
+        policy: SearchOutOfCoreSegmentCompactionPolicy,
+        options: &SearchOutOfCoreGenerationBuildOptions,
+        hint: hawdb_qos::BackgroundWorkHint,
+    ) -> Result<Option<hawdb_qos::BackgroundWorkPlan>> {
+        compaction::segment_background_work_plan(
+            reader,
+            policy,
+            compaction::VectorBuildInputs::of(options),
+            hint,
+        )
     }
 
     /// Compacts segments under the caller's cancellation and resource context.
@@ -708,7 +741,7 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-        compaction::compact(reader, policy, options, task)
+        compaction::compact(reader, policy, options, task, None)
     }
 
     /// Schedules one bounded segment compaction through a host-owned QoS scheduler.
@@ -744,7 +777,7 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
-        compaction::scheduled(reader, scheduler, policy, hint, options, task)
+        compaction::scheduled(reader, scheduler, policy, hint, options, task, None)
     }
 
     /// Stages one bounded segment compaction without publishing it.
@@ -771,7 +804,7 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
-        compaction::prepare(reader, policy, options, task)
+        compaction::prepare(reader, policy, options, task, None)
     }
 
     /// Builds and publishes one generation. For preparation outside an outer

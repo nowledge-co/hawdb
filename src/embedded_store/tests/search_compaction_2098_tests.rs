@@ -3,11 +3,13 @@
 
 //! Search segment compaction through the embedded facade (#2098).
 //!
-//! `compact_search_projection_segments_with_context` binds its task to the
-//! maintenance permit and adds a memory reservation, but builds its
+//! `compact_search_projection_segments_with_context` used to build its
 //! `BuildMemory` without a host admission (unlike the delta path, which goes
-//! through `SearchGenerationAdmission::from_permit`). These tests record what
-//! generation cleanup does after such a compaction.
+//! through `SearchGenerationAdmission::from_permit`), so every compaction's
+//! generation cleanup refused with "bound cleanup requires the originating
+//! admission". It now runs the build under its permit. Its selection also
+//! skips merges whose vectors exceed the DiskANN build bound instead of
+//! selecting them and being refused on every call.
 
 use super::*;
 use crate::search::{
@@ -190,7 +192,6 @@ fn compact_through_handle(
 /// verifies the new closure and reclaims superseded generation files.
 #[test]
 #[cfg(feature = "background-maintenance")]
-#[ignore = "#2098"]
 fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     let (root, handle, options) = four_segment_store("issue_2098_handle_compaction_cleanup");
     let search_path = root.join("search");
@@ -217,7 +218,8 @@ fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     );
     check_search(&reopened, "after reopen");
 
-    // A later delta publication (permit-backed admission) runs its own cleanup.
+    // A later delta publication (permit-backed admission) runs its own
+    // cleanup; before #2098 it was what reclaimed the compactions' leftovers.
     let later = reopened
         .apply_search_projection_delta_and_checkpoint(delta(BOOTSTRAP_DOCUMENTS + 4))
         .unwrap()
@@ -232,8 +234,8 @@ fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     );
     let planted = plant_obsolete(&search_path);
 
-    // Evidence that the leftovers were reclaimable: the explicit cleanup
-    // entry point (Foreground typed-maintenance admission) reclaims them.
+    // The explicit cleanup entry point (Foreground typed-maintenance
+    // admission) still reclaims a planted obsolete file.
     let explicit = reopened
         .retry_search_projection_cleanup(Default::default())
         .unwrap();
@@ -255,9 +257,55 @@ fn issue_2098_handle_compaction_reclaims_superseded_generations() {
     for observation in [&first, &second] {
         assert_eq!(observation.source_segment_count, 2, "{observation:#?}");
         assert!(!observation.closure_unverified, "{observation:#?}");
+        assert!(!observation.retry_required, "{observation:#?}");
+        assert_eq!(observation.pending_stages, 0, "{observation:#?}");
         assert!(!observation.planted_survived, "{observation:#?}");
         assert!(observation.deleted_files > 0, "{observation:#?}");
     }
+}
+
+/// The cleanup-retry flag a host polls stays clear after a handle compaction,
+/// and the compaction itself, not a later delta, removes the superseded
+/// segment generations.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
+    let (root, handle, _) = four_segment_store("issue_2098_handle_compaction_retry_flag");
+    let search_path = root.join("search");
+    let before = file_generations(&search_path);
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let outcome = report
+        .compaction()
+        .expect("a compaction ran")
+        .build()
+        .cleanup_outcome();
+    let after = file_generations(&search_path);
+    eprintln!("cleanup {outcome:?}; generations {before:?} -> {after:?}");
+    assert!(!outcome.retry_required, "{outcome:?}");
+    assert!(!outcome.closure_unverified, "{outcome:?}");
+    assert_eq!(outcome.pending_files, 0, "{outcome:?}");
+    assert!(outcome.deleted_files > 0, "{outcome:?}");
+    // The two merged segments' generations are gone; the unselected ones and
+    // the new generation remain.
+    let before: Vec<u64> = before.into_iter().collect();
+    let newest = *after.last().unwrap();
+    assert!(newest > before[3]);
+    assert_eq!(
+        after,
+        BTreeSet::from([before[2], before[3], newest]),
+        "{before:?}"
+    );
+    check_search(&handle, "after compaction");
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// Reference: the same store state compacted through the unbound,
@@ -558,7 +606,7 @@ fn assert_never_refused(outcomes: &[Outcome]) {
 /// admitted CPU slot, so this full-size run is opt-in.
 #[test]
 #[cfg(feature = "background-maintenance")]
-#[ignore = "#2098; full size, ~1 hour"]
+#[ignore = "full size, ~1 hour (#2098)"]
 fn issue_2098_full_size_compaction_of_full_segments_fits_diskann_budget() {
     let segment = crate::SearchOutOfCoreGenerationBuildOptions::default()
         .max_content_documents
@@ -577,7 +625,6 @@ fn issue_2098_full_size_compaction_of_full_segments_fits_diskann_budget() {
 /// budget shrunk so that 512 fit and 1024 (a two-segment merge) do not.
 #[test]
 #[cfg(feature = "background-maintenance")]
-#[ignore = "#2098"]
 fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
     const PER_DELTA: usize = 512;
     let budget = hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(
@@ -594,4 +641,21 @@ fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
     let outcomes =
         run_vector_compactions("issue_2098_scaled_diskann", maintenance, PER_DELTA, 3, 4);
     assert_never_refused(&outcomes);
+    // The vector-free bootstrap merges with the first delta (512 vectors fit).
+    // The two remaining level-0 deltas would need 1024 and are never selected:
+    // the next call stops cleanly instead of being refused every time.
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Completed {
+                sources: 2,
+                documents: BOOTSTRAP_DOCUMENTS + 3 * PER_DELTA,
+                vectors: PER_DELTA,
+            },
+            Outcome::Stopped(format!(
+                "{:?}",
+                SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+            )),
+        ]
+    );
 }

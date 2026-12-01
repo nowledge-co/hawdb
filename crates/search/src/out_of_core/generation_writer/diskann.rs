@@ -185,7 +185,7 @@ impl DiskAnnArtifactBuilder {
     }
 }
 
-fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBError {
+pub(super) fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBError {
     match error {
         hawdb_vector_projection::ProjectionError::ResourceBudgetExceeded {
             required,

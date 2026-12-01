@@ -370,6 +370,32 @@ existing higher level. The hard input limit remains 256 MiB by default and
 includes lexical artifacts and any rewritten mutation closure. Reader, writer,
 output-artifact and operation-memory limits remain independent.
 
+Selection also respects the vector index build (#2098). A DiskANN output
+builds its complete graph in memory under `rabitq_build_memory_bytes` (64 MiB
+by default, about 4.36 KB per vector at d = 1024, so at most 15,387 vectors)
+and refuses a larger source without a retry. A run is therefore eligible only
+if the stored vectors of its segments fit `DiskAnnIndex::build_memory_bound`
+for the build options, the active backend (an inherited backend or vector
+index binding wins) and the embedding dimension. A run within the byte limits
+whose vectors do not fit shrinks to its longest fitting prefix of at least two
+segments, or is skipped; crisis pairs follow the same rule. When nothing fits
+the attempt does no work and reports `NoEligibleSegments`, which stays stable
+until the manifest, the policy or the build options change, so a host calling
+compaction periodically does not reselect and re-refuse the same merge.
+Segments that cannot merge within the bound remain separate (searches fan out
+over them); raising `rabitq_build_memory_bytes` lets them merge. RaBitQ builds
+stream fixed-size row segments and have no count-dependent bound. The work
+plan (`segment_compaction_work_plan_with_options`) applies the same rule as
+the compaction it describes.
+
+The embedded handle's `compact_search_projection_segments_with_context` runs
+the build under its Background Maintenance permit
+(`SearchGenerationAdmission::from_permit`, as incremental deltas do), so the
+compaction's own generation cleanup verifies the new closure and reclaims the
+superseded generations. It compacts the store's pinned reader snapshot,
+refreshed first (a no-op when the durable head is unchanged), rather than
+opening a second reader.
+
 Hosts run attempts through the existing scheduled background API. A busy
 scheduler defers before staging; cancellation or a budget failure preserves the
 active generation. One call performs at most one merge, rather than synchronously

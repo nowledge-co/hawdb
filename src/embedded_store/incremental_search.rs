@@ -15,7 +15,6 @@
 use super::*;
 use crate::search::{
     SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
-    SearchOutOfCoreGenerationWriter,
 };
 use std::num::NonZeroU64;
 
@@ -102,52 +101,80 @@ impl EmbeddedStoreHandle {
     /// Large artifact reads run without holding the store's write lock. Queries
     /// keep their pinned generation, and a concurrent publisher makes the
     /// compaction fail its generation check instead of replacing newer data.
+    ///
+    /// The build runs under this call's Background Maintenance permit
+    /// (`SearchGenerationAdmission::from_permit`), so the compaction's own
+    /// generation cleanup reclaims the superseded generations (#2098).
+    ///
+    /// Selection only picks a merge whose stored vectors fit the DiskANN
+    /// build bound of the configured build options
+    /// (`rabitq_build_memory_bytes`, the backend's degree and beam, and the
+    /// projection's dimension), shrinking a wider run to a fitting prefix.
+    /// When no run fits, the call returns `Ok` with stop reason
+    /// `SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments` and
+    /// does no work; it is never refused for the vector build budget, so
+    /// a periodic host does not loop on a refusal. Raising
+    /// `rabitq_build_memory_bytes` lets larger merges proceed.
     pub fn compact_search_projection_segments_with_context(
         &self,
         policy: crate::search::SearchOutOfCoreSegmentCompactionPolicy,
         hint: hawdb_qos::BackgroundWorkHint,
         task: RuntimeTaskContext,
     ) -> Result<crate::search::ScheduledSearchOutOfCoreSegmentCompactionReport> {
-        let permit = self.admit_search_projection_maintenance_context(
+        let permit = std::sync::Arc::new(self.admit_search_projection_maintenance_context(
             RuntimeWorkPriority::Background,
             0,
             &task,
-        )?;
-        let (path, options, scheduler) = {
-            let store = self.read_store()?;
+        )?);
+        let (reader, options, scheduler) = {
+            let mut store = self.write_store()?;
             store.graph.check_runtime_context(&task)?;
-            let (path, options) = store
+            let options = store
                 .out_of_core_search_projection
                 .as_ref()
                 .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(_, options)| options.clone())
                 .ok_or_else(|| {
                     HawDBError::Semantic(
                         "segment compaction requires incremental search maintenance".into(),
                     )
                 })?;
+            // Attach the durable head (a no-op when it is unchanged) and pin
+            // the store's immutable snapshot instead of opening a second,
+            // uncharged reader over every segment.
+            store.refresh_incremental_search_reader()?;
+            let reader = store
+                .out_of_core_search_projection
+                .as_ref()
+                .map(|projection| projection.reader.clone())
+                .ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
             (
-                path.clone(),
-                options.clone(),
+                reader,
+                options,
                 store.graph.database().local_qos_scheduler(),
             )
         };
-        let projection = OutOfCoreSearchProjection::open_incremental(&path, options.clone())?;
-        let task = permit.bind_task_context(task).with_memory_reservation(
-            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0),
-        );
-        let result =
-            SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
-                &projection.reader,
+        let task = task.with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
+            options.working_memory_bytes.get(),
+            0,
+        ));
+        let result = SearchGenerationAdmission::from_permit(permit.clone())
+            .compact_scheduled_background_segments(
+                &reader,
                 &scheduler,
                 policy,
                 hint,
                 options.build_options,
                 task,
             );
+        drop(reader);
         // Publication may have completed even if its response was lost. Refresh
         // on execution errors too; never infer rollback from an error alone.
         let mut store = self.write_store()?;
         store.refresh_incremental_search_reader()?;
+        drop(permit);
         result
     }
 

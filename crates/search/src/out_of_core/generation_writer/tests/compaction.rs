@@ -721,6 +721,169 @@ fn compaction_promotes_only_complete_same_level_runs() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Level-0 segments holding `vectors[i]` 2-d vectors each, oldest first.
+#[cfg(feature = "vector-search")]
+fn vector_segments_root(name: &str, vectors: &[usize]) -> PathBuf {
+    let root = test_dir(name);
+    let mut next = 0;
+    {
+        let mut writer =
+            SearchOutOfCoreGenerationWriter::create(&root, Default::default()).unwrap();
+        for _ in 0..vectors[0] {
+            writer.push(document(next)).unwrap();
+            next += 1;
+        }
+        writer.finish().unwrap();
+    }
+    for &count in &vectors[1..] {
+        let reader = SearchOutOfCoreReader::open(&root).unwrap();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            SearchProjectionDelta {
+                upserts: (next..next + count).map(appended_row).collect(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        next += count;
+    }
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.manifest.segments.len(), vectors.len());
+    root
+}
+
+/// Default build options whose DiskANN budget admits exactly `vectors`
+/// 2-d vectors.
+#[cfg(feature = "vector-search")]
+fn diskann_budget_options(vectors: usize) -> SearchOutOfCoreGenerationBuildOptions {
+    let defaults = SearchOutOfCoreGenerationBuildOptions::default();
+    let config =
+        crate::vector_index::diskann_build_config(defaults.vector_backend.unwrap(), usize::MAX)
+            .expect("the default backend is DiskANN");
+    let bound = |count| {
+        hawdb_vector_projection::diskann::DiskAnnIndex::build_memory_bound(count, 2, config)
+            .unwrap()
+    };
+    assert!(bound(vectors + 1) > bound(vectors));
+    SearchOutOfCoreGenerationBuildOptions {
+        rabitq_build_memory_bytes: NonZeroUsize::new(bound(vectors)).unwrap(),
+        ..defaults
+    }
+}
+
+#[cfg(feature = "vector-search")]
+fn segment_ids(root: &Path) -> Vec<u64> {
+    let reader = SearchOutOfCoreReader::open(root).unwrap();
+    reader
+        .manifest
+        .segments
+        .iter()
+        .map(|segment| segment.segment_id)
+        .collect()
+}
+
+#[cfg(feature = "vector-search")]
+fn fan_in(fan_in: usize) -> SearchOutOfCoreSegmentCompactionPolicy {
+    SearchOutOfCoreSegmentCompactionPolicy::new(
+        NonZeroUsize::new(fan_in).unwrap(),
+        NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap()
+}
+
+/// #2098: selection only picks a merge whose vectors fit the DiskANN build
+/// bound. A pair that fits is chosen, a pair that does not is skipped, a wider
+/// run shrinks to its fitting prefix, and when nothing fits no merge is
+/// selected (rather than one the build would refuse).
+#[test]
+#[cfg(feature = "vector-search")]
+fn compaction_selects_only_merges_that_fit_the_diskann_build_bound() {
+    let selected = |root: &Path, policy, options: &SearchOutOfCoreGenerationBuildOptions| {
+        let reader = SearchOutOfCoreReader::open(root).unwrap();
+        super::super::compaction::selected_segment_ids(&reader, policy, options).unwrap()
+    };
+    let fits_three = diskann_budget_options(3);
+
+    // Vectors per segment: 1, 6, 1, 1.
+    let root = vector_segments_root("compaction_diskann_pairs", &[1, 6, 1, 1]);
+    let ids = segment_ids(&root);
+    // Unlimited by the bound (64 MiB default), the first pair is chosen.
+    assert_eq!(
+        selected(&root, fan_in(2), &Default::default()),
+        Some((ids[0], ids[1]))
+    );
+    // With room for three vectors, both pairs touching the 6-vector segment
+    // are skipped and the fitting pair is chosen.
+    assert_eq!(
+        selected(&root, fan_in(2), &fits_three),
+        Some((ids[2], ids[3]))
+    );
+    // Neither three-segment run has a fitting prefix: no merge.
+    assert_eq!(selected(&root, fan_in(3), &fits_three), None);
+    // The work plan agrees with the compaction it describes.
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert!(
+        SearchOutOfCoreGenerationWriter::segment_compaction_work_plan_with_options(
+            &reader,
+            fan_in(3),
+            &fits_three,
+            BackgroundWorkHint::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        fan_in(3),
+        fits_three.clone()
+    )
+    .unwrap()
+    .is_none());
+    // The selected pair builds within the bound; afterwards the remaining
+    // runs either exceed it or mix levels, so selection stops cleanly.
+    let report =
+        SearchOutOfCoreGenerationWriter::compact_segments(&reader, fan_in(2), fits_three.clone())
+            .unwrap()
+            .expect("the fitting pair compacts");
+    assert_eq!(report.source_segment_count(), 2);
+    assert_eq!(report.build().vector_document_count, 2);
+    drop(reader);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(reader.manifest.segments.len(), 3);
+    assert!(SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        fan_in(2),
+        fits_three.clone()
+    )
+    .unwrap()
+    .is_none());
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+
+    // Vectors per segment: 1, 1, 6. The three-segment run shrinks to the
+    // fitting pair at its start.
+    let root = vector_segments_root("compaction_diskann_shrink", &[1, 1, 6]);
+    let ids = segment_ids(&root);
+    assert_eq!(
+        selected(&root, fan_in(3), &Default::default()),
+        Some((ids[0], ids[2]))
+    );
+    assert_eq!(
+        selected(&root, fan_in(3), &fits_three),
+        Some((ids[0], ids[1]))
+    );
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(&reader, fan_in(3), fits_three)
+        .unwrap()
+        .expect("the shrunk run compacts");
+    assert_eq!(report.source_segment_count(), 2);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn compaction_defers_when_the_selected_artifacts_exceed_its_byte_budget() {
     let root = append_only_root("compaction_budget", 2);
