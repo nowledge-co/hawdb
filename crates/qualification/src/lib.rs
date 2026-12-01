@@ -814,33 +814,49 @@ fn wait_for_automatic_checkpoint(
     }
 }
 
-fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
+/// The soak's executor memory limits, derived from its budget and data size.
+///
+/// The background DISTINCT and cartesian rounds spill the whole dataset in
+/// `blocking_operator_bytes` chunks, so one query can hold about
+/// `raw bytes / blocking_operator_bytes` live runs (about 1,000 at 16,384
+/// nodes of 4.2 KiB and 64 KiB chunks). The shared live-run cap of the spill
+/// directory is therefore derived like the per-query cap instead of keeping
+/// the executor default of 512 (#2124). One background query spills at a
+/// time (`background_task_limit` is one), so one query's cap bounds the pool.
+fn execution_memory_config(config: &MixedSoakConfig) -> ExecutionMemoryConfig {
     let raw_bytes = raw_dataset_bytes(config);
     let batch_payload_bytes =
         usize::try_from((config.runtime_memory_budget_bytes / 16).clamp(8 * 1024, 256 * 1024))
             .unwrap_or(256 * 1024);
-    let max_spill_runs = config.node_count.saturating_mul(2).max(2);
+    let max_spill_runs = NonZeroUsize::new(config.node_count.saturating_mul(2).max(2)).unwrap();
     let merge_levels = usize::BITS.saturating_sub(config.node_count.leading_zeros());
     let spill_amplification = u64::from(merge_levels).saturating_add(2);
+    let defaults = ExecutionMemoryConfig::default();
+    ExecutionMemoryConfig {
+        batch_rows: NonZeroUsize::new(256).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(batch_payload_bytes).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(config.blocking_operator_bytes).unwrap(),
+        max_spill_bytes: NonZeroU64::new(
+            raw_bytes
+                .saturating_mul(spill_amplification)
+                .max(1024 * 1024),
+        )
+        .unwrap(),
+        max_spill_runs,
+        max_total_spill_runs: max_spill_runs.max(defaults.max_total_spill_runs),
+        spill_directory: config.database_path.with_extension("spill"),
+        ..defaults
+    }
+}
+
+fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
+    let raw_bytes = raw_dataset_bytes(config);
     let database = DatabaseConfig {
         max_read_result_rows: Some(config.node_count.saturating_add(16)),
         max_read_result_payload_bytes: Some(
             usize::try_from(config.result_budget_bytes).unwrap_or(usize::MAX),
         ),
-        execution_memory: ExecutionMemoryConfig {
-            batch_rows: NonZeroUsize::new(256).unwrap(),
-            batch_payload_bytes: NonZeroUsize::new(batch_payload_bytes).unwrap(),
-            blocking_operator_bytes: NonZeroUsize::new(config.blocking_operator_bytes).unwrap(),
-            max_spill_bytes: NonZeroU64::new(
-                raw_bytes
-                    .saturating_mul(spill_amplification)
-                    .max(1024 * 1024),
-            )
-            .unwrap(),
-            max_spill_runs: NonZeroUsize::new(max_spill_runs).unwrap(),
-            spill_directory: config.database_path.with_extension("spill"),
-            ..ExecutionMemoryConfig::default()
-        },
+        execution_memory: execution_memory_config(config),
         mutation_limits: MutationLimits {
             max_affected_rows: NonZeroUsize::new(1_024).unwrap(),
             max_operations: NonZeroUsize::new(1_024).unwrap(),
@@ -1354,6 +1370,30 @@ mod tests {
         // went backwards.
         assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 8)).is_err());
         assert!(refused_checkpoint_published_nothing(state(3, 7), state(2, 7)).is_err());
+    }
+
+    #[test]
+    fn soak_spill_pool_holds_one_query_spilling_the_whole_dataset() {
+        // Nowledge Mem's sizing (#2124): 16,384 nodes of about 4.2 KiB spill
+        // in 64 KiB blocking-operator chunks, about 1,000 live runs.
+        let mut config = MixedSoakConfig::scheduled("/nonexistent/soak", "revision");
+        config.node_count = 16_384;
+        config.payload_bytes = 4_300;
+        config.blocking_operator_bytes = 64 * 1024;
+        let memory = execution_memory_config(&config);
+        let live_runs = usize::try_from(raw_dataset_bytes(&config))
+            .unwrap()
+            .div_ceil(config.blocking_operator_bytes);
+
+        assert!(live_runs > 1_000);
+        assert!(memory.max_spill_runs.get() >= live_runs);
+        assert!(memory.max_total_spill_runs >= memory.max_spill_runs);
+        // A small dataset keeps the executor's default pool.
+        config.node_count = 16;
+        assert_eq!(
+            execution_memory_config(&config).max_total_spill_runs,
+            ExecutionMemoryConfig::default().max_total_spill_runs
+        );
     }
 
     #[test]
