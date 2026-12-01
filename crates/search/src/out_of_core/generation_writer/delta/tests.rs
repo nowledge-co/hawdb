@@ -837,9 +837,13 @@ fn vectorless_compaction_preserves_dimension_of_unselected_segments() {
     append(&root.0, vector_row.clone());
     let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
     assert_eq!(reader.manifest.embedding_dimension, Some(2));
+    // Pairwise, so the vector segment stays unselected (#2116 folds whole
+    // runs by default).
     let report = SearchOutOfCoreGenerationWriter::compact_segments(
         &reader,
-        Default::default(),
+        super::super::SearchOutOfCoreSegmentCompactionPolicy::default()
+            .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap(),
         Default::default(),
     )
     .unwrap()

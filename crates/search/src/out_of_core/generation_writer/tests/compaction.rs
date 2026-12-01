@@ -65,11 +65,16 @@ fn append_only_root(name: &str, documents: usize) -> PathBuf {
     root
 }
 
+/// Pairwise merges: these cases pin selection order, promotion and the
+/// rewritten closure of one exact pair. Wider merges (#2116) are covered by
+/// `segment_growth` and by the default-policy cases below.
 fn policy(bytes: u64) -> SearchOutOfCoreSegmentCompactionPolicy {
     SearchOutOfCoreSegmentCompactionPolicy::new(
         NonZeroUsize::new(2).unwrap(),
         NonZeroU64::new(bytes).unwrap(),
     )
+    .unwrap()
+    .with_max_merge_segments(NonZeroUsize::new(2).unwrap())
     .unwrap()
 }
 
@@ -719,6 +724,39 @@ fn compaction_promotes_only_complete_same_level_runs() {
     .is_none());
     drop(reader);
     fs::remove_dir_all(root).unwrap();
+
+    // The default policy folds the whole same-level run at once (#2116).
+    let root = append_only_root("compaction_levels_wide", 4);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let report = SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        SearchOutOfCoreSegmentCompactionPolicy::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.source_segment_count(), 4);
+    drop(reader);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(
+        reader
+            .manifest
+            .segments
+            .iter()
+            .map(|segment| segment.level)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(reader.manifest.document_count, 4);
+    assert!(SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        SearchOutOfCoreSegmentCompactionPolicy::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .is_none());
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Level-0 segments holding `vectors[i]` 2-d vectors each, oldest first.
@@ -793,11 +831,14 @@ fn segment_ids(root: &Path) -> Vec<u64> {
 }
 
 #[cfg(feature = "vector-search")]
+/// Merges of exactly `fan_in` segments (or a vector-bound prefix).
 fn fan_in(fan_in: usize) -> SearchOutOfCoreSegmentCompactionPolicy {
     SearchOutOfCoreSegmentCompactionPolicy::new(
         NonZeroUsize::new(fan_in).unwrap(),
         NonZeroU64::new(256 * 1024 * 1024).unwrap(),
     )
+    .unwrap()
+    .with_max_merge_segments(NonZeroUsize::new(fan_in).unwrap())
     .unwrap()
 }
 
@@ -826,6 +867,18 @@ fn compaction_selects_only_merges_that_fit_the_diskann_build_bound() {
     assert_eq!(
         selected(&root, fan_in(2), &Default::default(), &unbounded),
         (Some((ids[0], ids[1])), 0)
+    );
+    // Folding whole runs (the default), the run takes all four segments.
+    let wide = SearchOutOfCoreSegmentCompactionPolicy::default();
+    assert_eq!(
+        selected(&root, wide, &Default::default(), &unbounded),
+        (Some((ids[0], ids[3])), 0)
+    );
+    // Within three vectors the windows stop at the 6-vector segment, and
+    // the fitting tail pair is chosen.
+    assert_eq!(
+        selected(&root, wide, &fits_three, &unbounded),
+        (Some((ids[2], ids[3])), 2)
     );
     // With room for three vectors, both pairs touching the 6-vector segment
     // are skipped and the fitting pair is chosen.

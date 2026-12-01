@@ -363,7 +363,30 @@ files. Compaction reduces the active owner's fan-out; old readers keep their
 complete immutable closures until released, so merging does not immediately
 release every old handle.
 
-Normal selection merges adjacent same-level owners. If no normal selection is
+Normal selection merges adjacent same-level owners. A merge folds the longest
+window it can (#2116): from the first owner of a run of adjacent same-level
+owners it keeps adding the next one while the complete input stays within the
+level's byte limit, the vectors fit the DiskANN build bound (below) and it
+holds at most `max_merge_segments` (64 by default); it needs at least
+`level_fan_in` owners. The window removing the most owners wins, then the
+lower level, then the earlier one. Merges of exactly `level_fan_in` owners
+remove `level_fan_in - 1` each, so with fan-in 2 a host running fewer merges
+than it publishes single-document deltas (Mem: 40 to 100 a minute against 16
+merges per 30 s tick) grew the count without bound whatever the level order,
+until the manifest crossed its 1 MiB read cap. Folding whole runs removes every
+owner that arrived since the previous merge at that level, and each merge adds
+one owner to the next level, so a few merges per tick restore at most
+`level_fan_in - 1` owners per level, and the crisis pass folds the rest below
+`crisis_segment_count`. Owners that cannot merge with a neighbour within
+`max_input_bytes` or the vector bound are the exception: any two adjacent ones
+exceed a limit together, so there are at most `2 * total / limit + 1`, a count
+set by the data, not the update rate. A compaction whose range holds no
+visible document publishes nothing in its place: the range is removed and its
+retractions are absorbed (unless the range holds the highest segment ID or
+would leave no segment, when the empty owner is kept so that IDs are never
+reused).
+
+If no normal selection is
 eligible and the active owner count reaches `crisis_segment_count` (default 16),
 one attempt selects the smallest complete input among bounded adjacent pairs,
 including pairs at different levels. The output promotes from the highest
@@ -380,9 +403,9 @@ source without a retry. A run is therefore eligible only if the stored
 vectors of its segments fit `DiskAnnIndex::build_memory_bound` for the build
 options, the active backend (an inherited backend or vector index binding
 wins) and the embedding dimension, with the budget capped by what the task's
-memory reservation leaves beside `lexical_build_memory_bytes`. A run within
-the byte limits whose vectors do not fit shrinks to its longest fitting prefix
-of at least two segments (which promotes like any merge), or is skipped;
+memory reservation leaves beside `lexical_build_memory_bytes`. A window stops
+at its longest fitting prefix, which merges (and promotes like any merge) when
+it holds at least two segments;
 crisis pairs follow the same rule. When nothing fits the attempt does no work
 and reports `NoEligibleSegments` with `skipped_for_vector_budget` > 0 (0 means
 there is simply nothing to merge). That outcome stays stable until the

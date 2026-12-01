@@ -38,6 +38,7 @@ mod io_waves;
 mod manifest_budget;
 mod manifest_limit;
 mod prepared;
+mod segment_growth;
 mod source_policy;
 mod spool_decoding;
 mod spool_encoding;

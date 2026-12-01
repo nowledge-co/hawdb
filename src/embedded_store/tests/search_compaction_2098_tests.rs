@@ -89,6 +89,14 @@ fn open_maintained(root: &Path) -> (EmbeddedStoreHandle, EmbeddedStoreOpenOption
     (handle, options)
 }
 
+/// Pairwise merges, so two compactions over the four level-0 segments each
+/// supersede a pair. The default policy folds all four at once (#2116).
+fn pairwise() -> SearchOutOfCoreSegmentCompactionPolicy {
+    SearchOutOfCoreSegmentCompactionPolicy::default()
+        .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap()
+}
+
 /// Bootstrap segment plus three single-document delta segments, all level 0.
 fn four_segment_store(name: &str) -> (PathBuf, EmbeddedStoreHandle, EmbeddedStoreOpenOptions) {
     let root = unique_embedded_store_test_dir(name);
@@ -164,7 +172,7 @@ fn compact_through_handle(
     let before = files(search_path);
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -282,7 +290,7 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     let manifest_before = manifest_bytes(&search_path);
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -361,7 +369,7 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .unwrap();
     let error = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -377,7 +385,7 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
     drop(crowd);
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -412,7 +420,7 @@ fn issue_2098_store_lock_wait_honours_the_compaction_deadline() {
                 .spawn(|| {
                     let started = std::time::Instant::now();
                     let outcome = handle.compact_search_projection_segments_with_context(
-                        SearchOutOfCoreSegmentCompactionPolicy::default(),
+                        pairwise(),
                         Default::default(),
                         crate::RuntimeTaskContext::with_timeout(deadline),
                     );
@@ -439,7 +447,7 @@ fn issue_2098_store_lock_wait_honours_the_compaction_deadline() {
     // Unblocked, the same call completes.
     let report = handle
         .compact_search_projection_segments_with_context(
-            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            pairwise(),
             Default::default(),
             Default::default(),
         )
@@ -463,7 +471,7 @@ fn issue_2098_direct_unbound_compaction_reclaims_superseded_generations() {
     let reader = crate::SearchOutOfCoreReader::open(&search_path).unwrap();
     let report = crate::SearchOutOfCoreGenerationWriter::compact_segments(
         &reader,
-        SearchOutOfCoreSegmentCompactionPolicy::default(),
+        pairwise(),
         Default::default(),
     )
     .unwrap()
