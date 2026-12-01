@@ -134,7 +134,7 @@ once (`memory_saturated`, not retryable, `requested` = requirement).
 runs `CHECKPOINT` under a query permit of floor - 1 bytes on `Database` and
 `ConcurrentDatabase`, and under a governed context with no memory reservation:
 each returns the non-retryable query-scoped `ResourceBudgetExceeded` stating
-"a query that runs CHECKPOINT needs a permit with at least 26338208 bytes of
+"a query that runs CHECKPOINT needs a permit with at least 17949600 bytes of
 memory (has N)", with no admission beyond the caller's, no file written (every
 file and length under the store unchanged), the commit and checkpoint epochs
 unchanged and the handle unpoisoned; a floor-sized permit then checkpoints.

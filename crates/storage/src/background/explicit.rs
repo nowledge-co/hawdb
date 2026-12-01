@@ -31,10 +31,6 @@ use hawdb_qos::{RuntimeGovernor, RuntimeMaintenanceWork};
 /// automatic owner: shared control structures only.
 pub const EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES: u64 = 64 * 1024;
 
-/// Conservative headroom for provider and non-canonical checkpoint stages.
-/// Provider-specific allocations remain independently admitted at runtime.
-pub const EXPLICIT_CHECKPOINT_HEADROOM_BYTES: u64 = 8 * 1024 * 1024;
-
 /// The checkpoint working-memory floor an explicit checkpoint, backup or
 /// compaction reserves up front, owner charge included (#2081, #2070): the
 /// same floor the automatic owner reserves for each round
@@ -42,8 +38,7 @@ pub const EXPLICIT_CHECKPOINT_HEADROOM_BYTES: u64 = 8 * 1024 * 1024;
 /// at once, non-retryably, when the governor's memory capacity is below it.
 pub const EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
     crate::canonical::CanonicalCheckpointWriterFloor::DEFAULT.total()
-        + EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES
-        + EXPLICIT_CHECKPOINT_HEADROOM_BYTES;
+        + EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
 
 /// The part of [`EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] reserved
 /// beside the owner's fixed charge.

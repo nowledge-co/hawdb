@@ -10,8 +10,8 @@ admits it up front for every round.
 
 The constant is computed from configuration, not measured. With the default
 `CanonicalSegmentConfig` (4 MiB target segment, 16 MiB maximum record) and
-`PropertySpillConfig` (1 MiB spill block) it is 26,338,208 bytes (about
-25.1 MiB including 8 MiB of conservative additional headroom):
+`PropertySpillConfig` (1 MiB spill block) it is 17,949,600 bytes (about
+17.1 MiB; 18,998,176 before the terms that never coincide were removed):
 
 | Term | Formula | Default bytes | Charged by |
 |---|---|---|---|
@@ -20,11 +20,6 @@ The constant is computed from configuration, not measured. With the default
 | Descriptor-tree page | `DEFAULT_GRAPH_DESCRIPTOR_PAGE_BYTES` | 524,288 | descriptor tree builder |
 | Spill block | `PropertySpillConfig::target_block_bytes` | 1,048,576 | `property_spill.rs` pending block |
 | Owner charge | `OWNER_MEMORY_BYTES` | 65,536 | `try_admit_incremental_maintenance_with_floor` |
-| Conservative headroom | 8 MiB | 8,388,608 | additional admission for provider and non-canonical stages |
-
-This headroom is a conservative temporary admission margin, not a measured
-peak or a bound on arbitrary host providers. Provider allocations are still
-charged dynamically and may need capacity beyond the floor.
 
 The canonical stage has two peak moments. During a record-buffer growth copy
 the old buffer (below the target) and its doubled replacement (below twice the
@@ -43,9 +38,9 @@ The canonical terms are `CanonicalCheckpointWriterFloor`
 
 ### Reachability and the gap to a typical checkpoint
 
-A historical checkpoint measurement peaked at 6.49 MB before the additional
-headroom was introduced. The derived canonical terms are conservative; a
-typical store reaches much less of each:
+A measured checkpoint peaks at 6.49 MB, about a third of the floor. The floor
+is the worst case of every term at once; a typical store reaches much less of
+each:
 
 - Record buffer: the buffer doubles from the size of a segment's first
   record. It holds 3 x target only when a doubling lands just under the
@@ -61,9 +56,9 @@ typical store reaches much less of each:
 - Descriptor page and spill block: at most one open page (512 KiB) and one
   pending spill block (1 MiB, only with values of 64 KiB or more).
 
-The canonical terms can be live in one segment (a crafted first record, then
-minimal records, with spilled values pending and a full descriptor page).
-The additional 8 MiB headroom is separate from that derived bound.
+All terms can be live in one segment (a crafted first record, then minimal
+records, with spilled values pending and a full descriptor page), so the sum
+is the canonical stage's real upper bound, not a margin.
 
 ### Excluded: records larger than one segment
 
@@ -200,7 +195,7 @@ refused partway through is `ResourceBudgetExceeded` with the governor's
 
 An explicit checkpoint or schema settle needs the same governor memory
 capacity as an automatic round: `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
-(26,338,208 bytes by default), reported by
+(17,949,600 bytes by default), reported by
 `explicit_checkpoint_capacity_required_bytes()` on `Database`,
 `ConcurrentDatabase` and `EmbeddedStoreHandle`. With capacity equal to it the
 call is admitted; one byte less and it is refused at once as above. While an
@@ -211,10 +206,10 @@ minimum capacity at which it can succeed.
 
 | Path | Owner charge | Requirement (default) |
 |---|---|---|
-| Automatic round | 64 KiB | 26,338,208 |
-| `Database` / `ConcurrentDatabase` checkpoint, settle | 64 KiB | 26,338,208 |
-| `EmbeddedStoreHandle` checkpoint, settle | 64 KiB (was 64 MiB blocking-operator memory + columnar shadow reservation) | 26,338,208 (was 84,992,928 with the shadow off, plus at least 208 MiB with it on) |
-| `EmbeddedStoreHandle::apply_schema_migration_registries_context` (writable) | migration working memory (`blocking_operator_bytes`, 64 MiB) + 64 KiB | 93,447,072 (`schema_migration_apply_capacity_required_bytes()`) |
+| Automatic round | 64 KiB | 17,949,600 |
+| `Database` / `ConcurrentDatabase` checkpoint, settle | 64 KiB | 17,949,600 |
+| `EmbeddedStoreHandle` checkpoint, settle | 64 KiB (was 64 MiB blocking-operator memory + columnar shadow reservation) | 17,949,600 (was 84,992,928 with the shadow off, plus at least 208 MiB with it on) |
+| `EmbeddedStoreHandle::apply_schema_migration_registries_context` (writable) | migration working memory (`blocking_operator_bytes`, 64 MiB) + 64 KiB | 85,058,464 (`schema_migration_apply_capacity_required_bytes()`) |
 
 #### Schema migration apply on an open handle
 
@@ -230,7 +225,7 @@ then runs under it (`CheckpointAdmission::Admitted`) and admits nothing again.
 The apply therefore needs more than a plain explicit checkpoint, by the
 migration share: `schema_migration_apply_capacity_required_bytes()` =
 `blocking_operator_bytes` + `CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`
-(93,447,072 bytes by default). It has the same meaning as
+(85,058,464 bytes by default). It has the same meaning as
 `explicit_checkpoint_capacity_required_bytes()`: below it the apply is refused
 at once, non-retryably, before anything is written; at or above it a refusal
 because other work holds memory, CPU or the I/O slot is retryable (an unset
@@ -268,7 +263,7 @@ handle stays usable) with a non-retryable `ResourceBudgetExceeded`
 (`scope` = query, `requested` = the floor, `budget` = the reservation,
 `budget_option` = `RuntimeTaskContext.memory_reservation.memory_bytes`) whose
 message is "a query that runs CHECKPOINT needs a permit with at least
-26338208 bytes of memory (has N) ...". A governed task context with no memory
+17949600 bytes of memory (has N) ...". A governed task context with no memory
 reservation at all (only a memory target or I/O controller) counts as 0 bytes
 and is refused too. A charge beyond the reservation during the checkpoint is
 still a `ResourceBudgetExceeded` refusal of the query. A query without
