@@ -2895,7 +2895,14 @@ pub(super) fn typed_read_request(
     )
 }
 
-pub(super) fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
+/// The bytes HawDB charges for `delta` when it admits a search projection
+/// delta (`apply_search_projection_delta*`, incremental search maintenance):
+/// each upsert's fixed row size plus its id, title, body, source id,
+/// embedding (`f32` per dimension) and metadata keys and values, and each
+/// delete's fixed `String` size plus its id. Hosts that split deltas to fit a
+/// capacity budget should size them with this function rather than a copy of
+/// the rule, so the two cannot drift apart.
+pub fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
     let upsert_bytes = delta.upserts.iter().fold(0usize, |total, row| {
         let embedding_bytes = row.embedding.as_ref().map_or(0, |embedding| {
             embedding.len().saturating_mul(size_of::<f32>())
