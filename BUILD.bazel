@@ -5,7 +5,7 @@ load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//:benchmarks.bzl", "HAWDB_BENCHMARKS", "HAWDB_BENCHMARK_TARGETS", "hawdb_benchmark_binaries")
-load("//:windows_native_features.bzl", "WINDOWS_NATIVE_FEATURE_PROFILES", "windows_native_features")
+load("//:windows_native_features.bzl", "WINDOWS_NATIVE_FEATURE_PROFILES", "feature_profile_test_binary", "windows_native_features")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -29,7 +29,6 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/bootstrap",
     "crates/cascades",
     "crates/artifact",
-    "crates/cgroup",
     "crates/compat",
     "crates/nowledge-contracts",
     "crates/core",
@@ -45,26 +44,26 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/optimizer-graph",
     "crates/optimizer-relational",
     "crates/optimizer-predicate",
-    "crates/optimizer-vector",
-    "crates/plan-core",
+    "crates/vector-planning",
     "crates/plan-cache",
     "crates/plan-cypher",
     "crates/qos",
     "crates/qualification",
     "crates/test-contracts",
     "crates/query",
-    "crates/query-policy",
     "crates/readiness",
     "crates/relational",
     "crates/resource-profile",
     "crates/route-ownership",
     "crates/search",
     "crates/runtime-tokio",
+    "crates/scheduler",
     "crates/sql",
     "crates/sql-syntax",
     "crates/storage",
     "crates/system-sql",
     "crates/telemetry",
+    "crates/util",
     "crates/vector-projection",
 ]
 
@@ -104,7 +103,23 @@ sh_test(
     name = "cargo_test_required_script_test",
     size = "small",
     srcs = ["scripts/cargo-test-required.test.sh"],
-    data = ["scripts/cargo-test-required.sh"],
+    data = [
+        "scripts/cargo-test-checked.sh",
+        "scripts/cargo-test-required.sh",
+        "scripts/check-rust-test-summaries.py",
+    ],
+)
+
+py_test(
+    name = "rust_test_summaries_script_test",
+    size = "small",
+    srcs = [
+        "scripts/check-rust-test-summaries.py",
+        "scripts/check-rust-test-summaries.test.py",
+    ],
+    data = ["scripts/run-bazel-test-checked.sh"],
+    legacy_create_init = False,
+    main = "scripts/check-rust-test-summaries.test.py",
 )
 
 sh_test(
@@ -192,9 +207,14 @@ _HAWDB_SRCS = glob(
 
 # Unit tests embed database fixtures with include_bytes!.
 _HAWDB_COMPILE_DATA = [
+    "tests/fixtures/format_2_relational_checkpoint.bundle",
     "tests/fixtures/pre_1683_property_descriptors.bundle",
     "tests/fixtures/row_root_relational_checkpoint.bundle",
     "tests/fixtures/row_root_shadow_index_checkpoint.bundle.zst",
+    "tests/fixtures/row_root_shadow_named_index_v2.bundle.zst",
+    "tests/fixtures/standalone_create_index_wal_v3.bundle.zst",
+    "tests/fixtures/partial_index_v4.bundle.zst",
+    "tests/fixtures/covering_index_v5.bundle.zst",
 ]
 
 _HAWDB_COMMON_BASE_DEPS = [
@@ -220,10 +240,10 @@ _HAWDB_COMMON_BASE_DEPS = [
     "//crates/plan-cypher:hawdb_plan_cypher",
     "//crates/qos:hawdb_qos",
     "//crates/query:hawdb_query",
-    "//crates/query-policy:hawdb_query_policy",
     "//crates/relational:hawdb_relational",
     "//crates/resource-profile:hawdb_resource_profile",
     "//crates/route-ownership:hawdb_route_ownership",
+    "//crates/scheduler:hawdb_scheduler",
     "//crates/sql:hawdb_sql",
     "//crates/storage:hawdb_storage",
     "//crates/system-sql:hawdb_system_sql",
@@ -481,6 +501,40 @@ rust_test(
     )
     for partition in ["general", "concurrent", "checkpoint_lifecycle", "checkpoint_large_commit", "checkpoint_large_commit_interrupted", "analytics_core_general", "analytics_rss", "recovery"]
 ]
+
+# The ordinary root binary with `test-support`, as `cargo test -p hawdb
+# --features test-support --lib` builds it. The feature reaches `hawdb_storage`,
+# so its dependents are configured with it rather than declared a second time.
+feature_profile_test_binary(
+    name = "hawdb_unit_test_support_binary",
+    testonly = True,
+    binary = ":hawdb_unit_test_binary",
+    profile = "facade_test_support",
+    tags = ["manual"],
+)
+
+# Cases that exist only with `test-support`, less the weekly power-loss matrix (#1965).
+sh_test(
+    name = "hawdb_unit_test_support_tests",
+    size = "large",
+    timeout = "long",
+    srcs = ["scripts/run-root-test-support.sh"],
+    args = [
+        "$(rootpath :hawdb_unit_test_support_binary)",
+        "$(rootpath :hawdb_unit_test_binary)",
+    ],
+    data = [
+        ":hawdb_unit_test_binary",
+        ":hawdb_unit_test_support_binary",
+    ],
+)
+
+sh_test(
+    name = "root_test_support_script_test",
+    size = "small",
+    srcs = ["scripts/run-root-test-support.test.sh"],
+    data = ["scripts/run-root-test-support.sh"],
+)
 
 # Keep the growing-table workload and the remaining headroom controls as
 # explicit targets so CI can isolate them in different Pods. Both reuse the
@@ -802,6 +856,7 @@ test_suite(
         ":hawdb_mvcc_joined_reads_minimal_tests",
         ":hawdb_mvcc_staging_session_tests",
         ":hawdb_mvcc_staging_session_minimal_tests",
+        ":hawdb_mvcc_staging_session_single_background_slot_tests",
         ":hawdb_mvcc_baseline_comparison_tests",
         ":hawdb_mvcc_baseline_comparison_minimal_tests",
         ":hawdb_mvcc_full_source_tests",
@@ -833,7 +888,9 @@ test_suite(
         ":hawdb_search_lexical_corpus_qualification_tests",
         ":hawdb_wasm_playground_bridge_tests",
         ":hawdb_unit_fast_tests",
+        ":hawdb_unit_test_support_tests",
         ":root_unit_partition_script_test",
+        ":root_test_support_script_test",
         ":native_release_package_script_test",
         ":native_release_mode_script_test",
         ":pypi_publish_script_test",
@@ -1046,6 +1103,28 @@ sh_test(
         ("_minimal", ":hawdb_minimal"),
     ]
 ]
+
+# The same cases with the detected background parallelism capped at one slot,
+# as on a small (fewer than eight CPU) runner, so races between Consumer
+# publication and the automatic checkpoint owner reproduce on large Linux
+# hosts too (#2069).
+rust_test(
+    name = "hawdb_mvcc_staging_session_single_background_slot_tests",
+    crate_features = windows_native_features("hawdb", []),
+    crate_root = "tests/mvcc_staging_session.rs",
+    srcs = [
+        "tests/mvcc_staging_session.rs",
+        "tests/support/embedded_consumer_coverage.rs",
+        "tests/support/projection_coverage.rs",
+        "tests/support/registered_consumer_coverage.rs",
+    ],
+    edition = "2024",
+    env = {"HAWDB_TEST_BACKGROUND_SLOTS": "1"},
+    deps = [
+        ":hawdb",
+        "//crates/storage:hawdb_storage",
+    ],
+)
 
 rust_test(
     name = "hawdb_search_generation_context_tests",
@@ -1413,8 +1492,12 @@ rust_test(
     srcs = [
         "tests/logical_dump.rs",
         "tests/logical_dump/support.rs",
+        "tests/logical_dump/system_schema.rs",
     ],
-    compile_data = glob(["tests/logical_dump/golden_v1/**"]),
+    compile_data = glob([
+        "tests/logical_dump/golden_v1/**",
+        "tests/logical_dump/golden_v1_host_ledger/**",
+    ]),
     edition = "2024",
     deps = [
         ":hawdb",

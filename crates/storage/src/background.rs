@@ -17,10 +17,21 @@
 use std::fmt::Debug;
 
 mod checkpoint;
+mod explicit;
+#[cfg(test)]
+pub(crate) use checkpoint::charge_tests as checkpoint_charge_tests;
 #[cfg(test)]
 pub(crate) use checkpoint::tests::rebinds as checkpoint_rebinds;
 #[cfg(test)]
 pub(crate) use checkpoint::tests::CheckpointWorkProbe;
+#[doc(hidden)]
+pub use checkpoint::{
+    attributed_live_bytes, CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeScope,
+    CheckpointChargeSource, CheckpointChargeTotals, CheckpointMemoryCharge,
+    CheckpointOperationError, CheckpointOversizedRecord, CheckpointOversizedRecordLog,
+    CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats, CheckpointWorkContext,
+    CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+};
 pub(crate) use checkpoint::{
     checkpoint_decode_allocation, CheckpointBytes, CheckpointDecodeContext, CheckpointVectorPush,
     CheckpointWorkUnit,
@@ -29,12 +40,15 @@ pub(crate) use checkpoint::{decode_vector, validate_vector};
 pub(crate) use checkpoint::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
-#[doc(hidden)]
-pub use checkpoint::{
-    CheckpointOperationError, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
-    CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
-};
 pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
+#[doc(hidden)]
+pub use explicit::{
+    admit_explicit_maintenance, checkpoint_memory_refusal, classify_explicit_checkpoint,
+    explicit_checkpoint_floor_refusal, explicit_maintenance_wait, explicit_work_task,
+    CheckpointMemoryMeter, ExplicitCheckpointAdmission,
+    EXPLICIT_CHECKPOINT_FLOOR_BEYOND_OWNER_BYTES, EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+    EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES, EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackgroundWorkRequest {
@@ -60,4 +74,10 @@ pub trait BackgroundWorkAdmission: Debug + Send + Sync {
         &self,
         request: BackgroundWorkRequest,
     ) -> std::result::Result<Box<dyn BackgroundWorkPermit>, String>;
+
+    /// The runtime governor behind this admission, when there is one.
+    /// Explicit checkpoint and compaction admit through it directly (#2070).
+    fn runtime_governor(&self) -> Option<&hawdb_qos::RuntimeGovernor> {
+        None
+    }
 }

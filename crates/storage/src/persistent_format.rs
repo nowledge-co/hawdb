@@ -29,4 +29,16 @@
 
 /// Engine-wide persistent format version (docs/STORAGE.md, "Persistent
 /// format version").
-pub const PERSISTENT_FORMAT_VERSION: u32 = 2;
+///
+/// Version 6 (#1737): checkpoints no longer write the legacy full-row
+/// `relational.N.hawdb` file; the canonical row-page and overflow roots carry
+/// the relational state. Version 6 reads every database version 5 reads.
+/// Version 5 releases (HawDB 0.37) open version 6 databases only with
+/// OutOfCore residency and Authoritative relational indexes and refuse every
+/// other configuration with `RELATIONAL_CHECKPOINT_LAYOUT_FORMAT`.
+///
+/// Version 7 (#1641): outer manifest v2 explicitly binds carried graph
+/// generations. Earlier binaries reject that manifest revision.
+/// Version 8 (#1960): outer manifest v3 separates adjacency origins from the
+/// canonical graph bundle while preserving one checkpoint replay boundary.
+pub const PERSISTENT_FORMAT_VERSION: u32 = 8;

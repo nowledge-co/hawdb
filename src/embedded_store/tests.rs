@@ -3292,7 +3292,7 @@ fn embedded_store_recall_validation_requires_search_projection() {
 
     assert_eq!(
         error.to_string(),
-        "storage error: nowledge mem search projection is not configured"
+        "semantic error: nowledge mem search projection is not configured"
     );
 }
 
@@ -3407,7 +3407,7 @@ fn embedded_store_search_projection_evidence_requires_projection() {
 
     assert_eq!(
         error.to_string(),
-        "storage error: nowledge mem search projection is not configured"
+        "semantic error: nowledge mem search projection is not configured"
     );
 }
 
@@ -3425,7 +3425,7 @@ fn embedded_store_search_projection_shadow_evidence_requires_projection() {
 
     assert_eq!(
         error.to_string(),
-        "storage error: nowledge mem search projection is not configured"
+        "semantic error: nowledge mem search projection is not configured"
     );
 }
 
@@ -3635,6 +3635,10 @@ fn qualified_out_of_core_open_recomputes_production_evidence() {
     let error = EmbeddedStore::open_with_options(options).unwrap_err();
     assert!(error.to_string().contains("dataset_too_small"));
     assert!(error.to_string().contains("workload_coverage_incomplete"));
+    assert!(matches!(
+        error,
+        HawDBError::SearchProductionQualificationRefused { .. }
+    ));
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -3785,11 +3789,13 @@ fn embedded_store_handle_1043_refuses_a_prefix_and_retries_complete_projection()
     let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(graph, Some(projection))).unwrap();
 
     let error = handle.catch_up_search_projection(1, 4).unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         error,
-        HawDBError::Execution(message)
-            if message.contains("differs from source snapshot epoch")
-    ));
+        HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch: 1,
+            source_commit_epoch: 2,
+        }
+    );
     {
         let store = handle.read_store().unwrap();
         let index = store.search_projection().unwrap().index();
@@ -4567,9 +4573,15 @@ fn embedded_store_does_not_split_graph_commit_across_projection_batches() {
     let mut store = EmbeddedStore::new(graph, Some(projection));
 
     let error = store.catch_up_search_projection(1, 1).unwrap_err();
-    assert!(error.to_string().contains(
-            "search projection change at commit epoch 1 requires 2 operations, exceeding configured per-batch limit 1"
-        ));
+    assert_eq!(
+        error,
+        HawDBError::SearchProjectionBatchBudgetExceeded {
+            budget: crate::SearchProjectionBatchBudget::ChangeBatch,
+            commit_epoch: Some(1),
+            required_operations: 2,
+            limit: 1,
+        }
+    );
     let projection = store.search_projection().unwrap();
     assert_eq!(
         projection
@@ -4661,9 +4673,19 @@ fn embedded_store_background_delta_uses_scheduler_qos() {
         .apply_scheduled_background_search_projection_graph_delta(request)
         .unwrap_err();
 
-    assert!(error
-        .to_string()
-        .contains("background search projection graph delta"));
+    // A zero total budget can never admit the delta.
+    assert!(
+        matches!(
+            error,
+            HawDBError::RuntimeAdmissionRefused(hawdb_core::RuntimeAdmissionRefusal {
+                code: "background_task_saturated",
+                available: 0,
+                retryable: false,
+                ..
+            })
+        ),
+        "{error}"
+    );
     assert!(store
         .search_projection()
         .unwrap()
@@ -4768,11 +4790,12 @@ fn embedded_store_scheduled_catch_up_rejects_partial_source_interval_and_retries
     let error = store
         .catch_up_search_projection_scheduled(1, 1)
         .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("complete-through epoch 1 differs from source snapshot epoch 2"),
-        "{error}"
+    assert_eq!(
+        error,
+        HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch: 1,
+            source_commit_epoch: 2,
+        }
     );
     let projection = store.search_projection().unwrap();
     assert!(projection.index().document("memory:first").is_none());
@@ -6828,7 +6851,7 @@ fn embedded_store_retrieval_requires_search_projection() {
 
     assert_eq!(
         error.to_string(),
-        "storage error: nowledge mem search projection is not configured"
+        "semantic error: nowledge mem search projection is not configured"
     );
 }
 
@@ -8047,10 +8070,15 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
 mod catch_up_admission_tests;
 mod externally_owned_search_kinds_tests;
 mod initial_import_checkpoint_tests;
+mod live_overlay_report_tests;
+mod missing_search_projection_tests;
 mod object_reclamation_tests;
+mod qualified_search_epoch_tests;
 mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;
+mod schema_checkpoint_settle_tests;
 mod schema_maintenance_tests;
+mod search_catch_up_probe_tests;
 mod search_cleanup_ceiling_tests;
 mod search_epoch_advance_tests;
 mod search_marker_tests;
@@ -8058,7 +8086,9 @@ mod search_projection_document_lookup_tests;
 mod search_projection_rebuild_tests;
 mod stale_memory_pressure_tests;
 mod storage_pressure_tests;
+mod system_schema_tests;
 mod wal_generation_reclamation_tests;
+mod writable_open_permission_tests;
 mod write_task_context_tests;
 
 #[cfg(feature = "vector-search")]

@@ -51,6 +51,17 @@ pub trait RuntimeMemoryController: std::fmt::Debug + Send + Sync {
         bytes: u64,
         ceiling: u64,
     ) -> Result<Box<dyn RuntimeMemoryPermit>, RuntimeMemoryError>;
+
+    /// Admits, before any of them is allocated, the next `bytes` of this
+    /// owner's allocations, so they cannot be refused part way (#2081).
+    /// Returns the bytes newly admitted beyond what the owner already held
+    /// in advance. Later `reserve` calls draw on the admitted bytes; nothing
+    /// is charged twice. Controllers without advance admission admit nothing
+    /// and charge each allocation as it comes.
+    fn reserve_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
+        let _ = bytes;
+        Ok(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

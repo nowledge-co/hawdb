@@ -14,8 +14,10 @@
 
 //! Content-addressed immutable object publication.
 //!
-//! Objects are first written to an operation-owned staging file.  The file is
-//! synced before an exclusive hard-link installation. A buffered payload is
+//! Public caller payloads are written to an operation-owned staging file. It is
+//! synced before an exclusive hard-link installation. Unix sealed checkpoint
+//! producers can install their verified, synchronized inode directly instead.
+//! A buffered payload is
 //! read back and compared first; a streamed file is hashed as it is written
 //! and recorded in the process-local `published` registry once durable.
 //! Existing objects are accepted only when their complete bytes match the
@@ -27,9 +29,12 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(not(unix))]
+use std::sync::atomic::Ordering;
 
 mod published;
+mod sealed;
 pub(crate) use published::skip_rehash as skip_published_rehash;
 pub(crate) use published::WrittenStamp as ObjectStamp;
 #[doc(hidden)]
@@ -39,7 +44,7 @@ pub use published::{record_verified_file, verified_file_unchanged, VerifiedFileS
 const OBJECTS_DIRECTORY: &str = "objects";
 const STAGING_DIRECTORY: &str = ".staging";
 const IDENTITY_DOMAIN: &[u8] = b"HAWDB-IMMUTABLE-OBJECT-V1\0";
-const DEFAULT_MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
 /// Checkpoint data and artifacts are only ever streamed (published, verified
 /// and mounted in bounded buffers), so their size is bounded by the
 /// checkpoint encoding limit rather than by the in-memory object bound.
@@ -86,6 +91,24 @@ fn block_work_error(error: crate::background::CheckpointWorkError) -> ImmutableO
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// An operation owns every staging name until installation consumes it.
+/// Errors and a losing concurrent publisher must not retain an extra inode.
+struct StagedFile(PathBuf);
+
+impl std::ops::Deref for StagedFile {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ObjectKind {
@@ -94,16 +117,22 @@ pub enum ObjectKind {
     SealedRoot = 3,
     CheckpointArtifact = 4,
     DurableManifest = 5,
+    CheckpointBlock = 6,
+    CheckpointBlockTable = 7,
+    CheckpointBlockManifest = 8,
+    CheckpointBlockDescriptor = 9,
 }
 
 impl ObjectKind {
     pub(crate) const fn current_format_version(self) -> u16 {
         match self {
-            Self::SealedRoot => 2,
+            Self::SealedRoot | Self::CheckpointBlockTable | Self::CheckpointBlockManifest => 2,
             Self::Checkpoint
             | Self::SealedWal
             | Self::CheckpointArtifact
-            | Self::DurableManifest => 1,
+            | Self::DurableManifest
+            | Self::CheckpointBlock
+            | Self::CheckpointBlockDescriptor => 1,
         }
     }
 
@@ -114,6 +143,10 @@ impl ObjectKind {
             Self::SealedRoot => "sealed-root",
             Self::CheckpointArtifact => "checkpoint-artifact",
             Self::DurableManifest => "durable-manifest",
+            Self::CheckpointBlock => "checkpoint-block",
+            Self::CheckpointBlockTable => "checkpoint-block-table",
+            Self::CheckpointBlockManifest => "checkpoint-block-manifest",
+            Self::CheckpointBlockDescriptor => "checkpoint-block-descriptor",
         }
     }
 }
@@ -422,6 +455,10 @@ pub struct ImmutableObjectStore {
 }
 
 impl ImmutableObjectStore {
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn open_existing(root: PathBuf, max_object_bytes: u64) -> Self {
         Self {
             root,
@@ -486,12 +523,15 @@ impl ImmutableObjectStore {
     /// paths. Buffered APIs (`publish`, `read`) always use the in-memory bound.
     fn streamed_limit(&self, kind: ObjectKind) -> u64 {
         match kind {
-            ObjectKind::Checkpoint | ObjectKind::CheckpointArtifact => {
-                self.max_streamed_object_bytes
-            }
-            ObjectKind::SealedWal | ObjectKind::SealedRoot | ObjectKind::DurableManifest => {
-                self.max_object_bytes
-            }
+            ObjectKind::Checkpoint
+            | ObjectKind::CheckpointArtifact
+            | ObjectKind::CheckpointBlock
+            | ObjectKind::CheckpointBlockTable => self.max_streamed_object_bytes,
+            ObjectKind::SealedWal
+            | ObjectKind::SealedRoot
+            | ObjectKind::DurableManifest
+            | ObjectKind::CheckpointBlockManifest
+            | ObjectKind::CheckpointBlockDescriptor => self.max_object_bytes,
         }
     }
 
@@ -546,6 +586,10 @@ impl ImmutableObjectStore {
             ObjectKind::SealedRoot,
             ObjectKind::CheckpointArtifact,
             ObjectKind::DurableManifest,
+            ObjectKind::CheckpointBlock,
+            ObjectKind::CheckpointBlockTable,
+            ObjectKind::CheckpointBlockManifest,
+            ObjectKind::CheckpointBlockDescriptor,
         ]
         .into_iter()
         .map(|kind| (kind.directory(), Some(kind)))
@@ -985,6 +1029,10 @@ impl ImmutableObjectStore {
                 ObjectKind::SealedRoot,
                 ObjectKind::CheckpointArtifact,
                 ObjectKind::DurableManifest,
+                ObjectKind::CheckpointBlock,
+                ObjectKind::CheckpointBlockTable,
+                ObjectKind::CheckpointBlockManifest,
+                ObjectKind::CheckpointBlockDescriptor,
             ]
             .into_iter()
             .map(|kind| (kind.directory(), Some(kind)))
@@ -1315,18 +1363,14 @@ impl ImmutableObjectStore {
         }
 
         let staging = self.stage_payload(payload)?;
-        let install_result = self.install_staged(
+        self.install_staged(
             reference,
             Some(payload),
             None,
             &staging,
             &destination,
             BlockWork::default(),
-        );
-        if install_result.is_err() {
-            let _ = fs::remove_file(&staging);
-        }
-        install_result
+        )
     }
 
     /// Publishes a file-backed payload without buffering it. The source is
@@ -1369,12 +1413,7 @@ impl ImmutableObjectStore {
         }
 
         let (staging, written) = self.stage_file(reference, source, work)?;
-        let install_result =
-            self.install_staged(reference, None, written, &staging, &destination, work);
-        if install_result.is_err() {
-            let _ = fs::remove_file(&staging);
-        }
-        install_result
+        self.install_staged(reference, None, written, &staging, &destination, work)
     }
 
     /// Establishes the object namespace and kind directory name barriers and
@@ -1417,16 +1456,21 @@ impl ImmutableObjectStore {
         Ok(destination)
     }
 
-    fn stage_payload(&self, payload: &[u8]) -> Result<PathBuf, ImmutableObjectError> {
+    fn create_staging_file(&self) -> Result<(StagedFile, File), ImmutableObjectError> {
         let staging_directory = self.root.join(OBJECTS_DIRECTORY).join(STAGING_DIRECTORY);
-        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = staging_directory.join(format!("{}-{sequence}.stage", std::process::id()));
-        let mut file = map_io(
+        let (path, file) = map_io(
             "create immutable object staging file",
-            OpenOptions::new().write(true).create_new(true).open(&path),
+            crate::durability::create_candidate_file(&STAGING_SEQUENCE, |sequence| {
+                staging_directory.join(format!("{}-{sequence}.stage", std::process::id()))
+            }),
         )?;
+        Ok((StagedFile(path), file))
+    }
+
+    fn stage_payload(&self, payload: &[u8]) -> Result<StagedFile, ImmutableObjectError> {
+        let (path, mut file) = self.create_staging_file()?;
         if let Err(error) = file.write_all(payload).and_then(|_| file.sync_all()) {
-            let _ = fs::remove_file(&path);
+            drop(file);
             return Err(ImmutableObjectError::Io {
                 operation: "write and sync immutable object staging file",
                 source: error,
@@ -1440,15 +1484,9 @@ impl ImmutableObjectStore {
         reference: ObjectReference,
         source: &Path,
         work: BlockWork<'_>,
-    ) -> Result<(PathBuf, Option<published::WrittenStamp>), ImmutableObjectError> {
+    ) -> Result<(StagedFile, Option<published::WrittenStamp>), ImmutableObjectError> {
         let mut input = map_io("open immutable object source", File::open(source))?;
-        let staging_directory = self.root.join(OBJECTS_DIRECTORY).join(STAGING_DIRECTORY);
-        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = staging_directory.join(format!("{}-{sequence}.stage", std::process::id()));
-        let mut file = map_io(
-            "create immutable object staging file",
-            OpenOptions::new().write(true).create_new(true).open(&path),
-        )?;
+        let (path, mut file) = self.create_staging_file()?;
         let copied = (|| -> Result<Option<published::WrittenStamp>, ImmutableObjectError> {
             let mut identity = ObjectReferenceWriter::new(
                 reference.kind,
@@ -1482,14 +1520,8 @@ impl ImmutableObjectStore {
             // stamp, installation falls back to a complete read-back.
             Ok(file.with_native(published::WrittenStamp::of_native).ok())
         })();
-        match copied {
-            Ok(written) => Ok((path, written)),
-            Err(error) => {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                Err(error)
-            }
-        }
+        drop(file);
+        copied.map(|written| (path, written))
     }
 
     /// `written` is the stamp of a streamed staging file whose exact bytes
@@ -1537,7 +1569,14 @@ impl ImmutableObjectStore {
                 Ok(PublishOutcome::Published)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                self.validate_existing(reference, payload, destination, work)
+                self.validate_existing(reference, payload, destination, work)?;
+                if let Err(source) = fs::remove_file(staging)
+                    .and_then(|_| crate::durability::sync_parent_directory(staging))
+                {
+                    self.poisoned = true;
+                    return Err(ImmutableObjectError::PublicationUncertain { source });
+                }
+                Ok(PublishOutcome::Reused)
             }
             Err(error) => Err(ImmutableObjectError::Io {
                 operation: "install immutable object exclusively",
@@ -1770,8 +1809,11 @@ fn sync_publication_directories(
             "injected immutable object directory sync failure",
         ));
     }
+    let destination_parent = destination.parent();
     crate::durability::sync_parent_directory(destination)?;
-    if let Some(staging_directory) = staging_directory {
+    if let Some(staging_directory) = staging_directory
+        && Some(staging_directory) != destination_parent
+    {
         crate::durability::sync_directory(staging_directory)?;
     }
     Ok(())

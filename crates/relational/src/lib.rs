@@ -31,6 +31,7 @@ mod read_profile;
 #[doc(hidden)]
 pub mod row_access;
 mod statement;
+mod subquery_scope;
 #[doc(hidden)]
 pub mod system_schema;
 
@@ -53,7 +54,10 @@ pub use append::{
     compile_prepared_append_statement_sql, format_append_explain, project_append_rows,
     AppendExplainPlan, AppendSelectPlan,
 };
-pub use system_schema::{SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaUpgradeReport};
+pub use system_schema::{
+    SchemaMigration, SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus,
+    SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
+};
 
 // These are internal ownership seams. Hosts continue to use the embedded facade.
 #[doc(hidden)]
@@ -67,9 +71,10 @@ pub use read_profile::{
 // These are internal ownership seams. Hosts continue to use the embedded facade.
 #[doc(hidden)]
 pub use statement::{
-    compile_prepared_relational_statement_with_result, compile_relational_statement_sql,
-    compile_relational_statement_sql_with_result, CompiledRelationalStatement,
-    RelationalReturningProjection,
+    compile_prepared_data_modifying_cte_query, compile_prepared_relational_statement_with_result,
+    compile_relational_statement_sql, compile_relational_statement_sql_with_result,
+    materialize_data_modifying_ctes, CompiledDataModifyingCteQuery, CompiledRelationalStatement,
+    RelationalDataModifyingCte, RelationalReturningProjection,
 };
 
 #[doc(hidden)]

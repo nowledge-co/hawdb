@@ -73,7 +73,7 @@ pub(crate) use row_page::CheckpointSnapshotPointRequest;
 
 pub use codec::{
     decode_relational_checkpoint, decode_relational_checkpoint_file,
-    decode_relational_checkpoint_file_with_index_load,
+    decode_relational_checkpoint_file_with_index_load, decode_relational_checkpoint_from_row_root,
     decode_relational_checkpoint_with_index_load, decode_relational_wal_batch,
     encode_relational_checkpoint, encode_relational_checkpoint_to_writer,
     encode_relational_wal_batch, encode_relational_wal_batch_with_captures,
@@ -120,6 +120,7 @@ pub use index_shadow::{
 };
 pub(crate) use index_shadow::{
     relational_index_recovery_manifest_generation_file, relational_index_recovery_prefix_file,
+    schema_digest_for_binding,
 };
 pub use overflow::{
     relational_overflow_descriptor_file, relational_overflow_extent_file,
@@ -150,13 +151,13 @@ pub use row_page::{
     relational_row_delta_manifest_generation_file, relational_row_delta_run_file,
     relational_row_page_artifact_file, relational_row_page_manifest_generation_file,
     relational_row_page_root_descriptor_file, relational_row_page_root_key_file,
-    ImmutableRelationalRowPage, RelationalLiveOverlayKind, RelationalLiveOverlayShortfall,
-    RelationalProjectedField, RelationalProjectedFieldRef, RelationalProjectedRow,
-    RelationalProjectedRowRef, RelationalProjectedRowView, RelationalRowDeltaBaseBinding,
-    RelationalRowDeltaBuilder, RelationalRowDeltaConfig, RelationalRowDeltaError,
-    RelationalRowDeltaGeneration, RelationalRowDeltaManifest, RelationalRowDeltaPublicationPhase,
-    RelationalRowDeltaReadReport, RelationalRowDeltaReader, RelationalRowDeltaReport,
-    RelationalRowDeltaTableMetadata, RelationalRowLiveUnavailable,
+    ImmutableRelationalRowPage, RelationalLiveOverlayKind, RelationalLiveOverlayLimitRefusal,
+    RelationalLiveOverlayShortfall, RelationalProjectedField, RelationalProjectedFieldRef,
+    RelationalProjectedRow, RelationalProjectedRowRef, RelationalProjectedRowView,
+    RelationalRowDeltaBaseBinding, RelationalRowDeltaBuilder, RelationalRowDeltaConfig,
+    RelationalRowDeltaError, RelationalRowDeltaGeneration, RelationalRowDeltaManifest,
+    RelationalRowDeltaPublicationPhase, RelationalRowDeltaReadReport, RelationalRowDeltaReader,
+    RelationalRowDeltaReport, RelationalRowDeltaTableMetadata, RelationalRowLiveUnavailable,
     RelationalRowPageArtifactMetadata, RelationalRowPageBootstrap,
     RelationalRowPageBootstrapReport, RelationalRowPageCheckpointError,
     RelationalRowPageCumulativeReadRemaining, RelationalRowPageCumulativeReadReport,
@@ -740,7 +741,9 @@ pub struct RelationalForeignKeySchema {
 pub struct RelationalIndexSchema {
     pub name: String,
     pub columns: Vec<String>,
+    pub included_columns: Vec<String>,
     pub unique: bool,
+    pub predicate: Option<RelationalPredicate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -860,7 +863,13 @@ fn clone_index_schema_with_allocations(
     Ok(RelationalIndexSchema {
         name: clone_string_with_allocations(&index.name, Some(context))?,
         columns: clone_schema_strings(&index.columns, context)?,
+        included_columns: clone_schema_strings(&index.included_columns, context)?,
         unique: index.unique,
+        predicate: index
+            .predicate
+            .as_ref()
+            .map(|predicate| materialized_view::clone_predicate(predicate, context))
+            .transpose()?,
     })
 }
 
@@ -969,7 +978,9 @@ impl RelationalIndexRole {
 pub struct RelationalIndexDefinition {
     pub name: String,
     pub columns: Vec<String>,
+    pub included_columns: Vec<String>,
     pub role: RelationalIndexRole,
+    pub predicate: Option<RelationalPredicate>,
 }
 
 impl RelationalTableSchema {
@@ -1005,7 +1016,9 @@ impl RelationalTableSchema {
             definitions.push(RelationalIndexDefinition {
                 name: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
                 columns: self.primary_key.clone(),
+                included_columns: Vec::new(),
                 role: RelationalIndexRole::Primary,
+                predicate: None,
             });
         }
         definitions.extend(
@@ -1015,17 +1028,21 @@ impl RelationalTableSchema {
                 .map(|(ordinal, columns)| RelationalIndexDefinition {
                     name: relational_unique_index_name(ordinal),
                     columns: columns.clone(),
+                    included_columns: Vec::new(),
                     role: RelationalIndexRole::UniqueConstraint,
+                    predicate: None,
                 }),
         );
         definitions.extend(self.indexes.iter().map(|index| RelationalIndexDefinition {
             name: index.name.clone(),
             columns: index.columns.clone(),
+            included_columns: index.included_columns.clone(),
             role: if index.unique {
                 RelationalIndexRole::DeclaredUnique
             } else {
                 RelationalIndexRole::Secondary
             },
+            predicate: index.predicate.clone(),
         }));
         definitions.extend(
             self.foreign_keys
@@ -1034,7 +1051,9 @@ impl RelationalTableSchema {
                 .map(|(ordinal, foreign_key)| RelationalIndexDefinition {
                     name: relational_foreign_key_index_name(ordinal),
                     columns: foreign_key.columns.clone(),
+                    included_columns: Vec::new(),
                     role: RelationalIndexRole::ForeignKeySupport,
+                    predicate: None,
                 }),
         );
         definitions
@@ -1045,7 +1064,9 @@ impl RelationalTableSchema {
             return Some(RelationalIndexDefinition {
                 name: RELATIONAL_PRIMARY_INDEX_NAME.to_string(),
                 columns: self.primary_key.clone(),
+                included_columns: Vec::new(),
                 role: RelationalIndexRole::Primary,
+                predicate: None,
             });
         }
         if let Some((ordinal, columns)) = self
@@ -1057,16 +1078,20 @@ impl RelationalTableSchema {
             return Some(RelationalIndexDefinition {
                 name: relational_unique_index_name(ordinal),
                 columns: columns.clone(),
+                included_columns: Vec::new(),
                 role: RelationalIndexRole::UniqueConstraint,
+                predicate: None,
             });
         }
         self.indexes
             .iter()
-            .find(|index| index.unique && index.columns == columns)
+            .find(|index| index.unique && index.predicate.is_none() && index.columns == columns)
             .map(|index| RelationalIndexDefinition {
                 name: index.name.clone(),
                 columns: index.columns.clone(),
+                included_columns: index.included_columns.clone(),
                 role: RelationalIndexRole::DeclaredUnique,
+                predicate: None,
             })
     }
 }
@@ -1279,6 +1304,8 @@ pub enum RelationalIndexChangeCapture {
     },
     Invalidated {
         reason: String,
+        /// Set when the commit alone exceeds the capture limits (#2057).
+        limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
     },
 }
 
@@ -1398,10 +1425,10 @@ pub struct RelationalTransactionStageResult {
 
 /// Deterministic result of one relational write after it has been staged.
 ///
-/// Rows contain the logical values accepted by INSERT before overflow
-/// externalization. Count-only UPDATE and DELETE outcomes contain no rows.
-/// Conflict no-ops contribute to `conflict_rows`, never to `rows` or
-/// `affected_rows`.
+/// Rows contain the logical values affected by the write before overflow
+/// externalization: inserted/final rows for INSERT, UPSERT, and UPDATE, and
+/// removed rows for DELETE. Conflict no-ops contribute to `conflict_rows`,
+/// never to `rows` or `affected_rows`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationalMutationOutcome {
     pub table: String,
@@ -1904,6 +1931,8 @@ pub enum RelationalRowChangeCapture {
     },
     Invalidated {
         reason: String,
+        /// Set when the commit alone exceeds the capture limits (#2057).
+        limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
     },
 }
 
@@ -1918,9 +1947,18 @@ impl RelationalIndexChangeCapture {
     fn changes(&self) -> Result<&[RelationalIndexChange], RelationalError> {
         match self {
             Self::Captured { changes, .. } => Ok(changes),
-            Self::Invalidated { reason } => Err(RelationalError::Admission(format!(
-                "authoritative relational index change capture is unavailable: {reason}"
-            ))),
+            Self::Invalidated { reason, limit } => {
+                let message = format!(
+                    "authoritative relational index change capture is unavailable: {reason}"
+                );
+                Err(match limit {
+                    Some(limit) => RelationalError::LiveOverlayLimit {
+                        message,
+                        limit: limit.clone(),
+                    },
+                    None => RelationalError::Admission(message),
+                })
+            }
         }
     }
 }
@@ -2607,6 +2645,28 @@ impl RelationalIndexPages {
             .and_then(|index| self.pages[index].get(key))
     }
 
+    fn logical_posting(&self, prefix: &RelationalKey) -> Option<RelationalIndexPosting<'_>> {
+        let start = self.page_index(prefix)?;
+        let first = self.pages[start].range(prefix..).next()?.0;
+        if !relational_key_has_prefix(first, prefix) {
+            return None;
+        }
+        let pages = &self.pages[start..];
+        let end = pages.partition_point(|page| {
+            page.first_key_value()
+                .is_some_and(|(key, _)| key <= prefix || relational_key_has_prefix(key, prefix))
+        });
+        let pages = &pages[..end];
+        let last = pages
+            .last()?
+            .range(first..)
+            .rfind(|(key, _)| relational_key_has_prefix(key, prefix))?
+            .0;
+        Some(RelationalIndexPosting(
+            RelationalIndexPostingSource::Logical { pages, first, last },
+        ))
+    }
+
     fn insert_posting(&mut self, index_key: RelationalKey, primary_key: RelationalKey) -> bool {
         self.insert_posting_with_allocations(index_key, primary_key, None)
             .expect("ordinary index insertion has no allocation refusal")
@@ -2971,27 +3031,50 @@ fn relational_key_has_prefix(key: &RelationalKey, prefix: &RelationalKey) -> boo
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct RelationalIndexPosting<'a> {
-    postings: &'a RelationalKeySetPages,
+pub struct RelationalIndexPosting<'a>(RelationalIndexPostingSource<'a>);
+
+#[derive(Debug, Clone, Copy)]
+enum RelationalIndexPostingSource<'a> {
+    Exact(&'a RelationalKeySetPages),
+    Logical {
+        pages: &'a [RelationalIndexPage],
+        first: &'a RelationalKey,
+        last: &'a RelationalKey,
+    },
 }
 
 impl<'a> RelationalIndexPosting<'a> {
     pub fn len(self) -> usize {
-        self.postings.len
+        self.posting_sets().map(|set| set.len).sum()
     }
 
     pub fn is_empty(self) -> bool {
-        self.postings.is_empty()
+        self.posting_sets().all(RelationalKeySetPages::is_empty)
     }
 
     pub fn contains(self, key: &RelationalKey) -> bool {
-        self.postings
-            .page_index(key)
-            .is_some_and(|index| self.postings.pages[index].contains(key))
+        self.posting_sets().any(|postings| {
+            postings
+                .page_index(key)
+                .is_some_and(|index| postings.pages[index].contains(key))
+        })
     }
 
     pub fn iter(self) -> impl DoubleEndedIterator<Item = &'a RelationalKey> {
-        self.postings.iter()
+        self.posting_sets().flat_map(RelationalKeySetPages::iter)
+    }
+
+    fn posting_sets(self) -> impl DoubleEndedIterator<Item = &'a RelationalKeySetPages> {
+        let (exact, pages, bounds) = match self.0 {
+            RelationalIndexPostingSource::Exact(postings) => (Some(postings), &[][..], None),
+            RelationalIndexPostingSource::Logical { pages, first, last } => {
+                (None, pages, Some(first..=last))
+            }
+        };
+        exact.into_iter().chain(pages.iter().flat_map(move |page| {
+            page.range(bounds.clone().expect("logical posting has bounds"))
+                .map(|(_, postings)| postings)
+        }))
     }
 }
 
@@ -3121,6 +3204,77 @@ impl AsRef<[u8]> for RelationalOverflowRead<'_> {
 }
 
 impl RelationalState {
+    /// Attaches one statement-scoped relation to a cloned query snapshot.
+    ///
+    /// This does not use the mutation path and must never be published, logged,
+    /// or checkpointed. Query runtimes identify the attached table separately
+    /// and read its resident rows instead of the snapshot row backend.
+    #[doc(hidden)]
+    pub fn attach_ephemeral_query_table(
+        &mut self,
+        schema: RelationalTableSchema,
+        rows: Vec<RelationalRow>,
+    ) -> Result<(), RelationalError> {
+        validate_table_schema(&schema)?;
+        if !schema.primary_key.is_empty()
+            || !schema.unique_constraints.is_empty()
+            || !schema.foreign_keys.is_empty()
+            || !schema.indexes.is_empty()
+            || schema.materialized_view.is_some()
+        {
+            return Err(RelationalError::Schema(
+                "ephemeral query tables cannot declare storage constraints".into(),
+            ));
+        }
+        let last_row_id = i64::try_from(rows.len()).map_err(|_| {
+            RelationalError::Admission(format!(
+                "ephemeral query table {} exceeds the hidden row ID range",
+                schema.name
+            ))
+        })?;
+        let mut keyed = BTreeMap::new();
+        for (ordinal, row) in rows.into_iter().enumerate() {
+            validate_row(&schema, &row)?;
+            let row_id = i64::try_from(ordinal)
+                .ok()
+                .and_then(|ordinal| ordinal.checked_add(1))
+                .ok_or_else(|| {
+                    RelationalError::Admission(format!(
+                        "ephemeral query table {} exceeds the hidden row ID range",
+                        schema.name
+                    ))
+                })?;
+            keyed.insert(RelationalKey(vec![RelationalValue::BigInt(row_id)]), row);
+        }
+        let row_count = keyed.len();
+        let name = schema.name.clone();
+        self.schemas.insert(name.clone(), Arc::new(schema.into()));
+        self.segments.insert(
+            name.clone(),
+            Arc::new(RelationalTableSegment {
+                last_row_id,
+                rows: RelationalRowPages::from_map(keyed),
+                ..Default::default()
+            }),
+        );
+        if !self.materialized_rows_resident {
+            let previous = self
+                .detached_row_counts
+                .insert(name, row_count)
+                .unwrap_or_default();
+            self.detached_total_row_count = self
+                .detached_total_row_count
+                .saturating_sub(previous)
+                .checked_add(row_count)
+                .ok_or_else(|| {
+                    RelationalError::Admission(
+                        "ephemeral query row count exceeds platform capacity".into(),
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clone_metadata_with_work_context(
         &self,
         work: &crate::background::CheckpointWorkContext,
@@ -3334,8 +3488,12 @@ impl RelationalState {
                     table.table
                 ))
             })?;
-            let schema_digest = index_shadow::relational_schema_digest(&table.schema)
-                .map_err(|error| RelationalError::Corruption(error.to_string()))?;
+            let schema_digest = index_shadow::schema_digest_for_binding(
+                &table.schema,
+                Some(table.schema_digest),
+                None,
+            )
+            .map_err(|error| RelationalError::Corruption(error.to_string()))?;
             if schema_digest != table.schema_digest {
                 return Err(RelationalError::Corruption(format!(
                     "canonical row root table {} schema digest mismatch",
@@ -3509,6 +3667,31 @@ impl RelationalState {
         primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
         constraint_index: Option<&dyn RelationalConstraintIndex>,
     ) -> Result<RelationalTransactionStageResult, RelationalError> {
+        self.stage_transaction_with_primary_key_changes_and_row_capture(
+            transaction,
+            limits,
+            overflow_config,
+            index_capture_limits,
+            row_capture_limits,
+            primary_key_capture_limits,
+            constraint_index,
+            true,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_transaction_with_primary_key_changes_and_row_capture(
+        &self,
+        transaction: RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        index_capture_limits: Option<RelationalIndexChangeCaptureLimits>,
+        row_capture_limits: Option<RelationalRowChangeCaptureLimits>,
+        primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
+        constraint_index: Option<&dyn RelationalConstraintIndex>,
+        capture_mutation_rows: bool,
+    ) -> Result<RelationalTransactionStageResult, RelationalError> {
         self.require_materialized_rows("relational transaction")?;
         admit_transaction(&transaction, limits)?;
         let index_mode = if constraint_index.is_some() {
@@ -3547,6 +3730,7 @@ impl RelationalState {
                 constraint_index,
                 index_mode,
                 capture_mutation_outcomes: true,
+                capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
             },
@@ -3568,6 +3752,22 @@ impl RelationalState {
         limits: RelationalMutationLimits,
         overflow_config: RelationalOverflowConfig,
     ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
+        self.stage_transaction_with_outcomes_and_row_capture(
+            transaction,
+            limits,
+            overflow_config,
+            true,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn stage_transaction_with_outcomes_and_row_capture(
+        &self,
+        transaction: RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_mutation_rows: bool,
+    ) -> Result<(Self, Vec<RelationalMutationOutcome>), RelationalError> {
         self.require_materialized_rows("relational transaction")?;
         admit_transaction(&transaction, limits)?;
         let result = apply_transaction_inner(
@@ -3577,6 +3777,7 @@ impl RelationalState {
             overflow_config,
             TransactionApplyOptions {
                 capture_mutation_outcomes: true,
+                capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
                 ..TransactionApplyOptions::materialized()
@@ -3894,6 +4095,7 @@ impl RelationalState {
                 constraint_index: None,
                 index_mode: TransactionIndexMode::AuthoritativeRecovery,
                 capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
             },
@@ -3950,6 +4152,33 @@ impl RelationalState {
         ),
         RelationalError,
     > {
+        self.stage_transaction_with_authoritative_index_outcomes_and_row_capture(
+            transaction,
+            limits,
+            overflow_config,
+            capture_limits,
+            constraint_index,
+            true,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn stage_transaction_with_authoritative_index_outcomes_and_row_capture(
+        &self,
+        transaction: RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        capture_limits: RelationalIndexChangeCaptureLimits,
+        constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
+    ) -> Result<
+        (
+            Self,
+            RelationalIndexChangeCapture,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
         self.require_materialized_rows("relational transaction")?;
         admit_transaction(&transaction, limits)?;
         if transaction.changes_index_schema() {
@@ -3973,6 +4202,7 @@ impl RelationalState {
                 constraint_index: Some(constraint_index),
                 index_mode: TransactionIndexMode::Authoritative,
                 capture_mutation_outcomes: true,
+                capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
                 ..TransactionApplyOptions::materialized()
@@ -4030,6 +4260,7 @@ impl RelationalState {
                 constraint_index: Some(constraint_index),
                 index_mode: TransactionIndexMode::Authoritative,
                 capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
             },
@@ -4087,6 +4318,7 @@ impl RelationalState {
                 constraint_index: Some(constraint_index),
                 index_mode: TransactionIndexMode::Authoritative,
                 capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
             },
@@ -4107,6 +4339,38 @@ impl RelationalState {
         index_capture_limits: RelationalIndexChangeCaptureLimits,
         row_capture_limits: RelationalRowChangeCaptureLimits,
         constraint_index: &dyn RelationalConstraintIndex,
+    ) -> Result<
+        (
+            Self,
+            RelationalIndexChangeCapture,
+            RelationalRowChangeCapture,
+            RelationalReplayAccessSet,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
+        self.stage_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
+            transaction,
+            limits,
+            overflow_config,
+            index_capture_limits,
+            row_capture_limits,
+            constraint_index,
+            true,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
+        &self,
+        transaction: RelationalTransaction,
+        limits: RelationalMutationLimits,
+        overflow_config: RelationalOverflowConfig,
+        index_capture_limits: RelationalIndexChangeCaptureLimits,
+        row_capture_limits: RelationalRowChangeCaptureLimits,
+        constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
     ) -> Result<
         (
             Self,
@@ -4145,6 +4409,7 @@ impl RelationalState {
                 constraint_index: Some(constraint_index),
                 index_mode: TransactionIndexMode::Authoritative,
                 capture_mutation_outcomes: true,
+                capture_mutation_rows,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
             },
@@ -4236,6 +4501,7 @@ impl RelationalState {
                 constraint_index: None,
                 index_mode: TransactionIndexMode::AuthoritativeRecovery,
                 capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
                 checkpoint_allocations: allocations,
                 checkpoint_access: Some(expected_replay_access),
             },
@@ -4328,6 +4594,7 @@ impl RelationalState {
                 constraint_index: None,
                 index_mode: TransactionIndexMode::AuthoritativeRecovery,
                 capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
                 checkpoint_allocations: allocations,
                 checkpoint_access: Some(expected_replay_access),
             },
@@ -4642,6 +4909,26 @@ impl RelationalState {
         ),
         RelationalError,
     > {
+        self.stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
+            stage, true,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
+        &self,
+        stage: RelationalSparseLiveStage<'_>,
+        capture_mutation_rows: bool,
+    ) -> Result<
+        (
+            Self,
+            RelationalIndexChangeCapture,
+            RelationalRowChangeCapture,
+            RelationalReplayAccessSet,
+            Vec<RelationalMutationOutcome>,
+        ),
+        RelationalError,
+    > {
         let RelationalSparseLiveStage {
             transaction,
             hydrated_workspace,
@@ -4658,13 +4945,14 @@ impl RelationalState {
             "sparse relational live staging",
         )?;
         let (staged, index_capture, row_capture, replay_access, mutation_outcomes) = workspace
-            .stage_transaction_with_authoritative_replay_access_and_outcomes(
+            .stage_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
                 transaction,
                 mutation_limits,
                 overflow_config,
                 index_capture_limits,
                 row_capture_limits,
                 constraint_index,
+                capture_mutation_rows,
             )?;
         if let Some(missing) = replay_access
             .entries
@@ -4691,6 +4979,20 @@ impl RelationalState {
         stage: RelationalSparseLiveStage<'_>,
         primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
     ) -> Result<RelationalTransactionStageResult, RelationalError> {
+        self.stage_sparse_transaction_with_primary_key_changes_and_row_capture(
+            stage,
+            primary_key_capture_limits,
+            true,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn stage_sparse_transaction_with_primary_key_changes_and_row_capture(
+        &self,
+        stage: RelationalSparseLiveStage<'_>,
+        primary_key_capture_limits: RelationalPrimaryKeyChangeCaptureLimits,
+        capture_mutation_rows: bool,
+    ) -> Result<RelationalTransactionStageResult, RelationalError> {
         let RelationalSparseLiveStage {
             transaction,
             hydrated_workspace,
@@ -4713,7 +5015,7 @@ impl RelationalState {
             replay_access,
             primary_key_changes,
             mutation_outcomes,
-        } = workspace.stage_transaction_with_primary_key_changes(
+        } = workspace.stage_transaction_with_primary_key_changes_and_row_capture(
             transaction,
             mutation_limits,
             overflow_config,
@@ -4721,6 +5023,7 @@ impl RelationalState {
             Some(row_capture_limits),
             primary_key_capture_limits,
             Some(constraint_index),
+            capture_mutation_rows,
         )?;
         let replay_access = replay_access
             .expect("replay access capture was requested for sparse relational staging");
@@ -5060,6 +5363,7 @@ impl RelationalState {
                 constraint_index: None,
                 index_mode: TransactionIndexMode::AuthoritativeRecovery,
                 capture_mutation_outcomes: false,
+                capture_mutation_rows: false,
                 checkpoint_allocations: None,
                 checkpoint_access: None,
             },
@@ -5124,7 +5428,7 @@ impl RelationalState {
                     tables.join(",")
                 )));
             }
-            RelationalRowChangeCapture::Invalidated { reason } => {
+            RelationalRowChangeCapture::Invalidated { reason, .. } => {
                 return Err(RelationalError::Admission(format!(
                     "relational live preparation row capture is unavailable: {reason}"
                 )));
@@ -5590,12 +5894,17 @@ impl RelationalState {
         index: &str,
         key: &RelationalKey,
     ) -> Option<RelationalIndexPosting<'_>> {
-        self.segments
-            .get(table)?
-            .indexes
-            .get(index)?
+        let postings = self.segments.get(table)?.indexes.get(index)?;
+        if self.table_schema(table)?.indexes.iter().any(|definition| {
+            definition.name == index
+                && !definition.included_columns.is_empty()
+                && key.0.len() == definition.columns.len()
+        }) {
+            return postings.logical_posting(key);
+        }
+        postings
             .get(key)
-            .map(|postings| RelationalIndexPosting { postings })
+            .map(|postings| RelationalIndexPosting(RelationalIndexPostingSource::Exact(postings)))
     }
 
     pub fn index_prefix_cardinality(
@@ -5958,6 +6267,36 @@ impl RelationalState {
             .collect()
     }
 
+    /// Returns a copy whose overflow segments read the extents published in
+    /// `overflow`, or `None` when every segment already does.
+    ///
+    /// A checkpoint whose rows are carried by row-page and overflow roots no
+    /// longer writes the legacy full-row file whose ranges used to back
+    /// checkpointed overflow values (#1737). Inline values and ranges into a
+    /// legacy full-row file are rebound to the published root so resident
+    /// memory and reclamation behave as they did when the state was decoded
+    /// from that file. Root-backed segments keep their physical extents across
+    /// later checkpoints, which reuse them.
+    pub fn with_overflow_segments_bound_to_root(
+        &self,
+        directory: &std::path::Path,
+        overflow: &RelationalOverflowRootReader,
+    ) -> Result<Option<Self>, RelationalError> {
+        let pending = self
+            .overflow_segments
+            .iter()
+            .filter(|(_, segment)| !codec::overflow_segment_is_root_backed(segment))
+            .map(|(digest, _)| *digest)
+            .collect::<BTreeSet<_>>();
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let rebound = codec::overflow_segments_by_digest_from_root(directory, overflow, &pending)?;
+        let mut next = self.clone();
+        next.overflow_segments.extend(rebound);
+        Ok(Some(next))
+    }
+
     #[doc(hidden)]
     pub fn overflow_generation_inputs_with_work_context(
         &self,
@@ -6055,6 +6394,12 @@ pub enum RelationalComparisonOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationalRowComparisonField {
+    pub equality: RelationalPredicate,
+    pub ordering: Option<RelationalPredicate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelationalPredicate {
     NumericCompare {
         left: RelationalNumericExpression,
@@ -6064,6 +6409,10 @@ pub enum RelationalPredicate {
     NumericIsNull {
         expression: RelationalNumericExpression,
         negated: bool,
+    },
+    RowCompare {
+        fields: Vec<RelationalRowComparisonField>,
+        op: RelationalComparisonOp,
     },
     And(Box<RelationalPredicate>, Box<RelationalPredicate>),
     Or(Box<RelationalPredicate>, Box<RelationalPredicate>),
@@ -6455,6 +6804,14 @@ impl Default for RelationalStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelationalError {
     Admission(String),
+    /// [`Self::Admission`] for a commit the bounded live overlay or its
+    /// capture limits cannot hold. Displays exactly like `Admission`; the
+    /// limit is the error source, so `HawDBError::from_storage_error`
+    /// reports `LiveOverlayLimitExceeded` (#2057).
+    LiveOverlayLimit {
+        message: String,
+        limit: Box<hawdb_core::error::LiveOverlayLimitError>,
+    },
     /// The caller's runtime task was cancelled or passed its deadline.
     Stopped(hawdb_core::RuntimeCancellationReason),
     Schema(String),
@@ -6468,7 +6825,9 @@ pub enum RelationalError {
 impl fmt::Display for RelationalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Admission(message) => write!(formatter, "relational admission failed: {message}"),
+            Self::Admission(message) | Self::LiveOverlayLimit { message, .. } => {
+                write!(formatter, "relational admission failed: {message}")
+            }
             Self::Stopped(reason) => write!(formatter, "runtime task stopped: {reason}"),
             Self::Schema(message) => write!(formatter, "relational schema error: {message}"),
             Self::Constraint(message) => {
@@ -6497,6 +6856,7 @@ impl std::error::Error for RelationalError {
             Self::Stopped(reason) => Some(reason),
             Self::Constraint(_) => Some(&hawdb_core::RelationalErrorKind::Constraint),
             Self::Schema(_) => Some(&hawdb_core::RelationalErrorKind::Schema),
+            Self::LiveOverlayLimit { limit, .. } => Some(limit.as_ref()),
             _ => None,
         }
     }
@@ -6607,6 +6967,7 @@ struct TransactionApplyOptions<'a> {
     constraint_index: Option<&'a dyn RelationalConstraintIndex>,
     index_mode: TransactionIndexMode,
     capture_mutation_outcomes: bool,
+    capture_mutation_rows: bool,
     checkpoint_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
     checkpoint_access: Option<&'a RelationalReplayAccessSet>,
 }
@@ -6621,6 +6982,7 @@ impl TransactionApplyOptions<'_> {
             constraint_index: None,
             index_mode: TransactionIndexMode::Materialized,
             capture_mutation_outcomes: false,
+            capture_mutation_rows: false,
             checkpoint_allocations: None,
             checkpoint_access: None,
         }
@@ -6653,6 +7015,7 @@ fn apply_transaction_with_index_changes(
             constraint_index,
             index_mode,
             capture_mutation_outcomes: false,
+            capture_mutation_rows: false,
             checkpoint_allocations: None,
             checkpoint_access: None,
         },
@@ -7051,9 +7414,11 @@ fn apply_transaction_inner(
         constraint_index,
         index_mode,
         capture_mutation_outcomes,
+        capture_mutation_rows,
         checkpoint_allocations,
         checkpoint_access,
     } = options;
+    debug_assert!(!capture_mutation_rows || capture_mutation_outcomes);
     let primary_key_lookup = transaction_uses_primary_key_predicate_lookup(
         state,
         &transaction,
@@ -7124,6 +7489,13 @@ fn apply_transaction_inner(
     let mut created_views = BTreeSet::new();
     let mut projection_rebuild_tables = BTreeSet::new();
     let mut mutation_outcomes = Vec::new();
+    let mut outcome_hydration = RelationalHydrationBudget {
+        max_rows: limits.max_rows.get(),
+        max_compressed_bytes: limits.max_payload_bytes.get(),
+        max_decompressed_bytes: limits.max_payload_bytes.get(),
+        max_memory_bytes: limits.max_payload_bytes.get(),
+        ..RelationalHydrationBudget::default()
+    };
     for write in transaction.writes {
         materialized_view::reject_write(&next, &write)?;
         match write {
@@ -7349,6 +7721,10 @@ fn apply_transaction_inner(
                     .get_mut(&table)
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 validate_column_list(schema, &index.columns, "index")?;
+                if let Some(predicate) = &index.predicate {
+                    validate_index_predicate(schema, predicate)?;
+                }
+                validate_included_column_list(schema, &index.columns, &index.included_columns)?;
                 if index.name.is_empty()
                     || is_reserved_relational_index_name(&index.name)
                     || schema.indexes.iter().any(|item| item.name == index.name)
@@ -7395,7 +7771,7 @@ fn apply_transaction_inner(
                     preparation_context.as_ref(),
                 )?;
                 let affected_rows = rows.len();
-                let logical_rows = capture_mutation_outcomes.then(|| rows.clone());
+                let logical_rows = capture_mutation_rows.then(|| rows.clone());
                 let mut prepared_rows = match &preparation_context {
                     Some(context) => context
                         .vector_capacity(rows.len())
@@ -7444,12 +7820,12 @@ fn apply_transaction_inner(
                         .insert_with_allocations(key, row, checkpoint_allocations)?;
                 }
                 insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
-                if let Some(logical_rows) = logical_rows {
+                if capture_mutation_outcomes {
                     mutation_outcomes.push(RelationalMutationOutcome {
                         table,
                         affected_rows,
                         conflict_rows: 0,
-                        rows: logical_rows,
+                        rows: logical_rows.unwrap_or_default(),
                     });
                 }
             }
@@ -7474,7 +7850,8 @@ fn apply_transaction_inner(
                         )?,
                         constraint_index,
                         replay_access_tracker: replay_access_tracker.as_mut(),
-                        capture_mutation_outcome: capture_mutation_outcomes,
+                        capture_mutation_outcome: capture_mutation_rows,
+                        outcome_hydration: &mut outcome_hydration,
                         checkpoint_allocations,
                     },
                 )?;
@@ -7520,9 +7897,8 @@ fn apply_transaction_inner(
                 validate_predicate(schema, &predicate)?;
                 let segment = next
                     .segments
-                    .get_mut(&table)
+                    .get(&table)
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 let match_context = checkpoint_allocations.map(|context| {
                     crate::background::CheckpointDecodeContext {
                         work: context.work.clone(),
@@ -7530,6 +7906,7 @@ fn apply_transaction_inner(
                     }
                 });
                 let mut keys = Vec::new();
+                let mut returned_rows = Vec::new();
                 for (key, row) in mutation_candidate_rows(
                     &segment.rows,
                     schema,
@@ -7542,6 +7919,16 @@ fn apply_transaction_inner(
                     }
                     if predicate_truth(schema, row, &predicate)? == Some(true) {
                         push_cloned_key_with_allocations(&mut keys, key, match_context.as_ref())?;
+                        if capture_mutation_rows {
+                            let logical =
+                                overflow::hydrate_row(&next, row, &mut outcome_hydration, None)?;
+                            match &match_context {
+                                Some(context) => context
+                                    .push(&mut returned_rows, logical)
+                                    .map_err(RelationalError::from_admission)?,
+                                None => returned_rows.push(logical),
+                            }
+                        }
                         if keys.len() > limits.max_rows.get() {
                             break;
                         }
@@ -7600,6 +7987,11 @@ fn apply_transaction_inner(
                     )));
                 }
                 let affected_rows = keys.len();
+                let segment = next
+                    .segments
+                    .get_mut(&table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
                 for key in keys {
                     let changed = changed_table_keys_with_allocations(
                         &mut changed_keys,
@@ -7626,7 +8018,7 @@ fn apply_transaction_inner(
                         table: table.clone(),
                         affected_rows,
                         conflict_rows: 0,
-                        rows: Vec::new(),
+                        rows: returned_rows,
                     });
                 }
                 insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
@@ -7636,7 +8028,7 @@ fn apply_transaction_inner(
                 assignments,
                 predicate,
             } => {
-                let affected_rows = apply_update(
+                let (affected_rows, rows) = apply_update(
                     &mut next,
                     &table,
                     &assignments,
@@ -7651,6 +8043,8 @@ fn apply_transaction_inner(
                         )?,
                         replay_access_tracker: replay_access_tracker.as_mut(),
                         primary_key_lookup,
+                        capture_mutation_outcome: capture_mutation_rows,
+                        outcome_hydration: &mut outcome_hydration,
                         checkpoint_allocations,
                     },
                 )?;
@@ -7659,7 +8053,7 @@ fn apply_transaction_inner(
                         table: table.clone(),
                         affected_rows,
                         conflict_rows: 0,
-                        rows: Vec::new(),
+                        rows,
                     });
                 }
                 insert_table_name_with_allocations(&mut touched, &table, checkpoint_allocations)?;
@@ -7824,6 +8218,7 @@ struct UpsertIndexContext<'a> {
     constraint_index: Option<&'a dyn RelationalConstraintIndex>,
     replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
     capture_mutation_outcome: bool,
+    outcome_hydration: &'a mut RelationalHydrationBudget,
     checkpoint_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
 }
 
@@ -7841,6 +8236,7 @@ fn apply_upsert(
         constraint_index,
         mut replay_access_tracker,
         capture_mutation_outcome,
+        outcome_hydration,
         checkpoint_allocations,
     } = index_context;
     let schema = Arc::clone(
@@ -7862,10 +8258,9 @@ fn apply_upsert(
                 .unique_constraints
                 .iter()
                 .any(|columns| columns == conflict_columns)
-            || schema
-                .indexes
-                .iter()
-                .any(|index| index.unique && index.columns == conflict_columns))
+            || schema.indexes.iter().any(|index| {
+                index.unique && index.predicate.is_none() && index.columns == conflict_columns
+            }))
     {
         return Err(RelationalError::Schema(format!(
             "UPSERT conflict target on table {table} must name a primary or unique key"
@@ -7977,11 +8372,6 @@ fn apply_upsert(
             )?
         };
 
-        let segment = state
-            .segments
-            .get_mut(table)
-            .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
-        let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
         if let Some(existing_primary_key) = existing_primary_key {
             conflict_rows = conflict_rows.saturating_add(1);
             if let Some(tracker) = replay_access_tracker.as_deref_mut() {
@@ -7990,9 +8380,8 @@ fn apply_upsert(
             if matches!(action, RelationalConflictAction::DoNothing) {
                 continue;
             }
-            let existing = segment
-                .rows
-                .get(&existing_primary_key)
+            let existing = state
+                .row(table, &existing_primary_key)
                 .expect("conflict row was found in the same segment");
             let updated = RelationalRow::reconstruct_with_allocations(
                 existing,
@@ -8032,17 +8421,24 @@ fn apply_upsert(
                 &updated_primary_key,
                 checkpoint_allocations,
             )?;
-            if let Some(context) = checkpoint_allocations {
-                segment
-                    .rows
-                    .prepare_checkpoint_copy_for_key(&existing_primary_key, &context.work)?;
+            {
+                let segment = state
+                    .segments
+                    .get_mut(table)
+                    .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+                let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
+                if let Some(context) = checkpoint_allocations {
+                    segment
+                        .rows
+                        .prepare_checkpoint_copy_for_key(&existing_primary_key, &context.work)?;
+                }
+                segment.rows.remove(&existing_primary_key);
+                segment.rows.insert_with_allocations(
+                    clone_key_with_allocations(&updated_primary_key, conflict_context.as_ref())?,
+                    updated,
+                    checkpoint_allocations,
+                )?;
             }
-            segment.rows.remove(&existing_primary_key);
-            segment.rows.insert_with_allocations(
-                clone_key_with_allocations(&updated_primary_key, conflict_context.as_ref())?,
-                updated,
-                checkpoint_allocations,
-            )?;
             insert_staged_conflict_with_allocations(
                 &mut staged_conflicts,
                 conflict_key,
@@ -8053,12 +8449,31 @@ fn apply_upsert(
                 insert_staged_conflict_with_allocations(
                     &mut staged_conflicts,
                     updated_conflict_key,
-                    Some(updated_primary_key),
+                    Some(clone_key_with_allocations(
+                        &updated_primary_key,
+                        conflict_context.as_ref(),
+                    )?),
                     conflict_context.as_ref(),
                 )?;
             }
             affected_rows = affected_rows.saturating_add(1);
+            if capture_mutation_outcome {
+                let stored = state
+                    .row(table, &updated_primary_key)
+                    .expect("updated conflict row was inserted");
+                returned_rows.push(overflow::hydrate_row(
+                    state,
+                    stored,
+                    outcome_hydration,
+                    None,
+                )?);
+            }
         } else {
+            let segment = state
+                .segments
+                .get_mut(table)
+                .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
+            let segment = mutable_segment_with_allocations(segment, checkpoint_allocations)?;
             let primary_key = segment.allocate_row_handle(
                 &excluded,
                 &primary_key_positions,
@@ -8216,12 +8631,11 @@ fn conflict_primary_key(
             .map(|key| clone_key_with_allocations(key, context.allocations))
             .transpose();
     }
-    let Some(postings) = state.index_lookup(table, &definition.name, conflict_key) else {
+    let Some(keys) = state.index_prefix_lookup(table, &definition.name, conflict_key, 2) else {
         return Ok(None);
     };
-    let mut keys = postings.iter();
-    let primary_key = keys.next();
-    if keys.next().is_some() {
+    let primary_key = keys.first().copied();
+    if keys.len() > 1 {
         return Err(RelationalError::Corruption(format!(
             "unique conflict index {} on table {table} has multiple visible rows",
             definition.name
@@ -8239,6 +8653,8 @@ struct UpdateApplyContext<'a> {
     checkpoint_allocations: Option<&'a crate::background::CheckpointDecodeContext>,
     replay_access_tracker: Option<&'a mut RelationalReplayAccessTracker>,
     primary_key_lookup: bool,
+    capture_mutation_outcome: bool,
+    outcome_hydration: &'a mut RelationalHydrationBudget,
 }
 
 fn apply_update(
@@ -8247,7 +8663,7 @@ fn apply_update(
     assignments: &[RelationalUpdateAssignment],
     predicate: &RelationalPredicate,
     context: UpdateApplyContext<'_>,
-) -> Result<usize, RelationalError> {
+) -> Result<(usize, Vec<RelationalRow>), RelationalError> {
     let UpdateApplyContext {
         limits,
         overflow_config,
@@ -8255,6 +8671,8 @@ fn apply_update(
         mut replay_access_tracker,
         checkpoint_allocations,
         primary_key_lookup,
+        capture_mutation_outcome,
+        outcome_hydration,
     } = context;
     let schema = Arc::clone(
         state
@@ -8467,6 +8885,14 @@ fn apply_update(
             unit.finish();
         }
     }
+    let returned_rows = if capture_mutation_outcome {
+        updates
+            .iter()
+            .map(|(_, _, row)| overflow::hydrate_row(state, row, outcome_hydration, None))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     let segment = state
         .segments
         .get_mut(table)
@@ -8493,7 +8919,7 @@ fn apply_update(
             )));
         }
     }
-    Ok(matched.len())
+    Ok((matched.len(), returned_rows))
 }
 
 fn push_cloned_key_with_allocations(
@@ -8688,6 +9114,47 @@ fn validate_predicate(
         RelationalPredicate::NumericIsNull { expression, .. } => {
             expression.compile(schema, None).map(|_| ())
         }
+        RelationalPredicate::RowCompare { fields, op } => {
+            if fields.is_empty() {
+                return Err(RelationalError::Schema(
+                    "row comparison requires at least one field".into(),
+                ));
+            }
+            let ordered = !matches!(
+                op,
+                RelationalComparisonOp::Eq | RelationalComparisonOp::NotEq
+            );
+            for field in fields {
+                validate_predicate(schema, &field.equality)?;
+                if comparison_predicate_op(&field.equality) != Some(RelationalComparisonOp::Eq) {
+                    return Err(RelationalError::Schema(
+                        "row comparison equality field has an invalid operator".into(),
+                    ));
+                }
+                match (&field.ordering, ordered) {
+                    (None, false) => {}
+                    (Some(ordering), true) => {
+                        validate_predicate(schema, ordering)?;
+                        // Scalar binding may swap operands and reverse the strict
+                        // operator. That field still answers the original comparison.
+                        if !matches!(
+                            comparison_predicate_op(ordering),
+                            Some(RelationalComparisonOp::Lt | RelationalComparisonOp::Gt)
+                        ) {
+                            return Err(RelationalError::Schema(
+                                "row comparison ordering field has an invalid operator".into(),
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(RelationalError::Schema(
+                            "row comparison fields do not match its operator".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
             validate_predicate(schema, left)?;
             validate_predicate(schema, right)
@@ -8716,6 +9183,49 @@ fn validate_predicate(
             }
             Ok(())
         }
+    }
+}
+
+fn validate_index_predicate(
+    schema: &RelationalTableSchema,
+    predicate: &RelationalPredicate,
+) -> Result<(), RelationalError> {
+    validate_predicate(schema, predicate)?;
+    match predicate {
+        RelationalPredicate::And(left, right) | RelationalPredicate::Or(left, right) => {
+            validate_index_predicate(schema, left)?;
+            validate_index_predicate(schema, right)
+        }
+        RelationalPredicate::Not(predicate) => validate_index_predicate(schema, predicate),
+        RelationalPredicate::Compare { column, value, .. } => {
+            let position = schema
+                .column_position(column)
+                .expect("partial-index predicate schema was validated");
+            if matches!(
+                schema.columns[position].scalar_type,
+                RelationalScalarType::Bytea | RelationalScalarType::Vector(_)
+            ) || matches!(value, RelationalValue::DoublePrecision(value) if !value.is_finite())
+            {
+                return Err(RelationalError::Schema(format!(
+                    "partial-index comparison on column {column} uses an unsupported literal type"
+                )));
+            }
+            Ok(())
+        }
+        RelationalPredicate::IsNull { .. } => Ok(()),
+        RelationalPredicate::RowCompare { .. } | RelationalPredicate::NumericCompare { .. }
+        | RelationalPredicate::NumericIsNull { .. } => Err(RelationalError::Schema(
+            "partial-index predicates support column-to-literal comparisons, IS NULL, AND, OR, and NOT only"
+                .into(),
+        )),
+    }
+}
+
+fn comparison_predicate_op(predicate: &RelationalPredicate) -> Option<RelationalComparisonOp> {
+    match predicate {
+        RelationalPredicate::NumericCompare { op, .. }
+        | RelationalPredicate::Compare { op, .. } => Some(*op),
+        _ => None,
     }
 }
 
@@ -8748,21 +9258,63 @@ fn predicate_truth(
         } => Ok(Some(
             expression.evaluate_row(schema, row)?.is_null() != *negated,
         )),
-        RelationalPredicate::And(left, right) => match (
-            predicate_truth(schema, row, left)?,
-            predicate_truth(schema, row, right)?,
-        ) {
-            (Some(false), _) | (_, Some(false)) => Ok(Some(false)),
-            (Some(true), Some(true)) => Ok(Some(true)),
-            _ => Ok(None),
+        RelationalPredicate::RowCompare { fields, op } => {
+            if matches!(
+                op,
+                RelationalComparisonOp::Eq | RelationalComparisonOp::NotEq
+            ) {
+                let mut unknown = false;
+                for field in fields {
+                    match predicate_truth(schema, row, &field.equality)? {
+                        Some(false) => {
+                            return Ok(Some(*op == RelationalComparisonOp::NotEq));
+                        }
+                        Some(true) => {}
+                        None => unknown = true,
+                    }
+                }
+                return Ok(if unknown {
+                    None
+                } else {
+                    Some(*op == RelationalComparisonOp::Eq)
+                });
+            }
+            for field in fields {
+                match predicate_truth(schema, row, &field.equality)? {
+                    Some(true) => continue,
+                    None => return Ok(None),
+                    Some(false) => {
+                        return predicate_truth(
+                            schema,
+                            row,
+                            field
+                                .ordering
+                                .as_ref()
+                                .expect("validated ordered row comparison field"),
+                        );
+                    }
+                }
+            }
+            Ok(Some(matches!(
+                op,
+                RelationalComparisonOp::Lte | RelationalComparisonOp::Gte
+            )))
+        }
+        RelationalPredicate::And(left, right) => match predicate_truth(schema, row, left)? {
+            Some(false) => Ok(Some(false)),
+            Some(true) => predicate_truth(schema, row, right),
+            None => match predicate_truth(schema, row, right)? {
+                Some(false) => Ok(Some(false)),
+                Some(true) | None => Ok(None),
+            },
         },
-        RelationalPredicate::Or(left, right) => match (
-            predicate_truth(schema, row, left)?,
-            predicate_truth(schema, row, right)?,
-        ) {
-            (Some(true), _) | (_, Some(true)) => Ok(Some(true)),
-            (Some(false), Some(false)) => Ok(Some(false)),
-            _ => Ok(None),
+        RelationalPredicate::Or(left, right) => match predicate_truth(schema, row, left)? {
+            Some(true) => Ok(Some(true)),
+            Some(false) => predicate_truth(schema, row, right),
+            None => match predicate_truth(schema, row, right)? {
+                Some(true) => Ok(Some(true)),
+                Some(false) | None => Ok(None),
+            },
         },
         RelationalPredicate::Not(predicate) => {
             Ok(predicate_truth(schema, row, predicate)?.map(|value| !value))
@@ -8776,7 +9328,7 @@ fn predicate_truth(
                 || matches!(value, RelationalValue::Overflow(_))
             {
                 return Err(RelationalError::Admission(format!(
-                    "DELETE predicate on column {column} requires overflow hydration"
+                    "predicate on column {column} requires overflow hydration"
                 )));
             }
             if matches!(current, RelationalValue::Null) || matches!(value, RelationalValue::Null) {
@@ -8799,6 +9351,17 @@ fn predicate_truth(
                 matches!(row.values()[position], RelationalValue::Null) != *negated,
             ))
         }
+    }
+}
+
+pub(crate) fn index_includes_row(
+    schema: &RelationalTableSchema,
+    index: &RelationalIndexDefinition,
+    row: &RelationalRow,
+) -> Result<bool, RelationalError> {
+    match &index.predicate {
+        Some(predicate) => Ok(predicate_truth(schema, row, predicate)? == Some(true)),
+        None => Ok(true),
     }
 }
 
@@ -8878,6 +9441,31 @@ fn validate_table_schema(schema: &RelationalTableSchema) -> Result<(), Relationa
             )));
         }
         validate_column_list(schema, &index.columns, "index")?;
+        if let Some(predicate) = &index.predicate {
+            validate_index_predicate(schema, predicate)?;
+        }
+        if !index.included_columns.is_empty() {
+            validate_included_column_list(schema, &index.columns, &index.included_columns)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_included_column_list(
+    schema: &RelationalTableSchema,
+    key_columns: &[String],
+    included_columns: &[String],
+) -> Result<(), RelationalError> {
+    let mut unique = key_columns
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    for column in included_columns {
+        if schema.column_position(column).is_none() || !unique.insert(column) {
+            return Err(RelationalError::Schema(format!(
+                "index INCLUDE references unknown or duplicate column {column}"
+            )));
+        }
     }
     Ok(())
 }
@@ -9013,22 +9601,33 @@ fn rebuild_indexes_with_allocations(
         };
         let positions =
             column_positions_with_allocations(schema, &index.columns, Some(&position_context))?;
+        let included_positions = column_positions_with_allocations(
+            schema,
+            &index.included_columns,
+            Some(&position_context),
+        )?;
         let mut postings = RelationalIndexPages::checkpoint_empty(work)?;
         for (primary_key, row) in source.rows.iter() {
             let key_context = crate::background::CheckpointDecodeContext {
                 work: work.clone(),
                 memory: Default::default(),
             };
-            let key = row_key_with_allocations(row, &positions, Some(&key_context))?;
-            if index.role.is_unique() && key_contains_null(&key) {
+            if !index_entry_includes_row(schema, index, row, &positions)? {
                 continue;
             }
-            if index.role.is_unique() && postings.get(&key).is_some_and(|keys| !keys.is_empty()) {
+            let logical_key = row_key_with_allocations(row, &positions, Some(&key_context))?;
+            if index.role.is_unique() && postings.prefix_cardinality_at_most(&logical_key, 1) != 0 {
                 return Err(RelationalError::Constraint(format!(
                     "unique index {} on table {table} has a duplicate key",
                     index.name
                 )));
             }
+            let key = index_storage_key_with_allocations(
+                row,
+                &positions,
+                &included_positions,
+                Some(&key_context),
+            )?;
             let primary_key = clone_key_with_allocations(primary_key, Some(&key_context))?;
             postings.insert_posting_with_allocations(key, primary_key, Some(allocations))?;
         }
@@ -9076,23 +9675,20 @@ fn rebuild_indexes(state: &mut RelationalState, table: &str) -> Result<(), Relat
         .filter(|index| index.role != RelationalIndexRole::Primary)
     {
         let positions = column_positions(schema, &index.columns)?;
+        let included_positions = column_positions(schema, &index.included_columns)?;
         let mut postings = RelationalIndexPages::default();
         for (primary_key, row) in segment.rows.iter() {
-            let key = row_key(row, &positions);
-            if index.role.is_unique()
-                && key
-                    .0
-                    .iter()
-                    .any(|value| matches!(value, RelationalValue::Null))
-            {
+            if !index_entry_includes_row(schema, &index, row, &positions)? {
                 continue;
             }
-            if index.role.is_unique() && postings.get(&key).is_some_and(|keys| !keys.is_empty()) {
+            let logical_key = row_key(row, &positions);
+            if index.role.is_unique() && postings.prefix_cardinality_at_most(&logical_key, 1) != 0 {
                 return Err(RelationalError::Constraint(format!(
                     "unique index {} on table {table} has a duplicate key",
                     index.name
                 )));
             }
+            let key = index_storage_key(row, &positions, &included_positions)?;
             postings.insert_posting(key, primary_key.clone());
         }
         segment.indexes.insert(index.name, postings);
@@ -9148,6 +9744,11 @@ fn refresh_indexes_for_keys_with_allocations(
             });
         let positions =
             column_positions_with_allocations(&schema, &index.columns, position_context.as_ref())?;
+        let included_positions = column_positions_with_allocations(
+            &schema,
+            &index.included_columns,
+            position_context.as_ref(),
+        )?;
         let postings = next_segment.indexes.get_mut(&index.name).ok_or_else(|| {
             RelationalError::Corruption(format!(
                 "table {table} is missing materialized index {}",
@@ -9158,13 +9759,20 @@ fn refresh_indexes_for_keys_with_allocations(
             if let Some(previous_row) =
                 previous_segment.and_then(|segment| segment.rows.get(primary_key))
             {
+                if !index_entry_includes_row(&schema, &index, previous_row, &positions)? {
+                    continue;
+                }
                 let key_context =
                     allocations.map(|context| crate::background::CheckpointDecodeContext {
                         work: context.work.clone(),
                         memory: Default::default(),
                     });
-                let index_key =
-                    row_key_with_allocations(previous_row, &positions, key_context.as_ref())?;
+                let index_key = index_storage_key_with_allocations(
+                    previous_row,
+                    &positions,
+                    &included_positions,
+                    key_context.as_ref(),
+                )?;
                 match allocations {
                     Some(context) => postings.remove_posting_with_allocations(
                         &index_key,
@@ -9179,26 +9787,20 @@ fn refresh_indexes_for_keys_with_allocations(
             let Some(row) = next_segment.rows.get(primary_key) else {
                 continue;
             };
+            if !index_entry_includes_row(&schema, &index, row, &positions)? {
+                continue;
+            }
             let key_context =
                 allocations.map(|context| crate::background::CheckpointDecodeContext {
                     work: context.work.clone(),
                     memory: Default::default(),
                 });
-            let index_key = row_key_with_allocations(row, &positions, key_context.as_ref())?;
-            if index.role.is_unique()
-                && index_key
-                    .0
-                    .iter()
-                    .any(|value| matches!(value, RelationalValue::Null))
-            {
-                continue;
-            }
+            let logical_key = row_key_with_allocations(row, &positions, key_context.as_ref())?;
             if enforce_unique
                 && index.role.is_unique()
                 && postings
-                    .get(&index_key)
+                    .prefix_primary_keys(&logical_key, 2)
                     .into_iter()
-                    .flat_map(RelationalKeySetPages::iter)
                     .any(|existing| existing != primary_key)
             {
                 return Err(RelationalError::Constraint(format!(
@@ -9206,6 +9808,12 @@ fn refresh_indexes_for_keys_with_allocations(
                     index.name
                 )));
             }
+            let index_key = index_storage_key_with_allocations(
+                row,
+                &positions,
+                &included_positions,
+                key_context.as_ref(),
+            )?;
             let primary_key = clone_key_with_allocations(primary_key, key_context.as_ref())?;
             postings.insert_posting_with_allocations(index_key, primary_key, allocations)?;
         }
@@ -9233,9 +9841,10 @@ fn unique_index_definition_with_allocations(
     let Some(context) = allocations else {
         return Ok(schema.unique_index_definition(columns));
     };
-    let (name, role) = if !columns.is_empty() && columns == schema.primary_key {
+    let (name, included_columns, role) = if !columns.is_empty() && columns == schema.primary_key {
         (
             clone_string_with_allocations(RELATIONAL_PRIMARY_INDEX_NAME, Some(context))?,
+            Vec::new(),
             RelationalIndexRole::Primary,
         )
     } else if let Some(ordinal) = schema
@@ -9245,15 +9854,17 @@ fn unique_index_definition_with_allocations(
     {
         (
             admitted_ordinal_index_name(RELATIONAL_UNIQUE_INDEX_PREFIX, ordinal, context)?,
+            Vec::new(),
             RelationalIndexRole::UniqueConstraint,
         )
     } else if let Some(index) = schema
         .indexes
         .iter()
-        .find(|index| index.unique && index.columns == columns)
+        .find(|index| index.unique && index.predicate.is_none() && index.columns == columns)
     {
         (
             clone_string_with_allocations(&index.name, Some(context))?,
+            clone_schema_strings(&index.included_columns, context)?,
             RelationalIndexRole::DeclaredUnique,
         )
     } else {
@@ -9263,7 +9874,9 @@ fn unique_index_definition_with_allocations(
     Ok(Some(RelationalIndexDefinition {
         name,
         columns,
+        included_columns,
         role,
+        predicate: None,
     }))
 }
 
@@ -9282,7 +9895,12 @@ fn required_index_definitions_with_allocations(
     let mut definitions = context
         .vector_capacity(count)
         .map_err(RelationalError::from_admission)?;
-    let mut push = |name, columns: &[String], role| -> Result<(), RelationalError> {
+    let mut push = |name,
+                    columns: &[String],
+                    included_columns: &[String],
+                    role,
+                    predicate: Option<&RelationalPredicate>|
+     -> Result<(), RelationalError> {
         let columns = collect_results_with_allocations(
             columns
                 .iter()
@@ -9290,11 +9908,22 @@ fn required_index_definitions_with_allocations(
             columns.len(),
             Some(context),
         )?;
+        let included_columns = collect_results_with_allocations(
+            included_columns
+                .iter()
+                .map(|column| clone_string_with_allocations(column, Some(context))),
+            included_columns.len(),
+            Some(context),
+        )?;
         let unit = context.start_unit().map_err(RelationalError::from_work)?;
         definitions.push(RelationalIndexDefinition {
             name,
             columns,
+            included_columns,
             role,
+            predicate: predicate
+                .map(|predicate| materialized_view::clone_predicate(predicate, context))
+                .transpose()?,
         });
         unit.finish();
         Ok(())
@@ -9303,32 +9932,40 @@ fn required_index_definitions_with_allocations(
         push(
             clone_string_with_allocations(RELATIONAL_PRIMARY_INDEX_NAME, Some(context))?,
             &schema.primary_key,
+            &[],
             RelationalIndexRole::Primary,
+            None,
         )?;
     }
     for (ordinal, columns) in schema.unique_constraints.iter().enumerate() {
         push(
             admitted_ordinal_index_name(RELATIONAL_UNIQUE_INDEX_PREFIX, ordinal, context)?,
             columns,
+            &[],
             RelationalIndexRole::UniqueConstraint,
+            None,
         )?;
     }
     for index in &schema.indexes {
         push(
             clone_string_with_allocations(&index.name, Some(context))?,
             &index.columns,
+            &index.included_columns,
             if index.unique {
                 RelationalIndexRole::DeclaredUnique
             } else {
                 RelationalIndexRole::Secondary
             },
+            index.predicate.as_ref(),
         )?;
     }
     for (ordinal, key) in schema.foreign_keys.iter().enumerate() {
         push(
             admitted_ordinal_index_name(RELATIONAL_FOREIGN_KEY_INDEX_PREFIX, ordinal, context)?,
             &key.columns,
+            &[],
             RelationalIndexRole::ForeignKeySupport,
+            None,
         )?;
     }
     context.checkpoint().map_err(RelationalError::from_work)?;
@@ -9388,6 +10025,7 @@ fn capture_relational_index_changes_with_allocations(
 ) -> Result<RelationalIndexChangeCapture, RelationalError> {
     if !full_index_rebuild.is_empty() {
         return Ok(RelationalIndexChangeCapture::Invalidated {
+            limit: None,
             reason: format!(
                 "schema-changing WAL requires new index roots for tables {}",
                 full_index_rebuild
@@ -9408,6 +10046,7 @@ fn capture_relational_index_changes_with_allocations(
             .or_else(|| previous.schemas.get(table))
         else {
             return Ok(RelationalIndexChangeCapture::Invalidated {
+                limit: None,
                 reason: format!("changed table {table} has no relational schema"),
             });
         };
@@ -9477,22 +10116,44 @@ fn capture_relational_index_changes_with_allocations(
                     }
                     Err(error) => {
                         return Ok(RelationalIndexChangeCapture::Invalidated {
+                            limit: None,
                             reason: error.to_string(),
                         })
                     }
                 };
-                let includes_row = |row: &&RelationalRow| {
-                    !index.role.is_unique()
-                        || !positions.iter().any(|position| {
-                            matches!(row.values()[*position], RelationalValue::Null)
+                let included_positions = match column_positions_with_allocations(
+                    schema,
+                    &index.included_columns,
+                    position_context.as_ref(),
+                ) {
+                    Ok(positions) => positions,
+                    Err(error @ RelationalError::Admission(_)) if allocations.is_some() => {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        return Ok(RelationalIndexChangeCapture::Invalidated {
+                            limit: None,
+                            reason: error.to_string(),
                         })
+                    }
                 };
-                let previous_index_row = previous_row.filter(includes_row);
-                let next_index_row = next_row.filter(includes_row);
+                let previous_index_row = match previous_row {
+                    Some(row) if index_entry_includes_row(schema, index, row, &positions)? => {
+                        Some(row)
+                    }
+                    _ => None,
+                };
+                let next_index_row = match next_row {
+                    Some(row) if index_entry_includes_row(schema, index, row, &positions)? => {
+                        Some(row)
+                    }
+                    _ => None,
+                };
                 let equal = match (previous_index_row, next_index_row) {
                     (None, None) => true,
                     (Some(previous), Some(next)) => positions
                         .iter()
+                        .chain(included_positions.iter())
                         .all(|position| previous.values()[*position] == next.values()[*position]),
                     _ => false,
                 };
@@ -9504,12 +10165,63 @@ fn capture_relational_index_changes_with_allocations(
                     (next_index_row, RelationalIndexChangeKind::Insert),
                 ] {
                     let Some(row) = row else { continue };
-                    let change_bytes = estimated_index_change_encoding_bytes_with_key_size(
+                    if included_positions.is_empty() {
+                        let change_bytes = estimated_index_change_encoding_bytes_with_key_size(
+                            table,
+                            &index.name,
+                            estimated_relational_values_encoding_bytes(
+                                positions.iter().map(|position| &row.values()[*position]),
+                            ),
+                            primary_key,
+                        );
+                        if !push_captured_index_change_with_allocations(
+                            &mut changes,
+                            &mut encoded_bytes,
+                            limits,
+                            change_bytes,
+                            allocations,
+                            || {
+                                Ok(RelationalIndexChange {
+                                    table: clone_string_with_allocations(table, allocations)?,
+                                    index: clone_string_with_allocations(&index.name, allocations)?,
+                                    index_key: row_key_with_allocations(
+                                        row,
+                                        &positions,
+                                        allocations,
+                                    )?,
+                                    primary_key: clone_key_with_allocations(
+                                        primary_key,
+                                        allocations,
+                                    )?,
+                                    kind,
+                                })
+                            },
+                        )? {
+                            return Ok(capture_limit_invalidated(limits));
+                        }
+                        continue;
+                    }
+                    let index_key = match index_storage_key_with_allocations(
+                        row,
+                        &positions,
+                        &included_positions,
+                        allocations,
+                    ) {
+                        Ok(key) => key,
+                        Err(error @ RelationalError::Admission(_)) if allocations.is_some() => {
+                            return Err(error)
+                        }
+                        Err(error) => {
+                            return Ok(RelationalIndexChangeCapture::Invalidated {
+                                limit: None,
+                                reason: error.to_string(),
+                            })
+                        }
+                    };
+                    let change_bytes = estimated_index_change_encoding_bytes_parts(
                         table,
                         &index.name,
-                        estimated_relational_values_encoding_bytes(
-                            positions.iter().map(|position| &row.values()[*position]),
-                        ),
+                        &index_key,
                         primary_key,
                     );
                     if !push_captured_index_change_with_allocations(
@@ -9522,7 +10234,7 @@ fn capture_relational_index_changes_with_allocations(
                             Ok(RelationalIndexChange {
                                 table: clone_string_with_allocations(table, allocations)?,
                                 index: clone_string_with_allocations(&index.name, allocations)?,
-                                index_key: row_key_with_allocations(row, &positions, allocations)?,
+                                index_key,
                                 primary_key: clone_key_with_allocations(primary_key, allocations)?,
                                 kind,
                             })
@@ -9822,15 +10534,30 @@ fn row_capture_limit_invalidated(
              a single commit changes at least {entries} rows/{bytes} encoded bytes, so split it into smaller commits",
             limits.max_entries, limits.max_bytes
         ),
+        limit: Some(Box::new(
+            hawdb_core::error::LiveOverlayLimitError::single_commit(
+                hawdb_core::error::LiveOverlayKind::Row,
+                Some(entries),
+                Some(bytes),
+                limits.max_entries.get(),
+                limits.max_bytes.get(),
+            )
+            .with_commit_lower_bound(),
+        )),
     }
 }
 
-fn index_includes_key(index: &RelationalIndexDefinition, key: &RelationalKey) -> bool {
-    !index.role.is_unique()
-        || !key
-            .0
-            .iter()
-            .any(|value| matches!(value, RelationalValue::Null))
+fn index_entry_includes_row(
+    schema: &RelationalTableSchema,
+    index: &RelationalIndexDefinition,
+    row: &RelationalRow,
+    positions: &[usize],
+) -> Result<bool, RelationalError> {
+    Ok(index_includes_row(schema, index, row)?
+        && (!index.role.is_unique()
+            || !positions
+                .iter()
+                .any(|&position| matches!(row.values()[position], RelationalValue::Null))))
 }
 
 fn push_captured_index_change_with_allocations(
@@ -9869,6 +10596,15 @@ fn capture_limit_invalidated(
             "relational index WAL delta cannot be encoded within capture limits: max_entries={}, max_bytes={}",
             limits.max_entries, limits.max_bytes
         ),
+        limit: Some(Box::new(
+            hawdb_core::error::LiveOverlayLimitError::single_commit(
+                hawdb_core::error::LiveOverlayKind::Index,
+                None,
+                None,
+                limits.max_entries.get(),
+                limits.max_bytes.get(),
+            ),
+        )),
     }
 }
 
@@ -10148,7 +10884,7 @@ fn validate_foreign_key_shape(
         || referenced_schema
             .indexes
             .iter()
-            .any(|index| index.unique && index.columns == *columns);
+            .any(|index| index.unique && index.predicate.is_none() && index.columns == *columns);
     if !references_unique_key {
         return Err(RelationalError::Schema(format!(
             "foreign key from {table} must reference a primary or unique key on {}",
@@ -10225,8 +10961,8 @@ fn foreign_key_target_exists(
         return Ok(state.row(&foreign_key.referenced_table, key).is_some());
     }
     Ok(state
-        .index_lookup(&foreign_key.referenced_table, &definition.name, key)
-        .is_some_and(|postings| !postings.is_empty()))
+        .index_prefix_cardinality_at_most(&foreign_key.referenced_table, &definition.name, key, 1)
+        .is_some_and(|count| count != 0))
 }
 
 fn key_contains_null(key: &RelationalKey) -> bool {
@@ -10319,6 +11055,149 @@ fn row_key_with_allocations(
     }
     context.checkpoint().map_err(RelationalError::from_work)?;
     Ok(RelationalKey(values))
+}
+
+fn index_storage_key_with_allocations(
+    row: &RelationalRow,
+    key_positions: &[usize],
+    included_positions: &[usize],
+    allocations: Option<&crate::background::CheckpointDecodeContext>,
+) -> Result<RelationalKey, RelationalError> {
+    let Some(context) = allocations else {
+        return index_storage_key(row, key_positions, included_positions);
+    };
+    validate_covering_index_value_size_preflight(row, key_positions, included_positions)?;
+    let capacity = key_positions
+        .len()
+        .checked_add(included_positions.len())
+        .ok_or_else(|| RelationalError::Admission("covering index key capacity overflow".into()))?;
+    let mut values = context
+        .vector_capacity(capacity)
+        .map_err(RelationalError::from_admission)?;
+    for position in key_positions {
+        let value = row.values()[*position]
+            .as_ref()
+            .to_owned_value_with_allocations(context)?;
+        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+        values.push(value);
+        unit.finish();
+    }
+    for position in included_positions {
+        let encoded = encode_index_included_value(&row.values()[*position])?;
+        let mut bytes = context
+            .vector_capacity(encoded.len())
+            .map_err(RelationalError::from_admission)?;
+        for chunk in encoded.chunks(64 * 1024) {
+            let unit = context.start_unit().map_err(RelationalError::from_work)?;
+            bytes.extend_from_slice(chunk);
+            unit.finish();
+        }
+        let unit = context.start_unit().map_err(RelationalError::from_work)?;
+        values.push(RelationalValue::Bytea(bytes));
+        unit.finish();
+    }
+    let key = RelationalKey(values);
+    if !included_positions.is_empty() {
+        validate_covering_index_key_size(&key)?;
+    }
+    context.checkpoint().map_err(RelationalError::from_work)?;
+    Ok(key)
+}
+
+fn index_storage_key(
+    row: &RelationalRow,
+    key_positions: &[usize],
+    included_positions: &[usize],
+) -> Result<RelationalKey, RelationalError> {
+    validate_covering_index_value_size_preflight(row, key_positions, included_positions)?;
+    let mut values = Vec::with_capacity(
+        key_positions
+            .len()
+            .checked_add(included_positions.len())
+            .ok_or_else(|| {
+                RelationalError::Admission("covering index key capacity overflow".into())
+            })?,
+    );
+    values.extend(
+        key_positions
+            .iter()
+            .map(|position| row.values()[*position].clone()),
+    );
+    for position in included_positions {
+        values.push(RelationalValue::Bytea(encode_index_included_value(
+            &row.values()[*position],
+        )?));
+    }
+    let key = RelationalKey(values);
+    if !included_positions.is_empty() {
+        validate_covering_index_key_size(&key)?;
+    }
+    Ok(key)
+}
+
+fn validate_covering_index_value_size_preflight(
+    row: &RelationalRow,
+    key_positions: &[usize],
+    included_positions: &[usize],
+) -> Result<(), RelationalError> {
+    if included_positions.is_empty() {
+        return Ok(());
+    }
+    let limit = crate::index_page::DEFAULT_IMMUTABLE_INDEX_KEY_BYTES;
+    let payload_bytes = key_positions
+        .iter()
+        .chain(included_positions)
+        .try_fold(0usize, |bytes, position| {
+            bytes.checked_add(row.values()[*position].estimated_payload_bytes())
+        })
+        .ok_or_else(|| RelationalError::Admission("covering index entry size overflow".into()))?;
+    if payload_bytes > limit {
+        return Err(RelationalError::Admission(format!(
+            "covering index entry contains at least {payload_bytes} key and payload bytes, exceeding limit {limit}"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_index_included_value(value: &RelationalValue) -> Result<Vec<u8>, RelationalError> {
+    if matches!(value, RelationalValue::Overflow(_)) {
+        return Err(RelationalError::Admission(
+            "covering index INCLUDE payload cannot reference an externalized value; rewrite the column inline before creating the index"
+                .into(),
+        ));
+    }
+    codec::encode_relational_row_payload(&RelationalRow::new(vec![value.clone()]))
+}
+
+fn validate_covering_index_key_size(key: &RelationalKey) -> Result<(), RelationalError> {
+    let encoded = encode_relational_primary_key(key)?;
+    if encoded.len() > crate::index_page::DEFAULT_IMMUTABLE_INDEX_KEY_BYTES {
+        return Err(RelationalError::Admission(format!(
+            "covering index entry contains {} key and payload bytes, exceeding limit {}",
+            encoded.len(),
+            crate::index_page::DEFAULT_IMMUTABLE_INDEX_KEY_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Decodes one value stored in a covering-index leaf-key payload suffix.
+pub fn decode_relational_index_included_value(
+    encoded: &[u8],
+    max_value_bytes: usize,
+) -> Result<RelationalValue, RelationalError> {
+    let row = codec::decode_relational_row_payload(encoded, 1, max_value_bytes)?;
+    let [value] = row.values() else {
+        return Err(RelationalError::Corruption(
+            "covering index payload must contain exactly one value".into(),
+        ));
+    };
+    if matches!(value, RelationalValue::Overflow(_)) {
+        return Err(RelationalError::Corruption(
+            "covering index payload contains an externalized value reference".into(),
+        ));
+    }
+    Ok(value.clone())
 }
 
 // Probe every possible allocation up to the maximum. Conflicting UPSERT rows

@@ -20,6 +20,112 @@ mod composite_mutations;
 #[path = "storage_recovery/wal_tail.rs"]
 mod wal_tail;
 
+fn project_unique_bytes(root: &std::path::Path) -> u64 {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(unix)]
+    let mut seen = BTreeSet::new();
+    let mut total = 0_u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap().flatten() {
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() {
+                #[cfg(unix)]
+                if !seen.insert((metadata.dev(), metadata.ino())) {
+                    continue;
+                }
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
+}
+
+fn data_root_generations(root: &std::path::Path, prefix: &str) -> Vec<u64> {
+    let branches = std::fs::read_dir(root.join("branches")).unwrap();
+    let branch = branches
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.join("data").is_dir())
+        .expect("admitted branch data root");
+    let mut generations = std::fs::read_dir(branch.join("data"))
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let generation = name.strip_prefix(prefix)?.strip_suffix(".hawdb")?;
+            generation.parse::<u64>().ok()
+        })
+        .collect::<Vec<_>>();
+    generations.sort_unstable();
+    generations
+}
+
+#[test]
+fn current_only_checkpoint_retention_reclaims_previous_generation() {
+    let path = unique_test_dir("current_only_checkpoint_retention");
+    let mut first_unique_bytes = None;
+    {
+        let mut db = Database::open_with_config(
+            &path,
+            DatabaseConfig {
+                checkpoint_generation_retention: crate::CheckpointGenerationRetention::CurrentOnly,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in 0..3 {
+            db.query_with_params(
+                "CREATE (:Note {id: $id})",
+                &BTreeMap::from([("id".into(), Value::Int(id))]),
+            )
+            .unwrap();
+            db.checkpoint().unwrap();
+            if first_unique_bytes.is_none() {
+                first_unique_bytes = Some(project_unique_bytes(&path));
+            }
+        }
+    }
+    let first_unique_bytes = first_unique_bytes.expect("first checkpoint footprint");
+    let final_unique_bytes = project_unique_bytes(&path);
+    assert!(
+        final_unique_bytes <= first_unique_bytes.saturating_mul(3) / 2,
+        "current-only retained a superseded immutable closure: first={first_unique_bytes}, final={final_unique_bytes}"
+    );
+
+    for prefix in [
+        "checkpoint.",
+        "wal.",
+        "canonical.",
+        "adjacency.",
+        "properties.",
+        "property-index.",
+    ] {
+        let generations = data_root_generations(&path, prefix);
+        assert_eq!(
+            generations.len(),
+            1,
+            "{prefix} retained more than the selected generation: {generations:?}"
+        );
+    }
+
+    let mut reopened = Database::open(&path).unwrap();
+    assert_eq!(
+        reopened
+            .query("MATCH (n:Note) RETURN count(n) AS count")
+            .unwrap()
+            .rows[0]["count"],
+        Value::Int(3)
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn strict_append_sql_replays_from_wal_after_reopen() {
     let path = unique_test_dir("strict_append_sql_reopen");
@@ -583,10 +689,8 @@ fn entity_query_fails_closed_when_an_out_of_core_segment_is_corrupted() {
         .unwrap();
     db.checkpoint().unwrap();
 
-    let canonical_path = active_generation_path(&path, "checkpoint_generation", "canonical");
-    let mut bytes = std::fs::read(&canonical_path).unwrap();
-    bytes[24] ^= 0xff;
-    std::fs::write(&canonical_path, bytes).unwrap();
+    let canonical_path = active_generation_path(&path, "graph_artifact_generation", "canonical");
+    super::flip_test_file_byte(&canonical_path, 24, None);
 
     let error = db
         .query_request(bounded_batch_query(
@@ -632,10 +736,8 @@ fn public_query_fails_closed_when_an_out_of_core_segment_is_corrupted() {
         .unwrap();
     db.checkpoint().unwrap();
 
-    let canonical_path = active_generation_path(&path, "checkpoint_generation", "canonical");
-    let mut bytes = std::fs::read(&canonical_path).unwrap();
-    bytes[24] ^= 0xff;
-    std::fs::write(&canonical_path, bytes).unwrap();
+    let canonical_path = active_generation_path(&path, "graph_artifact_generation", "canonical");
+    super::flip_test_file_byte(&canonical_path, 24, None);
 
     let error = db
         .query("MATCH (m:Memory) RETURN m.id AS memory_id")
@@ -1840,10 +1942,8 @@ fn storage_scrub_streams_strong_artifact_verification_and_poisons_on_corruption(
     assert!(clean.sha256_verified_file_count >= 2);
     assert!(clean.checked_bytes > 0);
 
-    let canonical_path = active_generation_path(&path, "checkpoint_generation", "canonical");
-    let mut bytes = std::fs::read(&canonical_path).unwrap();
-    bytes[24] ^= 0xff;
-    std::fs::write(&canonical_path, bytes).unwrap();
+    let canonical_path = active_generation_path(&path, "graph_artifact_generation", "canonical");
+    super::flip_test_file_byte(&canonical_path, 24, None);
 
     let error = db.scrub_storage().unwrap_err();
     assert!(
@@ -1950,6 +2050,8 @@ fn canonical_row_overflow_backup_reopen_and_reclaim_follow_physical_closure() {
     let mut db = Database::open(&path).unwrap();
     db.query_sql("CREATE TABLE public.documents (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
         .unwrap();
+    // DDL on an empty table no longer checkpoints in its commit (#1942).
+    db.checkpoint().unwrap();
     db.query_sql_with_params(
         "INSERT INTO public.documents (id, body) VALUES ($1, $2)",
         &[Value::Int(1), Value::String(body.clone())],
@@ -2501,7 +2603,7 @@ fn checkpoint_query_invokes_storage_checkpoint() {
 
     let checkpoint = read_test_durable_text(&active_checkpoint_path(&path)).unwrap();
     assert!(checkpoint.contains("canonical_records\ttrue\n"));
-    assert!(active_generation_path(&path, "checkpoint_generation", "canonical").exists());
+    assert!(active_generation_path(&path, "graph_artifact_generation", "canonical").exists());
     assert_eq!(read_test_wal(&path).unwrap(), "");
 
     std::fs::remove_dir_all(path).unwrap();
@@ -2754,10 +2856,13 @@ fn user_invalidates_old_snapshots_when_checkpoint_or_projection_reads_corrupt_ca
         snapshot
             .query_sql("SELECT id FROM snapshot_probe WHERE id = 1")
             .expect("healthy snapshot probe succeeds before canonical corruption");
-        let canonical = active_generation_path(&path, "checkpoint_generation", "canonical");
-        let mut bytes = std::fs::read(&canonical).unwrap();
-        bytes[24] ^= 0xff;
-        std::fs::write(canonical, bytes).unwrap();
+        // Force a graph rebuild; an unchanged graph intentionally carries its
+        // already-admitted bundle without reading canonical payloads.
+        if checkpoint {
+            db.query("CREATE (:Memory {id: 'two'})").unwrap();
+        }
+        let canonical = active_generation_path(&path, "graph_artifact_generation", "canonical");
+        super::flip_test_file_byte(&canonical, 24, None);
         // When a checkpoint or projection-delta build detects the canonical corruption.
         let result = if checkpoint {
             db.checkpoint()

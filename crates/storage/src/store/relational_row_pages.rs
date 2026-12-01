@@ -35,7 +35,8 @@ use hawdb_storage::{
         RelationalRecoveryFence, RelationalRecoverySourceIdentity, RelationalReplayAccess,
         RelationalReplayAccessSet, RelationalRowChangeCapture, RelationalRowChangeCaptureLimits,
         RelationalRowDeltaBuilder, RelationalRowDeltaError, RelationalRowDeltaReader,
-        RelationalRowDeltaReport, RelationalRowPageLiveError, RelationalRowPageMutationPlanner,
+        RelationalRowDeltaReport, RelationalRowPageCheckpointError, RelationalRowPageLiveError,
+        RelationalRowPageMutationError, RelationalRowPageMutationPlanner,
         RelationalRowPageProjectedRange, RelationalRowPagePublicationConfig,
         RelationalRowPageReadView, RelationalRowPageRecoveredValue, RelationalRowPageRootReader,
         RelationalRowPageSnapshotReadError, RelationalRowPageSnapshotReadLimits,
@@ -54,7 +55,6 @@ pub use hawdb_storage::relational::RelationalRowPageRecoveryStatus;
 
 pub(super) use hawdb_storage::relational::{
     RelationalRowLiveUnavailable, RelationalRowPageServingResources, RelationalRowPageState,
-    RelationalRowSchemaRewrite,
 };
 
 // Test hooks stay compiled in every build, like the other `*_for_test`
@@ -102,6 +102,51 @@ pub(super) fn canonical_row_publication_config(
     RelationalRowPagePublicationConfig::default()
 }
 
+/// A refused working-memory charge of the row checkpoint capture or planner,
+/// typed as the memory budget refusal it is (#2065): never `Storage`, never
+/// poisoning. Inside the automatic owner's classified preparation the same
+/// refusal is also recorded as a deferred memory denial, so the owner waits
+/// for memory to free and retries instead of counting an operation failure.
+fn checkpoint_memory_refusal(
+    error: &crate::background::CheckpointWorkError,
+    owner: &str,
+) -> crate::error::HawDBError {
+    crate::background::checkpoint_memory_refusal(error, owner)
+}
+
+/// The bound of one checkpoint's row change capture: the recovery delta and
+/// the live overlay under its base (#2065).
+///
+/// Live admission charges the delta with the overlay, so their changes fit
+/// one live envelope together: at most `max_entries` recorded versions and
+/// `max_bytes` resident bytes. A capture holds each distinct key once, with
+/// encoded bytes no larger than its admission charge, but its conservative
+/// peak adds a key-set entry per key to the change slot and key that
+/// admission charged; that addition is smaller than the change charge itself.
+/// So twice the live limits hold every capture of a debt that admission
+/// accepted, and its memory stays within two envelopes.
+///
+/// Before #2065 admission charged the overlay alone, leaving up to a delta
+/// plus a full overlay (or both recovered from the WAL as one delta). Twice
+/// the limits also hold that debt, so a store written by an earlier release
+/// drains instead of refusing every checkpoint. The row-page planner collects
+/// each table's changes under the same limits. Encoded bytes stay within the
+/// publication's dirty budget.
+pub(super) fn checkpoint_capture_limits(
+    live: RelationalRowChangeCaptureLimits,
+    config: RelationalRowPagePublicationConfig,
+) -> RelationalRowChangeCaptureLimits {
+    const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    RelationalRowChangeCaptureLimits {
+        max_entries: live.max_entries.saturating_mul(TWO),
+        max_bytes: nonzero_min(
+            live.max_bytes.saturating_mul(TWO),
+            NonZeroUsize::new(usize::try_from(config.max_dirty_bytes.get()).unwrap_or(usize::MAX))
+                .unwrap(),
+        ),
+    }
+}
+
 pub(super) struct RelationalRowPageCheckpointPlan {
     pub base: Option<Arc<RelationalRowPageRootReader>>,
     pub deltas: Vec<RelationalRowPageTableDelta>,
@@ -119,10 +164,48 @@ pub(super) struct RelationalOverflowClosureScanReport {
     pub sort: RelationalOverflowReferenceSortReport,
 }
 
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+thread_local! {
+    static DISCARD_READ_ONLY_ROW_REPLAY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// While alive, read-only recovery on this thread discards its in-memory row
+/// view at the first replayed commit, as when a commit exceeds the live
+/// limits, so tests can observe the fallback (#2029).
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+#[must_use]
+pub struct DiscardReadOnlyRowReplay(());
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+impl DiscardReadOnlyRowReplay {
+    pub fn arm() -> Self {
+        DISCARD_READ_ONLY_ROW_REPLAY.with(|flag| flag.set(true));
+        Self(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+impl Drop for DiscardReadOnlyRowReplay {
+    fn drop(&mut self) {
+        DISCARD_READ_ONLY_ROW_REPLAY.with(|flag| flag.set(false));
+    }
+}
+
 impl GraphStore {
     #[doc(hidden)]
     pub fn set_relational_monotonic_append_fast_path_enabled(&mut self, enabled: bool) {
         self.relational_row_pages.monotonic_append_fast_path_enabled = enabled;
+    }
+
+    /// Selects whether checkpoints also write the legacy full-row relational
+    /// file. The canonical row-page and overflow roots carry the complete
+    /// relational state either way (#1737). The legacy file does not let releases
+    /// before persistent format 7 reopen the database: they refuse the v2
+    /// storage manifest every checkpoint publishes (#1976).
+    pub fn set_legacy_relational_checkpoint_file_enabled(&mut self, enabled: bool) {
+        self.legacy_relational_checkpoint_file = enabled;
     }
 
     pub(super) fn activate_out_of_core_relational_rows(&mut self) -> crate::error::Result<()> {
@@ -173,6 +256,7 @@ impl GraphStore {
         generation: u64,
         source_commit_epoch: u64,
         config: RelationalRowPagePublicationConfig,
+        work: &crate::background::CheckpointWorkContext,
     ) -> crate::error::Result<RelationalRowPageCheckpointPlan> {
         let Some(base) = base else {
             return self.plan_relational_row_page_rebuild(generation, source_commit_epoch, config);
@@ -222,8 +306,13 @@ impl GraphStore {
             )));
         }
         let metadata_only = self.relational_state.canonical_row_metadata_only();
-        let capture = view
-            .checkpoint_capture(
+        let capture_limits =
+            checkpoint_capture_limits(self.relational_row_pages.live_limits, config);
+        // The capture and the per-table change sets below are charged to the
+        // checkpoint's runtime memory reservation before they grow, and stay
+        // charged until planning ends (#2065).
+        let (capture, mut capture_memory) = view
+            .checkpoint_capture_with_memory(
                 |table, primary_key| {
                     if metadata_only {
                         view.checkpoint_overlay_row(table, primary_key)
@@ -231,32 +320,55 @@ impl GraphStore {
                         Ok(self.relational_state.row(table, primary_key).cloned())
                     }
                 },
-                RelationalRowChangeCaptureLimits {
-                    max_bytes: nonzero_min(
-                        self.relational_row_pages.live_limits.max_bytes,
-                        NonZeroUsize::new(
-                            usize::try_from(config.max_dirty_bytes.get()).unwrap_or(usize::MAX),
-                        )
-                        .unwrap(),
-                    ),
-                    ..self.relational_row_pages.live_limits
-                },
+                capture_limits,
+                work,
             )
-            .map_err(crate::error::HawDBError::from_storage_error)?;
+            .map_err(|error| match &error {
+                RelationalRowPageCheckpointError::Memory(work_error) => {
+                    checkpoint_memory_refusal(work_error, "relational row checkpoint capture")
+                }
+                _ => crate::error::HawDBError::from_storage_error(error),
+            })?;
         let RelationalRowChangeCapture::Captured { changes, .. } = capture else {
             return Err(crate::error::HawDBError::Storage(
                 "relational row checkpoint capture was unexpectedly invalidated".to_string(),
             ));
         };
-        let mut changes_by_table = BTreeMap::<String, Vec<_>>::new();
         // A rewritten table is replaced whole; its earlier changes are in it.
+        let mut table_counts = BTreeMap::<&str, usize>::new();
+        for change in changes.iter().filter(|change| !is_rewritten(&change.table)) {
+            *table_counts.entry(change.table.as_str()).or_default() += 1;
+        }
+        let regrouped_bytes = table_counts
+            .iter()
+            .try_fold(0usize, |bytes, (table, count)| {
+                count
+                    .checked_mul(std::mem::size_of::<
+                        hawdb_storage::relational::RelationalRowChange,
+                    >())
+                    .and_then(|vector| vector.checked_add(table.len()))
+                    .and_then(|table_bytes| bytes.checked_add(table_bytes))
+            })
+            .and_then(|bytes| capture_memory.charged_bytes().checked_add(bytes))
+            .ok_or_else(|| {
+                crate::error::HawDBError::Storage(
+                    "relational row checkpoint regrouping accounting overflow".to_string(),
+                )
+            })?;
+        capture_memory.charge_to(regrouped_bytes).map_err(|error| {
+            checkpoint_memory_refusal(&error, "relational row checkpoint capture")
+        })?;
+        let mut changes_by_table = table_counts
+            .into_iter()
+            .map(|(table, count)| (table.to_string(), Vec::with_capacity(count)))
+            .collect::<BTreeMap<String, Vec<_>>>();
         for change in changes
             .into_iter()
             .filter(|change| !is_rewritten(&change.table))
         {
             changes_by_table
-                .entry(change.table.clone())
-                .or_default()
+                .get_mut(change.table.as_str())
+                .expect("every captured table was counted")
                 .push(change);
         }
         // An insert followed by deletion can leave no row changes while still
@@ -311,24 +423,30 @@ impl GraphStore {
                     ..config
                 },
             )
-            .map_err(crate::error::HawDBError::from_storage_error)?;
+            .map_err(crate::error::HawDBError::from_storage_error)?
+            .with_change_limits(capture_limits)
+            .with_change_memory(work);
             let schema = self.relational_state.table_schema(&table).ok_or_else(|| {
                 crate::error::HawDBError::Storage(format!(
                     "relational row checkpoint change references missing table {table}"
                 ))
             })?;
-            let schema_digest = self
-                .relational_state
-                .table_schema_digest(&table)
-                .map_err(crate::error::HawDBError::from_storage_error)?
-                .ok_or_else(|| {
-                    crate::error::HawDBError::Storage(format!(
-                        "relational row checkpoint cannot derive schema digest for {table}"
-                    ))
-                })?;
+            let recorded = base_manifest
+                .tables
+                .binary_search_by(|candidate| candidate.table.cmp(&table))
+                .ok()
+                .map(|index| base_manifest.tables[index].schema_digest);
+            let schema_digest =
+                crate::relational::schema_digest_for_binding(schema, recorded, None)
+                    .map_err(crate::error::HawDBError::from_storage_error)?;
             let mut plan = planner
                 .plan_table(&table, schema_digest, schema.columns.len(), changes)
-                .map_err(crate::error::HawDBError::from_storage_error)?;
+                .map_err(|error| match &error {
+                    RelationalRowPageMutationError::Memory(work_error) => {
+                        checkpoint_memory_refusal(work_error, "relational row checkpoint planner")
+                    }
+                    _ => crate::error::HawDBError::from_storage_error(error),
+                })?;
             planned_dirty_pages = planned_dirty_pages
                 .checked_add(plan.dirty_pages)
                 .ok_or_else(|| {
@@ -494,9 +612,9 @@ impl GraphStore {
                 }
             };
         let reader = Arc::new(reader);
-        self.relational_row_pages.read_view = Some(Arc::new(RelationalRowPageReadView::from_base(
-            Arc::clone(&reader),
-        )));
+        let base_view = Arc::new(RelationalRowPageReadView::from_base(Arc::clone(&reader)));
+        self.relational_row_pages.read_only_replay_view = read_only.then(|| Arc::clone(&base_view));
+        self.relational_row_pages.read_view = Some(base_view);
         self.relational_row_pages.serving_resources =
             Some(Arc::new(RelationalRowPageServingResources {
                 base_overflow: overflow_root,
@@ -507,6 +625,7 @@ impl GraphStore {
         self.relational_row_pages.schema_checkpoint_required = false;
         self.relational_row_pages.schema_checkpoint_deferred = None;
         self.relational_row_pages.schema_rewrite = None;
+        self.relational_row_pages.schema_checkpoint_can_wait = false;
         self.relational_row_pages.recovery_status =
             RelationalRowPageRecoveryStatus::CheckpointReady {
                 generation,
@@ -529,6 +648,21 @@ impl GraphStore {
             }
         }
         Ok(())
+    }
+
+    /// The #2065 envelope of one checkpoint's relational row charges: the
+    /// capture, and the planner's change set of each table, each charge at
+    /// most `max_bytes` (their `CheckpointMemoryCharge` cap), so the row part
+    /// of a checkpoint's working memory stays within twice it (#2081).
+    #[doc(hidden)]
+    pub fn checkpoint_row_capture_limits(&self) -> RelationalRowChangeCaptureLimits {
+        let config = self
+            .durable
+            .as_ref()
+            .map_or_else(RelationalRowPagePublicationConfig::default, |durable| {
+                canonical_row_publication_config(durable.root_path())
+            });
+        checkpoint_capture_limits(self.relational_row_pages.live_limits, config)
     }
 
     pub(super) fn relational_row_recovery_capture_limits(
@@ -835,6 +969,7 @@ impl GraphStore {
         rows: &RelationalTransactionRowView,
         transaction: RelationalTransaction,
         constraint_index: &dyn RelationalConstraintIndex,
+        capture_mutation_rows: bool,
     ) -> Result<
         (
             RelationalState,
@@ -872,7 +1007,7 @@ impl GraphStore {
             &proven_absent_primary_keys,
         );
         state
-            .stage_sparse_transaction_with_authoritative_replay_access_and_outcomes(
+            .stage_sparse_transaction_with_authoritative_replay_access_outcomes_and_row_capture(
                 RelationalSparseLiveStage {
                     transaction,
                     hydrated_workspace,
@@ -882,6 +1017,7 @@ impl GraphStore {
                     row_capture_limits,
                     constraint_index: &proven_constraint_index,
                 },
+                capture_mutation_rows,
             )
             .map(|(next, index_capture, row_capture, _, outcomes)| {
                 (next, index_capture, row_capture, outcomes)
@@ -932,10 +1068,13 @@ impl GraphStore {
             return Ok(());
         };
         if let RelationalRowChangeCapture::RequiresCheckpoint { tables, .. } = &capture {
+            // A schema rewrite cannot be served from an in-memory view.
+            self.relational_row_pages.read_only_replay_view = None;
             self.mark_relational_row_page_schema_checkpoint_required(epoch, tables.clone());
             return Ok(());
         }
         let Some(mut builder) = self.relational_row_pages.recovery_builder.take() else {
+            self.advance_read_only_relational_row_recovery(epoch, Some(capture));
             return Ok(());
         };
         let result = match work {
@@ -963,6 +1102,7 @@ impl GraphStore {
 
     pub(super) fn advance_relational_row_recovery_epoch(&mut self, epoch: u64) {
         let Some(mut builder) = self.relational_row_pages.recovery_builder.take() else {
+            self.advance_read_only_relational_row_recovery(epoch, None);
             return;
         };
         match builder.advance_empty(epoch) {
@@ -974,6 +1114,43 @@ impl GraphStore {
         }
     }
 
+    /// Read-only recovery cannot publish a row delta, so it advances the
+    /// checkpoint read view by each replayed commit as an in-memory live
+    /// batch, exactly as a writer's live commits do. If a commit does not fit
+    /// the live limits, the view is dropped and recovery falls back to a
+    /// writer-published delta (#2029).
+    fn advance_read_only_relational_row_recovery(
+        &mut self,
+        epoch: u64,
+        capture: Option<RelationalRowChangeCapture>,
+    ) {
+        if !self
+            .durable
+            .as_ref()
+            .is_some_and(|durable| durable.read_only)
+            || !matches!(
+                self.relational_row_pages.recovery_status,
+                RelationalRowPageRecoveryStatus::CheckpointReady { .. }
+            )
+        {
+            return;
+        }
+        let Some(view) = self.relational_row_pages.read_only_replay_view.take() else {
+            return;
+        };
+        #[cfg(any(test, feature = "test-support", debug_assertions))]
+        if DISCARD_READ_ONLY_ROW_REPLAY.with(std::cell::Cell::get) {
+            return;
+        }
+        if view.identity().visible_commit_epoch >= epoch {
+            self.relational_row_pages.read_only_replay_view = Some(view);
+            return;
+        }
+        if let Ok(next) = view.advance(epoch, capture, self.relational_row_pages.live_limits) {
+            self.relational_row_pages.read_only_replay_view = Some(Arc::new(next));
+        }
+    }
+
     pub(super) fn invalidate_relational_row_page_recovery(
         &mut self,
         recovered_commit_epoch: u64,
@@ -981,6 +1158,7 @@ impl GraphStore {
     ) {
         if self.relational_row_pages.recovery_builder.is_some()
             || self.relational_row_pages.read_view.is_some()
+            || self.relational_row_pages.schema_rewrite.is_some()
         {
             // Whole-snapshot WAL replaces both schema and rows. A live read
             // view cannot advance with an empty delta over the old tables.
@@ -991,9 +1169,15 @@ impl GraphStore {
     pub(super) fn relational_row_live_capture_limits(
         &self,
     ) -> Option<RelationalRowChangeCaptureLimits> {
-        self.relational_row_pages
+        (self
+            .relational_row_pages
             .current_read_view(self.commit_epoch)
-            .map(|_| self.relational_row_pages.live_limits)
+            .is_some()
+            || self
+                .relational_row_pages
+                .current_waiting_schema_rewrite(self.commit_epoch)
+                .is_some())
+        .then_some(self.relational_row_pages.live_limits)
     }
 
     pub(super) fn stage_relational_row_live_publication(
@@ -1033,11 +1217,16 @@ impl GraphStore {
                 }
                 RelationalRowPageLiveError::Admission(_)
                 | RelationalRowPageLiveError::Headroom(_)
-                | RelationalRowPageLiveError::Invalidated(_) => {
-                    Err(crate::error::HawDBError::Storage(format!(
-                        "canonical relational row view rejected commit {next_epoch} before WAL append: {}",
-                        unavailable.error
-                    )))
+                | RelationalRowPageLiveError::Invalidated(_)
+                | RelationalRowPageLiveError::AdmissionLimit(_)
+                | RelationalRowPageLiveError::InvalidatedLimit(_) => {
+                    Err(super::live_overlay_limit_or_storage(
+                        unavailable.error.live_overlay_limit().map(Box::new),
+                        format!(
+                            "canonical relational row view rejected commit {next_epoch} before WAL append: {}",
+                            unavailable.error
+                        ),
+                    ))
                 }
                 RelationalRowPageLiveError::RequiresCheckpoint { .. } => unreachable!(),
             },
@@ -1114,6 +1303,7 @@ impl GraphStore {
                 self.relational_row_pages.schema_checkpoint_required = false;
                 self.relational_row_pages.schema_checkpoint_deferred = None;
                 self.relational_row_pages.schema_rewrite = None;
+                self.relational_row_pages.schema_checkpoint_can_wait = false;
                 self.relational_row_pages.recovery_status =
                     RelationalRowPageRecoveryStatus::LiveCurrent {
                         base_generation: identity.base_generation,
@@ -1131,19 +1321,31 @@ impl GraphStore {
                     &unavailable.error,
                     RelationalRowPageLiveError::RequiresCheckpoint { .. }
                 );
+                let schema_rewrite = unavailable.schema_rewrite.filter(|_| checkpoint_required);
+                let can_wait = match &unavailable.error {
+                    RelationalRowPageLiveError::RequiresCheckpoint { tables }
+                        if schema_rewrite.is_some() =>
+                    {
+                        self.relational_row_schema_rewrite_can_wait(
+                            unavailable.failed_commit_epoch,
+                            tables,
+                        )
+                    }
+                    _ => false,
+                };
+                // Name every table the pending checkpoint rewrites.
+                let reason = match &schema_rewrite {
+                    Some(rewrite) => RelationalRowPageLiveError::RequiresCheckpoint {
+                        tables: rewrite.tables.iter().cloned().collect(),
+                    }
+                    .to_string(),
+                    None => unavailable.error.to_string(),
+                };
                 self.relational_row_pages.read_view = None;
                 self.relational_row_pages.schema_checkpoint_required = checkpoint_required;
                 self.relational_row_pages.schema_checkpoint_deferred = None;
-                self.relational_row_pages.schema_rewrite = match &unavailable.error {
-                    RelationalRowPageLiveError::RequiresCheckpoint { tables } => unavailable
-                        .schema_rewrite_view
-                        .clone()
-                        .map(|view| RelationalRowSchemaRewrite {
-                            view,
-                            tables: tables.iter().cloned().collect(),
-                        }),
-                    _ => None,
-                };
+                self.relational_row_pages.schema_rewrite = schema_rewrite;
+                self.relational_row_pages.schema_checkpoint_can_wait = can_wait;
                 self.relational_row_pages.recovery_status =
                     RelationalRowPageRecoveryStatus::LiveUnavailable {
                         base_generation: unavailable.identity.base_generation,
@@ -1151,7 +1353,7 @@ impl GraphStore {
                         last_visible_commit_epoch: unavailable.identity.visible_commit_epoch,
                         failed_commit_epoch: unavailable.failed_commit_epoch,
                         checkpoint_required,
-                        reason: unavailable.error.to_string(),
+                        reason,
                     };
             }
         }
@@ -1177,6 +1379,11 @@ impl GraphStore {
                     );
                     return;
                 };
+                let replay_view = self
+                    .relational_row_pages
+                    .read_only_replay_view
+                    .take()
+                    .filter(|view| view.identity().visible_commit_epoch == self.commit_epoch);
                 // No builder recorded this published delta; its debt is unknown.
                 match self.open_relational_row_delta_view(self.commit_epoch, recovery_source, None)
                 {
@@ -1209,8 +1416,17 @@ impl GraphStore {
                                 peak_dirty_bytes: None,
                             };
                     }
+                    // Without an exact published delta, read-only recovery
+                    // serves the WAL tail it replayed in memory (#2029).
+                    Err(_) if replay_view.is_some() => {
+                        self.publish_relational_row_live_view(replay_view.map(Ok));
+                    }
                     Err(error) => {
                         self.relational_row_pages.read_view = None;
+                        self.relational_row_pages.read_only_unpublished_row_delta = self
+                            .durable
+                            .as_ref()
+                            .is_some_and(|durable| durable.read_only);
                         self.relational_row_pages.recovery_status =
                             RelationalRowPageRecoveryStatus::Unavailable {
                                 base_generation: Some(generation),
@@ -1493,6 +1709,7 @@ impl GraphStore {
         self.relational_row_pages.schema_checkpoint_required = checkpoint_required;
         self.relational_row_pages.schema_checkpoint_deferred = None;
         self.relational_row_pages.schema_rewrite = None;
+        self.relational_row_pages.schema_checkpoint_can_wait = false;
         self.relational_row_pages.recovery_status = RelationalRowPageRecoveryStatus::Unavailable {
             base_generation,
             base_commit_epoch,
@@ -1505,6 +1722,49 @@ impl GraphStore {
     #[doc(hidden)]
     pub fn relational_row_schema_checkpoint_required(&self) -> bool {
         self.relational_row_pages.schema_checkpoint_required
+    }
+
+    /// Whether the pending schema checkpoint may wait for the next ordinary
+    /// checkpoint instead of running inside the commit that required it.
+    ///
+    /// It may while each schema change since the last checkpoint rewrote only
+    /// tables that were empty in its commit, no commit has written a row to
+    /// such a table since, and the incremental rewrite plan is current. Until it publishes, the
+    /// durable WAL holds the schema change, resident rows serve reads and
+    /// recovery replays it exactly as after a crash before the checkpoint
+    /// (#1942).
+    #[doc(hidden)]
+    pub fn relational_row_schema_checkpoint_can_wait(&self) -> bool {
+        self.relational_row_pages
+            .current_waiting_schema_rewrite(self.commit_epoch)
+            .is_some()
+    }
+
+    /// A pending rewrite can wait when rows stay resident with materialized
+    /// indexes, so no out-of-core row or persistent index view waits for it,
+    /// every table the commit's schema change rewrites is empty, and any
+    /// earlier pending rewrite was waiting too.
+    fn relational_row_schema_rewrite_can_wait(
+        &self,
+        commit_epoch: u64,
+        commit_tables: &[String],
+    ) -> bool {
+        (!self.relational_row_pages.schema_checkpoint_required
+            || self
+                .relational_row_pages
+                .current_waiting_schema_rewrite(commit_epoch.saturating_sub(1))
+                .is_some())
+            && self.durable.is_some()
+            && self.relational_state.materialized_rows_resident()
+            && !self.relational_state.canonical_row_metadata_only()
+            && !self
+                .relational_index_shadow
+                .mode
+                .publishes_persistent_indexes()
+            && commit_tables.iter().all(|table| {
+                self.relational_state.table_schema(table).is_some()
+                    && self.relational_state.row_count(table) == 0
+            })
     }
 
     /// Records a resource or budget failure of the required schema
@@ -1603,6 +1863,12 @@ impl GraphStore {
                 }
                 _ if self.relational_row_pages.schema_checkpoint_required => Err(self
                     .relational_row_schema_checkpoint_pending_error("out-of-core relational read")),
+                _ if self.relational_row_pages.read_only_unpublished_row_delta => {
+                    Err(crate::error::HawDBError::ReadOnly {
+                        operation: "reading relational rows committed after the last checkpoint \
+                            (their WAL tail needs a writable open or a checkpoint to publish a row delta)",
+                    })
+                }
                 status => Err(crate::error::HawDBError::StorageIntegrity(format!(
                     "canonical relational row reader is unavailable at commit epoch {}: {status:?}",
                     self.commit_epoch
@@ -1990,6 +2256,7 @@ fn map_sparse_snapshot_read_error(error: RelationalRowPageSnapshotReadError) -> 
 #[cfg(test)]
 mod tests {
     mod overflow_compaction;
+    mod relational_checkpoint_writes;
     mod relational_row_bytes;
 
     use super::*;
@@ -3376,6 +3643,7 @@ mod tests {
                 3,
                 2,
                 RelationalRowPagePublicationConfig::default(),
+                &crate::background::CheckpointWorkContext::default(),
             )
             .err()
             .expect("a stale row root must not trigger a silent rebuild");
@@ -3395,6 +3663,148 @@ mod tests {
         assert_eq!(third.manifest().root_page_count, 2);
         assert_eq!(physical_generations(&third), vec![2, 1]);
 
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// The row checkpoint capture and planner charge their working memory to
+    /// the checkpoint's runtime reservation before they grow (#2065). A
+    /// reservation smaller than the capture refuses it as a typed memory
+    /// budget refusal (never `Storage`), recorded on a classified context as
+    /// the deferred memory denial the automatic owner waits on and retries;
+    /// once memory is available the same plan succeeds and releases it all.
+    #[test]
+    fn checkpoint_capture_and_planner_charge_the_memory_reservation() {
+        use crate::background::checkpoint_charge_tests::BudgetController;
+        use std::sync::atomic::Ordering;
+        let path = unique_test_dir("capture-memory-admission");
+        let _row_cap = LegacyRowCap::new(&path);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig::default(),
+        )
+        .unwrap();
+        let insert = |store: &mut GraphStore, catalog: &mut Catalog, ids: std::ops::Range<i64>| {
+            store
+                .commit_relational_transaction(
+                    catalog,
+                    RelationalTransaction {
+                        writes: vec![RelationalWrite::Insert {
+                            table: "documents".to_string(),
+                            rows: ids.map(|id| row(id, &format!("body-{id}"))).collect(),
+                            mode: RelationalInsertMode::Error,
+                        }],
+                    },
+                )
+                .unwrap();
+        };
+        store
+            .commit_relational_transaction(
+                &mut catalog,
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateTable(schema())],
+                },
+            )
+            .unwrap();
+        insert(&mut store, &mut catalog, 0..300);
+        store.checkpoint(&catalog).unwrap();
+        insert(&mut store, &mut catalog, 300..2_300);
+        let base = || {
+            Some(
+                RelationalRowPageRootReader::open_generation(
+                    &path,
+                    1,
+                    RelationalRowPagePublicationConfig::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let epoch = store.commit_epoch();
+        let config = RelationalRowPagePublicationConfig::default();
+
+        let tight = BudgetController::new(16 * 1024);
+        let work = tight.work();
+        let refused = work.classify(|work| {
+            store
+                .plan_relational_row_page_checkpoint(base(), 2, epoch, config, work)
+                .map(|_| ())
+        });
+        let Err(crate::background::CheckpointOperationError::Work(
+            crate::background::CheckpointWorkError::Memory(
+                hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                    retryable: true, ..
+                },
+            ),
+        )) = refused
+        else {
+            panic!("expected a deferred memory denial: {refused:?}");
+        };
+        let error = store
+            .plan_relational_row_page_checkpoint(base(), 2, epoch, config, &work)
+            .err()
+            .unwrap();
+        let crate::error::HawDBError::ResourceBudgetExceeded(budget) = &error else {
+            panic!("expected a typed memory budget refusal: {error:?}");
+        };
+        assert_eq!(budget.resource, hawdb_core::ResourceBudgetKind::MemoryBytes);
+        assert_eq!(budget.owner, "relational row checkpoint capture");
+        assert_eq!(budget.memory_class, Some("checkpoint_working_memory"));
+        assert!(
+            budget.requested > 0 && budget.budget <= 16 * 1024,
+            "{budget:?}"
+        );
+        // The controller's denial is retryable (memory pressure within its
+        // capacity), and the typed refusal keeps that decision (#2081).
+        assert!(error.is_retryable());
+        assert!(tight.denials.load(Ordering::SeqCst) >= 2);
+        assert!(tight.peak.load(Ordering::SeqCst) <= 16 * 1024);
+        assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+        assert!(!store.storage_handle_poisoned());
+
+        // Memory frees: the same plan is admitted, charged and released.
+        tight.budget.store(u64::MAX, Ordering::SeqCst);
+        let plan = store
+            .plan_relational_row_page_checkpoint(base(), 2, epoch, config, &work)
+            .unwrap();
+        assert_eq!(plan.deltas.len(), 1);
+        let peak = tight.peak.load(Ordering::SeqCst);
+        assert!(
+            peak > 2_000 * 64,
+            "the capture and change set are charged: {peak}"
+        );
+        assert_eq!(tight.live.load(Ordering::SeqCst), 0);
+        drop(plan);
+        // The planner charges its change set on its own reservation too.
+        let planner_only = BudgetController::new(u64::MAX);
+        let changes = (0..2_000)
+            .map(|id| hawdb_storage::relational::RelationalRowChange {
+                table: "documents".to_string(),
+                primary_key: key(id),
+                row: Some(row(id, "body")),
+            })
+            .collect::<Vec<_>>();
+        let reader = base().unwrap();
+        let schema_digest = reader.manifest().tables[0].schema_digest;
+        let planner = |work: &crate::background::CheckpointWorkContext| {
+            RelationalRowPageMutationPlanner::new(Some(&reader), 2, epoch, config)
+                .unwrap()
+                .with_change_memory(work)
+        };
+        planner(&planner_only.work())
+            .plan_table("documents", schema_digest, 2, changes.clone())
+            .unwrap();
+        let planner_peak = planner_only.peak.load(Ordering::SeqCst);
+        assert!(planner_peak > 2_000 * 32, "{planner_peak}");
+        let refusing = BudgetController::new(planner_peak / 2);
+        assert!(matches!(
+            planner(&refusing.work()).plan_table("documents", schema_digest, 2, changes),
+            Err(RelationalRowPageMutationError::Memory(_))
+        ));
+        assert_eq!(refusing.live.load(Ordering::SeqCst), 0);
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
         std::fs::remove_dir_all(path).unwrap();
     }
 
@@ -3680,7 +4090,9 @@ mod tests {
                         index: hawdb_storage::relational::RelationalIndexSchema {
                             name: "notes_body".to_string(),
                             columns: vec!["body".to_string()],
+                            included_columns: Vec::new(),
                             unique: false,
+                            predicate: None,
                         },
                     }],
                 },
@@ -3727,6 +4139,155 @@ mod tests {
                 .len(),
             1
         );
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn empty_table_schema_checkpoint_waits_and_stays_incremental_across_commits() {
+        let path = unique_test_dir("schema-waits");
+        let _row_cap = LegacyRowCap::new(&path);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig::default(),
+        )
+        .unwrap();
+        let commit = |store: &mut GraphStore, catalog: &mut Catalog, writes| {
+            store
+                .commit_relational_transaction(catalog, RelationalTransaction { writes })
+                .unwrap();
+        };
+        let mut writes = Vec::new();
+        for table in ["documents", "messages", "notes"] {
+            writes.push(RelationalWrite::CreateTable(named_schema(table)));
+            writes.push(RelationalWrite::Insert {
+                table: table.to_string(),
+                rows: (0..300)
+                    .map(|id| row(id, &format!("{table}-{id}")))
+                    .collect(),
+                mode: RelationalInsertMode::Error,
+            });
+        }
+        commit(&mut store, &mut catalog, writes);
+        store.checkpoint(&catalog).unwrap();
+        let first = bound_row_root(&store, &path);
+        let documents = table_pages(&first, "documents");
+        let notes = table_pages(&first, "notes");
+        let messages = table_pages(&first, "messages");
+        drop(first);
+        let index = |table: &str| RelationalWrite::CreateIndex {
+            table: table.to_string(),
+            index: hawdb_storage::relational::RelationalIndexSchema {
+                name: format!("{table}_body"),
+                columns: vec!["body".to_string()],
+                included_columns: Vec::new(),
+                unique: false,
+                predicate: None,
+            },
+        };
+        let insert = |table: &str, id: i64| RelationalWrite::Insert {
+            table: table.to_string(),
+            rows: vec![row(id, &format!("{table}-{id}"))],
+            mode: RelationalInsertMode::Error,
+        };
+
+        // A new empty table, with an index and a row change to another table
+        // in the same commit, leaves the checkpoint waiting (#1942).
+        commit(
+            &mut store,
+            &mut catalog,
+            vec![
+                RelationalWrite::CreateTable(named_schema("fresh")),
+                index("fresh"),
+                insert("messages", 1_000),
+            ],
+        );
+        assert!(store.relational_row_schema_checkpoint_required());
+        assert!(store.relational_row_schema_checkpoint_can_wait());
+        // Later commits advance the waiting rewrite: another table's change,
+        // a non-relational commit, a second empty table and an index on it.
+        commit(&mut store, &mut catalog, vec![insert("messages", 1_001)]);
+        store
+            .create_node(&mut catalog, "Graph", std::collections::BTreeMap::new())
+            .unwrap();
+        commit(
+            &mut store,
+            &mut catalog,
+            vec![RelationalWrite::CreateTable(named_schema("later"))],
+        );
+        commit(
+            &mut store,
+            &mut catalog,
+            vec![index("later"), insert("messages", 1_002)],
+        );
+        assert!(store.relational_row_schema_checkpoint_can_wait());
+        // A row in a pending table ends the wait: the overlay cannot bound it.
+        commit(&mut store, &mut catalog, vec![insert("fresh", 1)]);
+        assert!(store.relational_row_schema_checkpoint_required());
+        assert!(!store.relational_row_schema_checkpoint_can_wait());
+
+        // The checkpoint publishes every deferred schema, keeps the untouched
+        // tables' pages and holds every insert made while it waited.
+        store.checkpoint(&catalog).unwrap();
+        assert!(!store.relational_row_schema_checkpoint_required());
+        assert!(!store.relational_row_schema_checkpoint_can_wait());
+        let second = bound_row_root(&store, &path);
+        assert_eq!(table_pages(&second, "documents"), documents);
+        assert_eq!(table_pages(&second, "notes"), notes);
+        assert_ne!(table_pages(&second, "messages"), messages);
+        assert_eq!(second.table_root("messages").unwrap().row_count, 303);
+        assert_eq!(second.table_root("fresh").unwrap().row_count, 1);
+        assert_eq!(second.table_root("later").unwrap().row_count, 0);
+        drop(second);
+
+        // An index on a non-empty table does not wait.
+        commit(&mut store, &mut catalog, vec![index("notes")]);
+        assert!(store.relational_row_schema_checkpoint_required());
+        assert!(!store.relational_row_schema_checkpoint_can_wait());
+        store.checkpoint(&catalog).unwrap();
+
+        // A whole-snapshot replacement drops a waiting rewrite.
+        commit(
+            &mut store,
+            &mut catalog,
+            vec![RelationalWrite::CreateTable(named_schema("replaced"))],
+        );
+        assert!(store.relational_row_schema_checkpoint_can_wait());
+        store.invalidate_relational_row_page_recovery(store.commit_epoch, "test replacement");
+        assert!(store.relational_row_schema_checkpoint_required());
+        assert!(!store.relational_row_schema_checkpoint_can_wait());
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
+
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(bodies(&store, "documents").len(), 300);
+        let messages = bodies(&store, "messages");
+        assert_eq!(messages.len(), 303);
+        assert!([1_000, 1_001, 1_002].iter().all(|id| messages.contains(id)));
+        assert_eq!(bodies(&store, "fresh"), vec![1]);
+        assert!(bodies(&store, "later").is_empty());
+        for (table, indexes) in [("fresh", 1), ("later", 1), ("notes", 1)] {
+            assert_eq!(
+                store
+                    .relational_state()
+                    .table_schema(table)
+                    .unwrap()
+                    .indexes
+                    .len(),
+                indexes,
+                "{table}"
+            );
+        }
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -3795,7 +4356,13 @@ mod tests {
         config.max_dirty_bytes =
             NonZeroU64::new(config.page_limits.max_page_bytes.get() as u64).unwrap();
         let error = store
-            .plan_relational_row_page_checkpoint(Some(base), 2, 2, config)
+            .plan_relational_row_page_checkpoint(
+                Some(base),
+                2,
+                2,
+                config,
+                &crate::background::CheckpointWorkContext::default(),
+            )
             .err()
             .expect("two changed tables must exceed one global dirty page");
         assert!(error
@@ -4544,5 +5111,47 @@ mod tests {
             "hawdb-store-relational-row-recovery-{label}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    /// The governor decides a checkpoint row refusal's retryability (#2081):
+    /// within its capacity (and under pressure) a retry can pass; above it,
+    /// or against a static reservation ceiling, it never can.
+    #[test]
+    fn checkpoint_memory_refusal_carries_the_governor_retryability() {
+        use crate::background::CheckpointWorkError;
+        use hawdb_core::RuntimeMemoryError;
+        for (error, retryable) in [
+            (
+                RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: 8,
+                    available_bytes: 4,
+                    retryable: true,
+                },
+                true,
+            ),
+            (
+                RuntimeMemoryError::AdmissionDenied {
+                    requested_bytes: 8,
+                    available_bytes: 4,
+                    retryable: false,
+                },
+                false,
+            ),
+            (
+                RuntimeMemoryError::ReservationExceeded {
+                    requested_bytes: 8,
+                    available_bytes: 4,
+                },
+                false,
+            ),
+            (RuntimeMemoryError::Pressure, true),
+        ] {
+            let refusal = super::checkpoint_memory_refusal(
+                &CheckpointWorkError::Memory(error),
+                "relational row checkpoint capture",
+            );
+            assert_eq!(refusal.code(), "resource_budget_exceeded", "{error:?}");
+            assert_eq!(refusal.is_retryable(), retryable, "{error:?}");
+        }
     }
 }

@@ -18,6 +18,7 @@ use super::*;
 
 #[path = "graph_commit/checkpoint_delta.rs"]
 mod checkpoint_delta;
+use hawdb_core::error::{OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError};
 use hawdb_storage::version::{VersionConflict, VersionIndex, VersionKey, VersionWriteSet};
 use hawdb_storage::{
     relational::{RelationalError, RelationalWrite},
@@ -146,6 +147,7 @@ impl GraphStore {
             transaction,
             relational,
             append,
+            capture_relational_mutation_rows,
         } = inputs;
         let mut retained = None;
         let result = self.commit_prepared_transaction_parts(
@@ -153,6 +155,7 @@ impl GraphStore {
             transaction,
             relational,
             append,
+            capture_relational_mutation_rows,
             limits,
             allow_stale_rebase,
             Some(&mut retained),
@@ -164,6 +167,7 @@ impl GraphStore {
                     transaction,
                     relational: retained.relational.unwrap_or_default(),
                     append: retained.append.unwrap_or_default(),
+                    capture_relational_mutation_rows,
                 },
                 error,
             }),
@@ -214,6 +218,7 @@ impl GraphStore {
             prepared,
             relational_transaction,
             append_transaction,
+            true,
             limits,
             allow_stale_rebase,
             None,
@@ -230,6 +235,7 @@ impl GraphStore {
         prepared: PreparedGraphMutationTransaction,
         relational_transaction: RelationalTransaction,
         append_transaction: AppendTransaction,
+        capture_relational_mutation_rows: bool,
         limits: MutationLimits,
         allow_stale_rebase: bool,
         retain: Option<&mut Option<(RetainedLiveHeadroomCommit, PreparedGraphMutationTransaction)>>,
@@ -278,6 +284,7 @@ impl GraphStore {
                 limits,
                 MutationCommitOptions {
                     relational: Some(relational_transaction),
+                    capture_relational_mutation_rows: Some(capture_relational_mutation_rows),
                     append: Some(append_transaction),
                     mvcc_read_epoch,
                     prepared_wal,
@@ -294,6 +301,7 @@ impl GraphStore {
             limits,
             MutationCommitOptions {
                 relational: Some(relational_transaction),
+                capture_relational_mutation_rows: Some(capture_relational_mutation_rows),
                 append: Some(append_transaction),
                 mvcc_read_epoch,
                 prepared_wal,
@@ -404,7 +412,7 @@ impl GraphStore {
         let mut next_node_id = self.next_node_id;
         let mut next_rel_id = self.next_rel_id;
         let mut working_catalog = catalog.clone();
-        let mut ops = Vec::new();
+        let mut ops = CountedOps::default();
         let mut rows = Vec::new();
         let mut limit_tracker = crate::mutation::MutationCommitLimitTracker::default();
         let mut pending_nodes = PendingNodes::default();
@@ -842,6 +850,7 @@ impl GraphStore {
                     label,
                     mut properties,
                 } => {
+                    let given_properties = properties.len();
                     if defaults_declared {
                         working_catalog.fill_creation_defaults(
                             TableKind::Node,
@@ -853,11 +862,14 @@ impl GraphStore {
                     let id = NodeId(next_node_id);
                     next_node_id += 1;
                     let label_id = working_catalog.get_or_create_label(&label);
-                    ops.push(WalOp::CreateNode {
-                        id,
-                        label,
-                        properties: properties.clone(),
-                    });
+                    ops.push_create(
+                        WalOp::CreateNode {
+                            id,
+                            label,
+                            properties: properties.clone(),
+                        },
+                        given_properties,
+                    );
                     pending_nodes.push((id, label_id, properties));
                     rows.push(BTreeMap::from([(
                         "node_id".to_string(),
@@ -915,6 +927,11 @@ impl GraphStore {
                             ("created".to_string(), Value::Bool(false)),
                         ]));
                     } else {
+                        // The pattern, ON CREATE SET and post-merge SET items
+                        // each count, even when they name the same property.
+                        let given_properties = match_properties.len()
+                            + on_create_properties.len()
+                            + post_merge_assignments.len();
                         let mut properties = match_properties;
                         for (property, value) in on_create_properties {
                             properties.insert(property, value);
@@ -936,11 +953,14 @@ impl GraphStore {
                         )?;
                         let id = NodeId(next_node_id);
                         next_node_id += 1;
-                        ops.push(WalOp::CreateNode {
-                            id,
-                            label,
-                            properties: properties.clone(),
-                        });
+                        ops.push_create(
+                            WalOp::CreateNode {
+                                id,
+                                label,
+                                properties: properties.clone(),
+                            },
+                            given_properties,
+                        );
                         pending_nodes.push((id, label_id, properties));
                         rows.push(BTreeMap::from([
                             ("node_id".to_string(), Value::Int(id.0 as i64)),
@@ -1067,6 +1087,7 @@ impl GraphStore {
                             value: NodeSetValue::Value(value.clone()),
                         }];
                         self.apply_set_node_properties_mutation(
+                            catalog,
                             &mut ops,
                             &mut rows,
                             &mut pending_nodes,
@@ -1090,6 +1111,7 @@ impl GraphStore {
                             value: NodeSetValue::AddInt { amount },
                         }];
                         self.apply_set_node_properties_mutation(
+                            catalog,
                             &mut ops,
                             &mut rows,
                             &mut pending_nodes,
@@ -1117,7 +1139,8 @@ impl GraphStore {
                             selected.clear();
                             break;
                         }
-                        let mut ids = self.matching_node_ids_bounded(
+                        let mut ids = self.matching_node_ids_bounded_indexed(
+                            Some(&*catalog),
                             label,
                             node.filter.as_ref(),
                             limits.max_affected_rows.get(),
@@ -1148,6 +1171,7 @@ impl GraphStore {
                                 })
                                 .collect::<Vec<_>>();
                             self.apply_set_node_properties_mutation(
+                                catalog,
                                 &mut ops,
                                 &mut rows,
                                 &mut pending_nodes,
@@ -1237,6 +1261,7 @@ impl GraphStore {
                     let label_id = optional_label_id(&working_catalog, &label);
                     if label.is_empty() || label_id.is_some() {
                         self.apply_set_node_properties_mutation(
+                            catalog,
                             &mut ops,
                             &mut rows,
                             &mut pending_nodes,
@@ -1312,7 +1337,8 @@ impl GraphStore {
                 } => {
                     let label_id = optional_label_id(&working_catalog, &label);
                     if label.is_empty() || label_id.is_some() {
-                        let committed_ids = self.matching_node_ids_bounded(
+                        let committed_ids = self.matching_node_ids_bounded_indexed(
+                            Some(&*catalog),
                             label_id,
                             filter.as_ref(),
                             remaining_mutation_affected_rows(rows.len(), limits)?,
@@ -1383,7 +1409,8 @@ impl GraphStore {
                         // `None`: an unconstrained source matches every relationship.
                         let source_ids = (source_label_id.is_some() || filter.is_some())
                             .then(|| {
-                                self.matching_node_ids_with_pending_bounded(
+                                self.matching_node_ids_with_pending_bounded_indexed(
+                                    Some(&*catalog),
                                     source_label_id,
                                     filter.as_ref(),
                                     &pending_nodes,
@@ -1399,7 +1426,8 @@ impl GraphStore {
                         let target_ids = target_filter
                             .as_ref()
                             .map(|filter| {
-                                self.matching_node_ids_with_pending_bounded(
+                                self.matching_node_ids_with_pending_bounded_indexed(
+                                    Some(&*catalog),
                                     target_label_id,
                                     Some(filter),
                                     &pending_nodes,
@@ -1558,14 +1586,16 @@ impl GraphStore {
                     }
                     let rel_type_id = working_catalog.get_or_create_rel_type(&request.rel_type);
                     let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-                    let sources = self.matching_node_ids_with_pending_bounded(
+                    let sources = self.matching_node_ids_with_pending_bounded_indexed(
+                        Some(&*catalog),
                         source_label_id,
                         request.source_filter.as_ref(),
                         &pending_nodes,
                         remaining_rows,
                         "max_mutation_affected_rows",
                     )?;
-                    let targets = self.matching_node_ids_with_pending_bounded(
+                    let targets = self.matching_node_ids_with_pending_bounded_indexed(
+                        Some(&*catalog),
                         target_label_id,
                         request.target_filter.as_ref(),
                         &pending_nodes,
@@ -1620,14 +1650,16 @@ impl GraphStore {
                     }
                     let rel_type_id = working_catalog.get_or_create_rel_type(&request.rel_type);
                     let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-                    let sources = self.matching_node_ids_with_pending_bounded(
+                    let sources = self.matching_node_ids_with_pending_bounded_indexed(
+                        Some(&*catalog),
                         source_label_id,
                         request.source_filter.as_ref(),
                         &pending_nodes,
                         remaining_rows,
                         "max_mutation_affected_rows",
                     )?;
-                    let targets = self.matching_node_ids_with_pending_bounded(
+                    let targets = self.matching_node_ids_with_pending_bounded_indexed(
+                        Some(&*catalog),
                         target_label_id,
                         request.target_filter.as_ref(),
                         &pending_nodes,
@@ -1716,13 +1748,17 @@ impl GraphStore {
                             for (property, value) in &request.on_create_properties {
                                 properties.insert(property.clone(), value.clone());
                             }
-                            ops.push(WalOp::CreateRelationship {
-                                id: relationship,
-                                source,
-                                target: *target,
-                                rel_type: request.rel_type.clone(),
-                                properties: properties.clone(),
-                            });
+                            ops.push_create(
+                                WalOp::CreateRelationship {
+                                    id: relationship,
+                                    source,
+                                    target: *target,
+                                    rel_type: request.rel_type.clone(),
+                                    properties: properties.clone(),
+                                },
+                                request.rel_match_properties.len()
+                                    + request.on_create_properties.len(),
+                            );
                             pending_relationships.push((
                                 relationship,
                                 source,
@@ -1786,7 +1822,8 @@ impl GraphStore {
                     .map(|relationship| relationship.source)
                     .collect::<BTreeSet<_>>();
                     let target_ids = self
-                        .matching_node_ids_with_pending_bounded(
+                        .matching_node_ids_with_pending_bounded_indexed(
+                            Some(&*catalog),
                             new_target_label_id,
                             request.new_target_filter.as_ref(),
                             &pending_nodes,
@@ -1852,13 +1889,17 @@ impl GraphStore {
                             next_rel_id += 1;
                             let mut properties = request.new_rel_match_properties.clone();
                             properties.extend(request.on_create_properties.clone());
-                            ops.push(WalOp::CreateRelationship {
-                                id: relationship,
-                                source,
-                                target: *target,
-                                rel_type: request.new_rel_type.clone(),
-                                properties: properties.clone(),
-                            });
+                            ops.push_create(
+                                WalOp::CreateRelationship {
+                                    id: relationship,
+                                    source,
+                                    target: *target,
+                                    rel_type: request.new_rel_type.clone(),
+                                    properties: properties.clone(),
+                                },
+                                request.new_rel_match_properties.len()
+                                    + request.on_create_properties.len(),
+                            );
                             pending_relationships.push((
                                 relationship,
                                 source,
@@ -1916,7 +1957,8 @@ impl GraphStore {
                     .map(|relationship| relationship.target)
                     .collect::<BTreeSet<_>>();
                     let source_ids = self
-                        .matching_node_ids_with_pending_bounded(
+                        .matching_node_ids_with_pending_bounded_indexed(
+                            Some(&*catalog),
                             new_source_label_id,
                             request.new_source_filter.as_ref(),
                             &pending_nodes,
@@ -1982,13 +2024,17 @@ impl GraphStore {
                             next_rel_id += 1;
                             let mut properties = request.new_rel_match_properties.clone();
                             properties.extend(request.on_create_properties.clone());
-                            ops.push(WalOp::CreateRelationship {
-                                id: relationship,
-                                source,
-                                target: *target,
-                                rel_type: request.new_rel_type.clone(),
-                                properties: properties.clone(),
-                            });
+                            ops.push_create(
+                                WalOp::CreateRelationship {
+                                    id: relationship,
+                                    source,
+                                    target: *target,
+                                    rel_type: request.new_rel_type.clone(),
+                                    properties: properties.clone(),
+                                },
+                                request.new_rel_match_properties.len()
+                                    + request.on_create_properties.len(),
+                            );
                             pending_relationships.push((
                                 relationship,
                                 source,
@@ -2094,13 +2140,17 @@ impl GraphStore {
                             };
                             properties.insert(property.clone(), value);
                         }
-                        ops.push(WalOp::CreateRelationship {
-                            id: relationship,
-                            source: old_relationship.source,
-                            target: old_relationship.target,
-                            rel_type: request.new_rel_type.clone(),
-                            properties: properties.clone(),
-                        });
+                        ops.push_create(
+                            WalOp::CreateRelationship {
+                                id: relationship,
+                                source: old_relationship.source,
+                                target: old_relationship.target,
+                                rel_type: request.new_rel_type.clone(),
+                                properties: properties.clone(),
+                            },
+                            request.new_rel_match_properties.len()
+                                + request.on_create_properties.len(),
+                        );
                         pending_relationships.push((
                             relationship,
                             old_relationship.source,
@@ -2175,8 +2225,18 @@ impl GraphStore {
         // Statement writes become final WAL ops here, so creation defaults are
         // materialized before validation, capture and WAL encoding. Prepared
         // transaction commits replay these already-filled ops unchanged.
+        let (mut ops, counters) = ops.into_parts();
         fill_creation_defaults(&working_catalog, &mut ops, &mut creation_clock);
-        self.commit_prepared_mutation_ops(catalog, working_catalog, ops, rows, limits, options)
+        let mut summary = self.commit_prepared_mutation_ops(
+            catalog,
+            working_catalog,
+            ops,
+            rows,
+            limits,
+            options,
+        )?;
+        summary.counters = counters;
+        Ok(summary)
     }
 
     fn commit_prepared_mutation_ops(
@@ -2190,6 +2250,7 @@ impl GraphStore {
     ) -> Result<MutationSummary> {
         let MutationCommitOptions {
             relational: relational_transaction,
+            capture_relational_mutation_rows,
             append: append_transaction,
             preserve_single_create_wal,
             mvcc_read_epoch,
@@ -2198,6 +2259,7 @@ impl GraphStore {
             retain_on_live_headroom,
             creation_clock: _,
         } = options;
+        let capture_relational_mutation_rows = capture_relational_mutation_rows.unwrap_or(true);
         self.ensure_usable()?;
         ensure_mutation_commit_limits(&ops, &rows, limits)?;
         if let Some(captured_graph_ops) = captured_graph_ops {
@@ -2278,7 +2340,7 @@ impl GraphStore {
                         &hydrated_workspace.proven_absent_primary_keys,
                     );
                 self.relational_state
-                    .stage_sparse_transaction_with_primary_key_changes(
+                    .stage_sparse_transaction_with_primary_key_changes_and_row_capture(
                         RelationalSparseLiveStage {
                             transaction: transaction.clone(),
                             hydrated_workspace: hydrated_workspace.rows,
@@ -2289,11 +2351,12 @@ impl GraphStore {
                             constraint_index: &proven_constraint_index,
                         },
                         self.search_projection_primary_key_capture_limits,
+                        capture_relational_mutation_rows,
                     )
                     .map_err(map_relational_staging_error)?
             } else {
                 self.relational_state
-                    .stage_transaction_with_primary_key_changes(
+                    .stage_transaction_with_primary_key_changes_and_row_capture(
                         transaction.clone(),
                         self.relational_mutation_limits,
                         self.relational_overflow_config,
@@ -2303,6 +2366,7 @@ impl GraphStore {
                         authoritative_index.as_ref().map(|index| {
                             index as &dyn hawdb_storage::relational::RelationalConstraintIndex
                         }),
+                        capture_relational_mutation_rows,
                     )
                     .map_err(map_relational_staging_error)?
             };
@@ -2354,6 +2418,7 @@ impl GraphStore {
                 rows,
                 relational_mutation_outcomes,
                 append_mutation_outcomes,
+                counters: QueryCounters::default(),
             });
         }
         if let Some(read_epoch) = mvcc_read_epoch {
@@ -2397,7 +2462,12 @@ impl GraphStore {
                     )
                 })
                 .err()
-                .unwrap_or_else(|| HawDBError::Storage(shortfall.to_string()));
+                .unwrap_or_else(|| {
+                    super::live_overlay_limit_or_storage(
+                        Some(Box::new(shortfall.limit())),
+                        shortfall.to_string(),
+                    )
+                });
             ops.truncate(graph_op_count);
             *retain = Some(RetainedLiveHeadroomCommit {
                 shortfall,
@@ -2468,6 +2538,7 @@ impl GraphStore {
         // Consume the appended record's classification so it cannot outlive
         // this commit.
         let changes_graph = std::mem::take(&mut self.pending_commit_changes_graph);
+        let changes_adjacency = std::mem::take(&mut self.pending_commit_changes_adjacency);
         for op in ops {
             if matches!(op, WalOp::Relational { .. }) {
                 self.relational_state = staged_relational_state
@@ -2485,6 +2556,9 @@ impl GraphStore {
         if changes_graph {
             self.graph_change_commit_epoch = next_commit_epoch;
         }
+        if changes_adjacency {
+            self.adjacency_change_commit_epoch = next_commit_epoch;
+        }
         self.version_index = staged_versions;
         if collapsed_read_summaries {
             let _ = self.read_summary_collapses.try_update(
@@ -2499,6 +2573,7 @@ impl GraphStore {
             rows,
             relational_mutation_outcomes,
             append_mutation_outcomes,
+            counters: QueryCounters::default(),
         })
     }
 
@@ -2589,8 +2664,10 @@ impl GraphStore {
         Ok(writes)
     }
 
+    /// Folds `assignments` into a node this batch created earlier; each
+    /// folded write counts as executed.
     fn apply_pending_node_assignments(
-        ops: &mut [WalOp],
+        ops: &mut CountedOps,
         pending_nodes: &mut PendingNodes,
         id: NodeId,
         assignments: &[NodeSetAssignment],
@@ -2601,7 +2678,8 @@ impl GraphStore {
         for assignment in assignments {
             let value = evaluate_node_set_value(&pending_nodes[index].2, assignment)?;
             pending_nodes.set_property(index, assignment.property.clone(), value.clone());
-            for op in ops.iter_mut() {
+            ops.count_folded_property_writes(1);
+            for op in ops.ops_for_fold().iter_mut() {
                 if let WalOp::CreateNode {
                     id: create_id,
                     properties,
@@ -2620,7 +2698,8 @@ impl GraphStore {
     #[allow(clippy::too_many_arguments)]
     fn apply_set_node_properties_mutation(
         &self,
-        ops: &mut Vec<WalOp>,
+        indexed_catalog: &Catalog,
+        ops: &mut CountedOps,
         rows: &mut Vec<BTreeMap<String, Value>>,
         pending_nodes: &mut PendingNodes,
         label_id: Option<LabelId>,
@@ -2629,7 +2708,8 @@ impl GraphStore {
         limits: MutationLimits,
     ) -> Result<()> {
         let remaining_rows = remaining_mutation_affected_rows(rows.len(), limits)?;
-        let committed_ids = self.matching_node_ids_bounded(
+        let committed_ids = self.matching_node_ids_bounded_indexed(
+            Some(indexed_catalog),
             label_id,
             filter,
             remaining_rows,
@@ -2659,7 +2739,9 @@ impl GraphStore {
     pub(super) fn append_durable_wal_single(&mut self, op: WalOp) -> Result<()> {
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
+        self.pending_commit_changes_adjacency = false;
         let changes_graph = op.changes_graph();
+        let changes_adjacency = op.changes_adjacency();
         let rebuild =
             search_projection_capture::projection_wal_requires_rebuild(std::slice::from_ref(&op));
         let result = (|| {
@@ -2675,6 +2757,7 @@ impl GraphStore {
         self.poison_on_storage_error(&result);
         result?;
         self.pending_commit_changes_graph = changes_graph;
+        self.pending_commit_changes_adjacency = changes_adjacency;
         if rebuild {
             self.install_search_projection_change(
                 search_projection_capture::PreparedSearchProjectionChange::Gap(
@@ -2696,7 +2779,12 @@ impl GraphStore {
     ) -> Result<()> {
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
+        self.pending_commit_changes_adjacency = false;
         let changes_graph = ops.iter().any(WalOp::changes_graph);
+        let changes_adjacency = prepared.as_ref().map_or_else(
+            || ops.iter().any(WalOp::changes_adjacency),
+            crate::wal::binary::PreparedWalBatch::changes_adjacency,
+        );
         let rebuild = search_projection_capture::projection_wal_requires_rebuild(ops);
         let result = (|| {
             if self.durable.is_none() {
@@ -2715,6 +2803,7 @@ impl GraphStore {
         self.poison_on_storage_error(&result);
         result?;
         self.pending_commit_changes_graph = changes_graph;
+        self.pending_commit_changes_adjacency = changes_adjacency;
         if rebuild {
             self.install_search_projection_change(
                 search_projection_capture::PreparedSearchProjectionChange::Gap(
@@ -2725,7 +2814,7 @@ impl GraphStore {
         Ok(())
     }
 
-    fn wal_admission_signals(&self, ops: &[WalOp]) -> Result<StoragePressureSignals> {
+    pub(super) fn wal_admission_signals(&self, ops: &[WalOp]) -> Result<StoragePressureSignals> {
         // DurableStore owns the persisted reader watermark and generation files, so it
         // fills those signals immediately before admission without duplicating a directory scan.
         let mut signals = self.storage_pressure_signals(None, None);
@@ -2779,10 +2868,22 @@ impl GraphStore {
             &mut touched_relationships,
         )?;
         let projected = current.saturating_add(additional);
+        // Once a checkpoint empties the delta, the same live mutation projects
+        // to `additional` and is admitted below the deferral threshold. A
+        // replay refusal (at open) is never retryable: the host cannot
+        // checkpoint first, and reopening replays the same WAL (#2093).
+        let fits_after_checkpoint = apply_live_backpressure
+            && additional < hawdb_storage::pressure::storage_pressure_defer_bytes(limit);
         if projected > limit {
-            return Err(HawDBError::Storage(format!(
-                "out-of-core mutation delta admission rejected {projected} estimated bytes under the {limit} byte limit; checkpoint the database or raise max_out_of_core_delta_bytes"
-            )));
+            return Err(HawDBError::out_of_core_delta_limit_exceeded(
+                OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::OverLimit,
+                    current,
+                    additional,
+                    limit,
+                    fits_after_checkpoint,
+                ),
+            ));
         }
         let pressure = StorageDebtController.evaluate(StoragePressureSignals {
             delta_bytes: projected,
@@ -2790,9 +2891,15 @@ impl GraphStore {
             ..StoragePressureSignals::default()
         });
         if apply_live_backpressure && pressure.state == StoragePressureState::DeferMutation {
-            return Err(HawDBError::Storage(format!(
-                "out-of-core mutation deferred by storage pressure at {projected} estimated bytes under the {limit} byte limit; checkpoint the database before retrying"
-            )));
+            return Err(HawDBError::out_of_core_delta_limit_exceeded(
+                OutOfCoreDeltaLimitError::new(
+                    OutOfCoreDeltaLimitCause::StoragePressure,
+                    current,
+                    additional,
+                    limit,
+                    fits_after_checkpoint,
+                ),
+            ));
         }
         Ok(())
     }
@@ -3030,7 +3137,7 @@ impl GraphStore {
 /// relationships created earlier in this batch are updated in place.
 fn apply_relationship_on_match_assignments(
     store: &GraphStore,
-    ops: &mut Vec<WalOp>,
+    ops: &mut CountedOps,
     pending_relationships: &mut [PendingRelationship],
     relationship: RelId,
     committed: bool,
@@ -3234,6 +3341,12 @@ fn relational_predicate_primary_key(
             RelationalPredicate::And(left, right) => {
                 pending.push(right);
                 pending.push(left);
+            }
+            RelationalPredicate::RowCompare {
+                fields,
+                op: RelationalComparisonOp::Eq,
+            } => {
+                pending.extend(fields.iter().rev().map(|field| &field.equality));
             }
             RelationalPredicate::Compare {
                 column,
@@ -3540,6 +3653,7 @@ fn map_relational_staging_error(error: RelationalError) -> HawDBError {
         RelationalError::Corruption(_) => HawDBError::StorageIntegrity(error.to_string()),
         RelationalError::Stopped(reason) => HawDBError::RuntimeTaskStopped(reason),
         RelationalError::Admission(_)
+        | RelationalError::LiveOverlayLimit { .. }
         | RelationalError::Schema(_)
         | RelationalError::Constraint(_)
         | RelationalError::Durability(_) => HawDBError::from_storage_error(error),
@@ -3784,7 +3898,9 @@ mod tests {
                         indexes: vec![RelationalIndexSchema {
                             name: "declared_unique".into(),
                             columns: vec!["body".into()],
+                            included_columns: Vec::new(),
                             unique: true,
+                            predicate: None,
                         }],
                     })],
                 },
@@ -3925,7 +4041,9 @@ mod tests {
         schema.indexes.push(RelationalIndexSchema {
             name: "i".repeat(4096),
             columns: vec!["body".into()],
+            included_columns: Vec::new(),
             unique: true,
+            predicate: None,
         });
         store
             .commit_relational_transaction(

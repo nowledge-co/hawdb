@@ -24,6 +24,12 @@ target. A host may inject a WASM-compatible `GlobalAlloc` implementation with
 [the allocator contract](ALLOCATORS.md) for target-gated host configuration and
 the portable host-allocator regression.
 
+The browser target excludes the native Jieba analyzer and its bundled 2.1 MB
+dictionary. Han n-gram tokens remain available, but Jieba word segmentation is
+not; the analyzer format identity differs so a WASM-built projection cannot be
+mistaken for a native one. Native builds, including Mem's default-features
+disabled configuration, keep the full native analyzer.
+
 The development example in `examples/wasm_playground.rs` supplies a thin
 wasm-bindgen query bridge (#734). `examples/wasm-playground/` supplies the page
 and a single **Dedicated Web Worker** (#735). It runs on the user's device,
@@ -39,12 +45,12 @@ the in-tree development example, which is separate from that deployment.
 
 Install the pinned Rust toolchain, `wasm32-unknown-unknown` target, LLVM tools,
 Python 3, Clang with a WASM backend, and the wasm-bindgen CLI matching
-`Cargo.lock` (currently `0.2.126`):
+`Cargo.lock` (currently `0.2.130`):
 
 ```sh
 rustup target add wasm32-unknown-unknown
 rustup component add llvm-tools
-cargo install wasm-bindgen-cli --version 0.2.126 --locked
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
 bash scripts/build-wasm-playground.sh
 python3 -m http.server 8080 --bind 127.0.0.1 --directory examples/wasm-playground
 ```
@@ -219,10 +225,10 @@ traversal, error recovery, transaction rollback/commit, SQL UUIDv7 generation,
 deadline cancellation, result limits, and explicit persistence/spill rejection.
 
 Install the CLI version matching wasm-bindgen in `Cargo.lock` (currently
-`0.2.126`), plus Chrome and a compatible ChromeDriver on `PATH`:
+`0.2.130`), plus Chrome and a compatible ChromeDriver on `PATH`:
 
 ```sh
-cargo install wasm-bindgen-cli --version 0.2.126 --locked
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   WASM_BINDGEN_USE_BROWSER=1 \
   cargo test --locked -p hawdb --no-default-features \

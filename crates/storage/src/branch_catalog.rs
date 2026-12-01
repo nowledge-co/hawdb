@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 const MAGIC: &[u8; 8] = b"HBCATV2\0";
 const VERSION: u16 = 2;
@@ -762,21 +762,18 @@ pub(crate) fn write_catalog_locked(path: &Path, catalog: &Catalog) -> io::Result
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| invalid_data("branch catalog destination has no parent"))?;
-    let sequence = CANDIDATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let candidate = parent.join(format!(
-        ".{}.candidate-{}-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("catalog"),
-        std::process::id(),
-        sequence
-    ));
+    let (candidate, file) = durability::create_candidate_file(&CANDIDATE_SEQUENCE, |sequence| {
+        parent.join(format!(
+            ".{}.candidate-{}-{sequence}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("catalog"),
+            std::process::id(),
+        ))
+    })?;
     let result = (|| {
         {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&candidate)?;
+            let mut file = file;
             file.write_all(&encoded)?;
             file.sync_all()?;
         }
@@ -1814,13 +1811,7 @@ pub struct CatalogMetadataLease {
 
 impl CatalogMetadataLease {
     pub fn acquire(project_directory: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(project_directory.join(METADATA_LOCK_FILE))?;
-        Self::try_lock_file(file)
+        Self::try_lock_file(open_metadata_lock_file(project_directory)?)
     }
 
     pub(crate) fn acquire_captured(
@@ -1841,15 +1832,29 @@ impl CatalogMetadataLease {
     }
 
     pub fn acquire_blocking(project_directory: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(project_directory.join(METADATA_LOCK_FILE))?;
+        let file = open_metadata_lock_file(project_directory)?;
         file.lock()?;
         Ok(Self { file })
     }
+}
+
+/// Opens the metadata lock read-write, or an existing one read-only on
+/// read-only media: locking never needs write access (#2029).
+fn open_metadata_lock_file(project_directory: &Path) -> io::Result<File> {
+    let path = project_directory.join(METADATA_LOCK_FILE);
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .or_else(|error| {
+            if crate::file_io::lock_requires_read_only_open(&error) {
+                OpenOptions::new().read(true).open(&path)
+            } else {
+                Err(error)
+            }
+        })
 }
 
 impl Drop for CatalogMetadataLease {
@@ -2195,7 +2200,7 @@ mod tests {
     use super::*;
     use crate::immutable_object::ObjectKind;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DIRECTORY_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 

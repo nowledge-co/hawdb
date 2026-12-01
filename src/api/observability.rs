@@ -38,6 +38,7 @@ use std::sync::Arc;
 pub(crate) fn sql_statement_kind(statement: &SqlStatement) -> &'static str {
     match statement {
         SqlStatement::Select(_) => "select",
+        SqlStatement::Query(_) => "select",
         SqlStatement::Insert(_) => "insert",
         SqlStatement::Update(_) => "update",
         SqlStatement::Delete(_) => "delete",
@@ -104,9 +105,7 @@ pub(super) fn admit_append_explain(
         }
         super::query_runtime::query_runtime_checkpoint(task_context)?;
     }
-    Ok(QueryOutput {
-        rows: output.finish(),
-    })
+    Ok(QueryOutput::from_query_rows(output.finish()))
 }
 
 // A snapshot read can finish recording after releasing the commit sequencer.
@@ -446,6 +445,10 @@ impl Database {
         .map(|result| result.output)
     }
 
+    /// Executes one SQL statement. An autocommit write too large for the free
+    /// relational live-overlay headroom waits for a drain first, bounded by
+    /// the request task's wait deadline or 5 s, exactly as
+    /// `DatabaseTransaction::commit` documents (#1479, #1933).
     pub fn query_sql_request(
         &mut self,
         request: super::SqlQueryRequest<'_>,
@@ -627,7 +630,9 @@ impl Database {
                 super::reject_locking_select_without_manager(prepared.statement(), false)?;
                 if matches!(
                     prepared.statement(),
-                    crate::sql::SqlStatement::Select(_) | crate::sql::SqlStatement::Explain(_)
+                    crate::sql::SqlStatement::Select(_)
+                        | crate::sql::SqlStatement::Query(_)
+                        | crate::sql::SqlStatement::Explain(_)
                 ) {
                     self.runtime.get_read()?;
                 }
@@ -649,8 +654,12 @@ impl Database {
                     SqlStatement::Insert(insert) if insert.returning.is_empty() => {
                         Some(&insert.table)
                     }
-                    SqlStatement::Update(update) => Some(&update.table),
-                    SqlStatement::Delete(delete) => Some(&delete.table),
+                    SqlStatement::Update(update) if update.returning.is_empty() => {
+                        Some(&update.table)
+                    }
+                    SqlStatement::Delete(delete) if delete.returning.is_empty() => {
+                        Some(&delete.table)
+                    }
                     _ => None,
                 };
                 let has_empty_rowpage_result = match empty_result_table {
@@ -669,11 +678,18 @@ impl Database {
                 let can_commit_empty_result = has_empty_rowpage_result
                     && self.config.mutation_limits
                         == hawdb_storage::mutation::MutationLimits::default();
+                let has_data_modifying_cte = matches!(
+                    prepared.statement(),
+                    SqlStatement::Query(query) if query.contains_data_modifying_cte()
+                );
                 if !can_commit_empty_result
-                    && matches!(
-                        prepared.statement(),
-                        SqlStatement::Insert(_) | SqlStatement::Update(_) | SqlStatement::Delete(_)
-                    )
+                    && (has_data_modifying_cte
+                        || matches!(
+                            prepared.statement(),
+                            SqlStatement::Insert(_)
+                                | SqlStatement::Update(_)
+                                | SqlStatement::Delete(_)
+                        ))
                 {
                     // Validate result-bearing DML before publication, regardless
                     // of whether a ceiling exists.
@@ -716,7 +732,9 @@ impl Database {
                         ));
                     }
                     let super::TransactionCommitResult {
-                        output, mutations, ..
+                        output: committed_output,
+                        mutations,
+                        ..
                     } = transaction.commit_with_result()?;
                     // The staged outcome is provisional; report the one
                     // recomputed against the durable commit instead.
@@ -730,6 +748,11 @@ impl Database {
                             })
                         })
                         .transpose()?;
+                    let output = if has_data_modifying_cte {
+                        result.output
+                    } else {
+                        committed_output
+                    };
                     return Ok(super::SqlStatementResult { output, mutation });
                 }
                 if matches!(
@@ -775,9 +798,9 @@ impl Database {
                         plan.max_rows,
                         max_payload_bytes.unwrap_or(usize::MAX),
                     )?;
-                    return Ok(super::sql_query_result(QueryOutput {
-                        rows: project_append_rows(&plan, &output.rows)?,
-                    }));
+                    return Ok(super::sql_query_result(QueryOutput::from_query_rows(
+                        project_append_rows(&plan, &output.rows)?,
+                    )));
                 }
                 if let Some(plan) = compile_prepared_append_explain_sql(
                     &prepared.template,
@@ -817,7 +840,9 @@ impl Database {
 
                 if matches!(
                     prepared.statement(),
-                    crate::sql::SqlStatement::Select(_) | crate::sql::SqlStatement::Explain(_)
+                    crate::sql::SqlStatement::Select(_)
+                        | crate::sql::SqlStatement::Query(_)
+                        | crate::sql::SqlStatement::Explain(_)
                 ) {
                     let branch_runtime = self.runtime.get()?;
                     let query_result =
@@ -849,7 +874,9 @@ impl Database {
                         .store
                         .poison_on_storage_error(&query_result);
                     let output = query_result?;
-                    return Ok(super::sql_query_result(QueryOutput { rows: output.rows }));
+                    return Ok(super::sql_query_result(QueryOutput::from_query_rows(
+                        output.rows,
+                    )));
                 }
 
                 super::query_runtime::query_runtime_checkpoint(task_context)?;
@@ -902,9 +929,9 @@ impl Database {
                         )
                     }?;
                     // Strict Append writes report no RowPage mutation count.
-                    return Ok(super::sql_query_result(QueryOutput {
-                        rows: summary.rows.into(),
-                    }));
+                    return Ok(super::sql_query_result(QueryOutput::from_query_rows(
+                        summary.rows.into(),
+                    )));
                 }
                 if let crate::sql::SqlStatement::CreateTable(create) = prepared.statement()
                     && self
@@ -931,6 +958,7 @@ impl Database {
                     self.runtime.commit_with_live_headroom(
                         compiled.transaction,
                         task_context,
+                        false,
                         |branch_runtime, transaction| {
                             branch_runtime
                                 .store
@@ -940,7 +968,8 @@ impl Database {
                                 )
                         },
                     )
-                }?;
+                }?
+                .committed()?;
                 self.complete_required_relational_row_checkpoint("SQL commit")?;
                 if summary.relational_mutation_outcomes.len() > 1 {
                     return Err(HawDBError::StorageIntegrity(
@@ -970,7 +999,7 @@ impl Database {
                     rows = mutation.rows.clone();
                 }
                 Ok(super::SqlStatementResult {
-                    output: QueryOutput { rows },
+                    output: QueryOutput::from_query_rows(rows),
                     mutation,
                 })
             })()

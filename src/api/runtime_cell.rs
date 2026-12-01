@@ -20,7 +20,7 @@
 //! candidate enters the cell. Readers keep the original runtime's snapshot pins.
 
 use super::{
-    automatic_checkpoint::{Control, Owner, State, Suspension},
+    automatic_checkpoint::{Control, FrontendWait, HeadroomDrainWait, Owner, State, Suspension},
     branch_lifecycle::{BranchLifecycleError, BranchSelection},
     configure_relational_fast_paths, configure_search_projection_changefeed,
     search_projection_consumer, CascadesOptimizer, Catalog, Database, DatabaseConfig,
@@ -76,6 +76,30 @@ pub(super) struct BranchRuntimeCell {
     automatic_start: Mutex<()>,
 }
 
+/// Outcome of [`BranchRuntimeCell::commit_with_live_headroom`].
+#[derive(Debug)]
+pub(super) enum HeadroomCommit<I> {
+    Committed(crate::store::MutationSummary),
+    /// The commit needs a drain first and the caller asked to wait for it
+    /// itself, outside its commit sequencer. Nothing was applied.
+    Yielded {
+        shortfall: RelationalLiveOverlayShortfall,
+        inputs: I,
+    },
+}
+
+impl<I> HeadroomCommit<I> {
+    /// The summary of a caller that never yields.
+    pub(super) fn committed(self) -> Result<crate::store::MutationSummary> {
+        match self {
+            Self::Committed(summary) => Ok(summary),
+            Self::Yielded { .. } => Err(HawDBError::StorageIntegrity(
+                "a commit that waits in place yielded for a drain".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct AdmittedBranchRuntimeMut<'a> {
     runtime: RuntimeWrite<'a>,
@@ -85,6 +109,15 @@ pub(super) struct AdmittedBranchRuntimeMut<'a> {
 
 impl Drop for AdmittedBranchRuntimeMut<'_> {
     fn drop(&mut self) {
+        // Every publication to the database's own store ends here; a
+        // transaction's private workspace never does, so its staged writes
+        // reach statistics maintenance only once committed (#2017).
+        if !std::thread::panicking() {
+            let runtime = &mut *self.runtime;
+            runtime
+                .store
+                .after_committed_statistics_maintenance(&runtime.catalog);
+        }
         let retired = self.publication.take().and_then(|mut state| {
             self.control
                 .submit(&mut state, &self.runtime.store, &self.runtime.catalog)
@@ -242,15 +275,12 @@ impl BranchRuntimeCell {
         })
     }
 
-    /// Like [`Self::get_mut`], but first waits for the automatic owner to
-    /// drain a live overlay that cannot hold `demand` beside what it retains.
-    fn get_mut_for_headroom(
-        &mut self,
-        demand: Option<RelationalLiveOverlayShortfall>,
-    ) -> Result<AdmittedBranchRuntimeMut<'_>> {
+    /// Like [`Self::get_mut`], for a commit whose caller's task bounds its
+    /// wait at the publication barrier (see [`FrontendWait`]).
+    fn get_mut_waiting(&mut self, wait: FrontendWait<'_>) -> Result<AdmittedBranchRuntimeMut<'_>> {
         self.get()?;
         let mut publication = if self.needs_publication_barrier() {
-            Some(self.publication.lock_frontend_for_headroom(demand)?)
+            Some(self.publication.lock_frontend_waiting(wait)?)
         } else {
             None
         };
@@ -267,32 +297,45 @@ impl BranchRuntimeCell {
 
     /// Commits `inputs` through `commit`. A commit that fits an empty
     /// relational live overlay but not its remaining headroom is rejected
-    /// before WAL append with nothing applied; it releases the runtime and
-    /// the publication barrier, declares its size, waits there for the
-    /// automatic owner's drain, then commits the same inputs again (#1479).
+    /// before WAL append with nothing applied. It then waits, holding neither
+    /// the runtime nor the publication barrier, for the automatic owner to
+    /// drain the overlay, and commits the same inputs again (#1479). A commit
+    /// larger than the whole envelope is never declared: it fails at once
+    /// with the non-retryable `LiveOverlayLimitExceeded`.
     ///
-    /// The wait reuses the bounded live-overlay capacity waits. It ends with
-    /// the original rejection when no owner can drain (no background
-    /// maintenance, a suspended, stopped or failed owner), and with the
-    /// retryable `BranchBusy` when the drain stops progressing or a wait
-    /// completed no checkpoint while the owner can still drain (a deferred or
-    /// failed attempt). An exhausted operation circuit can still drain: a
-    /// later commit that needs headroom re-arms it (#1618).
-    /// `task_context` is checked before the wait and again after it, once the
-    /// drained generation is adopted and immediately before the retry, so a
-    /// task cancelled or past its deadline while waiting applies nothing.
+    /// With `yield_for_drain`, the caller holds a commit sequencer that other
+    /// writers need. Instead of waiting here, the commit returns
+    /// [`HeadroomCommit::Yielded`] with its unapplied inputs; the caller
+    /// releases the sequencer and waits in `Control::wait_for_headroom`
+    /// before committing again.
+    ///
+    /// The wait ends with the original rejection when no owner can drain (no
+    /// background maintenance, a suspended, stopped or failed owner). A drain
+    /// request that completed no checkpoint (a deferred or failed attempt)
+    /// does not fail the commit: it asks again once the owner is past its
+    /// backoff, until the caller's wait deadline (the task deadline, or an
+    /// explicit admission wait instant) or, when the caller set none,
+    /// `HEADROOM_DRAIN_WAIT_LIMIT` (5 s) from the first wait; then it
+    /// returns the retryable `BranchBusy { resource: "automatic checkpoint
+    /// capacity", waited }`. A task cancelled or past its deadline gets its
+    /// own `RuntimeTaskStopped` instead, at once while waiting and again
+    /// immediately before the retry appends WAL, so it applies nothing
+    /// (#1933). An exhausted operation circuit can still drain: the waiting
+    /// commit re-arms it after its backoff (#1618).
     pub(super) fn commit_with_live_headroom<I>(
         &mut self,
         mut inputs: I,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        yield_for_drain: bool,
         mut commit: impl FnMut(&mut AdmittedBranchRuntime, I) -> Result<LiveHeadroomCommit<I>>,
-    ) -> Result<crate::store::MutationSummary> {
-        let mut demand = None;
-        let mut observed_checkpoints = None;
+    ) -> Result<HeadroomCommit<I>> {
+        let wait = FrontendWait::new(task_context);
+        let mut drain = HeadroomDrainWait::new(task_context);
+        let mut drained = false;
         loop {
             let outcome = {
-                let mut access = self.get_mut_for_headroom(demand)?;
-                if demand.is_some() {
+                let mut access = self.get_mut_waiting(wait)?;
+                if drained {
                     // The drain wait can outlast the caller's cancellation or
                     // deadline. Check again after adopting the drained
                     // generation, immediately before the retry appends WAL;
@@ -303,30 +346,27 @@ impl BranchRuntimeCell {
                 commit(&mut access, inputs)
             }?;
             match outcome {
-                LiveHeadroomCommit::Committed(summary) => return Ok(summary),
+                LiveHeadroomCommit::Committed(summary) => {
+                    return Ok(HeadroomCommit::Committed(summary));
+                }
                 LiveHeadroomCommit::NeedsHeadroom {
                     shortfall,
                     inputs: retained,
                     error,
                 } => {
-                    let completed = self.publication.completed_checkpoints();
                     if !self.needs_publication_barrier()
                         || !self.publication.can_drain_for_headroom()
                     {
                         return Err(error);
                     }
-                    if observed_checkpoints == Some(completed) {
-                        // The owner can still drain, but this wait completed
-                        // no checkpoint (a deferred or failed attempt). A
-                        // later retry can fit, so report the retryable busy
-                        // result; nothing was applied (#1637).
-                        return Err(HawDBError::BranchBusy {
-                            resource: "automatic checkpoint capacity",
+                    if yield_for_drain {
+                        return Ok(HeadroomCommit::Yielded {
+                            shortfall,
+                            inputs: retained,
                         });
                     }
-                    super::query_runtime::query_runtime_checkpoint(task_context)?;
-                    observed_checkpoints = Some(completed);
-                    demand = Some(shortfall);
+                    self.publication.wait_for_headroom(&mut drain, shortfall)?;
+                    drained = true;
                     inputs = retained;
                 }
             }
@@ -431,6 +471,27 @@ impl BranchRuntimeCell {
         &self,
     ) -> Result<Option<super::AutomaticCheckpointReport>> {
         self.publication.report()
+    }
+
+    pub(super) fn automatic_checkpoint_stall(
+        &self,
+    ) -> Result<Option<super::AutomaticCheckpointStall>> {
+        let stall = self.publication.stall()?;
+        if stall.is_some() || self.automatic.get().is_some() {
+            return Ok(stall);
+        }
+        // Branch admission, and with it the owner, is deferred to the first
+        // access. The capacity flags are configuration facts: report them
+        // before that, with no attempt counted (#2081).
+        let Some(pending) = &self.pending else {
+            return Ok(None);
+        };
+        if !super::automatic_checkpoint::configured_for_automatic_checkpoints(&pending.config) {
+            return Ok(None);
+        }
+        self.publication
+            .unarmed_stall(pending.governor.clone())
+            .map(Some)
     }
 
     pub(super) fn suspend_automatic_checkpoint(&mut self) -> Result<Option<Suspension>> {

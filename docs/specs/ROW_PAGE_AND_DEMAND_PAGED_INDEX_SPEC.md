@@ -649,8 +649,10 @@ paging that new row root in bounded batches and feeding the existing
 memory-capped, spillable index sorter. The outer checkpoint manifest binds the
 row, overflow, and index candidates atomically. It does not emit the legacy
 full-row relational checkpoint, because doing so would require database-sized
-hydration. A later reopen with a residency/index mode that requires that legacy
-artifact fails closed instead of interpreting metadata-only state as empty.
+hydration. A later reopen in a residency/index mode that serves resident rows
+rebuilds them from the same row and overflow roots (see
+[Checkpoints without the full-row file](#checkpoints-without-the-full-row-file))
+instead of interpreting metadata-only state as empty.
 
 `OutOfCore` plus `Authoritative` is the production selector for canonical
 metadata-only relational rows. A checkpointed database MUST construct relation
@@ -660,9 +662,9 @@ checkpoint epoch. WAL opens either reuse exact source-bound recovery artifacts
 for a read-only handle or replay every authenticated access through bounded
 sparse builders for a writable handle. Both views must match the final database
 epoch before open succeeds. Snapshot WAL and schema-changing WAL are rejected
-until a new canonical checkpoint exists. Other residency or index modes retain
-the materialized path only for checkpoints they created; mode switching after
-a metadata-only checkpoint is intentionally rejected in unreleased v1.
+until a new canonical checkpoint exists. Other residency or index modes
+materialize rows from the checkpoint-bound row root, so either kind of handle
+can reopen a checkpoint the other wrote.
 
 Selector activation is implementation readiness, not deployment qualification.
 Representative-copy cold/warm latency, RSS, page-fault, cache, pin, WAL, and
@@ -1011,7 +1013,7 @@ key bytes. This rejects corrupted physical identity, offset, bounds, lengths,
 or key offsets and prevents complete valid descriptors from being moved between
 root generations or ordinals without detection when that descriptor is
 selected. The page digest is the page header's own CRC32C/SHA-256 over its
-exact encoded bytes; v2 has no separate slot digest and no zero tail. A
+exact encoded bytes; v2 and v3 have no separate slot digest and no zero tail. A
 descriptor's byte range MUST lie within the allocated bytes its physical
 generation declares in the manifest inventory. Table descriptors are contiguous and ordered by disjoint primary-key
 bounds. A table root in the compact manifest stores its complete digest-bound
@@ -1020,10 +1022,12 @@ schema, exact descriptor-derived row count, the next never-issued table-scoped
 never decreases, and is strictly greater than every active, dirty, or deleted
 page id admitted by that publication.
 
-The `SKRPGM02` manifest (format v2, version 1) has a fixed 316-byte header
-followed by a bounded table-root payload. Its header binds generation, source
-commit epoch, optional previous generation, the writer's target and maximum
-page sizes, dirty and root page counts, exact
+The `SKRPGM03` manifest (format v3, manifest version 1) has a fixed 316-byte
+header followed by a bounded table-root payload. Format v3 adds separately
+encoded declared-index `INCLUDE` columns to each table schema; they never alter
+the logical key prefix, ordering, or uniqueness. Its header binds generation,
+source commit epoch, optional previous generation, the writer's target and
+maximum page sizes, dirty and root page counts, exact
 length plus CRC32C/SHA-256 metadata for the page, descriptor, and key artifacts,
 the table-root-set SHA-256, and an optional exact overflow-root generation,
 source epoch, and root-set digest. The manifest has its own CRC32C and SHA-256.
@@ -1034,11 +1038,12 @@ file, allocated and live page counts and bytes; the current generation's
 allocated bytes equal its page artifact length, and every live byte count is
 the sum of its descriptors' exact lengths. The target page size is writer
 policy: readers accept any page within the codec limits and the manifest's
-declared maximum. A v1 (`SKRPGM01`, fixed one-MiB slots) manifest fails with
-the typed `UnsupportedStorageFormat` error (found version 1, supported
-version 2) naming the recreate-the-development-database remedy, so hosts
-report it as an unsupported format rather than corruption; there is no
-migration (HawDB has no persisted production format yet). Source commit epoch zero is valid only when both the table set
+declared maximum. A v1 (`SKRPGM01`, fixed one-MiB slots) or v2 (`SKRPGM02`,
+pre-`INCLUDE` schema) manifest fails with the typed
+`UnsupportedStorageFormat` error (found version 1 or 2, supported version 3)
+naming the recreate-the-development-database remedy, so hosts report it as an
+unsupported format rather than corruption; there is no migration (HawDB has
+no persisted production format yet). Source commit epoch zero is valid only when both the table set
 and root page count are empty.
 
 Standalone publication holds one directory-scoped exclusive lock and follows
@@ -1238,6 +1243,55 @@ complete canonical checkpoint can be published; they must not treat detached
 rows as an empty database or silently fall back. Derived repair opens retain
 materialized rows until their writable repair phase completes.
 
+#### Checkpoints without the full-row file
+
+The checkpoint-bound row and overflow roots carry the complete relational
+state, so a checkpoint writes only their changed generations: dirty and
+relocated row pages, newly introduced overflow extents, and the per-generation
+root descriptor, key and manifest artifacts. It does not write the legacy
+full-row `relational.<generation>.hawdb` file in any residency or index mode
+([#1737](https://github.com/nowledge-co/hawdb/issues/1737)). Before #1737
+every checkpoint whose relational state was not metadata-only rewrote that
+file, so bytes written per checkpoint scaled with the whole relational state.
+
+Open selects the relational state by the checkpoint's own content:
+
+- a checkpoint that names a full-row file (written by persistent format 5 or earlier, or by
+  `DatabaseConfig::legacy_relational_checkpoint_file`) decodes it, verifies its
+  length, CRC32C and SHA-256 binding, and checks its epoch, as before;
+- `OutOfCore` plus `Authoritative` builds the metadata-only state from the row
+  root, as above;
+- every other mode materializes the state from the row root: it reads each
+  table's row pages in key order, checks the page schema digest, primary-key
+  uniqueness, exact per-table row counts, hidden row handles and row shapes,
+  resolves every reachable overflow reference to a file-backed segment of its
+  physical extent (checking the descriptor's reference metadata), validates
+  materialized views and foreign keys, and rebuilds materialized index
+  postings unless the index mode omits them. Reconstruction preserves the
+  checkpoint decoder's table, row, logical-value, per-value byte and overflow
+  segment admission limits. Record bytes, WAL writes and decoded overflow-body
+  bytes have no row-root analogue: there is no monolithic relational record,
+  no WAL transaction, and overflow envelopes remain file-backed under the
+  bound root's artifact and extent limits. A missing extent or any mismatch
+  rejects open.
+
+A writable handle with resident rows keeps them across the checkpoint. Once
+the overflow root of the published generation exists, resident overflow values
+that are still inline, or that still read a legacy full-row file, are rebound
+to that root's extents; later checkpoints reuse those extents in place.
+Adoption happens with the rest of the prepared checkpoint, only if the source
+epoch is unchanged. The stale full-row file left at a generation by an
+abandoned preparation is removed before the roots are written.
+
+The opt-in `legacy_relational_checkpoint_file` additionally writes the full-row
+file that persistent format 5 releases (HawDB 0.37) require outside `OutOfCore`
+plus `Authoritative`. It does not keep a downgrade path to them: every
+checkpoint since persistent format 7 (HawDB 0.38.0) publishes a newer storage
+manifest (v2 before persistent format 8, v3 with it), which they refuse first
+(see
+[STORAGE.md](../STORAGE.md#the-first-checkpoint-by-038-or-later-is-one-way)).
+With it every checkpoint again rewrites the complete relational state.
+
 Relational transaction apply derives exact primary-key changes from the
 authoritative before and after states. Multiple relational fragments in one
 global commit epoch are consumed in order, and graph-only commits advance the
@@ -1268,6 +1322,22 @@ checkpoint rows, never writes the repair candidate, and leaves the reader
 explicitly unavailable.
 Failure of the post-WAL barrier poisons the current handle and reports that the
 durable commit will be retried by writable reopen.
+
+A schema change may instead wait for the next ordinary checkpoint when every
+table it rewrites is empty in its commit (a new table, or an index or column on
+an empty table), relational rows are resident, and the relational index mode
+publishes no persistent index generation (#1942). Nothing but the WAL and
+resident rows then waits for the new root: no out-of-core row reader and no
+index view. The commit returns after WAL durability, exactly the state a
+process stop before the barrier leaves, so recovery is unchanged. Until a
+checkpoint publishes, each later commit advances the pending rewrite plan
+with the same capture, envelope, checkpoint debt and pre-WAL rejection as a
+live view, so the checkpoint stays incremental for the other tables. The
+first row written to a pending table, a later schema change that rewrites a
+non-empty table, a rewrite plan that falls behind the commit epoch, or a
+whole-snapshot replacement ends the wait: that commit runs the barrier as
+above. Rows of a pending table therefore never accumulate outside the live
+envelope.
 
 After the complete WAL prefix is consumed, a writable open synchronizes all
 runs, publishes the immutable delta-generation manifest, revalidates the

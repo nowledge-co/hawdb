@@ -77,6 +77,7 @@ fn temporal_query_results_and_parameters_use_tagged_json() {
         json!({
             "columns": ["on", "took", "year"],
             "rows": [[{"$date": "2026-10-30"}, {"$duration": "PT1H30M"}, 2026]],
+            "counters": counters_to_json(&hawdb::QueryCounters::default()),
         })
     );
 }
@@ -116,6 +117,31 @@ unsafe fn sql(db: *mut HawdbDatabase, text: &str, params: serde_json::Value) -> 
     }
     assert!(ok, "{text}: {message}");
     serde_json::from_str(&output).unwrap()
+}
+
+#[test]
+fn sql_autocommit_clock_advances_without_a_write_through_the_c_api() {
+    use hawdb::temporal::{parse_datetime, with_statement_clock};
+
+    let mut error = HawdbBuffer {
+        ptr: ptr::null_mut(),
+        len: 0,
+    };
+    let db = unsafe { hawdb_open_in_memory(&mut error) };
+    assert!(!db.is_null());
+    for text in ["2026-11-22T01:00:00Z", "2026-11-22T02:00:00Z"] {
+        let clock = parse_datetime(text).unwrap();
+        let output = with_statement_clock(clock, || unsafe {
+            sql(db, "SELECT CURRENT_TIMESTAMP AS t, now() AS n", json!([]))
+        });
+        let expected = value_to_json(&Value::DateTime(clock));
+        assert_eq!(output["rows"][0][0], expected);
+        assert_eq!(output["rows"][0][1], expected);
+    }
+    unsafe {
+        hawdb_close(db);
+        hawdb_buffer_free(&mut error);
+    }
 }
 
 #[test]

@@ -16,10 +16,12 @@
 //!
 //! This internal ownership seam does not open stores, read rows, or hydrate values.
 
+use crate::subquery_scope::{join_on_scope, CteScope, RelationColumns};
 use hawdb_core::{HawDBError, Result};
 use hawdb_sql::{
-    Expr, ExprKind, SelectProjection, SelectStatement, SqlColumnRef, SqlExpression,
-    SqlFunctionArgument, SqlOrderItem, SqlPredicate,
+    Expr, ExprKind, SelectProjection, SelectStatement, SqlColumnRef, SqlCommonTableExpressionBody,
+    SqlExpression, SqlFunctionArgument, SqlOrderItem, SqlPredicate, SqlQueryBody,
+    SqlQueryStatement, SqlSubqueryPredicate,
 };
 use hawdb_storage::relational::{RelationalState, RelationalTableSchema};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,7 +105,17 @@ impl RelationalFieldPlan {
         schema: &RelationalTableSchema,
     ) -> Result<()> {
         if access.kind == hawdb_optimizer::RelationalAccessPathKind::Index {
-            access.covering = self.index_covers_table(table, schema, &access.index_columns)?;
+            let included_columns = schema
+                .indexes
+                .iter()
+                .find(|index| index.name == access.name && index.columns == access.index_columns)
+                .map_or(&[][..], |index| index.included_columns.as_slice());
+            access.covering = self.index_covers_table_with_included(
+                table,
+                schema,
+                &access.index_columns,
+                included_columns,
+            )?;
             access.requires_row_fetch = !access.covering;
         }
         Ok(())
@@ -159,13 +171,27 @@ impl RelationalFieldPlan {
         schema: &RelationalTableSchema,
         index_columns: &[String],
     ) -> Result<bool> {
+        self.index_covers_table_with_included(table, schema, index_columns, &[])
+    }
+
+    pub fn index_covers_table_with_included(
+        &self,
+        table: &str,
+        schema: &RelationalTableSchema,
+        index_columns: &[String],
+        included_columns: &[String],
+    ) -> Result<bool> {
         let fields = self.scan_fields.get(table).ok_or_else(|| {
             HawDBError::StorageIntegrity(format!(
                 "relational query has no field plan for table {table}"
             ))
         })?;
         let mut covered = BTreeSet::new();
-        for column in index_columns.iter().chain(&schema.primary_key) {
+        for column in index_columns
+            .iter()
+            .chain(included_columns)
+            .chain(&schema.primary_key)
+        {
             let Some(ordinal) = schema.column_position(column) else {
                 return Ok(false);
             };
@@ -364,6 +390,16 @@ fn plan_scan_hydration_fields(
     if let Some(selection) = &select.selection {
         collect_expression_hydration_columns(selection, &mut metadata_columns, &mut value_columns);
     }
+    if let Some(predicate) = &select.subquery_predicate {
+        predicate.visit_scalar_expressions(&mut |expression| {
+            collect_expression_hydration_columns(
+                expression,
+                &mut metadata_columns,
+                &mut value_columns,
+            );
+        });
+        collect_subquery_correlation_columns(predicate, &bindings, state, &mut value_columns)?;
+    }
     for join in &select.joins {
         collect_expression_hydration_columns(&join.on, &mut metadata_columns, &mut value_columns);
     }
@@ -452,6 +488,7 @@ fn plan_fields(
         .map(|binding| (binding.table.to_string(), BTreeSet::new()))
         .collect::<BTreeMap<_, _>>();
     let mut columns = Vec::new();
+    let mut subquery_columns = Vec::new();
     if include_projection {
         for projection in &select.projection {
             match projection {
@@ -492,6 +529,16 @@ fn plan_fields(
     if let Some(selection) = &select.selection {
         collect_expression_columns(selection, &mut columns);
     }
+    if let Some(predicate) = &select.subquery_predicate {
+        predicate.visit_scalar_expressions(&mut |expression| {
+            expression.visit(&mut |expression| {
+                if let ExprKind::Column(column) = &expression.kind {
+                    subquery_columns.push(column.clone());
+                }
+            });
+        });
+        collect_subquery_correlation_columns(predicate, &bindings, state, &mut subquery_columns)?;
+    }
     if let Some(having) = &select.having {
         collect_expression_columns(having, &mut columns);
     }
@@ -510,6 +557,7 @@ fn plan_fields(
             }
         }
     }
+    columns.extend(subquery_columns.iter());
     for column in columns {
         let first = resolve_field_binding(column, &bindings)?;
         planned
@@ -521,6 +569,212 @@ fn plan_fields(
         .into_iter()
         .map(|(table, fields)| (table, Arc::from(fields.into_iter().collect::<Vec<_>>())))
         .collect())
+}
+
+fn collect_subquery_correlation_columns(
+    predicate: &SqlSubqueryPredicate,
+    outer: &[FieldBinding<'_>],
+    state: &RelationalState,
+    output: &mut Vec<SqlColumnRef>,
+) -> Result<()> {
+    let mut result = Ok(());
+    predicate.visit_queries(&mut |query| {
+        if result.is_ok() {
+            result = collect_query_correlation_columns(
+                query,
+                outer,
+                state,
+                &CteScope::default(),
+                &[],
+                output,
+            );
+        }
+    });
+    result
+}
+
+fn collect_query_correlation_columns(
+    query: &SqlQueryStatement,
+    outer: &[FieldBinding<'_>],
+    state: &RelationalState,
+    scope: &CteScope,
+    ancestors: &[LocalFieldBinding<'_>],
+    output: &mut Vec<SqlColumnRef>,
+) -> Result<()> {
+    if query.with.is_empty() {
+        return collect_body_correlation_columns(
+            &query.body,
+            outer,
+            state,
+            scope,
+            ancestors,
+            output,
+        );
+    }
+    let mut local = scope.clone();
+    for cte in &query.with {
+        local.seed_recursive(query.recursive, cte, state)?;
+        if let SqlCommonTableExpressionBody::Query(child) = &cte.body {
+            collect_query_correlation_columns(child, outer, state, &local, ancestors, output)?;
+        }
+        local.define(cte, state)?;
+    }
+    collect_body_correlation_columns(&query.body, outer, state, &local, ancestors, output)
+}
+
+fn collect_body_correlation_columns(
+    body: &SqlQueryBody,
+    outer: &[FieldBinding<'_>],
+    state: &RelationalState,
+    scope: &CteScope,
+    ancestors: &[LocalFieldBinding<'_>],
+    output: &mut Vec<SqlColumnRef>,
+) -> Result<()> {
+    match body {
+        SqlQueryBody::Select(select) => {
+            collect_select_correlation_columns(select, outer, state, scope, ancestors, output)
+        }
+        SqlQueryBody::Values(rows) => {
+            for expression in rows.iter().flatten() {
+                collect_expression_correlation_columns(expression, ancestors, outer, output)?;
+            }
+            Ok(())
+        }
+        SqlQueryBody::Nested(query) => {
+            collect_query_correlation_columns(query, outer, state, scope, ancestors, output)
+        }
+        SqlQueryBody::SetOperation { left, right, .. } => {
+            collect_body_correlation_columns(left, outer, state, scope, ancestors, output)?;
+            collect_body_correlation_columns(right, outer, state, scope, ancestors, output)
+        }
+    }
+}
+
+fn collect_select_correlation_columns(
+    select: &SelectStatement,
+    outer: &[FieldBinding<'_>],
+    state: &RelationalState,
+    scope: &CteScope,
+    ancestors: &[LocalFieldBinding<'_>],
+    output: &mut Vec<SqlColumnRef>,
+) -> Result<()> {
+    let current = select
+        .from
+        .iter()
+        .map(|table| LocalFieldBinding {
+            table: table.name.as_str(),
+            qualifier: select.from_alias.as_deref().unwrap_or(&table.name),
+            columns: scope.columns(state, &table.name),
+        })
+        .chain(select.joins.iter().map(|join| LocalFieldBinding {
+            table: join.table.name.as_str(),
+            qualifier: join.alias.as_deref().unwrap_or(&join.table.name),
+            columns: scope.columns(state, &join.table.name),
+        }))
+        .collect::<Vec<_>>();
+    let mut local = ancestors.to_vec();
+    for (ordinal, join) in select.joins.iter().enumerate() {
+        local.extend_from_slice(join_on_scope(&current, join.on_scope_start, ordinal)?);
+        collect_expression_correlation_columns(&join.on, &local, outer, output)?;
+        local.truncate(ancestors.len());
+    }
+    local.extend(current);
+    for projection in &select.projection {
+        if let SelectProjection::Expression { expression, .. } = projection {
+            collect_expression_correlation_columns(expression, &local, outer, output)?;
+        }
+    }
+    if let Some(selection) = &select.selection {
+        collect_expression_correlation_columns(selection, &local, outer, output)?;
+    }
+    if let Some(predicate) = &select.subquery_predicate {
+        let mut error = None;
+        predicate.visit_scalar_expressions(&mut |expression| {
+            if error.is_none() {
+                error =
+                    collect_expression_correlation_columns(expression, &local, outer, output).err();
+            }
+        });
+        if let Some(error) = error.take() {
+            return Err(error);
+        }
+        predicate.visit_queries(&mut |query| {
+            if error.is_none() {
+                error =
+                    collect_query_correlation_columns(query, outer, state, scope, &local, output)
+                        .err();
+            }
+        });
+        if let Some(error) = error.take() {
+            return Err(error);
+        }
+    }
+    if let Some(having) = &select.having {
+        collect_expression_correlation_columns(having, &local, outer, output)?;
+    }
+    for order in &select.order_by {
+        collect_expression_correlation_columns(&order.expression, &local, outer, output)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct LocalFieldBinding<'a> {
+    table: &'a str,
+    qualifier: &'a str,
+    columns: RelationColumns<'a>,
+}
+
+fn collect_expression_correlation_columns(
+    expression: &SqlExpression,
+    local: &[LocalFieldBinding<'_>],
+    outer: &[FieldBinding<'_>],
+    output: &mut Vec<SqlColumnRef>,
+) -> Result<()> {
+    let mut result = Ok(());
+    expression.visit(&mut |expression| {
+        if result.is_err() {
+            return;
+        }
+        let ExprKind::Column(column) = &expression.kind else {
+            return;
+        };
+        if local.iter().any(|binding| {
+            binding
+                .columns
+                .matches(binding.table, binding.qualifier, column)
+        }) {
+            return;
+        }
+        match resolve_optional_outer_field(column, outer) {
+            Ok(true) => output.push(column.clone()),
+            Ok(false) => {}
+            Err(error) => result = Err(error),
+        }
+    });
+    result
+}
+
+fn resolve_optional_outer_field(
+    column: &SqlColumnRef,
+    bindings: &[FieldBinding<'_>],
+) -> Result<bool> {
+    let matches = bindings
+        .iter()
+        .filter(|binding| {
+            column.qualifier.as_deref().is_none_or(|qualifier| {
+                qualifier == binding.qualifier || qualifier == binding.table
+            }) && binding.schema.column_position(&column.name).is_some()
+        })
+        .count();
+    match matches {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(HawDBError::Semantic(format!(
+            "ambiguous relational column {}",
+            column.name
+        ))),
+    }
 }
 
 struct FieldBinding<'a> {
@@ -625,6 +879,14 @@ fn collect_expression_hydration_columns(
         } => {
             collect_expression_hydration_columns(left, metadata_columns, value_columns);
             collect_expression_hydration_columns(right, metadata_columns, value_columns);
+        }
+        Expr {
+            kind: ExprKind::RowCompare { left, right, .. },
+            ..
+        } => {
+            for expression in left.iter().chain(right) {
+                collect_expression_hydration_columns(expression, metadata_columns, value_columns);
+            }
         }
         Expr {
             kind:

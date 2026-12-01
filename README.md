@@ -3,6 +3,9 @@
 [![Website](https://img.shields.io/badge/website-hawdb.ai-111111?style=flat)](https://hawdb.ai)
 [![License](https://img.shields.io/github/license/nowledge-co/hawdb?style=flat)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/nowledge-co/hawdb?style=flat)](https://github.com/nowledge-co/hawdb/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/hawdb?style=flat&logo=rust)](https://crates.io/crates/hawdb)
+[![PyPI](https://img.shields.io/pypi/v/hawdb?style=flat&logo=pypi&logoColor=white)](https://pypi.org/project/hawdb/)
+[![npm (Bun)](https://img.shields.io/npm/v/%40nowledge%2Fhawdb-bun?style=flat&logo=bun&label=npm%20%28Bun%29)](https://www.npmjs.com/package/@nowledge/hawdb-bun)
 [![Rust](https://img.shields.io/badge/rust-1.99.1-dea584?style=flat&logo=rust&logoColor=white)](rust-toolchain.toml)
 
 HawDB is an AI-native embedded database for agents. It keeps the facts an agent reasons over — entities, relationships, documents, and events — in one crash-safe process, returns them as bounded context, and gives each agent its own durable branch to work in.
@@ -18,17 +21,19 @@ The site and in-browser playground are at [hawdb.ai](https://hawdb.ai). Their so
 For synchronous SQL materialized views, see [the materialized view guide](docs/MATERIALIZED_VIEWS.md).
 For BM25 full-text search over SQL rows, see [the SQL search index guide](docs/SQL_SEARCH_INDEXES.md).
 
-Node.js and Electron hosts can use the [Node-API binding](bindings/node/README.md),
-with a utility-process example and prebuilt package workflow. Runtime and package
-qualification are separate from the embedded Rust API; see the binding notes.
+Embed HawDB from Rust, Python, Go, JavaScript/TypeScript, Swift, C/C++, or
+MoonBit. See [Language bindings](#language-bindings) for packages, source builds,
+and the experimental browser runtime.
 
 ## Install
 
-HawDB is a Rust library. Published releases are on crates.io. The repository pins Rust 1.99.1.
+The Rust library is published as [`hawdb` on crates.io](https://crates.io/crates/hawdb).
+The repository pins Rust 1.99.1. Other languages have their own installation
+paths in [Language bindings](#language-bindings).
 
 ```toml
 [dependencies]
-hawdb = "0.36.0"
+hawdb = "0.41.0"
 ```
 
 To follow the repository tip instead of a release:
@@ -45,7 +50,35 @@ cargo build --locked -p hawdb
 
 The default build includes full-text search, vector search, graph analytics, background maintenance, and the Tokio adapter. A capability left out of the build cannot be turned back on at runtime. See [Build](#build).
 
-Python bindings live in-tree and are distributed as `hawdb` on PyPI. See [Python](#python).
+## Language bindings
+
+All bindings embed the engine in the host process. Choose the package or source
+integration for your runtime; API coverage and platform requirements are
+documented in each guide.
+
+| Language / runtime | Package or installation path | Guide |
+| --- | --- | --- |
+| Rust | [`hawdb`](https://crates.io/crates/hawdb) on crates.io: `cargo add hawdb` | [Install](#install) · [API reference](https://docs.rs/hawdb) |
+| Python | [`hawdb`](https://pypi.org/project/hawdb/) on PyPI: `python -m pip install hawdb` (CPython 3.11+) | [Python binding](bindings/python/README.md) |
+| JavaScript / TypeScript — Bun | [`@nowledge/hawdb-bun`](https://www.npmjs.com/package/@nowledge/hawdb-bun) on npm: `bun add @nowledge/hawdb-bun`; includes the matching platform library | [Bun binding](bindings/bun/README.md) |
+| JavaScript / TypeScript — Node.js / Electron | Source build of `@nowledge/hawdb-node` (Node-API 8, Node.js 22.16+); not yet published on npm | [Node.js / Electron binding](bindings/node/README.md) |
+| Go | Module `github.com/nowledge-co/hawdb/bindings/go`; load a matching C ABI library with `LoadLibrary(path)`, with cgo disabled | [Go binding](bindings/go/README.md) · [Native libraries](docs/PREBUILT_LIBRARIES.md) |
+| Swift | SwiftPM `HawDB` product plus a matching C ABI library; build the static XCFramework package for iOS/iPadOS | [Swift binding](bindings/swift/README.md) |
+| C / C++ | [Release archives](https://github.com/nowledge-co/hawdb/releases/latest) with `hawdb_ffi.h` and native libraries, or build from source | [C ABI](bindings/ffi/README.md) · [Platforms and linking](docs/PREBUILT_LIBRARIES.md) |
+| MoonBit | In-tree native binding built from the checkout; no separately published SDK | [MoonBit binding](bindings/moonbit/README.md) |
+| WebAssembly / browser | Experimental in-memory Rust/WASM runtime with a wasm-bindgen example; no persistent browser storage or published browser SDK | [Browser runtime](docs/WASM.md) · [Playground](https://hawdb.ai) |
+
+Native C ABI release archives cover macOS arm64/x86-64, Linux glibc
+arm64/x86-64, and Windows x86-64. Go and Swift hosts supply a matching native
+library; the Bun package selects it automatically. iOS XCFrameworks are built
+from source or obtained from the Swift Apple workflow's CI artifacts, rather
+than the desktop release archives. See the
+[platform matrix](docs/PREBUILT_LIBRARIES.md#platform-matrix) and binding guides
+for minimum OS versions and linking requirements.
+
+HawDB's on-disk format carries no compatibility promise until HawDB declares
+one. When the persistent format changes, export with the old engine and import
+with the new engine; see [logical dumps](docs/LOGICAL_DUMP.md).
 
 ## Open a database
 
@@ -180,7 +213,7 @@ Within those clauses:
 - `count`, `sum`, `min`, `max`, `avg`, and `collect` accept a scalar-expression argument, with optional `DISTINCT`.
 - List comprehensions, `size`, `head`, `last`, `tail`, `reverse`, `range`, indexing, slicing, and three-valued `IN` are supported. [`docs/CYPHER_LIST_FUNCTIONS.md`](docs/CYPHER_LIST_FUNCTIONS.md) lists their semantics and the remaining differences from openCypher.
 
-Application relational work is PostgreSQL-dialect SQL through `query_sql` and `query_sql_with_params`. Idempotent ingestion uses `INSERT ... ON CONFLICT (...) DO NOTHING RETURNING ...`. Provisional row counts are available before commit; `commit_with_result` recomputes them at the durable boundary. The SQL/PGQ binder in `hawdb-sql` (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE`) is specified in [`docs/specs/POSTGRES_SQL_PGQ_SPEC.md`](docs/specs/POSTGRES_SQL_PGQ_SPEC.md).
+Application relational work is PostgreSQL-dialect SQL through `query_sql` and `query_sql_with_params`. Idempotent ingestion uses `INSERT ... ON CONFLICT (...) DO NOTHING RETURNING ...`; column-only mutation `RETURNING` and top-level data-modifying CTEs compose bounded writes with a containing query. Provisional row counts are available before commit; `commit_with_result` recomputes them at the durable boundary. The SQL/PGQ binder in `hawdb-sql` (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE`) is specified in [`docs/specs/POSTGRES_SQL_PGQ_SPEC.md`](docs/specs/POSTGRES_SQL_PGQ_SPEC.md).
 
 `Database::sql_session()` runs parameterized SQL with native rows and mutation counts, and `session.transaction(|transaction| ...)` makes several statements atomic. A statement failure aborts the whole callback, even if its error is caught. See [the SQL session contract](docs/SQL_SESSION.md) for examples, result provenance, and the supported PostgreSQL subset.
 
@@ -192,7 +225,20 @@ Typed Rust APIs are reserved for kernel boundaries: transactions, recovery, proj
 
 A database directory has one writer lease, held by one process. Opening the same path twice, or from another process, fails immediately. Threads in the owning process share the handle. Read transactions observe a published snapshot.
 
-The default durability policy syncs the WAL on every commit. `SyncOnCheckpoint` defers that flush, and group commit can batch it. Checkpoints then write an immutable generation, and `manifest.hawdb` is the only pointer to that generation. Recovery replays a committed prefix and drops a torn tail. The file format is HawDB's own: ordered immutable segments, a demand-paged descriptor tree, and copy-on-write pages, described in [`docs/STORAGE.md`](docs/STORAGE.md).
+The default `SyncOnEveryWrite` policy synchronizes the WAL before acknowledging each commit; group commit can share that barrier. The opt-in `SyncOnCheckpoint` policy flushes complete transaction WAL writes to the OS cache before returning, but defers storage synchronization until checkpoint/seal boundaries. Power loss may discard recent acknowledged transactions. Branch creation, deletion and head publication retain their durability barriers in both modes.
+
+Select OS-buffered writes through the embedded library's typed configuration:
+
+```rust
+use hawdb::{DurabilityPolicy, HawDBEmbeddedOpenOptions};
+
+let options = HawDBEmbeddedOpenOptions::new("data.hawdb")
+    .with_durability(DurabilityPolicy::SyncOnCheckpoint);
+```
+
+Direct `Database` users can select the same policy with `Database::open_with_durability` or `Database::open_with_durability_and_config`. Omitting the policy keeps synchronized commits. This does not retain acknowledged WAL writes in a user-space buffer.
+
+Checkpoints write an immutable generation, and `manifest.hawdb` is the only pointer to that generation. Recovery replays complete committed transactions under the selected recovery policy. The file format is HawDB's own: ordered immutable segments, a demand-paged descriptor tree, and copy-on-write pages, described in [`docs/STORAGE.md`](docs/STORAGE.md).
 
 Every read carries an explicit row budget and payload budget. Planning, execution, search builds, and background maintenance take admission permits from a local QoS scheduler. Background work — schema, indexes, projection catch-up, compaction — runs only when the host enables it and the scheduler admits it. Exceeding a budget fails the request.
 

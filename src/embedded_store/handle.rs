@@ -14,6 +14,10 @@ pub struct EmbeddedStoreHandle {
     // last-good publication untouched, so readers fail closed instead of
     // silently serving pre-write state. Mirrors CommitGuard's poison flag.
     pub(super) read_publication_failed: Arc<AtomicBool>,
+    // Held by one schema migration apply at a time, across every clone, so a
+    // concurrent apply is refused at once instead of timing out on the
+    // database lease.
+    pub(super) system_schema_apply: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -563,6 +567,7 @@ impl EmbeddedStoreHandle {
             concurrent,
             published_read,
             read_publication_failed,
+            system_schema_apply: Arc::new(Mutex::new(())),
         })
     }
 
@@ -588,6 +593,16 @@ impl EmbeddedStoreHandle {
         self.inner.lock_metrics()
     }
 
+    /// [`crate::Database::automatic_checkpoint_stall`] through the admitted
+    /// embedded facade: whether the automatic checkpoint owner is repeatedly
+    /// refused memory (#2081). `None` when the store has no automatic owner.
+    pub fn automatic_checkpoint_stall(&self) -> Result<Option<crate::AutomaticCheckpointStall>> {
+        self.read_store()?
+            .graph
+            .database()
+            .automatic_checkpoint_stall()
+    }
+
     pub fn runtime_governor_snapshot(&self) -> Result<RuntimeGovernorSnapshot> {
         Ok(self.read_store()?.runtime_governor_snapshot())
     }
@@ -600,6 +615,21 @@ impl EmbeddedStoreHandle {
             .graph
             .database()
             .storage_residency_report()
+    }
+
+    /// [`crate::Database::live_overlay_report`] through the shared handle.
+    ///
+    /// Never waits behind a writer: while a write holds (or is queued for)
+    /// the store, it returns the retryable
+    /// `HawDBError::BranchBusy { resource: "live overlay report", .. }` at once,
+    /// so a host polling it between pages or from a scheduler is not stalled
+    /// by a long write transaction. Reading takes only the store's shared
+    /// lock for a few counter reads.
+    pub fn live_overlay_report(&self) -> Result<crate::LiveOverlayReport> {
+        match self.inner.try_read()? {
+            Some(store) => store.graph.database().live_overlay_report(),
+            None => Err(HawDBError::branch_busy("live overlay report")),
+        }
     }
 
     /// Returns storage debt through the admitted embedded facade, with the
@@ -641,28 +671,207 @@ impl EmbeddedStoreHandle {
     ///
     /// Import and qualification hosts use this typed boundary instead of
     /// issuing a textual `CHECKPOINT` statement or reaching through the
-    /// facade to the storage engine. The single maintenance admission's
-    /// memory request is extended by the columnar shadow's builder-lifetime
-    /// reservation, and that pre-admitted context travels into the
-    /// checkpoint so the shadow build never issues a nested admission
-    /// against the permit this method already holds.
+    /// facade to the storage engine. It is admitted exactly like
+    /// [`crate::Database::checkpoint`] and the automatic checkpoint owner
+    /// (#2070): a 64 KiB owner charge plus the working-memory floor, so it
+    /// needs [`Self::explicit_checkpoint_capacity_required_bytes`] of
+    /// governor capacity. An enabled columnar shadow build admits its own
+    /// builder reservation (one non-waiting admission) once the checkpoint
+    /// is published, as it does after an automatic checkpoint; a refused
+    /// shadow admission fails only the shadow build, which the next
+    /// checkpoint retries.
     pub fn checkpoint(&self) -> Result<()> {
-        let shadow_admission_bytes = self
-            .read_store()?
-            .graph
-            .database()
-            .columnar_shadow_admission_bytes()?;
-        let _permit = self.admit_typed_maintenance(
-            RuntimeWorkPriority::Foreground,
-            usize::try_from(shadow_admission_bytes).unwrap_or(usize::MAX),
-            1,
-        )?;
+        self.checkpoint_context(&RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::checkpoint`] under the caller's admission policy,
+    /// cancellation and deadline.
+    ///
+    /// The task context's admission priority and wait (see
+    /// [`RuntimeTaskContext::with_admission_wait`]) apply to the maintenance
+    /// admission; no store guard is held while it waits. Cancellation and the
+    /// deadline are honoured until the checkpoint starts; a started
+    /// checkpoint runs to completion.
+    ///
+    /// The call admits exactly once (#2070), before the automatic owner is
+    /// suspended: a long or unbounded wait never keeps background
+    /// checkpoints suspended. Once admitted it suspends the owner and captures the real
+    /// source; if that source grew during the wait, the admitted working
+    /// ceiling is raised without a second admission. Only an allocation
+    /// refused at run time returns `ResourceBudgetExceeded`.
+    ///
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub fn checkpoint_context(&self, task_context: &RuntimeTaskContext) -> Result<()> {
+        task_context.checkpoint()?;
+        // Admit first (#2070): plan on a snapshot and wait for admission with
+        // no store guard and without suspending the automatic owner, so a
+        // long wait never keeps background checkpoints suspended. The
+        // checkpoint then suspends the owner, captures the real source and
+        // raises the admitted ceiling if that source grew meanwhile.
+        let plan_source = {
+            let store = self.read_store()?;
+            let database = store.graph.database();
+            database.ensure_explicit_maintenance_writable()?;
+            database.explicit_checkpoint_plan_source()?
+        };
+        let mut admission = self.admit_explicit_checkpoint(task_context, plan_source)?;
+        task_context.checkpoint()?;
+        // No pre-admitted columnar shadow (#2070): like the automatic owner
+        // and `Database::checkpoint_context`, an enabled shadow build admits
+        // its own builder reservation once the checkpoint is published.
         self.write_store()?
             .graph_mut()
             .database_mut()
-            .checkpoint_with_shadow_admission(crate::store::ColumnarShadowAdmission::pre_admitted(
-                shadow_admission_bytes,
-            ))
+            .checkpoint_with_admission(crate::api::CheckpointAdmission::Admitted(&mut admission))
+    }
+
+    /// Publishes a pending relational schema checkpoint through the admitted
+    /// embedded maintenance path and returns whether a checkpoint ran.
+    ///
+    /// See [`crate::Database::settle_pending_schema_checkpoints`]: without
+    /// it, and without a background maintenance owner that settles it first,
+    /// the first commit writing a row to a table changed by empty-table DDL
+    /// runs this checkpoint synchronously. Hosts call this from their open
+    /// flow to keep that cost off the request path. When nothing is pending
+    /// it returns `Ok(false)` without taking maintenance admission.
+    pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_context(&RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission policy, cancellation and deadline, admitted and ordered
+    /// exactly like [`Self::checkpoint_context`]: the admission wait happens
+    /// before the automatic owner is suspended, so an owner attempt may
+    /// settle the pending checkpoint meanwhile; it is checked again once
+    /// admitted.
+    ///
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub fn settle_pending_schema_checkpoints_context(
+        &self,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<bool> {
+        task_context.checkpoint()?;
+        if !self
+            .read_store()?
+            .graph
+            .database()
+            .relational_row_schema_checkpoint_required()?
+        {
+            return Ok(false);
+        }
+        // Admit first, as `checkpoint_context` does (#2070). An owner attempt
+        // may settle the pending checkpoint while this waits; it is checked
+        // again once admitted, and the checkpoint suspends the owner before
+        // it captures its source (#2063).
+        let plan_source = {
+            let store = self.read_store()?;
+            let database = store.graph.database();
+            database.ensure_explicit_maintenance_writable()?;
+            database.explicit_checkpoint_plan_source()?
+        };
+        let mut admission = self.admit_explicit_checkpoint(task_context, plan_source)?;
+        task_context.checkpoint()?;
+        self.write_store()?
+            .graph_mut()
+            .database_mut()
+            .settle_pending_schema_checkpoints_internal(
+                None,
+                crate::api::CheckpointAdmission::Admitted(&mut admission),
+            )
+    }
+
+    /// The single explicit maintenance admission of a typed checkpoint
+    /// (#2070): Foreground maintenance with a memory controller, admitted
+    /// exactly like `Database::checkpoint_context` and the automatic owner's
+    /// rounds: the fixed 64 KiB owner charge
+    /// (`EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES`) plus the rest of the
+    /// working-memory floor up front, with the planner's estimate as the
+    /// incremental ceiling. Every checkpoint allocation is charged to the
+    /// controller as it is made, so the requirement is
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`]. No store guard
+    /// is held here, and no other permit is taken: the call admits exactly
+    /// once.
+    ///
+    /// Before this was aligned, the owner charge was also the
+    /// blocking-operator working memory (64 MiB by default) plus the
+    /// columnar shadow's builder reservation. Nothing drew on that charge:
+    /// incremental checkpoint allocations draw on the floor and the governor,
+    /// never on the owner charge, and the checkpoint stages are the same
+    /// `Database` code the 64 KiB owner runs.
+    fn admit_explicit_checkpoint(
+        &self,
+        task_context: &RuntimeTaskContext,
+        plan_source: crate::store::GraphStore,
+    ) -> Result<hawdb_storage::background::ExplicitCheckpointAdmission> {
+        let governor = self.read_store()?.graph.runtime_governor().clone();
+        // Exactly one governor admission: the scalar planning scan runs
+        // before it without a permit of its own.
+        // Invariant (#2070): no store guard, runtime guard or suspension is held while queued.
+        crate::api::admit_explicit_checkpoint(
+            &plan_source,
+            &governor,
+            task_context,
+            hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+            // The typed maintenance permit this replaces was blocking.
+            true,
+            false,
+        )
+    }
+
+    /// The runtime governor memory capacity an explicit checkpoint or
+    /// schema settle of this handle needs ([`Self::checkpoint_context`],
+    /// [`Self::settle_pending_schema_checkpoints_context`]); see
+    /// [`crate::Database::explicit_checkpoint_capacity_required_bytes`].
+    /// Equal to [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the
+    /// requirement of an automatic checkpoint round (#2070).
+    pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
+        crate::api::explicit_checkpoint_capacity_required_bytes()
     }
 
     /// Declared property descriptors with their tables, types, states and
@@ -772,6 +981,14 @@ impl EmbeddedStoreHandle {
         self.write_store()?.retry_search_projection_cleanup(options)
     }
 
+    /// Runs a Cypher statement under this handle's runtime admission.
+    ///
+    /// Cypher `CHECKPOINT` runs under the query's own admitted permit with
+    /// no nested admission (#2070), so that permit's memory reservation must
+    /// be at least [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]; a
+    /// smaller one is refused before any checkpoint work starts with a
+    /// non-retryable `HawDBError::ResourceBudgetExceeded`. The typed
+    /// [`Self::checkpoint`] has no such dependency on the query permit.
     pub fn query_with_report(&self, cypher: &str) -> Result<EmbeddedQueryOutput> {
         self.query_with_params_with_report(cypher, &BTreeMap::new())
     }
@@ -825,13 +1042,28 @@ impl EmbeddedStoreHandle {
         document_ids: &[String],
         max_documents: usize,
     ) -> Result<SearchHydrationOutput> {
+        self.search_projection_documents_with_report_context(
+            document_ids,
+            max_documents,
+            &RuntimeTaskContext::default(),
+        )
+    }
+
+    /// Runs [`Self::search_projection_documents_with_report`] under the
+    /// caller's admission policy, cancellation and deadline.
+    pub fn search_projection_documents_with_report_context(
+        &self,
+        document_ids: &[String],
+        max_documents: usize,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<SearchHydrationOutput> {
         if document_ids.len() > max_documents {
             return Err(HawDBError::Execution(format!(
                 "search projection document hydration requested {} rows, limit is {max_documents}",
                 document_ids.len()
             )));
         }
-        self.with_admitted_search(|read| read.hydrate(document_ids))
+        self.with_admitted_search_context(task_context, |read| read.hydrate(document_ids))
     }
 
     /// Lists one ordered page of Search projection document IDs for the
@@ -915,7 +1147,7 @@ impl EmbeddedStoreHandle {
             )
         };
 
-        let permit = try_admit_runtime(&governor, request)?;
+        let permit = admit_runtime(&governor, request, task_context)?;
         let task = permit.bind_task_context(task_context.clone());
         enum Source {
             Resident(crate::search::SearchProjectionIdBatch),
@@ -1022,7 +1254,7 @@ impl EmbeddedStoreHandle {
         statements: &[NowledgeGraphStatement],
     ) -> Result<crate::NowledgeGraphTransactionOutput> {
         task_context.checkpoint()?;
-        let permit = self.admit_transaction(statements)?;
+        let permit = self.admit_transaction(statements, task_context)?;
         let _unwind = concurrent_owner::PublicationUnwindGuard(&self.read_publication_failed);
         let mut transaction = self.concurrent.begin_admitted_transaction(
             crate::ConcurrentTransactionOptions::default(),
@@ -1062,6 +1294,11 @@ impl EmbeddedStoreHandle {
     /// Runs [`Self::with_transaction`] under the caller's deadline and
     /// cancellation.
     ///
+    /// The context's admission priority and wait apply to the transaction's
+    /// runtime admission, as described on
+    /// [`Self::with_bounded_read_snapshot_context`]; a waiting writer holds no
+    /// store guard and no write locks while queued.
+    ///
     /// They are honored up to the commit boundary: before runtime admission,
     /// while waiting for another writer's locks, during each statement, when
     /// the commit is about to run, and while a commit waits for live-overlay
@@ -1076,7 +1313,7 @@ impl EmbeddedStoreHandle {
         operation: impl FnOnce(&mut crate::ConcurrentDatabaseTransaction) -> Result<T>,
     ) -> Result<T> {
         task_context.checkpoint()?;
-        let permit = self.admit_typed_transaction()?;
+        let permit = self.admit_typed_transaction(task_context)?;
         let _unwind = concurrent_owner::PublicationUnwindGuard(&self.read_publication_failed);
         let mut transaction = self.concurrent.begin_admitted_transaction(
             crate::ConcurrentTransactionOptions::default(),
@@ -1118,6 +1355,44 @@ impl EmbeddedStoreHandle {
 
     /// Executes one bounded App read snapshot under the caller's cancellation,
     /// deadline, and resource reservation context.
+    ///
+    /// The context also selects the admission policy: an opportunistic read
+    /// can rank behind other work with
+    /// [`RuntimeTaskContext::with_admission_queue_priority`] and wait in the
+    /// governor's priority queue with
+    /// [`RuntimeTaskContext::with_admission_wait`] instead of being refused
+    /// at once. Prefer the queue rank to
+    /// [`RuntimeTaskContext::with_admission_priority`]: the latter moves a
+    /// read into the Background pool, which automatic checkpoints share (one
+    /// task below eight CPUs), so a long read there delays the checkpoint
+    /// that committing writers may wait for. The context never
+    /// moves a transaction into the Background pool; one whose statements all
+    /// plan as Background work (or that has none) is admitted there as before.
+    ///
+    /// Recommended host tiering: user requests use the default context
+    /// (immediate, Foreground) on a governor with
+    /// `RuntimeGovernor::set_foreground_preempts_queued_background(true)`; a
+    /// replay writer and shadow-comparison reads rank `Background` with a
+    /// wait. Users then never yield to queued ranked work, the writer is
+    /// FIFO with waiting shadow reads, and maintenance keeps
+    /// its own pool. The same policy applies to the handle's other context-taking
+    /// admissions: bounded and graph read snapshots, admitted queries and
+    /// streaming reads, `transaction_context` and `with_transaction_context`,
+    /// typed search (`search_candidates_with_report_context`,
+    /// `retrieve_knowledge_with_report_context`,
+    /// `search_projection_documents_with_report_context`), search projection
+    /// ID pages, `checkpoint_context` and
+    /// `compact_search_projection_segments_with_context`. Other typed
+    /// maintenance and context-free methods keep the default (immediate,
+    /// operation priority). No store guard or publication lock is held while
+    /// queued. An admission wait that ends returns the typed
+    /// `RuntimeAdmissionRefused` with `waited` set; cancellation or the task
+    /// deadline while queued returns `RuntimeTaskStopped`.
+    ///
+    /// Do not wait for a nested admission inside the `operation` callback
+    /// (or a transaction callback): the outer permit stays held, so on a
+    /// one-CPU governor an `Unbounded` nested wait without a task deadline
+    /// never returns. Use a bounded wait, or admit sequentially.
     pub fn with_bounded_read_snapshot_context<T>(
         &self,
         budget: EmbeddedReadSnapshotBudget,
@@ -1191,7 +1466,7 @@ impl EmbeddedStoreHandle {
             );
             return self.finish_canonical_read(operation(&mut snapshot));
         }
-        let permit = self.admit_typed_read(budget.max_payload_bytes)?;
+        let permit = self.admit_typed_read(budget.max_payload_bytes, task_context)?;
         let task_context = permit.bind_task_context(task_context.clone());
         let _permit = permit;
         let (view, identity, resident, projection) = {
@@ -1521,6 +1796,17 @@ impl EmbeddedStoreHandle {
         self.with_admitted_search(|read| read.search_candidates(request))
     }
 
+    /// Runs [`Self::search_candidates_with_report`] under the caller's
+    /// admission policy (priority and wait), cancellation and deadline, so a
+    /// shadow-comparison search can run at Background priority.
+    pub fn search_candidates_with_report_context(
+        &self,
+        request: &SearchCandidateRequest,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<SearchCandidateOutput> {
+        self.with_admitted_search_context(task_context, |read| read.search_candidates(request))
+    }
+
     pub fn validate_sampled_vector_recall(
         &self,
         options: VectorRecallValidationOptions,
@@ -1554,6 +1840,16 @@ impl EmbeddedStoreHandle {
         request: &KnowledgeRetrievalRequest,
     ) -> Result<RetrievalOutput> {
         self.with_admitted_search(|read| read.retrieve(request))
+    }
+
+    /// Runs [`Self::retrieve_knowledge_with_report`] under the caller's
+    /// admission policy, cancellation and deadline.
+    pub fn retrieve_knowledge_with_report_context(
+        &self,
+        request: &KnowledgeRetrievalRequest,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<RetrievalOutput> {
+        self.with_admitted_search_context(task_context, |read| read.retrieve(request))
     }
 
     pub fn search_candidate_readiness(
@@ -1976,7 +2272,10 @@ impl EmbeddedStoreHandle {
             .catch_up_search_projection_scheduled(max_operations_per_batch, max_batches)
     }
 
-    pub(super) fn admit_typed_transaction(&self) -> Result<RuntimePermit> {
+    pub(super) fn admit_typed_transaction(
+        &self,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<RuntimePermit> {
         let (governor, request) = {
             let published = self.lock_published_read()?;
             let published = published.as_ref().ok_or_else(|| {
@@ -2005,12 +2304,13 @@ impl EmbeddedStoreHandle {
                     .with_blocking(true),
             )
         };
-        try_admit_runtime(&governor, request)
+        admit_runtime(&governor, request, task_context)
     }
 
     pub(super) fn admit_typed_read(
         &self,
         max_estimated_payload_bytes: usize,
+        task_context: &RuntimeTaskContext,
     ) -> Result<RuntimePermit> {
         let (governor, request) = {
             let publication = self.lock_published_read()?;
@@ -2026,7 +2326,7 @@ impl EmbeddedStoreHandle {
                 )?,
             )
         };
-        try_admit_runtime(&governor, request)
+        admit_runtime(&governor, request, task_context)
     }
 
     pub(super) fn lock_published_read(
@@ -2097,12 +2397,7 @@ impl EmbeddedStoreHandle {
                 )?,
             )
         };
-        let permit = governor.try_admit(request).map_err(|error| {
-            if error.is_retryable() {
-                governor.record_admission_wait(request, error.code, 0);
-            }
-            HawDBError::from(error)
-        })?;
+        let permit = admit_runtime(&governor, request, task_context)?;
         // Capture after admission so a write completed during admission is visible.
         // Snapshot construction and observation refresh run after unlocking.
         let (view, identity) = {
@@ -2147,26 +2442,64 @@ impl EmbeddedStoreHandle {
         estimated_input_bytes: usize,
         io_slots: usize,
     ) -> Result<RuntimePermit> {
-        let store = self.read_store()?;
-        let config = store.graph.database().config();
-        let working_memory_bytes =
-            u64::try_from(config.execution_memory.blocking_operator_bytes.get())
-                .unwrap_or(u64::MAX);
+        self.admit_typed_maintenance_context(
+            priority,
+            estimated_input_bytes,
+            io_slots,
+            &RuntimeTaskContext::default(),
+        )
+    }
+
+    pub(super) fn admit_typed_maintenance_context(
+        &self,
+        priority: RuntimeWorkPriority,
+        estimated_input_bytes: usize,
+        io_slots: usize,
+        task_context: &RuntimeTaskContext,
+    ) -> Result<RuntimePermit> {
+        // Release the store guard before admission: a queued caller must not
+        // block the writer whose permit it is waiting for.
+        let (governor, working_memory_bytes) = {
+            let store = self.read_store()?;
+            let config = store.graph.database().config();
+            (
+                store.graph.runtime_governor().clone(),
+                u64::try_from(config.execution_memory.blocking_operator_bytes.get())
+                    .unwrap_or(u64::MAX),
+            )
+        };
         let estimated_input_bytes = u64::try_from(estimated_input_bytes).unwrap_or(u64::MAX);
-        store.graph.try_admit_runtime(
+        admit_runtime(
+            &governor,
             RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
                 .with_cpu_slots(1)
                 .with_memory_bytes(working_memory_bytes.saturating_add(estimated_input_bytes))
                 .with_io_slots(io_slots)
                 .with_blocking(true),
+            task_context,
         )
     }
 
     pub(super) fn admit_transaction(
         &self,
         statements: &[NowledgeGraphStatement],
+        task_context: &RuntimeTaskContext,
     ) -> Result<RuntimePermit> {
-        let store = self.read_store()?;
+        let (governor, request) = {
+            let store = self.read_store()?;
+            (
+                store.graph.runtime_governor().clone(),
+                Self::transaction_request(&store, statements)?,
+            )
+        };
+        // The store guard is released: waiting here never blocks a writer.
+        admit_runtime(&governor, request, task_context)
+    }
+
+    fn transaction_request(
+        store: &EmbeddedStore,
+        statements: &[NowledgeGraphStatement],
+    ) -> Result<RuntimeWorkRequest> {
         let db = store.graph.database();
         let config = db.config();
         let mut priority = RuntimeWorkPriority::Background;
@@ -2192,13 +2525,12 @@ impl EmbeddedStoreHandle {
             result_bytes = result_bytes
                 .saturating_add(u64::try_from(statement_result_bytes).unwrap_or(u64::MAX));
         }
-        let request = RuntimeWorkRequest::new(priority, RuntimeWorkKind::Mutation)
+        Ok(RuntimeWorkRequest::new(priority, RuntimeWorkKind::Mutation)
             .with_cpu_slots(1)
             .with_memory_bytes(estimated_memory_bytes)
             .with_io_slots(io_slots)
             .with_result_bytes(result_bytes)
-            .with_blocking(true);
-        store.graph.try_admit_runtime(request)
+            .with_blocking(true))
     }
 
     pub(super) fn read_store(
@@ -2244,6 +2576,75 @@ pub(super) fn try_admit_runtime(
         }
         HawDBError::from(error)
     })
+}
+
+/// Applies the caller's task-context admission policy (#1947).
+///
+/// The context can only lower the request's priority. With the default
+/// [`RuntimeAdmissionWait::Refuse`] policy this is [`try_admit_runtime`];
+/// otherwise the calling thread waits in the governor's priority queue.
+/// Callers must not hold a store guard or the publication lock here.
+pub(super) fn admit_runtime(
+    governor: &RuntimeGovernor,
+    request: RuntimeWorkRequest,
+    task_context: &RuntimeTaskContext,
+) -> Result<RuntimePermit> {
+    let request = prioritized_request(request, task_context);
+    let wait_until = match task_context.admission_wait() {
+        RuntimeAdmissionWait::Refuse => {
+            let permit = try_admit_runtime_ranked(governor, request, task_context)?;
+            task_context.record_admission(std::time::Duration::ZERO);
+            return Ok(permit);
+        }
+        RuntimeAdmissionWait::Until(deadline) => Some(deadline),
+        RuntimeAdmissionWait::Unbounded => None,
+    };
+    // The shared mapping: a refused wait is `RuntimeAdmissionRefused` with
+    // its queued time, a stopped one `RuntimeTaskStopped`.
+    governor
+        .admit_waiting(request, task_context, wait_until)
+        .map_err(HawDBError::from)
+}
+
+/// Applies the context's resource-pool priority. A mutation stays in its own
+/// pool: its commit can wait for Background maintenance (the automatic
+/// checkpoint), which must never wait for the slot the writer holds. Its
+/// queue rank is still lowered (see [`queue_rank`]).
+pub(super) fn prioritized_request(
+    mut request: RuntimeWorkRequest,
+    task_context: &RuntimeTaskContext,
+) -> RuntimeWorkRequest {
+    if request.kind != RuntimeWorkKind::Mutation {
+        request.priority = request
+            .priority
+            .lowered_by(task_context.admission_priority());
+    }
+    request
+}
+
+/// The queue rank of an admission: the pool priority lowered by both the
+/// context's queue priority and its pool priority.
+pub(super) fn queue_rank(
+    request: RuntimeWorkRequest,
+    task_context: &RuntimeTaskContext,
+) -> RuntimeWorkPriority {
+    hawdb_qos::RuntimeGovernor::effective_queue_rank(request.priority, task_context)
+}
+
+/// [`try_admit_runtime`] at the context's queue rank.
+pub(super) fn try_admit_runtime_ranked(
+    governor: &RuntimeGovernor,
+    request: RuntimeWorkRequest,
+    task_context: &RuntimeTaskContext,
+) -> Result<RuntimePermit> {
+    governor
+        .try_admit_ranked(request, queue_rank(request, task_context))
+        .map_err(|error| {
+            if error.is_retryable() {
+                governor.record_admission_wait(request, error.code, 0);
+            }
+            HawDBError::from(error)
+        })
 }
 
 pub(super) fn typed_read_request(

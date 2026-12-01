@@ -292,6 +292,11 @@ impl WalRecordCursor {
         if filled == 0 {
             return Ok(WalOpenOutcome::MissingHeader);
         }
+        // A newer WAL format is not damage: refuse it before the torn or
+        // corrupt header outcomes, which recovery and the doctor may repair.
+        if let Some(refusal) = frame::binary_wal_header_format_refusal(&header[..filled]) {
+            return Err(refusal);
+        }
         if filled < header.len() {
             return Ok(WalOpenOutcome::HeaderTorn {
                 reason: "binary WAL file header is truncated".to_string(),
@@ -563,6 +568,16 @@ pub enum WalOp {
 }
 
 impl WalOp {
+    /// Whether adjacency must be rebuilt after committing this operation.
+    /// Relationship properties count because adjacency entries may inline them.
+    pub fn changes_adjacency(&self) -> bool {
+        match self {
+            Self::Batch(operations) => operations.iter().any(Self::changes_adjacency),
+            Self::SetNodeProperty { .. } => false,
+            _ => self.changes_graph(),
+        }
+    }
+
     /// Whether committing this operation changes graph data or graph schema.
     ///
     /// Node and relationship writes, graph DDL (labels, relationship types,

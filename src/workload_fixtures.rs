@@ -716,8 +716,18 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::SearchProjectionRebuildRefused { .. }
         | crate::HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
         | crate::HawDBError::SearchProjectionOwnershipMismatch { .. }
-        | crate::HawDBError::SearchProjectionEpochAdvanceRefused { .. } => "execution",
+        | crate::HawDBError::SearchProjectionEpochAdvanceRefused { .. }
+        | crate::HawDBError::SearchProjectionPrefixBehindSource { .. }
+        | crate::HawDBError::SearchProjectionBatchBudgetExceeded { .. }
+        | crate::HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
+        | crate::HawDBError::SchemaMigrationRequired { .. }
+        | crate::HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         crate::HawDBError::Storage(_)
+        | crate::HawDBError::StoragePermissionDenied { .. }
+        | crate::HawDBError::LiveOverlayLimitExceeded { .. }
+        | crate::HawDBError::CheckpointCaptureLimitExceeded { .. }
+        | crate::HawDBError::OutOfCoreDeltaLimitExceeded { .. }
+        | crate::HawDBError::WalLimitExceeded { .. }
         | crate::HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..
@@ -736,6 +746,8 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::BranchBusy { .. }
         | crate::HawDBError::BranchReclamationBlocked { .. } => "storage",
         crate::HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+        // A variant added later is classified as storage until it is listed.
+        _ => "storage",
     }
     .to_string()
 }

@@ -226,6 +226,7 @@ pub(crate) fn result_rows_exceeded(
             "mutation would exceed max_mutation_result_rows {}",
             limits.max_result_rows
         ),
+        retryable: false,
     }
     .into()
 }
@@ -251,6 +252,7 @@ pub(crate) fn result_payload_exceeded(
             "mutation result payload would exceed max_mutation_result_payload_bytes {}",
             limits.max_result_payload_bytes
         ),
+        retryable: false,
     }
     .into()
 }

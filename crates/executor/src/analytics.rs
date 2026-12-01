@@ -408,6 +408,7 @@ fn check_algorithm_row_payload(bytes: usize, budget: usize) -> Result<()> {
             message: format!(
                 "graph algorithm result row uses {bytes} bytes, exceeding the per-row batch_payload_bytes ceiling {budget}; releasing buffered rows cannot make this row fit"
             ),
+            retryable: false,
         }.into());
     }
     Ok(())
@@ -435,7 +436,7 @@ fn append_node_identity(
     };
     let mut node = context
         .store
-        .projected_node_owned_admitted(node_id, &properties, &mut |bytes| {
+        .projected_node_owned_admitted(node_id, None, &properties, &mut |bytes| {
             runtime_checkpoint(context.task_context)?;
             hydration.grow(bytes)?;
             Ok(())

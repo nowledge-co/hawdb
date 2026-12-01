@@ -60,16 +60,19 @@ use crate::{
         NowledgeGraphRouteWorkloadFixtureReport, NOWLEDGE_GRAPH_ROUTE_WORKLOAD_FIXTURE_PROTOCOL,
     },
 };
-use hawdb_core::RuntimeTaskContext;
+use hawdb_core::{RuntimeAdmissionWait, RuntimeTaskContext};
 mod concurrent_owner;
 mod incremental_search;
 mod read_execution;
 mod resident_read;
+mod search_catch_up_probe;
 mod search_epoch_advance;
+pub use search_catch_up_probe::SearchProjectionChangeBatchProbe;
 mod search_markers;
 pub use search_markers::MAX_SEARCH_PROJECTION_MARKER_REASON_BYTES;
 mod search_projection_rebuild;
 mod search_read;
+mod system_schema;
 use resident_read::ResidentProjectionRef;
 mod handle;
 mod registered_search;
@@ -200,10 +203,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 #[cfg(test)]
+mod admission_sizing_tests;
+#[cfg(test)]
+mod admission_wait_tests;
+#[cfg(test)]
 #[path = "embedded_store_app_read_snapshot_tests.rs"]
 mod app_read_snapshot_tests;
 #[cfg(test)]
 mod candidate_facade_tests;
+#[cfg(test)]
+mod checkpoint_stall_measure;
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+mod checkpoint_stall_tests;
 #[cfg(test)]
 mod exact_candidate_tests;
 #[cfg(test)]
@@ -301,7 +312,7 @@ pub struct EmbeddedStoreOpenOptions {
     pub adaptive_vector_backend_policy: AdaptiveVectorBackendPolicy,
     pub retrieval_projection_advisor: RetrievalProjectionAdvisor,
     pub search_range_read_config: Option<SearchRangeReadConfig>,
-    pub system_schema_registries: Vec<crate::SystemSchemaRegistry>,
+    pub system_schema_registries: Vec<crate::SchemaMigrationRegistry>,
     /// Relational tables the host declares never feed its search projection.
     /// See [`Self::with_non_projection_relational_tables`].
     pub non_projection_relational_tables: Vec<String>,
@@ -519,6 +530,27 @@ impl EmbeddedStoreOpenOptions {
         self
     }
 
+    /// A writable open refuses before opening anything when it could not
+    /// write the graph root or the maintained search projection directory
+    /// (#2054). Without this the open succeeded and the first search write
+    /// failed mid-run. Read-only and qualified out-of-core opens write
+    /// nothing there and are not checked.
+    fn ensure_writable_directories(&self) -> Result<()> {
+        if matches!(self.mode, GraphMode::ShadowReadOnly) {
+            return Ok(());
+        }
+        hawdb_storage::file_io::ensure_directory_writable(&self.graph_path)?;
+        if let Some(path) = &self.search_projection_path
+            && !matches!(
+                self.search_projection_open_mode,
+                SearchProjectionOpenMode::QualifiedOutOfCore(_)
+            )
+        {
+            hawdb_storage::file_io::ensure_directory_writable(path)?;
+        }
+        Ok(())
+    }
+
     /// Whether an open with these options may record the externally owned
     /// set. Read-only and qualified out-of-core opens only compare (#1845).
     fn may_record_externally_owned_search_kinds(&self) -> bool {
@@ -531,7 +563,16 @@ impl EmbeddedStoreOpenOptions {
 
     /// Registers application-owned system schemas that must be current before
     /// the embedded store is returned to its host.
-    pub fn with_system_schema_registry(mut self, registry: crate::SystemSchemaRegistry) -> Self {
+    /// Former name of [`Self::with_schema_migration_registry`]; a plain
+    /// alias kept for existing embedders.
+    pub fn with_system_schema_registry(self, registry: crate::SchemaMigrationRegistry) -> Self {
+        self.with_schema_migration_registry(registry)
+    }
+
+    pub fn with_schema_migration_registry(
+        mut self,
+        registry: crate::SchemaMigrationRegistry,
+    ) -> Self {
         self.system_schema_registries.push(registry);
         self
     }
@@ -704,7 +745,7 @@ pub struct EmbeddedStoreOpenReport {
     pub graph_opened: bool,
     pub search_projection_opened: bool,
     pub search_production_qualification_bound: bool,
-    pub system_schema_upgrades: Vec<crate::SystemSchemaUpgradeReport>,
+    pub system_schema_upgrades: Vec<crate::SchemaMigrationReport>,
 }
 
 impl EmbeddedStoreOpenReport {
@@ -978,7 +1019,7 @@ impl EmbeddedGraph {
         mode: GraphMode,
         runtime_governor: RuntimeGovernor,
     ) -> Self {
-        db.set_runtime_governor(runtime_governor.clone());
+        db.adopt_runtime_governor(runtime_governor.clone());
         Self {
             db,
             mode,
@@ -1213,10 +1254,16 @@ impl EmbeddedGraph {
         let request = admission
             .runtime_work_request_for_snapshot(result_budget, self.runtime_governor.snapshot())
             .with_retained_memory_bytes(prepared.planning_memory_bytes());
-        read_execution::admit_reusable_prepared(prepared, &self.runtime_governor, request, || {
-            self.db
-                .prepare_runtime_query(cypher.to_string(), parameters)
-        })
+        read_execution::admit_reusable_prepared(
+            prepared,
+            &self.runtime_governor,
+            request,
+            &RuntimeTaskContext::default(),
+            || {
+                self.db
+                    .prepare_runtime_query(cypher.to_string(), parameters)
+            },
+        )
     }
 
     fn prepare_admitted_query(
@@ -1258,10 +1305,16 @@ impl EmbeddedGraph {
                 self.runtime_governor.snapshot(),
             )
             .with_retained_memory_bytes(prepared.planning_memory_bytes());
-        read_execution::admit_reusable_prepared(prepared, &self.runtime_governor, request, || {
-            self.db
-                .prepare_runtime_query(cypher.to_string(), parameters)
-        })
+        read_execution::admit_reusable_prepared(
+            prepared,
+            &self.runtime_governor,
+            request,
+            &RuntimeTaskContext::default(),
+            || {
+                self.db
+                    .prepare_runtime_query(cypher.to_string(), parameters)
+            },
+        )
     }
 
     fn try_admit_runtime(&self, request: hawdb_qos::RuntimeWorkRequest) -> Result<RuntimePermit> {
@@ -1960,9 +2013,7 @@ impl SearchProjectionExternalReadOperator<'_> {
             return Ok(output);
         }
         if self.projection.is_some() {
-            return Err(HawDBError::Storage(
-                "nowledge mem search projection ownership is ambiguous".to_string(),
-            ));
+            return Err(ambiguous_search_projection_error());
         }
         Err(missing_search_projection_error())
     }
@@ -2004,11 +2055,7 @@ impl crate::executor::ExternalReadOperator for SearchProjectionExternalReadOpera
             (None, Some(projection)) => projection
                 .search_candidates_with_report_context(&search_request, vector_execution_options)?,
             (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => {
-                return Err(HawDBError::Storage(
-                    "nowledge mem search projection ownership is ambiguous".to_string(),
-                ));
-            }
+            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
         };
         // This executor implements a bounded vector seed, not source exhaustion.
         let output = output.into_bounded();
@@ -2444,6 +2491,7 @@ impl EmbeddedStore {
         runtime_governor: RuntimeGovernor,
     ) -> Result<(Self, EmbeddedStoreOpenReport)> {
         options.validate()?;
+        options.ensure_writable_directories()?;
         let mut report = options.sanitized_report();
         let graph_config = options.effective_database_config();
         let namespace_anchor = graph_config.namespace_durability_anchor.clone();
@@ -2455,12 +2503,12 @@ impl EmbeddedStore {
         // Project metadata can open without recovering main's data runtime.
         // Readiness requires data admission before any host schema mutation.
         graph.database().commit_epoch()?;
-        for registry in &options.system_schema_registries {
-            report.system_schema_upgrades.push(
-                graph
-                    .database_mut()
-                    .apply_system_schema_registry(registry)?,
-            );
+        // One commit for every registered owner: each schema commit forces a
+        // canonical row checkpoint, so per-owner commits would pay N (#1942).
+        if !options.system_schema_registries.is_empty() {
+            report.system_schema_upgrades = graph
+                .database_mut()
+                .apply_schema_migration_registries(&options.system_schema_registries)?;
         }
         report.graph_opened = true;
         let default_search_range_read_config = SearchRangeReadConfig {
@@ -2515,10 +2563,16 @@ impl EmbeddedStore {
             SearchProjectionOpenMode::QualifiedOutOfCore(qualified) => {
                 let graph_commit_epoch = graph.database().commit_epoch()?;
                 if graph_commit_epoch != qualified.expected_identity.canonical_graph_commit_epoch {
-                    return Err(HawDBError::Storage(format!(
-                        "qualified out-of-core search expected canonical graph commit epoch {}, opened graph is at {graph_commit_epoch}",
-                        qualified.expected_identity.canonical_graph_commit_epoch
-                    )));
+                    // The graph moved after qualification: a stale
+                    // qualification, not damage, so never Storage (#1932).
+                    return Err(
+                        HawDBError::SearchProductionQualificationGraphEpochMismatch {
+                            expected_canonical_graph_commit_epoch: qualified
+                                .expected_identity
+                                .canonical_graph_commit_epoch,
+                            opened_graph_commit_epoch: graph_commit_epoch,
+                        },
+                    );
                 }
                 let projection = OutOfCoreSearchProjection::open_production_with_config(
                     path,
@@ -2920,11 +2974,10 @@ impl EmbeddedStore {
         require_restart_recoverable: bool,
         max_operations: Option<usize>,
     ) -> Result<SearchProjectionChangefeedReadiness> {
-        if self.incremental_search_enabled() {
-            let freshness = self.search_projection_freshness().ok_or_else(|| {
-                HawDBError::Storage("incremental search reader is detached".into())
-            })?;
-            return Ok(self
+        // Shares the probe's non-storage refusal for a missing, detached or
+        // ambiguous projection (#1924).
+        match self.maintained_search_projection()? {
+            search_catch_up_probe::MaintainedSearchProjection::Incremental(freshness) => Ok(self
                 .graph
                 .database()
                 .search_projection_changefeed_status()?
@@ -2933,16 +2986,16 @@ impl EmbeddedStore {
                     freshness.durable_source_graph_commit_epoch,
                     require_restart_recoverable,
                     max_operations,
-                ));
+                )),
+            search_catch_up_probe::MaintainedSearchProjection::Resident(index) => self
+                .graph
+                .database()
+                .search_projection_changefeed_readiness(
+                    index,
+                    require_restart_recoverable,
+                    max_operations,
+                ),
         }
-        let search_projection = self.require_search_projection()?;
-        self.graph
-            .database()
-            .search_projection_changefeed_readiness(
-                search_projection.index(),
-                require_restart_recoverable,
-                max_operations,
-            )
     }
 
     pub fn search_projection_graph_delta_background_work_plan(
@@ -3698,12 +3751,21 @@ impl EmbeddedStore {
     }
 }
 
+/// A store without an attached search projection, including one whose
+/// incremental reader was detached after a failed re-attach, is a state or
+/// configuration condition: nothing was read, written or damaged. Report it
+/// as a non-poisoning `Semantic` refusal, like an unconfigured incremental
+/// maintenance request, never as `Storage`, which hosts treat as damage
+/// (#1927). Genuine integrity failures on these paths keep their own errors.
 fn missing_search_projection_error() -> HawDBError {
-    HawDBError::Storage("nowledge mem search projection is not configured".to_string())
+    HawDBError::Semantic("nowledge mem search projection is not configured".to_string())
 }
 
+/// Both a resident and an out-of-core projection attached is an ownership
+/// state no constructor produces; it is refused as `Semantic` for the same
+/// reason as [`missing_search_projection_error`] (#1927).
 fn ambiguous_search_projection_error() -> HawDBError {
-    HawDBError::Storage("nowledge mem search projection ownership is ambiguous".to_string())
+    HawDBError::Semantic("nowledge mem search projection ownership is ambiguous".to_string())
 }
 
 fn require_search_projection_mut(

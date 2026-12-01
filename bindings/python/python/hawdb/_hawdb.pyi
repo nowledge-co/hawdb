@@ -15,9 +15,52 @@
 import os
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+# Optional packages, imported at run time only by the QueryResult methods
+# that return their types.
+import pandas
+import polars
+import pyarrow
+
 from hawdb import exceptions as exceptions
 
 __version__: str
+
+class QueryCounters:
+    """How many write operations one Cypher statement executed.
+
+    Counts write operations executed, not data changed: ``SET n.p = v`` counts
+    1 in ``properties_set`` even when ``n.p`` already equals ``v``. A read-only
+    statement or one whose pattern matched nothing reports all zeros, but
+    ``properties_set == 0`` does not imply that nothing matched. SQL
+    statements and ``Transaction.commit()`` report all zeros.
+    ``labels_removed``, ``indexes_removed`` and ``constraints_removed`` stay 0
+    until the Cypher dialect parses ``REMOVE`` and ``DROP``.
+    """
+
+    @property
+    def nodes_created(self) -> int: ...
+    @property
+    def nodes_deleted(self) -> int: ...
+    @property
+    def relationships_created(self) -> int: ...
+    @property
+    def relationships_deleted(self) -> int: ...
+    @property
+    def properties_set(self) -> int: ...
+    @property
+    def labels_added(self) -> int: ...
+    @property
+    def labels_removed(self) -> int: ...
+    @property
+    def indexes_added(self) -> int: ...
+    @property
+    def indexes_removed(self) -> int: ...
+    @property
+    def constraints_added(self) -> int: ...
+    @property
+    def constraints_removed(self) -> int: ...
+    def contains_updates(self) -> bool:
+        """Whether the statement executed any write counted here."""
 
 class QueryResult:
     """Rows of one statement result, converted to Python as they are fetched.
@@ -32,11 +75,32 @@ class QueryResult:
     @property
     def affected_rows(self) -> Optional[int]:
         """Rows changed by a SQL INSERT, UPDATE or DELETE; None otherwise."""
+    @property
+    def counters(self) -> QueryCounters:
+        """Write operations the Cypher statement executed; all zero for reads."""
     def fetchone(self) -> Optional[Dict[str, Any]]: ...
     def fetchmany(self, size: int = 1) -> List[Dict[str, Any]]: ...
     def fetchall(self) -> List[Dict[str, Any]]: ...
     def fetchmany_tuples(self, size: int = 1) -> List[Tuple[Any, ...]]:
         """Up to ``size`` rows from the shared cursor, as tuples in column order."""
+    def to_arrow(self) -> pyarrow.Table:
+        """Every row as a ``pyarrow.Table``, without moving the cursor.
+
+        Needs ``hawdb[arrow]``. Column types come from the values; a column
+        that mixes kinds of values raises ``TypeError``.
+        """
+    def to_pandas(self) -> pandas.DataFrame:
+        """``to_arrow().to_pandas()`` with exact integers; needs ``hawdb[pandas]``.
+
+        Integer columns use pandas' nullable ``Int64`` dtype, and integers in
+        nested values stay Python integers.
+        """
+    def to_polars(self) -> polars.DataFrame:
+        """``polars.from_arrow(to_arrow())``; needs ``hawdb[polars]``.
+
+        A column that needs ``decimal256``, which Polars cannot import,
+        raises ``TypeError``.
+        """
     def _first_non_null(self, column: int) -> Any: ...
     def _repr_html_(self) -> str: ...
     def _display_rows(
@@ -82,6 +146,10 @@ class Database:
     ) -> "RetainedNodeCursor": ...
     def transaction(self) -> "Transaction": ...
     def read_transaction(self) -> "ReadTransaction": ...
+    def checkpoint(self) -> None:
+        """Blocks until a checkpoint of the committed state is durable."""
+    def settle_pending_schema_checkpoints(self) -> bool:
+        """Publishes a pending schema checkpoint now; False when none is pending."""
     def close(self) -> None: ...
     def __enter__(self) -> "Database": ...
     def __exit__(self, *args: object) -> bool: ...

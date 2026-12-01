@@ -1079,3 +1079,68 @@ fn controlled_snapshot_live_projection_denies_before_copy_and_releases_scratch()
     drop(reader);
     fixture.remove();
 }
+
+/// Live admission charges the pinned recovery delta with the live overlay:
+/// the next checkpoint captures both, so a commit is admitted only while
+/// they fit one envelope together (#2065). Before, the overlay alone was
+/// charged and the delta plus a full overlay could exceed every capture.
+#[test]
+fn live_admission_charges_the_recovery_delta_with_the_overlay() {
+    const DELTA_BYTES: usize = 1_000;
+    let fixture = SnapshotFixture::new("live-admission-recovery-delta");
+    // Epoch 15: three recorded delta versions under four live entries.
+    let view = (*fixture.view).clone();
+    assert_eq!(
+        (view.recovery_delta_entries(), view.live_entry_count()),
+        (3, 4)
+    );
+    let commit = || Some(capture(vec![change(7, Some("seven-live"))]));
+    let limits = |max_entries: usize, max_bytes: usize| RelationalRowChangeCaptureLimits {
+        max_entries: NonZeroUsize::new(max_entries).unwrap(),
+        max_bytes: NonZeroUsize::new(max_bytes).unwrap(),
+    };
+    let generous = limits(32, 64 * 1024);
+    let next = view.advance(16, commit(), generous).unwrap();
+    let live_bytes = next.live_resident_bytes();
+    let commit_bytes = live_bytes - view.live_resident_bytes();
+    let charged = view.clone().with_recovery_delta_resident_bytes(DELTA_BYTES);
+    // The delta's bytes count: one byte short of the overlay, the commit and
+    // the delta together refuses with a shortfall a drain can clear.
+    let error = charged
+        .advance(16, commit(), limits(32, live_bytes + DELTA_BYTES - 1))
+        .unwrap_err();
+    let crate::relational::RelationalRowPageLiveError::Headroom(shortfall) = error else {
+        panic!("expected a headroom shortfall: {error:?}");
+    };
+    assert_eq!(
+        (shortfall.retained_entries, shortfall.retained_bytes),
+        (4 + 3, view.live_resident_bytes() + DELTA_BYTES)
+    );
+    assert_eq!(
+        (shortfall.commit_entries, shortfall.commit_bytes),
+        (1, commit_bytes)
+    );
+    charged
+        .advance(16, commit(), limits(32, live_bytes + DELTA_BYTES))
+        .unwrap();
+    // So do its recorded versions.
+    assert!(matches!(
+        charged.advance(16, commit(), limits(4 + 3, 64 * 1024)),
+        Err(crate::relational::RelationalRowPageLiveError::Headroom(_))
+    ));
+    charged
+        .advance(16, commit(), limits(4 + 3 + 1, 64 * 1024))
+        .unwrap();
+    // A commit without row changes adds no debt, even beside a delta that
+    // alone exceeds the envelope.
+    let over = view.clone().with_recovery_delta_resident_bytes(1 << 40);
+    over.advance(16, None, generous).unwrap();
+    over.advance(16, Some(capture(Vec::new())), generous)
+        .unwrap();
+    assert!(over.advance(16, commit(), generous).is_err());
+    // Without a recovery delta, only the overlay is charged.
+    let base = RelationalRowPageReadView::from_base(view.pinned_base());
+    base.advance(11, commit(), limits(1, commit_bytes + 64))
+        .unwrap();
+    fixture.remove();
+}

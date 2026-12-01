@@ -53,6 +53,8 @@ mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
 mod background_maintenance;
 mod canonical_snapshot;
+#[cfg(feature = "background-maintenance")]
+mod checkpoint_beside_queued_waiters;
 mod community_assignments;
 mod community_cleanup;
 mod community_lifecycle;
@@ -62,6 +64,7 @@ mod comparison_chains;
 mod compressed_histogram;
 mod concurrent_transactions;
 mod cost_based_start;
+mod covering_indexes;
 mod crystal_reads;
 mod crystal_source;
 mod cypher_order_by_nulls;
@@ -78,6 +81,7 @@ mod entity_writes;
 mod expression_functions;
 mod external_content_artifacts;
 mod graph_analytics;
+mod graph_bundle_integrity;
 mod graph_change_epoch;
 mod graph_hash_join;
 mod graph_match_reads;
@@ -85,6 +89,9 @@ mod graph_meta;
 mod graph_rag_schema_guidance;
 mod hidden_row_id;
 mod identity_group_keys;
+#[cfg(feature = "test-support")]
+pub(super) mod immutable_retirement_reads;
+mod index_twin_differential;
 mod induced_edge_reads;
 mod join_sampling;
 mod joint_ndv_statistics;
@@ -134,7 +141,9 @@ mod kuzu_string_cast;
 mod label_lifecycle;
 mod list_functions;
 mod list_literals;
+mod live_overlay_report;
 mod load_csv;
+mod logical_record_bytes;
 mod materialized_views;
 mod meeting_join;
 mod mem_query_contract;
@@ -143,19 +152,23 @@ mod merge_nodes;
 mod merge_relationships;
 mod multi_with_normalization;
 mod mutation_guards;
+mod mutation_index_seek;
 mod mutation_persistence;
 mod mutation_returns;
 mod neighbor_reads;
 mod node_column_lookup_conjuncts;
 mod nowledge_graph_adapter;
 mod object_reclamation;
+mod ooc_index_projection;
 mod optional_match;
 mod order_by_expressions;
 mod ordered_composite;
 mod ordered_range;
+mod out_of_core_delta_and_wal_limit_errors;
 mod out_of_core_labeled_expand;
 mod out_of_core_relationship_set;
 mod pagerank;
+mod partial_indexes;
 mod pattern_expressions;
 mod pattern_identity_imports;
 mod point_read_reuse;
@@ -165,16 +178,22 @@ mod projected_graph_execution;
 mod projection_generations;
 mod property_defaults;
 mod published_object_verification;
+mod qos_admission_refusals;
+mod query_counters;
 mod query_execution;
 mod query_observability;
+mod race;
+mod read_only_zero_writes;
 mod read_transactions;
 mod relational_access_cost;
+mod relational_checkpoint_format;
 mod relational_checkpoint_layout_refusal;
 mod relational_cross_join;
 mod relational_explain_output;
 mod relational_from_scopes;
 mod relational_having;
 mod relational_intermediate_row_limit;
+mod relational_live_overlay_limit_error;
 mod relational_octet_length;
 mod relational_ordering;
 mod relational_overlay_scans;
@@ -199,6 +218,7 @@ mod scalar_math_reduce_endpoints;
 mod schema_indexes;
 mod schema_migrations;
 mod search_indexes;
+mod search_projection_catch_up_refusals;
 mod search_projection_delta_facade;
 mod search_projection_graph_delta;
 mod search_projection_rebuild_facade;
@@ -221,9 +241,11 @@ mod source_revisions;
 mod sql_current_timestamp;
 mod sql_timestamp;
 mod statistics;
+mod statistics_refresh_policy;
 mod storage_recovery;
 mod synthesized_source_reads;
 mod system_introspection;
+mod system_schema_cypher;
 mod system_schema_registry;
 mod system_variables;
 mod temporal;
@@ -2806,6 +2828,23 @@ fn idempotent_raw_insert_and_dirty_mark_commit_atomically_on_both_paths() {
     );
 }
 
+/// A refused local QoS background admission is a typed, non-poisoning
+/// `RuntimeAdmissionRefused(background_task_saturated)` (#1926), never a
+/// storage error. `requested`/`available` are estimated operations.
+#[track_caller]
+fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
+    assert_eq!(
+        error,
+        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal::new(
+            "background_task_saturated",
+            requested,
+            available,
+            retryable
+        )),
+        "{error}"
+    );
+}
+
 fn unique_test_dir(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2887,6 +2926,33 @@ fn active_generation_path(
         "{prefix}.{}.hawdb",
         generation.expect("active generation must exist")
     ))
+}
+
+/// Corrupts exactly one byte in a disposable fixture without changing its
+/// inode, length or (by default) modification time. This preserves the
+/// mounted identity stamp so the requested segment's digest checks the bytes.
+fn flip_test_file_byte(
+    path: &std::path::Path,
+    offset: u64,
+    modified: Option<std::time::SystemTime>,
+) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let modified = modified.unwrap_or_else(|| file.metadata().unwrap().modified().unwrap());
+    let mut byte = [0_u8];
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0xff;
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&byte).unwrap();
+    file.sync_all().unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
 }
 
 fn read_test_durable_text(path: &std::path::Path) -> std::io::Result<String> {

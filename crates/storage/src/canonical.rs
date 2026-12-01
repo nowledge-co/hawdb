@@ -57,6 +57,11 @@ mod decimal_value_tests;
 pub(crate) use checkpoint_scan::{
     CheckpointCanonicalCursor, CheckpointCanonicalIterator, CheckpointCanonicalRecord,
 };
+mod checkpoint_floor;
+#[doc(hidden)]
+pub use checkpoint_floor::{
+    CanonicalCheckpointWriterFloor, MIN_CANONICAL_RELATIONSHIP_RECORD_BYTES,
+};
 mod node_label_cursor;
 pub(crate) mod point_directory;
 mod point_read_scope;
@@ -169,7 +174,7 @@ fn read_temporal_value(
         .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string()))
 }
 const BLOOM_MIN_WORDS: usize = 4;
-const BLOOM_MAX_WORDS: usize = 16 * 1024;
+pub(crate) const BLOOM_MAX_WORDS: usize = 16 * 1024;
 const BLOOM_BITS_PER_ITEM: usize = 10;
 const BLOOM_HASHES: u8 = 7;
 const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKCNSDS1";
@@ -926,14 +931,19 @@ pub struct CanonicalSegmentConfig {
     pub max_record_bytes: NonZeroU64,
 }
 
+impl CanonicalSegmentConfig {
+    /// The default configuration, usable in constant expressions.
+    pub const DEFAULT: Self = Self {
+        target_segment_bytes: NonZeroU64::new(4 * 1024 * 1024)
+            .expect("default canonical segment size is non-zero"),
+        max_record_bytes: NonZeroU64::new(16 * 1024 * 1024)
+            .expect("default canonical record size is non-zero"),
+    };
+}
+
 impl Default for CanonicalSegmentConfig {
     fn default() -> Self {
-        Self {
-            target_segment_bytes: NonZeroU64::new(4 * 1024 * 1024)
-                .expect("default canonical segment size is non-zero"),
-            max_record_bytes: NonZeroU64::new(16 * 1024 * 1024)
-                .expect("default canonical record size is non-zero"),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -3695,6 +3705,18 @@ impl CanonicalNodeInput<'_> {
 
     pub fn has_label(&self, label: LabelId) -> Result<bool, CanonicalSegmentError> {
         node_payload_has_any_label(self.payload, std::slice::from_ref(&label))
+    }
+
+    pub(crate) fn matches_any_label(
+        &self,
+        labels: &[LabelId],
+    ) -> Result<bool, CanonicalSegmentError> {
+        for &label in labels {
+            if self.has_label(label)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn decode_selected<P>(

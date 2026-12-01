@@ -54,7 +54,8 @@ use hawdb_sql::{
 use hawdb_storage::relational::RelationalHydrationBudget;
 use hawdb_storage::relational::{
     relational_unique_index_name, RelationalIndexRangeScan, RelationalIndexScanDirection,
-    RelationalKey, RelationalScalarType, RelationalState, RelationalTableSchema, RelationalValue,
+    RelationalKey, RelationalRow, RelationalScalarType, RelationalState, RelationalTableSchema,
+    RelationalValue,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +91,9 @@ use access::{
 
 mod aggregate;
 use aggregate::execute_aggregate_select;
+
+mod compound;
+pub(crate) use compound::recursive_cte_parts;
 
 use crate::aggregate as having;
 use crate::aggregate::{
@@ -295,6 +299,24 @@ impl<'a, R: RelationalQueryStoreReader> RelationalQueryReadModes<'a, R> {
         self
     }
 
+    fn with_memory_overlay<'b>(
+        &'b self,
+        tables: &'b BTreeSet<String>,
+    ) -> RelationalQueryReadModes<'b, R>
+    where
+        'a: 'b,
+    {
+        RelationalQueryReadModes {
+            index: self.index,
+            row: RelationalRowReadMode::MemoryOverlay {
+                base: &self.row,
+                tables,
+            },
+            cost_contexts: self.cost_contexts,
+            index_runtime: self.index_runtime,
+        }
+    }
+
     fn cost_context(self, binding: BindingId) -> RelationalAccessCostContext {
         self.cost_contexts
             .map_or_else(RelationalAccessCostContext::default, |contexts| {
@@ -385,10 +407,9 @@ impl RelationalRowStoreReader for crate::RelationalMaterializedReader {
 
 /// Evaluates a FROM-less `SELECT` (e.g. `SELECT version();`) directly against
 /// a synthetic zero-binding row, bypassing catalog resolution, access-path
-/// selection, and join planning entirely — there is no table to resolve a
-/// path against. Reuses `expression::project_bound_row` unchanged, so a
-/// FROM-less projection that references a column fails exactly the way it
-/// would against a real table with no matching binding.
+/// selection, and join planning. WHERE subqueries qualify the implicit
+/// input before projection or aggregation. A global aggregate still has one
+/// group when that input is filtered out.
 fn execute_fromless_select(
     select: &SelectStatement,
     parameters: &[Value],
@@ -396,22 +417,43 @@ fn execute_fromless_select(
     stage_timings: RelationalSqlStageTimings,
     hydration: RelationalHydrationBudget,
     resources: &RelationalQueryResourceContext<'_>,
+    subquery_filter: Option<&RelationalSubqueryFilter<'_>>,
 ) -> Result<RelationalQueryOutput> {
     let ledger = QueryMemoryLedger::new(hawdb_executor::memory::enforced_query_memory_budget(
         resources.execution_memory,
         resources.task_context,
     )?);
-    let account = projection_memory::copy_account(&ledger);
-    let _copies = projection_memory::admit_ordinary(
-        select,
-        &BoundRow::default(),
-        parameters,
-        &account,
-        usize::MAX,
-        false,
-    )?;
-    let row = expression::project_bound_row(&BoundRow::default(), &select.projection, parameters)?;
-    let rows = QueryRows::try_from_named_rows(select_output_schema(select, state)?, vec![row])?;
+    expression::validate_projection_columns(select, state)?;
+    validate_scalar_expressions(select, parameters, state)?;
+    let limit = bind_bound(select.limit, parameters, "LIMIT")?;
+    let offset = bind_bound(select.offset, parameters, "OFFSET")?;
+    let bound = BoundRow::default();
+    let mut rows = Vec::new();
+    let mut reports = Vec::new();
+    if limit != Some(0) && offset.unwrap_or_default() == 0 {
+        let qualifies = subquery_filter.map_or(Ok(true), |filter| filter.matches(&bound))?;
+        let mut payload_bytes = 0;
+        if select.projection.iter().any(projection_contains_aggregate) {
+            let (row, report) = aggregate::finish_fromless_group(
+                select, parameters, state, &bound, qualifies, &ledger, resources,
+            )?;
+            reports.push(report);
+            push_relational_output(row, &mut rows, &mut payload_bytes, resources.limits)?;
+        } else if qualifies {
+            let account = projection_memory::copy_account(&ledger);
+            let _copies = projection_memory::admit_ordinary(
+                select,
+                &bound,
+                parameters,
+                &account,
+                usize::MAX,
+                false,
+            )?;
+            let row = expression::project_bound_row(&bound, &select.projection, parameters)?;
+            push_relational_output(row, &mut rows, &mut payload_bytes, resources.limits)?;
+        }
+    }
+    let rows = QueryRows::try_from_named_rows(select_output_schema(select, state)?, rows)?;
     let access_path = RelationalAccessPathDescriptor {
         kind: RelationalAccessPathKind::FullScan,
         name: "(no table)".to_string(),
@@ -446,8 +488,45 @@ fn execute_fromless_select(
             ..RelationalRowExecutionEvidence::default()
         },
         search_index_scan: None,
-        blocking_operator_memory_reports: Vec::new(),
+        blocking_operator_memory_reports: reports,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct RelationalEphemeralQueryTable {
+    pub schema: RelationalTableSchema,
+    pub rows: Vec<RelationalRow>,
+}
+
+pub fn execute_prepared_relational_query_with_ephemeral_tables<R: RelationalQueryStoreReader>(
+    prepared_sql: PreparedRelationalSql,
+    parameters: &[Value],
+    state: &RelationalState,
+    read_modes: RelationalQueryReadModes<'_, R>,
+    resources: RelationalQueryResourceContext<'_>,
+    tables: Vec<RelationalEphemeralQueryTable>,
+) -> Result<RelationalQueryOutput> {
+    let mut scoped_state = state.clone();
+    let mut names = BTreeSet::new();
+    for table in tables {
+        if !names.insert(table.schema.name.clone()) {
+            return Err(HawDBError::Semantic(format!(
+                "common table expression {} is specified more than once",
+                table.schema.name
+            )));
+        }
+        scoped_state
+            .attach_ephemeral_query_table(table.schema, table.rows)
+            .map_err(HawDBError::from_execution_error)?;
+    }
+    let read_modes = read_modes.with_memory_overlay(&names);
+    execute_prepared_relational_query_with_resources(
+        prepared_sql,
+        parameters,
+        &scoped_state,
+        read_modes,
+        resources,
+    )
 }
 
 pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQueryStoreReader>(
@@ -473,46 +552,41 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
         ..RelationalSqlStageTimings::default()
     };
     match prepared.statement {
-        SqlStatement::Select(mut select) => {
-            if select.text_search().is_some() {
-                crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
-                return text_search::execute_text_search_select(
-                    &select,
-                    parameters,
-                    state,
-                    read_modes,
-                    resources,
-                    initial_stage_timings,
-                );
-            }
-            if select.from.is_none() {
-                crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
-                return execute_fromless_select(
-                    &select,
-                    parameters,
-                    state,
-                    initial_stage_timings,
-                    resources.limits.hydration,
-                    &resources,
-                );
-            }
-            let (prepared, snapshot) = prepare_relational_select_with_snapshot(
-                select,
-                parameters,
-                state,
-                read_modes,
-                resources,
-                initial_stage_timings,
-            )?;
-            let mut execution = prepared.execution.admit(state, read_modes, resources)?;
-            execution.planning_snapshot = Some(snapshot);
-            execute_select_timed(&prepared, parameters, execution)
-        }
+        SqlStatement::Select(select) => execute_select_statement(
+            select,
+            parameters,
+            state,
+            read_modes,
+            resources,
+            initial_stage_timings,
+        ),
+        SqlStatement::Query(query) => compound::execute_query(
+            query,
+            parameters,
+            state,
+            read_modes,
+            resources,
+            initial_stage_timings,
+        ),
         SqlStatement::Explain(explain) => {
-            let SqlStatement::Select(mut select) = *explain.statement else {
-                return Err(HawDBError::Semantic(
-                    "EXPLAIN only supports relational SELECT".to_string(),
-                ));
+            let mut select = match *explain.statement {
+                SqlStatement::Query(query) => {
+                    return compound::explain_query(
+                        query,
+                        parameters,
+                        state,
+                        read_modes,
+                        resources,
+                        initial_stage_timings,
+                        explain.analyze,
+                    );
+                }
+                SqlStatement::Select(select) => select,
+                _ => {
+                    return Err(HawDBError::Semantic(
+                        "EXPLAIN only supports relational SELECT".to_string(),
+                    ));
+                }
             };
             if select.text_search().is_some() {
                 crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
@@ -567,7 +641,7 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
             }
             let mut execution = prepared.execution.admit(state, read_modes, resources)?;
             execution.planning_snapshot = Some(snapshot);
-            let output = execute_select_timed(&prepared, parameters, execution)?;
+            let output = execute_select_timed(&prepared, parameters, execution, None)?;
             format_relational_explain(
                 &prepared.statement,
                 parameters,
@@ -580,6 +654,71 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
             "relational query entrypoint requires SELECT or EXPLAIN SELECT".to_string(),
         )),
     }
+}
+
+fn execute_select_statement<'a, R: RelationalQueryStoreReader>(
+    select: SelectStatement,
+    parameters: &[Value],
+    state: &'a RelationalState,
+    read_modes: RelationalQueryReadModes<'a, R>,
+    resources: RelationalQueryResourceContext<'_>,
+    stage_timings: RelationalSqlStageTimings,
+) -> Result<RelationalQueryOutput> {
+    execute_select_statement_with_filter(
+        select,
+        parameters,
+        state,
+        read_modes,
+        resources,
+        stage_timings,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_select_statement_with_filter<'a, R: RelationalQueryStoreReader>(
+    mut select: SelectStatement,
+    parameters: &[Value],
+    state: &'a RelationalState,
+    read_modes: RelationalQueryReadModes<'a, R>,
+    resources: RelationalQueryResourceContext<'_>,
+    stage_timings: RelationalSqlStageTimings,
+    subquery_filter: Option<&RelationalSubqueryFilter<'_>>,
+) -> Result<RelationalQueryOutput> {
+    if select.text_search().is_some() {
+        crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+        return text_search::execute_text_search_select(
+            &select,
+            parameters,
+            state,
+            read_modes,
+            resources,
+            stage_timings,
+        );
+    }
+    if select.from.is_none() {
+        crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+        return execute_fromless_select(
+            &select,
+            parameters,
+            state,
+            stage_timings,
+            resources.limits.hydration,
+            &resources,
+            subquery_filter,
+        );
+    }
+    let (prepared, snapshot) = prepare_relational_select_with_snapshot(
+        select,
+        parameters,
+        state,
+        read_modes,
+        resources,
+        stage_timings,
+    )?;
+    let mut execution = prepared.execution.admit(state, read_modes, resources)?;
+    execution.planning_snapshot = Some(snapshot);
+    execute_select_timed(&prepared, parameters, execution, subquery_filter)
 }
 
 #[doc(hidden)]
@@ -635,8 +774,26 @@ impl Binding<'_> {
 }
 
 #[derive(Clone, Default)]
-struct BoundRow<'a> {
+pub(super) struct BoundRow<'a> {
     bindings: Vec<Binding<'a>>,
+}
+
+type SubqueryEvaluatorFn<'a> = dyn for<'row> FnMut(&BoundRow<'row>) -> Result<Option<bool>> + 'a;
+
+pub(super) struct RelationalSubqueryFilter<'a> {
+    evaluate: RefCell<&'a mut SubqueryEvaluatorFn<'a>>,
+}
+
+impl<'a> RelationalSubqueryFilter<'a> {
+    pub(super) fn new(evaluate: &'a mut SubqueryEvaluatorFn<'a>) -> Self {
+        Self {
+            evaluate: RefCell::new(evaluate),
+        }
+    }
+
+    fn matches(&self, row: &BoundRow<'_>) -> Result<bool> {
+        Ok((self.evaluate.borrow_mut())(row)? == Some(true))
+    }
 }
 
 impl BoundRow<'_> {

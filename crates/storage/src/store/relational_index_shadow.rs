@@ -674,6 +674,9 @@ impl GraphStore {
         if std::mem::take(&mut self.pending_commit_changes_graph) {
             self.graph_change_commit_epoch = next_commit_epoch;
         }
+        if std::mem::take(&mut self.pending_commit_changes_adjacency) {
+            self.adjacency_change_commit_epoch = next_commit_epoch;
+        }
         self.version_index.apply_database_barrier(next_commit_epoch);
         self.publish_relational_index_live_view(index_publication);
         self.publish_relational_row_live_view(row_publication);
@@ -1142,7 +1145,10 @@ impl GraphStore {
         for (ordinal, probe) in probes.into_iter().enumerate() {
             let mut candidate = Vec::new();
             let read = match probe.kind {
-                RelationalIndexQualificationProbeKind::Exact => view.visit_exact_postings(
+                // Exact is exact in the declared logical key space. Covering
+                // indexes append INCLUDE payload to the physical leaf key, so
+                // the complete logical key is a physical prefix.
+                RelationalIndexQualificationProbeKind::Exact => view.visit_prefix_postings(
                     &probe.table,
                     &probe.index,
                     &probe.key,
@@ -1662,11 +1668,12 @@ mod tests {
     use hawdb_storage::{
         config::{DurabilityPolicy, WalReplayConfig},
         relational::{
-            encode_relational_checkpoint, RelationalColumnSchema, RelationalConflictAction,
-            RelationalForeignKeySchema, RelationalIndexSchema, RelationalInsertMode, RelationalKey,
-            RelationalReferentialAction, RelationalRow, RelationalScalarType, RelationalState,
-            RelationalTableSchema, RelationalTransaction, RelationalUpsertAssignment,
-            RelationalUpsertValue, RelationalValue, RelationalWrite,
+            encode_relational_checkpoint, RelationalColumnSchema, RelationalComparisonOp,
+            RelationalConflictAction, RelationalForeignKeySchema, RelationalIndexSchema,
+            RelationalInsertMode, RelationalKey, RelationalPredicate, RelationalReferentialAction,
+            RelationalRow, RelationalScalarType, RelationalState, RelationalTableSchema,
+            RelationalTransaction, RelationalUpsertAssignment, RelationalUpsertValue,
+            RelationalValue, RelationalWrite,
         },
     };
     use std::num::NonZeroUsize;
@@ -1742,7 +1749,9 @@ mod tests {
                                 indexes: vec![RelationalIndexSchema {
                                     name: "documents_owner_idx".to_string(),
                                     columns: vec!["owner".to_string()],
+                                    included_columns: Vec::new(),
                                     unique: false,
+                                    predicate: None,
                                 }],
                             }),
                             RelationalWrite::Insert {
@@ -2398,7 +2407,9 @@ mod tests {
                                     index: RelationalIndexSchema {
                                         name: "new_schema_index".into(),
                                         columns: vec!["id".into()],
+                                        included_columns: Vec::new(),
                                         unique: false,
+                                        predicate: None,
                                     },
                                 }],
                             },
@@ -2809,7 +2820,7 @@ mod tests {
             let carol = RelationalKey(vec![RelationalValue::Text("carol".to_string())]);
             let mut pinned_rows = Vec::new();
             pinned
-                .visit_exact_postings(
+                .visit_prefix_postings(
                     "accounts",
                     "accounts_handle_idx",
                     &carol,
@@ -2823,7 +2834,7 @@ mod tests {
             assert!(pinned_rows.is_empty());
             let mut current_rows = Vec::new();
             current_index_view(&store)
-                .visit_exact_postings(
+                .visit_prefix_postings(
                     "accounts",
                     "accounts_handle_idx",
                     &carol,
@@ -2864,6 +2875,102 @@ mod tests {
             }));
         }
         std::fs::remove_dir_all(path).expect("remove constraint qualification fixture");
+    }
+
+    #[test]
+    fn partial_unique_qualification_skips_excluded_rows_and_unsupported_upsert_use() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hawdb-partial-constraint-qualification-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            WalReplayConfig {
+                relational_index_mode: RelationalIndexMode::Shadow,
+                ..WalReplayConfig::default()
+            },
+        )
+        .unwrap();
+        store
+            .commit_relational_transaction(
+                &mut catalog,
+                RelationalTransaction {
+                    writes: vec![
+                        RelationalWrite::CreateTable(RelationalTableSchema {
+                            materialized_view: None,
+                            name: "items".into(),
+                            columns: vec![
+                                constraint_text_column("id", false),
+                                constraint_text_column("handle", false),
+                                RelationalColumnSchema {
+                                    name: "active".into(),
+                                    scalar_type: RelationalScalarType::Boolean,
+                                    nullable: false,
+                                    default: None,
+                                },
+                            ],
+                            primary_key: vec!["id".into()],
+                            unique_constraints: Vec::new(),
+                            foreign_keys: Vec::new(),
+                            indexes: vec![RelationalIndexSchema {
+                                included_columns: Vec::new(),
+                                name: "active_handle_idx".into(),
+                                columns: vec!["handle".into()],
+                                unique: true,
+                                predicate: Some(RelationalPredicate::Compare {
+                                    column: "active".into(),
+                                    op: RelationalComparisonOp::Eq,
+                                    value: RelationalValue::Boolean(true),
+                                }),
+                            }],
+                        }),
+                        RelationalWrite::Insert {
+                            table: "items".into(),
+                            rows: vec![RelationalRow::new(vec![
+                                RelationalValue::Text("item-1".into()),
+                                RelationalValue::Text("excluded".into()),
+                                RelationalValue::Boolean(false),
+                            ])],
+                            mode: RelationalInsertMode::Error,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+
+        let report = store
+            .qualify_relational_constraint_read_view(
+                RelationalIndexViewQualificationOptions::default(),
+            )
+            .unwrap();
+        assert!(report.ready, "{report:?}");
+        let probes = report
+            .probes
+            .iter()
+            .filter(|probe| probe.index == "active_handle_idx")
+            .collect::<Vec<_>>();
+        assert!(!probes.is_empty());
+        assert!(probes.iter().all(|probe| {
+            probe.candidate_rows == 0
+                && probe.oracle_rows == 0
+                && probe
+                    .uses
+                    .contains(&RelationalConstraintQualificationUse::UniqueEnforcement)
+                && !probe
+                    .uses
+                    .contains(&RelationalConstraintQualificationUse::UpsertConflict)
+        }));
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2978,7 +3085,9 @@ mod tests {
                             index: RelationalIndexSchema {
                                 name: "documents_id_idx".to_string(),
                                 columns: vec!["id".to_string()],
+                                included_columns: Vec::new(),
                                 unique: false,
+                                predicate: None,
                             },
                         }],
                     },
@@ -3165,9 +3274,39 @@ mod tests {
                     }],
                 },
             );
-            assert!(
-                matches!(live_budget_failure, Err(HawDBError::Storage(message)) if message.contains("capture"))
+            // Typed for embedders (#2057): the commit alone exceeds the
+            // index capture limits, which report no commit size.
+            let Err(error @ HawDBError::LiveOverlayLimitExceeded { .. }) = live_budget_failure
+            else {
+                panic!("expected LiveOverlayLimitExceeded: {live_budget_failure:?}");
+            };
+            let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+                unreachable!()
+            };
+            assert_eq!(
+                **limit,
+                hawdb_core::error::LiveOverlayLimitError::single_commit(
+                    hawdb_core::error::LiveOverlayKind::Index,
+                    None,
+                    None,
+                    1,
+                    default_live_limits.max_bytes.get(),
+                )
             );
+            // Rendered byte for byte as the untyped `Storage` refusal.
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "storage error: relational admission failed: authoritative relational \
+                     index change capture is unavailable: relational index WAL delta cannot be \
+                     encoded within capture limits: max_entries=1, max_bytes={}",
+                    default_live_limits.max_bytes
+                )
+            );
+            assert!(!store
+                .integrity_poisoned
+                .load(std::sync::atomic::Ordering::Acquire));
+
             assert_eq!(store.commit_epoch, base_epoch);
             assert_eq!(
                 store.durable.as_ref().expect("durable store").next_lsn,
@@ -3232,6 +3371,60 @@ mod tests {
             assert!(!store
                 .relational_state()
                 .materialized_index_postings_resident());
+            // A commit that fits the capture limits but not beside what the
+            // live overlay already retains: typed as retained (#2057).
+            let view = store
+                .relational_index_shadow
+                .current_read_view(store.commit_epoch)
+                .expect("authoritative index view");
+            let (retained_entries, retained_bytes) =
+                (view.live_entry_count(), view.live_encoded_bytes());
+            store.relational_index_shadow.live_limits = RelationalIndexChangeCaptureLimits {
+                max_entries: NonZeroUsize::new(retained_entries).expect("retained entries"),
+                max_bytes: default_live_limits.max_bytes,
+            };
+            let retained_failure = store.commit_relational_transaction(
+                &mut catalog,
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "accounts".to_string(),
+                        rows: vec![constraint_account_row(
+                            "account-c",
+                            "tenant-3",
+                            RelationalValue::Text("c@example.test".to_string()),
+                            "carol",
+                        )],
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+            );
+            let Err(error @ HawDBError::LiveOverlayLimitExceeded { .. }) = retained_failure else {
+                panic!("expected LiveOverlayLimitExceeded: {retained_failure:?}");
+            };
+            let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+                unreachable!()
+            };
+            assert_eq!(limit.overlay, hawdb_core::error::LiveOverlayKind::Index);
+            assert!(!limit.single_commit);
+            assert_eq!(limit.retained_entries, Some(retained_entries));
+            assert_eq!(limit.retained_bytes, Some(retained_bytes));
+            assert_eq!(
+                (limit.max_entries, limit.max_bytes),
+                (retained_entries, default_live_limits.max_bytes.get())
+            );
+            assert!(limit.commit_entries.is_some_and(|entries| entries > 0));
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "storage error: authoritative relational index could not stage commit {}: \
+                     relational index live overlay exceeds max_entries={retained_entries} or \
+                     max_bytes={}",
+                    base_epoch + 2,
+                    default_live_limits.max_bytes
+                )
+            );
+            assert_eq!(store.commit_epoch, base_epoch + 1);
+            store.relational_index_shadow.live_limits = default_live_limits;
         }
         {
             let mut catalog = Catalog::default();
@@ -3571,12 +3764,16 @@ mod tests {
                         RelationalIndexSchema {
                             name: "documents_owner_idx".to_string(),
                             columns: vec!["owner".to_string()],
+                            included_columns: Vec::new(),
                             unique: false,
+                            predicate: None,
                         },
                         RelationalIndexSchema {
                             name: "documents_owner_id_idx".to_string(),
                             columns: vec!["owner".to_string(), "id".to_string()],
+                            included_columns: Vec::new(),
                             unique: false,
+                            predicate: None,
                         },
                     ],
                 }),
@@ -4027,7 +4224,9 @@ mod tests {
                     indexes: vec![RelationalIndexSchema {
                         name: "accounts_handle_idx".to_string(),
                         columns: vec!["handle".to_string()],
+                        included_columns: vec!["tenant".to_string()],
                         unique: true,
+                        predicate: None,
                     }],
                 }),
                 RelationalWrite::CreateTable(RelationalTableSchema {

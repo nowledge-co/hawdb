@@ -120,30 +120,15 @@ fn fail(kind: &str, message: impl Into<String>) -> Failure {
     (kind.to_owned(), message.into())
 }
 
-fn variant_name(value: &impl std::fmt::Debug) -> String {
-    let value = format!("{value:?}");
-    let end = value.find(['(', ' ', '{']).unwrap_or(value.len());
-    let mut result = String::new();
-    for (i, ch) in value[..end].chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if i > 0 {
-                result.push('_');
-            }
-            result.push(ch.to_ascii_lowercase());
-        } else {
-            result.push(ch);
-        }
-    }
-    result
-}
-
+/// `kind` is the engine's stable `HawDBError::code()`, as in the C ABI and
+/// Python, never derived from the Rust variant name (renames keep codes).
 fn engine_error(e: &HawDBError) -> Failure {
-    fail(&variant_name(e), e.to_string())
+    fail(e.code(), e.to_string())
 }
 
 fn query_error(e: &EmbeddedQueryError) -> Failure {
     let kind = match e {
-        EmbeddedQueryError::Database(inner) => variant_name(inner),
+        EmbeddedQueryError::Database(inner) => inner.code().to_owned(),
         EmbeddedQueryError::Admission(_) => "admission".to_owned(),
         EmbeddedQueryError::Stopped(_) => "stopped".to_owned(),
     };
@@ -1068,6 +1053,20 @@ mod lifecycle_tests {
     use super::*;
 
     #[test]
+    fn engine_errors_report_the_stable_code_not_the_variant_name() {
+        // Every variant (#2056), including ones renamed with their code kept
+        // (#2051), reports `code()` on both error paths.
+        for error in hawdb::error::every_variant_sample() {
+            let code = error.code();
+            assert_eq!(engine_error(&error).0, code, "{error:?}");
+            assert_eq!(
+                query_error(&EmbeddedQueryError::Database(error.clone())).0,
+                code
+            );
+        }
+    }
+
+    #[test]
     fn readonly_open_requests_strict_wal_recovery() {
         let options = open_options(PathBuf::from("readonly-fixture"), true);
         assert!(options.config.read_only);
@@ -1292,6 +1291,71 @@ mod lifecycle_tests {
         );
         assert_eq!(engine_error(&error), expected);
         assert_eq!(query_error(&EmbeddedQueryError::Database(error)), expected);
+    }
+
+    #[test]
+    fn search_projection_catch_up_refusals_report_their_kinds() {
+        let error = HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch: 3,
+            source_commit_epoch: 7,
+        };
+        let expected = (
+            "search_projection_prefix_behind_source".to_owned(),
+            "execution error: search projection complete-through epoch 3 differs from source snapshot epoch 7; prepare the complete source interval before publishing its watermark".to_owned(),
+        );
+        assert_eq!(engine_error(&error), expected);
+        assert_eq!(query_error(&EmbeddedQueryError::Database(error)), expected);
+        let error = HawDBError::SearchProjectionBatchBudgetExceeded {
+            budget: hawdb::SearchProjectionBatchBudget::GraphDelta,
+            commit_epoch: None,
+            required_operations: 9,
+            limit: 4,
+        };
+        let expected = (
+            "search_projection_batch_budget_exceeded".to_owned(),
+            "storage error: search projection graph delta operation count 9 exceeded configured limit 4".to_owned(),
+        );
+        assert_eq!(engine_error(&error), expected);
+        assert_eq!(query_error(&EmbeddedQueryError::Database(error)), expected);
+    }
+
+    #[test]
+    fn search_production_qualification_refusals_report_their_kinds() {
+        let error = HawDBError::SearchProductionQualificationGraphEpochMismatch {
+            expected_canonical_graph_commit_epoch: 3,
+            opened_graph_commit_epoch: 4,
+        };
+        let expected = (
+            "search_production_qualification_graph_epoch_mismatch".to_owned(),
+            "storage error: qualified out-of-core search expected canonical graph commit epoch 3, opened graph is at 4".to_owned(),
+        );
+        assert_eq!(engine_error(&error), expected);
+        assert_eq!(query_error(&EmbeddedQueryError::Database(error)), expected);
+        let error = HawDBError::SearchProductionQualificationRefused {
+            blocker_codes: vec!["projection_identity_mismatch".to_owned()],
+        };
+        let expected = (
+            "search_production_qualification_refused".to_owned(),
+            "storage error: segmented lexical projection is not qualified for the current production release: projection_identity_mismatch".to_owned(),
+        );
+        assert_eq!(engine_error(&error), expected);
+        assert_eq!(query_error(&EmbeddedQueryError::Database(error)), expected);
+    }
+
+    #[test]
+    fn system_schema_upgrade_required_reports_its_kind() {
+        let error = HawDBError::SchemaMigrationRequired {
+            owner: "host.documents".to_owned(),
+            installed_version: 1,
+            expected_version: 2,
+        };
+        assert_eq!(
+            engine_error(&error),
+            (
+                "system_schema_upgrade_required".to_owned(),
+                "execution error: system schema host.documents requires upgrade from version 1 to 2 but the database is read-only".to_owned(),
+            )
+        );
     }
 
     #[test]

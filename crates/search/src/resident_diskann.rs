@@ -485,6 +485,7 @@ impl ResidentDiskAnn {
                     budget_option: "DiskAnnSearchOptions.max_visited",
                     message: "graph navigation and changed candidates exceed their work budget"
                         .into(),
+                    retryable: false,
                 }
                 .into());
             }
@@ -724,6 +725,7 @@ fn memory_error(required: usize, available: usize) -> HawDBError {
         budget: available as u64,
         budget_option: "VectorSearchExecutionOptions.max_working_bytes",
         message: "resident graph candidates exceed the admitted working memory".into(),
+        retryable: false,
     }
     .into()
 }

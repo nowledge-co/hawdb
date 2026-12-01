@@ -17,13 +17,14 @@ use std::path::{Path, PathBuf};
 
 use hawdb::{
     DatabaseConfig, DatabaseReadTransaction, DurabilityPolicy, EmbeddedDeploymentProfile,
-    HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryOutput, QueryRowRef, QueryRows,
-    RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
+    HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryCounters as EngineQueryCounters, QueryOutput,
+    QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequenceMethods, PyString, PyTuple};
 
+use crate::arrow_table;
 use crate::errors::{format_embedded_error, format_hawdb_error, StorageError};
 use crate::value::{
     parameter_sequence, py_dict_to_params, py_list_to_params, py_sequence_to_params, value_to_py,
@@ -495,6 +496,40 @@ impl Database {
         Ok(ReadTransaction { inner: Some(inner) })
     }
 
+    /// Publishes a checkpoint of the committed state and blocks until it is
+    /// durable. An in-memory database has nothing to publish.
+    ///
+    /// Fails while a transaction is open on this database, and on a read-only
+    /// database. Like the engine call, it passes no query admission.
+    fn checkpoint(&mut self, py: Python<'_>) -> PyResult<()> {
+        let database = self.required()?;
+        if database.transaction_active() {
+            return Err(PyRuntimeError::new_err(
+                "a transaction is open on this database",
+            ));
+        }
+        py.detach(move || database.database_mut().checkpoint())
+            .map_err(|error| format_hawdb_error(&error))
+    }
+
+    /// Publishes a pending relational schema checkpoint now and returns
+    /// whether one ran. DDL that only changes empty tables (such as `CREATE
+    /// TABLE`) leaves it pending; otherwise the first commit that writes a
+    /// row to such a table runs it. Returns `False` when nothing is pending.
+    ///
+    /// Fails like `checkpoint` while a transaction is open and on a read-only
+    /// database with a pending schema checkpoint.
+    fn settle_pending_schema_checkpoints(&mut self, py: Python<'_>) -> PyResult<bool> {
+        let database = self.required()?;
+        if database.transaction_active() {
+            return Err(PyRuntimeError::new_err(
+                "a transaction is open on this database",
+            ));
+        }
+        py.detach(move || database.database_mut().settle_pending_schema_checkpoints())
+            .map_err(|error| format_hawdb_error(&error))
+    }
+
     /// Closes the database handle. Safe to call more than once.
     fn close(&mut self) {
         self.inner = None;
@@ -533,6 +568,8 @@ impl Database {
 /// never touches the engine again. Rows become Python objects only as they
 /// are fetched: each fetch builds new dicts (or tuples) that the caller owns,
 /// so the result never keeps a Python copy of a row it has handed out.
+/// `to_arrow()`, `to_pandas()` and `to_polars()` convert every row at once,
+/// without moving the fetch cursor.
 #[pyclass(module = "hawdb", name = "QueryResult")]
 pub struct QueryResult {
     /// The engine's rows, moved out of its `QueryOutput` without a copy.
@@ -541,6 +578,7 @@ pub struct QueryResult {
     rows: QueryRows,
     cursor: usize,
     affected_rows: Option<usize>,
+    counters: EngineQueryCounters,
 }
 
 impl QueryResult {
@@ -549,6 +587,7 @@ impl QueryResult {
             rows: output.rows,
             cursor: 0,
             affected_rows: None,
+            counters: output.counters,
         }
     }
 
@@ -646,6 +685,16 @@ impl QueryResult {
         self.affected_rows
     }
 
+    /// The write operations this statement executed, as `QueryCounters`.
+    ///
+    /// All zero for a read-only statement, a statement whose pattern matched
+    /// nothing, any SQL statement (see `affected_rows`), and the result of a
+    /// transaction's `commit()`.
+    #[getter]
+    fn counters(&self) -> QueryCounters {
+        QueryCounters(self.counters)
+    }
+
     /// Returns the next row as a new dict, or None when exhausted.
     fn fetchone<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         Ok(self.fetchmany(py, 1)?.pop())
@@ -693,6 +742,31 @@ impl QueryResult {
 
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.fetchone(py)
+    }
+
+    /// Every row as a `pyarrow.Table` with one column per result column, in
+    /// result order, independent of the fetch cursor.
+    ///
+    /// Each column's Arrow type is inferred from the engine's values, and a
+    /// column whose values no single Arrow type holds exactly raises
+    /// `TypeError`. Needs PyArrow (the `arrow` extra), imported on first use.
+    fn to_arrow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        arrow_table::to_arrow(py, &self.rows)
+    }
+
+    /// `to_arrow()` converted by `pyarrow.Table.to_pandas()`, with integer
+    /// columns as pandas' nullable `Int64` and integers in nested values
+    /// kept as Python integers, so none is rounded through float64. Needs
+    /// pandas and PyArrow (the `pandas` extra).
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        arrow_table::to_pandas(py, &self.rows)
+    }
+
+    /// `to_arrow()` converted by `polars.from_arrow()`. A column that needs
+    /// `decimal256`, which Polars cannot import, raises `TypeError`. Needs
+    /// Polars and PyArrow (the `polars` extra).
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        arrow_table::to_polars(py, &self.rows)
     }
 
     /// The first non-null value of column `column` in the whole result,
@@ -747,6 +821,123 @@ impl QueryResult {
             "hawdb.QueryResult(columns={:?}, rows={})",
             self.rows.schema().columns(),
             self.rows.len()
+        )
+    }
+}
+
+/// How many write operations one Cypher statement executed, in the spirit of
+/// Neo4j's `SummaryCounters`; read from `QueryResult.counters`.
+///
+/// The counters count write operations executed, not how much stored data
+/// changed: `SET n.p = v` counts 1 in `properties_set` even when `n.p`
+/// already equals `v`, and each property written by a `CREATE` counts too.
+/// A statement whose pattern matches nothing and every read-only statement
+/// report all zeros. `properties_set == 0` does not imply that the statement
+/// matched no node; use the returned rows to learn what it matched. Inside a
+/// transaction each statement reports only its own counters, and `commit()`
+/// reports none.
+///
+/// The Cypher dialect does not parse `REMOVE`, `SET n:Label`, `DROP INDEX`
+/// or `DROP CONSTRAINT` yet, so `labels_removed`, `indexes_removed` and
+/// `constraints_removed` are always 0 for now.
+#[pyclass(module = "hawdb", name = "QueryCounters", frozen, eq, hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryCounters(EngineQueryCounters);
+
+#[pymethods]
+impl QueryCounters {
+    /// Nodes created.
+    #[getter]
+    fn nodes_created(&self) -> u64 {
+        self.0.nodes_created
+    }
+
+    /// Nodes deleted.
+    #[getter]
+    fn nodes_deleted(&self) -> u64 {
+        self.0.nodes_deleted
+    }
+
+    /// Relationships created.
+    #[getter]
+    fn relationships_created(&self) -> u64 {
+        self.0.relationships_created
+    }
+
+    /// Relationships deleted, including those removed by `DETACH DELETE`.
+    #[getter]
+    fn relationships_deleted(&self) -> u64 {
+        self.0.relationships_deleted
+    }
+
+    /// Property writes executed, whether or not the value changed.
+    #[getter]
+    fn properties_set(&self) -> u64 {
+        self.0.properties_set
+    }
+
+    /// Labels actually added to a node.
+    #[getter]
+    fn labels_added(&self) -> u64 {
+        self.0.labels_added
+    }
+
+    /// Labels actually removed from a node.
+    #[getter]
+    fn labels_removed(&self) -> u64 {
+        self.0.labels_removed
+    }
+
+    /// Indexes created; an index that already exists counts 0.
+    #[getter]
+    fn indexes_added(&self) -> u64 {
+        self.0.indexes_added
+    }
+
+    /// Indexes dropped.
+    #[getter]
+    fn indexes_removed(&self) -> u64 {
+        self.0.indexes_removed
+    }
+
+    /// Constraints created; a constraint that already exists counts 0.
+    #[getter]
+    fn constraints_added(&self) -> u64 {
+        self.0.constraints_added
+    }
+
+    /// Constraints dropped.
+    #[getter]
+    fn constraints_removed(&self) -> u64 {
+        self.0.constraints_removed
+    }
+
+    /// Whether the statement executed any write counted here.
+    fn contains_updates(&self) -> bool {
+        self.0.contains_updates()
+    }
+
+    fn __repr__(&self) -> String {
+        let EngineQueryCounters {
+            nodes_created,
+            nodes_deleted,
+            relationships_created,
+            relationships_deleted,
+            properties_set,
+            labels_added,
+            labels_removed,
+            indexes_added,
+            indexes_removed,
+            constraints_added,
+            constraints_removed,
+        } = self.0;
+        format!(
+            "hawdb.QueryCounters(nodes_created={nodes_created}, nodes_deleted={nodes_deleted}, \
+             relationships_created={relationships_created}, \
+             relationships_deleted={relationships_deleted}, properties_set={properties_set}, \
+             labels_added={labels_added}, labels_removed={labels_removed}, \
+             indexes_added={indexes_added}, indexes_removed={indexes_removed}, \
+             constraints_added={constraints_added}, constraints_removed={constraints_removed})"
         )
     }
 }

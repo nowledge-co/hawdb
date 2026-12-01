@@ -23,6 +23,8 @@ pub(crate) struct PreparedRuntimeQuery {
     optimized: Option<OptimizedQueryPlan>,
     optimizer_environment: Option<OptimizerEnvironmentKey>,
     admission: RuntimeAdmissionPlan,
+    #[cfg(feature = "tokio-runtime")]
+    scheduling_fast: bool,
     parse_metrics: hawdb_cypher::ParseMetrics,
     config: DatabaseConfig,
     system_variables: QuerySystemVariables,
@@ -31,7 +33,7 @@ pub(crate) struct PreparedRuntimeQuery {
     scoring_key: Option<super::query_request::ScoringPlanCacheKey>,
 }
 
-#[cfg_attr(not(feature = "tokio-runtime"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) struct RuntimePlanningSnapshot {
     branch_id: Option<hawdb_core::Uuid>,
     catalog: Catalog,
@@ -53,7 +55,7 @@ struct RuntimePlanningContext<'a> {
     system_variables: &'a QuerySystemVariables,
 }
 
-#[cfg_attr(not(feature = "tokio-runtime"), allow(dead_code))]
+#[cfg(test)]
 impl RuntimePlanningSnapshot {
     pub(crate) fn accepts_prepared(&self, prepared: &PreparedRuntimeQuery) -> bool {
         prepared.is_compatible(
@@ -229,6 +231,11 @@ impl PreparedRuntimeQuery {
         &self.admission
     }
 
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn scheduling_fast(&self) -> bool {
+        self.scheduling_fast
+    }
+
     pub(super) fn statement_kind(&self) -> &'static str {
         super::statement_kind(&self.statement)
     }
@@ -365,7 +372,7 @@ impl Database {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "tokio-runtime"), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn runtime_planning_snapshot(&self) -> Result<RuntimePlanningSnapshot> {
         let runtime = self.runtime.get()?;
         Ok({
@@ -537,8 +544,18 @@ impl RuntimePlanningContext<'_> {
             cypher::Statement::Explain(explain) if !explain.analyze => {
                 (false, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1)
             }
+            // CHECKPOINT runs under the permit this plan admits, with no
+            // nested admission, so the permit reserves the checkpoint
+            // working-memory floor (#2070); a smaller caller permit is
+            // refused (`caller_permit_checkpoint_refusal`).
+            cypher::Statement::Checkpoint => (
+                true,
+                super::database_maintenance::CYPHER_CHECKPOINT_PERMIT_MEMORY_BYTES,
+                0,
+                false,
+                1,
+            ),
             cypher::Statement::SetSystemVariable(_)
-            | cypher::Statement::Checkpoint
             | cypher::Statement::BeginTransaction
             | cypher::Statement::Commit
             | cypher::Statement::Rollback => (true, CONTROL_STATEMENT_MEMORY_BYTES, 0, false, 1),
@@ -610,6 +627,12 @@ impl RuntimePlanningContext<'_> {
                 )
             }
         };
+        #[cfg(feature = "tokio-runtime")]
+        let scheduling_fast = !is_mutation
+            && !matches!(body, cypher::Statement::Explain(_))
+            && prepared_optimized
+                .as_ref()
+                .is_some_and(|plan| is_bounded_point_read(&plan.physical_plan));
         Ok(PreparedRuntimeQuery {
             branch_id: self.branch_id,
             cypher_text,
@@ -625,6 +648,8 @@ impl RuntimePlanningContext<'_> {
                 parallel_execution_eligible,
                 max_parallelism,
             },
+            #[cfg(feature = "tokio-runtime")]
+            scheduling_fast,
             parse_metrics,
             config: self.config.clone(),
             system_variables: self.system_variables.clone(),
@@ -675,8 +700,61 @@ impl RuntimePlanningContext<'_> {
     }
 }
 
+#[cfg(feature = "tokio-runtime")]
+fn is_bounded_point_read(plan: &PhysicalPlan) -> bool {
+    fn simple_projection(items: &[hawdb_plan_cypher::Projection]) -> bool {
+        items.len() <= 16
+            && items.iter().all(|item| {
+                matches!(
+                    item.expression,
+                    hawdb_plan_cypher::ProjectionExpression::Property { .. }
+                        | hawdb_plan_cypher::ProjectionExpression::Id { .. }
+                )
+            })
+    }
+
+    fn bounded(plan: &PhysicalPlan, depth: usize) -> bool {
+        if depth > 3 {
+            return false;
+        }
+        match plan {
+            PhysicalPlan::NodeProjectionScanExec {
+                variable,
+                access: hawdb_plan_cypher::NodeProjectionAccess::IdSeek,
+                predicate:
+                    Some(hawdb_plan_cypher::Predicate::IdEq {
+                        variable: predicate_variable,
+                        value: Value::Int(_),
+                    }),
+                items,
+                required_properties,
+                ..
+            } => {
+                variable == predicate_variable
+                    && required_properties.len() <= 16
+                    && simple_projection(items)
+            }
+            PhysicalPlan::ProjectExec { items, input } => {
+                simple_projection(items) && bounded(input, depth + 1)
+            }
+            PhysicalPlan::LimitExec { input, .. } => bounded(input, depth + 1),
+            _ => false,
+        }
+    }
+    bounded(plan, 0)
+}
+
 impl Database {
     /// Executes an ordinary Cypher request with optional typed engine scoring.
+    ///
+    /// Cypher `CHECKPOINT` under a governed `task_context` (one carrying the
+    /// runtime governor's resource controllers, i.e. an already admitted
+    /// query) runs under that permit with no nested admission (#2070), so
+    /// the permit's memory reservation must be at least
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. A smaller one is
+    /// refused before any checkpoint work starts with a non-retryable
+    /// [`HawDBError::ResourceBudgetExceeded`]; see
+    /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<QueryOutput> {
         let options = QueryExecutionOptions::for_request(request, None);
         let empty = BTreeMap::new();
@@ -904,11 +982,23 @@ impl Database {
                     "CHECKPOINT does not accept parameters".to_string(),
                 ));
             }
-            self.checkpoint()?;
+            match task_context {
+                // An admitted query already holds its permit: run under it,
+                // charging the checkpoint's allocations to the caller's
+                // reservation at the caller's priority, rather than queueing
+                // a nested admission behind itself (#2070). The permit must
+                // cover the checkpoint working-memory floor: a smaller one is
+                // refused, typed and not retryable, before any checkpoint
+                // work starts (`caller_permit_checkpoint_refusal`).
+                Some(task) if task.has_resource_controllers() => self.checkpoint_internal(
+                    None,
+                    super::database_maintenance::CheckpointAdmission::PreAdmitted(task),
+                )?,
+                Some(task) => self.checkpoint_context(task)?,
+                None => self.checkpoint()?,
+            }
             return Ok((
-                QueryOutput {
-                    rows: Vec::new().into(),
-                },
+                QueryOutput::from_query_rows(Vec::new().into()),
                 QueryExecutionTrace::uncached(statement),
             ));
         }
@@ -932,7 +1022,7 @@ impl Database {
             if is_mutation {
                 self.ensure_writable()?;
             }
-            let (rows, execution_profile) = if is_mutation {
+            let (rows, counters, execution_profile) = if is_mutation {
                 query_runtime_checkpoint(task_context)?;
                 let mut mutation_limits = self.config.mutation_limits;
                 // Graph mutation payloads use MutationLimits, checked by the
@@ -972,55 +1062,57 @@ impl Database {
                         })
                         .transpose()
                     })?;
+                let execution = {
+                    let mut branch_runtime_access = self.runtime.get_mut()?;
+                    let branch_runtime = &mut *branch_runtime_access;
+                    hawdb_core::temporal::with_statement_clock(statement_clock, || {
+                        let output_limits = hawdb_executor::result_delivery::OutputLimits {
+                            max_rows: restrictive_query_limit(
+                                self.config.read_result_row_limit(),
+                                output_limits.max_rows,
+                            ),
+                            max_payload_bytes: restrictive_query_limit(
+                                self.config.max_read_result_payload_bytes,
+                                output_limits.max_payload_bytes,
+                            ),
+                        };
+                        if let PhysicalPlan::MatchSetExec(set) = &optimized.physical_plan {
+                            executor::execute_match_set(
+                                set,
+                                parameters,
+                                &mut branch_runtime.catalog,
+                                &mut branch_runtime.store,
+                                mutation_limits,
+                                output_limits,
+                                &self.config.execution_memory,
+                                task_context,
+                            )
+                        } else if let Some(staged) = staged_mutations {
+                            executor::commit_staged_mutations_counted(
+                                &optimized.physical_plan,
+                                staged,
+                                &mut branch_runtime.catalog,
+                                &mut branch_runtime.store,
+                                mutation_limits,
+                                output_limits,
+                                task_context,
+                            )
+                        } else {
+                            executor::execute_mutation_counted(
+                                &optimized.physical_plan,
+                                &mut branch_runtime.catalog,
+                                &mut branch_runtime.store,
+                                mutation_limits,
+                                output_limits,
+                                &self.config.execution_memory,
+                                task_context,
+                            )
+                        }
+                    })
+                }?;
                 (
-                    optimized.collect_named_rows({
-                        let mut branch_runtime_access = self.runtime.get_mut()?;
-                        let branch_runtime = &mut *branch_runtime_access;
-                        hawdb_core::temporal::with_statement_clock(statement_clock, || {
-                            let output_limits = hawdb_executor::result_delivery::OutputLimits {
-                                max_rows: restrictive_query_limit(
-                                    self.config.read_result_row_limit(),
-                                    output_limits.max_rows,
-                                ),
-                                max_payload_bytes: restrictive_query_limit(
-                                    self.config.max_read_result_payload_bytes,
-                                    output_limits.max_payload_bytes,
-                                ),
-                            };
-                            if let PhysicalPlan::MatchSetExec(set) = &optimized.physical_plan {
-                                executor::execute_match_set(
-                                    set,
-                                    parameters,
-                                    &mut branch_runtime.catalog,
-                                    &mut branch_runtime.store,
-                                    mutation_limits,
-                                    output_limits,
-                                    &self.config.execution_memory,
-                                    task_context,
-                                )
-                            } else if let Some(staged) = staged_mutations {
-                                executor::commit_staged_mutations_with_output(
-                                    &optimized.physical_plan,
-                                    staged,
-                                    &mut branch_runtime.catalog,
-                                    &mut branch_runtime.store,
-                                    mutation_limits,
-                                    output_limits,
-                                    task_context,
-                                )
-                            } else {
-                                executor::execute_mutation_with_store_output_limits(
-                                    &optimized.physical_plan,
-                                    &mut branch_runtime.catalog,
-                                    &mut branch_runtime.store,
-                                    mutation_limits,
-                                    output_limits,
-                                    &self.config.execution_memory,
-                                    task_context,
-                                )
-                            }
-                        })
-                    }?)?,
+                    optimized.collect_named_rows(execution.rows)?,
+                    execution.counters,
                     None,
                 )
             } else {
@@ -1061,13 +1153,17 @@ impl Database {
                 } else {
                     self.runtime.get_read()?.execute(request, external)?
                 };
-                (profiled.rows, Some(profiled.profile))
+                (
+                    profiled.rows,
+                    executor::QueryCounters::default(),
+                    Some(profiled.profile),
+                )
             };
             if !is_mutation {
                 query_runtime_checkpoint(task_context)?;
             }
             Ok((
-                QueryOutput { rows },
+                QueryOutput::from_query_rows(rows).with_counters(counters),
                 QueryExecutionTrace {
                     statement,
                     optimizer_cardinality_estimate_scope: capture_trace
@@ -1192,6 +1288,35 @@ pub(super) fn query_runtime_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tokio-runtime")]
+    #[test]
+    fn fast_scheduling_requires_a_proven_identity_point_read() {
+        let point = PhysicalPlan::IndexNodeSeek {
+            variable: "m".into(),
+            label: "Memory".into(),
+            property: "id".into(),
+            value: Value::Int(1),
+        };
+        assert!(!is_bounded_point_read(&point));
+        let identity = PhysicalPlan::NodeProjectionScanExec {
+            variable: "m".into(),
+            label: "Memory".into(),
+            access: hawdb_plan_cypher::NodeProjectionAccess::IdSeek,
+            required_properties: vec!["id".into()],
+            predicate: Some(hawdb_plan_cypher::Predicate::IdEq {
+                variable: "m".into(),
+                value: Value::Int(1),
+            }),
+            items: vec![],
+        };
+        assert!(is_bounded_point_read(&identity));
+        let sorted = PhysicalPlan::SortExec {
+            items: Vec::new(),
+            input: Box::new(identity),
+        };
+        assert!(!is_bounded_point_read(&sorted));
+    }
 
     #[test]
     fn plain_explain_uses_a_read_snapshot_without_executing_writes() {

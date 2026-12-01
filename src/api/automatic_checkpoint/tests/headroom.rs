@@ -19,6 +19,7 @@ mod capacity_wait;
 mod foreground;
 mod notifications;
 mod preparation_backoff;
+mod queued_callers;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 fn pause() -> (Arc<OwnerPauseProbe>, Receiver<()>, Sender<()>) {
@@ -280,8 +281,13 @@ fn pending_idle_admission_denial_releases_the_frontend_without_a_host_retry() {
     resume.send(()).unwrap();
     let mut produced = producer.join().unwrap().unwrap();
     assert_eq!(observed.unwrap(), Phase::Idle);
+    // The writer is released by either the owner's refused attempt or, when
+    // the owner's own source refresh woke it during that attempt, by the
+    // 10 ms preparation backoff (`preparation_backoff_expirations`); on a
+    // busy shared preparation pool the attempt can outlast that backoff.
+    // Either way the refused attempt is counted; wait for it, bounded.
+    wait_for(&produced, |report| report.deferred_attempts >= 1);
     let report = produced.automatic_checkpoint_report().unwrap().unwrap();
-    assert!(report.deferred_attempts >= 1, "{report:?}");
     assert_eq!(report.completed_checkpoints, 0);
     assert_eq!(
         produced

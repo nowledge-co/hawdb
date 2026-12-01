@@ -1,0 +1,28 @@
+# sh_test targets that wrap a Rust libtest binary (rust_test) and so must print complete
+# libtest summaries. rust_test targets themselves are identified from the BEP.
+# Regenerate with:
+#   scripts/check-rust-test-sh-wrappers.sh --write   (checked in CI)
+# For: scripts/check-rust-test-summaries.py bazel --bep F --rust-targets-file <this file>
+//:hawdb_acl_capability_tests
+//:hawdb_mvcc_joined_reads_minimal_tests
+//:hawdb_mvcc_joined_reads_tests
+//:hawdb_unit_analytics_core_general_tests
+//:hawdb_unit_analytics_rss_tests
+//:hawdb_unit_checkpoint_headroom_controls_tests
+//:hawdb_unit_checkpoint_headroom_growing_table_tests
+//:hawdb_unit_checkpoint_large_commit_interrupted_tests
+//:hawdb_unit_checkpoint_large_commit_tests
+//:hawdb_unit_checkpoint_lifecycle_tests
+//:hawdb_unit_concurrent_tests
+//:hawdb_unit_general_tests
+//:hawdb_unit_recovery_tests
+//:hawdb_unit_test_support_tests
+//crates/search:hawdb_search_acl_io_wave_tests
+//crates/search:hawdb_search_background_only_io_wave_tests
+//crates/search:hawdb_search_io_wave_tests
+//crates/search:hawdb_search_minimal_io_wave_tests
+//crates/search:hawdb_search_text_background_io_wave_tests
+//crates/search:hawdb_search_text_only_io_wave_tests
+//crates/search:hawdb_search_text_vector_io_wave_tests
+//crates/search:hawdb_search_vector_background_io_wave_tests
+//crates/search:hawdb_search_vector_only_io_wave_tests

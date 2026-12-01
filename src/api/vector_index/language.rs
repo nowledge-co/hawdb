@@ -103,6 +103,7 @@ impl VectorIndexLanguageBudget {
                 message:
                     "vector index sub-budget must leave canonical query working and result memory"
                         .into(),
+                retryable: false,
             })
             .into());
         };
@@ -267,6 +268,7 @@ impl IndexProvider<'_> {
                 budget: working,
                 budget_option: "VectorIndexLanguageBudget.index_working_bytes",
                 message: "embedding leaves no working memory for the index".into(),
+                retryable: false,
             })?;
         let embedding = request.embedding.coordinates().collect::<Vec<_>>();
         let output = match self.pin.query_vector_index(

@@ -601,14 +601,10 @@ impl GraphStore {
         let mut admission_error = None;
         let mut stopped = false;
         let result = reader.with_node_input(id, |input| {
-            if let Some(labels) = label_ids {
-                let mut matches = false;
-                for &label in labels {
-                    matches |= input.has_label(label)?;
-                }
-                if !matches {
-                    return Ok(None);
-                }
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
             }
             input
                 .decode_selection(None, |bytes| {
@@ -662,11 +658,27 @@ impl GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<ProjectedNodeRecord>> {
+        self.projected_node_for_labels_owned_admitted(id, None, required_properties, admit)
+    }
+
+    /// Admit selected properties only when the visible node matches the label pattern.
+    pub fn projected_node_for_labels_owned_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Option<ProjectedNodeRecord>> {
         record_read(|reads| reads.projected_nodes += 1);
         if self.node_tombstones.contains(&id) {
             return Ok(None);
         }
         if let Some(node) = self.nodes.get(&id) {
+            if label_ids
+                .is_some_and(|labels| !labels.iter().any(|label| node.labels.contains(label)))
+            {
+                return Ok(None);
+            }
             admit(projected_node_allocation_bytes(node, required_properties))?;
             return Ok(Some(project_node_record_ref(node, required_properties)));
         }
@@ -675,6 +687,11 @@ impl GraphStore {
         };
         let mut admission_error = None;
         let result = reader.with_node_input(id, |input| {
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
+            }
             input
                 .decode_selected(required_properties, |bytes| {
                     admit(bytes).map_err(|error| {
@@ -682,12 +699,12 @@ impl GraphStore {
                         CanonicalSegmentError::Source("graph read admission refused".into())
                     })
                 })
-                .map(|(node, ())| node)
+                .map(|(node, ())| Some(node))
         });
         if let Some(error) = admission_error {
             return Err(error);
         }
-        result.map_err(canonical_segment_error)
+        result.map_err(canonical_segment_error).map(Option::flatten)
     }
 
     pub fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
@@ -874,6 +891,9 @@ impl GraphStore {
                     admission,
                     consumer,
                 ),
+            hawdb_core::access::NodeProjectionAccess::IdSeek => Err(HawDBError::Execution(
+                "identity projection access requires an admitted node point read".into(),
+            )),
             hawdb_core::access::NodeProjectionAccess::PropertyUnion { .. } => Err(HawDBError::Execution(
                 "property-union projection access requires executor-owned deduplication admission"
                     .to_string(),
@@ -1229,20 +1249,15 @@ impl GraphStore {
         }
     }
 
+    /// Planner statistics. A small resident graph (at most
+    /// [`SYNC_STATISTICS_MAX_RECORDS`] committed records) recomputes exact
+    /// statistics on every call. Any other store returns the last refreshed
+    /// value distributions with the counts maintained at commit and never
+    /// scans the graph; commits, background statistics work and checkpoints
+    /// refresh those distributions (#2017).
     pub fn statistics(&self, catalog: &Catalog) -> GraphStatistics {
-        if !self.canonical_base_out_of_core {
-            let mut statistics = compute_statistics_with_basic(
-                &self.nodes,
-                &self.relationships,
-                Some(catalog),
-                self.basic_statistics(),
-            );
-            statistics.index_samples = compute_index_statistics_samples(
-                catalog,
-                &self.property_index,
-                &self.composite_property_index,
-            );
-            return statistics;
+        if self.optimizer_statistics_path() == OptimizerStatisticsPath::SynchronousSmallGraph {
+            return self.compute_resident_statistics(catalog, StatisticsRecomputeSite::Planning);
         }
         let mut statistics = self.checkpoint_statistics.materialize();
         retain_supported_property_statistics(&mut statistics, Some(catalog));
@@ -1252,6 +1267,44 @@ impl GraphStore {
         statistics.relationship_count = basic.relationship_count;
         statistics.label_counts = basic.label_counts;
         statistics.rel_type_counts = basic.rel_type_counts;
+        statistics
+    }
+
+    /// Committed nodes plus relationships, from the counts maintained at commit.
+    pub(super) fn committed_statistics_records(&self) -> u64 {
+        self.basic_statistics
+            .node_count
+            .saturating_add(self.basic_statistics.relationship_count)
+    }
+
+    pub(super) fn optimizer_statistics_path(&self) -> OptimizerStatisticsPath {
+        if !self.canonical_base_out_of_core
+            && self.committed_statistics_records() <= SYNC_STATISTICS_MAX_RECORDS
+        {
+            OptimizerStatisticsPath::SynchronousSmallGraph
+        } else {
+            OptimizerStatisticsPath::Cached
+        }
+    }
+
+    /// Full statistics of a resident graph, counted under `site`.
+    pub(super) fn compute_resident_statistics(
+        &self,
+        catalog: &Catalog,
+        site: StatisticsRecomputeSite,
+    ) -> GraphStatistics {
+        self.statistics_recomputes.record(site);
+        let mut statistics = compute_statistics_with_basic(
+            &self.nodes,
+            &self.relationships,
+            Some(catalog),
+            self.basic_statistics(),
+        );
+        statistics.index_samples = compute_index_statistics_samples(
+            catalog,
+            &self.property_index,
+            &self.composite_property_index,
+        );
         statistics
     }
 
@@ -1278,6 +1331,8 @@ impl GraphStore {
             )
             .map_err(HawDBError::from_storage_error);
         }
+        self.statistics_recomputes
+            .record(StatisticsRecomputeSite::Checkpoint);
         let mut statistics =
             compute_with_work_context(&self.nodes, &self.relationships, Some(catalog), basic, work)
                 .map_err(HawDBError::from_storage_error)?;

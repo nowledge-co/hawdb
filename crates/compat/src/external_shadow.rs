@@ -511,6 +511,58 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         HawDBError::Parse(message) => json_error("parse", message),
         HawDBError::Semantic(message) => json_error("semantic", message),
         HawDBError::Storage(message) => json_error("storage", message),
+        error @ HawDBError::StoragePermissionDenied { .. } => json_error("storage", error),
+        HawDBError::LiveOverlayLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "live_overlay_limit_exceeded",
+                "overlay": limit.overlay.as_str(),
+                "single_commit": limit.single_commit,
+                "commit_entries": limit.commit_entries,
+                "commit_bytes": limit.commit_bytes,
+                "retained_entries": limit.retained_entries,
+                "retained_bytes": limit.retained_bytes,
+                "max_entries": limit.max_entries,
+                "max_bytes": limit.max_bytes,
+            });
+            response
+        }
+        HawDBError::CheckpointCaptureLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "checkpoint_capture_limit_exceeded",
+                "limit": limit.limit.as_str(),
+                "requested": limit.requested,
+                "maximum": limit.maximum,
+            });
+            response
+        }
+        HawDBError::OutOfCoreDeltaLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "out_of_core_delta_limit_exceeded",
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "mutation_bytes": limit.mutation_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+                "retryable": limit.is_retryable(),
+            });
+            response
+        }
+        HawDBError::WalLimitExceeded { limit, message } => {
+            let mut response = json_error("storage", message);
+            response["error"]["details"] = serde_json::json!({
+                "kind": "wal_limit_exceeded",
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "append_bytes": limit.append_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+                "retryable": limit.is_retryable(),
+            });
+            response
+        }
         HawDBError::ProjectionBusy => json_error("storage", "search projection operation is busy"),
         HawDBError::SearchProjectionMismatch { message, .. } => json_error("storage", message),
         HawDBError::StorageIntegrity(message) => json_error("storage", message),
@@ -583,7 +635,7 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
             response
         }
         HawDBError::RuntimeAdmissionRefused(cause) => {
-            let mut response = json_error("execution", cause);
+            let mut response = json_error("execution", &cause);
             response["error"]["details"] = serde_json::json!({
                 "kind": "runtime_admission_refused",
                 "code": cause.code,
@@ -666,9 +718,18 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         error @ HawDBError::SearchProjectionEpochAdvanceRefused { .. } => {
             json_error("execution", error)
         }
+        error @ (HawDBError::SearchProjectionPrefixBehindSource { .. }
+        | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
+        | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
+        | HawDBError::SchemaMigrationRequired { .. }
+        | HawDBError::SearchProductionQualificationRefused { .. }) => {
+            json_error("execution", error)
+        }
         HawDBError::CapabilityUnavailable { capability } => {
             json_error("capability_unavailable", capability.as_str())
         }
+        // A variant added later is reported as storage until it is listed.
+        error => json_error("storage", error),
     }
 }
 
@@ -1528,9 +1589,9 @@ pub(super) fn decode_external_query_response(
             "shadow engine '{engine_name}' query response missing rows"
         ))
     })?;
-    Ok(QueryOutput {
-        rows: rows_from_json(engine_name, rows)?.into(),
-    })
+    Ok(QueryOutput::from_query_rows(
+        rows_from_json(engine_name, rows)?.into(),
+    ))
 }
 
 fn validate_external_response_request_id(
@@ -1656,13 +1717,11 @@ pub(super) fn decode_external_session_response(
                     "shadow engine '{engine_name}' session output {index} missing rows"
                 ))
             })?;
-            Ok(QueryOutput {
-                rows: rows_from_json(engine_name, rows)
+            Ok(QueryOutput::from_query_rows(rows_from_json(engine_name, rows)
                     .map_err(|error| HawDBError::or_stop(&error, || HawDBError::Execution(format!(
                         "shadow engine '{engine_name}' session output {index} row decoding failed: {error}"
                     ))))?
-                    .into(),
-            })
+                    .into()))
         })
         .collect()
 }
@@ -2219,9 +2278,7 @@ mod protocol_server_tests {
             self.executed.push(statement.cypher);
             let mut row = Row::new();
             row.insert("value".to_string(), Value::Int(self.executed.len() as i64));
-            Ok(QueryOutput {
-                rows: vec![row].into(),
-            })
+            Ok(QueryOutput::from_query_rows(vec![row].into()))
         }
     }
 

@@ -123,6 +123,9 @@ impl State {
             spills.bind_checkpoint_attempt(work);
         }
         self.select_record(node.id.0, CanonicalSegmentKind::Nodes)?;
+        let _charge = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::WriterRecords,
+        );
         if self.payload.is_none() {
             self.payload = Some(if self.source_admits {
                 Record::Checkpoint(record::node_with_preparation(
@@ -154,6 +157,9 @@ impl State {
             spills.bind_checkpoint_attempt(work);
         }
         self.select_record(relationship.id.0, CanonicalSegmentKind::Relationships)?;
+        let _charge = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::WriterRecords,
+        );
         if self.payload.is_none() {
             self.payload = Some(if self.source_admits {
                 Record::Checkpoint(record::relationship_with_preparation(
@@ -261,6 +267,9 @@ impl State {
     }
 
     fn flush_segment(&mut self) -> Result<(), CanonicalSegmentError> {
+        let _charge = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::WriterMetadata,
+        );
         if self.pending_descriptor.is_none() {
             self.pending_descriptor = Some(if self.source_admits {
                 self.accumulator.flush_retained_with_work_context(
@@ -373,6 +382,9 @@ impl State {
             ));
         }
         self.bind_attempt(work)?;
+        let _charge = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::WriterMetadata,
+        );
         if self.finish_phase == 0 {
             if !self.accumulator.is_empty() || self.pending_descriptor.is_some() {
                 self.flush_segment()?;

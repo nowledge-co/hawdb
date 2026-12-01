@@ -357,7 +357,7 @@ impl GraphStore {
         let Some(durable) = &self.durable else {
             return Ok(());
         };
-        if !durable.checkpoint_path.exists() {
+        if !fs::try_exists(&durable.checkpoint_path)? {
             if durable.checkpoint_commit_epoch != 0 {
                 return Err(HawDBError::Storage(format!(
                     "manifest checkpoint generation {} is missing",
@@ -394,23 +394,39 @@ impl GraphStore {
         } else {
             None
         };
-        if relational_checkpoint.is_none() && canonical_relational_manifest.is_none() {
-            let overflow = durable.open_bound_relational_overflow()?;
-            let rows = durable.open_bound_relational_row_pages(&overflow)?;
-            if !rows.manifest().tables.is_empty() {
-                // A layout/configuration mismatch, not corruption: the row
-                // root is intact but this reader serves resident rows only
-                // from a full-row relational file. Newer releases write none
-                // (#1737). Refuse with a typed error and change nothing.
-                return Err(HawDBError::UnsupportedStorageFormat(
-                    hawdb_core::StorageFormatError::UnsupportedFeature {
-                        format: hawdb_core::RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
-                        feature: "relational rows stored only in the canonical row-page root, without a full-row relational checkpoint file (written by a newer HawDB or by OutOfCore residency with Authoritative relational indexes); reopen with OutOfCore residency and Authoritative relational indexes, or with a newer HawDB",
-                        tag: rows.manifest().generation,
-                    },
-                ));
-            }
-        }
+        // Checkpoints whose relational rows are carried by the canonical row
+        // and overflow roots omit the legacy full-row file (#1737). Modes that
+        // serve SQL from resident rows rebuild them from those roots; earlier
+        // checkpoints that still name a full-row file decode it below.
+        let row_root_relational_checkpoint =
+            if relational_checkpoint.is_none() && canonical_relational_manifest.is_none() {
+                let overflow = durable.open_bound_relational_overflow()?;
+                let rows = durable.open_bound_relational_row_pages(&overflow)?;
+                if rows.manifest().tables.is_empty() {
+                    None
+                } else {
+                    let index_load = if config
+                        .relational_index_mode
+                        .requires_authoritative_indexes()
+                    {
+                        RelationalCheckpointIndexLoad::OmitMaterializedPostings
+                    } else {
+                        RelationalCheckpointIndexLoad::MaterializedPostings
+                    };
+                    Some(
+                        decode_relational_checkpoint_from_row_root(
+                            &durable_root_path,
+                            &rows,
+                            &overflow,
+                            RelationalDecodeLimits::checkpoint(),
+                            index_load,
+                        )
+                        .map_err(HawDBError::from_storage_error)?,
+                    )
+                }
+            } else {
+                None
+            };
         let mut decoded = hawdb_storage::checkpoint::DecodedCheckpoint::default();
         hawdb_storage::checkpoint::parse_checkpoint(body, catalog, &mut decoded)?;
         self.next_node_id = decoded.next_node_id;
@@ -424,6 +440,7 @@ impl GraphStore {
         // exactly. It may advance once across a reopen. Commits lost by a
         // crash under SyncOnCheckpoint are not part of that history.
         self.graph_change_commit_epoch = self.commit_epoch;
+        self.adjacency_change_commit_epoch = self.commit_epoch;
         if let Some(start_epoch) = decoded.search_projection_change_log_start_epoch {
             self.search_projection_change_log_start_epoch = start_epoch;
         }
@@ -525,6 +542,15 @@ impl GraphStore {
                 self.relational_state = checkpoint.state;
             }
         }
+        if let Some(checkpoint) = row_root_relational_checkpoint {
+            if checkpoint.epoch != self.commit_epoch {
+                return Err(HawDBError::Storage(format!(
+                    "relational row root epoch {} does not match graph commit epoch {}",
+                    checkpoint.epoch, self.commit_epoch
+                )));
+            }
+            self.relational_state = checkpoint.state;
+        }
         if let Some(row_root) = canonical_relational_manifest.as_ref() {
             if row_root.source_commit_epoch != self.commit_epoch {
                 return Err(HawDBError::Storage(format!(
@@ -608,6 +634,7 @@ impl GraphStore {
             }
         }
         if let Some(durable) = &mut self.durable {
+            durable.checkpoint_graph_catalog = Some(catalog.clone());
             durable.relational_checkpoint_encoded_len =
                 relational_checkpoint.map(|metadata| metadata.encoded_len);
             durable.relational_checkpoint_encoded_checksum =
@@ -692,6 +719,50 @@ impl GraphStore {
         self.replay_wal_interval_with_file(catalog, config, relational_recovery_source, &mut None)
     }
 
+    /// The recovery result of the header-only WAL anchor that a branch mount
+    /// writes for its manifest generation, without reading or writing it: a
+    /// read-only admission leaves the disposable runtime unmounted (#2029).
+    pub(super) fn replay_virtual_empty_wal_anchor(
+        &mut self,
+        config: WalReplayConfig,
+    ) -> Result<StorageRecoveryReport> {
+        let commit_epoch = self.commit_epoch;
+        let durable = self.durable.as_mut().ok_or_else(|| {
+            HawDBError::Storage("branch admission requires durable storage".to_string())
+        })?;
+        if !durable.read_only {
+            return Err(HawDBError::StorageIntegrity(
+                "a virtual WAL anchor requires a read-only branch admission".into(),
+            ));
+        }
+        let checkpoint_present = fs::try_exists(&durable.checkpoint_path)?;
+        let wal_replay_start_lsn = durable.wal_replay_start_lsn;
+        durable.next_lsn = wal_replay_start_lsn;
+        durable.wal_commit_epoch = commit_epoch;
+        Ok(StorageRecoveryReport {
+            open_timings: Default::default(),
+            durable: true,
+            recovery_mode: config.recovery_mode,
+            max_wal_replay_entries: config.max_entries,
+            max_wal_replay_bytes: config.max_bytes,
+            max_wal_record_bytes: config.max_record_bytes,
+            checkpoint_epoch: checkpoint_present.then_some(durable.checkpoint_epoch),
+            checkpoint_commit_epoch: checkpoint_present.then_some(durable.checkpoint_commit_epoch),
+            wal_present: true,
+            wal_generation: Some(durable.wal_generation),
+            wal_replay_start_lsn: Some(wal_replay_start_lsn),
+            next_lsn_after_replay: Some(wal_replay_start_lsn),
+            replayed_wal_entries: 0,
+            replayed_wal_bytes: 0,
+            torn_tail_ignored: false,
+            torn_tail_repaired: false,
+            discarded_wal_tail_bytes: 0,
+            torn_tail_reason: None,
+            wal_repair: None,
+            recovered_commit_epoch: commit_epoch,
+        })
+    }
+
     pub(super) fn replay_wal_interval_with_file(
         &mut self,
         catalog: &mut Catalog,
@@ -713,7 +784,7 @@ impl GraphStore {
         let mut torn_tail_reason = tail_repair
             .as_ref()
             .map(|_| "resumed interrupted repair of an incomplete final WAL record".to_string());
-        let checkpoint_present = durable.checkpoint_path.exists();
+        let checkpoint_present = fs::try_exists(&durable.checkpoint_path)?;
         let mut replayed_entries = 0_usize;
         let mut replayed_bytes = 0u64;
         let wal_present = captured || wal_path.exists();
@@ -1016,6 +1087,7 @@ impl GraphStore {
             operation => std::slice::from_ref(operation),
         };
         let changes_graph = operation.changes_graph();
+        let changes_adjacency = operation.changes_adjacency();
         if let Some(work) = work {
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
         }
@@ -1115,6 +1187,9 @@ impl GraphStore {
         self.commit_epoch = epoch;
         if changes_graph {
             self.graph_change_commit_epoch = epoch;
+        }
+        if changes_adjacency {
+            self.adjacency_change_commit_epoch = epoch;
         }
         self.advance_relational_row_recovery_epoch(epoch);
         Ok(())

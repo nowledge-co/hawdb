@@ -28,6 +28,7 @@ pub mod logical_type;
 pub mod numeric;
 pub mod numeric_function;
 pub mod projection;
+pub mod query_counters;
 pub mod regex;
 mod retained_heap;
 pub mod schema;
@@ -43,22 +44,27 @@ pub mod vector_index;
 
 pub use access_control::QueryAccessControlContext;
 pub use cancellation::{
-    RuntimeCancellationFuture, RuntimeCancellationReason, RuntimeCancellationToken,
-    RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire,
-    RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryReservation,
-    RuntimeMemoryTarget, RuntimeTaskContext,
+    RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeCancellationFuture,
+    RuntimeCancellationReason, RuntimeCancellationToken, RuntimeIoWaveController,
+    RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeMemoryController,
+    RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryReservation, RuntimeMemoryTarget,
+    RuntimeTaskContext, RuntimeWorkPriority, DEFAULT_MAINTENANCE_ADMISSION_WAIT,
 };
 pub use capability::{RuntimeCapabilities, RuntimeCapability};
 pub use conversion_function::ConversionFunction;
 pub use decimal::{Decimal, DecimalError, DecimalType};
 pub use error::{
-    HawDBError, ReadBudgetError, ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface,
-    ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
-    SearchProjectionEpochAdvanceRefusal, SearchProjectionRebuildRefusal, StorageFormatError,
-    TransactionRetryError, TransactionRetryReason, WalRecordLimit, WalRecordLimitError,
-    APPEND_WAL_FORMAT, LOGICAL_DUMP_FORMAT, RELATIONAL_CHECKPOINT_LAYOUT_FORMAT,
-    RELATIONAL_DURABLE_CODEC_FORMAT, RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT,
-    SEARCH_PROJECTION_MANIFEST_FORMAT, STORAGE_MANIFEST_FORMAT,
+    CheckpointCaptureLimit, CheckpointCaptureLimitError, HawDBError, LiveOverlayKind,
+    LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError, ReadBudgetError,
+    ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface, ResourceBudgetError,
+    ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionCode, RuntimeAdmissionError,
+    RuntimeAdmissionRefusal, SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    SearchProjectionRebuildRefusal, StorageFormatError, StoragePermissionReason,
+    TransactionRetryError, TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit,
+    WalRecordLimitError, APPEND_WAL_FORMAT, LOGICAL_DUMP_FORMAT,
+    RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
+    RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
+    STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
 };
 pub use graph::{LabelFunction, RelationshipDirection, RelationshipEndpoint};
 pub use graph_rag::{
@@ -82,6 +88,7 @@ pub use list_function::{
 };
 pub use logical_type::{LogicalType, VectorDimension};
 pub use numeric_function::NumericFunction;
+pub use query_counters::QueryCounters;
 pub use regex::ValidatedRegex;
 #[doc(hidden)]
 pub use retained_heap::{checked_retained_heap_sum, RetainedHeapBytes};
