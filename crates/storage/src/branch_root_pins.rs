@@ -165,6 +165,13 @@ impl RootRegistry {
         registry.pin_locked(root)
     }
 
+    pub(crate) fn try_publication(self: &Arc<Self>) -> io::Result<RootPublication<'_>> {
+        Ok(RootPublication {
+            registry: self,
+            _metadata: CatalogMetadataLease::acquire(&self.project_directory)?,
+        })
+    }
+
     pub(crate) fn publication(self: &Arc<Self>) -> io::Result<RootPublication<'_>> {
         Ok(RootPublication {
             registry: self,

@@ -102,6 +102,21 @@ as described below. Large inline records and a large block count may therefore
 require capacity above the default floor. Records exceeding the inline codec
 limit select the monolithic property-spill path during sizing preflight.
 
+Candidate branch-root preparation separately authenticates metadata with a
+retained cursor. It streams table bytes into a pre-admitted entry inventory,
+then derives and authenticates one bounded descriptor page at a time. It does
+not reconstruct a complete encoded table or descriptor tree in an uncancellable
+step. Cold project-to-branch import authenticates and copies one data block at
+a time; its admitted block buffer and optional table wire encoding survive
+work refusal until publication completes. Their limits remain the existing
+block/table codec limits. Full table/descriptor binding checks are preserved;
+only a completed verifier can issue the receipt accepted by root construction.
+That receipt retains the original counted native object-directory handle and
+is checked again before root pinning. Descriptor capacity refusal remains typed
+and retains the owned cursor. Catalog publication uses a nonblocking attempt,
+so contention yields work while retaining completed verification and unpublished
+custody. It never makes an incomplete candidate authoritative.
+
 Automatic block reclamation reads a table through one 64 KiB buffer and a
 116-byte wire frame. It never retains the full table encoding, a decoded table
 vector or a second block-reference vector. All cached roots of one admitted

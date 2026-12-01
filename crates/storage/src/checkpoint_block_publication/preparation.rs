@@ -154,7 +154,14 @@ impl GenerationPreparation {
             Err(CheckpointOperationError::Work(error)) => {
                 Err(CheckpointBlockPublicationError::Work(error))
             }
-            Err(CheckpointOperationError::Operation(error)) => Err(error),
+            Err(CheckpointOperationError::Operation(error)) => {
+                if let Some(resource) = hawdb_core::error::file_descriptor_error(&error) {
+                    return Err(work
+                        .record_failure(CheckpointWorkError::FileDescriptors(resource))
+                        .into());
+                }
+                Err(error)
+            }
         }
     }
 

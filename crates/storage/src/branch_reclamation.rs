@@ -335,7 +335,7 @@ pub(crate) fn reclaim_owned_project(
         let mut progress = block_work.progress.lock().map_err(|_| {
             HawDBError::StorageIntegrity("block mark progress mutex poisoned".into())
         })?;
-        progress.configure(
+        let mut progress = progress.scoped_work(
             crate::immutable_object::BlockMarkProgress::DEFAULT_MEMORY_BYTES,
             block_work.work.cloned().unwrap_or_default(),
         );

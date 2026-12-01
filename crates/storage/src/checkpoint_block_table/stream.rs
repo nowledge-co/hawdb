@@ -115,6 +115,123 @@ impl TableStream {
     }
 }
 
+/// An admitted entry inventory for callers that need deterministic descriptor
+/// verification. Reclamation uses `TableStream` alone and retains no table Vec.
+pub(crate) struct TableDecoder {
+    stream: TableStream,
+    entries: Vec<CheckpointBlockEntry>,
+    expected_entries: usize,
+    kinds: std::collections::BTreeSet<CheckpointBlockKind>,
+    spills: bool,
+    memory: crate::background::CheckpointAllocationOwner,
+}
+
+impl TableDecoder {
+    pub(crate) fn new(
+        encoded_len: usize,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> std::result::Result<
+        Self,
+        crate::background::CheckpointOperationError<CheckpointBlockTableError>,
+    > {
+        use crate::background::{CheckpointOperationError, CheckpointWorkError};
+        let stream = TableStream::new(encoded_len).map_err(CheckpointOperationError::Operation)?;
+        let count = (encoded_len - BLOCK_TABLE_HEADER_BYTES - BLOCK_TABLE_DIGEST_BYTES)
+            / BLOCK_TABLE_ENTRY_BYTES;
+        let bytes = count
+            .checked_mul(std::mem::size_of::<CheckpointBlockEntry>())
+            .and_then(|bytes| bytes.checked_add(4096))
+            .ok_or(CheckpointOperationError::Operation(
+                CheckpointBlockTableError::Corrupt("decoded block table capacity overflows"),
+            ))?;
+        let unit = work.start_unit().map_err(CheckpointOperationError::Work)?;
+        let mut memory = crate::background::CheckpointAllocationOwner::default();
+        memory
+            .reserve(bytes, work)
+            .map_err(CheckpointOperationError::Work)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count).map_err(|error| {
+            CheckpointOperationError::Work(work.record_failure(CheckpointWorkError::Allocation {
+                bytes: bytes as u64,
+                reason: error.to_string(),
+            }))
+        })?;
+        if entries.capacity() != count {
+            return Err(CheckpointOperationError::Work(work.record_failure(
+                CheckpointWorkError::Allocation {
+                    bytes: bytes as u64,
+                    reason: "decoded table exceeds its admitted capacity".into(),
+                },
+            )));
+        }
+        unit.finish();
+        Ok(Self {
+            stream,
+            entries,
+            expected_entries: count,
+            kinds: Default::default(),
+            spills: false,
+            memory,
+        })
+    }
+
+    /// The authentication caller owns this bounded unit and its read scratch.
+    /// No work or allocation admission occurs after a chunk starts consuming.
+    pub(crate) fn feed(&mut self, mut input: &[u8]) -> Result<(), CheckpointBlockTableError> {
+        if input.len() > 64 * 1024 {
+            return Err(CheckpointBlockTableError::Corrupt(
+                "table decoder chunk exceeds its work bound",
+            ));
+        }
+        while !input.is_empty() {
+            if let Some(entry) = self.stream.next(&mut input)? {
+                if self.entries.len() == self.expected_entries {
+                    return Err(CheckpointBlockTableError::Corrupt(
+                        "decoded table exceeds its admitted entry count",
+                    ));
+                }
+                self.kinds.insert(entry.kind);
+                self.spills |= entry.spill_namespace.is_some();
+                self.entries.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn finish(
+        self,
+    ) -> Result<
+        (
+            CheckpointBlockTable,
+            std::collections::BTreeSet<CheckpointBlockKind>,
+            bool,
+            crate::background::CheckpointAllocationOwner,
+        ),
+        CheckpointBlockTableError,
+    > {
+        if !self.stream.is_complete() || self.entries.len() != self.expected_entries {
+            return Err(CheckpointBlockTableError::Corrupt(
+                "decoded table is incomplete",
+            ));
+        }
+        // Only feed can populate this private Vec, from the same validating
+        // stream used by the allocation-free marker. No full-table rescan.
+        Ok((
+            CheckpointBlockTable {
+                entries: self.entries,
+            },
+            self.kinds,
+            self.spills,
+            self.memory,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

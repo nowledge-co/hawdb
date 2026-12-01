@@ -43,6 +43,26 @@ Coverage:
   `store::immutable_root::tests::unpublished_block_publication`, existing storage
   unit lane; replay with
   `cargo test --locked -p hawdb-storage --lib foreign_reclamation_preserves_block_preparation_before_candidate_pin`;
+- candidate-root block metadata authentication has a retained cursor: a
+  600-entry table crosses a 64 KiB read boundary, and a 129-block cold project
+  namespace imports all block/table/descriptor/manifest objects under two I/O
+  admissions per attempt. Table inventory and bounded decode/copy scratch are
+  admitted before allocation. Both modes preserve an older complete generation
+  and the same completed receipt across retry. Additional cases reject a
+  corrupt descriptor without repairing it, reject an incomplete but correctly
+  encoded descriptor binding, refuse table allocation before opening it, reject
+  native namespace replacement, and retain original custody through descriptor
+  capacity refusal before/after capture and during descriptor authentication.
+  Source fixture files use direct installation to isolate verification/import;
+  this is not a source-publication power-loss qualification. Owner:
+  `checkpoint_block_publication::verification::tests`, existing storage unit lane;
+  replay: `cargo test --locked -p hawdb-storage --lib checkpoint_block_publication::verification::tests`;
+- real candidate bootstrap retains decoded table progress across cancellation
+  before root pinning, then retains its completed verification on catalog
+  publication contention. A fresh context publishes and exact graph reads
+  survive reopen under both durability modes. Owner:
+  `store::graph_checkpoint::preparation_state_tests`, existing storage unit lane;
+  replay: `cargo test --locked -p hawdb-storage --lib candidate_block_metadata_verification_resumes_before_root_pin_and_reopens`;
 - failpoints after block, table, descriptor page and generation-manifest
   publication, each verified to leave the previous complete generation;
 - bounded automatic reclamation with a zero block-metadata budget: the complete
@@ -70,6 +90,14 @@ Coverage:
   Owner: `checkpoint_block_publication::tests`; existing storage unit lane,
   unchanged 4 MiB pass allowance and fixture scope. Replay:
   `cargo test --locked -p hawdb-storage --lib automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget`;
+- reclamation retains allocation permits for live cached marks but releases the
+  caller task context at every invocation exit, including errors and unwinding.
+  This prevents an empty mark cache from retaining a maintenance floor or a
+  full caller reservation after checkpoint/compaction. Owner:
+  `immutable_object::block_mark::tests`, existing storage unit lane; replay:
+  `cargo test --locked -p hawdb-storage --lib empty_mark_scope_releases_caller_context_on_return_error_and_unwind`.
+  Existing admission/compaction idle-governor assertions remain unchanged in
+  their required root and checkpoint-controls CI lanes;
 - shared mark-ledger ownership rejects a second root before allocation,
   distinguishes local-cap refusal from controller refusal, resumes after
   either limit recovers, and releases both owners' permits

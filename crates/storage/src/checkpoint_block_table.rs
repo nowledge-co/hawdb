@@ -29,7 +29,7 @@ mod preparation;
 pub(crate) use preparation::TablePreparation;
 
 mod stream;
-pub(crate) use stream::TableStream;
+pub(crate) use stream::{TableDecoder, TableStream};
 
 pub const BLOCK_TABLE_MAGIC: &[u8; 8] = b"SKNBLT01";
 pub const BLOCK_TABLE_FORMAT_VERSION: u16 = 2;
@@ -72,6 +72,10 @@ impl CheckpointBlockTable {
         let table = Self { entries };
         table.validate()?;
         Ok(table)
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<CheckpointBlockEntry> {
+        self.entries
     }
 
     pub fn entries(&self) -> &[CheckpointBlockEntry] {

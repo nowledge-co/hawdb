@@ -147,6 +147,11 @@ impl CheckpointPreparation {
                 Err(HawDBError::from_storage_error(error))
             }
             Err(crate::background::CheckpointOperationError::Operation(error)) => {
+                if let Some(resource) = hawdb_core::error::file_descriptor_error(&error) {
+                    return Err(HawDBError::from_storage_error(work.record_failure(
+                        crate::background::CheckpointWorkError::FileDescriptors(resource),
+                    )));
+                }
                 self.check_source_after_bootstrap_failure(&error, work);
                 // A partial mount or physical error cannot reuse mutated roots.
                 // Discard private artifacts, then rebuild from the same source.

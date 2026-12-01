@@ -199,6 +199,8 @@ pub struct CheckpointCandidate {
     wal_sync_pending: bool,
     replay_interrupted: bool,
     branch_root: Option<PreparedCheckpointBranchRoot>,
+    block_verification: Option<crate::checkpoint_block_publication::GenerationVerification>,
+    verified_block: Option<Arc<crate::checkpoint_block_publication::VerifiedGeneration>>,
     owns_branch_wal: bool,
     recovery_source: Option<RelationalRecoverySourceBuilder>,
     recovery_selectors: [Option<crate::relational::PreparedRelationalRecoverySelector>; 2],
@@ -550,6 +552,8 @@ impl GraphStore {
             catalog: Some(catalog.clone()),
             prepared: Some(prepared),
             branch_root: None,
+            block_verification: None,
+            verified_block: None,
             owns_branch_wal: false,
             failed: false,
             retain_artifacts: false,
@@ -780,6 +784,18 @@ impl CheckpointCandidate {
         self.branch_root.as_ref().map(|root| root.head.sealed_root)
     }
 
+    #[cfg(test)]
+    pub(super) fn block_generation_verified_for_test(&self) -> bool {
+        self.verified_block.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn block_verification_state_for_test(&self) -> Option<usize> {
+        self.block_verification
+            .as_ref()
+            .map(|verification| verification.decoded_table_entries_for_test())
+    }
+
     pub(super) fn bootstrap_with_work_context(
         &mut self,
         work: &crate::background::CheckpointWorkContext,
@@ -821,7 +837,42 @@ impl CheckpointCandidate {
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
             let store = self.store.as_mut().expect("candidate owns a runtime");
             let manifest = self.bootstrap_manifest.expect("mounted candidate manifest");
-            self.branch_root = store.prepare_checkpoint_branch_root(manifest, Some(work))?;
+            if let Some(branch) = store
+                .durable
+                .as_ref()
+                .and_then(|durable| durable.branch_runtime.as_ref())
+                && let Some(block_manifest) = manifest.checkpoint_block_manifest_reference()
+            {
+                if self.block_verification.is_none() {
+                    let fallback = branch
+                        .catalog_path()
+                        .parent()
+                        .and_then(|parent| parent.parent())
+                        .map(Path::to_path_buf);
+                    self.block_verification = Some(
+                        crate::checkpoint_block_publication::GenerationVerification::new(
+                            branch.immutable_store_root(),
+                            fallback,
+                            block_manifest,
+                        ),
+                    );
+                }
+                while self.verified_block.is_none() {
+                    self.verified_block = self
+                        .block_verification
+                        .as_mut()
+                        .expect("owned block generation verification")
+                        .advance(work)
+                        .map_err(crate::checkpoint_block_publication::CheckpointBlockPublicationError::into_checkpoint_read_error)?;
+                }
+            }
+            self.branch_root = store.prepare_checkpoint_branch_root(
+                manifest,
+                self.verified_block.as_deref(),
+                work,
+            )?;
+            self.block_verification = None;
+            self.verified_block = None;
             if self.branch_root.is_some() {
                 // Complete candidate root custody replaces the conservative
                 // unpublished lease before potentially long suffix replay.

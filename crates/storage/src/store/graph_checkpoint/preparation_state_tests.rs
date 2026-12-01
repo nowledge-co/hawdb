@@ -832,3 +832,166 @@ fn private_bootstrap_integrity_failure_preserves_verified_source_readers() {
     assert!(store.storage_handle_poisoned());
     assert!(reader.storage_handle_poisoned());
 }
+
+#[test]
+fn candidate_block_metadata_verification_resumes_before_root_pin_and_reopens() {
+    for durability in [
+        DurabilityPolicy::SyncOnEveryWrite,
+        DurabilityPolicy::SyncOnCheckpoint,
+    ] {
+        let fixture = crate::store::immutable_root::tests::BranchFixture::new();
+        let (mut store, mut catalog) = fixture.admit(fixture.main, durability).into_parts();
+        store.checkpoint_block_mode = crate::config::CheckpointBlockMode::Block;
+        store
+            .create_node(
+                &mut catalog,
+                "Seed",
+                BTreeMap::from([(
+                    "body".into(),
+                    Value::String("owned metadata verification".repeat(4096)),
+                )]),
+            )
+            .unwrap();
+        let expected: BTreeMap<_, _> = store
+            .node_records_owned()
+            .map(|node| {
+                let node = node.unwrap();
+                (node.id, node)
+            })
+            .collect();
+        let old_head = *store.admitted_branch_head().unwrap();
+        let head_path = store
+            .durable
+            .as_ref()
+            .unwrap()
+            .branch_runtime
+            .as_ref()
+            .unwrap()
+            .head_path()
+            .to_path_buf();
+        let source_epoch = store.commit_epoch();
+        let mut frame = store
+            .begin_checkpoint_preparation(&catalog)
+            .unwrap()
+            .unwrap();
+        let unrestricted = crate::background::CheckpointWorkContext::default();
+        let prepared = frame
+            .prepare_with_work_context(&unrestricted)
+            .unwrap()
+            .unwrap();
+        frame.bootstrap = Some(frame.source.checkpoint_candidate_from_prepared(
+            &frame.catalog,
+            prepared,
+            &unrestricted,
+        ));
+        let mut verification_started = false;
+        let mut stopped_inside_table = false;
+        for attempt in 1..128 {
+            let probe = Arc::new(CheckpointWorkProbe::default());
+            // Reach the existing mount boundary, then admit exactly one I/O
+            // wave per fresh attempt through the new retained verifier.
+            probe.cancel_on_io_wave.store(
+                if verification_started { 2 } else { attempt },
+                Ordering::SeqCst,
+            );
+            let scheduler = scheduler();
+            let work = probe.context(scheduler.clone());
+            let result = work.classify(|work| frame.prepare_candidate_with_work_context(work));
+            probe.assert_released(&scheduler);
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::background::CheckpointOperationError::Work(_))
+                ),
+                "must stop before completing the candidate: {result:?}"
+            );
+            if let Some(entries) = frame
+                .bootstrap
+                .as_ref()
+                .and_then(CheckpointCandidate::block_verification_state_for_test)
+            {
+                verification_started = true;
+                if entries > 0 {
+                    stopped_inside_table = true;
+                    assert!(frame
+                        .bootstrap
+                        .as_ref()
+                        .unwrap()
+                        .prepared_branch_root_for_test()
+                        .is_none());
+                    break;
+                }
+            }
+        }
+        assert!(
+            stopped_inside_table,
+            "did not observe a retained decoded table before root pin"
+        );
+        assert_eq!(
+            crate::branch_head::read_branch_head(&head_path).unwrap(),
+            old_head
+        );
+        let metadata = crate::branch_catalog::CatalogMetadataLease::acquire(
+            head_path.parent().unwrap().parent().unwrap(),
+        )
+        .unwrap();
+        let refused = unrestricted.classify(|work| frame.prepare_candidate_with_work_context(work));
+        assert!(matches!(
+            refused,
+            Err(crate::background::CheckpointOperationError::Work(
+                crate::background::CheckpointWorkError::Contended("candidate root publication")
+            ))
+        ));
+        assert!(frame
+            .bootstrap
+            .as_ref()
+            .unwrap()
+            .block_generation_verified_for_test());
+        assert!(frame
+            .bootstrap
+            .as_ref()
+            .unwrap()
+            .prepared_branch_root_for_test()
+            .is_none());
+        assert_eq!(
+            crate::branch_head::read_branch_head(&head_path).unwrap(),
+            old_head
+        );
+        drop(metadata);
+        let mut candidate = frame
+            .prepare_candidate_with_work_context(&unrestricted)
+            .unwrap()
+            .unwrap();
+        drop(frame);
+        let pins =
+            crate::read_view::PhysicalGenerationPins::from_views([store.published_read_view()]);
+        catalog = store
+            .publish_checkpoint_candidate(&mut candidate, Some(source_epoch), &pins)
+            .unwrap();
+        assert!(store
+            .durable
+            .as_ref()
+            .unwrap()
+            .checkpoint_block_manifest
+            .is_some());
+        assert_ne!(
+            crate::branch_head::read_branch_head(&head_path)
+                .unwrap()
+                .sealed_root,
+            old_head.sealed_root
+        );
+        drop(candidate);
+        drop(store);
+        drop(catalog);
+        let reopened = fixture.admit(fixture.main, durability);
+        let actual: BTreeMap<_, _> = reopened
+            .store()
+            .node_records_owned()
+            .map(|node| {
+                let node = node.unwrap();
+                (node.id, node)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}

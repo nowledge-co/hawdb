@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::background::{CheckpointOperationError, CheckpointWorkContext};
-use crate::immutable_object::ObjectPublication;
+use crate::immutable_object::{ObjectAuthentication, ObjectPublication};
 
 type Result<T> = std::result::Result<T, CheckpointOperationError<CheckpointBlockDescriptorError>>;
 
@@ -35,16 +35,144 @@ enum Level {
     Root,
 }
 
+#[derive(Clone, Copy)]
+enum PageMode {
+    Publish,
+    Verify,
+    VerifyAndCopy,
+}
+
+struct PageVerification {
+    reference: ObjectReference,
+    authentication: Option<ObjectAuthentication>,
+    bytes: Option<Vec<u8>>,
+}
+
+struct PageOperation {
+    publication: Option<ObjectPublication>,
+    verification: Option<PageVerification>,
+}
+
+impl PageOperation {
+    fn new(
+        mode: PageMode,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<Self, CheckpointBlockDescriptorError> {
+        if matches!(mode, PageMode::Publish) {
+            return Ok(Self {
+                publication: Some(ObjectPublication::new(
+                    ObjectKind::CheckpointBlockDescriptor,
+                    BLOCK_DESCRIPTOR_FORMAT_VERSION,
+                    bytes,
+                )?),
+                verification: None,
+            });
+        }
+        let reference = ObjectReference::for_bytes(
+            ObjectKind::CheckpointBlockDescriptor,
+            BLOCK_DESCRIPTOR_FORMAT_VERSION,
+            &bytes,
+        );
+        Ok(Self {
+            publication: None,
+            verification: Some(PageVerification {
+                reference,
+                authentication: None,
+                bytes: matches!(mode, PageMode::VerifyAndCopy).then_some(bytes),
+            }),
+        })
+    }
+
+    fn advance(
+        &mut self,
+        store: &mut ImmutableObjectStore,
+        source: Option<&ImmutableObjectStore>,
+        work: &CheckpointWorkContext,
+    ) -> Result<Option<ObjectReference>> {
+        if let Some(verification) = &mut self.verification {
+            let source = source.ok_or(CheckpointOperationError::Operation(
+                CheckpointBlockDescriptorError::Corrupt(
+                    "descriptor verification has no source namespace",
+                ),
+            ))?;
+            if verification.authentication.is_none() {
+                verification.authentication = Some(
+                    ObjectAuthentication::open(source, verification.reference, work).map_err(
+                        |error| {
+                            CheckpointOperationError::Operation(
+                                CheckpointBlockDescriptorError::Object(error),
+                            )
+                        },
+                    )?,
+                );
+                return Ok(None);
+            }
+            if !verification
+                .authentication
+                .as_mut()
+                .expect("retained descriptor authentication")
+                .advance(source, work, |_| Ok(()))
+                .map_err(|error| {
+                    CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(
+                        error,
+                    ))
+                })?
+            {
+                return Ok(None);
+            }
+            if let Some(bytes) = verification.bytes.take() {
+                self.publication = Some(
+                    ObjectPublication::new(
+                        ObjectKind::CheckpointBlockDescriptor,
+                        BLOCK_DESCRIPTOR_FORMAT_VERSION,
+                        bytes,
+                    )
+                    .map_err(|error| {
+                        CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(
+                            error,
+                        ))
+                    })?,
+                );
+            }
+            if self.publication.is_none() {
+                return Ok(Some(verification.reference));
+            }
+        }
+        let output = self
+            .publication
+            .as_mut()
+            .expect("owned descriptor publication")
+            .advance(store, work)
+            .map_err(|error| {
+                CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(error))
+            })?;
+        let Some((actual, _)) = output else {
+            return Ok(None);
+        };
+        if self
+            .verification
+            .as_ref()
+            .is_some_and(|verification| verification.reference != actual)
+        {
+            return Err(CheckpointOperationError::Operation(
+                CheckpointBlockDescriptorError::Corrupt("copied descriptor identity changed"),
+            ));
+        }
+        Ok(Some(actual))
+    }
+}
+
 struct Pending {
     level: Level,
     first: u64,
     last: u64,
-    publication: ObjectPublication,
+    operation: PageOperation,
 }
 
 pub(crate) struct DescriptorPreparation {
     table: ObjectReference,
     kind: CheckpointBlockKind,
+    mode: PageMode,
     cursor: usize,
     leaf: Vec<RangeEntry>,
     directory: Vec<RangeEntry>,
@@ -58,6 +186,7 @@ impl DescriptorPreparation {
         Self {
             table,
             kind,
+            mode: PageMode::Publish,
             cursor: 0,
             leaf: Vec::new(),
             directory: Vec::new(),
@@ -67,12 +196,54 @@ impl DescriptorPreparation {
         }
     }
 
+    pub(crate) fn for_verification(
+        kind: CheckpointBlockKind,
+        table: ObjectReference,
+        copy: bool,
+    ) -> Self {
+        Self {
+            mode: if copy {
+                PageMode::VerifyAndCopy
+            } else {
+                PageMode::Verify
+            },
+            ..Self::new(kind, table)
+        }
+    }
+
+    pub(crate) fn advance_verification(
+        &mut self,
+        table: &crate::checkpoint_block_publication::PublishedCheckpointBlockTable,
+        source: &ImmutableObjectStore,
+        target: &mut ImmutableObjectStore,
+        work: &CheckpointWorkContext,
+    ) -> Result<Option<DescriptorReceipt>> {
+        if matches!(self.mode, PageMode::Publish) {
+            return Err(CheckpointOperationError::Operation(
+                CheckpointBlockDescriptorError::Corrupt(
+                    "publishing builder cannot authenticate a descriptor",
+                ),
+            ));
+        }
+        self.advance_inner(table, target, Some(source), work)
+    }
+
     /// The owner retains the authenticated table and buffer admission for the
     /// lifetime of this cursor. Each call accepts one entry or one page step.
     pub(crate) fn advance(
         &mut self,
         table: &crate::checkpoint_block_publication::PublishedCheckpointBlockTable,
         store: &mut ImmutableObjectStore,
+        work: &CheckpointWorkContext,
+    ) -> Result<Option<DescriptorReceipt>> {
+        self.advance_inner(table, store, None, work)
+    }
+
+    fn advance_inner(
+        &mut self,
+        table: &crate::checkpoint_block_publication::PublishedCheckpointBlockTable,
+        store: &mut ImmutableObjectStore,
+        source: Option<&ImmutableObjectStore>,
         work: &CheckpointWorkContext,
     ) -> Result<Option<DescriptorReceipt>> {
         work.checkpoint().map_err(CheckpointOperationError::Work)?;
@@ -87,10 +258,8 @@ impl DescriptorPreparation {
             return Ok(Some(result));
         }
         if let Some(pending) = &mut self.pending {
-            let output = pending.publication.advance(store, work).map_err(|error| {
-                CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(error))
-            })?;
-            let Some((reference, _)) = output else {
+            let output = pending.operation.advance(store, source, work)?;
+            let Some(reference) = output else {
                 return Ok(None);
             };
             let pending = self.pending.take().expect("owned page publication");
@@ -154,16 +323,8 @@ impl DescriptorPreparation {
                 level: Level::Root,
                 first: 0,
                 last: 0,
-                publication: ObjectPublication::new(
-                    ObjectKind::CheckpointBlockDescriptor,
-                    BLOCK_DESCRIPTOR_FORMAT_VERSION,
-                    encoded,
-                )
-                .map_err(|error| {
-                    CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(
-                        error,
-                    ))
-                })?,
+                operation: PageOperation::new(self.mode, encoded)
+                    .map_err(CheckpointOperationError::Operation)?,
             });
         }
         unit.finish();
@@ -184,14 +345,8 @@ impl DescriptorPreparation {
             level: Level::Leaf,
             first,
             last,
-            publication: ObjectPublication::new(
-                ObjectKind::CheckpointBlockDescriptor,
-                BLOCK_DESCRIPTOR_FORMAT_VERSION,
-                encoded,
-            )
-            .map_err(|error| {
-                CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(error))
-            })?,
+            operation: PageOperation::new(self.mode, encoded)
+                .map_err(CheckpointOperationError::Operation)?,
         });
         Ok(())
     }
@@ -213,14 +368,8 @@ impl DescriptorPreparation {
             level: Level::Directory,
             first,
             last,
-            publication: ObjectPublication::new(
-                ObjectKind::CheckpointBlockDescriptor,
-                BLOCK_DESCRIPTOR_FORMAT_VERSION,
-                encoded,
-            )
-            .map_err(|error| {
-                CheckpointOperationError::Operation(CheckpointBlockDescriptorError::Object(error))
-            })?,
+            operation: PageOperation::new(self.mode, encoded)
+                .map_err(CheckpointOperationError::Operation)?,
         });
         Ok(())
     }

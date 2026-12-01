@@ -175,7 +175,15 @@ impl Display for CheckpointBlockDescriptorError {
     }
 }
 
-impl std::error::Error for CheckpointBlockDescriptorError {}
+impl std::error::Error for CheckpointBlockDescriptorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Table(error) => Some(error),
+            Self::Object(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<CheckpointBlockTableError> for CheckpointBlockDescriptorError {
     fn from(error: CheckpointBlockTableError) -> Self {

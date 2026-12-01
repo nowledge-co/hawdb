@@ -24,6 +24,29 @@ pub(super) struct RootScanMemory {
     _owner: Owner,
 }
 
+/// The caller's task/scheduler context belongs to one reclamation invocation.
+/// Cached allocations keep only their actual memory permits, never this scope.
+pub(crate) struct BlockMarkWorkScope<'a> {
+    progress: &'a mut BlockMarkProgress,
+}
+
+impl std::ops::Deref for BlockMarkWorkScope<'_> {
+    type Target = BlockMarkProgress;
+    fn deref(&self) -> &Self::Target {
+        self.progress
+    }
+}
+impl std::ops::DerefMut for BlockMarkWorkScope<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.progress
+    }
+}
+impl Drop for BlockMarkWorkScope<'_> {
+    fn drop(&mut self) {
+        self.progress.work = CheckpointWorkContext::default();
+    }
+}
+
 struct MetadataRead {
     reference: ObjectReference,
     file: File,
@@ -59,6 +82,15 @@ struct Mark {
 
 impl BlockMarkProgress {
     pub(crate) const DEFAULT_MEMORY_BYTES: usize = memory::DEFAULT_LIMIT;
+
+    pub(crate) fn scoped_work(
+        &mut self,
+        limit: usize,
+        work: CheckpointWorkContext,
+    ) -> BlockMarkWorkScope<'_> {
+        self.configure(limit, work);
+        BlockMarkWorkScope { progress: self }
+    }
 
     pub(crate) fn configure(&mut self, limit: usize, work: CheckpointWorkContext) {
         if work.memory_ceiling() == 0
@@ -408,4 +440,40 @@ fn reserve_mark(
             ))
         })?;
     memory.reserve_to(total, work).map_err(block_work_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_mark_scope_releases_caller_context_on_return_error_and_unwind() {
+        for exit in 0..3 {
+            let controller =
+                crate::background::checkpoint_charge_tests::BudgetController::new(1024 * 1024);
+            let weak = Arc::downgrade(&controller);
+            let mut progress = BlockMarkProgress::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let scope = progress
+                    .scoped_work(BlockMarkProgress::DEFAULT_MEMORY_BYTES, controller.work());
+                assert!(scope.work.has_memory_admission());
+                match exit {
+                    0 => Ok(()),
+                    1 => Err(()),
+                    _ => panic!("test-only unwind while reclamation owns a task context"),
+                }
+            }));
+            match exit {
+                0 => assert!(matches!(result, Ok(Ok(())))),
+                1 => assert!(matches!(result, Ok(Err(())))),
+                _ => assert!(result.is_err()),
+            }
+            drop(controller);
+            assert!(
+                weak.upgrade().is_none(),
+                "a caller controller outlived empty reclamation scope {exit}"
+            );
+            assert!(!progress.work.has_memory_admission());
+        }
+    }
 }

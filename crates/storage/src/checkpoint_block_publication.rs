@@ -51,6 +51,9 @@ use crate::immutable_object::{
 };
 use std::fmt::{self, Display, Formatter};
 
+mod verification;
+pub(crate) use verification::{GenerationVerification, VerifiedGeneration};
+
 mod preparation;
 pub(crate) use preparation::{GenerationPreparation, InlineTableReceipt};
 
@@ -377,6 +380,21 @@ pub enum CheckpointBlockPublicationError {
     MetadataBudgetExceeded,
 }
 
+impl CheckpointBlockPublicationError {
+    pub(crate) fn into_checkpoint_read_error(self) -> hawdb_core::HawDBError {
+        let error = match self {
+            Self::Work(error) => return hawdb_core::HawDBError::from_storage_error(error),
+            error => error,
+        };
+        match hawdb_core::HawDBError::from_storage_error(error) {
+            hawdb_core::HawDBError::Storage(message) => {
+                hawdb_core::HawDBError::StorageIntegrity(message)
+            }
+            error => error,
+        }
+    }
+}
+
 impl Display for CheckpointBlockPublicationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -403,7 +421,21 @@ impl Display for CheckpointBlockPublicationError {
     }
 }
 
-impl std::error::Error for CheckpointBlockPublicationError {}
+impl std::error::Error for CheckpointBlockPublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Work(error) => Some(error),
+            Self::Plan(error) => Some(error),
+            Self::Table(error) => Some(error),
+            Self::Block(error) => Some(error),
+            Self::Payload(error) => Some(error),
+            Self::Descriptor(error) => Some(error),
+            Self::Manifest(error) => Some(error),
+            Self::Object(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<crate::background::CheckpointWorkError> for CheckpointBlockPublicationError {
     fn from(error: crate::background::CheckpointWorkError) -> Self {
