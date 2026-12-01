@@ -235,6 +235,7 @@ impl DurableStore {
             &branch.head,
             crate::branch_reclamation::BranchReclamationLimits::automatic(),
             crate::branch_reclamation::ReclamationTrigger::Automatic,
+            &branch.block_mark_progress,
         ) {
             Ok(report) => (
                 object_debt_from_report(&report, previous),

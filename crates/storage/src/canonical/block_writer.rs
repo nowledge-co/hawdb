@@ -150,9 +150,10 @@ impl BlockPreparation {
         self.bind_attempt(work)?;
         let unit = work.start_unit()?;
         let payload = encode_node_with_property_spills(node, None, None)?;
-        self.accumulator.add_node_properties(node, Some(work))?;
         unit.finish();
-        self.append_record(node.id.0, &payload, None)?;
+        self.select_destination(node.id.0, payload.len())?;
+        self.accumulator.add_node_properties(node, Some(work))?;
+        self.accumulator.push(node.id.0, &payload, None)?;
         Ok(())
     }
 
@@ -280,12 +281,21 @@ impl BlockPreparation {
         payload: &[u8],
         endpoints: Option<(u64, u64)>,
     ) -> Result<(), CanonicalSegmentError> {
+        self.select_destination(id, payload.len())?;
+        self.accumulator.push(id, payload, endpoints)?;
+        Ok(())
+    }
+
+    fn select_destination(
+        &mut self,
+        id: u64,
+        payload_len: usize,
+    ) -> Result<(), CanonicalSegmentError> {
         self.work.checkpoint()?;
         let bucket_start = id / self.bucket_keys * self.bucket_keys;
         let bucket_end = bucket_start.saturating_add(self.bucket_keys - 1);
         if !self.accumulator.is_empty()
-            && (bucket_start != self.bucket_start
-                || self.accumulator.would_exceed(id, payload.len()))
+            && (bucket_start != self.bucket_start || self.accumulator.would_exceed(id, payload_len))
         {
             let work = self.work.clone();
             let previous_bucket = self.bucket_start;
@@ -301,7 +311,6 @@ impl BlockPreparation {
             self.bucket_end = bucket_end;
             self.part = 0;
         }
-        self.accumulator.push(id, payload, endpoints)?;
         Ok(())
     }
 

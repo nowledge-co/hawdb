@@ -235,6 +235,7 @@ fn an_object_leased_while_another_retires_stays_pending_and_the_sweep_succeeds()
                         skip_unverifiable: true,
                     },
                     &mut || Ok(()),
+                    None,
                 )
         });
         let first = pause.wait_paused(LIMIT).unwrap();

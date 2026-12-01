@@ -17,8 +17,9 @@
 //! This module connects canonical record encoding to the block planner,
 //! publication and descriptor reader. Block payloads carry canonical records
 //! with values encoded inline; no immutable spill namespace is involved yet.
-//! The writer and reader are storage-layer APIs; GraphStore still uses its
-//! monolithic canonical segment path until activation wiring lands.
+//! The writer and reader are storage-layer APIs. GraphStore selects the
+//! block-backed canonical segment path with `CheckpointBlockMode::Block`;
+//! the default layout and spill-dependent checkpoints remain monolithic.
 
 use crate::canonical::{self, CanonicalSegmentError};
 use crate::checkpoint_block::{self, CheckpointBlockError, CheckpointBlockKind};

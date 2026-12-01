@@ -33,6 +33,8 @@ use std::sync::atomic::AtomicU64;
 #[cfg(not(unix))]
 use std::sync::atomic::Ordering;
 
+mod block_mark;
+pub(crate) use block_mark::BlockMarkProgress;
 mod published;
 mod sealed;
 pub(crate) use published::skip_rehash as skip_published_rehash;
@@ -378,7 +380,8 @@ pub(crate) struct ObjectSweepBudget {
     pub max_verified_reachable_bytes: u64,
     /// Bytes of block-generation metadata (block manifest, table and every
     /// descriptor page) read during mark. When exhausted, every block object
-    /// is retained for this pass. `0` disables block closure expansion.
+    /// is retained for this pass. Automatic callers retain partial-object
+    /// progress in their admitted runtime; `0` performs no new metadata reads.
     pub max_closure_metadata_bytes: u64,
     /// Automatic passes retain and report an unreachable object that fails
     /// verification and is not preserved by quarantine evidence, and keep
@@ -459,15 +462,17 @@ pub struct ImmutableObjectStore {
 }
 
 #[derive(Debug)]
-struct ReclamationClosureBudget {
+struct ReclamationClosureBudget<'a> {
+    progress: Option<&'a mut BlockMarkProgress>,
     remaining: u64,
     retain_all_block_objects: bool,
 }
 
-impl ReclamationClosureBudget {
+impl ReclamationClosureBudget<'_> {
     const fn new(remaining: u64) -> Self {
         Self {
             remaining,
+            progress: None,
             retain_all_block_objects: false,
         }
     }
@@ -780,7 +785,7 @@ impl ImmutableObjectStore {
         root_index: usize,
         reference: ObjectReference,
         pending: &mut Vec<(usize, ObjectReference)>,
-        closure: &mut ReclamationClosureBudget,
+        closure: &mut ReclamationClosureBudget<'_>,
     ) -> Result<bool, ImmutableObjectError> {
         if reference.kind == ObjectKind::SealedRoot {
             let bytes = self.read(reference)?;
@@ -825,15 +830,24 @@ impl ImmutableObjectStore {
                     byte_length: len,
                     sha256,
                 };
-                if closure.remaining == 0 {
-                    closure.retain_all_block_objects = true;
-                } else {
-                    pending.push((root_index, block_manifest));
-                }
+                pending.push((root_index, block_manifest));
             }
             return Ok(true);
         }
         if reference.kind == ObjectKind::CheckpointBlockManifest {
+            if let Some(progress) = closure.progress.as_mut() {
+                match progress.advance(self, reference, &mut closure.remaining)? {
+                    Some(references) => pending.extend(
+                        references
+                            .iter()
+                            .copied()
+                            .filter(|child| *child != reference)
+                            .map(|child| (root_index, child)),
+                    ),
+                    None => closure.retain_all_block_objects = true,
+                }
+                return Ok(true);
+            }
             let references = match crate::checkpoint_block_publication::checkpoint_block_generation_references_with_budget(
                 self,
                 reference,
@@ -1072,6 +1086,7 @@ impl ImmutableObjectStore {
         evidence: &crate::branch_abandonment::QuarantinedObjects,
         budget: ObjectSweepBudget,
         before_first_unlink: &mut dyn FnMut() -> io::Result<()>,
+        progress: Option<&mut BlockMarkProgress>,
     ) -> Result<ObjectSweepReport, ImmutableObjectError> {
         if self.poisoned {
             return Err(ImmutableObjectError::PublisherPoisoned);
@@ -1080,6 +1095,7 @@ impl ImmutableObjectStore {
         let mut visited = BTreeSet::new();
         let mut verify_budget = budget.max_verified_reachable_bytes;
         let mut closure_budget = ReclamationClosureBudget::new(budget.max_closure_metadata_bytes);
+        closure_budget.progress = progress;
         let mut pending: Vec<_> = roots.iter().copied().enumerate().collect();
         while let Some((root_index, reference)) = pending.pop() {
             if !visited.insert(reference) {
@@ -1108,7 +1124,13 @@ impl ImmutableObjectStore {
             })?;
         }
 
-        let mut report = ObjectSweepReport::default();
+        if let Some(progress) = closure_budget.progress.as_mut() {
+            progress.retain_roots(&visited);
+        }
+        let mut report = ObjectSweepReport {
+            retry_required: closure_budget.retain_all_block_objects,
+            ..ObjectSweepReport::default()
+        };
         let mut selected = Vec::new();
         let mut staging = Vec::new();
         let listing = (|| -> io::Result<()> {

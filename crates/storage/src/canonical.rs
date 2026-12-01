@@ -4291,6 +4291,49 @@ pub(crate) fn encode_node_payload_for_block(
     encode_node_with_property_spills(node, None, None)
 }
 
+/// Exact inline payload length without allocating a value-sized encoding.
+/// Every property/value visit uses the caller's checkpoint admission context.
+pub(crate) fn block_node_payload_len(
+    node: &NodeRecord,
+    work: &CheckpointWorkContext,
+) -> Result<u64, CanonicalSegmentError> {
+    let unit = work.start_unit()?;
+    u32_len(node.labels.len(), "node labels")?;
+    let fixed = 4 + 4 * node.labels.len() as u64;
+    unit.finish();
+    Ok(fixed.saturating_add(block_properties_payload_len(&node.properties, work)?))
+}
+
+pub(crate) fn block_relationship_payload_len(
+    relationship: &RelRecord,
+    work: &CheckpointWorkContext,
+) -> Result<u64, CanonicalSegmentError> {
+    // Two u64 endpoints and one u32 relationship type.
+    Ok(20u64.saturating_add(block_properties_payload_len(
+        &relationship.properties,
+        work,
+    )?))
+}
+
+fn block_properties_payload_len(
+    properties: &BTreeMap<String, Value>,
+    work: &CheckpointWorkContext,
+) -> Result<u64, CanonicalSegmentError> {
+    let unit = work.start_unit()?;
+    u32_len(properties.len(), "property map")?;
+    unit.finish();
+    let mut length = 4u64;
+    for (key, value) in properties {
+        let unit = work.start_unit()?;
+        u32_len(key.len(), "string")?;
+        unit.finish();
+        length = length
+            .saturating_add(4 + key.len() as u64)
+            .saturating_add(encoded_value_len_with_work(value, 1, Some(work))?);
+    }
+    Ok(length)
+}
+
 /// Decode one canonical node from a checkpoint block payload with inline values.
 pub(crate) fn decode_node_payload_from_block(
     id: u64,

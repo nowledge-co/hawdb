@@ -965,6 +965,24 @@ fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
     )
     .unwrap();
     let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert!(references.descriptor_pages().len() > 1);
+    // Exhaust after the manifest/table, then after the first descriptor page.
+    let manifest =
+        checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
+    let base_budget = published.manifest().byte_length + references.table().byte_length;
+    let first_descriptor_bytes = manifest.descriptors()[0].reference().byte_length;
+    for allowance in [base_budget, base_budget + first_descriptor_bytes] {
+        let mut remaining = allowance;
+        assert!(matches!(
+            checkpoint_block_generation_references_with_budget(
+                &store,
+                published.manifest(),
+                &mut remaining
+            ),
+            Err(CheckpointBlockPublicationError::MetadataBudgetExceeded)
+        ));
+    }
     let orphan = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"orphan");
     store.publish(orphan, b"orphan").unwrap();
     let inventory = store.inventory(1_000, 64 * 1024 * 1024).unwrap();
@@ -982,6 +1000,7 @@ fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
             &crate::branch_abandonment::QuarantinedObjects::default(),
             budget,
             &mut before_first_unlink,
+            None,
         )
         .unwrap();
     assert_eq!(report.reclaimed_objects, 1);
@@ -1021,6 +1040,7 @@ fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
             &crate::branch_abandonment::QuarantinedObjects::default(),
             budget,
             &mut before_first_unlink,
+            None,
         )
         .unwrap();
     assert_eq!(report.reclaimed_objects, 1);
@@ -1036,5 +1056,147 @@ fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
     }) {
         store.verify_stored(*reference).unwrap();
     }
+    cleanup(&root);
+}
+
+#[test]
+fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
+    use crate::immutable_object::{BlockMarkProgress, ObjectSweepBudget};
+    let root = test_root("automatic-metadata-progress");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let records = (0..37_000u64)
+        .map(|key| (key, b"payload".as_slice()))
+        .collect();
+    let plan = plan(CheckpointBlockKind::CanonicalNodes, records, config(1));
+    // Construct a valid, closed immutable fixture without measuring thousands
+    // of per-block synchronization barriers. This test qualifies mark/sweep,
+    // not publication durability; the ordinary publisher authenticates it.
+    let first = &plan.blocks()[0];
+    store.publish(first.entry().block, first.encoded()).unwrap();
+    for block in &plan.blocks()[1..] {
+        std::fs::write(store.object_path(block.entry().block), block.encoded()).unwrap();
+    }
+    let entries = CheckpointBlockEntries::with_capacity(
+        plan.entries().copied().collect(),
+        MAX_CHECKPOINT_BLOCK_TABLE_ENTRIES,
+    )
+    .unwrap();
+    let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    let allowance = crate::branch_reclamation::AUTOMATIC_RECLAMATION_MAX_METADATA_BYTES;
+    assert!(references.table().byte_length > allowance);
+    let mut old_entries = CheckpointBlockEntries::new();
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(
+            CheckpointBlockKind::CanonicalNodes,
+            vec![(100_000, b"old")],
+            config(1),
+        ),
+        &mut old_entries,
+    )
+    .unwrap();
+    let old = publish_checkpoint_block_generation(&mut store, 6, 8, old_entries).unwrap();
+    let old_references = checkpoint_block_generation_references(&store, old.manifest()).unwrap();
+    let mut obsolete = vec![old.manifest(), old_references.table()];
+    obsolete.extend(old_references.blocks().iter().copied());
+    obsolete.extend(
+        old_references
+            .descriptors()
+            .iter()
+            .map(|descriptor| descriptor.reference()),
+    );
+    obsolete.extend(old_references.descriptor_pages().iter().copied());
+    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan block");
+    store.publish(orphan, b"orphan block").unwrap();
+    let budget = ObjectSweepBudget {
+        max_objects: crate::branch_reclamation::AUTOMATIC_RECLAMATION_MAX_OBJECTS,
+        max_bytes: crate::branch_reclamation::AUTOMATIC_RECLAMATION_MAX_BYTES,
+        max_verified_reachable_bytes: 0,
+        max_closure_metadata_bytes: allowance,
+        skip_unverifiable: true,
+    };
+    // A stricter store read limit refuses the oversized table before reading
+    // even its first budget-sized prefix or authorizing any removal.
+    let mut capped = ImmutableObjectStore::open_existing(root.clone(), allowance);
+    assert!(capped
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &Default::default(),
+            budget,
+            &mut || Ok(()),
+            Some(&mut BlockMarkProgress::default())
+        )
+        .is_err());
+    assert!(store.object_path(orphan).exists());
+    let mut progress = BlockMarkProgress::default();
+    let mut finished = false;
+    for pass in 0..8 {
+        // Production reopens the object-store facade each automatic pass;
+        // progress must belong to the admitted runtime instead of this handle.
+        let mut reopened = ImmutableObjectStore::open(&root).unwrap();
+        let report = reopened
+            .sweep_unreachable_bounded(
+                &[published.manifest()],
+                &Default::default(),
+                budget,
+                &mut || Ok(()),
+                Some(&mut progress),
+            )
+            .unwrap();
+        for reference in references.blocks() {
+            assert!(
+                reopened.object_path(*reference).exists(),
+                "live block lost on pass {pass}"
+            );
+        }
+        if pass == 0 {
+            assert!(report.retry_required);
+            assert!(reopened.object_path(orphan).exists());
+            assert!(obsolete
+                .iter()
+                .all(|reference| reopened.object_path(*reference).exists()));
+        }
+        if !report.retry_required {
+            assert!(!reopened.object_path(orphan).exists());
+            assert!(obsolete
+                .iter()
+                .all(|reference| !reopened.object_path(*reference).exists()));
+            finished = true;
+            break;
+        }
+    }
+    assert!(
+        finished,
+        "automatic mark did not complete with its unchanged finite budget"
+    );
+    verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+    // A same-length metadata mutation invalidates the completed mark. No
+    // cached closure may authorize unlink after the native stamp changes.
+    let path = store.object_path(references.table());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    store.publish(orphan, b"orphan block").unwrap();
+    assert!(store
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &Default::default(),
+            budget,
+            &mut || Ok(()),
+            Some(&mut progress)
+        )
+        .is_ok());
+    assert!(store.object_path(orphan).exists());
+    assert!(store
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &Default::default(),
+            budget,
+            &mut || Ok(()),
+            Some(&mut progress)
+        )
+        .is_err());
+    assert!(store.object_path(orphan).exists());
     cleanup(&root);
 }

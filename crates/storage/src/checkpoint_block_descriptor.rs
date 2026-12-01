@@ -787,6 +787,35 @@ fn validate_reference(
     Ok(())
 }
 
+/// Conservative outgoing edges for a reclamation mark. Unlike point lookup,
+/// marking follows every authenticated edge (including the root's table), so
+/// malformed cross-page ranges cannot hide a reachable block from the mark.
+pub(crate) fn reclamation_children(
+    encoded: &[u8],
+) -> Result<Vec<ObjectReference>, CheckpointBlockDescriptorError> {
+    match encoded.get(10).copied() {
+        Some(PAGE_KIND_ROOT) => {
+            let root = decode_root(encoded)?;
+            let mut references = vec![root.table];
+            references.extend(root.directories.into_iter().map(|entry| entry.reference));
+            Ok(references)
+        }
+        Some(PAGE_KIND_DIRECTORY) => Ok(decode_directory(encoded)?
+            .leaves
+            .into_iter()
+            .map(|entry| entry.reference)
+            .collect()),
+        Some(PAGE_KIND_LEAF) => Ok(decode_leaf(encoded)?
+            .blocks
+            .into_iter()
+            .map(|entry| entry.reference)
+            .collect()),
+        _ => Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor page type is invalid",
+        )),
+    }
+}
+
 fn decode_root(encoded: &[u8]) -> Result<RootPage, CheckpointBlockDescriptorError> {
     let (kind, entries, table) = decode_page(
         encoded,

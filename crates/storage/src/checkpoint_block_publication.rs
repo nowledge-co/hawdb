@@ -28,9 +28,10 @@
 //!
 //! Encoded block bytes are dropped as soon as their publication returns; only
 //! table entries (block identity, range, part, count and spill namespace) are
-//! retained. The durable checkpoint manifest does not select the generation
-//! yet. Publication is not wired into checkpoint writing; durable selection,
-//! root closure and reader integration remain in #2020.
+//! retained. These primitives publish objects without selecting a generation.
+//! Opt-in canonical checkpoint preparation binds the completed generation in
+//! the durable manifest; retained-root expansion and the block reader follow
+//! that binding. Spill-dependent checkpoints retain the monolithic layout.
 
 use crate::checkpoint_block::{self, CheckpointBlockKind};
 use crate::checkpoint_block_descriptor::{self, CheckpointBlockDescriptorError};
@@ -408,7 +409,10 @@ impl From<CheckpointBlockPayloadError> for CheckpointBlockPublicationError {
 
 impl From<CheckpointBlockDescriptorError> for CheckpointBlockPublicationError {
     fn from(error: CheckpointBlockDescriptorError) -> Self {
-        Self::Descriptor(error)
+        match error {
+            CheckpointBlockDescriptorError::MetadataBudgetExceeded => Self::MetadataBudgetExceeded,
+            other => Self::Descriptor(other),
+        }
     }
 }
 

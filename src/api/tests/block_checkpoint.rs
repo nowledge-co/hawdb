@@ -28,6 +28,30 @@ fn block_config() -> DatabaseConfig {
     config
 }
 
+fn assert_block_generation(database: &Database) {
+    let runtime = database.runtime.peek().unwrap();
+    let head = runtime.store.admitted_branch_head().unwrap();
+    let objects = hawdb_storage::immutable_object::ImmutableObjectStore::open(
+        database
+            .project_root_path
+            .as_ref()
+            .unwrap()
+            .join("branches/objects"),
+    )
+    .unwrap();
+    let root =
+        hawdb_storage::sealed_root::SealedRoot::decode(&objects.read(head.sealed_root).unwrap())
+            .unwrap();
+    let manifest = hawdb_storage::durable_manifest::DurableManifest::load(
+        &objects.object_path(root.durable_manifest),
+    )
+    .unwrap();
+    assert!(
+        manifest.checkpoint_block_manifest_reference().is_some(),
+        "checkpoint did not select block mode"
+    );
+}
+
 #[test]
 fn block_checkpoint_branch_reopens_with_its_own_generation() {
     let path = super::unique_test_dir("block_checkpoint_branch");
@@ -36,6 +60,7 @@ fn block_checkpoint_branch_reopens_with_its_own_generation() {
         .query("CREATE (:Document {id: 'root', body: 'main'})")
         .unwrap();
     database.checkpoint().unwrap();
+    assert_block_generation(&database);
     let main = database
         .describe_branch(BranchSelector::Name("main".into()))
         .unwrap();
@@ -54,6 +79,7 @@ fn block_checkpoint_branch_reopens_with_its_own_generation() {
         .query("CREATE (:Document {id: 'child', body: 'branch'})")
         .unwrap();
     database.checkpoint().unwrap();
+    assert_block_generation(&database);
     let rows = database
         .query("MATCH (d:Document) RETURN d.id AS id ORDER BY id")
         .unwrap();
@@ -67,6 +93,7 @@ fn block_checkpoint_branch_reopens_with_its_own_generation() {
         .unwrap();
     assert_eq!(rows.rows.len(), 2, "{rows:?}");
     reopened.checkpoint().unwrap();
+    assert_block_generation(&reopened);
     drop(reopened);
 
     let mut reopened = Database::open(&path).unwrap();
@@ -87,13 +114,13 @@ fn block_checkpoint_branch_reopens_with_its_own_generation() {
 fn block_checkpoint_pruning_keeps_first_record_after_each_boundary() {
     let path = super::unique_test_dir("block_checkpoint_boundary");
     let mut database = Database::open_with_config(&path, block_config()).unwrap();
-    for index in 0..1_025 {
+    for index in 0..1_024 {
         database
             .query(&format!("CREATE (:Document {{id: {index}, body: 'x'}})"))
             .unwrap();
     }
     database
-        .query("CREATE (:Unique {id: 1024, marker: 'bucket'})")
+        .query("CREATE (:BucketBoundary {id: 1024, bucket_marker: 'bucket'})")
         .unwrap();
     // A >2 MiB record forces a size-boundary flush before the next record.
     let large = "y".repeat(2 * 1024 * 1024 + 1);
@@ -104,20 +131,21 @@ fn block_checkpoint_pruning_keeps_first_record_after_each_boundary() {
         )
         .unwrap();
     database
-        .query("CREATE (:Unique {id: 2001, marker: 'size'})")
+        .query("CREATE (:SizeBoundary {id: 2001, size_marker: 'size'})")
         .unwrap();
     database.checkpoint().unwrap();
+    assert_block_generation(&database);
     assert_eq!(
         database
-            .query("MATCH (n:Unique) RETURN n.marker AS marker ORDER BY marker")
+            .query("MATCH (n:BucketBoundary) RETURN n.bucket_marker AS marker")
             .unwrap()
             .rows
             .len(),
-        2
+        1
     );
     assert_eq!(
         database
-            .query("MATCH (n:Unique) WHERE n.marker = 'size' RETURN n.id")
+            .query("MATCH (n:SizeBoundary) WHERE n.size_marker = 'size' RETURN n.id")
             .unwrap()
             .rows
             .len(),
@@ -128,15 +156,23 @@ fn block_checkpoint_pruning_keeps_first_record_after_each_boundary() {
     let mut reopened = Database::open_with_config(&path, block_config()).unwrap();
     assert_eq!(
         reopened
-            .query("MATCH (n:Unique) RETURN n.marker AS marker ORDER BY marker")
+            .query("MATCH (n:BucketBoundary) RETURN n.bucket_marker AS marker")
             .unwrap()
             .rows
             .len(),
-        2
+        1
     );
     assert_eq!(
         reopened
-            .query("MATCH (n:Unique) WHERE n.marker = 'bucket' RETURN n.id")
+            .query("MATCH (n:BucketBoundary) WHERE n.bucket_marker = 'bucket' RETURN n.id")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .query("MATCH (n:SizeBoundary) WHERE n.size_marker = 'size' RETURN n.id")
             .unwrap()
             .rows
             .len(),
@@ -197,6 +233,46 @@ fn block_mode_falls_back_for_records_that_need_property_spill() {
     );
     reopened.query("CREATE (:HugeTarget {id: 3})").unwrap();
     reopened.checkpoint().unwrap();
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn block_checkpoint_candidate_publishes_a_valid_sealed_root() {
+    let path = super::unique_test_dir("block_checkpoint_candidate");
+    let mut database = Database::open_with_config(&path, block_config()).unwrap();
+    database
+        .query("CREATE (:Document {id: 'candidate'})")
+        .unwrap();
+    let (source, catalog) = {
+        let runtime = database.runtime.peek().unwrap();
+        (runtime.store.checkpoint_source(), runtime.catalog.clone())
+    };
+    let mut candidate = source
+        .prepare_checkpoint_candidate(&catalog)
+        .unwrap()
+        .unwrap();
+    {
+        let mut runtime = database.runtime.get_mut().unwrap();
+        candidate.catch_up(&runtime.store).unwrap();
+        runtime.catalog = runtime
+            .store
+            .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+            .unwrap();
+    }
+    assert_block_generation(&database);
+    drop(candidate);
+    drop(source);
+    drop(database);
+    let mut reopened = Database::open_with_config(&path, block_config()).unwrap();
+    assert_eq!(
+        reopened
+            .query("MATCH (n:Document) RETURN n.id")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }

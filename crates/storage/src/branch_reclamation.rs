@@ -81,6 +81,9 @@ pub const AUTOMATIC_RECLAMATION_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// [`AUTOMATIC_RECLAMATION_MAX_BYTES`].
 pub const AUTOMATIC_RECLAMATION_MAX_OBJECTS: usize = 4_096;
 
+/// Metadata bytes read per automatic pass; partial objects resume next time.
+pub(crate) const AUTOMATIC_RECLAMATION_MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
 impl BranchReclamationLimits {
     /// The budget of automatic post-checkpoint sweeps.
     pub fn automatic() -> Self {
@@ -199,6 +202,7 @@ pub(crate) fn reclaim_owned_project(
     head: &BranchHead,
     limits: BranchReclamationLimits,
     trigger: ReclamationTrigger,
+    progress: &std::sync::Mutex<crate::immutable_object::BlockMarkProgress>,
 ) -> Result<BranchReclamationReport> {
     let directory = catalog_path.parent().ok_or_else(|| {
         HawDBError::StorageIntegrity("branch catalog has no project directory".into())
@@ -319,48 +323,54 @@ pub(crate) fn reclaim_owned_project(
             },
             max_closure_metadata_bytes: match trigger {
                 ReclamationTrigger::Explicit => u64::MAX,
-                ReclamationTrigger::Automatic => 4 * 1024 * 1024,
+                ReclamationTrigger::Automatic => AUTOMATIC_RECLAMATION_MAX_METADATA_BYTES,
             },
             skip_unverifiable: trigger == ReclamationTrigger::Automatic,
         };
-        let swept =
-            match store.sweep_unreachable_bounded(&retained_roots, &proofs, budget, &mut barrier) {
-                Ok(swept) => swept,
-                Err(error) => {
-                    let damaged_root = match &error {
-                        ImmutableObjectError::ReclamationRoot { root, source }
-                            if live_object_damage(source) =>
-                        {
-                            Some(*root)
-                        }
-                        _ => None,
-                    };
-                    let error = HawDBError::from(branch_catalog::reclamation_object_error(
-                        &catalog, &branches, error,
-                    ));
-                    // A pending create's missing baseline keeps its typed
-                    // refusal; any other damaged live closure is reported.
-                    match damaged_root {
-                        Some(root)
-                            if trigger == ReclamationTrigger::Automatic
-                                && !matches!(
-                                    error,
-                                    HawDBError::BranchReclamationBlocked { .. }
-                                ) =>
-                        {
-                            let mut report = BranchReclamationReport {
-                                retry_required: true,
-                                damaged_live_root: Some(root),
-                                ..BranchReclamationReport::default()
-                            };
-                            report.metadata_lock_micros =
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            return Ok(report);
-                        }
-                        _ => return Err(error),
+        let mut progress = progress.lock().map_err(|_| {
+            HawDBError::StorageIntegrity("block mark progress mutex poisoned".into())
+        })?;
+        let progress = (trigger == ReclamationTrigger::Automatic).then_some(&mut *progress);
+        let swept = match store.sweep_unreachable_bounded(
+            &retained_roots,
+            &proofs,
+            budget,
+            &mut barrier,
+            progress,
+        ) {
+            Ok(swept) => swept,
+            Err(error) => {
+                let damaged_root = match &error {
+                    ImmutableObjectError::ReclamationRoot { root, source }
+                        if live_object_damage(source) =>
+                    {
+                        Some(*root)
                     }
+                    _ => None,
+                };
+                let error = HawDBError::from(branch_catalog::reclamation_object_error(
+                    &catalog, &branches, error,
+                ));
+                // A pending create's missing baseline keeps its typed
+                // refusal; any other damaged live closure is reported.
+                match damaged_root {
+                    Some(root)
+                        if trigger == ReclamationTrigger::Automatic
+                            && !matches!(error, HawDBError::BranchReclamationBlocked { .. }) =>
+                    {
+                        let mut report = BranchReclamationReport {
+                            retry_required: true,
+                            damaged_live_root: Some(root),
+                            ..BranchReclamationReport::default()
+                        };
+                        report.metadata_lock_micros =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        return Ok(report);
+                    }
+                    _ => return Err(error),
                 }
-            };
+            }
+        };
         // Retiring a deleted branch directory inspects its quarantined
         // private remnants, which only explicit reclamation verifies.
         let reclaimed_branch_directories =

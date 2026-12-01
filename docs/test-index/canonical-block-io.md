@@ -12,5 +12,6 @@ full node/relationship scans against the monolithic canonical segment reader
 for the same records, reopen the object store, and require missing or corrupt
 blocks to fail closed. A spill namespace is rejected because block payloads
 currently encode values inline rather than bare spill IDs. This is the
-storage-layer read/write path; GraphStore checkpoint selection and reader
-routing remain activation work in #2020.
+storage-layer read/write path; the opt-in GraphStore activation and its broader
+recovery/backup coverage are owned by
+[`storage-checkpoint-block-activation.md`](storage-checkpoint-block-activation.md).

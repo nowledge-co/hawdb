@@ -22,9 +22,9 @@ outcome.
 | Model action | Production path |
 |---|---|
 | `PublishBlock` | `publish_checkpoint_block_plan` / `publish_checkpoint_block_table` |
-| `PersistManifest` | future durable-manifest selection of `CheckpointBlockManifest`, binding the table and spill closure |
-| `PublishGeneration` | future branch-head selection of the durable manifest |
-| `Reclaim` | future block-root mark/sweep over retained generation manifests |
+| `PersistManifest` | `CanonicalPreparationState::advance` and `DurableManifest` block binding (inline-only blocks; spill-dependent generations fall back) |
+| `PublishGeneration` | durable checkpoint / branch-head selection of the durable manifest |
+| `Reclaim` | `ImmutableObjectStore::expand_reclamation_closure` over retained generation manifests |
 | `BeginRead` / `EndRead` | database reader pins and pin release |
 | `Crash` | process loss with the selected durable generation intact |
 
@@ -34,14 +34,13 @@ its complete block set to be a subset of published blocks, so a manifest can
 never name a missing block. `PublishGeneration` is the only action that makes a
 generation current, and only after its manifest is durable.
 
-`Reclaim` is enabled only while the writer is idle and no reader exists. It
-computes `RetentionFloor` from the active policy: `currentGeneration - 1` for
-`current-and-previous` and `currentGeneration` for `current-only`. It retains
-the available generations at or above that floor, drops the other generation
-manifests and removes only blocks that no retained manifest references.
-`current-only` therefore removes the previous generation and its exclusive
-blocks; `current-and-previous` keeps both generations and all blocks they
-reference.
+`Reclaim` uses an atomic root snapshot while the writer is idle or holds a
+complete durable prepared manifest. It computes `RetentionFloor` from the
+active policy, adds all reader-pinned generations, and protects the prepared
+manifest's blocks before removing unreferenced blocks. A prepared generation
+is not made selected or available by reclamation. This exercises reclamation
+with active readers and prepared publication, rather than disabling
+reclamation whenever either exists.
 
 ## Checked invariants
 
@@ -63,19 +62,17 @@ reference.
 2. `PublishGeneration` requires `writerPhase = "manifestDurable"` and adds only
    the target generation to `availableGenerations`. The selected generation is
    always one whose manifest was persisted by rule 1.
-3. Reclamation is disabled while any reader exists, so a pinned generation is
-   never removed. When it runs, the retention floor keeps the selected
-   generation and, under `current-and-previous`, its immediate predecessor.
-   `current-only` may drop the predecessor and its exclusive blocks, which is
-   the configured policy rather than a lost root. The published set is reduced
-   to the union of the retained manifests' blocks, so blocks shared with any
-   retained manifest survive.
+3. Reclamation retains every reader-pinned generation in addition to the
+   policy roots, even when a reader's generation is older than the policy
+   floor. A durable prepared manifest adds its blocks to the protected union
+   without changing the selected generation. Removing only the complement of
+   that union preserves reader, prepared, current and previous block closure.
 4. `Crash` resets only transient writer and reader state. `currentGeneration`,
    `availableGenerations`, `manifestBlocks`, `publishedBlocks` and the policy
    are unchanged, so a crash cannot select a manifest that was prepared but not
-   published. A durable-but-unselected manifest is not in
-   `availableGenerations` and is not a root; only a later reclamation may remove
-   its unreferenced blocks.
+   published. After that crash, an abandoned durable-but-unselected manifest
+   is not in `availableGenerations` and has lost its transient preparation
+   root; only a later reclamation may remove its unreferenced blocks.
 5. `Reclaim` can drop generation manifests below the retention floor. Blocks
    referenced only by a dropped manifest become unreferenced and may be removed;
    blocks shared with any retained manifest remain because the retained union
@@ -86,16 +83,18 @@ reference.
 
 `HawDBBlockReclamationRemoveLiveBlock.cfg` sets `RemoveLiveBlocks = TRUE`, which
 makes `Reclaim` also remove one block from the retained live set. TLC rejects it
-with `Invariant SelectedManifestComplete is violated.` This control
-demonstrates that the no-live-block-removal invariant has teeth.
+with `Invariant DurableManifestBlocksPublished is violated.` in the checked
+configuration: the counterexample removes a prepared manifest's block before
+selection. This control demonstrates that prepared roots participate in the
+no-live-block-removal invariant.
 
 `HawDBBlockReclamationDropPreviousGeneration.cfg` sets
 `DropPreviousGeneration = TRUE`, which removes the policy-retained previous
 generation before the sweep under `current-and-previous`. TLC rejects it with
 `Invariant PreviousGenerationRetained is violated.` Its exclusive blocks then
 become unreferenced and are removed, so the control covers both the policy root
-and its block closure. The control is disabled under `current-only`, which is
-allowed to reclaim that generation and its blocks.
+and its block closure. The policy-drop control is disabled under
+`current-only`, which is allowed to reclaim that generation and its blocks.
 
 ## Limits
 
@@ -105,13 +104,20 @@ The model abstracts:
   logical identity only;
 - per-block spill-namespace binding and spill-artifact closure. Those are
   authenticated by the block table, `CheckpointBlockManifest` validation and
-  the future manifest/root closure; a namespace mismatch fails closed rather
+  the durable manifest/root closure; a namespace mismatch fails closed rather
   than participating in block reachability;
 - the concrete retention-policy selection. Each run fixes one policy and TLC
   explores both; policy transitions between generations are not modeled;
 - physical crash ordering, filesystem barriers, checksums and torn writes.
   Those remain implementation and power-loss qualification concerns;
-- Rust refinement, reclamation liveness and free-space guarantees.
+- branch/catalog lifetime and creation-baseline roots. The production root
+  snapshot also includes every non-deleted branch and its catalog baseline,
+  independently of runtime leases; those membership obligations belong to
+  `HawDBBranchLifecycle.tla`, not this single-lineage generation model;
+- Rust refinement, incremental metadata-budget progress, reclamation liveness
+  and free-space guarantees. The safety model cannot establish that repeated
+  automatic passes eventually complete a large metadata mark; that requires
+  an implementation regression with the ordinary finite budget.
 
 ## Reproduction
 
@@ -126,7 +132,7 @@ The checked finite instance uses blocks `{b0, b1, b2}`, one reader and
 generations `0..3`. The positive check completed with no error over 217,874
 generated and 53,784 distinct states, complete depth 20 (`result.txt`: `ok`,
 exit `0`). The live-block mutant completed with `invariant_violation`, exit
-`12`, first error `Invariant SelectedManifestComplete is violated.`, over 976
+`12`, first error a live-root completeness invariant (selected, retained, pinned or prepared)., over 976
 generated and 487 distinct states, depth 8. The previous-generation mutant
 completed with `invariant_violation`, exit `12`, first error
 `Invariant PreviousGenerationRetained is violated.`, over 1,208 generated and

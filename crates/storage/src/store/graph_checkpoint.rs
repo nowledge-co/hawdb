@@ -1370,7 +1370,7 @@ impl GraphStore {
                 (bundle.canonical_manifest, bundle.property_spill_manifest)
             } else {
                 if plan.canonical.is_none() {
-                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation)?);
+                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
                 }
                 let canonical = plan.canonical.as_mut().expect("created canonical preparation");
                 let advance = canonical.advance(durable, work)?;

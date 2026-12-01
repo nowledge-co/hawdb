@@ -594,6 +594,7 @@ fn automatic_evidence_verifies_each_archive_once_and_protects_unverifiable_sourc
                 skip_unverifiable: true,
             },
             &mut || Ok(()),
+            None,
         )
         .unwrap();
     assert_eq!(swept.skipped_quarantine_objects, 1, "{swept:?}");

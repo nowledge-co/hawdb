@@ -1,8 +1,8 @@
 # Checkpoint block activation (#2020)
 
-Owner: `canonical::block_writer::tests`, `store::block_checkpoint_tests`, `checkpoint_block_publication::tests`
-Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); mutation campaign is the manual `//crates/storage:hawdb_storage_checkpoint_block_mutation_fuzz_tests` target
-Replay: `cargo test --locked -p hawdb-storage --lib block_checkpoint`; `cargo test --locked -p hawdb-storage --lib block_writer`; `cargo test --locked -p hawdb-storage --lib block_publication_faults`; `cargo test --locked -p hawdb-storage --lib checkpoint_block_generation_mutation_campaign -- --ignored`
+Owner: `canonical::block_writer::tests`, `store::block_checkpoint_tests`, `checkpoint_block_publication::tests`, `store::graph_checkpoint::canonical_preparation::tests`, `store::durable::wal::tests`, `api::tests::block_checkpoint`
+Lane: `//crates/storage:hawdb_storage_tests` and `//:hawdb_unit_tests` (existing storage/API unit lanes); mutation campaign is the manual `//crates/storage:hawdb_storage_checkpoint_block_mutation_fuzz_tests` target
+Replay: `cargo test --locked -p hawdb-storage --lib automatic_metadata_mark`; `cargo test --locked -p hawdb --lib block_checkpoint`; `cargo test --locked -p hawdb-storage --lib block_preflight`; `cargo test --locked -p hawdb-storage --lib block_checkpoint`; `cargo test --locked -p hawdb-storage --lib block_writer`; `cargo test --locked -p hawdb-storage --lib block_publication_faults`; `cargo test --locked -p hawdb-storage --lib checkpoint_block_generation_mutation_campaign -- --ignored`
 
 `CheckpointBlockMode::Block` selects the canonical block layout for new
 generations; a generation bound to a block manifest keeps that layout on
@@ -25,15 +25,30 @@ Coverage:
 - backup, restore and post-restore reopen with the block closure copied;
 - branch create/write/checkpoint/reopen through the project and branch object
   namespaces, including the first-checkpoint copy into branch objects;
+- candidate checkpoint publication seals a valid legacy artifact list and
+  reaches blocks through the bound durable manifest rather than flattening
+  block references into its 4,096-entry list;
 - failpoints after block, table, descriptor page and generation-manifest
   publication, each verified to leave the previous complete generation;
 - bounded automatic reclamation with a zero block-metadata budget: the complete
   block closure is retained, an unrelated orphan is reclaimed, and no
   descriptor or table read occurs;
+- automatic 4 MiB metadata reads resume across object-store reopen on a
+  37,000-block generation whose table alone exceeds the allowance. Every
+  partial pass retains live blocks, completion removes an orphan block and an obsolete generation with its metadata, and
+  a later same-length metadata mutation invalidates the cached mark before
+  any unlink. Fixture data files are installed without per-block sync to
+  isolate mark behavior; this is not publication/power-loss evidence;
 - cancellation during a block flush: the accumulated records survive, the
   retry publishes them, and reopen returns every original record;
-- first-record pruning after both a bucket and a size boundary, including
-  unique label/property filters and reopen;
+- first-record pruning after both a bucket and a size boundary, using distinct
+  labels/property keys per boundary so earlier Bloom entries cannot mask loss,
+  including reopen;
+- resumable, allocation-free inline sizing preflight with caller cancellation
+  and memory refusal during multi-segment out-of-core reads; accepted scan
+  progress is retained for a fresh work context;
+- metadata-budget refusal after the table and inside descriptor pages remains
+  a budget outcome rather than a damaged-root error;
 - oversized node/relationship properties that require property spill fall back
   to the monolithic layout and checkpoint successfully;
 - a deterministic mutation campaign over the block, table, descriptor page,
@@ -45,3 +60,35 @@ monolithic canonical artifact until spill-artifact closure binding and the
 Mem-shaped qualification fixture are complete. Development databases created
 by the block layout require recreation; logical dump remains the
 cross-version transfer path.
+
+Formal safety coverage is owned by `//docs/tla:HawDBBlockReclamation_check`
+and its existing manual `RemoveLiveBlock` / `DropPreviousGeneration` mutation
+controls. The model permits reclamation with reader-pinned historical roots
+and a durable prepared manifest; the latter protects its block closure without
+selecting the candidate. See `docs/tla/BLOCK_RECLAMATION_PROOF.md` for the
+implementation mapping and the explicit limits (including metadata-budget
+liveness and physical power-loss ordering). Replay all three existing Bazel
+targets together; no lane or timeout changes.
+
+Automatic metadata progress is owned by the admitted branch runtime and survives
+individual object-store handles. Authentication reads stop at the 4 MiB byte
+allowance, including partway through a table; complete objects are decoded
+under their existing codec bounds (table at most 64 MiB). The mark follows all
+authenticated descriptor/table edges conservatively; selection and scrub keep
+the full cross-binding verifier. Cached metadata is reused only with an
+unchanged native identity/length/modification stamp. Dropping the runtime
+restarts the mark safely. Reclamation liveness requires repeated passes over
+retained roots; arbitrary root churn is not a latency or free-space guarantee.
+
+The existing `store::durable::wal::tests::captured_wal_append_prepays_post_write_descriptor_checks`
+fixture and the analogous
+`store::read_dependencies::tests::internal_source_sync_progresses_at_strict_capacity`
+and `store::search_projection_capture::closure_tests::cold_internal_capture_progresses_with_strict_foreground_capacity`
+fixtures now run in isolated native subprocesses in their existing storage lane.
+It reserves the complete remaining project capacity, which also consumes the
+shared process FD allowance; running it alongside unrelated fixtures could
+refuse its reservation or transiently exhaust their capacity. Each child keeps
+all original assertions and the parent requires exactly one passing test.
+Replay with `cargo test --locked -p hawdb-storage --lib captured_wal_append_prepays_post_write_descriptor_checks`.
+
+Replay the analogous fixtures with filters `internal_source_sync_progresses_at_strict_capacity` and `cold_internal_capture_progresses_with_strict_foreground_capacity`.

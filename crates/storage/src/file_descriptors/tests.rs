@@ -692,7 +692,7 @@ fn mutable_reopen_invalidates_only_future_readers_of_a_logical_path() {
 }
 
 #[cfg(any(unix, windows))]
-fn run_descriptor_child(test_name: &str) -> bool {
+pub(crate) fn run_descriptor_child(test_name: &str) -> bool {
     const CHILD_MARKER: &str = "HAWDB_FD_QUALIFICATION_CHILD";
     if std::env::var(CHILD_MARKER).as_deref() == Ok(test_name) {
         return false;

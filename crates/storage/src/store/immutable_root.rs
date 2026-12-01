@@ -74,6 +74,8 @@ impl SealedBranchSource {
 /// The selected mutable branch binding, separate from its immutable lineage.
 #[derive(Debug, Clone)]
 pub(super) struct BranchRuntimeBinding {
+    pub(super) block_mark_progress:
+        Arc<std::sync::Mutex<crate::immutable_object::BlockMarkProgress>>,
     catalog_path: PathBuf,
     immutable_store_root: PathBuf,
     head_path: PathBuf,
@@ -322,9 +324,9 @@ impl GraphStore {
         let closure = plan
             .publish_sealed_with_work(&mut objects, work)
             .map_err(HawDBError::from_storage_error)?;
-        let mut checkpoint_references = closure.references;
+        let checkpoint_references = closure.references;
         if let Some(block_manifest) = block_manifest {
-            let references =
+            let _references =
                 match crate::checkpoint_block_publication::checkpoint_block_generation_references(
                     &objects,
                     block_manifest,
@@ -356,11 +358,10 @@ impl GraphStore {
                         .map_err(HawDBError::from_storage_error)?
                     }
                 };
-            checkpoint_references.push(references.table());
-            checkpoint_references.push(references.manifest());
-            checkpoint_references.extend(references.descriptors().iter().map(|d| d.reference()));
-            checkpoint_references.extend(references.descriptor_pages().iter().copied());
-            checkpoint_references.extend(references.blocks().iter().copied());
+            // The durable manifest is the block-generation root. Its dynamic
+            // closure is expanded by reclamation and backup; flattening every
+            // block/page into this legacy artifact list both violates its kind
+            // contract and exhausts its 4096-reference limit on large stores.
         }
         let root = SealedRoot {
             checkpoint_epoch: manifest.checkpoint_commit_epoch,
@@ -501,6 +502,7 @@ impl GraphStore {
             &branch.head,
             limits,
             crate::branch_reclamation::ReclamationTrigger::Explicit,
+            &branch.block_mark_progress,
         )?;
         durable.record_object_reclamation(&report);
         Ok(report)
@@ -1658,6 +1660,7 @@ impl GraphStore {
                 durable.allocation_project = project.cloned();
                 let runtime_owner = durable.retain_admitted_runtime();
                 durable.branch_runtime = Some(BranchRuntimeBinding {
+                    block_mark_progress: Arc::default(),
                     catalog_path: request.catalog_path.to_path_buf(),
                     immutable_store_root: request.immutable_store_root.to_path_buf(),
                     head_path: request.head_path.to_path_buf(),
