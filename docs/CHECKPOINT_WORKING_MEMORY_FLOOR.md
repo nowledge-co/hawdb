@@ -121,13 +121,28 @@ charges at every allocation, per stage:
 ## Admission
 
 The automatic owner admits the floor up front with its owner charge
-(`RuntimeGovernor::try_admit_incremental_maintenance_with_floor`): it admits
+(`RuntimeGovernor::admit_incremental_maintenance_with_floor_queued`): it admits
 the owner first, then the floor; a refused floor gives the owner's memory,
 CPU, task and I/O slots back at once and reports the floor's refusal.
 Allocations draw on the floor before charging the governor, so other work
 cannot crowd out a started round's fixed memory. The unused floor returns
 once the candidate is published or parked; every memory refusal releases the
 whole round (owner, floor, leases).
+
+The owner's Background-pool admissions (planning, the round owner, execution
+resumes before a publication is requested, and retirement) queue for up to
+`CHECKPOINT_ADMISSION_WAIT` (5 s) at Background rank instead of refusing at
+once (`RuntimeGovernor::admit_waiting_beside`). While queued, immediate
+Background requests that compete with it (host maintenance that re-admits back
+to back, such as a compaction loop) yield `queued_ahead`, so they can no
+longer starve checkpoints; it is FIFO behind earlier waiters short of the same
+capacity, and like an immediate request it still proceeds past a selected
+waiter it does not compete with (#1947). A wait that ends refused is
+accounted exactly like the former immediate refusal (deferral, backoff,
+stall). No store or control lock is held while queued, and stop or
+suspension cancels the owner task and ends the wait at once. Once a
+publication has been requested (writers yield to it), the resume does not
+wait, so writers are never stalled by the queue.
 
 `AutomaticCheckpointStall` reports two flags:
 

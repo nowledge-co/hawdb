@@ -40,13 +40,13 @@ pub use resource::{
     RuntimeResourceSnapshot,
 };
 pub use runtime::{
-    RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeAdmissionWaiter,
-    RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorLimits, RuntimeGovernorSnapshot,
-    RuntimeIoReservationScope, RuntimeMaintenanceMemoryReport, RuntimeMaintenanceWork,
-    RuntimePermit, RuntimeRetainedMemory, RuntimeRetainedResult, RuntimeRetainedResultError,
-    RuntimeRetainedResultResource, RuntimeRetainedResultSnapshot, RuntimeTelemetryEvent,
-    RuntimeTelemetryEventKind, RuntimeTelemetrySink, RuntimeWorkKind, RuntimeWorkPriority,
-    RuntimeWorkRequest,
+    ActiveBackgroundTask, RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError,
+    RuntimeAdmissionWaiter, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorLimits,
+    RuntimeGovernorSnapshot, RuntimeIoReservationScope, RuntimeMaintenanceMemoryReport,
+    RuntimeMaintenanceWork, RuntimePermit, RuntimeRetainedMemory, RuntimeRetainedResult,
+    RuntimeRetainedResultError, RuntimeRetainedResultResource, RuntimeRetainedResultSnapshot,
+    RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink, RuntimeWorkKind,
+    RuntimeWorkPriority, RuntimeWorkRequest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

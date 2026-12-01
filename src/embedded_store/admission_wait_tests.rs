@@ -1595,3 +1595,25 @@ fn handle_explicit_checkpoint_requirement_is_the_refusal_line() {
     drop(handle);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The handle lists who holds the Background slots, read-only: a labelled
+/// holder with a non-decreasing elapsed time, gone after release.
+#[test]
+fn handle_lists_active_background_tasks() {
+    let governor = one_cpu_governor();
+    let handle = handle(&governor);
+    assert!(handle.active_background_tasks().unwrap().is_empty());
+    let holder = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(0).with_label("search_delta"))
+        .unwrap();
+    let first = handle.active_background_tasks().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].label, "search_delta");
+    assert_eq!(first[0].kind, hawdb_qos::RuntimeWorkKind::Maintenance);
+    thread::sleep(Duration::from_millis(2));
+    let second = handle.active_background_tasks().unwrap();
+    assert!(second[0].elapsed >= first[0].elapsed);
+    drop(holder);
+    assert!(handle.active_background_tasks().unwrap().is_empty());
+    assert_idle(&governor);
+}

@@ -262,7 +262,11 @@ impl EmbeddedStoreHandle {
                 reader,
                 options,
                 store.graph.database().local_qos_scheduler(),
-                store.search_maintenance_request(RuntimeWorkPriority::Background, 0),
+                {
+                    let (governor, request) =
+                        store.search_maintenance_request(RuntimeWorkPriority::Background, 0);
+                    (governor, request.with_label("search_compaction"))
+                },
             )
             // The store lock is released here, before admission and build.
         };
@@ -297,23 +301,13 @@ impl EmbeddedStoreHandle {
         result
     }
 
+    /// Admits a search delta publication (labelled `search_delta`).
     pub(super) fn admit_search_projection_maintenance(
         &self,
         input_bytes: usize,
     ) -> Result<RuntimePermit> {
-        self.admit_search_projection_maintenance_with_priority(
-            RuntimeWorkPriority::Background,
-            input_bytes,
-        )
-    }
-
-    pub(super) fn admit_search_projection_maintenance_with_priority(
-        &self,
-        priority: RuntimeWorkPriority,
-        input_bytes: usize,
-    ) -> Result<RuntimePermit> {
         self.admit_search_projection_maintenance_context(
-            priority,
+            RuntimeWorkPriority::Background,
             input_bytes,
             &RuntimeTaskContext::default(),
         )
@@ -328,11 +322,28 @@ impl EmbeddedStoreHandle {
         input_bytes: usize,
         task_context: &RuntimeTaskContext,
     ) -> Result<RuntimePermit> {
+        self.admit_search_projection_maintenance_labelled(
+            priority,
+            input_bytes,
+            task_context,
+            "search_delta",
+        )
+    }
+
+    /// [`Self::admit_search_projection_maintenance_context`] labelled for
+    /// `active_background_tasks`.
+    pub(super) fn admit_search_projection_maintenance_labelled(
+        &self,
+        priority: RuntimeWorkPriority,
+        input_bytes: usize,
+        task_context: &RuntimeTaskContext,
+        label: &'static str,
+    ) -> Result<RuntimePermit> {
         let (governor, request) = {
             let store = self.read_store()?;
             store.search_maintenance_request(priority, input_bytes)
         };
-        admit_runtime(&governor, request, task_context)
+        admit_runtime(&governor, request.with_label(label), task_context)
     }
 }
 
@@ -507,6 +518,7 @@ impl EmbeddedStore {
     pub(super) fn admit_incremental_search_maintenance(
         &self,
         input_bytes: usize,
+        label: &'static str,
     ) -> Result<RuntimePermit> {
         self.graph.try_admit_runtime(
             RuntimeWorkRequest::background_maintenance(
@@ -514,7 +526,8 @@ impl EmbeddedStore {
                     .saturating_add(u64::try_from(input_bytes).unwrap_or(u64::MAX)),
             )
             .with_io_slots(1)
-            .with_blocking(true),
+            .with_blocking(true)
+            .with_label(label),
         )
     }
 }

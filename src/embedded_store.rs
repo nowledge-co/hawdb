@@ -78,7 +78,7 @@ use resident_read::ResidentProjectionRef;
 mod handle;
 mod registered_search;
 use handle::*;
-pub use handle::{EmbeddedReadSnapshot, EmbeddedStoreHandle};
+pub use handle::{search_projection_delta_bytes, EmbeddedReadSnapshot, EmbeddedStoreHandle};
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorSnapshot,
@@ -1046,6 +1046,12 @@ impl EmbeddedGraph {
 
     pub fn runtime_governor_snapshot(&self) -> RuntimeGovernorSnapshot {
         self.runtime_governor.snapshot()
+    }
+
+    /// Who holds the Background slots: see
+    /// [`RuntimeGovernor::active_background_tasks`].
+    pub fn active_background_tasks(&self) -> Vec<hawdb_qos::ActiveBackgroundTask> {
+        self.runtime_governor.active_background_tasks()
     }
 
     pub fn refresh_runtime_resources(&self) -> bool {
@@ -2612,6 +2618,12 @@ impl EmbeddedStore {
         self.graph.runtime_governor_snapshot()
     }
 
+    /// Who holds the Background slots: see
+    /// [`RuntimeGovernor::active_background_tasks`].
+    pub fn active_background_tasks(&self) -> Vec<hawdb_qos::ActiveBackgroundTask> {
+        self.graph.active_background_tasks()
+    }
+
     pub fn refresh_runtime_resources(&self) -> bool {
         self.graph.refresh_runtime_resources()
     }
@@ -2641,8 +2653,10 @@ impl EmbeddedStore {
         delta: SearchProjectionDelta,
     ) -> Result<SearchProjectionDeltaReport> {
         if self.incremental_search_enabled() {
-            let permit =
-                self.admit_incremental_search_maintenance(search_projection_delta_bytes(&delta))?;
+            let permit = self.admit_incremental_search_maintenance(
+                search_projection_delta_bytes(&delta),
+                "search_delta",
+            )?;
             return self.apply_incremental_search_delta(
                 delta,
                 std::sync::Arc::new(permit),
@@ -3104,6 +3118,7 @@ impl EmbeddedStore {
                 .saturating_mul(max_batches);
             let permit = self.admit_incremental_search_maintenance(
                 operations.saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES),
+                "search_catch_up",
             )?;
             return self.catch_up_incremental_search_with_batch_hydrator(
                 max_change_operations_per_batch,

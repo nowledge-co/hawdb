@@ -1658,9 +1658,12 @@ impl Database {
         let Some(governor) = &self.runtime_governor else {
             return Ok(Some(None));
         };
-        match governor.try_admit(hawdb_qos::RuntimeWorkRequest::background_maintenance(
-            u64::try_from(options.memory_budget_bytes).unwrap_or(u64::MAX),
-        )) {
+        match governor.try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(
+                u64::try_from(options.memory_budget_bytes).unwrap_or(u64::MAX),
+            )
+            .with_label("optimizer_statistics"),
+        ) {
             Ok(permit) => Ok(Some(Some(permit))),
             Err(_) => {
                 self.runtime
