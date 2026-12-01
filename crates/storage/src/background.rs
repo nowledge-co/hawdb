@@ -29,8 +29,8 @@ pub use checkpoint::{
     attributed_live_bytes, CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeScope,
     CheckpointChargeSource, CheckpointChargeTotals, CheckpointMemoryCharge,
     CheckpointOperationError, CheckpointOversizedRecord, CheckpointOversizedRecordLog,
-    CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats, CheckpointWorkContext,
-    CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+    CheckpointServedCharges, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
+    CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
 };
 pub(crate) use checkpoint::{
     checkpoint_decode_allocation, CheckpointBytes, CheckpointDecodeContext, CheckpointVectorPush,

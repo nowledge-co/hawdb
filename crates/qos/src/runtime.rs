@@ -288,6 +288,12 @@ pub struct RuntimeGovernorConfig {
     pub foreground_task_limit: Option<NonZeroUsize>,
     pub background_task_limit: Option<NonZeroUsize>,
     pub blocking_task_limit: Option<NonZeroUsize>,
+    /// Budget for the working memory of running tasks and what they retain
+    /// (results, checkpoint floors, a private checkpoint candidate). Resident
+    /// storage state is not admitted here: the out-of-core delta, including
+    /// a checkpoint catch-up tail once a store serves it, is bounded by the
+    /// storage's `max_out_of_core_delta_bytes` instead, so a process holds at
+    /// most this budget plus that limit (#2124).
     pub memory_budget_bytes: Option<u64>,
     pub memory_fraction_per_million: u32,
     pub fallback_memory_budget_bytes: u64,
@@ -395,6 +401,12 @@ pub struct RuntimeGovernorSnapshot {
     pub active_cpu_slots: usize,
     pub active_foreground_io_slots: usize,
     pub active_background_io_slots: usize,
+    /// Memory admitted to running tasks and what they retain (results,
+    /// checkpoint floors, a private checkpoint candidate). It does not include
+    /// resident storage state: since #2124 a checkpoint's caught-up tail
+    /// leaves it once a store serves that data, and from then on shows only
+    /// in the storage pressure snapshot's `delta_bytes`, like
+    /// foreground-written delta.
     pub admitted_memory_bytes: u64,
     pub queued_admission_waiters: usize,
     pub admissions: u64,

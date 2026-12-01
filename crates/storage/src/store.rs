@@ -1193,6 +1193,10 @@ pub struct GraphStore {
     durable: Option<DurableStore>,
     // Data/COW runtime owners above must drop before decoded allocation leases.
     checkpoint_allocations: crate::background::CheckpointAllocationOwner,
+    /// A checkpoint candidate's catch-up leases, wherever they sit in this
+    /// store; released when this store starts serving them (#2124). Never
+    /// inherited by snapshots.
+    checkpoint_served_charges: Option<Arc<crate::background::CheckpointServedCharges>>,
 }
 
 impl hawdb_storage::graph_engine::GraphMutationEngine for GraphStore {
@@ -2239,6 +2243,7 @@ impl GraphStore {
             snapshot_residency_observer: None,
             durable: Some(durable),
             checkpoint_allocations: Default::default(),
+            checkpoint_served_charges: None,
         };
         if replay_config
             .relational_index_mode
@@ -2787,6 +2792,7 @@ impl GraphStore {
             snapshot_residency_observer: self.residency_observer(),
             durable: None,
             checkpoint_allocations: self.checkpoint_allocations.clone(),
+            checkpoint_served_charges: None,
         }
     }
 
