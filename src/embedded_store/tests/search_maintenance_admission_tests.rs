@@ -1,0 +1,283 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Search delta publication and catch-up under a caller-chosen
+//! `SearchMaintenanceAdmission`.
+//!
+//! The plain entry points admit Background maintenance with a default
+//! context: they refuse at once while the pool is busy and yield with
+//! `queued_ahead` to any queued waiter. The `_with_admission` variants queue
+//! in the Background pool for the caller's wait window (FIFO behind earlier
+//! waiters), and their deadline or cancellation while queued returns
+//! `RuntimeTaskStopped` with nothing applied.
+
+// Helpers serve the `background-maintenance` tests; the minimal build omits them.
+#![cfg_attr(
+    not(feature = "background-maintenance"),
+    allow(dead_code, unused_imports)
+)]
+
+use super::search_compaction_2098_tests::{delta, files, four_segment_store, BOOTSTRAP_DOCUMENTS};
+use super::*;
+use crate::SearchMaintenanceAdmission;
+use hawdb_core::RuntimeCancellationToken;
+use hawdb_qos::{RuntimeGovernor, RuntimePermit, RuntimeWorkPriority, RuntimeWorkRequest};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const MANIFEST: &str = "search_projection.out_of_core.manifest.hawdb";
+/// Generous bound for anything that should happen promptly.
+const PROMPT: Duration = Duration::from_secs(20);
+
+fn governor(handle: &EmbeddedStoreHandle) -> RuntimeGovernor {
+    handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone()
+}
+
+/// Occupies every Background slot the maintenance request needs.
+fn hold_background(governor: &RuntimeGovernor) -> Vec<RuntimePermit> {
+    let mut held = Vec::new();
+    loop {
+        match governor.try_admit(
+            RuntimeWorkRequest::background_maintenance(0)
+                .with_io_slots(1)
+                .with_blocking(true),
+        ) {
+            Ok(permit) => held.push(permit),
+            Err(error) => {
+                assert!(error.is_retryable(), "{error:?}");
+                break;
+            }
+        }
+        assert!(held.len() < 1024, "background pool never filled");
+    }
+    assert!(!held.is_empty());
+    held
+}
+
+fn wait_for_waiters(governor: &RuntimeGovernor, waiters: usize) {
+    let started = Instant::now();
+    while governor.snapshot().queued_admission_waiters < waiters {
+        assert!(started.elapsed() < PROMPT, "admission waiters never queued");
+        std::thread::yield_now();
+    }
+    // Let the waiter make its first refused attempt.
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+fn manifest(search_path: &Path) -> Vec<u8> {
+    std::fs::read(search_path.join(MANIFEST)).unwrap()
+}
+
+fn assert_refused(error: HawDBError, code: &str) {
+    match &error {
+        HawDBError::RuntimeAdmissionRefused(refusal) => {
+            assert_eq!(refusal.code, code, "{error:?}");
+            assert!(refusal.retryable, "{error:?}");
+        }
+        other => panic!("expected a {code} refusal, got {other:?}"),
+    }
+}
+
+fn assert_stopped(error: HawDBError) {
+    assert!(
+        matches!(error, HawDBError::RuntimeTaskStopped(_)),
+        "{error:?}"
+    );
+}
+
+fn has_document(handle: &EmbeddedStoreHandle, id: usize) -> bool {
+    let id = format!("memory:m{id}");
+    handle
+        .search_projection_documents(std::slice::from_ref(&id), 1)
+        .is_ok_and(|rows| rows.len() == 1)
+}
+
+type Call<'a> = dyn Fn(&SearchMaintenanceAdmission) -> crate::Result<()> + Sync + 'a;
+
+fn delta_call(
+    handle: &EmbeddedStoreHandle,
+    id: usize,
+) -> impl Fn(&SearchMaintenanceAdmission) -> crate::Result<()> + Sync + '_ {
+    move |admission| {
+        handle
+            .apply_search_projection_delta_and_checkpoint_with_admission(delta(id), admission)
+            .map(|_| ())
+    }
+}
+
+fn catch_up_call(
+    handle: &EmbeddedStoreHandle,
+) -> impl Fn(&SearchMaintenanceAdmission) -> crate::Result<()> + Sync + '_ {
+    move |admission| {
+        handle
+            .catch_up_search_projection_with_batch_hydrator_and_admission(
+                64,
+                64,
+                8,
+                admission,
+                |_, _| Ok(SearchProjectionRelationalDelta::default()),
+            )
+            .map(|_| ())
+    }
+}
+
+/// While the Background pool is held, the plain entry point is refused at
+/// once and the admitted variant queues, then completes once it frees.
+fn queues_behind_holder_and_completes(
+    handle: &EmbeddedStoreHandle,
+    search_path: &Path,
+    plain: &Call<'_>,
+    admitted: &Call<'_>,
+) {
+    let governor = governor(handle);
+    let before = manifest(search_path);
+    let held = hold_background(&governor);
+    // The plain entry point keeps refusing at once.
+    let refused = plain(&SearchMaintenanceAdmission::default()).unwrap_err();
+    assert!(
+        matches!(refused, HawDBError::RuntimeAdmissionRefused(ref refusal) if refusal.retryable),
+        "{refused:?}"
+    );
+    assert_eq!(manifest(search_path), before);
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| admitted(&SearchMaintenanceAdmission::new().with_wait(PROMPT)));
+        wait_for_waiters(&governor, 1);
+        assert!(!queued.is_finished(), "admitted call did not queue");
+        assert_eq!(manifest(search_path), before);
+        drop(held);
+        queued.join().unwrap().unwrap();
+    });
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
+
+/// With an earlier waiter queued and capacity free, the plain entry point
+/// yields with `queued_ahead`; the admitted variant queues FIFO behind the
+/// earlier waiter and completes after it.
+fn admitted_fifo_behind_queued_waiter(
+    handle: &EmbeddedStoreHandle,
+    plain: &Call<'_>,
+    admitted: &Call<'_>,
+) {
+    let governor = governor(handle);
+    let earlier = governor.admission_waiter(RuntimeWorkPriority::Background);
+    assert_refused(
+        plain(&SearchMaintenanceAdmission::default()).unwrap_err(),
+        "queued_ahead",
+    );
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| admitted(&SearchMaintenanceAdmission::new().with_wait(PROMPT)));
+        wait_for_waiters(&governor, 2);
+        assert!(
+            !queued.is_finished(),
+            "admitted call overtook the earlier waiter"
+        );
+        // FIFO: the earlier waiter is admitted first.
+        let permit = governor
+            .try_admit_waiter(&earlier, RuntimeWorkRequest::background_maintenance(0))
+            .unwrap();
+        assert!(!queued.is_finished());
+        drop(permit);
+        drop(earlier);
+        queued.join().unwrap().unwrap();
+    });
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+}
+
+/// Cancellation or the deadline while queued stops the call typed, applies
+/// nothing and leaves no waiter.
+fn stops_while_queued(handle: &EmbeddedStoreHandle, search_path: &Path, admitted: &Call<'_>) {
+    let governor = governor(handle);
+    let before = manifest(search_path);
+    let files_before = files(search_path);
+    let held = hold_background(&governor);
+    let token = RuntimeCancellationToken::new();
+    std::thread::scope(|scope| {
+        let queued = scope.spawn(|| {
+            admitted(
+                &SearchMaintenanceAdmission::new()
+                    .with_wait(PROMPT)
+                    .with_cancellation(token.clone()),
+            )
+        });
+        wait_for_waiters(&governor, 1);
+        token.cancel();
+        assert_stopped(queued.join().unwrap().unwrap_err());
+    });
+    let started = Instant::now();
+    assert_stopped(
+        admitted(
+            &SearchMaintenanceAdmission::new()
+                .with_wait(PROMPT)
+                .with_deadline(Instant::now() + Duration::from_millis(200)),
+        )
+        .unwrap_err(),
+    );
+    assert!(started.elapsed() < PROMPT);
+    assert_eq!(governor.snapshot().queued_admission_waiters, 0);
+    assert_eq!(manifest(search_path), before);
+    assert_eq!(files(search_path), files_before);
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    drop(held);
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn delta_with_admission_queues_fifo_and_stops_typed() {
+    let (root, handle, _) = four_segment_store("delta_with_admission");
+    let search_path = root.join("search");
+    let next = BOOTSTRAP_DOCUMENTS + 4;
+    let plain = |_: &SearchMaintenanceAdmission| {
+        handle
+            .apply_search_projection_delta_and_checkpoint(delta(next))
+            .map(|_| ())
+    };
+    stops_while_queued(&handle, &search_path, &delta_call(&handle, next));
+    assert!(!has_document(&handle, next));
+    queues_behind_holder_and_completes(&handle, &search_path, &plain, &delta_call(&handle, next));
+    assert!(has_document(&handle, next));
+    let plain = |_: &SearchMaintenanceAdmission| {
+        handle
+            .apply_search_projection_delta_and_checkpoint(delta(next + 1))
+            .map(|_| ())
+    };
+    admitted_fifo_behind_queued_waiter(&handle, &plain, &delta_call(&handle, next + 1));
+    assert!(has_document(&handle, next + 1));
+    // The default admission is the plain behaviour.
+    handle
+        .apply_search_projection_delta_and_checkpoint_with_admission(
+            delta(next + 2),
+            &SearchMaintenanceAdmission::default(),
+        )
+        .unwrap();
+    assert!(has_document(&handle, next + 2));
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn catch_up_with_admission_queues_fifo_and_stops_typed() {
+    let (root, handle, _) = four_segment_store("catch_up_with_admission");
+    let search_path = root.join("search");
+    let plain = |_: &SearchMaintenanceAdmission| {
+        handle
+            .catch_up_search_projection_with_batch_hydrator(64, 64, 8, |_, _| {
+                Ok(SearchProjectionRelationalDelta::default())
+            })
+            .map(|_| ())
+    };
+    stops_while_queued(&handle, &search_path, &catch_up_call(&handle));
+    queues_behind_holder_and_completes(&handle, &search_path, &plain, &catch_up_call(&handle));
+    admitted_fifo_behind_queued_waiter(&handle, &plain, &catch_up_call(&handle));
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
