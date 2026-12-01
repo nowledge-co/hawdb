@@ -241,13 +241,36 @@ policy, not permission to delete an offline member's only recovery path.
 
 ### Join and rebootstrap
 
-An authorized join obtains a consistent, integrity-checked checkpoint at
-barrier `P`, including canonical CRDT state, occurrence identities, causal
-removal context, schema fingerprint, log lineage, and membership metadata;
-the visible graph alone is insufficient. The donor must retain the suffix
-after `P` until catch-up completes or explicitly restart the bootstrap.
-Install the checkpoint atomically, then apply the contiguous suffix and
-publish readiness only after required local projections are consistent.
+An authorized join obtains an integrity-checked **confirmed-only** checkpoint
+at barrier `P`: its CRDT state is exactly the join of confirmed envelopes
+through `P`, with no effect from any donor's pending writes. The checkpoint
+includes occurrence identities, causal removal context, schema fingerprint,
+log lineage, and membership metadata; the visible graph alone is insufficient.
+A donor's ordinary local graph may include its own pending writes and is not a
+valid checkpoint merely because its applied cursor is `P`. A donor must either
+retrieve a verified confirmed-only checkpoint and replay the contiguous
+confirmed log to `P`, or maintain a separately isolated confirmed-only state
+with an atomic durable cursor and checkpoint at `P`. The latter is a proposed
+implementation choice, not a claim that such a state exists today. If neither
+route can produce the exact state, bootstrap must fail closed. The donor must
+retain the suffix after `P` until catch-up completes or explicitly restart the
+bootstrap.
+
+The receiver installs the confirmed checkpoint and its cursor as one atomic
+durable generation. Its own pending outbox remains independently durable and
+must not be incorporated into the transferable checkpoint. The receiver
+reapplies only its own eligible pending envelopes with their original dots to
+its local visible state before publishing readiness; this operation must be
+idempotent across crashes. First catch up the confirmed suffix through every
+pending envelope's referenced confirmed prerequisite and validate its own
+origin prefix. If that history is unavailable, keep the affected pending
+envelopes quarantined and fail readiness rather than apply them against an
+incomplete causal base. An invalid or unauthorized pending envelope is also
+quarantined for explicit recovery, never silently lost or published to peers.
+Publish readiness only after required local projections are consistent.
+At every crash boundary recovery must select a complete old generation or the
+complete new generation and retain the pending outbox; it must never expose a
+partially installed checkpoint or ACK a prefix not durably installed.
 
 If the requested suffix has been compacted, require rebootstrap rather than
 silently skipping it. A removed replica must rejoin as a newly authorized
@@ -324,7 +347,9 @@ Before implementation is considered ready:
 
 1. **Model:** compose causal merge and confirmed-prefix delivery for at least
    three replicas and two independent origins, including overlapping delivery,
-   duplicates, partitions, and node/edge removal. Bound the state explicitly;
+   duplicates, partitions, node/edge removal, and a joining replica receiving a
+   confirmed-only checkpoint from a donor holding a pending local write. Bound
+   the state explicitly;
    use mutation checks to establish that important invariants are exercised.
    A bounded three-node result is not a proof for arbitrary N. Separately model
    membership/fencing and GC or state their unverified assumptions as blockers.
@@ -338,6 +363,10 @@ Before implementation is considered ready:
    duplicated frames; origin counter gaps/forks; bad HLC; stale epoch; two
    would-be coordinators; lost coordinator log; offline peer beyond retention;
    join with an interrupted snapshot; pending writes across rebootstrap.
+   In a three-replica scenario, the donor's offline pending create, property
+   update, delete, and edge effects must remain absent from the joiner until
+   confirmed, including after a crash during checkpoint installation. The
+   joiner's eligible pending outbox must survive and be reapplied exactly once.
 4. **Property/differential testing:** randomly generate operations and
    schedules across N = 2, 3, 8, and larger configured sizes; compare against a
    simple reference merge model, preserving reproducible seeds.
