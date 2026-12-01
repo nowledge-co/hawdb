@@ -144,6 +144,9 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub lexical_max_document_tokens: NonZeroUsize,
     pub rabitq_segment_rows: NonZeroUsize,
     /// Shared candidate construction bound, including DiskANN graph builds.
+    /// Default 128 MiB. Charged to the build's memory ledger, which is capped
+    /// by the task's memory reservation; segment compaction selects only
+    /// merges whose DiskANN build fits this bound (#2098).
     pub rabitq_build_memory_bytes: NonZeroUsize,
     pub rabitq_transform_seed: u64,
     /// Default raw-vector graph for unbound projections. `None` explicitly
@@ -163,8 +166,15 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub cleanup_options: SearchProjectionCleanupOptions,
 }
 
-/// Default `rabitq_build_memory_bytes`: the vector index build budget.
-const DEFAULT_RABITQ_BUILD_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default `rabitq_build_memory_bytes`: the vector index build budget. At
+/// d = 1024 a DiskANN build needs about 4.36 KB per vector, so 128 MiB fits
+/// 30,775 vectors: a merge of two full 8,192-document segments and more
+/// (#2098). It is a cap, charged only as needed, inside the build's memory
+/// reservation (`working_memory_bytes`, 256 MiB by default for incremental
+/// maintenance).
+const DEFAULT_RABITQ_BUILD_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Default `lexical_build_memory_bytes`.
+const DEFAULT_LEXICAL_BUILD_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 
 impl Default for SearchOutOfCoreGenerationBuildOptions {
     fn default() -> Self {
@@ -183,7 +193,8 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             max_descriptor_working_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap(),
             max_metadata_fields: NonZeroUsize::new(256).unwrap(),
             max_metadata_field_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
-            lexical_build_memory_bytes: NonZeroU64::new(32 * 1024 * 1024).unwrap(),
+            lexical_build_memory_bytes: NonZeroU64::new(DEFAULT_LEXICAL_BUILD_MEMORY_BYTES as u64)
+                .unwrap(),
             lexical_max_spill_bytes: NonZeroU64::new(4 * 1024 * 1024 * 1024 * 1024).unwrap(),
             lexical_max_spill_runs: NonZeroUsize::new(4_096).unwrap(),
             lexical_max_merge_fan_in: NonZeroUsize::new(32).unwrap(),

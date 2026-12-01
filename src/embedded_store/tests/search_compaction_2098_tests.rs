@@ -273,6 +273,7 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     let (root, handle, _) = four_segment_store("issue_2098_handle_compaction_retry_flag");
     let search_path = root.join("search");
     let before = file_generations(&search_path);
+    let manifest_before = manifest_bytes(&search_path);
     let report = handle
         .compact_search_projection_segments_with_context(
             SearchOutOfCoreSegmentCompactionPolicy::default(),
@@ -287,6 +288,13 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
         .cleanup_outcome();
     let after = file_generations(&search_path);
     eprintln!("cleanup {outcome:?}; generations {before:?} -> {after:?}");
+    // The active manifest grows per segment and is read back under a 1 MiB
+    // cap (`MAX_OUT_OF_CORE_MANIFEST_BYTES`); record its size (#2116).
+    eprintln!(
+        "manifest bytes: 4 segments {}, 3 segments {}",
+        manifest_before.len(),
+        manifest_bytes(&search_path).len()
+    );
     assert!(!outcome.retry_required, "{outcome:?}");
     assert!(!outcome.closure_unverified, "{outcome:?}");
     assert_eq!(outcome.pending_files, 0, "{outcome:?}");
@@ -304,6 +312,136 @@ fn issue_2098_handle_compaction_leaves_no_cleanup_retry() {
     check_search(&handle, "after compaction");
     let snapshot = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn manifest_bytes(search_path: &Path) -> Vec<u8> {
+    std::fs::read(search_path.join("search_projection.out_of_core.manifest.hawdb")).unwrap()
+}
+
+/// The compaction's memory (DiskANN construction included) is admitted up
+/// front: a governor without room for its reservation refuses it at once,
+/// typed and retryable, before anything is selected, built or written, and
+/// the same call completes once memory frees.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succeeds() {
+    let (root, handle, _) = four_segment_store("issue_2098_crowded_governor");
+    let search_path = root.join("search");
+    let manifest = manifest_bytes(&search_path);
+    let files_before = files(&search_path);
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .runtime_governor()
+        .clone();
+    let snapshot = governor.snapshot();
+    let free = snapshot.limits.memory_budget_bytes - snapshot.admitted_memory_bytes;
+    let reservation = super::super::IncrementalSearchMaintenanceOptions::default()
+        .working_memory_bytes
+        .get();
+    assert!(free > reservation, "{snapshot:?}");
+    // Leave less room than the compaction's reservation.
+    let crowd = governor
+        .try_admit(
+            hawdb_qos::RuntimeWorkRequest::new(
+                hawdb_qos::RuntimeWorkPriority::Foreground,
+                hawdb_qos::RuntimeWorkKind::Query,
+            )
+            .with_memory_bytes(free - reservation / 2),
+        )
+        .unwrap();
+    let error = handle
+        .compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err();
+    eprintln!("crowded: {error}");
+    assert!(
+        matches!(error, HawDBError::RuntimeAdmissionRefused(_)),
+        "{error:?}"
+    );
+    assert!(error.is_retryable(), "{error:?}");
+    assert_eq!(manifest_bytes(&search_path), manifest);
+    assert_eq!(files(&search_path), files_before);
+    drop(crowd);
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    check_search(&handle, "after crowded retry");
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The store write lock covers only the reader refreshes, and waiting for it
+/// honours the caller's deadline: a writer holding the lock past the deadline
+/// makes the compaction stop typed (`RuntimeTaskStopped`) with nothing built,
+/// and releases its permit.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2098_store_lock_wait_honours_the_compaction_deadline() {
+    let (root, handle, _) = four_segment_store("issue_2098_store_lock_deadline");
+    let search_path = root.join("search");
+    let manifest = manifest_bytes(&search_path);
+    let files_before = files(&search_path);
+    let deadline = std::time::Duration::from_millis(300);
+    let (outcome, waited) = {
+        let _writer = handle.write_store().unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let started = std::time::Instant::now();
+                    let outcome = handle.compact_search_projection_segments_with_context(
+                        SearchOutOfCoreSegmentCompactionPolicy::default(),
+                        Default::default(),
+                        crate::RuntimeTaskContext::with_timeout(deadline),
+                    );
+                    (outcome, started.elapsed())
+                })
+                .join()
+                .unwrap()
+        })
+    };
+    let error = outcome.unwrap_err();
+    eprintln!("lock wait stopped after {waited:?}: {error}");
+    assert!(
+        matches!(
+            error,
+            HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::DeadlineExceeded)
+        ),
+        "{error:?}"
+    );
+    assert!(waited >= deadline && waited < deadline * 10, "{waited:?}");
+    assert_eq!(manifest_bytes(&search_path), manifest);
+    assert_eq!(files(&search_path), files_before);
+    let snapshot = handle.runtime_governor_snapshot().unwrap();
+    assert_eq!(snapshot.admissions, snapshot.completions);
+    // Unblocked, the same call completes.
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            SearchOutOfCoreSegmentCompactionPolicy::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
     drop(handle);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -436,10 +574,18 @@ fn issue_2098_diskann_bound_at_default_budget_and_mem_dimension() {
         bound(2 * segment),
         unbounded(10_001) - unbounded(10_000),
     );
-    assert!(fits(segment, DIMENSION, budget));
-    assert!(!fits(2 * segment, DIMENSION, budget));
+    // 128 MiB (#2098): two full 8,192-document segments merge; four do not.
+    assert_eq!(budget, 128 * 1024 * 1024);
+    assert!(fits(2 * segment, DIMENSION, budget));
+    assert!(!fits(4 * segment, DIMENSION, budget));
     assert!(fits(maximum, DIMENSION, budget));
     assert!(!fits(maximum + 1, DIMENSION, budget));
+    // The default maintenance reservation leaves the full budget beside the
+    // lexical build memory.
+    assert!(
+        maintenance.working_memory_bytes.get()
+            >= (budget as u64) + defaults.lexical_build_memory_bytes.get()
+    );
 }
 
 fn unit_vector(id: usize) -> Vec<f32> {
@@ -489,7 +635,10 @@ enum Outcome {
         documents: usize,
         vectors: usize,
     },
-    Stopped(String),
+    Stopped {
+        reason: String,
+        skipped_for_vector_budget: usize,
+    },
     Refused {
         error: String,
         retryable: bool,
@@ -554,7 +703,10 @@ fn run_vector_compactions(
                     documents: compaction.build().document_count,
                     vectors: compaction.build().vector_document_count,
                 },
-                None => Outcome::Stopped(format!("{:?}", report.stop_reason())),
+                None => Outcome::Stopped {
+                    reason: format!("{:?}", report.stop_reason()),
+                    skipped_for_vector_budget: report.skipped_for_vector_budget(),
+                },
             },
             Err(error) => Outcome::Refused {
                 retryable: error.is_retryable(),
@@ -566,7 +718,7 @@ fn run_vector_compactions(
             started.elapsed(),
             segment_files(&search_path)
         );
-        let stop = matches!(outcome, Outcome::Stopped(_));
+        let stop = matches!(outcome, Outcome::Stopped { .. });
         outcomes.push(outcome);
         if stop {
             break;
@@ -652,10 +804,14 @@ fn issue_2098_scaled_compaction_of_full_segments_fits_diskann_budget() {
                 documents: BOOTSTRAP_DOCUMENTS + 3 * PER_DELTA,
                 vectors: PER_DELTA,
             },
-            Outcome::Stopped(format!(
-                "{:?}",
-                SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
-            )),
+            // Blocked by the budget, not idle: the level-0 pair was skipped.
+            Outcome::Stopped {
+                reason: format!(
+                    "{:?}",
+                    SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+                ),
+                skipped_for_vector_budget: 1,
+            },
         ]
     );
 }

@@ -48,18 +48,29 @@ mod streaming;
 /// Selection also respects the vector index build (#2098). When the output
 /// would be built with DiskANN (the default backend, or the one inherited from
 /// the active generation), a run is eligible only if its stored vectors fit
-/// `DiskAnnIndex::build_memory_bound` for the build options'
-/// `rabitq_build_memory_bytes`, the backend's degree, beam and LSG settings,
-/// and the projection's embedding dimension; at 64 MiB and d = 1024 that is
-/// 15,387 vectors. A run within the byte limits whose vectors exceed the bound
-/// shrinks to its longest fitting prefix of at least two segments, or is
-/// skipped. Crisis pairs follow the same rule. If no run fits, there is nothing
-/// to do: the compaction returns `None`, and the scheduled form reports
-/// [`SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments`] instead
-/// of selecting a merge that the build would refuse. The count is the stored
-/// vectors of the selected segments, an upper bound on the visible vectors the
-/// build receives. RaBitQ builds stream fixed-size row segments and have no
-/// count-dependent bound.
+/// `DiskAnnIndex::build_memory_bound` for the backend's degree, beam and LSG
+/// settings, the projection's embedding dimension and a construction budget
+/// of `rabitq_build_memory_bytes` (128 MiB by default; 30,775 vectors at
+/// d = 1024), capped by what the task's memory reservation leaves beside
+/// `lexical_build_memory_bytes`. A run within the byte limits whose vectors
+/// exceed the bound shrinks to its longest fitting prefix of at least two
+/// segments, or is skipped; crisis pairs follow the same rule. If no run fits,
+/// there is nothing to do: the compaction returns `None`, and the scheduled
+/// form reports
+/// [`SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments`] with
+/// [`ScheduledSearchOutOfCoreSegmentCompactionReport::skipped_for_vector_budget`]
+/// counting the runs the bound blocked, instead of selecting a merge that the
+/// build would refuse. The count is the stored vectors of the selected
+/// segments, an upper bound on the visible vectors the build receives. RaBitQ
+/// builds stream fixed-size row segments and have no count-dependent bound.
+///
+/// A shrunk run promotes to the next level like any merge. Levels record merge
+/// generations and scale the per-level byte limit; keeping a shrunk output at
+/// its source level would let the next attempt reselect it with the same
+/// neighbours and rewrite it again. A segment holding more than half the
+/// vector bound cannot pair with any neighbour and stays terminal at whatever
+/// level it reaches; its peers at the next level are outputs of the same size
+/// class, which may still merge with each other while they fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOutOfCoreSegmentCompactionPolicy {
     level_fan_in: NonZeroUsize,
@@ -208,6 +219,7 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
 pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
     compaction: Option<SearchOutOfCoreSegmentCompactionReport>,
     stop_reason: SearchOutOfCoreSegmentCompactionStopReason,
+    skipped_for_vector_budget: usize,
 }
 
 /// A staged, bounded immutable segment compaction.
@@ -263,6 +275,16 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     pub const fn stop_reason(&self) -> SearchOutOfCoreSegmentCompactionStopReason {
         self.stop_reason
     }
+
+    /// Candidate runs within the level and byte limits that selection shrank
+    /// or skipped because their vectors exceed the vector index build bound
+    /// (#2098). With `NoEligibleSegments`, zero means there is nothing to
+    /// merge and a positive count means merges are blocked by the build
+    /// budget (`rabitq_build_memory_bytes`, capped by the task's memory
+    /// reservation).
+    pub const fn skipped_for_vector_budget(&self) -> usize {
+        self.skipped_for_vector_budget
+    }
 }
 
 #[derive(Debug)]
@@ -286,13 +308,23 @@ pub(super) fn segment_background_work_plan(
     inputs: VectorBuildInputs,
     hint: BackgroundWorkHint,
 ) -> Result<Option<BackgroundWorkPlan>> {
+    Ok(plan_with_skips(reader, policy, inputs, hint)?.0)
+}
+
+/// The work plan and the number of runs the vector bound shrank or skipped.
+fn plan_with_skips(
+    reader: &SearchOutOfCoreReader,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    inputs: VectorBuildInputs,
+    hint: BackgroundWorkHint,
+) -> Result<(Option<BackgroundWorkPlan>, usize)> {
     let task = RuntimeTaskContext::default();
     let limit = VectorBuildLimit::resolve(reader, inputs)?;
-    Ok(
-        select(reader, policy, limit.as_ref(), &task)?.map(|selection| {
-            BackgroundWorkPlan::background(WorkClass::Projection, selection.document_count, hint)
-        }),
-    )
+    let mut skipped = 0;
+    let plan = select(reader, policy, limit.as_ref(), &mut skipped, &task)?.map(|selection| {
+        BackgroundWorkPlan::background(WorkClass::Projection, selection.document_count, hint)
+    });
+    Ok((plan, skipped))
 }
 
 pub(super) fn compact(
@@ -324,11 +356,12 @@ pub(super) fn scheduled(
         .require(RuntimeCapability::BackgroundMaintenance)?;
     checkpoint(&task)?;
 
-    let Some(plan) =
-        segment_background_work_plan(reader, policy, VectorBuildInputs::of(&options), hint)?
-    else {
+    let inputs = VectorBuildInputs::of(&options).within(&task);
+    let (plan, skipped_for_vector_budget) = plan_with_skips(reader, policy, inputs, hint)?;
+    let Some(plan) = plan else {
         return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
             compaction: None,
+            skipped_for_vector_budget,
             stop_reason: SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments,
         });
     };
@@ -337,12 +370,14 @@ pub(super) fn scheduled(
         QosAdmission::Defer { code, .. } => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
             });
         }
         QosAdmission::Reject { code, .. } => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
             });
         }
@@ -353,12 +388,14 @@ pub(super) fn scheduled(
         Err(QosAdmission::Defer { code, .. }) => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
             });
         }
         Err(QosAdmission::Reject { code, .. }) => {
             return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
                 compaction: None,
+                skipped_for_vector_budget,
                 stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
             });
         }
@@ -368,6 +405,7 @@ pub(super) fn scheduled(
     permit.finish_with_outcome(result.is_ok());
     Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
         compaction: result?,
+        skipped_for_vector_budget,
         stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Completed,
     })
 }
@@ -384,8 +422,8 @@ pub(super) fn prepare(
     // Without the originating permit, a governor-bound task cannot verify or
     // clean up the generation it publishes (#2098, as #1755 for deltas).
     memory.host_admission = host_admission;
-    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(&options))?;
-    let Some(selection) = select(reader, policy, limit.as_ref(), &task)? else {
+    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(&options).within(&task))?;
+    let Some(selection) = select(reader, policy, limit.as_ref(), &mut 0, &task)? else {
         return Ok(None);
     };
 
@@ -470,6 +508,9 @@ pub(super) struct VectorBuildInputs {
     has_vector_index_descriptor: bool,
     vector_backend: Option<hawdb_core::VectorIndexBackend>,
     rabitq_build_memory_bytes: usize,
+    lexical_build_memory_bytes: usize,
+    /// The build ledger's cap: the task's memory reservation, if any.
+    reservation_bytes: Option<usize>,
 }
 
 /// Without vector search no compaction builds a vector index.
@@ -485,6 +526,8 @@ impl VectorBuildInputs {
             has_vector_index_descriptor: false,
             vector_backend: Some(hawdb_core::VectorIndexBackend::default()),
             rabitq_build_memory_bytes: super::DEFAULT_RABITQ_BUILD_MEMORY_BYTES,
+            lexical_build_memory_bytes: super::DEFAULT_LEXICAL_BUILD_MEMORY_BYTES,
+            reservation_bytes: None,
         }
     }
 
@@ -494,6 +537,37 @@ impl VectorBuildInputs {
             has_vector_index_descriptor: options.vector_index_descriptor.is_some(),
             vector_backend: options.vector_backend,
             rabitq_build_memory_bytes: options.rabitq_build_memory_bytes.get(),
+            lexical_build_memory_bytes: usize::try_from(options.lexical_build_memory_bytes.get())
+                .unwrap_or(usize::MAX),
+            reservation_bytes: None,
+        }
+    }
+
+    /// Caps the bound by the ledger the build will run under.
+    #[cfg(feature = "vector-search")]
+    pub(super) fn within(mut self, task: &RuntimeTaskContext) -> Self {
+        self.reservation_bytes = task
+            .memory_reservation()
+            .map(|reservation| usize::try_from(reservation.memory_bytes()).unwrap_or(usize::MAX));
+        self
+    }
+
+    /// The DiskANN construction budget selection may assume: the configured
+    /// `rabitq_build_memory_bytes`, but never more than the build ledger
+    /// leaves beside the concurrently live lexical build memory. The rest of
+    /// the build (encoders, spool and copy buffers) must fit what remains; the
+    /// ledger refuses rather than over-allocates if it does not. A reservation
+    /// that cannot even hold the lexical build memory is a misconfiguration
+    /// the build reports itself (typed `ResourceBudgetExceeded`), so it does
+    /// not cap selection to nothing.
+    #[cfg(feature = "vector-search")]
+    fn diskann_budget(self) -> usize {
+        match self
+            .reservation_bytes
+            .map(|reservation| reservation.saturating_sub(self.lexical_build_memory_bytes))
+        {
+            Some(headroom) if headroom != 0 => self.rabitq_build_memory_bytes.min(headroom),
+            _ => self.rabitq_build_memory_bytes,
         }
     }
 
@@ -505,6 +579,11 @@ impl VectorBuildInputs {
     #[cfg(not(feature = "vector-search"))]
     pub(super) fn of(_: &SearchOutOfCoreGenerationBuildOptions) -> Self {
         Self
+    }
+
+    #[cfg(not(feature = "vector-search"))]
+    pub(super) fn within(self, _: &RuntimeTaskContext) -> Self {
+        self
     }
 }
 
@@ -540,11 +619,12 @@ impl VectorBuildLimit {
         } else {
             options.vector_backend
         };
-        let budget = options.rabitq_build_memory_bytes;
+        let budget = options.diskann_budget();
         Ok(backend
             .and_then(|backend| crate::vector_index::diskann_build_config(backend, budget))
             .map(|mut config| {
-                // As the DiskANN output builder's preflight.
+                // As the DiskANN output builder's preflight, which caps the
+                // configured budget the same way.
                 config.max_working_bytes = config.max_working_bytes.min(budget);
                 Self { dimension, config }
             }))
@@ -616,14 +696,16 @@ fn select(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     limit: Option<&VectorBuildLimit>,
+    skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Selection>> {
     let fan_in = policy.level_fan_in.get();
-    if let Some(selection) = select_with_fan_in(reader, policy, fan_in, true, limit, task)? {
+    if let Some(selection) = select_with_fan_in(reader, policy, fan_in, true, limit, skipped, task)?
+    {
         return Ok(Some(selection));
     }
     if reader.manifest.segments.len() >= policy.crisis_segment_count.get() {
-        return select_with_fan_in(reader, policy, 2, false, limit, task);
+        return select_with_fan_in(reader, policy, 2, false, limit, skipped, task);
     }
     Ok(None)
 }
@@ -632,13 +714,14 @@ fn select(
 /// whole; when its stored vectors exceed the DiskANN build bound, the run
 /// shrinks to its longest prefix of at least two segments that fits, and a
 /// run with no fitting prefix is skipped. Selection never returns a merge the
-/// vector build would refuse.
+/// vector build would refuse. `skipped` counts the shrunk or skipped runs.
 fn select_with_fan_in(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     fan_in: usize,
     normal_tier: bool,
     limit: Option<&VectorBuildLimit>,
+    skipped: &mut usize,
     task: &RuntimeTaskContext,
 ) -> Result<Option<Selection>> {
     if reader.manifest.segments.len() < fan_in {
@@ -669,6 +752,9 @@ fn select_with_fan_in(
                         HawDBError::Storage("search segment vector count overflows".into())
                     })
             })?;
+            if !limit.fits(vectors)? {
+                *skipped += 1;
+            }
             while !limit.fits(vectors)? {
                 if len == 2 {
                     len = 0;
@@ -806,21 +892,20 @@ fn candidate(
     })
 }
 
-/// The `[first, last]` content segment IDs the policy selects for `options`.
+/// The `[first, last]` content segment IDs the policy selects for `options`,
+/// and how many runs the vector bound shrank or skipped.
 #[cfg(all(test, feature = "vector-search"))]
 pub(super) fn selected_segment_ids(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     options: &SearchOutOfCoreGenerationBuildOptions,
-) -> Result<Option<(u64, u64)>> {
-    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(options))?;
-    Ok(select(
-        reader,
-        policy,
-        limit.as_ref(),
-        &RuntimeTaskContext::default(),
-    )?
-    .map(|selection| (selection.first_segment_id, selection.last_segment_id)))
+    task: &RuntimeTaskContext,
+) -> Result<(Option<(u64, u64)>, usize)> {
+    let limit = VectorBuildLimit::resolve(reader, VectorBuildInputs::of(options).within(task))?;
+    let mut skipped = 0;
+    let selected = select(reader, policy, limit.as_ref(), &mut skipped, task)?
+        .map(|selection| (selection.first_segment_id, selection.last_segment_id));
+    Ok((selected, skipped))
 }
 
 fn prepare_mutation_rewrite(
