@@ -323,6 +323,34 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
                 attributes.err().unwrap_or(exception)
             })
         }
+        HawDBError::SearchProjectionRebuildRequired {
+            reason, projection, ..
+        } => Python::attach(|py| {
+            // Not storage corruption and not poisoning: the projection's files
+            // are intact, but it must be rebuilt from the graph (#2117).
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "search_projection_rebuild_required")?;
+                value.setattr("reason", reason.as_str())?;
+                if let hawdb::SearchProjectionRebuildReason::ManifestLimitExceeded {
+                    manifest_bytes,
+                    limit_bytes,
+                } = reason
+                {
+                    value.setattr("manifest_bytes", manifest_bytes)?;
+                    value.setattr("limit_bytes", limit_bytes)?;
+                }
+                value.setattr(
+                    "projection",
+                    projection
+                        .as_ref()
+                        .map(|projection| projection.display().to_string()),
+                )?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::SearchProjectionOwnershipMarkerCorrupt {
             projection, marker, ..
         } => Python::attach(|py| {
@@ -1254,6 +1282,38 @@ mod tests {
             assert_eq!(text("projection"), "/data/search");
             assert_eq!(list("recorded"), ["memory", "entity"]);
             assert_eq!(list("requested"), ["memory"]);
+            assert!(!value
+                .getattr("retryable")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+        });
+    }
+
+    #[test]
+    fn search_projection_rebuild_required_is_a_non_poisoning_execution_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = HawDBError::SearchProjectionRebuildRequired {
+                reason: hawdb::SearchProjectionRebuildReason::ManifestLimitExceeded {
+                    manifest_bytes: 1_100_000,
+                    limit_bytes: 1_048_576,
+                },
+                projection: Some("/data/search".into()),
+                message: "rebuild it".into(),
+            };
+            let exception = format_hawdb_error(&error);
+            assert!(exception.is_instance_of::<ExecutionError>(py));
+            assert!(!exception.is_instance_of::<StorageError>(py));
+            assert!(!exception.is_instance_of::<IntegrityError>(py));
+            let value = exception.value(py);
+            let text = |name: &str| value.getattr(name).unwrap().extract::<String>().unwrap();
+            let number = |name: &str| value.getattr(name).unwrap().extract::<u64>().unwrap();
+            assert_eq!(text("kind"), "search_projection_rebuild_required");
+            assert_eq!(text("reason"), "manifest_limit_exceeded");
+            assert_eq!(text("projection"), "/data/search");
+            assert_eq!(number("manifest_bytes"), 1_100_000);
+            assert_eq!(number("limit_bytes"), 1_048_576);
             assert!(!value
                 .getattr("retryable")
                 .unwrap()
