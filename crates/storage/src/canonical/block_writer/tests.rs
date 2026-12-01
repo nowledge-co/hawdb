@@ -453,3 +453,64 @@ fn block_preparation_creation_propagates_filesystem_failures() {
     assert!(result.is_err(), "object namespace refusal must be returned");
     cleanup(&root);
 }
+
+#[test]
+fn block_publication_failure_retries_the_same_segment() {
+    use crate::checkpoint_block_publication::{
+        set_checkpoint_block_publication_failpoint, CheckpointBlockPublicationFailpoint,
+    };
+    let root = test_root("publish-retry");
+    let descriptor_path = root.join(crate::artifact_files::canonical_artifact_generation_file(9));
+    let object_root = root.join("objects");
+    let (nodes, relationships) = records();
+    let work = CheckpointWorkContext::default();
+    let mut writer = BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+        object_root: object_root.clone(),
+        descriptor_path: descriptor_path.clone(),
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: config(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: work.clone(),
+    })
+    .unwrap();
+    for node in &nodes {
+        writer.append_node(node, &work).unwrap();
+    }
+    set_checkpoint_block_publication_failpoint(Some(
+        CheckpointBlockPublicationFailpoint::AfterBlock,
+    ));
+    assert!(writer.finish_nodes(&work).is_err());
+    writer.finish_nodes(&work).unwrap();
+    for relationship in &relationships {
+        writer.append_relationship(relationship, &work).unwrap();
+    }
+    let (manifest, _spill, generation) = writer.finish(&work).unwrap();
+    let store = ImmutableObjectStore::open(object_root).unwrap();
+    let references = checkpoint_block_publication::checkpoint_block_generation_references(
+        &store,
+        generation.manifest(),
+    )
+    .unwrap();
+    let reader = CanonicalSegmentReader::open_blocks(
+        descriptor_path,
+        manifest.manifest,
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    for node in &nodes {
+        assert_eq!(reader.get_node(node.id).unwrap().as_ref(), Some(node));
+    }
+    cleanup(&root);
+}

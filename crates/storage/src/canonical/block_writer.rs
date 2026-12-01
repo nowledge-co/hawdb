@@ -315,16 +315,15 @@ impl BlockPreparation {
         // publishing a generation without them.
         let (bytes, mut descriptor) =
             checkpoint_flush::flush_to_bytes(&self.accumulator, Some(work))?;
-        self.accumulator =
-            SegmentAccumulator::new(self.kind, self.generation, self.segment_id, self.config);
         descriptor.offset = self.artifact_len;
-        self.artifact_len = self
+        let next_artifact_len = self
             .artifact_len
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| {
                 CanonicalSegmentError::Corrupt("canonical block artifact length overflow".into())
             })?;
-        self.artifact_digest.update(&bytes);
+        let mut next_artifact_digest = self.artifact_digest.clone();
+        next_artifact_digest.update(&bytes);
         let payload = &bytes[segment_header_len()..];
         let encoded = checkpoint_block::encode(CheckpointBlockSpec {
             kind: block_kind(self.kind),
@@ -355,6 +354,8 @@ impl BlockPreparation {
         )? {
             PublishOutcome::Published | PublishOutcome::Reused => {}
         }
+        self.artifact_len = next_artifact_len;
+        self.artifact_digest = next_artifact_digest;
         match self.kind {
             CanonicalSegmentKind::Nodes => {
                 self.node_count = self
