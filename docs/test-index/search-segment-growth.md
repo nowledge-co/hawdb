@@ -56,10 +56,14 @@ published and rewritten):
   measured, below Mem's 30 s deadline.
 
 `embedded_store::tests::search_compaction_2098_tests::issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succeeds`
-now sizes its crowd only once the governor is quiet (background work such as
-a caught-up checkpoint tail's release, #2124, could free memory after the
-crowd was sized), checks the premise right before the call, and also refuses
-the default policy's wider window.
+holds `suspend_automatic_checkpoint_for_test()` for its crowded phase and
+sizes the crowd only once the governor is idle with unchanged admitted
+memory: the automatic checkpoint owner (including, since #2124, the release
+of a caught-up tail's charge at adoption) could otherwise free memory after
+the crowd was sized. It checks the premise right before the call, also
+refuses the default policy's wider window, and drops the suspension before
+the retry that succeeds. Replayed 20 times in a row beside a parallel
+`embedded_store` run, with and without `test-support`.
 
 The real-root cases take about 3.5 minutes together on 8 test threads
 (`mem_cadence` and `sustained` dominate).

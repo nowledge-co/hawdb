@@ -351,29 +351,43 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .graph
         .runtime_governor()
         .clone();
-    // Background work the deltas started (the automatic checkpoint, and
-    // since #2124 the release of a caught-up tail's charge at adoption) can
-    // free admitted memory after the crowd is sized, leaving room for the
-    // compaction after all. Size the crowd only once the governor is quiet:
-    // no task running and admitted memory unchanged over consecutive polls.
-    let quiet = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // The automatic checkpoint owner is the background work that admits and
+    // releases governor memory on this store (since #2124 also the release
+    // of a caught-up tail's charge at adoption). Keep it from starting an
+    // attempt for the crowded phase, then wait for any attempt already
+    // running to finish: once the governor is idle with unchanged admitted
+    // memory, nothing else can release memory before the call, so the crowd
+    // sized below stays a crowd.
+    let suspension = handle
+        .write_store()
+        .unwrap()
+        .graph
+        .database_mut()
+        .suspend_automatic_checkpoint_for_test()
+        .unwrap();
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut stable = 0;
     let mut previous = None;
     let snapshot = loop {
         let snapshot = governor.snapshot();
         let idle = snapshot.active_foreground_tasks == 0
             && snapshot.active_background_tasks == 0
-            && snapshot.active_blocking_tasks == 0;
+            && snapshot.active_blocking_tasks == 0
+            && snapshot.queued_admission_waiters == 0;
         if idle && previous == Some(snapshot.admitted_memory_bytes) {
             stable += 1;
         } else {
             stable = 0;
         }
         previous = Some(snapshot.admitted_memory_bytes);
-        if stable >= 3 || std::time::Instant::now() >= quiet {
+        if stable >= 5 {
             break snapshot;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(
+            std::time::Instant::now() < give_up,
+            "governor never settled: {snapshot:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
     };
     let free = snapshot.limits.memory_budget_bytes - snapshot.admitted_memory_bytes;
     let reservation = super::super::super::IncrementalSearchMaintenanceOptions::default()
@@ -429,6 +443,8 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
     assert_eq!(manifest_bytes(&search_path), manifest);
     assert_eq!(files(&search_path), files_before);
     drop(crowd);
+    // Automatic checkpoints may run again for the retry.
+    drop(suspension);
     let report = handle
         .compact_search_projection_segments_with_context(
             pairwise(),
