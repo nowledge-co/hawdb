@@ -1759,6 +1759,17 @@ impl Database {
         Ok(self.runtime.get()?.store.adjacency_consolidation_plan())
     }
 
+    /// Corrections of the incrementally maintained adjacency debt
+    /// (`StoragePressureSnapshot::adjacency_debt_entries`): each time a
+    /// consolidation planning walk found a direction's maintained total
+    /// different from the walked value and corrected it, and each time a
+    /// write found a direction's total below the value it removed and
+    /// saturated it at zero instead of wrapping. Zero unless that maintenance
+    /// has a bug; nonzero values are worth reporting (#2112).
+    pub fn adjacency_debt_corrections(&self) -> Result<u64> {
+        Ok(self.runtime.get()?.store.adjacency_debt_corrections())
+    }
+
     pub fn storage_checkpoint_background_work_plan(
         &self,
         mut hint: BackgroundWorkHint,
