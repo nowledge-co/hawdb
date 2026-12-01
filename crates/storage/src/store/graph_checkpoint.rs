@@ -2037,8 +2037,9 @@ impl GraphStore {
             self.relationships = crate::cow::CowRelMap::default();
             self.node_tombstones = CowSegment::default();
             self.relationship_tombstones = CowSegment::default();
-            self.outgoing = CowSegmentedMap::default();
-            self.incoming = CowSegmentedMap::default();
+            // Keep the adjacency maps' saturation counters (#2112).
+            self.outgoing = self.outgoing.emptied();
+            self.incoming = self.incoming.emptied();
             self.property_index = CowSegmentedMap::default();
             self.composite_property_index = CowSegmentedMap::default();
             self.full_text_property_index = CowSegmentedMap::default();

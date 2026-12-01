@@ -1,6 +1,6 @@
 # Constant-time adjacency debt in storage pressure (#2112)
 
-Owner: api::tests::pressure_snapshot_cost; cow::tests::adjacency_consolidation_debt_tracks_every_mutation_path_and_snapshot; store::tests::planning_walk_corrects_adjacency_debt_drifted_high_per_direction; store::tests::adjacency_debt_drifted_low_saturates_instead_of_wrapping_then_walk_corrects_it
+Owner: api::tests::pressure_snapshot_cost; cow::tests::adjacency_consolidation_debt_tracks_every_mutation_path_and_snapshot; store::tests::planning_walk_corrects_adjacency_debt_drifted_high_per_direction; store::tests::adjacency_debt_drifted_low_saturates_instead_of_wrapping_then_walk_corrects_it; store::tests::adjacency_debt_saturation_count_survives_emptying_refilling_and_replacing_the_map
 Lane: `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/storage:hawdb_storage_tests` (existing storage unit lane)
 Replay: `cargo test --locked -p hawdb --lib pressure_snapshot_cost`; `cargo test --locked -p hawdb-storage --lib adjacency_consolidation_debt_tracks_every_mutation_path_and_snapshot`; `cargo test --locked -p hawdb-storage --lib adjacency_debt_` (also with `--release`); `cargo test --locked --release -p hawdb --lib storage_pressure_snapshot_cost_does_not_grow_with_relationships -- --ignored --nocapture`
 
@@ -42,6 +42,11 @@ with no further corrections. `adjacency_debt_drifted_low_saturates_instead_of_wr
 drifts the incoming total to 1, below one sink's own debt: the next write to
 that sink saturates (1 correction, sane snapshot value), the planning walk
 restores the other sink's lost debt exactly (2), and later writes stay exact.
+`adjacency_debt_saturation_count_survives_emptying_refilling_and_replacing_the_map`
+saturates once, then empties the map, inserts into the empty map, and replaces
+the whole map the way out-of-core checkpoint adoption does: the saturation
+count, shared by every clone of the map, never drops (RED with a fresh counter
+on replacement: 0 instead of 2).
 Both suppress the debug assertions with a thread-local test hook
 (`expect_maintained_weight_drift_for_test`) and also pass in release.
 

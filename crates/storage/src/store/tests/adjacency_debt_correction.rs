@@ -189,3 +189,49 @@ fn adjacency_debt_drifted_low_saturates_instead_of_wrapping_then_walk_corrects_i
     );
     assert_eq!(store.adjacency_debt_corrections(), 2);
 }
+
+#[test]
+fn adjacency_debt_saturation_count_survives_emptying_refilling_and_replacing_the_map() {
+    let mut catalog = Catalog::default();
+    let (mut store, snapshot, _, sink) = store_with_two_way_adjacency_debt(&mut catalog);
+    let walked_in = store.incoming.consolidation_debt_entries();
+
+    let _drift = AdjacencyDebtDriftExpected::start();
+    store
+        .incoming
+        .corrupt_consolidation_debt_entries_for_test(-i64::try_from(walked_in - 1).unwrap());
+    let leaf = store
+        .create_node(&mut catalog, "Leaf", BTreeMap::new())
+        .unwrap();
+    store
+        .create_relationship(&mut catalog, leaf, sink, "IN", BTreeMap::new())
+        .unwrap();
+    assert_eq!(store.incoming.consolidation_debt_saturations(), 1);
+    assert_eq!(store.adjacency_debt_corrections(), 1);
+    // Clones share the count, so an earlier snapshot sees it too.
+    assert_eq!(snapshot.adjacency_debt_corrections(), 1);
+
+    let (key, posting) = store
+        .incoming
+        .iter()
+        .next()
+        .map(|(key, posting)| (*key, posting.clone()))
+        .unwrap();
+    // Emptying the map, then inserting into the empty map, keeps the count.
+    // The drifted-low total makes emptying saturate once more.
+    store.incoming.retain(|_, _| false);
+    assert_eq!(store.incoming.len(), 0);
+    let saturations = store.incoming.consolidation_debt_saturations();
+    assert_eq!(saturations, 2);
+    store.incoming.insert(key, posting.clone());
+    assert_eq!(store.incoming.consolidation_debt_saturations(), saturations);
+    // Replacing the whole map the way out-of-core checkpoint adoption does
+    // keeps it as well.
+    store.incoming = store.incoming.emptied();
+    store.outgoing = store.outgoing.emptied();
+    assert_eq!(store.incoming.len(), 0);
+    store.incoming.insert(key, posting);
+    assert_eq!(store.incoming.consolidation_debt_saturations(), saturations);
+    assert_eq!(store.adjacency_debt_corrections(), saturations);
+    assert_eq!(snapshot.adjacency_debt_corrections(), saturations);
+}
