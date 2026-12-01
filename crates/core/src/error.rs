@@ -157,6 +157,30 @@ impl SearchProjectionRebuildRefusal {
     }
 }
 
+/// Why an out-of-core search projection must be rebuilt from the graph before
+/// it can be maintained or opened again (#2117). Not exhaustive: later
+/// releases may add reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SearchProjectionRebuildReason {
+    /// The projection's active manifest, which lists every segment and
+    /// mutation run, is (on a read) or would become (on a publication)
+    /// `manifest_bytes` long, more than the `limit_bytes` every reader
+    /// admits. The files are intact; the projection has too many segments.
+    ManifestLimitExceeded {
+        manifest_bytes: u64,
+        limit_bytes: u64,
+    },
+}
+
+impl SearchProjectionRebuildReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManifestLimitExceeded { .. } => "manifest_limit_exceeded",
+        }
+    }
+}
+
 /// Why a metadata-only search projection epoch advance was refused before it
 /// published anything. The projection keeps its previous epoch; the host can
 /// fall back to an ordinary apply or catch-up.
@@ -392,6 +416,26 @@ pub enum HawDBError {
     SearchProjectionRebuildRefused {
         reason: SearchProjectionRebuildRefusal,
         target: std::path::PathBuf,
+        message: String,
+    },
+    /// An out-of-core search projection cannot be maintained or opened
+    /// any further and must be rebuilt from the graph (#2117); `reason` says
+    /// why. This is not storage corruption and HawDB never marks the store
+    /// poisoned for it: the projection's files are intact.
+    ///
+    /// On a publication (a delta, catch-up, compaction or epoch advance)
+    /// nothing was published: the current generation stays selected and
+    /// readable, and the store keeps serving it. On an open or a reader
+    /// refresh, the selected generation is refused as a whole (a store that
+    /// had a reader keeps serving it). Not retryable: every later
+    /// publication or open refuses the same way. Rebuild the projection
+    /// into a new directory with
+    /// `EmbeddedStoreHandle::rebuild_out_of_core_search_projection`, reopen
+    /// on it and catch up (docs/SEARCH_PROJECTION_REBUILD.md). `projection`
+    /// is the projection directory when the refusing operation knows it.
+    SearchProjectionRebuildRequired {
+        reason: SearchProjectionRebuildReason,
+        projection: Option<std::path::PathBuf>,
         message: String,
     },
     /// A metadata-only search projection epoch advance was refused and
@@ -650,6 +694,13 @@ impl Display for HawDBError {
             } => write!(
                 f,
                 "search projection rebuild refused ({}): {message}",
+                reason.as_str()
+            ),
+            HawDBError::SearchProjectionRebuildRequired {
+                reason, message, ..
+            } => write!(
+                f,
+                "search projection rebuild required ({}): {message}",
                 reason.as_str()
             ),
             HawDBError::SearchProjectionEpochAdvanceRefused {
@@ -1900,6 +1951,7 @@ impl HawDBError {
             Self::ProjectionBusy => "projection_busy",
             Self::SearchProjectionMismatch { .. } => "search_projection_mismatch",
             Self::SearchProjectionRebuildRefused { .. } => "search_projection_rebuild_refused",
+            Self::SearchProjectionRebuildRequired { .. } => "search_projection_rebuild_required",
             Self::SearchProjectionEpochAdvanceRefused { .. } => {
                 "search_projection_epoch_advance_refused"
             }
@@ -2079,6 +2131,14 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
             projection: Some("/sample".into()),
             message: "sample".into(),
         },
+        HawDBError::SearchProjectionRebuildRequired {
+            reason: SearchProjectionRebuildReason::ManifestLimitExceeded {
+                manifest_bytes: 3,
+                limit_bytes: 2,
+            },
+            projection: Some("/sample".into()),
+            message: "sample".into(),
+        },
         HawDBError::SearchProjectionRebuildRefused {
             reason: SearchProjectionRebuildRefusal::TargetExists,
             target: "/sample".into(),
@@ -2222,7 +2282,7 @@ impl HawDBError {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 45;
+const VARIANT_COUNT: usize = 46;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2277,6 +2337,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::CheckpointCaptureLimitExceeded { .. } => 42,
         HawDBError::OutOfCoreDeltaLimitExceeded { .. } => 43,
         HawDBError::WalLimitExceeded { .. } => 44,
+        HawDBError::SearchProjectionRebuildRequired { .. } => 45,
     }
 }
 
@@ -2461,11 +2522,45 @@ mod code_tests {
                 "wal_limit_exceeded",
                 false,
             ),
+            (
+                HawDBError::SearchProjectionRebuildRequired {
+                    reason: SearchProjectionRebuildReason::ManifestLimitExceeded {
+                        manifest_bytes: 3,
+                        limit_bytes: 2,
+                    },
+                    projection: None,
+                    message: "x".into(),
+                },
+                "search_projection_rebuild_required",
+                false,
+            ),
         ];
         for (error, code, retryable) in cases {
             assert_eq!(error.code(), code, "{error:?}");
             assert_eq!(error.is_retryable(), retryable, "{error:?}");
         }
+    }
+
+    /// An over-limit search manifest (#2117) is its own non-retryable code
+    /// and does not display as a storage error, so hosts do not take it
+    /// for corruption.
+    #[test]
+    fn search_projection_rebuild_required_is_not_a_storage_error() {
+        let error = HawDBError::SearchProjectionRebuildRequired {
+            reason: SearchProjectionRebuildReason::ManifestLimitExceeded {
+                manifest_bytes: 1_100_000,
+                limit_bytes: 1_048_576,
+            },
+            projection: Some("/data/search".into()),
+            message: "rebuild it".into(),
+        };
+        assert_eq!(error.code(), "search_projection_rebuild_required");
+        assert!(!error.is_retryable());
+        assert_eq!(
+            error.to_string(),
+            "search projection rebuild required (manifest_limit_exceeded): rebuild it"
+        );
+        assert!(HawDBError::all_codes().contains(&"search_projection_rebuild_required"));
     }
 
     #[test]

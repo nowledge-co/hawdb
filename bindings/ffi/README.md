@@ -103,6 +103,13 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   `search_projection_rebuild_refused`, which is not a storage failure: the
   graph and the current projection are untouched (see
   [SEARCH_PROJECTION_REBUILD.md](../../docs/SEARCH_PROJECTION_REBUILD.md));
+  an out-of-core search projection whose active manifest reached the manifest
+  limit (too many segments) is `search_projection_rebuild_required`, with
+  `"reason"` (`manifest_limit_exceeded`) and `"path"` (the projection
+  directory, when known). It is not storage corruption and not retryable: a
+  refused publication published nothing and the current generation keeps
+  serving; rebuild the projection from the graph (see
+  [SEARCH_PROJECTION_REBUILD.md](../../docs/SEARCH_PROJECTION_REBUILD.md));
   a metadata-only search projection epoch advance that published nothing
   (a commit in the range changed projected data, a change-log gap, an
   unavailable range or uncheckpointed resident changes) is

@@ -72,6 +72,7 @@ mod search_markers;
 pub use search_markers::MAX_SEARCH_PROJECTION_MARKER_REASON_BYTES;
 mod search_projection_rebuild;
 mod search_read;
+mod search_refresh_health;
 mod system_schema;
 use resident_read::ResidentProjectionRef;
 mod handle;
@@ -781,8 +782,8 @@ impl EmbeddedStoreOpenReport {
 }
 
 pub use hawdb_readiness::runtime_status::{
-    EmbeddedProductionStatus, EmbeddedRuntimeStatus, PRODUCTION_STATUS_PROTOCOL,
-    RUNTIME_STATUS_PROTOCOL,
+    EmbeddedProductionStatus, EmbeddedRuntimeStatus, SearchProjectionRefreshFailure,
+    PRODUCTION_STATUS_PROTOCOL, RUNTIME_STATUS_PROTOCOL,
 };
 
 pub use hawdb_readiness::cutover::{
@@ -2254,6 +2255,9 @@ pub struct EmbeddedStore {
     /// The projection directory this store was opened with, when known. Its
     /// ownership sidecar files are read on demand (#1814).
     search_projection_path: Option<PathBuf>,
+    /// The latest failed incremental reader refresh, cleared by a successful
+    /// one; the previous reader keeps serving meanwhile (#2117).
+    search_projection_refresh_failure: Option<SearchProjectionRefreshFailure>,
 }
 
 /// Validates the host's declared non-projection relational tables.
@@ -2316,6 +2320,7 @@ impl EmbeddedStore {
             externally_owned_search_kinds: Arc::default(),
             externally_owned_search_kinds_recorded: false,
             search_projection_path: None,
+            search_projection_refresh_failure: None,
         }
     }
 
@@ -2333,6 +2338,7 @@ impl EmbeddedStore {
             externally_owned_search_kinds: Arc::default(),
             externally_owned_search_kinds_recorded: false,
             search_projection_path: None,
+            search_projection_refresh_failure: None,
         }
     }
 
@@ -2830,19 +2836,20 @@ impl EmbeddedStore {
             let graph_commit_epoch = self.graph.database().commit_epoch()?;
             let (externally_owned_kinds, externally_owned_rows_required) =
                 self.externally_owned_search_state()?;
-            EmbeddedRuntimeStatus {
-                protocol: RUNTIME_STATUS_PROTOCOL.to_string(),
+            let mut status = EmbeddedRuntimeStatus::new(
                 graph_commit_epoch,
-                graph_change_commit_epoch: self.graph.database().graph_change_commit_epoch()?,
-                changefeed: self
-                    .graph
+                self.graph.database().graph_change_commit_epoch()?,
+                self.graph
                     .database()
                     .search_projection_changefeed_status()?,
-                projection_freshness: self.search_projection_freshness(),
-                file_descriptors: self.graph.database().file_descriptor_metrics(),
-                externally_owned_search_kinds: externally_owned_kinds.into_iter().collect(),
-                externally_owned_rows_required,
-            }
+            );
+            status.projection_freshness = self.search_projection_freshness();
+            status.file_descriptors = self.graph.database().file_descriptor_metrics();
+            status.externally_owned_search_kinds = externally_owned_kinds.into_iter().collect();
+            status.externally_owned_rows_required = externally_owned_rows_required;
+            status.search_projection_refresh_failure =
+                self.search_projection_refresh_failure.clone();
+            status
         })
     }
 

@@ -112,6 +112,9 @@ impl QueryBridge {
                     HawDBError::SearchProjectionRebuildRefused { .. } => {
                         "search_projection_rebuild_refused"
                     }
+                    HawDBError::SearchProjectionRebuildRequired { .. } => {
+                        "search_projection_rebuild_required"
+                    }
                     HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => {
                         "search_projection_ownership_marker_corrupt"
                     }

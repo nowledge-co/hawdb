@@ -27,7 +27,11 @@ use hawdb_storage::projection::{SearchProjectionChangefeedStatus, SearchProjecti
 pub const RUNTIME_STATUS_PROTOCOL: &str = "hawdb-nowledge-mem-runtime-status-v1";
 pub const PRODUCTION_STATUS_PROTOCOL: &str = "hawdb-nowledge-mem-production-status-v1";
 
+/// Not exhaustive: later releases add fields without a breaking change, so
+/// code outside this crate builds one with [`EmbeddedRuntimeStatus::new`] and
+/// then sets the public fields it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EmbeddedRuntimeStatus {
     pub protocol: String,
     pub graph_commit_epoch: u64,
@@ -45,9 +49,104 @@ pub struct EmbeddedRuntimeStatus {
     /// resupply its externally owned rows, or `None` when nothing is required
     /// (#1814).
     pub externally_owned_rows_required: Option<ExternallyOwnedRowsToken>,
+    /// The incremental out-of-core search projection could not attach its
+    /// durable head at the latest refresh, and the store keeps serving the
+    /// previous immutable reader (#2117). `None` once a refresh succeeds and
+    /// for every other projection mode.
+    pub search_projection_refresh_failure: Option<SearchProjectionRefreshFailure>,
+}
+
+/// The latest failed refresh of an incremental out-of-core search projection
+/// (#2117). Search keeps serving generation `serving_generation`, which may
+/// lag the durable head; maintenance (deltas, catch-up, compaction) refuses
+/// until a refresh succeeds. `code` is the failure's stable
+/// `HawDBError::code()`: `search_projection_rebuild_required` means rebuild
+/// the projection from the graph, `file_descriptors` means release open
+/// files and retry.
+///
+/// Not exhaustive; build one with [`SearchProjectionRefreshFailure::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SearchProjectionRefreshFailure {
+    pub code: String,
+    pub message: String,
+    /// When the latest refresh failed, in milliseconds since the Unix epoch.
+    pub failed_at_unix_ms: u64,
+    /// Refreshes that failed since the last successful one, at least 1.
+    pub consecutive_failures: u64,
+    /// The generation of the reader that keeps serving search.
+    pub serving_generation: u64,
+}
+
+/// [`SearchProjectionRefreshFailure::code`] of a refresh that cannot heal by
+/// itself: the projection must be rebuilt from the graph.
+pub const SEARCH_PROJECTION_REBUILD_REQUIRED_CODE: &str = "search_projection_rebuild_required";
+
+impl SearchProjectionRefreshFailure {
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        failed_at_unix_ms: u64,
+        consecutive_failures: u64,
+        serving_generation: u64,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            failed_at_unix_ms,
+            consecutive_failures,
+            serving_generation,
+        }
+    }
+
+    /// Whether the failure is `search_projection_rebuild_required`: retrying
+    /// the refresh cannot succeed, only a rebuild of the projection does.
+    pub fn requires_rebuild(&self) -> bool {
+        self.code == SEARCH_PROJECTION_REBUILD_REQUIRED_CODE
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": self.code,
+            "message": self.message,
+            "failed_at_unix_ms": self.failed_at_unix_ms,
+            "consecutive_failures": self.consecutive_failures,
+            "serving_generation": self.serving_generation,
+        })
+    }
 }
 
 impl EmbeddedRuntimeStatus {
+    /// A status with protocol [`RUNTIME_STATUS_PROTOCOL`], no search
+    /// projection, no file-descriptor metrics, no externally owned kinds and
+    /// no refresh failure. Set the other public fields afterwards.
+    pub fn new(
+        graph_commit_epoch: u64,
+        graph_change_commit_epoch: u64,
+        changefeed: SearchProjectionChangefeedStatus,
+    ) -> Self {
+        Self {
+            protocol: RUNTIME_STATUS_PROTOCOL.to_string(),
+            graph_commit_epoch,
+            graph_change_commit_epoch,
+            changefeed,
+            projection_freshness: None,
+            file_descriptors: None,
+            externally_owned_search_kinds: Vec::new(),
+            externally_owned_rows_required: None,
+            search_projection_refresh_failure: None,
+        }
+    }
+
+    /// Whether the latest refresh failed with
+    /// `search_projection_rebuild_required` (#2117): search stays on its
+    /// previous generation until the projection is rebuilt.
+    pub fn search_projection_rebuild_required(&self) -> bool {
+        self.search_projection_refresh_failure
+            .as_ref()
+            .is_some_and(SearchProjectionRefreshFailure::requires_rebuild)
+    }
+
     pub fn projection_commit_lag(&self) -> u64 {
         self.changefeed.projection_commit_lag_after(
             self.projection_freshness
@@ -106,6 +205,10 @@ impl EmbeddedRuntimeStatus {
                 })),
                 "commit_lag": self.projection_commit_lag(),
                 "stale": self.projection_stale(),
+                "refresh_failure": self
+                    .search_projection_refresh_failure
+                    .as_ref()
+                    .map(SearchProjectionRefreshFailure::json),
             },
         })
     }
@@ -192,6 +295,13 @@ impl EmbeddedProductionStatus {
         if !runtime_status.changefeed.restart_recoverable {
             blocker_codes.push("search_projection_changefeed_not_restart_recoverable".to_string());
         }
+        // Only a refresh failure that cannot heal by itself blocks cutover;
+        // other refresh failures are reported in the runtime status (#2117).
+        let search_projection_rebuild_required =
+            runtime_status.search_projection_rebuild_required();
+        if search_projection_rebuild_required {
+            blocker_codes.push(SEARCH_PROJECTION_REBUILD_REQUIRED_CODE.to_string());
+        }
 
         let graph_hawdb_cutover_effective = !graph_read_only
             && route_ownership
@@ -201,6 +311,7 @@ impl EmbeddedProductionStatus {
             && !search_projection_stale
             && !search_projection_full_reindex_needed
             && !search_projection_metadata_repair_needed
+            && !search_projection_rebuild_required
             && runtime_status.changefeed.restart_recoverable;
 
         Self {
@@ -274,7 +385,7 @@ impl EmbeddedProductionStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddedProductionStatus, EmbeddedRuntimeStatus};
+    use super::{EmbeddedProductionStatus, EmbeddedRuntimeStatus, SearchProjectionRefreshFailure};
     use crate::bounded_read_evidence::GraphMode;
     use hawdb_storage::projection::{SearchProjectionChangefeedStatus, SearchProjectionMutationId};
 
@@ -310,6 +421,7 @@ mod tests {
             }),
             externally_owned_search_kinds: Vec::new(),
             externally_owned_rows_required: None,
+            search_projection_refresh_failure: None,
         };
 
         assert_eq!(status.projection_commit_lag(), 8);
@@ -328,6 +440,29 @@ mod tests {
         );
     }
 
+    /// Only a rebuild-required refresh failure blocks cutover (#2117).
+    #[test]
+    fn production_status_blocks_only_a_rebuild_required_refresh_failure() {
+        let blocked = |failure: Option<SearchProjectionRefreshFailure>| {
+            let mut status = EmbeddedRuntimeStatus::new(8, 6, changefeed());
+            status.search_projection_refresh_failure = failure;
+            EmbeddedProductionStatus::from_runtime(GraphMode::WritableCutover, false, status, None)
+                .blocker_codes
+                .contains(&"search_projection_rebuild_required".to_string())
+        };
+        assert!(!blocked(None));
+        assert!(!blocked(Some(SearchProjectionRefreshFailure::new(
+            "storage", "x", 1, 1, 2
+        ))));
+        assert!(blocked(Some(SearchProjectionRefreshFailure::new(
+            "search_projection_rebuild_required",
+            "x",
+            1,
+            3,
+            2
+        ))));
+    }
+
     #[test]
     fn production_status_fails_closed_without_route_or_projection_evidence() {
         let status = EmbeddedProductionStatus::from_runtime(
@@ -342,6 +477,7 @@ mod tests {
                 file_descriptors: None,
                 externally_owned_search_kinds: Vec::new(),
                 externally_owned_rows_required: None,
+                search_projection_refresh_failure: None,
             },
             None,
         );

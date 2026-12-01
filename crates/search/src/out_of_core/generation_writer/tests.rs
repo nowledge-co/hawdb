@@ -36,6 +36,7 @@ mod incremental_ownership;
 mod initial;
 mod io_waves;
 mod manifest_budget;
+mod manifest_limit;
 mod prepared;
 mod source_policy;
 mod spool_decoding;

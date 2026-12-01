@@ -1,9 +1,9 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! A missing search projection, including an incremental reader detached by a
-//! failed re-attach, is a non-poisoning `Semantic` refusal, not `Storage`
-//! damage (#1927).
+//! A missing search projection is a non-poisoning `Semantic` refusal, not
+//! `Storage` damage (#1927). An incremental reader whose re-attach fails is
+//! no longer detached: it keeps serving its generation (#2117).
 
 use super::*;
 use crate::{IncrementalSearchMaintenanceOptions, SearchProjectionCleanupOptions};
@@ -77,7 +77,7 @@ fn search_reads_without_a_projection_are_semantic_and_do_not_poison() {
 }
 
 #[test]
-fn search_reads_after_a_failed_incremental_reattach_are_semantic_and_do_not_poison() {
+fn search_reads_after_a_failed_incremental_reattach_keep_serving_and_do_not_poison() {
     let (root, handle, _) = super::incremental_maintenance_fixture(
         "missing_projection_after_failed_reattach_1927",
         IncrementalSearchMaintenanceOptions::default(),
@@ -89,18 +89,35 @@ fn search_reads_after_a_failed_incremental_reattach_are_semantic_and_do_not_pois
         .query_with_report("CREATE (:Memory {id: 'm1', title: 'm1'})")
         .unwrap();
     // Remove the durable selector so the next refresh cannot attach the head;
-    // the store detaches its incremental reader rather than serve a stale one.
+    // the store keeps serving its previous reader and reports the failure
+    // (#2117) instead of detaching it.
     std::fs::remove_file(
         root.join("search")
             .join("search_projection.out_of_core.manifest.hawdb"),
     )
     .unwrap();
-    handle
+    let error = handle
         .catch_up_search_projection_with_batch_hydrator(64, 64, 4, |_, _| {
             Ok(crate::SearchProjectionRelationalDelta::default())
         })
         .unwrap_err();
-    assert_search_reads_not_configured(&handle);
+    let hits = handle
+        .search_candidates(&SearchCandidateRequest::text("bootstrap", 4))
+        .unwrap()
+        .into_bounded()
+        .result
+        .hits;
+    assert_eq!(hits.len(), 2);
+    let failure = handle
+        .runtime_status()
+        .unwrap()
+        .search_projection_refresh_failure
+        .expect("refresh failure reported");
+    assert_eq!(failure.code, error.code());
+    assert!(!handle.storage_handle_poisoned().unwrap());
+    handle
+        .query_with_report("CREATE (:Memory {id: 'after', title: 'after'})")
+        .unwrap();
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -347,6 +347,7 @@ pub(crate) fn open_stationary_candidate(
 }
 pub(crate) mod artifact_key;
 mod epoch_advance;
+pub(crate) mod manifest_limit;
 pub use epoch_advance::SearchProjectionEpochAdvanceReport;
 mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
@@ -403,6 +404,8 @@ const LEGACY_POSTINGS_OUT_OF_CORE_LAYOUT_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_COR
 const POSTINGLESS_OUT_OF_CORE_LAYOUT_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V2";
 /// V1 stored zstd-compressed decimal-text vector sidecars. Readers refuse it.
 const SUPERSEDED_OUT_OF_CORE_LAYOUT_FORMATS: &[&str] = &["HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V1"];
+/// The largest active manifest a reader admits and a publication may write
+/// (#2117). See [`manifest_limit`].
 pub(crate) const MAX_OUT_OF_CORE_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_MARKER_BYTES: u64 = 64 * 1024;
 const CANDIDATE_FILE_HEADER: &[u8; 8] = b"SKNCAND1";
@@ -5780,6 +5783,7 @@ fn publish_out_of_core_projection(
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     let tmp_path = manifest_path.with_extension(format!("tmp.{generation}"));
     let manifest_bytes = manifest.encode()?;
+    manifest_limit::admit_publication(root, manifest_bytes.len() as u64)?;
     {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&manifest_bytes)?;

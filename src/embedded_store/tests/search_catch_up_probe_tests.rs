@@ -361,8 +361,10 @@ fn probe_and_readiness_without_a_projection_are_semantic_not_storage() {
     assert!(!handle.storage_handle_poisoned().unwrap());
 }
 
+/// A failed re-attach no longer detaches the incremental reader (#2117): the
+/// probe and readiness keep answering from the generation it still serves.
 #[test]
-fn probe_and_readiness_after_a_failed_incremental_reattach_are_semantic() {
+fn probe_and_readiness_after_a_failed_incremental_reattach_use_the_serving_reader() {
     let (root, handle, _) = super::incremental_maintenance_fixture(
         "catch_up_probe_detached_1924",
         IncrementalSearchMaintenanceOptions::default(),
@@ -372,7 +374,7 @@ fn probe_and_readiness_after_a_failed_incremental_reattach_are_semantic() {
         .unwrap();
     create(&handle, &["m1"]);
     // Remove the durable selector so the next refresh cannot attach the head;
-    // the store detaches its incremental reader rather than serve a stale one.
+    // the store keeps serving its previous reader.
     let selector = root
         .join("search")
         .join("search_projection.out_of_core.manifest.hawdb");
@@ -380,12 +382,14 @@ fn probe_and_readiness_after_a_failed_incremental_reattach_are_semantic() {
     handle
         .catch_up_search_projection_with_batch_hydrator(64, 64, 4, hydrate_nothing)
         .unwrap_err();
-    assert_not_attached(handle.search_projection_change_batch_probe(8).unwrap_err());
-    assert_not_attached(
-        handle
-            .search_projection_changefeed_readiness(false, Some(8))
-            .unwrap_err(),
-    );
+    assert!(handle
+        .search_projection_change_batch_probe(8)
+        .unwrap()
+        .is_some());
+    handle
+        .search_projection_changefeed_readiness(false, Some(8))
+        .unwrap();
+    assert!(!handle.storage_handle_poisoned().unwrap());
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }

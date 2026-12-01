@@ -281,7 +281,8 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     /// (#2098). With `NoEligibleSegments`, zero means there is nothing to
     /// merge and a positive count means merges are blocked by the build
     /// budget (`rabitq_build_memory_bytes`, capped by the task's memory
-    /// reservation).
+    /// reservation). Read it as zero versus non-zero: a run blocked at both
+    /// the ordinary and the crisis level is counted twice.
     pub const fn skipped_for_vector_budget(&self) -> usize {
         self.skipped_for_vector_budget
     }

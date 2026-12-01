@@ -148,6 +148,29 @@ fn search_projection_rebuild_refusal_reports_its_kind_and_keeps_its_message() {
 }
 
 #[test]
+fn search_projection_rebuild_required_reports_its_reason_and_projection() {
+    let error = HawDBError::SearchProjectionRebuildRequired {
+        reason: hawdb::SearchProjectionRebuildReason::ManifestLimitExceeded {
+            manifest_bytes: 1_100_000,
+            limit_bytes: 1_048_576,
+        },
+        projection: Some("/data/search".into()),
+        message: "rebuild it".into(),
+    };
+    let expected = json!({
+        "kind": "search_projection_rebuild_required",
+        "message": "search projection rebuild required (manifest_limit_exceeded): rebuild it",
+        "reason": "manifest_limit_exceeded",
+        "path": "/data/search",
+    });
+    assert_eq!(delivered(FfiError::open(&error)), expected);
+    assert_eq!(
+        delivered(FfiError::query(&EmbeddedQueryError::Database(error))),
+        expected
+    );
+}
+
+#[test]
 fn search_projection_epoch_advance_refusal_reports_its_kind_and_keeps_its_message() {
     let error = HawDBError::SearchProjectionEpochAdvanceRefused {
         reason: hawdb::SearchProjectionEpochAdvanceRefusal::ProjectionChanged,

@@ -37,6 +37,11 @@
 //! code as `"reason"`. A `storage_permission_denied` error also carries `"reason"`
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
 //! engine knew which file or directory was refused.
+//! A `search_projection_rebuild_required` error (an out-of-core search
+//! projection that must be rebuilt from the graph, for example because its
+//! active manifest reached the manifest limit; not storage corruption and
+//! not retryable) carries `"reason"` (`manifest_limit_exceeded`) and
+//! `"path"`, the projection directory, when the engine knew it.
 //! A `live_overlay_limit_exceeded` error (a commit the bounded relational
 //! live overlay could not hold; nothing was written) also carries a
 //! `"live_overlay_limit"` object: `overlay` (`row` or `index`),
@@ -319,6 +324,14 @@ fn reason_fields(error: &HawDBError) -> Option<Box<ReasonFields>> {
         HawDBError::StoragePermissionDenied { reason, path, .. } => Some(Box::new(ReasonFields {
             reason: reason.as_str(),
             path: path.as_ref().map(|path| path.display().to_string()),
+        })),
+        HawDBError::SearchProjectionRebuildRequired {
+            reason, projection, ..
+        } => Some(Box::new(ReasonFields {
+            reason: reason.as_str(),
+            path: projection
+                .as_ref()
+                .map(|projection| projection.display().to_string()),
         })),
         HawDBError::RuntimeAdmissionRefused(refusal) => Some(Box::new(ReasonFields {
             reason: refusal.code,

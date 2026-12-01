@@ -90,7 +90,7 @@ vector-search = ["hawdb-search/vector-search", "dep:hawdb-vector-projection", "h
 loom-tests = ["hawdb-system-sql/loom-tests"]
 opentelemetry = ["hawdb-telemetry/opentelemetry"]
 qualification = ["hawdb-search/qualification"]
-test-support = ["hawdb-storage/test-support"]
+test-support = ["hawdb-search/test-support", "hawdb-storage/test-support"]
 tokio-runtime = ["dep:hawdb-runtime-tokio"]
 
 [workspace]

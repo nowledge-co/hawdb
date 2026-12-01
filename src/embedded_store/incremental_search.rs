@@ -92,6 +92,10 @@ impl OutOfCoreSearchProjection {
         self.maintenance.as_ref().ok_or_else(|| {
             HawDBError::Semantic("qualified out-of-core search is not a maintenance target".into())
         })?;
+        #[cfg(test)]
+        if let Some(error) = super::search_refresh_health::refresh_fault::take() {
+            return Err(error);
+        }
         SearchOutOfCoreReader::refresh_shared(&mut self.reader)
     }
 }
@@ -284,23 +288,13 @@ impl EmbeddedStore {
         let projection = self.out_of_core_search_projection.as_mut().ok_or_else(|| {
             HawDBError::Semantic("incremental search maintenance is not configured".into())
         })?;
-        match projection.refresh_reader() {
-            Ok(_) => {}
-            Err(error @ HawDBError::FileDescriptors(_)) => {
-                // Refresh leaves the old immutable reader intact. Keep its
-                // native pins and maintenance configuration so releasing a long
-                // read allows the same handle to retry; propagate the resource
-                // refusal rather than pretending the durable head was attached.
-                return Err(error);
-            }
-            Err(error) => {
-                // Keep published evidence on disk, but do not serve a stale
-                // generation after failing to attach the durable head.
-                self.out_of_core_search_projection = None;
-                return Err(error);
-            }
-        }
-        Ok(())
+        // A failed refresh leaves the old immutable reader intact, whatever
+        // the cause (#2117). Keep serving it, with its native pins and
+        // maintenance configuration, so the same handle can retry once the
+        // cause is fixed; propagate the error rather than pretending the
+        // durable head was attached, and report it in `runtime_status()`.
+        let result = projection.refresh_reader().map(|_| ());
+        self.record_search_projection_refresh(result)
     }
 
     fn incremental_search_memory_bytes(&self) -> u64 {
