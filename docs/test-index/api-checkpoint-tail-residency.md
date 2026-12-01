@@ -1,8 +1,8 @@
 # Caught-up checkpoint tail: resident heap vs released charge vs delta estimate (#2124)
 
 Owner: `api::automatic_checkpoint::tests::tail_release`; `api::automatic_checkpoint::tests::tail_residency`; `api::automatic_checkpoint::tests::delta_limit_refusal`; `store::graph_checkpoint_candidate::decoded_tail_release_tests`; `background::checkpoint::served::tests`
-Lane: `//:hawdb_unit_general_tests` (existing required native general lane); `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `tail_residency` is `#[ignore]` evidence, run manually
-Replay: `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::tail_release`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::delta_limit_refusal`; `cargo test --locked -p hawdb-storage --lib decoded_tail_release`; `cargo test --locked -p hawdb-storage --lib served::`; `cargo test --locked -p hawdb --lib tail_residency -- --ignored --nocapture --test-threads 1`
+Lane: `//:hawdb_unit_general_tests` (existing required native general lane); `//:hawdb_unit_test_support_tests` for `delta_limit_refusal`, which needs `test-support`; `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `tail_residency` is `#[ignore]` evidence, run manually
+Replay: `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::tail_release`; `cargo test --locked -p hawdb --features test-support --lib automatic_checkpoint::tests::delta_limit_refusal`; `cargo test --locked -p hawdb-storage --lib decoded_tail_release`; `cargo test --locked -p hawdb-storage --lib served::`; `cargo test --locked -p hawdb --lib tail_residency -- --ignored --nocapture --test-threads 1`
 
 A checkpoint round's caught-up tail is governor-charged while its candidate
 is private and released when the frontend adopts it (#2124): from then on it

@@ -620,7 +620,13 @@ pub(super) struct State {
     report: AutomaticCheckpointReport,
     memory_stall: MemoryStall,
     /// Lowers each caught-up candidate's delta limit before publication.
-    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+    /// Needs `hawdb-storage/test-support` for the candidate setter.
+    #[cfg(all(
+        test,
+        feature = "background-maintenance",
+        feature = "test-support",
+        not(target_arch = "wasm32")
+    ))]
     candidate_delta_limit_for_test: Option<u64>,
     #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     prefix_seal_probe: Option<Arc<PrefixSealProbe>>,
@@ -2517,7 +2523,12 @@ fn run(
                 .with_progress_counter(control.work_progress.clone());
                 candidate.catch_up_with_work_context(&source.store, &work)?;
                 candidate.finish_catch_up_with_work_context(&work)?;
-                #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
+                #[cfg(all(
+                    test,
+                    feature = "background-maintenance",
+                    feature = "test-support",
+                    not(target_arch = "wasm32")
+                ))]
                 if let Some(limit) = control.lock()?.candidate_delta_limit_for_test {
                     candidate.set_max_out_of_core_delta_bytes_for_test(Some(limit));
                 }
@@ -3550,6 +3561,8 @@ fn release_retired_state(retired: Retired) {
 mod tests {
     mod branch_wal_reclamation;
     mod coalesced_capture;
+    // Lowers a candidate's delta limit through a `hawdb-storage/test-support` hook.
+    #[cfg(feature = "test-support")]
     mod delta_limit_refusal;
     mod discard;
     mod execution_progress;
