@@ -556,6 +556,39 @@ pub(super) fn load_published_canonical_segments(
             .max(config.max_record_bytes.get().saturating_add(64)),
     )
     .expect("canonical segment maximum is non-zero");
+    if let Some(block_manifest) = durable_manifest.checkpoint_block_manifest_reference() {
+        if block_manifest.format_version
+            != crate::checkpoint_block_manifest::BLOCK_MANIFEST_FORMAT_VERSION
+        {
+            return Err(HawDBError::StorageIntegrity(
+                "checkpoint block manifest format version is unsupported".into(),
+            ));
+        }
+        let objects = crate::immutable_object::ImmutableObjectStore::open(root)
+            .map_err(HawDBError::from_storage_error)?;
+        let references =
+            crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                &objects,
+                block_manifest,
+            )
+            .map_err(HawDBError::from_storage_error)?;
+        if references.generation() != canonical_manifest.generation.0 {
+            return Err(HawDBError::StorageIntegrity(
+                "checkpoint block generation does not match the canonical manifest".into(),
+            ));
+        }
+        return CanonicalSegmentReader::open_blocks(
+            root.join(canonical_artifact_generation_file(generation)),
+            canonical_manifest,
+            objects,
+            references.table_data(),
+            cache,
+            store_id,
+            max_segment_bytes,
+        )
+        .map(Some)
+        .map_err(HawDBError::from_storage_error);
+    }
     let property_spills = load_published_property_spills(
         root,
         durable_manifest,

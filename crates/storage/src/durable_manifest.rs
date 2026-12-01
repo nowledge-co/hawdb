@@ -589,6 +589,20 @@ impl DurableManifest {
         Ok(inputs)
     }
 
+    /// The optional checkpoint block generation manifest identity. Presence
+    /// is guaranteed by [`Self::validate`]; a partially bound manifest is
+    /// rejected before this accessor is used.
+    pub fn checkpoint_block_manifest_reference(
+        &self,
+    ) -> Option<crate::immutable_object::ObjectReference> {
+        Some(crate::immutable_object::ObjectReference {
+            kind: ObjectKind::CheckpointBlockManifest,
+            format_version: self.checkpoint_block_manifest_format_version?,
+            byte_length: self.checkpoint_block_manifest_encoded_len?,
+            sha256: self.checkpoint_block_manifest_encoded_sha256?,
+        })
+    }
+
     pub fn validate(self) -> Result<()> {
         if self.graph_artifact_generation.is_some()
             != self.graph_artifact_source_commit_epoch.is_some()

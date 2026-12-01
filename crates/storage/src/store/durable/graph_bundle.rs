@@ -10,6 +10,8 @@ use crate::store::Catalog;
 #[derive(Clone, Copy)]
 pub(in crate::store) struct GraphBundleCheckpointArtifacts {
     pub(in crate::store) canonical_manifest: DurableArtifactMetadata,
+    pub(in crate::store) checkpoint_block_manifest:
+        Option<hawdb_storage::immutable_object::ObjectReference>,
     pub(in crate::store) property_spill_manifest: DurableArtifactMetadata,
     pub(in crate::store) adjacency: CanonicalAdjacencyCheckpointArtifacts,
     pub(in crate::store) property_projection_manifest: DurableArtifactMetadata,
@@ -71,6 +73,7 @@ impl DurableStore {
                 encoded_checksum: self.canonical_manifest_encoded_checksum?,
                 encoded_sha256: self.canonical_manifest_encoded_sha256?,
             },
+            checkpoint_block_manifest: self.checkpoint_block_manifest,
             property_spill_manifest: DurableArtifactMetadata {
                 encoded_len: self.property_spill_manifest_encoded_len?,
                 encoded_checksum: self.property_spill_manifest_encoded_checksum?,

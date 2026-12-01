@@ -115,6 +115,7 @@ pub(super) struct DurableStore {
     canonical_manifest_encoded_len: Option<u64>,
     canonical_manifest_encoded_checksum: Option<u64>,
     canonical_manifest_encoded_sha256: Option<Sha256Digest>,
+    pub(super) checkpoint_block_manifest: Option<hawdb_storage::immutable_object::ObjectReference>,
     canonical_adjacency_generation_artifacts: Option<CanonicalAdjacencyGenerationArtifacts>,
     property_spill_manifest_encoded_len: Option<u64>,
     property_spill_manifest_encoded_checksum: Option<u64>,
@@ -359,6 +360,7 @@ pub(super) struct CheckpointManifestArtifacts {
     pub(super) checkpoint: DurableArtifactMetadata,
     pub(super) relational_checkpoint: Option<DurableArtifactMetadata>,
     pub(super) canonical_manifest: DurableArtifactMetadata,
+    pub(super) checkpoint_block_manifest: Option<hawdb_storage::immutable_object::ObjectReference>,
     pub(super) canonical_adjacency: CanonicalAdjacencyCheckpointArtifacts,
     pub(super) property_spill_manifest: DurableArtifactMetadata,
     pub(super) property_projection_manifest: DurableArtifactMetadata,
@@ -764,6 +766,7 @@ impl DurableStore {
             canonical_manifest_encoded_len: manifest.canonical_manifest_encoded_len,
             canonical_manifest_encoded_checksum: manifest.canonical_manifest_encoded_checksum,
             canonical_manifest_encoded_sha256: manifest.canonical_manifest_encoded_sha256,
+            checkpoint_block_manifest: manifest.checkpoint_block_manifest_reference(),
             canonical_adjacency_generation_artifacts: manifest
                 .canonical_adjacency_generation_artifacts,
             property_spill_manifest_encoded_len: manifest.property_spill_manifest_encoded_len,

@@ -14,7 +14,7 @@
 
 //! Canonical record and manifest progress for one owned checkpoint generation.
 use super::*;
-use crate::canonical::{CanonicalPreparation, CheckpointCanonicalManifest};
+use crate::canonical::{BlockPreparation, CanonicalPreparation, CheckpointCanonicalManifest};
 use crate::graph_descriptor_tree::{GraphDescriptorTreeBuildConfig, GraphDescriptorTreePaths};
 use crate::graph_overlay::CheckpointOverlayCursor;
 use crate::property_spill::{
@@ -23,8 +23,68 @@ use crate::property_spill::{
 };
 use crate::store::durable::DurableArtifactMetadata;
 
+enum CanonicalWriter {
+    Monolithic(Box<CanonicalPreparation>),
+    Block(Box<BlockPreparation>),
+}
+
+impl CanonicalWriter {
+    fn append_node(
+        &mut self,
+        node: &NodeRecord,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> std::result::Result<(), CanonicalSegmentError> {
+        match self {
+            Self::Monolithic(writer) => writer.append_node(node, work),
+            Self::Block(writer) => writer.append_node(node, work),
+        }
+    }
+
+    fn finish_nodes(
+        &mut self,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> std::result::Result<(), CanonicalSegmentError> {
+        match self {
+            Self::Monolithic(writer) => writer.finish_nodes(work),
+            Self::Block(writer) => writer.finish_nodes(work),
+        }
+    }
+
+    fn append_relationship(
+        &mut self,
+        relationship: &RelRecord,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> std::result::Result<(), CanonicalSegmentError> {
+        match self {
+            Self::Monolithic(writer) => writer.append_relationship(relationship, work),
+            Self::Block(writer) => writer.append_relationship(relationship, work),
+        }
+    }
+
+    fn finish(
+        &mut self,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> std::result::Result<
+        (
+            CheckpointCanonicalManifest,
+            PropertySpillManifest,
+            Option<crate::immutable_object::ObjectReference>,
+        ),
+        CanonicalSegmentError,
+    > {
+        match self {
+            Self::Monolithic(writer) => writer
+                .finish(work)
+                .map(|(canonical, spill)| (canonical, spill.manifest, None)),
+            Self::Block(writer) => writer.finish(work).map(|(canonical, spill, generation)| {
+                (canonical, spill, Some(generation.manifest()))
+            }),
+        }
+    }
+}
+
 pub(super) struct CanonicalPreparationState {
-    writer: CanonicalPreparation,
+    writer: CanonicalWriter,
     nodes: CheckpointOverlayCursor<NodeRecord, crate::cow::CowNodeMap>,
     relationships: CheckpointOverlayCursor<RelRecord, crate::cow::CowRelMap>,
     phase: u8,
@@ -34,6 +94,7 @@ pub(super) struct CanonicalPreparationState {
     canonical_published: bool,
     property_encoded: Option<String>,
     property_published: bool,
+    block_manifest: Option<crate::immutable_object::ObjectReference>,
     generation: u64,
 }
 
@@ -55,26 +116,50 @@ impl CanonicalPreparationState {
         let spill_path = durable
             .root_path()
             .join(property_spill_artifact_generation_file(generation));
-        let writer = CanonicalPreparation::checkpoint(
-            &path,
-            ManifestGeneration(generation),
-            PropertySpillWriteOptions {
-                artifact_path: &spill_path,
-                source_commit_epoch: source.commit_epoch,
-                config: PropertySpillConfig::default(),
-                descriptor_tree: PersistentPropertySpillDescriptorTree::new(
-                    GraphDescriptorTreePaths::new(
-                        durable.root_path().join(
-                            crate::property_spill::property_spill_descriptor_page_file(generation),
-                        ),
-                        durable.root_path().join(
-                            crate::property_spill::property_spill_descriptor_root_file(generation),
-                        ),
-                    ),
-                    GraphDescriptorTreeBuildConfig::default(),
+        let spill_tree = PersistentPropertySpillDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                durable.root_path().join(
+                    crate::property_spill::property_spill_descriptor_page_file(generation),
                 ),
-            },
+                durable.root_path().join(
+                    crate::property_spill::property_spill_descriptor_root_file(generation),
+                ),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
         );
+        let block_mode = source.checkpoint_block_mode == crate::config::CheckpointBlockMode::Block
+            || durable.checkpoint_block_manifest.is_some();
+        let writer = if block_mode {
+            let object_root = durable
+                .branch_runtime
+                .as_ref()
+                .map(|branch| branch.immutable_store_root().to_path_buf())
+                .unwrap_or_else(|| durable.root_path().to_path_buf());
+            CanonicalWriter::Block(Box::new(
+                BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+                    object_root,
+                    descriptor_path: path,
+                    generation: ManifestGeneration(generation),
+                    source_commit_epoch: source.commit_epoch,
+                    config: crate::canonical::CanonicalSegmentConfig::default(),
+                    spill_path,
+                    spill_tree,
+                    work: crate::background::CheckpointWorkContext::default(),
+                })
+                .expect("create canonical block preparation"),
+            ))
+        } else {
+            CanonicalWriter::Monolithic(Box::new(CanonicalPreparation::checkpoint(
+                &path,
+                ManifestGeneration(generation),
+                PropertySpillWriteOptions {
+                    artifact_path: &spill_path,
+                    source_commit_epoch: source.commit_epoch,
+                    config: PropertySpillConfig::default(),
+                    descriptor_tree: spill_tree,
+                },
+            )))
+        };
         Self {
             writer,
             nodes: CheckpointOverlayCursor::new(
@@ -94,6 +179,7 @@ impl CanonicalPreparationState {
             canonical_published: false,
             property_encoded: None,
             property_published: false,
+            block_manifest: None,
             generation,
         }
     }
@@ -137,11 +223,12 @@ impl CanonicalPreparationState {
             crate::background::CheckpointChargeSource::WriterMetadata,
         );
         if self.manifests.is_none() {
-            let (canonical, spill) = self
+            let (canonical, spill, block) = self
                 .writer
                 .finish(work)
                 .map_err(HawDBError::from_storage_error)?;
-            self.manifests = Some((canonical, spill.manifest));
+            self.manifests = Some((canonical, spill));
+            self.block_manifest = block;
         }
         let (canonical, property) = self
             .manifests
@@ -197,5 +284,9 @@ impl CanonicalPreparationState {
             self.metadata.expect("canonical metadata"),
             DurableArtifactMetadata::for_bytes(property_encoded.as_bytes()),
         ))
+    }
+
+    pub(super) fn block_manifest(&self) -> Option<crate::immutable_object::ObjectReference> {
+        self.block_manifest
     }
 }

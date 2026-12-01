@@ -1,0 +1,129 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Canonical segment reads backed by immutable checkpoint blocks.
+//!
+//! One block stores one canonical segment's record frames. A synthetic
+//! canonical segment is reconstructed by prepending the segment header, then
+//! the ordinary point directory, framing and scan paths decode it unchanged.
+
+use super::{CanonicalSegmentDescriptor, CanonicalSegmentKind};
+use crate::checkpoint_block::{self, CheckpointBlockKind};
+use crate::checkpoint_block_table::CheckpointBlockTable;
+use crate::immutable_object::ImmutableObjectStore;
+use crate::scan::{SegmentRangeRead, SegmentReadError};
+use std::io;
+
+#[derive(Debug)]
+pub(crate) struct BlockSegmentSource {
+    store: ImmutableObjectStore,
+    generation: u64,
+    segments: Vec<crate::immutable_object::ObjectReference>,
+}
+
+impl BlockSegmentSource {
+    pub(crate) fn new(
+        store: ImmutableObjectStore,
+        generation: u64,
+        table: &CheckpointBlockTable,
+    ) -> Self {
+        let segments = table.entries().iter().map(|entry| entry.block).collect();
+        Self {
+            store,
+            generation,
+            segments,
+        }
+    }
+
+    pub(crate) fn read_segment(
+        &self,
+        artifact_id: u64,
+        descriptor: &CanonicalSegmentDescriptor,
+    ) -> Result<SegmentRangeRead, SegmentReadError> {
+        let index = usize::try_from(descriptor.segment_id.saturating_sub(1)).map_err(|_| {
+            SegmentReadError::ArtifactNotFound {
+                artifact_id: descriptor.segment_id,
+            }
+        })?;
+        let reference = *self
+            .segments
+            .get(index)
+            .ok_or(SegmentReadError::ArtifactNotFound {
+                artifact_id: descriptor.segment_id,
+            })?;
+        let encoded = self
+            .store
+            .read(reference)
+            .map_err(|error| SegmentReadError::Io {
+                artifact_id,
+                offset: descriptor.offset,
+                length: descriptor.length.get(),
+                source: io::Error::other(error),
+            })?;
+        let block = checkpoint_block::decode(&encoded).map_err(|error| SegmentReadError::Io {
+            artifact_id,
+            offset: descriptor.offset,
+            length: descriptor.length.get(),
+            source: io::Error::other(error),
+        })?;
+        let header = block.header();
+        if block_kind(descriptor.kind) != header.kind
+            || header.record_count != descriptor.record_count
+        {
+            return Err(SegmentReadError::DigestMismatch {
+                artifact_id,
+                segment_id: descriptor.segment_id,
+            });
+        }
+        let expected_len = 8usize + 1 + 8 + 8 + 4 + block.payload().len();
+        if expected_len as u64 != descriptor.length.get() {
+            return Err(SegmentReadError::DigestMismatch {
+                artifact_id,
+                segment_id: descriptor.segment_id,
+            });
+        }
+        let mut bytes = Vec::with_capacity(expected_len);
+        bytes.extend_from_slice(b"SKNSEG01");
+        bytes.push(segment_tag(descriptor.kind));
+        bytes.extend_from_slice(&self.generation.to_le_bytes());
+        bytes.extend_from_slice(&descriptor.segment_id.to_le_bytes());
+        bytes.extend_from_slice(&descriptor.record_count.to_le_bytes());
+        bytes.extend_from_slice(block.payload());
+        if crate::cache::content_digest(&bytes) != descriptor.content_digest {
+            return Err(SegmentReadError::DigestMismatch {
+                artifact_id,
+                segment_id: descriptor.segment_id,
+            });
+        }
+        Ok(SegmentRangeRead {
+            payload: bytes.into(),
+            cache_hit: false,
+            cache_miss: false,
+        })
+    }
+}
+
+fn block_kind(kind: CanonicalSegmentKind) -> CheckpointBlockKind {
+    match kind {
+        CanonicalSegmentKind::Nodes => CheckpointBlockKind::CanonicalNodes,
+        CanonicalSegmentKind::Relationships => CheckpointBlockKind::CanonicalRelationships,
+    }
+}
+
+fn segment_tag(kind: CanonicalSegmentKind) -> u8 {
+    match kind {
+        CanonicalSegmentKind::Nodes => 1,
+        CanonicalSegmentKind::Relationships => 2,
+    }
+}

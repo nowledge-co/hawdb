@@ -316,17 +316,32 @@ impl GraphStore {
         objects
             .publish(durable_manifest, &manifest_bytes)
             .map_err(HawDBError::from_storage_error)?;
+        let block_manifest = manifest.checkpoint_block_manifest_reference();
         let plan = durable.checkpoint_closure_plan_with_work(manifest, work)?;
         let checkpoint_bindings = checkpoint_artifact_bindings(&durable.root_path, plan.inputs())?;
         let closure = plan
             .publish_sealed_with_work(&mut objects, work)
             .map_err(HawDBError::from_storage_error)?;
+        let mut checkpoint_references = closure.references;
+        if let Some(block_manifest) = block_manifest {
+            let references =
+                crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                    &objects,
+                    block_manifest,
+                )
+                .map_err(HawDBError::from_storage_error)?;
+            checkpoint_references.push(references.table());
+            checkpoint_references.push(references.manifest());
+            checkpoint_references.extend(references.descriptors().iter().map(|d| d.reference()));
+            checkpoint_references.extend(references.descriptor_pages().iter().copied());
+            checkpoint_references.extend(references.blocks().iter().copied());
+        }
         let root = SealedRoot {
             checkpoint_epoch: manifest.checkpoint_commit_epoch,
             commit_epoch: manifest.checkpoint_commit_epoch,
             wal_replay_start_lsn: manifest.wal_replay_start_lsn,
             durable_manifest,
-            checkpoint_references: closure.references,
+            checkpoint_references,
             checkpoint_bindings,
             sealed_wals: Vec::new(),
         };

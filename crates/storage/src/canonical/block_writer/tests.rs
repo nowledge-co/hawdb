@@ -1,0 +1,347 @@
+// Copyright 2026 Nowledge
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use crate::cache::{ManifestGeneration, SegmentCache, StoreId};
+use crate::canonical::{CanonicalSegmentConfig, CanonicalSegmentReader, CanonicalSegmentWriter};
+use hawdb_core::{LabelId, RelTypeId, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn test_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("hawdb-block-writer-{label}-{nanos}"))
+}
+
+fn cleanup(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn records() -> (Vec<NodeRecord>, Vec<RelRecord>) {
+    let nodes = (0..257)
+        .map(|id| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([LabelId(3), LabelId(7)]),
+            properties: BTreeMap::from([
+                ("name".to_string(), Value::String(format!("node-{id}"))),
+                ("rank".to_string(), Value::Int(id as i64)),
+            ]),
+        })
+        .collect();
+    let relationships = (0..131)
+        .map(|id| RelRecord {
+            id: RelId(id),
+            source: NodeId(id),
+            target: NodeId(id + 1),
+            rel_type: RelTypeId(5),
+            properties: BTreeMap::from([("weight".to_string(), Value::Int(id as i64))]),
+        })
+        .collect();
+    (nodes, relationships)
+}
+
+fn config() -> CanonicalSegmentConfig {
+    CanonicalSegmentConfig {
+        target_segment_bytes: NonZeroU64::new(2 * 1024).unwrap(),
+        max_record_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+    }
+}
+
+#[test]
+fn block_generation_serves_the_same_records_as_monolithic_segments() {
+    let root = test_root("differential");
+    let descriptor_path = root.join(crate::artifact_files::canonical_artifact_generation_file(9));
+    let object_root = root.join("objects");
+    let (nodes, relationships) = records();
+    let work = CheckpointWorkContext::default();
+    let mut writer = BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+        object_root: object_root.clone(),
+        descriptor_path: descriptor_path.clone(),
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: config(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: work.clone(),
+    })
+    .unwrap();
+    for node in &nodes {
+        writer.append_node(node, &work).unwrap();
+    }
+    writer.finish_nodes(&work).unwrap();
+    for relationship in &relationships {
+        writer.append_relationship(relationship, &work).unwrap();
+    }
+    let (manifest, spill, generation) = writer.finish(&work).unwrap();
+    assert_eq!(spill.value_count, 0);
+    assert_eq!(manifest.manifest.generation, ManifestGeneration(9));
+    assert_eq!(manifest.manifest.node_count, nodes.len() as u64);
+    assert_eq!(
+        manifest.manifest.relationship_count,
+        relationships.len() as u64
+    );
+    assert!(manifest.manifest.segment_count > 2);
+    assert!(manifest.manifest.property_keys.is_empty());
+
+    let store = ImmutableObjectStore::open(object_root).unwrap();
+    let references = checkpoint_block_publication::checkpoint_block_generation_references(
+        &store,
+        generation.manifest(),
+    )
+    .unwrap();
+    assert_eq!(
+        references.table_data().len() as u64,
+        manifest.manifest.segment_count
+    );
+    let reader = CanonicalSegmentReader::open_blocks(
+        descriptor_path.clone(),
+        manifest.manifest.clone(),
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reader.manifest().generation, ManifestGeneration(9));
+
+    for node in &nodes {
+        assert_eq!(reader.get_node(node.id).unwrap().as_ref(), Some(node));
+    }
+    for relationship in &relationships {
+        assert_eq!(
+            reader.get_relationship(relationship.id).unwrap().as_ref(),
+            Some(relationship)
+        );
+    }
+    let mut scanned_nodes = Vec::new();
+    reader
+        .scan_nodes(|node| {
+            scanned_nodes.push(node);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(scanned_nodes, nodes);
+    let mut scanned_relationships = Vec::new();
+    reader
+        .scan_relationships(|relationship| {
+            scanned_relationships.push(relationship);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(scanned_relationships, relationships);
+    let scrub = reader.deep_scrub().unwrap();
+    assert_eq!(scrub.segments_checked, manifest.manifest.segment_count);
+    assert_eq!(
+        scrub.records_checked,
+        nodes.len() as u64 + relationships.len() as u64
+    );
+
+    drop(reader);
+    let store = ImmutableObjectStore::open(root.join("objects")).unwrap();
+    let reopened = CanonicalSegmentReader::open_blocks(
+        descriptor_path,
+        manifest.manifest,
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.get_node(NodeId(123)).unwrap(),
+        Some(nodes[123].clone())
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn monolithic_and_block_generations_decode_identically() {
+    let root = test_root("monolithic");
+    let monolithic_path = root.join("canonical.hawdb");
+    std::fs::create_dir_all(&root).unwrap();
+    let (nodes, relationships) = records();
+    let monolithic_manifest = CanonicalSegmentWriter::new(CanonicalSegmentConfig {
+        target_segment_bytes: NonZeroU64::new(2 * 1024).unwrap(),
+        max_record_bytes: NonZeroU64::new(64 * 1024).unwrap(),
+    })
+    .write(
+        &monolithic_path,
+        ManifestGeneration(9),
+        &nodes,
+        &relationships,
+    )
+    .unwrap();
+    let monolithic = CanonicalSegmentReader::open(
+        &monolithic_path,
+        monolithic_manifest,
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+
+    let descriptor_path = root.join(crate::artifact_files::canonical_artifact_generation_file(9));
+    let object_root = root.join("objects");
+    let work = CheckpointWorkContext::default();
+    let mut writer = BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+        object_root: object_root.clone(),
+        descriptor_path: descriptor_path.clone(),
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: config(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: work.clone(),
+    })
+    .unwrap();
+    for node in &nodes {
+        writer.append_node(node, &work).unwrap();
+    }
+    writer.finish_nodes(&work).unwrap();
+    for relationship in &relationships {
+        writer.append_relationship(relationship, &work).unwrap();
+    }
+    let (manifest, spill, generation) = writer.finish(&work).unwrap();
+    assert_eq!(spill.value_count, 0);
+    let store = ImmutableObjectStore::open(object_root).unwrap();
+    let references = checkpoint_block_publication::checkpoint_block_generation_references(
+        &store,
+        generation.manifest(),
+    )
+    .unwrap();
+    let block = CanonicalSegmentReader::open_blocks(
+        descriptor_path,
+        manifest.manifest,
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+
+    let mut monolithic_nodes = Vec::new();
+    monolithic
+        .scan_nodes(|node| {
+            monolithic_nodes.push(node);
+            Ok(())
+        })
+        .unwrap();
+    let mut block_nodes = Vec::new();
+    block
+        .scan_nodes(|node| {
+            block_nodes.push(node);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(block_nodes, monolithic_nodes);
+
+    let mut monolithic_relationships = Vec::new();
+    monolithic
+        .scan_relationships(|relationship| {
+            monolithic_relationships.push(relationship);
+            Ok(())
+        })
+        .unwrap();
+    let mut block_relationships = Vec::new();
+    block
+        .scan_relationships(|relationship| {
+            block_relationships.push(relationship);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(block_relationships, monolithic_relationships);
+
+    cleanup(&root);
+}
+
+#[test]
+fn block_reader_fails_closed_on_a_missing_block() {
+    let root = test_root("missing");
+    let descriptor_path = root.join(crate::artifact_files::canonical_artifact_generation_file(9));
+    let object_root = root.join("objects");
+    let (nodes, relationships) = records();
+    let work = CheckpointWorkContext::default();
+    let mut writer = BlockPreparation::new(crate::canonical::BlockPreparationOptions {
+        object_root: object_root.clone(),
+        descriptor_path: descriptor_path.clone(),
+        generation: ManifestGeneration(9),
+        source_commit_epoch: 11,
+        config: config(),
+        spill_path: root.join("property-spill.hawdb"),
+        spill_tree: crate::property_spill::PersistentPropertySpillDescriptorTree::new(
+            crate::graph_descriptor_tree::GraphDescriptorTreePaths::new(
+                root.join("property-spill.pages.hawdb"),
+                root.join("property-spill.root.hawdb"),
+            ),
+            crate::graph_descriptor_tree::GraphDescriptorTreeBuildConfig::default(),
+        ),
+        work: work.clone(),
+    })
+    .unwrap();
+    for node in &nodes {
+        writer.append_node(node, &work).unwrap();
+    }
+    writer.finish_nodes(&work).unwrap();
+    for relationship in &relationships {
+        writer.append_relationship(relationship, &work).unwrap();
+    }
+    let (manifest, spill, generation) = writer.finish(&work).unwrap();
+    assert_eq!(spill.value_count, 0);
+    let store = ImmutableObjectStore::open(object_root.clone()).unwrap();
+    let references = checkpoint_block_publication::checkpoint_block_generation_references(
+        &store,
+        generation.manifest(),
+    )
+    .unwrap();
+    let reader = CanonicalSegmentReader::open_blocks(
+        descriptor_path,
+        manifest.manifest,
+        store,
+        references.table_data(),
+        Arc::new(SegmentCache::new(1024 * 1024)),
+        StoreId(1),
+        NonZeroU64::new(1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    let store = ImmutableObjectStore::open(object_root).unwrap();
+    let entry = references
+        .table_data()
+        .entries()
+        .iter()
+        .find(|entry| entry.kind == CheckpointBlockKind::CanonicalNodes && entry.first_key == 0)
+        .unwrap();
+    std::fs::remove_file(store.object_path(entry.block)).unwrap();
+    assert!(reader.get_node(NodeId(0)).is_err());
+    cleanup(&root);
+}

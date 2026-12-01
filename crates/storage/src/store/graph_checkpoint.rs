@@ -1364,11 +1364,15 @@ impl GraphStore {
             #[cfg(test)]
             eprintln!("bounded-preparation-stage canonical-start");
             charge_stage.switch(crate::background::CheckpointChargeSource::CanonicalWriter);
+            let mut checkpoint_block_manifest = reused_graph
+                .and_then(|bundle| bundle.checkpoint_block_manifest);
             let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
                 (bundle.canonical_manifest, bundle.property_spill_manifest)
             } else {
                 let canonical = plan.canonical.get_or_insert_with(|| CanonicalPreparationState::new(self, durable, generation));
-                canonical.advance(durable, work)?
+                let advance = canonical.advance(durable, work)?;
+                checkpoint_block_manifest = canonical.block_manifest();
+                advance
             };
             #[cfg(test)]
             eprintln!("bounded-preparation-stage adjacency-start");
@@ -1778,6 +1782,7 @@ impl GraphStore {
                     checkpoint: checkpoint_artifact,
                     relational_checkpoint: relational_checkpoint_artifact,
                     canonical_manifest: canonical_manifest_artifact,
+                    checkpoint_block_manifest,
                     canonical_adjacency: canonical_adjacency_artifacts,
                     property_spill_manifest: property_spill_manifest_artifact,
                     property_projection_manifest: property_projection_manifest_artifact,

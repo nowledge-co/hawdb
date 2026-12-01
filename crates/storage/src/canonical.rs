@@ -25,6 +25,8 @@ mod checkpoint_decode;
 mod checkpoint_descriptor_memory_tests;
 mod record_decode;
 
+mod block_reader;
+mod block_writer;
 #[cfg(test)]
 mod checkpoint_descriptor_tree_memory_tests;
 mod checkpoint_flush;
@@ -43,7 +45,7 @@ mod checkpoint_scan;
 mod checkpoint_validation;
 mod checkpoint_writer;
 mod write_preparation;
-pub(crate) use checkpoint_writer::CheckpointCanonicalManifest;
+
 pub(crate) use write_preparation::Preparation as CanonicalPreparation;
 #[cfg(test)]
 mod checkpoint_validation_memory_tests;
@@ -93,7 +95,10 @@ use crate::{
     scan::{FileSegmentRangeReader, SegmentRangeRead, SegmentReadError, SegmentReadRange},
     wire, NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord,
 };
+use block_reader::BlockSegmentSource;
+pub(crate) use block_writer::{BlockPreparation, BlockPreparationOptions};
 pub(crate) use checkpoint_decode::CheckpointRecord;
+pub(crate) use checkpoint_writer::CheckpointCanonicalManifest;
 use hawdb_core::{LabelId, RelTypeId, Value};
 use hawdb_integrity::{IntegrityHasher, Sha256Digest};
 use std::borrow::Borrow;
@@ -1615,12 +1620,23 @@ type CanonicalDescriptorSelection = Option<(Vec<u8>, CanonicalSegmentDescriptor)
 type CanonicalDescriptorSeekResult =
     Result<(CanonicalDescriptorSelection, GraphDescriptorTreeReadReport), CanonicalSegmentError>;
 
+/// Record property layout used by an opened canonical generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CanonicalRecordLayout {
+    /// Property names are interned in the canonical manifest.
+    PropertyKeyIds,
+    /// Property names and values are encoded inline in each record.
+    InlineKeys,
+}
+
 #[derive(Debug, Clone)]
 pub struct CanonicalSegmentReader {
     path: PathBuf,
     // Captured readers retain immutable metadata without copying its dictionary.
     manifest: Arc<CanonicalSegmentManifest>,
     range_reader: FileSegmentRangeReader,
+    blocks: Option<Arc<BlockSegmentSource>>,
+    record_layout: CanonicalRecordLayout,
     descriptor_reader: GraphDescriptorTreeDemandReader,
     property_spills: Option<PropertySpillReader>,
     max_segment_bytes: NonZeroU64,
@@ -1735,8 +1751,73 @@ impl CanonicalSegmentReader {
             path,
             manifest: Arc::new(manifest),
             range_reader,
+            blocks: None,
+            record_layout: CanonicalRecordLayout::PropertyKeyIds,
             descriptor_reader,
             property_spills,
+            max_segment_bytes,
+            poisoned: Arc::new(AtomicBool::new(false)),
+            point_read_identity: NEXT_POINT_READ_IDENTITY.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    /// Opens a canonical generation whose data segments are immutable
+    /// checkpoint blocks. Descriptor pages are the ordinary canonical
+    /// descriptor artifacts written beside the generation; block payloads use
+    /// the inline record layout and therefore never reference a spill artifact.
+    pub fn open_blocks(
+        path: impl Into<PathBuf>,
+        manifest: CanonicalSegmentManifest,
+        object_store: crate::immutable_object::ImmutableObjectStore,
+        table: &crate::checkpoint_block_table::CheckpointBlockTable,
+        cache: Arc<SegmentCache>,
+        store_id: StoreId,
+        max_segment_bytes: NonZeroU64,
+    ) -> Result<Self, CanonicalSegmentError> {
+        manifest.validate()?;
+        if !manifest.property_keys.is_empty() {
+            return Err(CanonicalSegmentError::Corrupt(
+                "block-backed canonical generation must use the inline record layout".into(),
+            ));
+        }
+        if table.len() as u64 != manifest.segment_count {
+            return Err(CanonicalSegmentError::Corrupt(
+                "block-backed canonical table does not match its segment count".into(),
+            ));
+        }
+        let path = path.into();
+        let descriptor_tree =
+            PersistentCanonicalSegmentDescriptorTree::for_artifact(&path, manifest.generation);
+        let (descriptor_paths, descriptor_config) = descriptor_tree.into_parts();
+        let descriptor_root = GraphDescriptorTreeRootReader::open_bound(
+            descriptor_paths,
+            manifest.descriptor_generation_artifacts(),
+            descriptor_config,
+        )?;
+        if descriptor_root.root().descriptor_count != manifest.segment_count {
+            return Err(CanonicalSegmentError::Corrupt(
+                "canonical descriptor root count does not match its manifest".into(),
+            ));
+        }
+        let descriptor_reader = GraphDescriptorTreeDemandReader::open(
+            descriptor_root.clone(),
+            descriptor_config,
+            cache,
+            store_id,
+        )?;
+        let generation = manifest.generation;
+        Ok(Self {
+            path,
+            manifest: Arc::new(manifest),
+            range_reader: FileSegmentRangeReader::new(),
+            blocks: Some(Arc::new(BlockSegmentSource::new(
+                object_store,
+                generation.0,
+                table,
+            ))),
+            record_layout: CanonicalRecordLayout::InlineKeys,
+            descriptor_reader,
+            property_spills: None,
             max_segment_bytes,
             poisoned: Arc::new(AtomicBool::new(false)),
             point_read_identity: NEXT_POINT_READ_IDENTITY.fetch_add(1, Ordering::Relaxed),
@@ -1777,8 +1858,20 @@ impl CanonicalSegmentReader {
         if let Some(property_spills) = &self.property_spills {
             property_spills.deep_scrub()?;
         }
-        let canonical_bytes_hashed = self.verify_whole_artifact()?;
-        let mut artifact = File::open(&self.path)?;
+        let mut block_hasher = self.blocks.as_ref().map(|_| {
+            let mut hasher = IntegrityHasher::new();
+            hasher.update(ARTIFACT_HEADER);
+            hasher.update(&self.manifest.generation.0.to_le_bytes());
+            hasher
+        });
+        let mut block_bytes_hashed = (ARTIFACT_HEADER.len() + 8) as u64;
+        let mut file_bytes_hashed = None;
+        let mut artifact = if self.blocks.is_some() {
+            None
+        } else {
+            file_bytes_hashed = Some(self.verify_whole_artifact()?);
+            Some(File::open(&self.path)?)
+        };
         let mut expected_offset = (ARTIFACT_HEADER.len() + 8) as u64;
         let mut expected_segment_id = 1u64;
         let mut previous_kind = None;
@@ -1818,11 +1911,27 @@ impl CanonicalSegmentReader {
                             descriptor.segment_id
                         )));
                     }
-                    let encoded = read_canonical_segment_uncached(
-                        &mut artifact,
-                        &descriptor,
-                        self.max_segment_bytes,
-                    )?;
+                    let encoded = if let Some(blocks) = &self.blocks {
+                        let read = blocks.read_segment(self.manifest.artifact_id, &descriptor)?;
+                        block_bytes_hashed = block_bytes_hashed
+                            .checked_add(read.payload.len() as u64)
+                            .ok_or_else(|| {
+                                CanonicalSegmentError::Corrupt(
+                                    "canonical scrub byte count overflow".to_string(),
+                                )
+                            })?;
+                        block_hasher
+                            .as_mut()
+                            .expect("block scrub owns its hasher")
+                            .update(&read.payload);
+                        read.payload.to_vec()
+                    } else {
+                        read_canonical_segment_uncached(
+                            artifact.as_mut().expect("file scrub opened its artifact"),
+                            &descriptor,
+                            self.max_segment_bytes,
+                        )?
+                    };
                     let mut decoded = 0u64;
                     decode_segment_records(
                         &encoded,
@@ -1832,7 +1941,7 @@ impl CanonicalSegmentReader {
                             validate_canonical_record_payload(
                                 descriptor.kind,
                                 payload,
-                                self.property_keys(),
+                                self.record_property_keys(),
                                 self.property_spill_manifest()
                                     .map(|manifest| manifest.value_count),
                             )?;
@@ -1905,6 +2014,20 @@ impl CanonicalSegmentReader {
                 self.manifest.relationship_count
             )));
         }
+        let canonical_bytes_hashed = if let Some(hasher) = block_hasher {
+            let digest = hasher.finish();
+            if digest.crc32c.as_u64() != self.manifest.artifact_digest.0
+                || digest.sha256 != self.manifest.artifact_sha256
+                || block_bytes_hashed != self.manifest.artifact_len
+            {
+                return Err(CanonicalSegmentError::Corrupt(
+                    "block-backed canonical artifact checksum mismatch during scrub".to_string(),
+                ));
+            }
+            block_bytes_hashed
+        } else {
+            file_bytes_hashed.expect("file scrub hashed its artifact")
+        };
         Ok(CanonicalSegmentScrubReport {
             descriptor_pages_checked: scrub.checked_pages,
             descriptors_checked: scrub.checked_descriptors,
@@ -1950,6 +2073,20 @@ impl CanonicalSegmentReader {
         &self.manifest.property_keys
     }
 
+    fn record_property_keys(&self) -> Option<&[String]> {
+        match self.record_layout {
+            CanonicalRecordLayout::PropertyKeyIds => Some(&self.manifest.property_keys),
+            CanonicalRecordLayout::InlineKeys => None,
+        }
+    }
+
+    fn record_property_spills(&self) -> Option<&PropertySpillReader> {
+        match self.record_layout {
+            CanonicalRecordLayout::PropertyKeyIds => self.property_spills.as_ref(),
+            CanonicalRecordLayout::InlineKeys => None,
+        }
+    }
+
     pub fn get_node(&self, id: NodeId) -> Result<Option<NodeRecord>, CanonicalSegmentError> {
         self.get_node_with_report(id).map(|(node, _)| node)
     }
@@ -1976,8 +2113,8 @@ impl CanonicalSegmentReader {
                     decode_node_with_property_spills(
                         frame.id,
                         &read.payload[frame.payload_start..frame.payload_end],
-                        self.property_spills.as_ref(),
-                        Some(self.property_keys()),
+                        self.record_property_spills(),
+                        self.record_property_keys(),
                     )
                 })
                 .transpose()?;
@@ -2000,8 +2137,8 @@ impl CanonicalSegmentReader {
                 decode_projected_node_with_property_spills(
                     id.0,
                     payload,
-                    self.property_spills.as_ref(),
-                    Some(self.property_keys()),
+                    self.record_property_spills(),
+                    self.record_property_keys(),
                     required_properties,
                     values_validated,
                 )
@@ -2042,8 +2179,8 @@ impl CanonicalSegmentReader {
                 let input = CanonicalNodeInput {
                     id,
                     payload,
-                    property_keys: self.property_keys(),
-                    property_spills: self.property_spills.as_ref(),
+                    property_keys: self.record_property_keys(),
+                    property_spills: self.record_property_spills(),
                     values_validated,
                 };
                 if let Some(labels) = label_ids {
@@ -2057,8 +2194,8 @@ impl CanonicalSegmentReader {
                 }
                 node_payload_allocation_bytes(
                     payload,
-                    self.property_keys(),
-                    self.property_spills.as_ref(),
+                    self.record_property_keys(),
+                    self.record_property_spills(),
                     required_properties,
                     values_validated,
                 )
@@ -2075,8 +2212,8 @@ impl CanonicalSegmentReader {
         self.point_allocation_bytes(CanonicalSegmentKind::Relationships, id.0, |payload, _| {
             relationship_payload_layout(
                 payload,
-                Some(self.property_keys()),
-                self.property_spills.as_ref(),
+                self.record_property_keys(),
+                self.record_property_spills(),
             )
             .map(|layout| Some(layout.allocation_bytes))
         })
@@ -2094,8 +2231,8 @@ impl CanonicalSegmentReader {
                 consume(CanonicalNodeInput {
                     id,
                     payload,
-                    property_keys: self.property_keys(),
-                    property_spills: self.property_spills.as_ref(),
+                    property_keys: self.record_property_keys(),
+                    property_spills: self.record_property_spills(),
                     values_validated,
                 })
             },
@@ -2116,8 +2253,8 @@ impl CanonicalSegmentReader {
         self.point_allocation_bytes(CanonicalSegmentKind::Relationships, id.0, |payload, _| {
             let layout = selected_relationship_payload_layout(
                 payload,
-                Some(self.property_keys()),
-                self.property_spills.as_ref(),
+                self.record_property_keys(),
+                self.record_property_spills(),
                 required_properties,
             )?;
             consumer(layout, payload)?;
@@ -2202,8 +2339,8 @@ impl CanonicalSegmentReader {
         self.with_point_record(CanonicalSegmentKind::Relationships, id.0, |payload, _| {
             let layout = relationship_payload_layout(
                 payload,
-                Some(self.property_keys()),
-                self.property_spills.as_ref(),
+                self.record_property_keys(),
+                self.record_property_spills(),
             )?;
             Ok((layout.source, layout.target, layout.rel_type))
         })
@@ -2236,8 +2373,8 @@ impl CanonicalSegmentReader {
                     decode_relationship_with_property_spills(
                         frame.id,
                         &read.payload[frame.payload_start..frame.payload_end],
-                        self.property_spills.as_ref(),
-                        Some(self.property_keys()),
+                        self.record_property_spills(),
+                        self.record_property_keys(),
                     )
                 })
                 .transpose()?;
@@ -2285,8 +2422,8 @@ impl CanonicalSegmentReader {
                     let control = consumer(decode_node_with_property_spills(
                         id,
                         payload,
-                        self.property_spills.as_ref(),
-                        Some(self.property_keys()),
+                        self.record_property_spills(),
+                        self.record_property_keys(),
                     )?)?;
                     report.records_decoded = report.records_decoded.saturating_add(1);
                     Ok(control)
@@ -2367,8 +2504,8 @@ impl CanonicalSegmentReader {
                     let control = consumer(CanonicalNodeInput {
                         id: NodeId(id),
                         payload,
-                        property_spills: self.property_spills.as_ref(),
-                        property_keys: self.property_keys(),
+                        property_spills: self.record_property_spills(),
+                        property_keys: self.record_property_keys(),
                         // Scans validate each record they decode.
                         values_validated: false,
                     })?;
@@ -2406,8 +2543,8 @@ impl CanonicalSegmentReader {
             consumer(decode_relationship_with_property_spills(
                 id.0,
                 payload,
-                self.property_spills.as_ref(),
-                Some(self.property_keys()),
+                self.record_property_spills(),
+                self.record_property_keys(),
             )?)
         })
     }
@@ -2425,12 +2562,12 @@ impl CanonicalSegmentReader {
                 id,
                 layout: relationship_payload_layout(
                     payload,
-                    Some(self.property_keys()),
-                    self.property_spills.as_ref(),
+                    self.record_property_keys(),
+                    self.record_property_spills(),
                 )?,
                 payload,
-                property_keys: self.property_keys(),
-                property_spills: self.property_spills.as_ref(),
+                property_keys: self.record_property_keys(),
+                property_spills: self.record_property_spills(),
             })
         })
     }
@@ -2447,8 +2584,8 @@ impl CanonicalSegmentReader {
                 id,
                 relationship_payload_layout(
                     payload,
-                    Some(self.property_keys()),
-                    self.property_spills.as_ref(),
+                    self.record_property_keys(),
+                    self.record_property_spills(),
                 )?,
             )
         })
@@ -2463,8 +2600,8 @@ impl CanonicalSegmentReader {
         let result = decode_relationship_with_property_spills(
             id.0,
             payload,
-            self.property_spills.as_ref(),
-            Some(self.property_keys()),
+            self.record_property_spills(),
+            self.record_property_keys(),
         );
         self.poison_on_physical_failure(&result);
         result
@@ -2486,8 +2623,8 @@ impl CanonicalSegmentReader {
             let rel_type = RelTypeId(cursor.read_u32()?);
             let properties = decode_projected_record_properties(
                 &mut cursor,
-                self.property_spills.as_ref(),
-                Some(self.property_keys()),
+                self.record_property_spills(),
+                self.record_property_keys(),
                 required_properties,
                 false,
             )?;
@@ -2571,8 +2708,8 @@ impl CanonicalSegmentReader {
                     let relationship = decode_relationship_with_property_spills(
                         id,
                         payload,
-                        self.property_spills.as_ref(),
-                        Some(self.property_keys()),
+                        self.record_property_spills(),
+                        self.record_property_keys(),
                     )?;
                     report.records_decoded = report.records_decoded.saturating_add(1);
                     let endpoint_matches = match direction {
@@ -2623,8 +2760,8 @@ impl CanonicalSegmentReader {
                     let node = decode_node_with_property_spills(
                         id,
                         payload,
-                        self.property_spills.as_ref(),
-                        Some(self.property_keys()),
+                        self.record_property_spills(),
+                        self.record_property_keys(),
                     )?;
                     report.records_decoded = report.records_decoded.saturating_add(1);
                     if node.labels.contains(&label_id)
@@ -2865,6 +3002,25 @@ impl CanonicalSegmentReader {
         Ok(())
     }
 
+    /// Reads one segment for a checkpoint-owned scan. Block-backed sources
+    /// synthesize the canonical segment directly; file sources use the
+    /// admitted checkpoint range reader.
+    pub(crate) fn checkpoint_segment_bytes(
+        &self,
+        descriptor: &CanonicalSegmentDescriptor,
+    ) -> Result<crate::cache::SegmentBytes, CanonicalSegmentError> {
+        self.validate_selected_descriptor(descriptor)?;
+        if let Some(blocks) = &self.blocks {
+            return blocks
+                .read_segment(self.manifest.artifact_id, descriptor)
+                .map(|read| read.payload)
+                .map_err(Into::into);
+        }
+        Err(CanonicalSegmentError::Corrupt(
+            "checkpoint segment read requires a block-backed source".into(),
+        ))
+    }
+
     fn empty_read_report(&self) -> CanonicalReadReport {
         CanonicalReadReport {
             generation: self.manifest.generation.0,
@@ -2885,6 +3041,11 @@ impl CanonicalSegmentReader {
         descriptor: &CanonicalSegmentDescriptor,
     ) -> Result<SegmentRangeRead, CanonicalSegmentError> {
         self.validate_selected_descriptor(descriptor)?;
+        if let Some(blocks) = &self.blocks {
+            return blocks
+                .read_segment(self.manifest.artifact_id, descriptor)
+                .map_err(Into::into);
+        }
         self.range_reader
             .read_range_with_report(
                 &SegmentReadRange::new(
@@ -3239,7 +3400,7 @@ fn read_canonical_segment_uncached(
 fn validate_canonical_record_payload(
     kind: CanonicalSegmentKind,
     payload: &[u8],
-    property_keys: &[String],
+    property_keys: Option<&[String]>,
     property_spill_count: Option<u64>,
 ) -> Result<(), CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
@@ -3267,17 +3428,34 @@ fn validate_canonical_record_payload(
 
 fn validate_record_property_payload(
     cursor: &mut SliceCursor<'_>,
-    property_keys: &[String],
+    property_keys: Option<&[String]>,
     property_spill_count: Option<u64>,
 ) -> Result<(), CanonicalSegmentError> {
     let property_count = cursor.read_u32()?;
     let mut seen = BTreeSet::new();
     for _ in 0..property_count {
-        let key_id = cursor.read_u32()?;
-        if property_keys.get(key_id as usize).is_none() || !seen.insert(key_id) {
-            return Err(CanonicalSegmentError::Corrupt(format!(
-                "canonical record has an unknown or duplicate property key id {key_id}"
-            )));
+        match property_keys {
+            Some(keys) => {
+                let key_id = cursor.read_u32()?;
+                if keys.get(key_id as usize).is_none() || !seen.insert(key_id.to_string()) {
+                    return Err(CanonicalSegmentError::Corrupt(format!(
+                        "canonical record has an unknown or duplicate property key id {key_id}"
+                    )));
+                }
+            }
+            None => {
+                let length = cursor.read_u32()? as usize;
+                let key = std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
+                    CanonicalSegmentError::Corrupt(
+                        "invalid UTF-8 property key in canonical record".to_string(),
+                    )
+                })?;
+                if !seen.insert(key.to_string()) {
+                    return Err(CanonicalSegmentError::Corrupt(
+                        "canonical record has a duplicate property key".to_string(),
+                    ));
+                }
+            }
         }
         validate_encoded_value(cursor, 1, property_spill_count)?;
     }
@@ -3676,7 +3854,7 @@ fn decode_node_with_property_spills(
 pub struct CanonicalNodeInput<'a> {
     id: NodeId,
     payload: &'a [u8],
-    property_keys: &'a [String],
+    property_keys: Option<&'a [String]>,
     property_spills: Option<&'a PropertySpillReader>,
     // Every record of the payload's segment passed validation when its point
     // directory was built, so unselected values may be skipped by length.
@@ -3759,7 +3937,7 @@ impl CanonicalNodeInput<'_> {
                 self.id.0,
                 self.payload,
                 self.property_spills,
-                Some(self.property_keys),
+                self.property_keys,
                 required,
                 self.values_validated,
             )?,
@@ -3768,7 +3946,7 @@ impl CanonicalNodeInput<'_> {
                     self.id.0,
                     self.payload,
                     self.property_spills,
-                    Some(self.property_keys),
+                    self.property_keys,
                 )?;
                 ProjectedNodeRecord {
                     id: node.id,
@@ -3802,8 +3980,8 @@ impl<'k> SelectedNodeValues<'k> {
     /// selected. Only for payloads whose segment validated every record, as
     /// unselected values are skipped by their encoded length.
     fn locate(
-        payload: &[u8],
-        property_keys: &'k [String],
+        payload: &'k [u8],
+        property_keys: Option<&'k [String]>,
         property_spills: Option<&PropertySpillReader>,
         required: &BTreeSet<String>,
     ) -> Result<Option<Self>, CanonicalSegmentError> {
@@ -3816,14 +3994,24 @@ impl<'k> SelectedNodeValues<'k> {
         let mut selected = 0usize;
         let mut bytes = 0usize;
         for _ in 0..cursor.read_u32()? {
-            let key = property_keys
-                .get(cursor.read_u32()? as usize)
-                .ok_or_else(|| {
-                    CanonicalSegmentError::Corrupt(
-                        "unknown property key in allocation preflight".into(),
-                    )
-                })?
-                .as_str();
+            let key = match property_keys {
+                Some(keys) => keys
+                    .get(cursor.read_u32()? as usize)
+                    .ok_or_else(|| {
+                        CanonicalSegmentError::Corrupt(
+                            "unknown property key in allocation preflight".into(),
+                        )
+                    })?
+                    .as_str(),
+                None => {
+                    let length = cursor.read_u32()? as usize;
+                    std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
+                        CanonicalSegmentError::Corrupt(
+                            "invalid UTF-8 property key in allocation preflight".into(),
+                        )
+                    })?
+                }
+            };
             if required.contains(key) {
                 let Some(slot) = values.get_mut(selected) else {
                     return Ok(None);
@@ -3892,7 +4080,7 @@ impl<'k> SelectedNodeValues<'k> {
 
 fn node_payload_allocation_bytes(
     payload: &[u8],
-    property_keys: &[String],
+    property_keys: Option<&[String]>,
     property_spills: Option<&PropertySpillReader>,
     required_properties: Option<&BTreeSet<String>>,
     values_validated: bool,
@@ -3906,7 +4094,7 @@ fn node_payload_allocation_bytes(
         std::mem::size_of::<ProjectedNodeRecord>().saturating_add(labels.saturating_mul(128));
     record_properties_allocation_bytes(
         &mut cursor,
-        Some(property_keys),
+        property_keys,
         property_spills,
         required_properties,
         values_validated,
@@ -3918,7 +4106,7 @@ pub(crate) struct CanonicalRelationshipInput<'a> {
     pub(crate) id: RelId,
     pub(crate) layout: CanonicalRelationshipLayout,
     payload: &'a [u8],
-    property_keys: &'a [String],
+    property_keys: Option<&'a [String]>,
     property_spills: Option<&'a PropertySpillReader>,
 }
 
@@ -3929,7 +4117,7 @@ impl CanonicalRelationshipInput<'_> {
             self.id.0,
             self.payload,
             self.property_spills,
-            Some(self.property_keys),
+            self.property_keys,
         )
     }
 }

@@ -889,3 +889,63 @@ fn reclamation_retains_the_complete_generation_closure() {
         cleanup(&root);
     }
 }
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
+}
+
+#[test]
+#[ignore = "manual mutation campaign; run through its Bazel target"]
+fn checkpoint_block_generation_mutation_campaign() {
+    let root = test_root("mutation-campaign");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    let mut objects: Vec<ObjectReference> = vec![published.manifest(), references.table()];
+    objects.extend(references.descriptors().iter().map(|d| d.reference()));
+    objects.extend(references.descriptor_pages().iter().copied());
+    objects.extend(references.blocks().iter().copied());
+    let mut state = 0x5eed_1234_abcd_9876u64;
+    for iteration in 0..2_000u64 {
+        let index = (xorshift(&mut state) as usize) % objects.len();
+        let reference = objects[index];
+        let path = store.object_path(reference);
+        let original = std::fs::read(&path).unwrap();
+        let mut mutated = original.clone();
+        let mutations = 1 + (xorshift(&mut state) as usize % 4);
+        for _ in 0..mutations {
+            let offset = (xorshift(&mut state) as usize) % mutated.len();
+            let mask = (xorshift(&mut state) as u8) | 1;
+            mutated[offset] ^= mask;
+        }
+        std::fs::write(&path, &mutated).unwrap();
+        assert!(
+            verify_checkpoint_block_generation(&store, published.manifest()).is_err(),
+            "iteration {iteration} mutation of {reference:?} was accepted"
+        );
+        std::fs::write(&path, &original).unwrap();
+        verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+    }
+    // Decoder truncation and extension never panic and always refuse.
+    let block = std::fs::read(store.object_path(references.blocks()[0])).unwrap();
+    let table = std::fs::read(store.object_path(references.table())).unwrap();
+    let manifest = std::fs::read(store.object_path(published.manifest())).unwrap();
+    assert!(checkpoint_block::decode(&block[..block.len() - 1]).is_err());
+    let mut extended = block;
+    extended.push(0);
+    assert!(checkpoint_block::decode(&extended).is_err());
+    assert!(checkpoint_block_table::decode(&table[..table.len() - 1]).is_err());
+    let mut extended = table;
+    extended.push(0);
+    assert!(checkpoint_block_table::decode(&extended).is_err());
+    assert!(checkpoint_block_manifest::decode(&manifest[..manifest.len() - 1]).is_err());
+    let mut extended = manifest;
+    extended.push(0);
+    assert!(checkpoint_block_manifest::decode(&extended).is_err());
+    cleanup(&root);
+}

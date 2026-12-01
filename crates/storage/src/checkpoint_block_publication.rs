@@ -50,6 +50,50 @@ use crate::immutable_object::{
 };
 use std::fmt::{self, Display, Formatter};
 
+/// Test faults at each block-generation publication boundary. Each fires once.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointBlockPublicationFailpoint {
+    AfterBlock,
+    AfterTable,
+    AfterDescriptorPage,
+    AfterManifest,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CHECKPOINT_BLOCK_PUBLICATION_FAILPOINT:
+        std::cell::Cell<Option<CheckpointBlockPublicationFailpoint>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_checkpoint_block_publication_failpoint(
+    failpoint: Option<CheckpointBlockPublicationFailpoint>,
+) {
+    CHECKPOINT_BLOCK_PUBLICATION_FAILPOINT.with(|slot| slot.set(failpoint));
+}
+
+fn block_publication_failpoint(
+    point: CheckpointBlockPublicationFailpoint,
+) -> Result<(), CheckpointBlockPublicationError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if CHECKPOINT_BLOCK_PUBLICATION_FAILPOINT.with(|slot| {
+        let fire = slot.get() == Some(point);
+        if fire {
+            slot.set(None);
+        }
+        fire
+    }) {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "injected checkpoint block publication failure",
+        ));
+    }
+    let _ = point;
+    Ok(())
+}
+
 /// Shared, bounded entry list for one generation table. Node and relationship
 /// plans append to the same list so the combined limit is enforced before any
 /// block beyond it is published.
@@ -230,6 +274,10 @@ impl CheckpointBlockGenerationReferences {
     pub fn block_count(&self) -> u64 {
         self.block_count
     }
+
+    pub fn table_data(&self) -> &CheckpointBlockTable {
+        &self.table_data
+    }
 }
 
 /// A fully enumerated and verified generation closure. Descriptor pages are
@@ -395,6 +443,36 @@ where
     result
 }
 
+/// Publishes one already-encoded block and retains its compact table entry.
+/// The encoded block header must exactly match `entry`; a mismatch is refused
+/// before publication so a caller cannot publish an unreachable object.
+pub fn publish_checkpoint_block_encoded(
+    store: &mut ImmutableObjectStore,
+    encoded: &[u8],
+    entry: CheckpointBlockEntry,
+    entries: &mut CheckpointBlockEntries,
+) -> Result<PublishOutcome, CheckpointBlockPublicationError> {
+    entries.ensure_capacity()?;
+    let block = checkpoint_block::decode(encoded)?;
+    let header = block.header();
+    if header.kind != entry.kind
+        || header.bucket_start != entry.bucket_start
+        || header.bucket_end != entry.bucket_end
+        || header.part != entry.part
+        || header.record_count != entry.record_count
+        || header.spill_namespace != entry.spill_namespace
+        || block.object_reference() != entry.block
+    {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "encoded checkpoint block header does not match its table entry",
+        ));
+    }
+    let outcome = store.publish(entry.block, encoded)?;
+    block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterBlock)?;
+    entries.push(entry);
+    Ok(outcome)
+}
+
 fn publish_checkpoint_block_plan_inner<'a, I>(
     store: &mut ImmutableObjectStore,
     planner: CheckpointBlockPlanner<I>,
@@ -453,6 +531,7 @@ pub fn publish_checkpoint_block_generation(
         return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
     }
     let published_table = publish_checkpoint_block_table(store, entries)?;
+    block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterTable)?;
     let table_reference = published_table.reference();
     let table = published_table.table();
     let kinds: std::collections::BTreeSet<_> =
@@ -461,6 +540,7 @@ pub fn publish_checkpoint_block_generation(
     for kind in kinds {
         let built = checkpoint_block_descriptor::build(kind, table)?;
         let published = checkpoint_block_descriptor::publish(store, built)?;
+        block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterDescriptorPage)?;
         descriptors.push(CheckpointBlockDescriptorReference::new(
             kind,
             published.root(),
@@ -480,6 +560,7 @@ pub fn publish_checkpoint_block_generation(
         &encoded,
     );
     store.publish(manifest_reference, &encoded)?;
+    block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterManifest)?;
     Ok(PublishedCheckpointBlockGeneration {
         generation,
         table: table_reference,

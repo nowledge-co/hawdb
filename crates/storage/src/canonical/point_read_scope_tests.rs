@@ -312,7 +312,7 @@ fn projected_reads_match_full_reads_for_every_property_selection() {
                     let measure = |validated| {
                         node_payload_allocation_bytes(
                             payload,
-                            reader.property_keys(),
+                            Some(reader.property_keys()),
                             None,
                             Some(properties),
                             validated,
@@ -642,9 +642,14 @@ fn single_walk_projection_equals_the_two_walk_reference() {
             let node = expected.iter().find(|node| node.id.0 == id).unwrap();
             let keys = reader.property_keys();
             for (case, properties) in &selections {
-                let reference_bytes =
-                    node_payload_allocation_bytes(payload, keys, None, Some(properties), true)
-                        .unwrap();
+                let reference_bytes = node_payload_allocation_bytes(
+                    payload,
+                    Some(keys),
+                    None,
+                    Some(properties),
+                    true,
+                )
+                .unwrap();
                 let reference = decode_projected_node_with_property_spills(
                     id,
                     payload,
@@ -655,7 +660,7 @@ fn single_walk_projection_equals_the_two_walk_reference() {
                 )
                 .unwrap();
                 assert_eq!(reference, project(node, properties));
-                match SelectedNodeValues::locate(payload, keys, None, properties).unwrap() {
+                match SelectedNodeValues::locate(payload, Some(keys), None, properties).unwrap() {
                     Some(selection) => {
                         located += 1;
                         assert_eq!(selection.allocation_bytes, reference_bytes);
@@ -674,7 +679,7 @@ fn single_walk_projection_equals_the_two_walk_reference() {
                 let input = CanonicalNodeInput {
                     id: NodeId(id),
                     payload,
-                    property_keys: keys,
+                    property_keys: Some(keys),
                     property_spills: None,
                     values_validated: true,
                 };
