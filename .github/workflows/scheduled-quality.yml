@@ -95,6 +95,26 @@ jobs:
           --target x86_64-unknown-linux-gnu
           kernel::tests
 
+  search-segment-growth-long:
+    if: ${{ github.event_name == 'schedule' || (!inputs.run_async_io_spike && !inputs.run_writer_gate) }}
+    name: Search Segment Growth Long Horizon
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      # #2116: an hour of Mem's cadence, 1,500 sustained deltas, Mem's
+      # 260 + 41 segment backlog and a modelled day; too long for the
+      # per-profile search unit lanes, which run shortened versions.
+      - name: Run long-horizon segment growth cases
+        run: >-
+          bash scripts/cargo-test-required.sh -p hawdb-search --lib
+          segment_growth::long -- --ignored --nocapture
+
   mixed-runtime-soak:
     if: ${{ github.event_name == 'schedule' || (!inputs.run_async_io_spike && !inputs.run_writer_gate) }}
     name: Larger Than Memory Mixed Runtime Soak

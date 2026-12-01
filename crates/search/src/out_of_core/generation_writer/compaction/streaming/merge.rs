@@ -55,6 +55,8 @@ impl selected_body::Consumer for Capture<'_> {
     }
 
     fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+        #[cfg(test)]
+        super::stop_after::copied();
         checkpoint(self.task)?;
         let bytes = streamed::record_len(receipt.header.header(), receipt.body_bytes)?
             .checked_add(16)

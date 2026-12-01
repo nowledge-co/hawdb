@@ -45,6 +45,8 @@ impl selected_body::Consumer for Consumer<'_> {
         Ok(())
     }
     fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+        #[cfg(test)]
+        stop_after::copied();
         self.writer.push_reader(
             receipt.header.header,
             RangeReader {
@@ -165,3 +167,35 @@ pub(super) fn copy(
 }
 
 mod merge;
+
+/// Test hook: cancels an armed token once more than the armed number of
+/// documents have been copied, so the copy's next checkpoint stops the merge
+/// exactly as the task deadline would.
+#[cfg(test)]
+pub(in crate::out_of_core::generation_writer) mod stop_after {
+    use hawdb_core::RuntimeCancellationToken;
+    use std::cell::RefCell;
+    thread_local! {
+        static ARMED: RefCell<Option<(usize, RuntimeCancellationToken)>> = const { RefCell::new(None) };
+    }
+    pub(in crate::out_of_core::generation_writer) fn arm(
+        documents: usize,
+        token: RuntimeCancellationToken,
+    ) {
+        ARMED.with(|armed| *armed.borrow_mut() = Some((documents, token)));
+    }
+    pub(in crate::out_of_core::generation_writer) fn disarm() {
+        ARMED.with(|armed| *armed.borrow_mut() = None);
+    }
+    pub(super) fn copied() {
+        ARMED.with(|armed| {
+            if let Some((remaining, token)) = armed.borrow_mut().as_mut() {
+                if *remaining == 0 {
+                    token.cancel();
+                } else {
+                    *remaining -= 1;
+                }
+            }
+        });
+    }
+}
