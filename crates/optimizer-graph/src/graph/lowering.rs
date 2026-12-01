@@ -408,12 +408,27 @@ fn ordered_alternative(
             unordered_cost = top_n_cost;
         }
     }
+    decisions.push(format!(
+        "ordered access alternative: satisfies_ordering={} ordered_cost={} unordered_cost={} row_goal={ordered_goal:?}",
+        satisfies_ordering(&candidate, items, catalog), ordered_cost.cost, unordered_cost.cost
+    ));
     if satisfies_ordering(&candidate, items, catalog)
         && ranking_cost(&candidate, ordered_cost.cost, context)
             <= ranking_cost(&unordered, unordered_cost.cost, context)
     {
+        let kind = if matches!(
+            &candidate,
+            PhysicalPlan::NodeProjectionScanExec {
+                access: NodeProjectionAccess::CompositeOrdered { .. },
+                ..
+            }
+        ) {
+            "composite ordered seek"
+        } else {
+            "scalar ordered range"
+        };
         decisions.push(format!(
-            "choose composite ordered seek: ordered_cost={} unordered_cost={} row_goal={ordered_goal:?}",
+            "choose {kind}: ordered_cost={} unordered_cost={} row_goal={ordered_goal:?}",
             ordered_cost.cost, unordered_cost.cost
         ));
         candidate
