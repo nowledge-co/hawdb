@@ -15,6 +15,94 @@
 use super::*;
 use hawdb_core::HawDBError;
 
+#[test]
+fn ordered_range_pages_preserve_residuals_snapshot_and_result_ceiling() {
+    const ROWS: usize = 4097;
+    let mut db = Database::new_with_config(DatabaseConfig {
+        max_read_result_rows: Some(1000),
+        ..Default::default()
+    });
+    for start in (0..ROWS).step_by(256).rev() {
+        let rows = (start..(start + 256).min(ROWS))
+            .rev()
+            .map(|id| {
+                Value::Map(BTreeMap::from([
+                    ("id".into(), Value::String(format!("m-{id:06}"))),
+                    (
+                        "created".into(),
+                        Value::Int(if id % 5 == 0 { 0 } else { 100 }),
+                    ),
+                ]))
+            })
+            .collect();
+        db.query_with_params(
+            "UNWIND $rows AS r CREATE (:Memory {id:r.id,created_at:r.created})",
+            &BTreeMap::from([("rows".into(), Value::List(rows))]),
+        )
+        .unwrap();
+    }
+    db.query("CREATE RANGE INDEX ON :Memory(id)").unwrap();
+    let mut read = db.begin_read_transaction().unwrap();
+    // A writer after snapshot admission cannot leak into later cursor pages.
+    db.query("CREATE (:Memory {id:'m-999999',created_at:100})")
+        .unwrap();
+    let error = read.query("MATCH (m:Memory) RETURN m.id").unwrap_err();
+    assert!(
+        matches!(error, HawDBError::ReadBudgetExceeded(error) if error.resource == hawdb_core::ReadBudgetResource::Rows)
+    );
+    for order in ["m.id", "id"] {
+        let query = format!("MATCH (m:Memory) WHERE m.id > $after AND m.created_at >= $cutoff RETURN m.id AS id, m.created_at AS created_at ORDER BY {order} LIMIT 128");
+        let mut parameters = BTreeMap::from([
+            ("after".into(), Value::String(String::new())),
+            ("cutoff".into(), Value::Int(100)),
+        ]);
+        let explanation = read.explain_query_with_params(&query, &parameters).unwrap();
+        let plan = explanation.physical_plan.explain(0);
+        assert!(plan.contains("IndexNodeRangeSeek"), "{plan}");
+        assert!(
+            !plan.contains("SortExec") && !plan.contains("TopNExec"),
+            "{plan}"
+        );
+        assert!(explanation
+            .trace
+            .decisions
+            .iter()
+            .any(|decision| decision.contains("unproven residual distribution")));
+        let mut ids = Vec::new();
+        // A full index restart per page exceeds this whole-traversal limit.
+        let context = hawdb_core::RuntimeTaskContext::default().with_work_limit(ROWS * 12);
+        loop {
+            let page = read
+                .query_with_params_context(&query, &parameters, &context)
+                .unwrap();
+            assert!(page.rows.len() <= 128);
+            if page.rows.is_empty() {
+                break;
+            }
+            for row in &page.rows {
+                assert_eq!(row["created_at"], Value::Int(100));
+                ids.push(row["id"].clone());
+            }
+            parameters.insert("after".into(), ids.last().unwrap().clone());
+            assert!(ids.len() <= ROWS);
+        }
+        let expected: Vec<_> = (0..ROWS)
+            .filter(|id| id % 5 != 0)
+            .map(|id| Value::String(format!("m-{id:06}")))
+            .collect();
+        assert_eq!(ids, expected, "{order}");
+        assert!(context.work_units() > ROWS);
+        let stopped = hawdb_core::RuntimeTaskContext::default().with_work_limit(1);
+        parameters.insert("after".into(), Value::String(String::new()));
+        let error = read
+            .query_with_params_context(&query, &parameters, &stopped)
+            .unwrap_err();
+        assert!(
+            matches!(error, HawDBError::ResourceBudgetExceeded(error) if error.resource == hawdb_core::ResourceBudgetKind::WorkUnits)
+        );
+    }
+}
+
 fn populate(db: &mut Database, rotation: usize) {
     let ranks = ["30", "10", "20", "15.5", "10", "null", "30.0"];
     for id in 0..64 {
@@ -62,10 +150,19 @@ fn assert_elision(db: &mut Database, require_index: bool) {
             expected_plan.contains("SortExec") || expected_plan.contains("TopNExec"),
             "{expected_plan}"
         );
+        let expected = db.query_with_params(&oracle, &params).unwrap().rows;
         assert_eq!(
             db.query_with_params(&query, &params).unwrap().rows,
-            db.query_with_params(&oracle, &params).unwrap().rows,
+            expected,
             "{query}"
+        );
+        let context = hawdb_core::RuntimeTaskContext::default().with_work_limit(100_000);
+        assert_eq!(
+            db.query_with_params_context(&query, &params, &context)
+                .unwrap()
+                .rows,
+            expected,
+            "bounded work: {query}"
         );
     }
     for order in ["n.rank DESC", "n.id ASC", "n.rank ASC, n.id DESC"] {

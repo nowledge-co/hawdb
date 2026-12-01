@@ -190,7 +190,7 @@ fn ordering_enforcer_checks_typed_keys_directions_and_projection_overwrites() {
 }
 
 #[test]
-fn ordering_enforcer_fused_projection_does_not_advertise_native_bindings() {
+fn ordering_enforcer_fused_projection_maps_exact_property_without_native_bindings() {
     let catalog = catalog(true);
     let plan = PhysicalPlan::NodeProjectionScanExec {
         variable: "n".to_string(),
@@ -210,7 +210,37 @@ fn ordering_enforcer_fused_projection_does_not_advertise_native_bindings() {
             },
         }],
     };
-    assert!(!satisfies_ordering(&plan, &[key("n", "rank")], &catalog));
+    assert!(satisfies_ordering(&plan, &[key("n", "rank")], &catalog));
+    assert!(!satisfies_ordering(
+        &plan,
+        &[key("other", "rank")],
+        &catalog
+    ));
+    assert!(!satisfies_ordering(&plan, &[key("n", "missing")], &catalog));
+    let mut descending = key("n", "rank");
+    descending.direction = SortDirection::Desc;
+    assert!(!satisfies_ordering(&plan, &[descending], &catalog));
+    let mut unordered = catalog.clone();
+    unordered.ordered_range_indexes.clear();
+    assert!(!satisfies_ordering(&plan, &[key("n", "rank")], &unordered));
+    let mut computed = plan.clone();
+    if let PhysicalPlan::NodeProjectionScanExec { items, .. } = &mut computed {
+        items[0].expression = ProjectionExpression::Literal(Value::Int(1));
+    }
+    assert!(!satisfies_ordering(
+        &computed,
+        &[key("n", "rank")],
+        &catalog
+    ));
+    let mut ambiguous = plan.clone();
+    if let PhysicalPlan::NodeProjectionScanExec { items, .. } = &mut ambiguous {
+        items.push(items[0].clone());
+    }
+    assert!(!satisfies_ordering(
+        &ambiguous,
+        &[key("n", "rank")],
+        &catalog
+    ));
     assert!(satisfies_ordering(
         &plan,
         &[SortItem {

@@ -2502,38 +2502,13 @@ impl PersistentPropertyProjectionReader {
     }
 
     /// Streams complete range entries in `(Value::cmp, NodeId)` order.
-    pub(crate) fn scan_range_entries(
+    pub(crate) fn scan_range_entries_controlled(
         &self,
         label_id: LabelId,
         property: &str,
         lower: Option<&(Value, bool)>,
         upper: Option<&(Value, bool)>,
-        mut consumer: impl FnMut(
-            &Value,
-            NodeId,
-        )
-            -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
-    ) -> Result<
-        (PersistentPropertyProjectionReadReport, CanonicalScanControl),
-        PersistentPropertyProjectionError,
-    > {
-        self.scan_entries(
-            label_id,
-            property,
-            PersistentPropertyProjectionKind::Range,
-            |value| range_bounds_match(value, lower, upper),
-            |block| range_block_might_match(block, lower, upper),
-            &mut consumer,
-        )
-    }
-
-    fn scan_entries(
-        &self,
-        label_id: LabelId,
-        property: &str,
-        kind: PersistentPropertyProjectionKind,
-        mut value_matches: impl FnMut(&Value) -> bool,
-        mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
         consumer: &mut impl FnMut(
             &Value,
             NodeId,
@@ -2543,6 +2518,62 @@ impl PersistentPropertyProjectionReader {
         (PersistentPropertyProjectionReadReport, CanonicalScanControl),
         PersistentPropertyProjectionError,
     > {
+        self.scan_entries_controlled(
+            label_id,
+            property,
+            PersistentPropertyProjectionKind::Range,
+            |value| range_bounds_match(value, lower, upper),
+            |block| range_block_might_match(block, lower, upper),
+            (consumer, control),
+        )
+    }
+
+    fn scan_entries(
+        &self,
+        label_id: LabelId,
+        property: &str,
+        kind: PersistentPropertyProjectionKind,
+        value_matches: impl FnMut(&Value) -> bool,
+        block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        consumer: &mut impl FnMut(
+            &Value,
+            NodeId,
+        )
+            -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+    ) -> Result<
+        (PersistentPropertyProjectionReadReport, CanonicalScanControl),
+        PersistentPropertyProjectionError,
+    > {
+        self.scan_entries_controlled(
+            label_id,
+            property,
+            kind,
+            value_matches,
+            block_matches,
+            (consumer, &mut || Ok(())),
+        )
+    }
+
+    fn scan_entries_controlled(
+        &self,
+        label_id: LabelId,
+        property: &str,
+        kind: PersistentPropertyProjectionKind,
+        mut value_matches: impl FnMut(&Value) -> bool,
+        mut block_matches: impl FnMut(&PersistentPropertyProjectionBlockDescriptor) -> bool,
+        (consumer, control): (
+            &mut impl FnMut(
+                &Value,
+                NodeId,
+            )
+                -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+            &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
+        ),
+    ) -> Result<
+        (PersistentPropertyProjectionReadReport, CanonicalScanControl),
+        PersistentPropertyProjectionError,
+    > {
+        control()?;
         self.ensure_healthy()?;
         if !self.manifest.supports(label_id, property, kind) {
             return Err(PersistentPropertyProjectionError::Source(
@@ -2557,6 +2588,10 @@ impl PersistentPropertyProjectionReader {
             &prefix,
             GraphDescriptorTreeReadLimits::default(),
             |key, value| {
+                if let Err(error) = control() {
+                    scan_error = Some(error);
+                    return Ok(GraphDescriptorTreeScanControl::Stop);
+                }
                 let step =
                     PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
                         key, value,
@@ -2578,7 +2613,13 @@ impl PersistentPropertyProjectionReader {
                                 })?;
                             return Ok(CanonicalScanControl::Continue);
                         }
-                        self.scan_one_block(&block, &mut report, &mut value_matches, consumer)
+                        self.scan_one_block(
+                            &block,
+                            &mut report,
+                            &mut value_matches,
+                            consumer,
+                            control,
+                        )
                     });
                 match step {
                     Ok(control) => {
@@ -2693,7 +2734,9 @@ impl PersistentPropertyProjectionReader {
             NodeId,
         )
             -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
+        checkpoint: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
     ) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
+        checkpoint()?;
         let read = self.read_block(block)?;
         report.blocks_read = report.blocks_read.checked_add(1).ok_or_else(|| {
             PersistentPropertyProjectionError::Corrupt(
@@ -2725,10 +2768,11 @@ impl PersistentPropertyProjectionReader {
                 )
             })?;
         let mut control = CanonicalScanControl::Continue;
-        decode_projection_block(
+        decode_projection_block_controlled(
             &read.payload,
             self.manifest.generation,
             block,
+            checkpoint,
             |value, node_id| {
                 report.entries_decoded =
                     report.entries_decoded.checked_add(1).ok_or_else(|| {
@@ -3051,8 +3095,19 @@ fn decode_projection_block(
     bytes: &[u8],
     generation: ManifestGeneration,
     descriptor: &PersistentPropertyProjectionBlockDescriptor,
+    consumer: impl FnMut(Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<(), PersistentPropertyProjectionError> {
+    decode_projection_block_controlled(bytes, generation, descriptor, &mut || Ok(()), consumer)
+}
+
+fn decode_projection_block_controlled(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &PersistentPropertyProjectionBlockDescriptor,
+    control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
     mut consumer: impl FnMut(Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
 ) -> Result<(), PersistentPropertyProjectionError> {
+    control()?;
     let mut cursor = Cursor::new(bytes);
     if cursor.read_exact(8)? != BLOCK_HEADER {
         return Err(PersistentPropertyProjectionError::Corrupt(format!(
@@ -3086,6 +3141,7 @@ fn decode_projection_block(
     let mut first = None;
     let mut previous = None;
     for _ in 0..entry_count {
+        control()?;
         let value_len = cursor.read_u32()? as usize;
         let value = decode_standalone_value(cursor.read_exact(value_len)?)?;
         if composite_arity.is_some_and(|arity| !composite_key_has_arity(&value, arity)) {
