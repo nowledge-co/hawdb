@@ -999,5 +999,42 @@ fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
         store.verify_stored(*reference).unwrap();
     }
     assert!(store.verify_stored(orphan).is_err());
+
+    // A later pass with a real metadata budget expands the closure and makes
+    // progress on block-kind garbage without touching the live generation.
+    let orphan_block = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"unreachable block",
+    );
+    store.publish(orphan_block, b"unreachable block").unwrap();
+    let budget = crate::immutable_object::ObjectSweepBudget {
+        max_objects: 16,
+        max_bytes: 64 * 1024 * 1024,
+        max_verified_reachable_bytes: 0,
+        max_closure_metadata_bytes: u64::MAX,
+        skip_unverifiable: false,
+    };
+    let report = store
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &crate::branch_abandonment::QuarantinedObjects::default(),
+            budget,
+            &mut before_first_unlink,
+        )
+        .unwrap();
+    assert_eq!(report.reclaimed_objects, 1);
+    assert!(store.verify_stored(orphan_block).is_err());
+    for reference in inventory.objects.iter().filter(|reference| {
+        matches!(
+            reference.kind,
+            ObjectKind::CheckpointBlock
+                | ObjectKind::CheckpointBlockTable
+                | ObjectKind::CheckpointBlockManifest
+                | ObjectKind::CheckpointBlockDescriptor
+        )
+    }) {
+        store.verify_stored(*reference).unwrap();
+    }
     cleanup(&root);
 }
