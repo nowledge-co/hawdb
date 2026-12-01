@@ -23,7 +23,9 @@ struct Allocation {
     buffer: Mutex<Option<Box<dyn RuntimeMemoryPermit>>>,
     address: AtomicUsize,
     next: Option<Arc<Self>>,
-    _metadata: Option<Box<dyn RuntimeMemoryPermit>>,
+    // Behind a mutex like `buffer`, so adoption can release it through a
+    // shared node (#2124).
+    metadata: Mutex<Option<Box<dyn RuntimeMemoryPermit>>>,
 }
 
 #[derive(Default, Clone)]
@@ -87,6 +89,34 @@ impl CheckpointAllocationOwner {
         self.head.is_none()
     }
 
+    /// Releases the governor charge of every allocation this inventory
+    /// reaches and empties it, keeping the allocations themselves (#2124).
+    ///
+    /// Called when decoded checkpoint data becomes the serving store's
+    /// resident delta, which `max_out_of_core_delta_bytes` bounds instead of
+    /// the runtime governor. The permits are taken out of their shared cells,
+    /// so other owners of the same cells (a held snapshot, a retired store)
+    /// keep the data but no longer the charge, and dropping them later
+    /// releases nothing a second time. Returns the bytes released.
+    pub(crate) fn release_charges(&mut self) -> u64 {
+        let mut released = 0u64;
+        let mut current = self.head.as_deref();
+        while let Some(node) = current {
+            for permit in [&node.buffer, &node.metadata] {
+                let permit = permit
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(permit) = permit {
+                    released = released.saturating_add(permit.bytes());
+                }
+            }
+            current = node.next.as_deref();
+        }
+        drop(std::mem::take(self));
+        released
+    }
+
     pub(crate) const METADATA_BYTES: usize = std::mem::size_of::<Allocation>()
         + 2 * std::mem::size_of::<std::sync::atomic::AtomicUsize>();
 
@@ -110,7 +140,7 @@ impl CheckpointAllocationOwner {
             buffer: Mutex::new(buffer),
             address: AtomicUsize::new(0),
             next: self.head.take(),
-            _metadata: metadata,
+            metadata: Mutex::new(metadata),
         });
         self.head = Some(node.clone());
         Ok(CheckpointAllocationToken(Some(node)))
