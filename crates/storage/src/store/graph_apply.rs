@@ -269,12 +269,8 @@ impl GraphStore {
                 consolidated_estimated_entries.saturating_add(candidate.estimated_entries);
         }
 
+        // Planning reconciles the maintained debt with this walk too.
         let remaining = self.adjacency_consolidation_plan();
-        debug_assert_eq!(
-            remaining.estimated_entries,
-            self.adjacency_debt_entries(),
-            "maintained adjacency debt diverged from the consolidation walk"
-        );
         AdjacencyConsolidationReport {
             planned,
             consolidated_group_count,
@@ -308,30 +304,64 @@ impl GraphStore {
             .load(AtomicOrdering::Relaxed)
     }
 
+    /// Corrections of drifted maintained adjacency debt (#2112): planning
+    /// walks that found a direction's maintained total different from the
+    /// walked value and corrected it (shared with snapshots of this store),
+    /// plus mutations that found a direction's total below the value they
+    /// removed and saturated it at zero instead of wrapping (carried with
+    /// the adjacency maps). Always zero unless incremental maintenance has a
+    /// bug; debug builds assert at both points instead.
+    #[doc(hidden)]
+    pub fn adjacency_debt_corrections(&self) -> u64 {
+        self.adjacency_debt_corrections
+            .load(AtomicOrdering::Relaxed)
+            .saturating_add(self.outgoing.consolidation_debt_saturations())
+            .saturating_add(self.incoming.consolidation_debt_saturations())
+    }
+
+    /// Walks every adjacency group. Each walk also checks the maintained debt
+    /// per direction against what it walked and corrects any drift.
     fn adjacency_consolidation_candidates(&self) -> Vec<AdjacencyConsolidationCandidate> {
         self.adjacency_consolidation_groups_visited.fetch_add(
             u64::try_from(self.outgoing.len().saturating_add(self.incoming.len()))
                 .unwrap_or(u64::MAX),
             AtomicOrdering::Relaxed,
         );
-        [
+        let mut candidates = Vec::new();
+        let mut corrections = 0u64;
+        for (direction, adjacency) in [
             (AdjacencyDirection::Outgoing, &self.outgoing),
             (AdjacencyDirection::Incoming, &self.incoming),
-        ]
-        .into_iter()
-        .flat_map(|(direction, adjacency)| {
-            adjacency.iter().filter_map(move |(key, posting)| {
-                posting
-                    .needs_consolidation()
-                    .then_some(AdjacencyConsolidationCandidate {
-                        direction,
-                        key: *key,
-                        delta_entry_count: posting.mini_delta_len(),
-                        estimated_entries: posting.consolidation_estimated_entries(),
-                    })
-            })
-        })
-        .collect()
+        ] {
+            let mut walked = 0u64;
+            for (key, posting) in adjacency.iter() {
+                if !posting.needs_consolidation() {
+                    continue;
+                }
+                let estimated_entries = posting.consolidation_estimated_entries();
+                walked =
+                    walked.saturating_add(u64::try_from(estimated_entries).unwrap_or(u64::MAX));
+                candidates.push(AdjacencyConsolidationCandidate {
+                    direction,
+                    key: *key,
+                    delta_entry_count: posting.mini_delta_len(),
+                    estimated_entries,
+                });
+            }
+            if let Some(maintained) = adjacency.reconcile_consolidation_debt_entries(walked) {
+                debug_assert!(
+                    crate::cow::maintained_weight_drift_expected(),
+                    "maintained {direction:?} adjacency debt {maintained} diverged from the \
+                     consolidation walk {walked}"
+                );
+                corrections += 1;
+            }
+        }
+        if corrections > 0 {
+            self.adjacency_debt_corrections
+                .fetch_add(corrections, AtomicOrdering::Relaxed);
+        }
+        candidates
     }
 
     pub(super) fn apply_project_graph_definition(

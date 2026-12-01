@@ -185,6 +185,7 @@ mod tests {
         let page_rows = page.len();
         let source = CowSegmentedMap {
             weights: MaintainedWeights::sum(page.values()),
+            consolidation_debt_correction: AtomicI64::new(0),
             segments: CowSegment::from(CowPageDirectory::new(vec![page])),
             len: page_rows,
         };
