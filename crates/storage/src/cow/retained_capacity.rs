@@ -184,10 +184,7 @@ mod tests {
         let page = map.segments[index].clone();
         let page_rows = page.len();
         let source = CowSegmentedMap {
-            delta_pressure_bytes: page
-                .values()
-                .map(|node| u128::from(node.delta_pressure_bytes()))
-                .sum(),
+            weights: MaintainedWeights::sum(page.values()),
             segments: CowSegment::from(CowPageDirectory::new(vec![page])),
             len: page_rows,
         };

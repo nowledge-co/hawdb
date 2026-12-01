@@ -172,6 +172,7 @@ mod pattern_expressions;
 mod pattern_identity_imports;
 mod point_read_reuse;
 mod predicates;
+mod pressure_snapshot_cost;
 mod projected_graph_artifacts;
 mod projected_graph_execution;
 mod projection_generations;

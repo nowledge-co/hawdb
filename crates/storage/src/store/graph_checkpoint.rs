@@ -2440,7 +2440,7 @@ impl GraphStore {
             } else {
                 None
             },
-            adjacency_debt_entries: self.adjacency_consolidation_plan().estimated_entries,
+            adjacency_debt_entries: self.adjacency_debt_entries(),
             projection_debt_operations: property_projection_debt,
             generation_reclamation_retry_required,
             generation_reclamation_pending_files,

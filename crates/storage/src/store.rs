@@ -1121,6 +1121,9 @@ pub struct GraphStore {
     read_summary_collapses: Arc<AtomicU64>,
     /// Full logical-record byte walks; shared by snapshots (#2032).
     logical_record_byte_walks: Arc<AtomicU64>,
+    /// Adjacency groups visited by consolidation planning walks; shared by
+    /// snapshots. Storage pressure reads must not add to it (#2112).
+    adjacency_consolidation_groups_visited: Arc<AtomicU64>,
     nodes: crate::cow::CowNodeMap,
     relationships: crate::cow::CowRelMap,
     basic_statistics: BasicStatisticsState,
@@ -2171,6 +2174,7 @@ impl GraphStore {
             read_dependency_validation_failures: Arc::new(Default::default()),
             read_summary_collapses: Arc::new(AtomicU64::new(0)),
             logical_record_byte_walks: Arc::new(AtomicU64::new(0)),
+            adjacency_consolidation_groups_visited: Arc::new(AtomicU64::new(0)),
             nodes: crate::cow::CowNodeMap::default(),
             relationships: crate::cow::CowRelMap::default(),
             basic_statistics: BasicStatisticsState::default(),
@@ -2711,6 +2715,9 @@ impl GraphStore {
             ),
             read_summary_collapses: Arc::clone(&self.read_summary_collapses),
             logical_record_byte_walks: Arc::clone(&self.logical_record_byte_walks),
+            adjacency_consolidation_groups_visited: Arc::clone(
+                &self.adjacency_consolidation_groups_visited,
+            ),
             nodes: self.nodes.clone(),
             relationships: self.relationships.clone(),
             basic_statistics: self.basic_statistics.clone(),

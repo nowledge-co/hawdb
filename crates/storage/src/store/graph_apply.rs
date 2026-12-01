@@ -269,16 +269,51 @@ impl GraphStore {
                 consolidated_estimated_entries.saturating_add(candidate.estimated_entries);
         }
 
+        let remaining = self.adjacency_consolidation_plan();
+        debug_assert_eq!(
+            remaining.estimated_entries,
+            self.adjacency_debt_entries(),
+            "maintained adjacency debt diverged from the consolidation walk"
+        );
         AdjacencyConsolidationReport {
             planned,
             consolidated_group_count,
             consolidated_delta_entry_count,
             consolidated_estimated_entries,
-            remaining: self.adjacency_consolidation_plan(),
+            remaining,
         }
     }
 
+    /// Entries adjacency consolidation would rewrite, read in constant time
+    /// from the sums the adjacency maps maintain on every posting mutation.
+    /// Every path that changes a posting (commit, rollback copy, checkpoint
+    /// adoption, recovery rebuild, consolidation) goes through the map API,
+    /// so this always equals
+    /// `adjacency_consolidation_plan().estimated_entries`, which walks every
+    /// group (#2112).
+    pub fn adjacency_debt_entries(&self) -> usize {
+        usize::try_from(
+            self.outgoing
+                .consolidation_debt_entries()
+                .saturating_add(self.incoming.consolidation_debt_entries()),
+        )
+        .unwrap_or(usize::MAX)
+    }
+
+    /// Adjacency groups visited by consolidation planning walks, shared with
+    /// snapshots of this store.
+    #[doc(hidden)]
+    pub fn adjacency_consolidation_groups_visited(&self) -> u64 {
+        self.adjacency_consolidation_groups_visited
+            .load(AtomicOrdering::Relaxed)
+    }
+
     fn adjacency_consolidation_candidates(&self) -> Vec<AdjacencyConsolidationCandidate> {
+        self.adjacency_consolidation_groups_visited.fetch_add(
+            u64::try_from(self.outgoing.len().saturating_add(self.incoming.len()))
+                .unwrap_or(u64::MAX),
+            AtomicOrdering::Relaxed,
+        );
         [
             (AdjacencyDirection::Outgoing, &self.outgoing),
             (AdjacencyDirection::Incoming, &self.incoming),
@@ -292,9 +327,7 @@ impl GraphStore {
                         direction,
                         key: *key,
                         delta_entry_count: posting.mini_delta_len(),
-                        estimated_entries: posting
-                            .pivot_len()
-                            .saturating_add(posting.mini_delta_len()),
+                        estimated_entries: posting.consolidation_estimated_entries(),
                     })
             })
         })

@@ -174,7 +174,10 @@ fn large_directory_denies_before_allocating_and_keeps_every_shared_page() {
                 .collect::<Vec<_>>(),
         )),
         len: len as usize,
-        delta_pressure_bytes: u128::from(len) * 32,
+        weights: MaintainedWeights {
+            delta_pressure_bytes: u128::from(len) * 32,
+            consolidation_debt_entries: 0,
+        },
     };
     let pin = map.clone();
     let (governor, admission, work) = admitted(4096, RuntimeTaskContext::default(), scheduler());
