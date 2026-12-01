@@ -49,6 +49,9 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// the owner task and end the wait at once.
 const CHECKPOINT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 
+/// The automatic owner's label in `RuntimeGovernor::active_background_tasks`.
+const AUTOMATIC_CHECKPOINT_LABEL: &str = "automatic_checkpoint";
+
 fn checkpoint_admission_until() -> Option<Instant> {
     Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
 }
@@ -3243,7 +3246,8 @@ fn prepare(
         // live allocation ownership; it is not an upfront reservation.
         let planning = governor
             .admit_waiting_beside(
-                RuntimeWorkRequest::background_maintenance(PLANNING_MEMORY_BYTES),
+                RuntimeWorkRequest::background_maintenance(PLANNING_MEMORY_BYTES)
+                    .with_label(AUTOMATIC_CHECKPOINT_LABEL),
                 task,
                 checkpoint_admission_until(),
             )
@@ -3271,10 +3275,11 @@ fn prepare(
     // starts (#2081). Charges beyond the floor are admitted incrementally.
     let runtime = governor
         .admit_incremental_maintenance_with_floor_queued(
-            OWNER_MEMORY_BYTES,
+            RuntimeWorkRequest::background_maintenance(OWNER_MEMORY_BYTES)
+                .with_io_wave_slots(1)
+                .with_label(AUTOMATIC_CHECKPOINT_LABEL),
             report.floor.saturating_sub(OWNER_MEMORY_BYTES),
             memory,
-            1,
             task.clone(),
             checkpoint_admission_until(),
         )

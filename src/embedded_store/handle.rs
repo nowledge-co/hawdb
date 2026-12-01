@@ -607,6 +607,14 @@ impl EmbeddedStoreHandle {
         Ok(self.read_store()?.runtime_governor_snapshot())
     }
 
+    /// The Background-pool tasks admitted right now (label, kind, start and
+    /// elapsed time), oldest first: who holds the Background slots that
+    /// maintenance and the automatic checkpoint share. Read-only. See
+    /// [`hawdb_qos::RuntimeGovernor::active_background_tasks`].
+    pub fn active_background_tasks(&self) -> Result<Vec<hawdb_qos::ActiveBackgroundTask>> {
+        Ok(self.read_store()?.active_background_tasks())
+    }
+
     /// Returns a point-in-time storage residency snapshot through the admitted
     /// embedded facade. Qualification uses this to prove cancellation does not
     /// leak cache pins without reaching through to the storage engine.
@@ -2383,10 +2391,11 @@ impl EmbeddedStoreHandle {
             estimated_operations.saturating_mul(SEARCH_PROJECTION_CHANGEFEED_OPERATION_BYTES);
         let default_task = RuntimeTaskContext::default();
         let task = admission.unwrap_or(&default_task);
-        let permit = self.admit_search_projection_maintenance_context(
+        let permit = self.admit_search_projection_maintenance_labelled(
             priority,
             estimated_input_bytes,
             task,
+            "search_catch_up",
         )?;
         let mut store = match admission {
             Some(task) => self.write_store_with_task(task)?,
@@ -2644,7 +2653,8 @@ impl EmbeddedStoreHandle {
                 .with_cpu_slots(1)
                 .with_memory_bytes(working_memory_bytes.saturating_add(estimated_input_bytes))
                 .with_io_slots(io_slots)
-                .with_blocking(true),
+                .with_blocking(true)
+                .with_label("embedded_typed_maintenance"),
             task_context,
         )
     }

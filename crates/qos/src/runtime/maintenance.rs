@@ -132,8 +132,10 @@ impl RuntimeGovernor {
 
     /// [`Self::try_admit_incremental_maintenance_with_floor`] that queues for
     /// its execution admission until `wait_until` instead of refusing at once
-    /// when the Background pool is short. The request is unchanged
-    /// (Background maintenance, wave-scoped I/O) and queues at the rank of
+    /// when the Background pool is short. `owner` is the owner's request as
+    /// that function builds it (`RuntimeWorkRequest::background_maintenance`
+    /// of the owner charge with wave-scoped I/O slots), optionally labelled.
+    /// It queues at the rank of
     /// `parent` through [`Self::admit_waiting_beside`]: FIFO behind earlier
     /// waiters short of the same capacity, immediate requests that compete
     /// with it yield (`queued_ahead`), and it still proceeds past a selected
@@ -143,10 +145,9 @@ impl RuntimeGovernor {
     /// callers must not hold locks a permit holder needs.
     pub fn admit_incremental_maintenance_with_floor_queued(
         &self,
-        owner_memory_bytes: u64,
+        owner: RuntimeWorkRequest,
         floor_bytes: u64,
         working_ceiling_bytes: u64,
-        io_slots: usize,
         parent: RuntimeTaskContext,
         wait_until: Option<Instant>,
     ) -> Result<RuntimeMaintenanceWork, RuntimeAdmissionWaitError> {
@@ -154,11 +155,11 @@ impl RuntimeGovernor {
             error,
             waited: None,
         };
+        let owner_memory_bytes = owner.memory_bytes;
         if let Some(refusal) = self.maintenance_floor_refusal(owner_memory_bytes, floor_bytes) {
             return Err(refused(refusal));
         }
-        let request = RuntimeWorkRequest::background_maintenance(owner_memory_bytes)
-            .with_io_wave_slots(io_slots);
+        let request = owner;
         let execution = self.admit_waiting_beside(request, &parent, wait_until)?;
         let work = self.maintenance_work(request, execution, Some(working_ceiling_bytes), parent);
         if floor_bytes > 0 {

@@ -1401,6 +1401,7 @@ impl Database {
             reservation.memory_bytes().max(64 << 20)
         });
         let request = hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
+            .with_label("search_consumer")
             .with_io_wave_slots(1);
         admit_consumer_publication(&self.consumer_governor()?, request, task)
             .map(Arc::new)
@@ -1436,6 +1437,7 @@ impl Database {
         task: &RuntimeTaskContext,
     ) -> Result<Arc<hawdb_qos::RuntimePermit>> {
         let request = hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
+            .with_label("search_consumer")
             .with_result_bytes(result_bytes)
             .with_io_wave_slots(1);
         admit_consumer_publication(&self.consumer_governor()?, request, task)

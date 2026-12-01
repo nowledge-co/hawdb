@@ -73,6 +73,7 @@ impl hawdb_storage::background::BackgroundWorkAdmission for RuntimeGovernorBackg
                 io_slots: request.io_slots,
                 io_reservation_scope: hawdb_qos::RuntimeIoReservationScope::Task,
                 result_bytes: 0,
+                label: Some("storage_background"),
                 blocking: false,
             })
             .map(|permit| {

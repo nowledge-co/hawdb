@@ -445,16 +445,17 @@ pub use hawdb_optimizer::{
 };
 pub use hawdb_plan_cypher::GraphExpansionBudget;
 pub use hawdb_qos::{
-    IoConcurrencyBudget, ProcessMemoryCapabilities, ProcessMemoryPolicy, ProcessMemoryPolicyConfig,
-    ProcessMemoryPolicySnapshot, ProcessMemoryProfile, ProcessMemorySnapshot, RuntimeAdmissionCode,
-    RuntimeAdmissionError, RuntimeAdmissionWaitError, RuntimeGovernor, RuntimeGovernorConfig,
-    RuntimeGovernorLimits, RuntimeGovernorSnapshot, RuntimeIoReservationScope,
-    RuntimeMaintenanceMemoryReport, RuntimeMaintenanceWork, RuntimeMemoryPressure,
-    RuntimeMemorySnapshot, RuntimePermit, RuntimeResourceBudget, RuntimeResourceSnapshot,
-    RuntimeRetainedMemory, RuntimeRetainedResult, RuntimeRetainedResultError,
-    RuntimeRetainedResultResource, RuntimeRetainedResultSnapshot, RuntimeTelemetryEvent,
-    RuntimeTelemetryEventKind, RuntimeTelemetrySink, RuntimeWorkKind, RuntimeWorkPriority,
-    RuntimeWorkRequest, StorageDeviceDiscoverySource, StorageDeviceProfile, StorageMediaKind,
+    ActiveBackgroundTask, IoConcurrencyBudget, ProcessMemoryCapabilities, ProcessMemoryPolicy,
+    ProcessMemoryPolicyConfig, ProcessMemoryPolicySnapshot, ProcessMemoryProfile,
+    ProcessMemorySnapshot, RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError,
+    RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorLimits, RuntimeGovernorSnapshot,
+    RuntimeIoReservationScope, RuntimeMaintenanceMemoryReport, RuntimeMaintenanceWork,
+    RuntimeMemoryPressure, RuntimeMemorySnapshot, RuntimePermit, RuntimeResourceBudget,
+    RuntimeResourceSnapshot, RuntimeRetainedMemory, RuntimeRetainedResult,
+    RuntimeRetainedResultError, RuntimeRetainedResultResource, RuntimeRetainedResultSnapshot,
+    RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink, RuntimeWorkKind,
+    RuntimeWorkPriority, RuntimeWorkRequest, StorageDeviceDiscoverySource, StorageDeviceProfile,
+    StorageMediaKind,
 };
 pub use hawdb_readiness::embedded_query_path::{
     EmbeddedQueryEntrypoint, EmbeddedQueryPathReadiness, EMBEDDED_QUERY_PATH_READINESS_PROTOCOL,
