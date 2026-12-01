@@ -25,7 +25,6 @@ use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, Task
 use hawdb_storage::background::{
     CheckpointOperationError, CheckpointWorkContext, CheckpointWorkError,
 };
-use hawdb_storage::canonical::CanonicalCheckpointWriterFloor;
 use hawdb_storage::relational::{RelationalLiveOverlayKind, RelationalLiveOverlayShortfall};
 use hawdb_storage::store::{
     CheckpointCandidate, CheckpointDebtSnapshot, CheckpointReclamationContext,
@@ -48,9 +47,9 @@ const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const MEMORY_STALL_DENIALS: u64 = 8;
 const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// The fixed working memory one checkpoint charges to the runtime governor
-/// (#2081): 17,949,600 bytes (about 17.1 MiB) with the default segment and spill
-/// configuration. It is derived from its terms, not measured, so it follows
-/// `CanonicalSegmentConfig::DEFAULT` and `PropertySpillConfig::DEFAULT`:
+/// (#2081): 26,338,208 bytes (about 25.1 MiB) with the default segment and spill
+/// configuration. It combines the derived writer bound with 8 MiB of
+/// conservative headroom for provider and non-canonical stages:
 ///
 /// - Canonical writer, `CanonicalCheckpointWriterFloor::DEFAULT.total()`
 ///   (`hawdb_storage::canonical`), each term charged by the canonical
@@ -71,8 +70,10 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 ///   reserved by `try_admit_incremental_maintenance_with_floor`. The 64 KiB
 ///   planning admission ends before the owner admission starts and is not
 ///   added.
+/// - 8 MiB conservative headroom; provider-specific growth is still admitted
+///   dynamically and can require more than this floor.
 ///
-/// The bound is reachable: a first record whose doubled capacity lands just
+/// The canonical writer term is reachable: a first record whose doubled capacity lands just
 /// under the target followed by minimal records reaches the 3 x target growth
 /// copy (`writer_record_term_is_reachable`). A typical checkpoint peaks near
 /// 1.5-1.6 x target instead.
@@ -93,7 +94,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// refuses to start one, with a non-retryable denial, when the governor's
 /// memory capacity is below it.
 pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
-    CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
+    hawdb_storage::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 // Explicit checkpoint, backup and compaction reserve the same floor (#2070).
 const _: () = assert!(
     CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES

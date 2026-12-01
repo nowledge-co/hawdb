@@ -20,7 +20,7 @@ use crate::Value;
 use hawdb_storage::background::{
     CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeSource,
 };
-use hawdb_storage::canonical::CanonicalSegmentConfig;
+use hawdb_storage::canonical::{CanonicalCheckpointWriterFloor, CanonicalSegmentConfig};
 use hawdb_storage::property_spill::PropertySpillConfig;
 use std::collections::BTreeMap;
 
@@ -173,13 +173,14 @@ fn floor_constant_is_the_sum_of_its_derived_terms() {
             + writer.descriptor_page
             + writer.spill_block
             + OWNER_MEMORY_BYTES
+            + hawdb_storage::background::EXPLICIT_CHECKPOINT_HEADROOM_BYTES
     );
     let target = CanonicalSegmentConfig::default().target_segment_bytes.get();
     assert_eq!(writer.record_buffer, 3 * target);
     // Flush-time terms fit inside the growth-copy moment.
     assert!(2 * target + writer.blooms + writer.descriptor_value <= writer.record_buffer);
     // The documented default value.
-    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 17_949_600);
+    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 26_338_208);
 }
 
 /// Scales canonical nodes and changed relational rows together. The fixed
@@ -454,8 +455,8 @@ fn writer_record_term_is_reachable() {
 /// Properties of the oversized node, each just under the spill threshold so
 /// they stay inline: a record of about 12 MB, larger than the 4 MiB target
 /// segment and within the 16 MiB maximum record. Its payload and buffer need
-/// about 24 MB, more than the floor still covers.
-const OVERSIZED_PROPERTIES: usize = 200;
+/// about 28.8 MB, more than the floor still covers.
+const OVERSIZED_PROPERTIES: usize = 240;
 const OVERSIZED_VALUE_BYTES: usize = 60_000;
 
 /// A store with one oversized node and a few small ones, its owner on
