@@ -116,7 +116,7 @@ pub use hawdb_readiness::slow_query::{
 };
 pub use hawdb_readiness::{ReadinessAreaMap, ReadinessAreaSummary};
 
-pub use incremental_search::IncrementalSearchMaintenanceOptions;
+pub use incremental_search::{IncrementalSearchMaintenanceOptions, SearchMaintenanceAdmission};
 pub use registered_search::{
     DefinedSearchProjectionConsumer, PreparedSearchProjectionConsumerUpdate,
     RegisteredSearchProjectionConsumer,
@@ -2643,7 +2643,11 @@ impl EmbeddedStore {
         if self.incremental_search_enabled() {
             let permit =
                 self.admit_incremental_search_maintenance(search_projection_delta_bytes(&delta))?;
-            return self.apply_incremental_search_delta(delta, std::sync::Arc::new(permit));
+            return self.apply_incremental_search_delta(
+                delta,
+                std::sync::Arc::new(permit),
+                &RuntimeTaskContext::default(),
+            );
         }
         let projection = require_search_projection_mut(&mut self.search_projection)?;
         let mut report = projection.index_mut().apply_projection_delta(delta)?;
@@ -3107,6 +3111,7 @@ impl EmbeddedStore {
                 max_batches,
                 batch_hydrator,
                 std::sync::Arc::new(permit),
+                &RuntimeTaskContext::default(),
             );
         }
         let Self {

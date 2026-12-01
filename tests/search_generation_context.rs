@@ -556,11 +556,10 @@ fn governed_writer_preserves_registered_consumer_and_releases_publication() {
     };
     let error = rejected_publication(admitted());
     assert!(
-        error
-            .to_string()
-            .contains("another search projection publication is active"),
-        "unexpected live-owner failure: {error}"
+        matches!(error, hawdb::HawDBError::ProjectionBusy),
+        "unexpected live-owner failure: {error:?}"
     );
+    assert!(error.is_retryable());
     assert_eq!(files(&projection), before);
     drop(consumer);
 

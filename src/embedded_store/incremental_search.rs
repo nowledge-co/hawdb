@@ -53,6 +53,88 @@ impl IncrementalSearchMaintenanceOptions {
     }
 }
 
+/// Admission for an explicit search projection maintenance call (a delta
+/// publication or a catch-up) that may queue for runtime capacity.
+///
+/// The resource pool is always `Background`: the type has no channel field,
+/// so a caller cannot promote maintenance into the Foreground pool, matching
+/// the rule that task contexts never promote background maintenance. The
+/// request reserves the search working memory (`working_memory_bytes`,
+/// 256 MiB by default, or the larger blocking-operator budget) plus the
+/// estimated input bytes, one CPU slot and one I/O slot.
+///
+/// - `wait`: what admission does when the pool is short. The default,
+///   [`RuntimeAdmissionWait::Refuse`], refuses at once with a retryable
+///   `RuntimeAdmissionRefused` (the behaviour of the entry points without
+///   this argument). A plain refusing caller also yields with `queued_ahead`
+///   to any queued waiter, so it rarely gets in while other maintenance
+///   queues. Pass a wait window at least as long as the longest single
+///   Background hold (an automatic checkpoint, a compaction or another
+///   delta) so the call queues FIFO behind it instead of being refused.
+/// - `deadline` and `cancellation`: bound the whole call. Stopping while
+///   queued returns `RuntimeTaskStopped` and applies nothing; the store lock
+///   wait honours them too.
+///
+/// The queue rank is also fixed at `Background`: the governor never ranks a
+/// request above its pool, so waiters for this call queue FIFO with other
+/// Background maintenance.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct SearchMaintenanceAdmission {
+    pub wait: RuntimeAdmissionWait,
+    pub deadline: Option<Instant>,
+    pub cancellation: Option<hawdb_core::RuntimeCancellationToken>,
+}
+
+impl Default for SearchMaintenanceAdmission {
+    fn default() -> Self {
+        Self {
+            wait: RuntimeAdmissionWait::Refuse,
+            deadline: None,
+            cancellation: None,
+        }
+    }
+}
+
+impl SearchMaintenanceAdmission {
+    /// Refuses at once when capacity is short, like the plain entry points.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Waits up to `timeout` (from now) in the admission queue.
+    pub fn with_wait(self, timeout: std::time::Duration) -> Self {
+        let wait = Instant::now()
+            .checked_add(timeout)
+            .map_or(RuntimeAdmissionWait::Unbounded, RuntimeAdmissionWait::Until);
+        self.with_wait_policy(wait)
+    }
+
+    pub fn with_wait_policy(mut self, wait: RuntimeAdmissionWait) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancellation: hawdb_core::RuntimeCancellationToken) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// The task context the admission and the maintenance run under. Its
+    /// admission priority and queue rank are pinned to `Background`.
+    pub(super) fn task_context(&self) -> RuntimeTaskContext {
+        RuntimeTaskContext::new(self.cancellation.clone().unwrap_or_default(), self.deadline)
+            .with_admission_priority(RuntimeWorkPriority::Background)
+            .with_admission_queue_priority(RuntimeWorkPriority::Background)
+            .with_admission_wait_policy(self.wait)
+    }
+}
+
 impl EmbeddedStoreOpenOptions {
     /// Selects explicit development maintenance, retaining the configured paths.
     /// Opening requires a complete existing generation; it never recreates an
@@ -314,6 +396,7 @@ impl EmbeddedStore {
         &mut self,
         delta: SearchProjectionDelta,
         permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
     ) -> Result<SearchProjectionDeltaReport> {
         // A previous response may have been lost after publication. Re-read the
         // durable head before retrying instead of assuming that it rolled back.
@@ -328,9 +411,15 @@ impl EmbeddedStore {
         // the permit lets cleanup verify under it (#1755): a governor-bound
         // task without its permit forms no read admission, so every embedded
         // incremental publication used to refuse its generation cleanup.
-        let task = RuntimeTaskContext::default().with_memory_reservation(
-            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0),
-        );
+        // The caller's deadline and cancellation bound the build; the plain
+        // entry points pass a default context.
+        let task =
+            caller
+                .clone()
+                .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
+                    options.working_memory_bytes.get(),
+                    0,
+                ));
         let result = SearchGenerationAdmission::from_permit(permit)
             .prepare_update_with_context(
                 &projection.reader,
@@ -351,6 +440,7 @@ impl EmbeddedStore {
         max_batches: usize,
         mut hydrator: F,
         permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
     ) -> Result<SearchProjectionCatchUpReport>
     where
         F: FnMut(
@@ -369,7 +459,7 @@ impl EmbeddedStore {
         })?;
         let start = projection.freshness();
         let graph_epoch = self.graph.database().commit_epoch()?;
-        let task = permit.bind_task_context(RuntimeTaskContext::default());
+        let task = permit.bind_task_context(caller.clone());
         let mut batch_count = 0usize;
         let mut operation_count = 0usize;
         while batch_count < max_batches {
@@ -398,7 +488,7 @@ impl EmbeddedStore {
                     &self.externally_owned_search_kinds,
                 )?;
             drop(snapshot);
-            self.apply_incremental_search_delta(delta, permit.clone())?;
+            self.apply_incremental_search_delta(delta, permit.clone(), caller)?;
             batch_count = batch_count.saturating_add(1);
             operation_count = operation_count.saturating_add(count);
         }

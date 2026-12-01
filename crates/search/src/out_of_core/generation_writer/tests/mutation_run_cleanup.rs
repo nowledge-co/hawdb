@@ -405,11 +405,7 @@ fn cleanup_racing_publications_never_deletes_a_live_run() {
     };
     // A publication that meets a cleanup pass holding the publication
     // exclusion is refused before it writes anything; the writer retries.
-    let busy = |error: &crate::HawDBError| {
-        error
-            .to_string()
-            .contains("another search projection publication is active")
-    };
+    let busy = |error: &crate::HawDBError| matches!(error, crate::HawDBError::ProjectionBusy);
     let mut refused = 0;
     let mut latest = std::collections::BTreeMap::from([(0usize, None)]);
     for sequence in 1..=150 {

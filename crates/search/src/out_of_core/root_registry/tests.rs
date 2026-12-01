@@ -359,9 +359,11 @@ fn retained_root_releases_execution_but_keeps_peer_exclusion_until_final_close()
         };
         let result = RootRef::acquire(Path::new(&root), &project.io_context(), &admission);
         if std::env::var_os(BUSY).is_some() {
-            assert!(
-                matches!(result, Err(HawDBError::Storage(ref message)) if message == "source root is owned by another process")
-            );
+            let Err(error) = result else {
+                panic!("a peer-owned root must refuse acquisition");
+            };
+            assert!(matches!(error, HawDBError::ProjectionBusy), "{error:?}");
+            assert!(error.is_retryable());
         } else {
             drop(result.unwrap());
         }
@@ -500,9 +502,11 @@ fn publisher_only_custody_excludes_new_root_initialization_then_allows_retry() {
         )
         .unwrap();
     assert_eq!(fixture.project.metrics().open, 3);
-    assert!(
-        matches!(fixture.open(), Err(HawDBError::Storage(message)) if message.contains("publication owns source custody"))
-    );
+    let Err(busy) = fixture.open() else {
+        panic!("a publication must refuse a new root");
+    };
+    assert!(matches!(busy, HawDBError::ProjectionBusy), "{busy:?}");
+    assert!(busy.is_retryable());
     assert_eq!(fixture.project.metrics().open, 3);
     assert_eq!(fixture.memory.ledger.snapshot().used_bytes, baseline);
     drop(publisher);
@@ -522,9 +526,8 @@ fn initializing_root_rejects_publisher_without_removing_initialization() {
                     &path,
                 )
                 .unwrap_err();
-            assert!(error
-                .to_string()
-                .contains("source root is initializing or retiring"));
+            assert!(matches!(error, HawDBError::ProjectionBusy), "{error:?}");
+            assert!(error.is_retryable());
         }));
     });
     let root = fixture.open().unwrap();
