@@ -129,12 +129,13 @@ scripts/check-storage-tla.sh --check-mutants
 ```
 
 The checked finite instance uses blocks `{b0, b1, b2}`, one reader and
-generations `0..3`. The positive check completed with no error over 217,874
-generated and 53,784 distinct states, complete depth 20 (`result.txt`: `ok`,
+generations `0..3`. The positive check completed with no error over 321,780
+generated and 71,831 distinct states, complete depth 19 (`result.txt`: `ok`,
 exit `0`). The live-block mutant completed with `invariant_violation`, exit
-`12`, first error a live-root completeness invariant (selected, retained, pinned or prepared)., over 976
-generated and 487 distinct states, depth 8. The previous-generation mutant
+`12`, first error `Invariant DurableManifestBlocksPublished is violated.`,
+over 470 generated and 244 distinct states, depth 7. The previous-generation mutant
 completed with `invariant_violation`, exit `12`, first error
-`Invariant PreviousGenerationRetained is violated.`, over 1,208 generated and
-577 distinct states, depth 9. The full mutant registry rejected every
-registered control, including both new mutants.
+`Invariant PreviousGenerationRetained is violated.`, over 943 generated and
+425 distinct states, depth 8. These results cover the positive target and both
+affected mutation controls listed above; they do not claim a fresh run of the
+unrelated full storage-model mutant registry.
