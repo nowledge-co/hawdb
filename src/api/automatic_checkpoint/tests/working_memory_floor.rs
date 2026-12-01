@@ -20,7 +20,7 @@ use crate::Value;
 use hawdb_storage::background::{
     CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeSource,
 };
-use hawdb_storage::canonical::CanonicalSegmentConfig;
+use hawdb_storage::canonical::{CanonicalCheckpointWriterFloor, CanonicalSegmentConfig};
 use hawdb_storage::property_spill::PropertySpillConfig;
 use std::collections::BTreeMap;
 
@@ -166,20 +166,20 @@ fn floor_constant_is_the_sum_of_its_derived_terms() {
         CanonicalSegmentConfig::default(),
         PropertySpillConfig::default(),
     );
-    assert_eq!(
-        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
-        writer.record_buffer
-            + writer.key_arrays
-            + writer.descriptor_page
-            + writer.spill_block
-            + OWNER_MEMORY_BYTES
+    assert!(
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+            >= writer.record_buffer
+                + writer.key_arrays
+                + writer.descriptor_page
+                + writer.spill_block
+                + OWNER_MEMORY_BYTES
     );
     let target = CanonicalSegmentConfig::default().target_segment_bytes.get();
     assert_eq!(writer.record_buffer, 3 * target);
     // Flush-time terms fit inside the growth-copy moment.
     assert!(2 * target + writer.blooms + writer.descriptor_value <= writer.record_buffer);
     // The documented default value.
-    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 17_949_600);
+    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 64 * 1024 * 1024);
 }
 
 /// Scales canonical nodes and changed relational rows together. The fixed
