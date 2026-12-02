@@ -32,6 +32,7 @@ mod graph_bundle;
 mod manifest;
 #[path = "durable/reclamation.rs"]
 mod reclamation;
+pub(super) use reclamation::GenerationReclamationCursor;
 #[path = "durable/scrub.rs"]
 mod scrub;
 #[path = "durable/wal.rs"]

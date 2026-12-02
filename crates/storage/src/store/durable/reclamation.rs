@@ -21,6 +21,10 @@
 //! one of them. Both are swept by the same post-publication pass and report
 //! failures through the same retryable debt receipt.
 
+#[path = "reclamation/cooperative.rs"]
+mod cooperative;
+pub(in crate::store) use cooperative::GenerationReclamationCursor;
+
 use super::{DurableStore, GenerationReclamationDebt, ObjectReclamationDebt};
 use crate::artifact_files::parse_generation_file;
 use crate::error::{HawDBError, Result};
@@ -148,18 +152,34 @@ impl DurableStore {
             .unwrap_or_else(|error| error.into_inner()) = debt;
     }
 
-    pub(in crate::store) fn reclaim_generation_files_for_job(
-        &mut self,
-        current: u64,
-        previous: u64,
-        pins: &crate::read_view::PhysicalGenerationPins,
+    pub(in crate::store) fn finish_generation_reclamation_for_job(
+        &self,
+        mut debt: GenerationReclamationDebt,
     ) {
-        let mut debt = self.try_reclaim_old_generations(current, previous, Some(pins));
         debt.objects = self.generation_reclamation_debt().objects;
         *self
             .generation_reclamation_debt
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = debt;
+    }
+
+    pub(in crate::store) fn claim_reclamation_job(&self, id: u64) -> Result<bool> {
+        let Some(branch) = &self.branch_runtime else {
+            return Ok(true);
+        };
+        let _operation = self
+            .file_descriptor_context()
+            .internal_operation()
+            .map_err(HawDBError::from_storage_error)?;
+        let directory = branch.catalog_path().parent().ok_or_else(|| {
+            HawDBError::StorageIntegrity("reclamation catalog has no project directory".into())
+        })?;
+        branch
+            .block_mark_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim_job(directory, id)
+            .map_err(HawDBError::from_storage_error)
     }
 
     pub(in crate::store) fn reclaim_object_job_step(

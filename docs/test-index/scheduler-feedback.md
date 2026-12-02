@@ -42,3 +42,10 @@ thread and drives the same typed cursor with cancellation and publication-lock
 release between quanta. It must not run as an unbounded suffix inside the
 normal-priority preparation closure. Existing `memory_denial_release` root
 cases cover reclamation even when no later checkpoint can publish.
+
+The generation-file prelude uses the same logical GC dispatch. Two real GC
+cases scan 4,096 unknown files in the actual data root and show that a queued
+High checkpoint runs while generation discovery/pruning is still pending;
+the cancellation case stops before object marking, records retry debt and
+releases native custody for direct cleanup. Files, reads and reopen are checked.
+Replay: `cargo test --locked -p hawdb --lib large_generation_cleanup`.

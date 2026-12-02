@@ -5,7 +5,7 @@ use super::*;
 use hawdb_scheduler::{Task, TaskContext, TaskProgress};
 use std::sync::mpsc;
 
-fn retired(fixture: &Fixture) -> (Database, Retired) {
+fn fixture_retirement(fixture: &Fixture) -> (Database, Retired) {
     let defaults = DatabaseConfig::default();
     let mut db = Database::open_with_config(
         &fixture.0,
@@ -76,10 +76,166 @@ impl Task for ObservedGc {
     }
 }
 
+struct GenerationGateGc {
+    inner: super::super::reclamation::ReclamationTask,
+    dispatches: usize,
+    observed: Option<mpsc::Sender<bool>>,
+    resume: mpsc::Receiver<()>,
+}
+
+impl Task for GenerationGateGc {
+    type Output = ();
+    fn run(&mut self, context: &TaskContext) -> TaskProgress<()> {
+        let result = self.inner.run(context);
+        self.dispatches += 1;
+        if (self.dispatches == 128 || matches!(result, TaskProgress::Done(())))
+            && let Some(observed) = self.observed.take()
+        {
+            let pending = self
+                .inner
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|retired| retired.selected.generation_reclamation_pending());
+            observed.send(pending).unwrap();
+            if matches!(result, TaskProgress::Yield) {
+                self.resume.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+        }
+        result
+    }
+}
+
+fn large_generation_cleanup(cancel: bool) {
+    let fixture = Fixture::new();
+    let (mut db, mut retired) = fixture_retirement(&fixture);
+    let data_root = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .durable_root_path()
+        .unwrap()
+        .to_path_buf();
+    // Unknown files must all be inventoried and preserved. This makes the
+    // private-generation phase span many dispatches without changing codec
+    // limits or relying on slow disks/timing to observe a long scan.
+    for index in 0..4096 {
+        std::fs::write(data_root.join(format!("unrelated-{index}")), b"keep").unwrap();
+    }
+    retired.admission.runtime.pause();
+    let urgent_fixture = Fixture::new();
+    let (mut urgent_db, old_urgent) = fixture_retirement(&urgent_fixture);
+    release_retired_state(old_urgent);
+    urgent_db.query("CREATE (:Urgent)").unwrap();
+    let scheduler = scheduler(Duration::from_secs(60));
+    let task = RuntimeTaskContext::default();
+    let slot = Arc::new(Mutex::new(Some(retired)));
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let (observed, boundary) = mpsc::channel();
+    let (resume, continuation) = mpsc::channel();
+    let gc = scheduler
+        .spawn_background_task(
+            TaskKey::new(701),
+            Priority::Low,
+            GenerationGateGc {
+                inner: super::super::reclamation::ReclamationTask {
+                    slot: slot.clone(),
+                    pins: Arc::new(Mutex::new(ReaderPins::default())),
+                    task: task.clone(),
+                    sender,
+                },
+                dispatches: 0,
+                observed: Some(observed),
+                resume: continuation,
+            },
+        )
+        .unwrap();
+    let still_generations = boundary.recv_timeout(Duration::from_secs(20)).unwrap();
+    let check_slot = slot.clone();
+    let (urgent_done, completed) = mpsc::channel();
+    let urgent = scheduler
+        .spawn_background(TaskKey::new(702), Priority::High, move || {
+            assert!(check_slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .selected
+                .generation_reclamation_pending());
+            urgent_db.checkpoint().unwrap();
+            if cancel {
+                task.cancellation().cancel();
+            }
+            urgent_done.send(()).unwrap();
+        })
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(
+        still_generations,
+        "first cleanup phase ran as one long dispatch"
+    );
+    completed.recv_timeout(Duration::from_secs(20)).unwrap();
+    urgent.join().unwrap();
+    let (mut retired, result) = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+    result.unwrap();
+    gc.join().unwrap();
+    assert_eq!(db.query("MATCH (n:Memory) RETURN n").unwrap().rows.len(), 1);
+    for index in 0..4096 {
+        assert_eq!(
+            std::fs::read(data_root.join(format!("unrelated-{index}"))).unwrap(),
+            b"keep"
+        );
+    }
+    if cancel {
+        assert!(
+            db.storage_pressure_snapshot()
+                .unwrap()
+                .generation_reclamation_retry_required
+        );
+        // Cancellation must release the whole-job native GC lease. The
+        // direct caller can now finish cleanup while this pool stays alive.
+        reclaim_retired_generations(
+            &mut retired,
+            &Mutex::new(ReaderPins::default()),
+            &RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    }
+    assert!(
+        !db.storage_pressure_snapshot()
+            .unwrap()
+            .generation_reclamation_retry_required
+    );
+    release_retired_state(retired);
+    scheduler.shutdown();
+    drop(db);
+    let mut reopened = Database::open(&fixture.0).unwrap();
+    assert_eq!(
+        reopened
+            .query("MATCH (n:Memory) RETURN n")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn large_generation_cleanup_yields_to_an_urgent_checkpoint_and_finishes() {
+    large_generation_cleanup(false);
+}
+
+#[test]
+fn large_generation_cleanup_cancels_before_object_marking_and_releases_custody() {
+    large_generation_cleanup(true);
+}
+
 #[test]
 fn automatic_gc_starts_low_keeps_its_key_and_finishes_after_competing_work() {
     let fixture = Fixture::new();
-    let (_store, mut retired) = retired(&fixture);
+    let (_store, mut retired) = fixture_retirement(&fixture);
     retired.admission.runtime.pause();
     let scheduler = scheduler(Duration::from_secs(60));
     let (started, waiting) = mpsc::channel();
@@ -137,7 +293,7 @@ fn automatic_gc_starts_low_keeps_its_key_and_finishes_after_competing_work() {
 #[test]
 fn queued_gc_cancellation_and_direct_maintenance_do_not_wait_for_a_worker() {
     let fixture = Fixture::new();
-    let (mut store, retired) = retired(&fixture);
+    let (mut store, retired) = fixture_retirement(&fixture);
     let scheduler = scheduler(Duration::from_millis(1));
     let (started, waiting) = mpsc::channel();
     let (release, resume) = mpsc::channel();
@@ -203,7 +359,7 @@ fn automatic_gc_is_aged_and_makes_progress_with_competing_dispatches() {
         }
     }
     let fixture = Fixture::new();
-    let (_store, mut retired) = retired(&fixture);
+    let (_store, mut retired) = fixture_retirement(&fixture);
     retired.admission.runtime.pause();
     // An effectively elapsed aging interval avoids sleep/timing assertions;
     // the real scheduler still applies its ordinary promotion rules.

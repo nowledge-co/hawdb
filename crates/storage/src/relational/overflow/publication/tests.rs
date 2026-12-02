@@ -333,6 +333,21 @@ fn incremental_root_reuses_content_and_keeps_pinned_generation_readable() {
     assert!(current.contains(&third_reference).unwrap());
     assert!(!current.contains(&removed_reference).unwrap());
     assert!(pinned.contains(&removed_reference).unwrap());
+    let mut expected = Vec::new();
+    current
+        .visit_descriptors(|descriptor| {
+            expected.push(descriptor.physical_generation);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        current
+            .retention_generations()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        expected
+    );
     assert_eq!(pinned.manifest().generation, 1);
     assert!(directory.join(relational_overflow_extent_file(1)).exists());
 

@@ -129,8 +129,13 @@ Post-publication automatic object GC starts at `Priority::Low` in the existing
 background MLFQ and returns `TaskProgress::Yield` at cooperative boundaries.
 It retains the same task key, decoder state and logical job through dispatches,
 so feedback and aging continue to apply. The scheduling quantum limits one
-dispatch's time, not how much data a job may finish. Native filesystem calls
-are not preemptible. Large retired mark/sweep collections are destroyed by the
+dispatch's time, not how much data a job may finish. Private-generation retention also keeps descriptor and directory cursors over
+Yield. It discovers every retained row-page, overflow and append reference
+before deleting data-root files; append IO/hashing uses 64 KiB steps. Reader-pin
+changes restart discovery. WAL cleanup inventories candidates, verifies the
+selecting head and synchronizes its directory before deletion, and rechecks the
+head before each unlink after Yield. Cancellation releases native GC custody
+and records retry debt. Native filesystem calls are not preemptible. Large retired mark/sweep collections are destroyed by the
 owner outside the worker pool. The publication barrier and governor execution
 slots are released before queueing or yielding; the GC lease excludes only
 another collector, not root publication.

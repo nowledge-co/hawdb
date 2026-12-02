@@ -183,3 +183,22 @@ all original assertions and the parent requires exactly one passing test.
 Replay with `cargo test --locked -p hawdb-storage --lib captured_wal_append_prepays_post_write_descriptor_checks`.
 
 Replay the analogous fixtures with filters `internal_source_sync_progresses_at_strict_capacity` and `cold_internal_capture_progresses_with_strict_foreground_capacity`.
+
+Private-generation cooperative cleanup (#2113 review P2) is owned by
+`store::durable::reclamation::cooperative::tests` in the existing storage checked
+lane. It covers complete retained-root discovery before deletion, pinned and
+unselected artifacts, corrupt retained metadata, both durability policies,
+selected/pinned/future WAL retention, failed head/directory barriers, head
+replacement across Yield and retry/reopen. Replay:
+`cargo test --locked -p hawdb-storage --lib cooperative_`.
+The row-page/overflow reuse tests also compare incremental retention iterators
+with their known current and pinned physical references. Append manifest
+retention uses bounded 64 KiB IO/hash steps and one schema/watermark/binding per
+step; the 2,048-binding codec fixture compares the full decoder, observes typed
+cancellation and rejects corrupt headers/payloads. It supplies no segment data
+and is codec evidence only. Replay:
+`cargo test --locked -p hawdb-storage --lib retention_cursor_checks_large`.
+Large-directory urgency/cancellation uses the root general lane as documented
+in [scheduler feedback](scheduler-feedback.md). No lanes, profiles, codec
+limits, timeouts or feature matrices changed. Each native call remains
+non-preemptible; the tests do not establish a hard dispatch latency bound.

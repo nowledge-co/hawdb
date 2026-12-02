@@ -713,6 +713,66 @@ impl RelationalRowPageRootReader {
         Ok(())
     }
 
+    /// Retention discovery keeps its files and ordering witness over host
+    /// dispatch boundaries instead of rescanning a table prefix on resume.
+    pub(crate) fn retention_generations(
+        &self,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<u64, RelationalRowPagePublicationError>> + Send>,
+        RelationalRowPagePublicationError,
+    > {
+        let reader = self.clone();
+        let mut descriptors = Some(
+            File::open(self.descriptor_path())
+                .map_err(durability("open row-page retention descriptors"))?,
+        );
+        let mut keys =
+            Some(File::open(self.key_path()).map_err(durability("open row-page retention keys"))?);
+        let mut table = 0;
+        let mut offset = 0;
+        let mut previous_upper: Option<Vec<u8>> = None;
+        let mut failed = false;
+        Ok(Box::new(std::iter::from_fn(move || {
+            if failed {
+                return None;
+            }
+            while let Some(root) = reader.manifest.tables.get(table) {
+                if offset == root.page_count {
+                    table += 1;
+                    offset = 0;
+                    previous_upper = None;
+                    continue;
+                }
+                let result = reader
+                    .read_table_page_descriptor_from(
+                        descriptors.as_mut().expect("retention descriptors"),
+                        keys.as_mut().expect("retention keys"),
+                        &root.table,
+                        root,
+                        offset,
+                    )
+                    .and_then(|descriptor| {
+                        if previous_upper.as_ref().is_some_and(|upper| {
+                            upper.as_slice() >= descriptor.lower_bound.as_slice()
+                        }) {
+                            return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                                "table {} row-page bounds overlap or are unordered",
+                                root.table
+                            )));
+                        }
+                        previous_upper = Some(descriptor.upper_bound);
+                        Ok(descriptor.physical_generation)
+                    });
+                offset += 1;
+                failed = result.is_err();
+                return Some(result);
+            }
+            descriptors.take();
+            keys.take();
+            None
+        })))
+    }
+
     pub(super) fn visit_table_pages_with_work_context<F>(
         &self,
         table: &str,

@@ -22,6 +22,9 @@ pub struct CheckpointReclamationContext {
     durable: DurableStore,
     job_id: u64,
     generation_files_reclaimed: bool,
+    generation_cursor: Option<crate::store::durable::GenerationReclamationCursor>,
+    retired_generation_states:
+        std::sync::Mutex<Vec<crate::store::durable::GenerationReclamationCursor>>,
     complete: bool,
     _branch_lease: Option<Arc<crate::ownership::DatabaseDirectoryLease>>,
     _runtime_owner: Option<Arc<crate::file_descriptors::AdmittedRuntimeOwner>>,
@@ -42,6 +45,12 @@ impl Drop for CheckpointReclamationContext {
 }
 
 impl CheckpointReclamationContext {
+    /// Whether the logical job is still discovering/pruning private physical
+    /// generations, before immutable-object marking begins.
+    #[doc(hidden)]
+    pub fn generation_reclamation_pending(&self) -> bool {
+        !self.complete && !self.generation_files_reclaimed
+    }
     /// Advance urgent discard cleanup directly on its owner. Hosts may bypass
     /// their background queue while retaining cancellation, native GC custody
     /// and complete-closure-before-unlink checks. Yield releases publication
@@ -77,13 +86,20 @@ impl CheckpointReclamationContext {
     /// returned owner outside scheduler workers and outside the task-slot lock.
     #[doc(hidden)]
     pub fn take_retired_working_state(&self) -> impl Send + use<> {
-        self.durable.branch_runtime.as_ref().map(|branch| {
+        let marks = self.durable.branch_runtime.as_ref().map(|branch| {
             branch
                 .block_mark_progress
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take_discarded()
-        })
+        });
+        let generations = std::mem::take(
+            &mut *self
+                .retired_generation_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        (marks, generations)
     }
 }
 
@@ -101,6 +117,8 @@ impl GraphStore {
             durable,
             job_id: NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation_files_reclaimed: false,
+            generation_cursor: None,
+            retired_generation_states: Default::default(),
             complete: false,
             _branch_lease: self.branch_lease.clone(),
             _runtime_owner: self.branch_runtime_owner.clone(),
@@ -167,10 +185,74 @@ impl CheckpointCandidate {
         }
         work.checkpoint().map_err(HawDBError::from_storage_error)?;
         if !context.generation_files_reclaimed {
-            durable.reclaim_generation_files_for_job(generation, previous, pins);
-            context.generation_files_reclaimed = true;
-            if should_yield() {
-                return Ok(ReclamationStep::Yield);
+            if !durable
+                .claim_reclamation_job(context.job_id)
+                .unwrap_or(false)
+            {
+                durable.defer_generation_reclamation();
+                context.complete = true;
+                return Ok(ReclamationStep::Complete(()));
+            }
+            if context
+                .generation_cursor
+                .as_ref()
+                .is_some_and(|cursor| !cursor.matches_pins(pins))
+                && let Some(old) = context.generation_cursor.take()
+            {
+                context
+                    .retired_generation_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(old);
+            }
+            if context.generation_cursor.is_none() {
+                match crate::store::durable::GenerationReclamationCursor::new(
+                    durable, generation, previous, pins,
+                ) {
+                    Ok(cursor) => context.generation_cursor = Some(cursor),
+                    Err(_) => {
+                        durable.finish_generation_reclamation_for_job(
+                            crate::store::durable::GenerationReclamationDebt {
+                                retry_required: true,
+                                ..Default::default()
+                            },
+                        );
+                        context.generation_files_reclaimed = true;
+                    }
+                }
+            }
+            while let Some(cursor) = context.generation_cursor.as_mut() {
+                let result = cursor.advance(durable, work);
+                let debt = match result {
+                    Ok(ReclamationStep::Yield) => {
+                        if should_yield() {
+                            return Ok(ReclamationStep::Yield);
+                        }
+                        continue;
+                    }
+                    Ok(ReclamationStep::Complete(debt)) => debt,
+                    Err(_) => {
+                        work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                        crate::store::durable::GenerationReclamationDebt {
+                            retry_required: true,
+                            ..Default::default()
+                        }
+                    }
+                };
+                durable.finish_generation_reclamation_for_job(debt);
+                let old = context
+                    .generation_cursor
+                    .take()
+                    .expect("completed generation cursor");
+                context
+                    .retired_generation_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(old);
+                context.generation_files_reclaimed = true;
+                if should_yield() {
+                    return Ok(ReclamationStep::Yield);
+                }
             }
         }
         let result = match context._branch_lease.as_deref() {
