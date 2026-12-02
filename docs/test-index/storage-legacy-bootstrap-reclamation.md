@@ -1,6 +1,6 @@
 # Legacy root-layout bootstrap generation is reclaimed (#2162)
 
-Owner: `api::tests::object_reclamation::legacy_bootstrap_generation_is_reclaimed_after_main_moves_on`; `api::tests::object_reclamation::interrupted_legacy_retirement_is_completed_by_the_next_open`; `api::tests::object_reclamation::fresh_empty_bootstrap_root_is_released_after_first_checkpoint`; `api::tests::object_reclamation::child_forked_at_bootstrap_root_keeps_it_until_deleted`; `api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup`; `store::immutable_root::tests::object_reclamation` (hawdb-storage)
+Owner: `api::tests::object_reclamation::legacy_bootstrap_generation_is_reclaimed_after_main_moves_on`; `api::tests::object_reclamation::interrupted_legacy_retirement_is_completed_by_the_next_open`; `api::tests::object_reclamation::fresh_empty_bootstrap_root_is_released_after_first_checkpoint`; `api::tests::object_reclamation::child_forked_at_bootstrap_root_keeps_it_until_deleted`; `api::tests::object_reclamation::read_only_open_never_retires_legacy_files`; `api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup`; `store::immutable_root::tests::object_reclamation` (hawdb-storage)
 Lane: `//:hawdb_unit_general_tests` (root `api::tests::object_reclamation` cases); `//crates/storage:hawdb_storage_tests` (storage cases); the `api::tests::power_loss` case belongs to the existing weekly/Windows power-loss owners (docs/BRANCH_POWER_LOSS_QUALIFICATION.md), not to `//:hawdb_unit_test_support_tests`
 Replay: `cargo test --locked -p hawdb --lib api::tests::object_reclamation`; `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup -- --test-threads=1`; `cargo test --locked -p hawdb-storage --lib object_reclamation`
 
@@ -32,6 +32,11 @@ bootstrap closure as a reclamation root forever (an LDBC SF0.1 import kept
   before `main` checkpoints records the bootstrap root as its baseline; it
   survives `main`'s checkpoints and sweeps with a complete closure and is
   reclaimed after the child is deleted.
+- `read_only_open_never_retires_legacy_files`: with all adopted files restored
+  (crash before the unlinks), a read-only open plus a query leaves every file
+  in the project byte-identical with unchanged length and mtime and keeps all
+  legacy files; the next writable open removes them. Moving the retirement
+  ahead of the read-only check makes this test fail.
 - `legacy_root_retirement_cuts_reopen_and_finish_cleanup` (power-loss
   recorder): cuts before the first adopted-file unlink and before/after one in
   the middle, with lost and fully persisted unsynchronized operations

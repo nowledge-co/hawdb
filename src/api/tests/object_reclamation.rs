@@ -5,7 +5,7 @@
 //! branch head, creation base root and pinned reader keeps its closure
 //! (#1736).
 
-use crate::{BranchCreateRequest, BranchSelector, Database, Value};
+use crate::{BranchCreateRequest, BranchSelector, Database, DatabaseConfig, Value};
 use hawdb_storage::immutable_object::ImmutableObjectStore;
 use hawdb_storage::sealed_root::SealedRoot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -567,6 +567,75 @@ fn interrupted_legacy_retirement_is_completed_by_the_next_open() {
     let mut database = Database::open(&path).unwrap();
     assert_eq!(memory_count(&mut database), 34);
     assert_legacy_row(&mut database, 0);
+    drop(database);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// Retiring the adopted legacy files is a writable-open action only: a
+/// read-only open of a project whose legacy files are still present (a crash
+/// before the unlinks) leaves every file byte, length, and mtime unchanged,
+/// and the next writable open removes them (#2162).
+#[test]
+fn read_only_open_never_retires_legacy_files() {
+    fn snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let file_type = entry.file_type().unwrap();
+                if file_type.is_dir() {
+                    pending.push(entry.path());
+                } else if file_type.is_file() {
+                    let metadata = entry.metadata().unwrap();
+                    files.insert(
+                        entry.path().strip_prefix(root).unwrap().to_path_buf(),
+                        (
+                            std::fs::read(entry.path()).unwrap(),
+                            metadata.modified().unwrap(),
+                        ),
+                    );
+                }
+            }
+        }
+        files
+    }
+
+    let path = super::unique_test_dir("legacy_bootstrap_read_only");
+    write_legacy_root_layout(&path, 16);
+    drop(Database::open(&path).unwrap());
+    let base = main_base_digest(&path);
+    let bindings = legacy_bindings(&path, &base);
+    assert!(bindings.len() > 2);
+    for name in &bindings {
+        restore_legacy_file(&path, &base, name);
+    }
+    assert_eq!(present_legacy_files(&path, &bindings).len(), bindings.len());
+    let before = snapshot(&path);
+    {
+        let mut database = Database::open_with_config(
+            &path,
+            DatabaseConfig {
+                read_only: true,
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(memory_count(&mut database), 16);
+    }
+    assert_eq!(
+        present_legacy_files(&path, &bindings).len(),
+        bindings.len(),
+        "a read-only open must not retire legacy files"
+    );
+    assert!(
+        before == snapshot(&path),
+        "a read-only open must not change any file"
+    );
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    assert_eq!(memory_count(&mut database), 16);
     drop(database);
     let _ = std::fs::remove_dir_all(path);
 }
