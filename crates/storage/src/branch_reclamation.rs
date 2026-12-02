@@ -392,14 +392,39 @@ fn reclaim_owned_project_inner(
         let mut store =
             ImmutableObjectStore::open(object_root).map_err(HawDBError::from_storage_error)?;
         let mut retained_roots = Vec::new();
-        for record in catalog
+        let project_root = directory.parent().ok_or_else(|| {
+            HawDBError::StorageIntegrity("branch directory has no project root".into())
+        })?;
+        for (record, entry) in catalog
             .branches
             .iter()
-            .filter(|record| record.state != branch_catalog::BranchState::Deleted)
+            .zip(&branches)
+            .filter(|(record, _)| record.state != branch_catalog::BranchState::Deleted)
         {
             let Some(digest) = record.base_root_digest else {
                 continue;
             };
+            // Main's own creation baseline is its bootstrap root. It is only
+            // compared against main's head at physical generation 1; once
+            // that head moved on, children forked from it retain it through
+            // their own records, and otherwise it is released after the
+            // legacy root files it adopted are gone (#2162).
+            if record.parent_id.is_none()
+                && entry
+                    .sealed_root
+                    .is_some_and(|head| *head.sha256.as_bytes() != digest)
+                && (catalog.branches.iter().any(|child| {
+                    child.parent_id.is_some()
+                        && child.state != branch_catalog::BranchState::Deleted
+                        && child.base_root_digest == Some(digest)
+                }) || crate::legacy_bootstrap::main_base_root_released(
+                    project_root,
+                    &store,
+                    digest,
+                )?)
+            {
+                continue;
+            }
             let root =
                 store.sealed_root_by_digest(hawdb_integrity::Sha256Digest::from_bytes(digest))?;
             let Some(root) = root else {

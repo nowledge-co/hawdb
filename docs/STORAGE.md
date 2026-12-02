@@ -852,7 +852,8 @@ nothing new to publish retries it only while debt remains. Liveness is the
 project-wide mark that explicit `reclaim_branch_storage` uses: the durable head
 of every non-deleted catalog branch, every catalog creation base root (a child
 or sibling starts from a sealed parent root that may be older than the parent's
-current head), and every root registered by a live owner (each runtime's head,
+current head; `main`'s own base, its bootstrap root, only until `main`'s head
+selects another root, see below), and every root registered by a live owner (each runtime's head,
 reader snapshots, prepared checkpoint candidates and handoffs, derived-artifact
 jobs). An active owner without a root registration defers the pass. The pass
 holds the catalog metadata lock, which serializes every object publication and
@@ -860,7 +861,20 @@ root registration, from its catalog read to its last removal; an automatic pass
 that finds the lock held is deferred rather than waiting behind a publication.
 The one publication outside that lock is the bootstrap of `main`
 (`initialize_immutable_root_head`), which runs before `main` is a `Ready`
-catalog branch; a sweep requires a `Ready` owner, so none can run yet. A
+catalog branch; a sweep requires a `Ready` owner, so none can run yet.
+Bootstrapping a database whose root already holds a legacy root-layout
+generation adopts those files into `main`'s bootstrap root by hard link. They
+are not a recovery fallback once the project selector replaced the legacy
+manifest (open, admission and doctor use the branch layout; an older
+single-root binary rejects the selector), so every writable open of a
+published project unlinks the adopted files named by the bootstrap root's
+checkpoint bindings, after synchronizing the project directory so the selector
+is durable first. Only single-component, generation-numbered artifact names
+whose file length matches the bound object are removed; earlier legacy
+generations the bootstrap did not adopt, legacy WAL files and other root files
+are left alone. The removal is idempotent: a crash or failure part way leaves
+the rest for the next open, and reclamation keeps the bootstrap root (and its
+list of names) until none remains. A
 writer's own pre-publication revalidation of its `Ready` record waits for the
 lock, so another owner's publication or sweep cannot fail its checkpoint as
 busy (branch admission still reports a held lock as busy).
@@ -919,8 +933,14 @@ retries it. A crash between head publication and removal leaves only
 unreachable objects for a later pass. After a checkpoint the store holds the
 selected head's closure, the closure of the head it superseded while a pinned
 reader or branch closure still references it, and the catalog creation
-baseline of each branch (for `main`, the root it was created or bootstrapped
-from). Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
+baseline of each child branch. `main`'s catalog record keeps its bootstrap
+root digest (admission compares it with `main`'s head at physical generation
+1), but once `main`'s durable head selects another root that bootstrap root is
+no longer a reclamation root of its own: it stays only while a child forked
+from it, a pinned reader or a retained head still references it, or while a
+legacy root-layout file it adopted remains at the project root
+([#2162](https://github.com/nowledge-co/hawdb/issues/2162)); its absence is
+then not integrity damage. Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
 parked source before publication; that stale source would otherwise pin the
 superseded immutable root through the sweep. The next automatic attempt
 recaptures the advanced runtime. The default mode keeps the parked source and

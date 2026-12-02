@@ -88,7 +88,7 @@ fn admitted_foreground_request_cannot_wait_for_retirement_using_its_only_cpu() {
         next += 1;
         assert!(next < 320);
     }
-    let base = fixture.0.join("checkpoint.1.hawdb");
+    let base = selected_branch_checkpoint(&fixture.0);
     let bytes = std::fs::read(&base).unwrap();
     let (waiting, blocked) = mpsc::channel();
     control.lock().unwrap().frontend_wait_probe = Some(waiting);

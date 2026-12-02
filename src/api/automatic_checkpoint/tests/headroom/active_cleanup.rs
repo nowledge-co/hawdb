@@ -77,7 +77,7 @@ fn foreground_wakeup_does_not_bypass_active_retirement_safety_fence() {
         next += 1;
         assert!(next < 320);
     }
-    let base = fixture.0.join("checkpoint.1.hawdb");
+    let base = selected_branch_checkpoint(&fixture.0);
     let bytes = std::fs::read(&base).unwrap();
     let epoch_before = control.lock().unwrap().debt.unwrap().commit_epoch;
     let (waiting, blocked) = mpsc::channel();
