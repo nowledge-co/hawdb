@@ -72,26 +72,46 @@ pub(super) fn slice_operations(policy: &LocalQosPolicy, estimated: usize) -> usi
 #[derive(Debug)]
 pub(in crate::out_of_core::generation_writer) struct SliceGate<'a> {
     scheduler: &'a LocalQosScheduler,
+    /// The next slice's request; its operations are set per slice.
     request: WorkRequest,
     slice: usize,
+    /// Estimated operations of the merge not yet admitted by any slice.
+    remaining: usize,
+    /// Documents the current permit admits, and how many it has copied.
+    admitted: usize,
     copied: usize,
     permit: Option<LocalQosPermit>,
+    /// A later slice was refused: the merge stopped part way, as a task stop
+    /// would, and the next selection must shrink.
+    refused: bool,
 }
 
 impl<'a> SliceGate<'a> {
-    /// `permit` was admitted for `request`, the first slice.
+    /// `permit` was admitted for `request`, the first slice of a merge of
+    /// `total` estimated operations. Later slices request the same
+    /// operations, the last one only what remains.
     pub(super) fn new(
         scheduler: &'a LocalQosScheduler,
         request: WorkRequest,
         permit: LocalQosPermit,
+        total: usize,
     ) -> Self {
+        let slice = request.estimated_operations.max(1);
         Self {
             scheduler,
-            slice: request.estimated_operations.max(1),
             request,
+            slice,
+            remaining: total.saturating_sub(slice),
+            admitted: slice,
             copied: 0,
             permit: Some(permit),
+            refused: false,
         }
+    }
+
+    /// Whether a slice after the first was refused.
+    pub(super) const fn refused(&self) -> bool {
+        self.refused
     }
 
     /// Admits one more copied document. Once the current slice is used up,
@@ -100,10 +120,20 @@ impl<'a> SliceGate<'a> {
     /// rejection, or a deferral that outlasts [`MAX_SLICE_WAIT`], is the
     /// scheduler's typed refusal (`RuntimeAdmissionRefused`; retryable for a
     /// deferral, since every slice fits the policy's limits at idle).
+    ///
+    /// The local QoS scheduler has no queued or waiting admission (the
+    /// governor's FIFO waiters are a different budget), so the next slice is
+    /// polled with `try_start`.
     pub(super) fn admit(&mut self, task: &RuntimeTaskContext) -> Result<()> {
+        self.admit_document(task)?;
+        // Observed under the permit the document is copied with.
         #[cfg(test)]
         hook::observe(self.scheduler, hook::Event::Copy);
-        if self.copied < self.slice {
+        Ok(())
+    }
+
+    fn admit_document(&mut self, task: &RuntimeTaskContext) -> Result<()> {
+        if self.copied < self.admitted {
             self.copied += 1;
             return Ok(());
         }
@@ -112,6 +142,10 @@ impl<'a> SliceGate<'a> {
         }
         #[cfg(test)]
         hook::observe(self.scheduler, hook::Event::Yield);
+        // Visible documents never exceed the estimate; stay admitted if a
+        // count were ever off.
+        let next = self.slice.min(self.remaining).max(1);
+        self.request.estimated_operations = next;
         let started = Instant::now();
         let bound = max_slice_wait();
         let mut backoff = FIRST_BACKOFF;
@@ -120,6 +154,8 @@ impl<'a> SliceGate<'a> {
             let admission = match self.scheduler.try_start(self.request.clone()) {
                 Ok(permit) => {
                     self.permit = Some(permit);
+                    self.remaining = self.remaining.saturating_sub(next);
+                    self.admitted = next;
                     self.copied = 1;
                     return Ok(());
                 }
@@ -131,6 +167,7 @@ impl<'a> SliceGate<'a> {
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
+            self.refused = true;
             return Err(
                 match admission.refusal_error(
                     self.scheduler.policy(),
@@ -160,38 +197,39 @@ impl<'a> SliceGate<'a> {
     }
 }
 
-/// How many consecutive scheduled attempts deferred or rejected the same
-/// selection, per root (#2155). The selection is keyed by the active
-/// generation and its first and last segment IDs; a different selection
-/// starts over at one, and a completed attempt or an empty selection clears
-/// it. Per process and advisory, as the window throttle.
-pub(super) mod deferrals {
+/// Consecutive scheduled compaction rounds per root that did not complete a
+/// merge (#2155): deferred or rejected before staging, or failed (a refused
+/// slice, a task stop or any other error). Only a completed merge or an empty
+/// selection clears it. It is not keyed by the selection, because a stopped
+/// or refused merge shrinks the next selection. Per process and advisory, as
+/// the window throttle.
+pub(super) mod unfinished_rounds {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    /// `(generation, first_segment_id, last_segment_id)`.
-    pub(in super::super) type Key = (u64, u64, u64);
+    static ROUNDS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
-    static SELECTIONS: Mutex<BTreeMap<PathBuf, (Key, u64)>> = Mutex::new(BTreeMap::new());
-
-    /// Records one more deferral of `key` and returns the consecutive count.
-    pub(in super::super) fn record(root: &Path, key: Key) -> u64 {
-        let Ok(mut selections) = SELECTIONS.lock() else {
-            return 1;
+    /// Records one more unfinished round and returns the consecutive count.
+    pub(in super::super) fn record(root: &Path) -> u64 {
+        let Ok(mut rounds) = ROUNDS.lock() else {
+            return 0;
         };
-        let entry = selections.entry(root.to_path_buf()).or_insert((key, 0));
-        if entry.0 != key {
-            *entry = (key, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        entry.1
+        let count = rounds.entry(root.to_path_buf()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
     }
 
     pub(in super::super) fn clear(root: &Path) {
-        if let Ok(mut selections) = SELECTIONS.lock() {
-            selections.remove(root);
+        if let Ok(mut rounds) = ROUNDS.lock() {
+            rounds.remove(root);
         }
+    }
+
+    pub(in super::super) fn count(root: &Path) -> u64 {
+        ROUNDS
+            .lock()
+            .map_or(0, |rounds| rounds.get(root).copied().unwrap_or(0))
     }
 }
 

@@ -1576,7 +1576,7 @@ fn scheduled_compaction_slices_never_hold_more_than_the_per_work_limit() {
             report.stop_reason(),
             SearchOutOfCoreSegmentCompactionStopReason::Completed
         );
-        assert_eq!(report.consecutive_deferrals_same_selection(), 0);
+        assert_eq!(report.consecutive_unfinished_rounds(), 0);
         let observed = observed.borrow();
         let copies = observed
             .iter()
@@ -1594,12 +1594,15 @@ fn scheduled_compaction_slices_never_hold_more_than_the_per_work_limit() {
             vec![0, 0],
             "interleaved {interleaved}"
         );
-        assert!(
+        // Slices of three, the last one only the two documents left.
+        assert_eq!(
             observed
                 .iter()
                 .filter(|(event, _)| *event == Event::Copy)
-                .all(|(_, running)| *running == 3),
-            "{observed:?}"
+                .map(|(_, running)| *running)
+                .collect::<Vec<_>>(),
+            vec![3, 3, 3, 3, 3, 3, 2, 2],
+            "interleaved {interleaved}"
         );
         assert_eq!(scheduler.state().running_background_operations, 0);
         let compacted = SearchOutOfCoreReader::open(&root).unwrap();
@@ -1680,44 +1683,61 @@ fn scheduled_compaction_waiting_for_a_slice_stops_with_its_task() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Arms the slice hook so that other background work takes `operations`
+/// once the first slice of a merge released its permit, and bounds the wait
+/// for the next slice to 20 ms. The permit lands in the returned cell.
+#[cfg(feature = "background-maintenance")]
+fn occupy_after_the_first_slice(
+    operations: usize,
+) -> std::rc::Rc<std::cell::RefCell<Option<hawdb_qos::LocalQosPermit>>> {
+    use super::super::compaction::slice_hook::{self, Event};
+    let occupier = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let cell = std::rc::Rc::clone(&occupier);
+    slice_hook::arm(move |scheduler, event| {
+        if event == Event::Yield && cell.borrow().is_none() {
+            *cell.borrow_mut() = Some(
+                scheduler
+                    .try_start(WorkRequest::background(WorkClass::Analytics, operations))
+                    .unwrap(),
+            );
+        }
+    });
+    slice_hook::set_max_slice_wait(std::time::Duration::from_millis(20));
+    occupier
+}
+
+#[cfg(feature = "background-maintenance")]
+fn unfinished_rounds(root: &Path) -> u64 {
+    SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds(root)
+}
+
 /// Contention between slices is bounded: a slice deferred past the wait bound
-/// fails the merge with a retryable typed refusal, not a task stop, so the
-/// stage is dropped and the next selection is not shrunk.
+/// fails the merge with a retryable typed refusal and drops its stage. As a
+/// deadline stop, it halves the next selection's input, and a later round
+/// finishes the merge.
 #[test]
 #[cfg(feature = "background-maintenance")]
-fn scheduled_compaction_refuses_retryably_when_a_slice_waits_too_long() {
-    use super::super::compaction::slice_hook::{self, Event};
-    use super::super::compaction::window_cap_for_tests;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+fn sliced_merge_refused_mid_way_finishes_in_a_later_round() {
+    use super::super::compaction::{slice_hook, window_cap_for_tests};
 
-    let root = eight_document_root("scheduled_compaction_slice_wait", false);
+    let root = eight_document_root("sliced_merge_refused_mid_way", false);
     let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let documents = reader.hydrate_documents(&ids(8)).unwrap().documents;
     let before = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
-    let cap = window_cap_for_tests(&root);
+    assert_eq!(window_cap_for_tests(&root), u64::MAX);
     let scheduler = three_operation_scheduler();
-    let occupier = Rc::new(RefCell::new(None));
-    {
-        let occupier = Rc::clone(&occupier);
-        slice_hook::arm(move |scheduler, event| {
-            if event == Event::Yield && occupier.borrow().is_none() {
-                *occupier.borrow_mut() = Some(
-                    scheduler
-                        .try_start(WorkRequest::background(WorkClass::Analytics, 3))
-                        .unwrap(),
-                );
-            }
-        });
-    }
-    slice_hook::set_max_slice_wait(std::time::Duration::from_millis(20));
+    let schedule = || {
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
+            &reader,
+            &scheduler,
+            policy(256 * 1024 * 1024),
+            BackgroundWorkHint::default(),
+            Default::default(),
+        )
+    };
+    let occupier = occupy_after_the_first_slice(3);
     let started = std::time::Instant::now();
-    let result = SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
-        &reader,
-        &scheduler,
-        policy(256 * 1024 * 1024),
-        BackgroundWorkHint::default(),
-        Default::default(),
-    );
+    let result = schedule();
     let elapsed = started.elapsed();
     slice_hook::disarm();
 
@@ -1731,6 +1751,8 @@ fn scheduled_compaction_refuses_retryably_when_a_slice_waits_too_long() {
         elapsed >= std::time::Duration::from_millis(20),
         "{elapsed:?}"
     );
+    assert_eq!(unfinished_rounds(&root), 1);
+    assert!(window_cap_for_tests(&root) < u64::MAX);
     assert_eq!(scheduler.state().running_background_operations, 3);
     occupier.borrow_mut().take().unwrap().finish();
     assert_eq!(scheduler.state().running_background_operations, 0);
@@ -1739,9 +1761,67 @@ fn scheduled_compaction_refuses_retryably_when_a_slice_waits_too_long() {
         before
     );
     assert_eq!(stage_directories(&root), 0);
-    assert_eq!(window_cap_for_tests(&root), cap);
 
-    // Once the contention is gone, the same selection completes.
+    // The halved cap admits no window of two; the uncapped fallback pair
+    // still merges.
+    let report = schedule().unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    assert_eq!(report.consecutive_unfinished_rounds(), 0);
+    assert_eq!(unfinished_rounds(&root), 0);
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    let compacted = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(compacted.manifest.segments.len(), 1);
+    assert_eq!(
+        compacted.hydrate_documents(&ids(8)).unwrap().documents,
+        documents
+    );
+    drop((reader, compacted));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A round deadline that stops a sliced merge in its second slice leaves
+/// nothing behind, and the next round finishes the merge.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn sliced_merge_stopped_by_its_deadline_finishes_in_a_later_round() {
+    use super::super::compaction::{stop_after, window_cap_for_tests};
+
+    let root = eight_document_root("sliced_merge_stopped", false);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let documents = reader.hydrate_documents(&ids(8)).unwrap().documents;
+    let before = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let scheduler = three_operation_scheduler();
+    let token = RuntimeCancellationToken::new();
+    // Cancelled at the fifth copied document: in the second slice of three.
+    stop_after::arm(4, token.clone());
+    let result =
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
+            &reader,
+            &scheduler,
+            policy(256 * 1024 * 1024),
+            BackgroundWorkHint::default(),
+            Default::default(),
+            RuntimeTaskContext::without_deadline(token),
+        );
+    stop_after::disarm();
+
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, HawDBError::RuntimeTaskStopped(_)),
+        "{error:?}"
+    );
+    assert_eq!(unfinished_rounds(&root), 1);
+    assert!(window_cap_for_tests(&root) < u64::MAX);
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    assert_eq!(
+        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before
+    );
+    assert_eq!(stage_directories(&root), 0);
+
     let report = SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
         &reader,
         &scheduler,
@@ -1754,82 +1834,201 @@ fn scheduled_compaction_refuses_retryably_when_a_slice_waits_too_long() {
         report.stop_reason(),
         SearchOutOfCoreSegmentCompactionStopReason::Completed
     );
-    drop(reader);
+    assert_eq!(report.consecutive_unfinished_rounds(), 0);
+    assert_eq!(unfinished_rounds(&root), 0);
+    let compacted = SearchOutOfCoreReader::open(&root).unwrap();
+    assert_eq!(compacted.manifest.segments.len(), 1);
+    assert_eq!(
+        compacted.hydrate_documents(&ids(8)).unwrap().documents,
+        documents
+    );
+    drop((reader, compacted));
     fs::remove_dir_all(root).unwrap();
 }
 
-/// The report counts consecutive deferrals of one selection, so a host can
-/// tell a postponed merge from one that can never be admitted.
+/// Every round that does not complete a merge counts, per root, even as
+/// failed rounds shrink the selection; only a completed merge or an empty
+/// selection resets the count.
 #[test]
 #[cfg(feature = "background-maintenance")]
-fn scheduled_compaction_counts_consecutive_deferrals_of_the_same_selection() {
-    let schedule = |reader: &SearchOutOfCoreReader, scheduler: &LocalQosScheduler| {
-        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
-            reader,
-            scheduler,
-            policy(256 * 1024 * 1024),
-            BackgroundWorkHint::default(),
-            Default::default(),
-        )
-        .unwrap()
-    };
+fn scheduled_compaction_counts_consecutive_unfinished_rounds() {
+    use super::super::compaction::{slice_hook, stop_after, window_cap_for_tests};
 
-    let root = append_only_root("scheduled_compaction_deferral_count", 2);
+    let root = append_only_root("scheduled_compaction_unfinished_rounds", 8);
     let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let documents = reader.hydrate_documents(&ids(8)).unwrap().documents;
+    let policy = SearchOutOfCoreSegmentCompactionPolicy::default();
+    // One operation per slice: every merge of two or more documents yields.
     let scheduler = LocalQosScheduler::new(LocalQosPolicy {
-        max_background_operations: Some(2),
-        max_total_background_operations: Some(2),
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
         ..LocalQosPolicy::default()
     });
+    let schedule = |task: RuntimeTaskContext| {
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
+            &reader,
+            &scheduler,
+            policy,
+            BackgroundWorkHint::default(),
+            Default::default(),
+            task,
+        )
+    };
+    let planned = || {
+        SearchOutOfCoreGenerationWriter::segment_compaction_work_plan(
+            &reader,
+            policy,
+            BackgroundWorkHint::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .request
+        .estimated_operations
+    };
+    assert_eq!(unfinished_rounds(&root), 0);
+
+    // 1: deferred before staging; the selection is unchanged.
     let running = scheduler
         .try_start(WorkRequest::background(WorkClass::Analytics, 1))
         .unwrap();
-    for expected in 1..=2 {
-        let report = schedule(&reader, &scheduler);
-        assert_eq!(
-            report.stop_reason(),
-            SearchOutOfCoreSegmentCompactionStopReason::Deferred(
-                QosAdmissionCode::TotalBackgroundLimitExceeded
-            )
-        );
-        assert_eq!(report.consecutive_deferrals_same_selection(), expected);
-    }
+    let report = schedule(RuntimeTaskContext::default()).unwrap();
     running.finish();
-    let report = schedule(&reader, &scheduler);
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Deferred(
+            QosAdmissionCode::TotalBackgroundLimitExceeded
+        )
+    );
+    assert_eq!(report.consecutive_unfinished_rounds(), 1);
+    assert_eq!(unfinished_rounds(&root), 1);
+    assert_eq!(window_cap_for_tests(&root), u64::MAX);
+
+    // 2 and 3: refused mid-way; each shrinks the next selection.
+    let mut selected = planned();
+    assert_eq!(selected, 8);
+    let mut cap = window_cap_for_tests(&root);
+    for expected in 2..=3 {
+        let occupier = occupy_after_the_first_slice(1);
+        let error = schedule(RuntimeTaskContext::default()).unwrap_err();
+        slice_hook::disarm();
+        occupier.borrow_mut().take().unwrap().finish();
+        assert!(
+            matches!(&error, HawDBError::RuntimeAdmissionRefused(_)) && error.is_retryable(),
+            "{error:?}"
+        );
+        assert_eq!(unfinished_rounds(&root), expected);
+        assert!(window_cap_for_tests(&root) < cap);
+        cap = window_cap_for_tests(&root);
+        let next = planned();
+        assert!(next < selected, "{next} after {selected}");
+        selected = next;
+    }
+
+    // 4: stopped by the task.
+    let token = RuntimeCancellationToken::new();
+    stop_after::arm(0, token.clone());
+    let error = schedule(RuntimeTaskContext::without_deadline(token)).unwrap_err();
+    stop_after::disarm();
+    assert!(
+        matches!(error, HawDBError::RuntimeTaskStopped(_)),
+        "{error:?}"
+    );
+    assert_eq!(unfinished_rounds(&root), 4);
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    assert_eq!(stage_directories(&root), 0);
+
+    // A completed merge resets it.
+    let report = schedule(RuntimeTaskContext::default()).unwrap();
     assert_eq!(
         report.stop_reason(),
         SearchOutOfCoreSegmentCompactionStopReason::Completed
     );
-    assert_eq!(report.consecutive_deferrals_same_selection(), 0);
-    let reader = SearchOutOfCoreReader::open(&root).unwrap();
-    let report = schedule(&reader, &scheduler);
+    assert_eq!(report.consecutive_unfinished_rounds(), 0);
+    assert_eq!(unfinished_rounds(&root), 0);
+    let compacted = SearchOutOfCoreReader::open(&root).unwrap();
+    assert!(compacted.manifest.segments.len() < 8);
     assert_eq!(
-        report.stop_reason(),
-        SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+        compacted.hydrate_documents(&ids(8)).unwrap().documents,
+        documents
     );
-    assert_eq!(report.consecutive_deferrals_same_selection(), 0);
-    drop(reader);
+    drop((reader, compacted));
     fs::remove_dir_all(root).unwrap();
 
     // A zero limit admits no background work: the merge is not sliced into
-    // nothing, and the count keeps growing.
-    let root = append_only_root("scheduled_compaction_deferral_count_zero", 2);
+    // nothing, and the count keeps growing until a round finds nothing.
+    let root = append_only_root("scheduled_compaction_unfinished_rounds_zero", 2);
     let reader = SearchOutOfCoreReader::open(&root).unwrap();
     let scheduler = LocalQosScheduler::new(LocalQosPolicy {
         max_total_background_operations: Some(0),
         ..LocalQosPolicy::default()
     });
     for expected in 1..=3 {
-        let report = schedule(&reader, &scheduler);
+        let report = SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
+            &reader,
+            &scheduler,
+            policy,
+            BackgroundWorkHint::default(),
+            Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             report.stop_reason(),
             SearchOutOfCoreSegmentCompactionStopReason::Deferred(
                 QosAdmissionCode::TotalBackgroundLimitExceeded
             )
         );
-        assert_eq!(report.consecutive_deferrals_same_selection(), expected);
+        assert_eq!(report.consecutive_unfinished_rounds(), expected);
     }
     assert_eq!(stage_directories(&root), 0);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The tenant budget is what the tenant has left for the whole merge: a merge
+/// larger than it is deferred before staging even though one slice fits.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn scheduled_compaction_checks_the_tenant_budget_against_the_whole_merge() {
+    let root = eight_document_root("scheduled_compaction_tenant_whole_merge", false);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let before = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let scheduler = three_operation_scheduler();
+    let schedule = |remaining| {
+        SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
+            &reader,
+            &scheduler,
+            policy(256 * 1024 * 1024),
+            BackgroundWorkHint {
+                tenant_budget_remaining_operations: Some(remaining),
+                ..BackgroundWorkHint::default()
+            },
+            Default::default(),
+        )
+        .unwrap()
+    };
+
+    // Five operations left: more than a slice of three, fewer than eight.
+    let report = schedule(5);
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Deferred(
+            QosAdmissionCode::TenantBudgetExceeded
+        )
+    );
+    assert!(report.compaction().is_none());
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    assert_eq!(
+        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before
+    );
+    assert_eq!(stage_directories(&root), 0);
+
+    let report = schedule(8);
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    assert_eq!(scheduler.state().running_background_operations, 0);
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }

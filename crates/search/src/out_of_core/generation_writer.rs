@@ -769,21 +769,31 @@ impl SearchOutOfCoreGenerationWriter {
     ///
     /// The merge is admitted in slices (#2155): each permit covers at most the
     /// smallest of the scheduler's per-work, projection class and total
-    /// background limits, and the merge exchanges it for the next slice's
-    /// permit as it copies documents. If the next slice is deferred, the merge
-    /// retries with a short backoff (1 ms doubling to 50 ms) for at most 5
-    /// seconds per slice. A cancellation or deadline meanwhile fails it with
+    /// background limits (the last slice only the documents that remain), and
+    /// the merge exchanges it for the next slice's permit as it copies
+    /// documents. If the next slice is deferred, the merge retries with a
+    /// short backoff (1 ms doubling to 50 ms) for at most 5 seconds per slice.
+    /// A cancellation or deadline meanwhile fails it with
     /// `RuntimeTaskStopped`; when the 5 seconds run out it fails with the
     /// scheduler's retryable `RuntimeAdmissionRefused` (code
     /// `background_task_saturated`), drops its stage and releases every
     /// permit, so contention never holds the merge's runtime admission
-    /// indefinitely. Unlike a task stop, that refusal does not shrink the
-    /// next selection; retry the call once background work drains.
+    /// indefinitely. Either failure halves the input of the next round's
+    /// selection, as a deadline stop always has; the failed merge's progress
+    /// is not carried over, but each failure halves the next input, so the
+    /// redone work totals at most twice the first attempt's, down to the
+    /// smallest adjacent pair, which selection always admits.
     ///
     /// `BackgroundWorkHint::tenant_budget_remaining_operations` is checked
-    /// per admitted slice, like every other operation limit: the scheduled
-    /// path checks the tenant budget per admitted slice, not against the
-    /// whole merge's document count that the work plan reports.
+    /// against the whole merge's estimated operations (one per source
+    /// document), not per slice: a merge larger than the tenant's remaining
+    /// budget is `Deferred(TenantBudgetExceeded)`.
+    ///
+    /// Every round that does not complete a merge (deferred, rejected or
+    /// failed) advances
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`];
+    /// read it after a failed round with
+    /// [`Self::consecutive_unfinished_compaction_rounds`].
     pub fn compact_scheduled_background_segments(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -810,7 +820,7 @@ impl SearchOutOfCoreGenerationWriter {
     /// the scheduler's typed `RuntimeAdmissionRefused` (retryable for a
     /// deferral), and a stop while waiting for one fails it with
     /// `RuntimeTaskStopped`; either drops the stage. The tenant budget in
-    /// `hint` is checked per admitted slice.
+    /// `hint` is checked against the whole merge.
     pub fn compact_scheduled_background_segments_with_context(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -820,6 +830,17 @@ impl SearchOutOfCoreGenerationWriter {
         task: RuntimeTaskContext,
     ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
         compaction::scheduled(reader, scheduler, policy, hint, options, task, None)
+    }
+
+    /// Consecutive scheduled compaction rounds over `root` that did not
+    /// complete a merge, as
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`]
+    /// reports it; zero if the last round completed a merge or found nothing
+    /// to merge, or none ran in this process. `root` is the path the reader
+    /// was opened with. A failed round returns no report, so a host reads the
+    /// count here.
+    pub fn consecutive_unfinished_compaction_rounds(root: &std::path::Path) -> u64 {
+        compaction::consecutive_unfinished_rounds(root)
     }
 
     /// Stages one bounded segment compaction without publishing it.
