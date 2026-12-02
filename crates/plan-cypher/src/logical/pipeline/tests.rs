@@ -1995,3 +1995,49 @@ fn node_product_keeps_whole_predicate_above_when_a_conjunct_can_fail() {
         assert!(leaves.values().all(Option::is_none), "{query}");
     }
 }
+
+#[test]
+fn create_node_lists_bind_every_node_and_return_variable() {
+    let parameters = BTreeMap::from([("id".into(), Value::Int(7))]);
+    let statement =
+        hawdb_cypher::parse("CREATE (a:A {id: $id}), (:B), (c:C {id: 9}) RETURN a.id, c.id")
+            .unwrap();
+    let plan = crate::plan_with_params(&statement, &parameters).unwrap();
+    let LogicalPlan::MutationReturn { mutation, returns } = plan else {
+        panic!("expected RETURN")
+    };
+    let LogicalPlan::CreateNodes { nodes } = *mutation else {
+        panic!("expected node batch")
+    };
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.label.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B", "C"]
+    );
+    assert_eq!(nodes[0].properties["id"], Value::Int(7));
+    assert_eq!(
+        returns
+            .bindings
+            .iter()
+            .map(|binding| (binding.variable.as_str(), binding.column.as_str()))
+            .collect::<Vec<_>>(),
+        [("a", "node_0_id"), ("c", "node_2_id")]
+    );
+    for query in [
+        "CREATE (a:A), (a:B)",
+        "CREATE (:A), (b)",
+        "CREATE (:A), (:B:C)",
+        "CREATE (:A), (b:B {id: $missing})",
+        "CREATE p = (:A), (:B)",
+        "CREATE (:A), (:B)-[:R]->(:C)",
+        "MATCH (m:M) CREATE (:A), (:B)",
+        "CREATE (a:A), (:B) RETURN unknown.id",
+    ] {
+        assert!(
+            plan_pipeline_query(query, &BTreeMap::new()).is_err(),
+            "{query}"
+        );
+    }
+}

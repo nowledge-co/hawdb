@@ -3888,6 +3888,8 @@ no row and no write when MATCH finds nothing; refusals of unbound variables and
 result modifiers with no write; output row/payload refusals that leave no
 partial write on `Database`, explicit and concurrent transactions and
 concurrent autocommit; transaction visibility and rollback; and WAL reopen.
+Comma-separated independent node creation is covered by the
+[node-list CREATE family](test-index/cypher-create-node-lists.md) (#2120).
 `mutation_returns::delete` covers `DELETE`/`DETACH DELETE ... RETURN`: the
 guarded orphan-entity cleanup returning `e.id` only for a match, `count(*)`
 over several deleted rows and `0` without a match, deleted nodes returned

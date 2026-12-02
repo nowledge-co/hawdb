@@ -583,3 +583,55 @@ fn mutation_lowering_differential_campaign() {
     assert_eq!(cases, 256 * 18);
     eprintln!("mutation lowering: 256 seeds, {cases} command/error cases");
 }
+
+#[test]
+fn create_node_lists_execute_through_the_storage_neutral_batch_contract() {
+    use hawdb_plan_cypher::{MutationReturn, MutationReturnState, NodeCreate};
+    let mut store = hawdb_storage::store::GraphStore::default();
+    let mut catalog = hawdb_core::Catalog::default();
+    let create = || PhysicalPlan::CreateNodes {
+        nodes: vec![
+            NodeCreate {
+                label: "A".into(),
+                properties: BTreeMap::new(),
+            },
+            NodeCreate {
+                label: "B".into(),
+                properties: BTreeMap::new(),
+            },
+        ],
+    };
+    let rows = execute_mutation_with_store(
+        &create(),
+        &mut catalog,
+        &mut store,
+        hawdb_storage::mutation::MutationLimits::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    let plan = PhysicalPlan::MutationReturn {
+        mutation: Box::new(create()),
+        returns: MutationReturn {
+            state: MutationReturnState::Written,
+            bindings: Vec::new(),
+            mode: SetNodePropertiesReturnMode::Count {
+                name: "total".into(),
+            },
+            offset: 0,
+            limit: None,
+        },
+    };
+    let rows = execute_mutation_with_store(
+        &plan,
+        &mut catalog,
+        &mut store,
+        hawdb_storage::mutation::MutationLimits::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![BTreeMap::from([("total".into(), Value::Int(1))])]
+    );
+}

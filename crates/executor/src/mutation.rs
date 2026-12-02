@@ -49,7 +49,8 @@ pub use preflight::{
     MutationExecution,
 };
 pub use returns::{
-    mutation_return_command, mutation_return_staging_limits, project_mutation_return_rows,
+    mutation_return_command, mutation_return_staging_limits, project_mutation_plan_return_rows,
+    project_mutation_return_rows,
 };
 pub use staged::{EndpointResolutionReport, StagedCharge, StagedMutations};
 
@@ -65,6 +66,9 @@ pub fn mutation_returns_rows(plan: &PhysicalPlan) -> bool {
 
 pub fn mutation_command(plan: &PhysicalPlan) -> Result<Option<GraphMutation>> {
     match plan {
+        PhysicalPlan::CreateNodes { .. } => Err(HawDBError::Semantic(
+            "multi-node CREATE requires the atomic batch execution path".into(),
+        )),
         // Its values depend on the rows of its read input.
         PhysicalPlan::MatchSetExec(_) => Err(HawDBError::Semantic(
             "MATCH ... SET with row-evaluated values requires the database query runtime"

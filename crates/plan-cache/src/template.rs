@@ -1516,6 +1516,7 @@ fn bind_physical_plan(plan: &mut PhysicalPlan, parameters: BindingAction<'_>) ->
         | PhysicalPlan::VectorSeedScan { .. }
         | PhysicalPlan::TextSeedScan { .. }
         | PhysicalPlan::CreateNode { .. }
+        | PhysicalPlan::CreateNodes { .. }
         | PhysicalPlan::UnwindMutation { .. }
         // LOAD CSV keeps its parameter name, resolved again at execution.
         | PhysicalPlan::LoadCsvMutation { .. }

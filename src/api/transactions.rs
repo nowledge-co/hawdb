@@ -446,7 +446,19 @@ pub(super) fn execute_graph_transaction_plan(
                         task_context,
                     )?;
                     let (mutations, _charge) = staged.into_parts();
-                    transaction.stage_mutations_with_limits(mutations, mutation_limits)?
+                    if matches!(
+                        &optimized.physical_plan,
+                        PhysicalPlan::MutationReturn { .. }
+                    ) {
+                        transaction.stage_mutations_without_commit_rows(
+                            mutations,
+                            hawdb_executor::mutation::mutation_return_staging_limits(
+                                mutation_limits,
+                            ),
+                        )?
+                    } else {
+                        transaction.stage_mutations_with_limits(mutations, mutation_limits)?
+                    }
                 }
                 None => {
                     let command = if let PhysicalPlan::MutationReturn { mutation, .. } =
@@ -501,9 +513,9 @@ pub(super) fn execute_graph_transaction_plan(
                 }
             };
             let returned_rows = match &optimized.physical_plan {
-                PhysicalPlan::MutationReturn { returns, .. } => {
-                    Some(hawdb_executor::mutation::project_mutation_return_rows(
-                        returns,
+                PhysicalPlan::MutationReturn { .. } => {
+                    Some(hawdb_executor::mutation::project_mutation_plan_return_rows(
+                        &optimized.physical_plan,
                         transaction.catalog(),
                         hawdb_executor::store::MutationReturnStores {
                             before: statement_savepoint.store(),

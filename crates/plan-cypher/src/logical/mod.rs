@@ -301,6 +301,14 @@ impl<P> MatchSet<P> {
     }
 }
 
+/// One independent node in a single atomic CREATE pattern list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCreate {
+    pub label: String,
+    pub properties: BTreeMap<String, Value>,
+}
+hawdb_core::impl_retained_heap_for_struct!(NodeCreate { label, properties });
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogicalPlan {
     CreateNodeLabel {
@@ -402,6 +410,9 @@ pub enum LogicalPlan {
         output_external_id: bool,
     },
     VectorIndexSearch(Box<VectorIndexScan<LogicalPlan>>),
+    CreateNodes {
+        nodes: Vec<crate::NodeCreate>,
+    },
     CreateNode {
         label: String,
         properties: BTreeMap<String, Value>,

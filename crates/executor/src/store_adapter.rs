@@ -821,17 +821,15 @@ impl GraphExecutionWrite for GraphStore {
         GraphStore::delete_node_ids_counted(self, catalog, ids, detach, limits)
     }
 
-    fn commit_mutation_with_output(
+    fn commit_mutations_with_output(
         &mut self,
         catalog: &mut Catalog,
-        mutation: GraphMutation,
+        mutations: Vec<GraphMutation>,
         limits: MutationLimits,
         project: &mut crate::store::MutationOutputProjector<'_>,
     ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
-        // The transaction workspace is a private snapshot: projection reads
-        // the mutated state, and nothing is published unless it succeeds.
         let mut transaction = self.begin_mutation_transaction(catalog);
-        let summary = transaction.stage_mutation_without_commit_rows(mutation, limits)?;
+        let summary = transaction.stage_mutations_without_commit_rows(mutations, limits)?;
         let rows = project(
             transaction.catalog(),
             crate::store::MutationReturnStores {
@@ -847,5 +845,15 @@ impl GraphExecutionWrite for GraphStore {
             limits,
         )?;
         Ok((rows, summary.counters))
+    }
+
+    fn commit_mutation_with_output(
+        &mut self,
+        catalog: &mut Catalog,
+        mutation: GraphMutation,
+        limits: MutationLimits,
+        project: &mut crate::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
+        self.commit_mutations_with_output(catalog, vec![mutation], limits, project)
     }
 }

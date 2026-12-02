@@ -478,6 +478,7 @@ pub fn validate_node_visibility_predicates(
         | LogicalPlan::TextSeed { .. }
         | LogicalPlan::VectorSeed { .. }
         | LogicalPlan::CreateNode { .. }
+        | LogicalPlan::CreateNodes { .. }
         | LogicalPlan::Unwind { .. }
         | LogicalPlan::UnwindMutation { .. }
         | LogicalPlan::LoadCsvMutation { .. }

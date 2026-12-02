@@ -192,9 +192,26 @@ Tracked in [#1397](https://github.com/nowledge-co/hawdb/issues/1397).
 
 ## Mutation RETURN
 
-A `CREATE` may end in `RETURN`, with Kùzu semantics: one row per created
-node or relationship, describing it as the statement left it, including
-declared property `DEFAULT`s. For example:
+A standalone `CREATE` accepts comma-separated independent node patterns,
+with or without `RETURN` ([#2120](https://github.com/nowledge-co/hawdb/issues/2120)):
+
+```cypher
+CREATE (:Probe {id: 'one'}), (:Probe {id: 'two'})
+CREATE (a:Probe {id: $one}), (b:Other {id: $two}) RETURN a.id, b.id
+```
+
+All nodes are bound and validated as one statement and committed as one atomic
+batch. A failure in a later pattern, a constraint, a resource limit or the
+RETURN projection writes none of the nodes; in an explicit transaction it
+restores the statement savepoint and retains earlier statements. Every node
+requires exactly one label; named variables must be distinct. Lists containing relationship
+patterns or preceded by MATCH/UNWIND remain unsupported.
+
+A `CREATE` may end in `RETURN`, with Kùzu semantics: one row per input binding,
+describing the created entities as the statement left them, including declared
+property `DEFAULT`s. A standalone node-pattern list has one input binding:
+`RETURN a, b` returns one row containing both nodes, and `count(*)` or
+`count(a)` is `1`, including when some or all nodes are anonymous. For example:
 
 ```cypher
 CREATE (o:Completion {id: $id, body: $body}) RETURN o.id
@@ -209,7 +226,7 @@ relationship and target variables. `RETURN` may reference only these
 variables of the CREATE pattern: an anonymous node or relationship binds
 nothing, and any other name is refused at planning (`unknown variable`). Items may be properties, whole entities,
 scalar expressions and aliases. A single `count(*)` or `count(variable)` returns
-one row with the number of created entities, `0` when MATCH found nothing.
+one row with the number of resulting bindings, `0` when MATCH found nothing.
 `SKIP` and `LIMIT` select returned rows only; the mutation applies to every
 matched row. Other aggregates, `DISTINCT`, `WHERE`, `ORDER BY` and further
 clauses are refused before any write.
