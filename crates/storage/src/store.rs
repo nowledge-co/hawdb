@@ -1162,6 +1162,7 @@ pub struct GraphStore {
     node_tombstones: CowSegment<BTreeSet<NodeId>>,
     relationship_tombstones: CowSegment<BTreeSet<RelId>>,
     residency_mode: StorageResidencyMode,
+    checkpoint_block_mode: crate::config::CheckpointBlockMode,
     auto_materialize_checkpoint_bytes: u64,
     max_out_of_core_delta_bytes: Option<u64>,
     post_wal_apply_poisoned: Arc<AtomicBool>,
@@ -2217,6 +2218,7 @@ impl GraphStore {
             node_tombstones: CowSegment::default(),
             relationship_tombstones: CowSegment::default(),
             residency_mode: replay_config.residency_mode,
+            checkpoint_block_mode: replay_config.checkpoint_block_mode,
             auto_materialize_checkpoint_bytes: replay_config.auto_materialize_checkpoint_bytes,
             max_out_of_core_delta_bytes: replay_config.max_out_of_core_delta_bytes,
             post_wal_apply_poisoned: Arc::new(AtomicBool::new(false)),
@@ -2764,6 +2766,7 @@ impl GraphStore {
             node_tombstones: self.node_tombstones.clone(),
             relationship_tombstones: self.relationship_tombstones.clone(),
             residency_mode: self.residency_mode,
+            checkpoint_block_mode: self.checkpoint_block_mode,
             auto_materialize_checkpoint_bytes: self.auto_materialize_checkpoint_bytes,
             max_out_of_core_delta_bytes: self.max_out_of_core_delta_bytes,
             post_wal_apply_poisoned: Arc::clone(&self.post_wal_apply_poisoned),
@@ -4363,6 +4366,10 @@ impl hawdb_storage::graph_engine::GraphReadEngine for GraphStore {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "store/snapshot_retention_tests.rs"]
 mod snapshot_retention_tests;
+
+#[cfg(test)]
+#[path = "store/block_checkpoint_tests.rs"]
+mod block_checkpoint_tests;
 
 #[cfg(test)]
 mod tests {

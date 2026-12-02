@@ -25,6 +25,12 @@ use crate::immutable_object::{ObjectKind, ObjectReference};
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::fmt::{self, Display, Formatter};
 
+mod preparation;
+pub(crate) use preparation::TablePreparation;
+
+mod stream;
+pub(crate) use stream::{TableDecoder, TableStream};
+
 pub const BLOCK_TABLE_MAGIC: &[u8; 8] = b"SKNBLT01";
 pub const BLOCK_TABLE_FORMAT_VERSION: u16 = 2;
 pub const BLOCK_TABLE_HEADER_BYTES: usize = 16;
@@ -66,6 +72,10 @@ impl CheckpointBlockTable {
         let table = Self { entries };
         table.validate()?;
         Ok(table)
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<CheckpointBlockEntry> {
+        self.entries
     }
 
     pub fn entries(&self) -> &[CheckpointBlockEntry] {
@@ -260,22 +270,7 @@ pub fn encode(table: &CheckpointBlockTable) -> Result<Vec<u8>, CheckpointBlockTa
     encoded.extend_from_slice(&entry_count.to_le_bytes());
     encoded.extend_from_slice(&0u16.to_le_bytes());
     for entry in &table.entries {
-        encoded.push(entry.kind as u8);
-        encoded.push(u8::from(entry.spill_namespace.is_some()) * FLAG_SPILL_NAMESPACE);
-        encoded.extend_from_slice(&entry.bucket_start.to_le_bytes());
-        encoded.extend_from_slice(&entry.bucket_end.to_le_bytes());
-        encoded.extend_from_slice(&entry.first_key.to_le_bytes());
-        encoded.extend_from_slice(&entry.last_key.to_le_bytes());
-        encoded.extend_from_slice(&entry.part.to_le_bytes());
-        encoded.extend_from_slice(&entry.record_count.to_le_bytes());
-        encoded.extend_from_slice(&entry.block.format_version.to_le_bytes());
-        encoded.extend_from_slice(&entry.block.byte_length.to_le_bytes());
-        encoded.extend_from_slice(entry.block.sha256.as_bytes());
-        encoded.extend_from_slice(
-            &entry
-                .spill_namespace
-                .map_or([0; SHA256_BYTES], |digest| *digest.as_bytes()),
-        );
+        preparation::append_entry(entry, &mut encoded);
     }
     debug_assert_eq!(
         encoded.len(),
@@ -293,6 +288,34 @@ pub fn decode(encoded: &[u8]) -> Result<CheckpointBlockTable, CheckpointBlockTab
             "checkpoint block table is shorter than its header and digest",
         ));
     }
+    let entry_count = decode_header(&encoded[..BLOCK_TABLE_HEADER_BYTES], encoded.len())?;
+    let total = encoded.len();
+    let content_len = total - BLOCK_TABLE_DIGEST_BYTES;
+    let mut hasher = IntegrityHasher::new();
+    hasher.update(&encoded[..content_len]);
+    let expected = hasher.finish().sha256;
+    let actual = Sha256Digest::from_bytes(
+        encoded[content_len..]
+            .try_into()
+            .expect("fixed table digest length"),
+    );
+    if expected != actual {
+        return Err(CheckpointBlockTableError::Corrupt(
+            "checkpoint block table digest mismatch",
+        ));
+    }
+
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut offset = BLOCK_TABLE_HEADER_BYTES;
+    for _ in 0..entry_count {
+        let end = offset + BLOCK_TABLE_ENTRY_BYTES;
+        entries.push(decode_entry(&encoded[offset..end])?);
+        offset = end;
+    }
+    CheckpointBlockTable::new(entries)
+}
+
+fn decode_header(encoded: &[u8], encoded_len: usize) -> Result<usize, CheckpointBlockTableError> {
     if &encoded[..8] != BLOCK_TABLE_MAGIC {
         return Err(CheckpointBlockTableError::Corrupt(
             "checkpoint block table magic is invalid",
@@ -331,7 +354,7 @@ pub fn decode(encoded: &[u8]) -> Result<CheckpointBlockTable, CheckpointBlockTab
         .ok_or(CheckpointBlockTableError::Corrupt(
             "checkpoint block table length overflows usize",
         ))?;
-    if total != encoded.len() {
+    if total != encoded_len {
         return Err(CheckpointBlockTableError::Corrupt(
             "checkpoint block table length does not match its entry count",
         ));
@@ -342,78 +365,59 @@ pub fn decode(encoded: &[u8]) -> Result<CheckpointBlockTable, CheckpointBlockTab
             max: MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
         });
     }
-    let content_len = total - BLOCK_TABLE_DIGEST_BYTES;
-    let mut hasher = IntegrityHasher::new();
-    hasher.update(&encoded[..content_len]);
-    let expected = hasher.finish().sha256;
-    let actual = Sha256Digest::from_bytes(
-        encoded[content_len..]
-            .try_into()
-            .expect("fixed table digest length"),
-    );
-    if expected != actual {
+    Ok(entry_count)
+}
+
+fn decode_entry(entry: &[u8]) -> Result<CheckpointBlockEntry, CheckpointBlockTableError> {
+    let kind = CheckpointBlockKind::try_from(entry[0]).map_err(|_| {
+        CheckpointBlockTableError::Corrupt("checkpoint block table kind is invalid")
+    })?;
+    let flags = entry[1];
+    if flags & !KNOWN_FLAGS != 0 {
         return Err(CheckpointBlockTableError::Corrupt(
-            "checkpoint block table digest mismatch",
+            "checkpoint block table entry has reserved flags set",
         ));
     }
-
-    let mut entries = Vec::with_capacity(entry_count);
-    let mut offset = BLOCK_TABLE_HEADER_BYTES;
-    for _ in 0..entry_count {
-        let end = offset + BLOCK_TABLE_ENTRY_BYTES;
-        let entry = &encoded[offset..end];
-        let kind = CheckpointBlockKind::try_from(entry[0]).map_err(|_| {
-            CheckpointBlockTableError::Corrupt("checkpoint block table kind is invalid")
-        })?;
-        let flags = entry[1];
-        if flags & !KNOWN_FLAGS != 0 {
+    let bucket_start = u64::from_le_bytes(entry[2..10].try_into().expect("fixed bucket start"));
+    let bucket_end = u64::from_le_bytes(entry[10..18].try_into().expect("fixed bucket end"));
+    let first_key = u64::from_le_bytes(entry[18..26].try_into().expect("fixed first key"));
+    let last_key = u64::from_le_bytes(entry[26..34].try_into().expect("fixed last key"));
+    let part = u32::from_le_bytes(entry[34..38].try_into().expect("fixed part"));
+    let record_count = u32::from_le_bytes(entry[38..42].try_into().expect("fixed record count"));
+    let block_format_version =
+        u16::from_le_bytes(entry[42..44].try_into().expect("fixed block version"));
+    let byte_length = u64::from_le_bytes(entry[44..52].try_into().expect("fixed block length"));
+    let digest = Sha256Digest::from_bytes(entry[52..84].try_into().expect("fixed block digest"));
+    let spill_namespace = if flags & FLAG_SPILL_NAMESPACE != 0 {
+        let digest =
+            Sha256Digest::from_bytes(entry[84..116].try_into().expect("fixed spill namespace"));
+        Some(digest)
+    } else {
+        if entry[84..116].iter().any(|byte| *byte != 0) {
             return Err(CheckpointBlockTableError::Corrupt(
-                "checkpoint block table entry has reserved flags set",
+                "checkpoint block table has a spill namespace without its flag",
             ));
         }
-        let bucket_start = u64::from_le_bytes(entry[2..10].try_into().expect("fixed bucket start"));
-        let bucket_end = u64::from_le_bytes(entry[10..18].try_into().expect("fixed bucket end"));
-        let first_key = u64::from_le_bytes(entry[18..26].try_into().expect("fixed first key"));
-        let last_key = u64::from_le_bytes(entry[26..34].try_into().expect("fixed last key"));
-        let part = u32::from_le_bytes(entry[34..38].try_into().expect("fixed part"));
-        let record_count =
-            u32::from_le_bytes(entry[38..42].try_into().expect("fixed record count"));
-        let block_format_version =
-            u16::from_le_bytes(entry[42..44].try_into().expect("fixed block version"));
-        let byte_length = u64::from_le_bytes(entry[44..52].try_into().expect("fixed block length"));
-        let digest =
-            Sha256Digest::from_bytes(entry[52..84].try_into().expect("fixed block digest"));
-        let spill_namespace = if flags & FLAG_SPILL_NAMESPACE != 0 {
-            let digest =
-                Sha256Digest::from_bytes(entry[84..116].try_into().expect("fixed spill namespace"));
-            Some(digest)
-        } else {
-            if entry[84..116].iter().any(|byte| *byte != 0) {
-                return Err(CheckpointBlockTableError::Corrupt(
-                    "checkpoint block table has a spill namespace without its flag",
-                ));
-            }
-            None
-        };
-        entries.push(CheckpointBlockEntry {
-            kind,
-            bucket_start,
-            bucket_end,
-            first_key,
-            last_key,
-            part,
-            record_count,
-            block: ObjectReference {
-                kind: ObjectKind::CheckpointBlock,
-                format_version: block_format_version,
-                byte_length,
-                sha256: digest,
-            },
-            spill_namespace,
-        });
-        offset = end;
-    }
-    CheckpointBlockTable::new(entries)
+        None
+    };
+    let decoded = CheckpointBlockEntry {
+        kind,
+        bucket_start,
+        bucket_end,
+        first_key,
+        last_key,
+        part,
+        record_count,
+        block: ObjectReference {
+            kind: ObjectKind::CheckpointBlock,
+            format_version: block_format_version,
+            byte_length,
+            sha256: digest,
+        },
+        spill_namespace,
+    };
+    validate_entry(&decoded)?;
+    Ok(decoded)
 }
 
 impl CheckpointBlockTable {

@@ -31,12 +31,14 @@ mod segment;
 pub use codec::{
     decode_append_wal_batch, encode_append_wal_batch, AppendDecodeLimits, AppendWalBatch,
 };
-pub(crate) use publication::AppendCheckpointPublicationRequest;
 pub use publication::{
     append_generation_manifest_file, append_segment_file, AppendGenerationArtifacts,
     AppendGenerationManifest, AppendGenerationReader, AppendPublicationConfig,
     AppendPublicationPhase, AppendPublicationReport, AppendPublicationState, AppendPublisher,
     AppendSegmentBinding,
+};
+pub(crate) use publication::{
+    AppendCheckpointPublicationRequest, AppendRetentionCursor, AppendRetentionStep,
 };
 pub use segment::{
     AppendSegmentArtifactMetadata, AppendSegmentBlockDescriptor, AppendSegmentConfig,

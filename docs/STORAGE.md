@@ -216,6 +216,16 @@ Version 8 ([#1960](https://github.com/nowledge-co/hawdb/issues/1960)) writes
 the outer manifest `hawdb-storage-v3` described above. It is the first format
 change since 0.38.0; releases that support only v2 refuse a v3 manifest.
 
+Version 9 ([#2020](https://github.com/nowledge-co/hawdb/issues/2020)) adds an
+optional durable-manifest binding to a checkpoint block generation manifest.
+A block-bound generation replaces the monolithic canonical data artifact with
+immutable canonical segment blocks, a block table, paged block descriptors and
+a generation manifest; older readers cannot select that generation and refuse
+the format. The layout is opt-in during activation. A database that never
+selects it keeps the version 8 on-disk codecs, but its
+`PERSISTENT_FORMAT_VERSION` value is 9, so a version 8 reader refuses it. Keep a
+closed copy or a logical dump before opening it with a version 9 release.
+
 #### The first checkpoint by 0.38 or later is one-way
 
 HawDB 0.38 and later open a 0.37 database in place. Opening it, and commits

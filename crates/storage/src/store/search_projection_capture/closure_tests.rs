@@ -584,6 +584,11 @@ fn canonical_preimage_refusals_do_not_poison_the_store() {
 
 #[test]
 fn cold_internal_capture_progresses_with_strict_foreground_capacity() {
+    // The fixture occupies every project slot, including process quota.
+    #[cfg(any(unix, windows))]
+        if crate::file_descriptors::run_descriptor_child("store::search_projection_capture::closure_tests::cold_internal_capture_progresses_with_strict_foreground_capacity") {
+            return;
+        }
     for kind in [
         "node",
         "adjacency",

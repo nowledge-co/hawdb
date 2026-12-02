@@ -557,6 +557,7 @@ impl ConcurrentDatabase {
         // committed during the wait, so its ceiling is re-estimated.
         let source = self.inner.commits.lock()?.checkpoint_source()?;
         let prepared = source.prepare_with(&mut explicit)?;
+        let reclamation_work = explicit.reclamation_work_context();
         let admission = match &mut explicit {
             super::database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
                 Some(&*admission.get_mut())
@@ -573,7 +574,9 @@ impl ConcurrentDatabase {
             runtime.store.reclaim_version_history();
             // Nothing new to publish: still retry object debt left by an
             // earlier post-publication sweep (#1736).
-            runtime.store.retry_pending_object_reclamation();
+            runtime
+                .store
+                .retry_pending_object_reclamation_with_work_context(&reclamation_work);
             return Ok(());
         };
         let mut database = self.inner.commits.lock()?;

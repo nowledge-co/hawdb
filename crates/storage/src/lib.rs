@@ -48,6 +48,8 @@ pub mod cache;
 pub mod canonical;
 pub mod canonical_adjacency;
 #[doc(hidden)]
+pub mod canonical_block;
+#[doc(hidden)]
 pub mod checkpoint;
 #[doc(hidden)]
 pub mod checkpoint_block;

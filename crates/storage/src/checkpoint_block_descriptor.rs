@@ -21,8 +21,8 @@
 //! [`ObjectKind::CheckpointBlockDescriptor`] object, and the root binds the
 //! table identity it was built from.
 //!
-//! The descriptor is not selected by production checkpoints or readers yet.
-//! Manifest binding and reader routing remain Phase 1B work in #2020.
+//! Opt-in canonical block checkpoints bind these descriptors in their durable
+//! generation manifest; the default checkpoint layout remains monolithic.
 
 use crate::checkpoint_block::{
     CheckpointBlockKind, BLOCK_FORMAT_VERSION, MAX_CHECKPOINT_BLOCK_BYTES,
@@ -38,6 +38,9 @@ use crate::immutable_object::{
 };
 use hawdb_integrity::{IntegrityHasher, Sha256Digest, SHA256_BYTES};
 use std::fmt::{self, Display, Formatter};
+
+mod preparation;
+pub(crate) use preparation::{DescriptorPreparation, DescriptorReceipt};
 
 pub const BLOCK_DESCRIPTOR_MAGIC: &[u8; 8] = b"SKNBDS01";
 pub const BLOCK_DESCRIPTOR_FORMAT_VERSION: u16 = 1;
@@ -128,12 +131,23 @@ impl PublishedCheckpointBlockDescriptor {
 
 #[derive(Debug)]
 pub enum CheckpointBlockDescriptorError {
-    UnsupportedVersion { found: u16, supported: u16 },
+    UnsupportedVersion {
+        found: u16,
+        supported: u16,
+    },
     Corrupt(&'static str),
-    TooManyEntries { count: usize, max: usize },
-    TooLarge { bytes: u64, max: u64 },
+    TooManyEntries {
+        count: usize,
+        max: usize,
+    },
+    TooLarge {
+        bytes: u64,
+        max: u64,
+    },
     Table(CheckpointBlockTableError),
     Object(ImmutableObjectError),
+    /// The caller's metadata-read budget cannot cover the remaining closure.
+    MetadataBudgetExceeded,
 }
 
 impl Display for CheckpointBlockDescriptorError {
@@ -154,11 +168,22 @@ impl Display for CheckpointBlockDescriptorError {
             ),
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Object(error) => Display::fmt(error, formatter),
+            Self::MetadataBudgetExceeded => {
+                formatter.write_str("checkpoint block descriptor metadata budget exceeded")
+            }
         }
     }
 }
 
-impl std::error::Error for CheckpointBlockDescriptorError {}
+impl std::error::Error for CheckpointBlockDescriptorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Table(error) => Some(error),
+            Self::Object(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<CheckpointBlockTableError> for CheckpointBlockDescriptorError {
     fn from(error: CheckpointBlockTableError) -> Self {
@@ -333,6 +358,21 @@ pub fn verify_closure(
     expected_table: ObjectReference,
     kind: CheckpointBlockKind,
 ) -> Result<CheckpointBlockDescriptorClosure, CheckpointBlockDescriptorError> {
+    let mut budget = u64::MAX;
+    verify_closure_with_budget(store, descriptor, expected_table, kind, &mut budget)
+}
+
+/// [`verify_closure`] charging every metadata object against `budget` before
+/// it is read. The budget is never exceeded; callers retain every block object
+/// when it refuses.
+pub fn verify_closure_with_budget(
+    store: &ImmutableObjectStore,
+    descriptor: ObjectReference,
+    expected_table: ObjectReference,
+    kind: CheckpointBlockKind,
+    budget: &mut u64,
+) -> Result<CheckpointBlockDescriptorClosure, CheckpointBlockDescriptorError> {
+    charge_metadata(budget, descriptor.byte_length)?;
     let root = read_root(store, descriptor)?;
     if root.kind != kind {
         return Err(CheckpointBlockDescriptorError::Corrupt(
@@ -347,6 +387,7 @@ pub fn verify_closure(
     let mut pages = Vec::new();
     let mut block_count = 0u64;
     for directory_entry in &root.directories {
+        charge_metadata(budget, directory_entry.reference.byte_length)?;
         let directory_page = decode_directory(&store.read(directory_entry.reference)?)?;
         if directory_page.kind != kind {
             return Err(CheckpointBlockDescriptorError::Corrupt(
@@ -372,6 +413,7 @@ pub fn verify_closure(
             ));
         }
         for leaf_entry in &directory_page.leaves {
+            charge_metadata(budget, leaf_entry.reference.byte_length)?;
             let leaf_page = decode_leaf(&store.read(leaf_entry.reference)?)?;
             if leaf_page.kind != kind {
                 return Err(CheckpointBlockDescriptorError::Corrupt(
@@ -535,6 +577,14 @@ fn find_range(entries: &[RangeEntry], key: u64) -> Option<&RangeEntry> {
     entries
         .get(index)
         .filter(|entry| entry.first_key <= key && key <= entry.last_key)
+}
+
+fn charge_metadata(budget: &mut u64, bytes: u64) -> Result<(), CheckpointBlockDescriptorError> {
+    if *budget < bytes {
+        return Err(CheckpointBlockDescriptorError::MetadataBudgetExceeded);
+    }
+    *budget -= bytes;
+    Ok(())
 }
 
 fn descriptor_reference(encoded: &[u8]) -> ObjectReference {
@@ -746,6 +796,35 @@ fn validate_reference(
         ));
     }
     Ok(())
+}
+
+/// Conservative outgoing edges for a reclamation mark. Unlike point lookup,
+/// marking follows every authenticated edge (including the root's table), so
+/// malformed cross-page ranges cannot hide a reachable block from the mark.
+pub(crate) fn reclamation_children(
+    encoded: &[u8],
+) -> Result<Vec<ObjectReference>, CheckpointBlockDescriptorError> {
+    match encoded.get(10).copied() {
+        Some(PAGE_KIND_ROOT) => {
+            let root = decode_root(encoded)?;
+            let mut references = vec![root.table];
+            references.extend(root.directories.into_iter().map(|entry| entry.reference));
+            Ok(references)
+        }
+        Some(PAGE_KIND_DIRECTORY) => Ok(decode_directory(encoded)?
+            .leaves
+            .into_iter()
+            .map(|entry| entry.reference)
+            .collect()),
+        Some(PAGE_KIND_LEAF) => Ok(decode_leaf(encoded)?
+            .blocks
+            .into_iter()
+            .map(|entry| entry.reference)
+            .collect()),
+        _ => Err(CheckpointBlockDescriptorError::Corrupt(
+            "checkpoint block descriptor page type is invalid",
+        )),
+    }
 }
 
 fn decode_root(encoded: &[u8]) -> Result<RootPage, CheckpointBlockDescriptorError> {

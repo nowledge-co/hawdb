@@ -932,6 +932,11 @@ pub(crate) struct PreparedPropertySpillArtifact {
 
 impl PreparedPropertySpillArtifact {
     #[cfg(test)]
+    pub(crate) fn data_published_for_test(&self) -> bool {
+        self.data_published
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish(
         mut self,
         artifact_path: &Path,

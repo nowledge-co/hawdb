@@ -148,7 +148,7 @@ impl CanonicalSegmentReader {
         bytes: &[u8],
     ) -> Result<SegmentBytes, CanonicalSegmentError> {
         let records = RecordValidation {
-            property_keys: self.property_keys(),
+            property_keys: self.record_property_keys(),
             property_spill_count: self
                 .property_spills
                 .as_ref()
@@ -237,7 +237,7 @@ pub(super) fn locate_point_frame(
 /// What a directory build checks in every record of its segment.
 #[derive(Clone, Copy)]
 struct RecordValidation<'a> {
-    property_keys: &'a [String],
+    property_keys: Option<&'a [String]>,
     property_spill_count: Option<u64>,
 }
 

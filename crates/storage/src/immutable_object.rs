@@ -33,7 +33,13 @@ use std::sync::atomic::AtomicU64;
 #[cfg(not(unix))]
 use std::sync::atomic::Ordering;
 
+mod automatic;
+pub(crate) use automatic::AutomaticSweepStep;
+mod block_mark;
+pub(crate) use block_mark::BlockMarkProgress;
+mod preparation;
 mod published;
+pub(crate) use preparation::{ObjectAuthentication, ObjectPublication};
 mod sealed;
 pub(crate) use published::skip_rehash as skip_published_rehash;
 pub(crate) use published::WrittenStamp as ObjectStamp;
@@ -376,6 +382,11 @@ pub(crate) struct ObjectSweepBudget {
     pub max_bytes: u64,
     /// Reachable non-root bytes whose content is re-hashed during mark.
     pub max_verified_reachable_bytes: u64,
+    /// Bytes of block-generation metadata (block manifest, table and every
+    /// descriptor page) read during mark. When exhausted, every block object
+    /// is retained for this pass. Automatic callers retain partial-object
+    /// progress in their admitted runtime; `0` performs no new metadata reads.
+    pub max_closure_metadata_bytes: u64,
     /// Automatic passes retain and report an unreachable object that fails
     /// verification and is not preserved by quarantine evidence, and keep
     /// sweeping. Explicit passes fail closed on it, as before.
@@ -452,6 +463,23 @@ pub struct ImmutableObjectStore {
     poisoned: bool,
     synchronized_kinds: BTreeSet<ObjectKind>,
     namespace_synchronized: bool,
+}
+
+#[derive(Debug)]
+struct ReclamationClosureBudget<'a> {
+    progress: Option<&'a mut BlockMarkProgress>,
+    remaining: u64,
+    retain_all_block_objects: bool,
+}
+
+impl ReclamationClosureBudget<'_> {
+    const fn new(remaining: u64) -> Self {
+        Self {
+            remaining,
+            progress: None,
+            retain_all_block_objects: false,
+        }
+    }
 }
 
 impl ImmutableObjectStore {
@@ -645,10 +673,10 @@ impl ImmutableObjectStore {
     /// Reopen paths use this instead of trusting an object filename or length.
     pub fn read(&self, reference: ObjectReference) -> Result<Vec<u8>, ImmutableObjectError> {
         let path = self.object_path(reference);
-        let metadata = map_io(
-            "read immutable object metadata",
-            fs::symlink_metadata(&path),
-        )?;
+        let metadata = fs::symlink_metadata(&path).map_err(|source| ImmutableObjectError::Io {
+            operation: "read immutable object metadata",
+            source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
+        })?;
         if !metadata.file_type().is_file()
             || metadata.len() != reference.byte_length
             || metadata.len() > self.max_object_bytes
@@ -670,6 +698,130 @@ impl ImmutableObjectStore {
             return Err(ImmutableObjectError::ExistingObjectCorrupt { path });
         }
         Ok(bytes)
+    }
+
+    fn classify_sweep_verification(
+        &self,
+        reference: ObjectReference,
+        verification: Result<(), ImmutableObjectError>,
+        evidence: &crate::branch_abandonment::QuarantinedObjects,
+        skip_unverifiable: bool,
+        report: &mut ObjectSweepReport,
+    ) -> Result<bool, ImmutableObjectError> {
+        match verification {
+            Ok(()) => Ok(true),
+            Err(ImmutableObjectError::Io { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                report.store_objects = report.store_objects.saturating_sub(1);
+                report.store_bytes = report.store_bytes.saturating_sub(reference.byte_length);
+                Ok(false)
+            }
+            Err(error @ ImmutableObjectError::ExistingObjectCorrupt { .. })
+            | Err(error @ ImmutableObjectError::ReferenceMismatch) => {
+                if evidence
+                    .preserves(&self.object_path(reference))
+                    .map_err(|source| ImmutableObjectError::Io {
+                        operation: "verify quarantined source before reclamation",
+                        source: io::Error::other(source),
+                    })?
+                {
+                    Ok(true)
+                } else if skip_unverifiable {
+                    KNOWN_CORRUPT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(corrupt_object_key(self.object_path(reference)));
+                    report.skipped_corrupt_objects += 1;
+                    report.skipped_bytes =
+                        report.skipped_bytes.saturating_add(reference.byte_length);
+                    report.corrupt_object.get_or_insert(reference);
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_sweep_object(
+        &mut self,
+        reference: ObjectReference,
+        report: &mut ObjectSweepReport,
+        touched: &mut BTreeSet<ObjectKind>,
+    ) {
+        let path = self.object_path(reference);
+        let retired = crate::file_descriptors::context_for_path(&path).and_then(|context| {
+            match context.state.existing_immutable_handles() {
+                Some(handles) => handles.retire_unreachable(reference),
+                None => Ok(()),
+            }
+        });
+        let removed = retired.and_then(|()| {
+            crate::branch_reclamation::object_reclamation_failpoint(
+                crate::branch_reclamation::ObjectReclamationFailpoint::Remove,
+            )?;
+            let _ = published::forget_published_object(&path);
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                result => result.map(|()| true),
+            }
+        });
+        match removed {
+            Ok(removed) => {
+                if removed {
+                    touched.insert(reference.kind);
+                }
+                report.reclaimed_objects += 1;
+                report.reclaimed_bytes =
+                    report.reclaimed_bytes.saturating_add(reference.byte_length);
+                report.store_objects = report.store_objects.saturating_sub(1);
+                report.store_bytes = report.store_bytes.saturating_sub(reference.byte_length);
+            }
+            Err(_) => {
+                report.retry_required = true;
+                report.pending_objects += 1;
+                report.pending_bytes = report.pending_bytes.saturating_add(reference.byte_length);
+            }
+        }
+    }
+
+    pub(crate) fn automatic_sweep_step(
+        &mut self,
+        roots: &[ObjectReference],
+        evidence: &crate::branch_abandonment::QuarantinedObjects,
+        progress: &mut BlockMarkProgress,
+        before_first_unlink: &mut dyn FnMut() -> io::Result<()>,
+    ) -> Result<AutomaticSweepStep, ImmutableObjectError> {
+        if self.poisoned {
+            return Err(ImmutableObjectError::PublisherPoisoned);
+        }
+        let mut roots = roots.to_vec();
+        roots.sort_unstable();
+        roots.dedup();
+        if progress
+            .sweep
+            .as_ref()
+            .is_none_or(|sweep| !sweep.matches_roots(&roots))
+        {
+            progress.clear();
+            progress.sweep = Some(automatic::AutomaticSweep::new(self, roots)?);
+        }
+        let work = progress.work().clone();
+        let mut sweep = progress.sweep.take().expect("owned automatic sweep");
+        let result = sweep.advance(self, progress, evidence, &work, before_first_unlink);
+        match result {
+            Ok(AutomaticSweepStep::Pending) => {
+                progress.sweep = Some(sweep);
+                Ok(AutomaticSweepStep::Pending)
+            }
+            result => {
+                progress.sweep = Some(sweep);
+                progress.clear();
+                result
+            }
+        }
     }
 
     /// Authenticate a recovery dependency with bounded memory before making
@@ -754,6 +906,108 @@ impl ImmutableObjectStore {
         Ok(())
     }
 
+    /// Expands one reachability root into its retained dependencies. Returns
+    /// `false` for an ordinary object that the caller must verify itself.
+    fn expand_reclamation_closure(
+        &self,
+        root_index: usize,
+        reference: ObjectReference,
+        pending: &mut Vec<(usize, ObjectReference)>,
+        closure: &mut ReclamationClosureBudget<'_>,
+    ) -> Result<bool, ImmutableObjectError> {
+        if reference.kind == ObjectKind::SealedRoot {
+            let bytes = self.read(reference)?;
+            let sealed = crate::sealed_root::SealedRoot::decode(&bytes)
+                .map_err(|source| ImmutableObjectError::InvalidSealedRoot { source })?;
+            pending.push((root_index, sealed.durable_manifest));
+            pending.extend(
+                sealed
+                    .checkpoint_references
+                    .into_iter()
+                    .map(|reference| (root_index, reference)),
+            );
+            pending.extend(
+                sealed
+                    .sealed_wals
+                    .into_iter()
+                    .map(|wal| (root_index, wal.object)),
+            );
+            return Ok(true);
+        }
+        if reference.kind == ObjectKind::DurableManifest {
+            let bytes = self.read(reference)?;
+            let text = std::str::from_utf8(&bytes).map_err(|source| ImmutableObjectError::Io {
+                operation: "decode durable manifest for reclamation",
+                source: io::Error::new(io::ErrorKind::InvalidData, source),
+            })?;
+            let manifest =
+                crate::durable_manifest::DurableManifest::decode(text).map_err(|source| {
+                    ImmutableObjectError::Io {
+                        operation: "decode durable manifest for reclamation",
+                        source: io::Error::other(source),
+                    }
+                })?;
+            if let (Some(version), Some(len), Some(sha256)) = (
+                manifest.checkpoint_block_manifest_format_version,
+                manifest.checkpoint_block_manifest_encoded_len,
+                manifest.checkpoint_block_manifest_encoded_sha256,
+            ) {
+                let block_manifest = ObjectReference {
+                    kind: ObjectKind::CheckpointBlockManifest,
+                    format_version: version,
+                    byte_length: len,
+                    sha256,
+                };
+                pending.push((root_index, block_manifest));
+            }
+            return Ok(true);
+        }
+        if reference.kind == ObjectKind::CheckpointBlockManifest {
+            if let Some(progress) = closure.progress.as_mut() {
+                match progress.advance(self, reference)? {
+                    Some(references) => pending.extend(
+                        references
+                            .iter()
+                            .copied()
+                            .filter(|child| *child != reference)
+                            .map(|child| (root_index, child)),
+                    ),
+                    None => closure.retain_all_block_objects = true,
+                }
+                return Ok(true);
+            }
+            let references = match crate::checkpoint_block_publication::checkpoint_block_generation_references_with_budget(
+                self,
+                reference,
+                &mut closure.remaining,
+            ) {
+                Ok(references) => references,
+                Err(crate::checkpoint_block_publication::CheckpointBlockPublicationError::MetadataBudgetExceeded) => {
+                    closure.retain_all_block_objects = true;
+                    return Ok(true);
+                }
+                Err(source) => {
+                    return Err(ImmutableObjectError::Io {
+                        operation: "expand block generation reclamation closure",
+                        source: io::Error::other(source),
+                    });
+                }
+            };
+            pending.push((root_index, references.table()));
+            for descriptor in references.descriptors() {
+                pending.push((root_index, descriptor.reference()));
+            }
+            for page in references.descriptor_pages() {
+                pending.push((root_index, *page));
+            }
+            for block in references.blocks() {
+                pending.push((root_index, *block));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Reclaims only explicitly inventoried objects that are unreachable from
     /// the supplied sealed roots.
     ///
@@ -791,24 +1045,13 @@ impl ImmutableObjectStore {
                 continue;
             }
             let validation = (|| {
-                if reference.kind == ObjectKind::SealedRoot {
-                    let bytes = self.read(reference)?;
-                    let sealed = crate::sealed_root::SealedRoot::decode(&bytes)
-                        .map_err(|source| ImmutableObjectError::InvalidSealedRoot { source })?;
-                    pending.push((root_index, sealed.durable_manifest));
-                    pending.extend(
-                        sealed
-                            .checkpoint_references
-                            .into_iter()
-                            .map(|r| (root_index, r)),
-                    );
-                    pending.extend(
-                        sealed
-                            .sealed_wals
-                            .into_iter()
-                            .map(|wal| (root_index, wal.object)),
-                    );
-                } else {
+                let mut closure = ReclamationClosureBudget::new(u64::MAX);
+                if !self.expand_reclamation_closure(
+                    root_index,
+                    reference,
+                    &mut pending,
+                    &mut closure,
+                )? {
                     self.verify(reference)?;
                 }
                 Ok(())
@@ -971,6 +1214,7 @@ impl ImmutableObjectStore {
         evidence: &crate::branch_abandonment::QuarantinedObjects,
         budget: ObjectSweepBudget,
         before_first_unlink: &mut dyn FnMut() -> io::Result<()>,
+        progress: Option<&mut BlockMarkProgress>,
     ) -> Result<ObjectSweepReport, ImmutableObjectError> {
         if self.poisoned {
             return Err(ImmutableObjectError::PublisherPoisoned);
@@ -978,45 +1222,68 @@ impl ImmutableObjectStore {
         let mut reachable = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut verify_budget = budget.max_verified_reachable_bytes;
+        let mut closure_budget = ReclamationClosureBudget::new(budget.max_closure_metadata_bytes);
+        closure_budget.progress = progress;
+        let mut collect_block_roots = closure_budget.progress.is_some();
+        let mut block_roots = Vec::new();
         let mut pending: Vec<_> = roots.iter().copied().enumerate().collect();
-        while let Some((root_index, reference)) = pending.pop() {
-            if !visited.insert(reference) {
+        loop {
+            while let Some((root_index, reference)) = pending.pop() {
+                if !visited.insert(reference) {
+                    continue;
+                }
+                reachable.insert((reference.kind, reference.sha256));
+                if collect_block_roots && reference.kind == ObjectKind::CheckpointBlockManifest {
+                    if block_roots.len() == roots.len() {
+                        return Err(ImmutableObjectError::BranchMetadataIncomplete(
+                            "block root inventory exceeds its admitted input envelope",
+                        ));
+                    }
+                    block_roots.push((root_index, reference));
+                    continue;
+                }
+                let validation = (|| {
+                    if !self.expand_reclamation_closure(
+                        root_index,
+                        reference,
+                        &mut pending,
+                        &mut closure_budget,
+                    )? {
+                        if reference.byte_length <= verify_budget {
+                            verify_budget -= reference.byte_length;
+                            self.verify(reference)?;
+                        } else {
+                            self.check_present(reference)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                validation.map_err(|source| ImmutableObjectError::ReclamationRoot {
+                    root: roots[root_index],
+                    source: Box::new(source),
+                })?;
+            }
+
+            if collect_block_roots {
+                // Discover the entire live root inventory before growing any mark.
+                // In particular, an admission refusal must not leave stale root
+                // charges permanently ahead of a newly selected generation.
+                if let Some(progress) = closure_budget.progress.as_mut() {
+                    progress.retain_roots(&visited);
+                }
+                for (_, root) in &block_roots {
+                    visited.remove(root);
+                }
+                pending = std::mem::take(&mut block_roots);
+                collect_block_roots = false;
                 continue;
             }
-            reachable.insert((reference.kind, reference.sha256));
-            let validation = (|| {
-                if reference.kind == ObjectKind::SealedRoot {
-                    let bytes = self.read(reference)?;
-                    let sealed = crate::sealed_root::SealedRoot::decode(&bytes)
-                        .map_err(|source| ImmutableObjectError::InvalidSealedRoot { source })?;
-                    pending.push((root_index, sealed.durable_manifest));
-                    pending.extend(
-                        sealed
-                            .checkpoint_references
-                            .into_iter()
-                            .map(|r| (root_index, r)),
-                    );
-                    pending.extend(
-                        sealed
-                            .sealed_wals
-                            .into_iter()
-                            .map(|wal| (root_index, wal.object)),
-                    );
-                } else if reference.byte_length <= verify_budget {
-                    verify_budget -= reference.byte_length;
-                    self.verify(reference)?;
-                } else {
-                    self.check_present(reference)?;
-                }
-                Ok(())
-            })();
-            validation.map_err(|source| ImmutableObjectError::ReclamationRoot {
-                root: roots[root_index],
-                source: Box::new(source),
-            })?;
+            break;
         }
-
-        let mut report = ObjectSweepReport::default();
+        let mut report = ObjectSweepReport {
+            retry_required: closure_budget.retain_all_block_objects,
+            ..ObjectSweepReport::default()
+        };
         let mut selected = Vec::new();
         let mut staging = Vec::new();
         let listing = (|| -> io::Result<()> {
@@ -1068,7 +1335,16 @@ impl ImmutableObjectStore {
                     }
                     report.store_objects += 1;
                     report.store_bytes = report.store_bytes.saturating_add(metadata.len());
-                    if reachable.contains(&(kind, sha256)) {
+                    if reachable.contains(&(kind, sha256))
+                        || (closure_budget.retain_all_block_objects
+                            && matches!(
+                                kind,
+                                ObjectKind::CheckpointBlock
+                                    | ObjectKind::CheckpointBlockTable
+                                    | ObjectKind::CheckpointBlockManifest
+                                    | ObjectKind::CheckpointBlockDescriptor
+                            ))
+                    {
                         report.retained_objects += 1;
                         continue;
                     }
@@ -1137,41 +1413,14 @@ impl ImmutableObjectStore {
                 hashed_bytes = hashed_bytes.saturating_add(reference.byte_length);
                 self.verify(reference)
             };
-            match verification {
-                Ok(()) => verified.push(reference),
-                Err(ImmutableObjectError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound =>
-                {
-                    report.store_objects = report.store_objects.saturating_sub(1);
-                    report.store_bytes = report.store_bytes.saturating_sub(reference.byte_length);
-                }
-                Err(error @ ImmutableObjectError::ExistingObjectCorrupt { .. })
-                | Err(error @ ImmutableObjectError::ReferenceMismatch) => {
-                    let preserved =
-                        evidence
-                            .preserves(&self.object_path(reference))
-                            .map_err(|source| ImmutableObjectError::Io {
-                                operation: "verify quarantined source before reclamation",
-                                source: io::Error::other(source),
-                            })?;
-                    if preserved {
-                        verified.push(reference);
-                    } else if budget.skip_unverifiable {
-                        // Keep it as evidence and keep sweeping everything
-                        // else; the host sees it through the report.
-                        KNOWN_CORRUPT
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(corrupt_object_key(self.object_path(reference)));
-                        report.skipped_corrupt_objects += 1;
-                        report.skipped_bytes =
-                            report.skipped_bytes.saturating_add(reference.byte_length);
-                        report.corrupt_object.get_or_insert(reference);
-                    } else {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
+            if self.classify_sweep_verification(
+                reference,
+                verification,
+                evidence,
+                budget.skip_unverifiable,
+                &mut report,
+            )? {
+                verified.push(reference);
             }
         }
         if verified.is_empty() && staging.is_empty() {
@@ -1188,47 +1437,13 @@ impl ImmutableObjectStore {
 
         let mut touched = BTreeSet::new();
         for reference in verified {
-            let path = self.object_path(reference);
-            let retired =
-                crate::file_descriptors::context_for_path(&path).and_then(|context| match context
-                    .state
-                    .existing_immutable_handles()
-                {
-                    Some(handles) => handles.retire_unreachable(reference),
-                    None => Ok(()),
-                });
-            let removed = retired.and_then(|()| {
-                crate::branch_reclamation::object_reclamation_failpoint(
-                    crate::branch_reclamation::ObjectReclamationFailpoint::Remove,
-                )?;
-                // A later publication of the same content gets a new inode;
-                // drop this process's skip-rehash record for the old one.
-                let _ = published::forget_published_object(&path);
-                match fs::remove_file(&path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                    result => result.map(|()| true),
-                }
-            });
-            match removed {
-                Ok(removed) => {
-                    if removed {
-                        touched.insert(reference.kind);
-                    }
-                    report.reclaimed_objects += 1;
-                    report.reclaimed_bytes =
-                        report.reclaimed_bytes.saturating_add(reference.byte_length);
-                    report.store_objects = report.store_objects.saturating_sub(1);
-                    report.store_bytes = report.store_bytes.saturating_sub(reference.byte_length);
-                }
-                Err(_) => {
-                    report.retry_required = true;
-                    report.pending_objects += 1;
-                    report.pending_bytes =
-                        report.pending_bytes.saturating_add(reference.byte_length);
-                }
-            }
+            self.remove_sweep_object(reference, &mut report, &mut touched);
         }
         for (path, bytes) in staging {
+            if preparation::staging_is_live(&path)? {
+                report.retry_required = true;
+                continue;
+            }
             match fs::remove_file(&path) {
                 Ok(()) => {
                     report.reclaimed_staging_files += 1;
@@ -1906,6 +2121,12 @@ mod tests {
         ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, payload)
     }
 
+    fn durable_manifest_bytes() -> Vec<u8> {
+        crate::durable_manifest::DurableManifest::initial_generation()
+            .encode()
+            .into_bytes()
+    }
+
     fn staging_entries(root: &Path) -> usize {
         fs::read_dir(root.join(OBJECTS_DIRECTORY).join(STAGING_DIRECTORY))
             .unwrap()
@@ -2174,9 +2395,9 @@ mod tests {
         let checkpoint_reference =
             ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, checkpoint);
         let wal_reference = ObjectReference::for_bytes(ObjectKind::SealedWal, 1, wal);
-        let manifest = b"manifest bytes";
+        let manifest = durable_manifest_bytes();
         let manifest_reference =
-            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, manifest);
+            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, &manifest);
         let orphan_reference =
             ObjectReference::for_bytes(ObjectKind::CheckpointArtifact, 1, orphan);
         let sealed_root = SealedRoot {
@@ -2201,7 +2422,7 @@ mod tests {
 
         store.publish(checkpoint_reference, checkpoint).unwrap();
         store.publish(wal_reference, wal).unwrap();
-        store.publish(manifest_reference, manifest).unwrap();
+        store.publish(manifest_reference, &manifest).unwrap();
         store.publish(orphan_reference, orphan).unwrap();
         store
             .publish(sealed_root_reference, &sealed_root_bytes)
@@ -2396,11 +2617,12 @@ mod tests {
         let mut store = ImmutableObjectStore::open(&root).unwrap();
         let checkpoint_reference = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"base");
         let wal_reference = ObjectReference::for_bytes(ObjectKind::SealedWal, 1, b"wal");
+        let manifest = durable_manifest_bytes();
         let manifest_reference =
-            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, b"manifest");
+            ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, &manifest);
         store.publish(checkpoint_reference, b"base").unwrap();
         store.publish(wal_reference, b"wal").unwrap();
-        store.publish(manifest_reference, b"manifest").unwrap();
+        store.publish(manifest_reference, &manifest).unwrap();
         let live_root = SealedRoot {
             checkpoint_epoch: 1,
             commit_epoch: 1,

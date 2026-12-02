@@ -525,12 +525,12 @@ fn denied_retirement_manual(concurrent: bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = control.lock().unwrap();
-        if state.retired.is_some() && state.report.deferred_attempts > 0 {
+        if state.retired.is_none() && state.phase == Phase::Idle {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "retirement did not defer: {:?}",
+            "concurrency-only retirement did not complete: {:?}",
             state.report
         );
         drop(state);
@@ -544,11 +544,11 @@ fn denied_retirement_manual(concurrent: bool) {
 }
 
 #[test]
-fn ordinary_manual_completes_while_adopted_retirement_admission_is_denied() {
+fn ordinary_manual_completes_after_gc_under_critical_background_pressure() {
     denied_retirement_manual(false);
 }
 
 #[test]
-fn concurrent_manual_completes_while_adopted_retirement_admission_is_denied() {
+fn concurrent_manual_completes_after_gc_under_critical_background_pressure() {
     denied_retirement_manual(true);
 }

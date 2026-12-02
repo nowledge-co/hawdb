@@ -278,7 +278,7 @@ fn dense_seek_fails_closed_when_the_directory_disagrees() {
         generation,
         segment,
         RecordValidation {
-            property_keys: written.reader.property_keys(),
+            property_keys: Some(written.reader.property_keys()),
             property_spill_count: None,
         },
     )

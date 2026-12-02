@@ -1003,6 +1003,13 @@ mod tests {
 
     #[test]
     fn captured_wal_append_prepays_post_write_descriptor_checks() {
+        // Full-project reservations also consume the shared process allowance.
+        #[cfg(any(unix, windows))]
+        if crate::file_descriptors::run_descriptor_child(
+            "store::durable::wal::tests::captured_wal_append_prepays_post_write_descriptor_checks",
+        ) {
+            return;
+        }
         let root = path();
         let mut catalog = Catalog::default();
         let mut store = GraphStore::open(&root, &mut catalog).unwrap();

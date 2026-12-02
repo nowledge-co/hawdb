@@ -78,6 +78,10 @@ pub(super) struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
+    pub(super) fn consumed_bytes(&self) -> usize {
+        self.position
+    }
+
     pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self::with_allocations(bytes, None)
     }

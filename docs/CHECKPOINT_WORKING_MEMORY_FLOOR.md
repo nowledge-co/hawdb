@@ -1,8 +1,8 @@
 # Checkpoint working-memory floor (#2081)
 
-One checkpoint charges a fixed amount of working memory to the runtime
-governor, independent of store size, plus charges that grow with the
-relational rows changed since the last checkpoint. The fixed part is
+The default monolithic checkpoint charges a fixed amount of working memory to
+the runtime governor, independent of store size, plus charges that grow with
+the relational rows changed since the last checkpoint. The fixed part is
 `hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`; the automatic checkpoint owner
 admits it up front for every round.
 
@@ -79,6 +79,84 @@ diagnostic text. HawDB has no logging facade; hosts read the report.
 Also outside the floor: a spilled value larger than the spill block, and node
 bloom keys of nodes averaging under 18 encoded bytes per (label, property).
 
+### Opt-in canonical block layout
+
+`CheckpointBlockMode::Block` keeps the same up-front floor; that floor is not
+an upper bound or a sufficient capacity guarantee for this opt-in layout.
+Its inline record encoder admits the exact payload before encoding. Retained
+record/key arrays admit both old and replacement capacity before growth;
+their leases survive preparation pauses and are released after a successful
+block flush. Flush scratch covers the simultaneous segment and block
+encodings plus the object-store hash buffer. Bloom words, descriptors and
+block-table entries retain their leases until generation publication.
+
+Unlike the default writer's paged descriptor pipeline, the block writer
+retains generation metadata proportional to the number of blocks. Before
+publication it also admits a conservative temporary bound: eight times the
+sum of in-memory and wire entry sizes per block, two descriptor-value scratch
+buffers, the largest block authentication read, and 64 KiB for hashing.
+These reservations draw on the unused floor first, then request additional
+governor memory. A refusal occurs before the corresponding allocation or
+publication consumes the entry list; the automatic owner releases the round
+as described below. Large inline records and a large block count may therefore
+require capacity above the default floor. Records exceeding the inline codec
+limit select the monolithic property-spill path during sizing preflight.
+
+Candidate branch-root preparation separately authenticates metadata with a
+retained cursor. It streams table bytes into a pre-admitted entry inventory,
+then derives and authenticates one bounded descriptor page at a time. It does
+not reconstruct a complete encoded table or descriptor tree in an uncancellable
+step. Cold project-to-branch import authenticates and copies one data block at
+a time; its admitted block buffer and optional table wire encoding survive
+work refusal until publication completes. Their limits remain the existing
+block/table codec limits. Full table/descriptor binding checks are preserved;
+only a completed verifier can issue the receipt accepted by root construction.
+That receipt retains the original counted native object-directory handle and
+is checked again before root pinning. Descriptor capacity refusal remains typed
+and retains the owned cursor. Catalog publication uses a nonblocking attempt,
+so contention yields work while retaining completed verification and unpublished
+custody. It never makes an incomplete candidate authoritative.
+
+Automatic block reclamation streams tables through one 64 KiB buffer and a
+116-byte wire frame, without retaining the whole wire encoding. Its retained
+reference sets, reachable inventory and deletion inventory have deliberately
+**unbounded per-job memory and I/O**. There is no mark-memory admission ledger,
+per-reference charge, or per-pass byte quota. Codec validity limits still apply;
+they are independent of this maintenance policy. One native project reclamation
+lease serializes logical GC jobs across handles/processes, including yields.
+
+Post-publication automatic object GC starts at `Priority::Low` in the existing
+background MLFQ and returns `TaskProgress::Yield` at cooperative boundaries.
+It retains the same task key, decoder state and logical job through dispatches,
+so feedback and aging continue to apply. The scheduling quantum limits one
+dispatch's time, not how much data a job may finish. Private-generation retention also keeps descriptor and directory cursors over
+Yield. It discovers every retained row-page, overflow and append reference
+before deleting data-root files; append IO/hashing uses 64 KiB steps. Reader-pin
+changes restart discovery. WAL cleanup inventories candidates, verifies the
+selecting head and synchronizes its directory before deletion, and rechecks the
+head before each unlink after Yield. Cancellation releases native GC custody
+and records retry debt. Native filesystem calls are not preemptible. Large retired mark/sweep collections are destroyed by the
+owner outside the worker pool. The publication barrier and governor execution
+slots are released before queueing or yielding; the GC lease excludes only
+another collector, not root publication.
+
+Urgent cleanup after a refused/discarded preparation runs the same typed
+cursor directly on the owner, outside the preparation pool dispatch. It
+releases publication locking between quanta and respects owner cancellation;
+it must free unpublished garbage even if no later checkpoint can publish.
+Explicit synchronous checkpoint/backup/compaction retains its direct library
+path and does not queue behind this low-priority GC. Suspending the automatic
+owner cancels a queued job without waiting for a worker; an active dispatch
+observes cancellation at its next safe boundary. Existing caller admission,
+exclusive storage ownership, durability and full-live-closure-before-unlink
+checks still apply. A changed retained-root inventory restarts marking, and
+cancellation before closure completion removes nothing. Physical failures
+record retry debt without changing the selected generation or acknowledgement.
+The older explicit bounded reclamation API retains its host-selected limits.
+
+The measurements below describe the default monolithic layout, not block-mode
+memory qualification.
+
 ## Charges by source (measured)
 
 `api::automatic_checkpoint::tests::working_memory_floor` attributes every
@@ -130,7 +208,7 @@ once the candidate is published or parked; every memory refusal releases the
 whole round (owner, floor, leases).
 
 The owner's Background-pool admissions (planning, the round owner, execution
-resumes before a publication is requested, and retirement) queue for up to
+resumes before a publication is requested) queue for up to
 `CHECKPOINT_ADMISSION_WAIT` (5 s) at Background rank instead of refusing at
 once (`RuntimeGovernor::admit_waiting_beside`). While queued, immediate
 Background requests that compete with it (host maintenance that re-admits back

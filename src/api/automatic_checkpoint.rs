@@ -14,6 +14,9 @@
 
 //! One checkpoint owner for a fully admitted persistent branch runtime.
 
+#[path = "automatic_checkpoint/reclamation.rs"]
+mod reclamation;
+
 use super::{Catalog, DatabaseConfig, GraphStore, LocalQosScheduler, ReaderPins};
 use crate::error::{HawDBError, Result};
 use hawdb_core::{RuntimeMemoryError, RuntimeTaskContext};
@@ -312,6 +315,7 @@ struct PreparationReport {
     admission_denial: Option<RuntimeAdmissionError>,
     memory_denial: Option<RuntimeMemoryError>,
     operation_failed: bool,
+    discard_cleanup_pending: bool,
     progress: Option<Arc<AtomicU64>>,
     oversized_records: Option<Arc<hawdb_storage::background::CheckpointOversizedRecordLog>>,
     /// The working-memory floor this round admits up front.
@@ -476,7 +480,6 @@ pub(super) struct OwnerProgress {
     retired: bool,
     running: bool,
     attempts_started: u64,
-    retirement_deferrals: u64,
     work_progress: u64,
     report: AutomaticCheckpointReport,
 }
@@ -603,7 +606,6 @@ pub(super) struct State {
     /// re-arm the exhausted circuit, and the backoff of the next stop.
     operation_rearm_at: Option<Instant>,
     operation_rearm_delay: Duration,
-    retirement_deferrals: u64,
     /// Graph property indexes the persistent projection did not serve when
     /// the owner last started a checkpoint to build it. A checkpoint that
     /// cannot cover them (for example a refused budget) does not trigger again
@@ -1173,7 +1175,6 @@ impl Control {
         wait: FrontendWait<'_>,
     ) -> Result<MutexGuard<'a, State>> {
         let mut observed_attempts = state.attempts_started;
-        let observed_retirement_deferrals = state.retirement_deferrals;
         let mut notified_owner = false;
         let mut preparation_deadline = None;
         let mut capacity_deadline = None;
@@ -1214,8 +1215,8 @@ impl Control {
             // run off the writer gate while still retaining admission. Only
             // writers with room may bypass that resource cleanup.
             // Handoff lets the frontend adopt the published generation before
-            // mutation. Retiring has its own pressure gate below, including
-            // the denial escape for callers holding admission needed by cleanup.
+            // mutation. Active retirement retains its storage pressure fence;
+            // GC does not need an admission held by the foreground caller.
             // After the circuit stopped in this WAL generation, a re-armed
             // attempt may fail again. Until a checkpoint completes, writers
             // near the base-relative limit wait for it instead of growing
@@ -1315,8 +1316,6 @@ impl Control {
                 || waits_for_capacity
                 || (state.phase == Phase::Retiring
                     && !state.sync_group_active
-                    && (state.retired.is_none()
-                        || state.retirement_deferrals == observed_retirement_deferrals)
                     && pressure_pending(&state)
                     && needs_headroom(&state))
                 || (state.phase == Phase::Idle
@@ -1611,7 +1610,6 @@ impl Control {
             retired: state.retired.is_some(),
             running: state.task.is_some(),
             attempts_started: state.attempts_started,
-            retirement_deferrals: state.retirement_deferrals,
             work_progress: self.work_progress.load(Ordering::Relaxed),
             report: state.report.clone(),
         }))
@@ -2011,6 +2009,7 @@ fn run(
 ) {
     static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
     let scheduler_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+    let reclamation_key = TaskKey::new(NEXT_KEY.fetch_add(1, Ordering::Relaxed));
     loop {
         let (mut source, pending, governor, task) = {
             let mut state = control
@@ -2110,76 +2109,49 @@ fn run(
                         RetirementScope::CallerRequested
                     };
                     drop(state);
-                    let admission = admit_retirement(&mut retired, &task, scope);
-                    match admission {
-                        Ok(RetirementAdmission::Deferred) => {
-                            state = control
-                                .state
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            state.retired = Some(retired);
-                            state.task = None;
-                            // A foreground caller may itself hold the CPU or
-                            // I/O admission needed by retirement. End that
-                            // caller's pressure wait after one denied attempt
-                            // so it can finish and release its resources.
-                            // Active cleanup never advances this epoch.
-                            state.retirement_deferrals = state.retirement_deferrals.wrapping_add(1);
-                            state.report.deferred_attempts += 1;
-                            control.notify_all();
-                            if state.stopping || state.suspensions != 0 {
-                                continue;
-                            }
-                            state = control
-                                .changed
-                                .wait_timeout(state, RETRY_DELAY)
-                                .unwrap_or_else(|error| error.into_inner())
-                                .0;
-                            continue;
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    let probe = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .retirement_probe
+                        .take();
+                    #[cfg(all(
+                        test,
+                        feature = "background-maintenance",
+                        not(target_arch = "wasm32")
+                    ))]
+                    if let Some(probe) = probe {
+                        probe.observe();
+                    }
+                    let result = match scope {
+                        RetirementScope::Background => {
+                            let (returned, result) = reclamation::scheduled_reclaim(
+                                &execution_scheduler,
+                                reclamation_key,
+                                retired,
+                                Arc::clone(&pins),
+                                &task,
+                            );
+                            retired = returned;
+                            result
                         }
-                        Ok(RetirementAdmission::Granted(wave)) => {
-                            #[cfg(all(
-                                test,
-                                feature = "background-maintenance",
-                                not(target_arch = "wasm32")
-                            ))]
-                            let probe = control
-                                .state
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .retirement_probe
-                                .take();
-                            #[cfg(all(
-                                test,
-                                feature = "background-maintenance",
-                                not(target_arch = "wasm32")
-                            ))]
-                            if let Some(probe) = probe {
-                                probe.observe();
-                            }
-                            let result = reclaim_retired_generations(&mut retired, &pins);
-                            drop(wave);
-                            state = control
-                                .state
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            if result.is_err() {
-                                control.failed.store(true, Ordering::Release);
-                                state.stopping = true;
-                                state.report.failed_attempts += 1;
-                            }
+                        RetirementScope::CallerRequested => {
+                            reclaim_retired_generations(&mut retired, &pins, &task)
                         }
-                        Err(_) => {
-                            // Invalid publication/reclamation ownership is
-                            // terminal. Published evidence remains on disk.
-                            state = control
-                                .state
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            control.failed.store(true, Ordering::Release);
-                            state.stopping = true;
-                            state.report.failed_attempts += 1;
-                        }
+                    };
+                    state = control
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if result.is_err() {
+                        control.failed.store(true, Ordering::Release);
+                        state.stopping = true;
+                        state.report.failed_attempts += 1;
                     }
                     state.phase = Phase::Releasing;
                     state.task = None;
@@ -2811,7 +2783,7 @@ fn run(
                 }
                 drop(candidate);
                 drop(admission);
-                source.store.reclaim_discarded_checkpoint_objects();
+                reclaim_discarded_objects(&source.store, &task);
                 let mut state = control
                     .state
                     .lock()
@@ -2853,7 +2825,7 @@ fn run(
                 // Its content-addressed objects are not overwritten by a
                 // later preparation: reclaim them now, not at the next
                 // publication, or a store that never publishes leaks them.
-                source.store.reclaim_discarded_checkpoint_objects();
+                reclaim_discarded_objects(&source.store, &task);
                 let mut state = control
                     .state
                     .lock()
@@ -3185,7 +3157,15 @@ fn scheduled_prepare(
     }
     loop {
         match receiver.recv_timeout(SCHEDULED_PREPARATION_POLL) {
-            Ok(completed) => return completed,
+            Ok((source, mut report, result)) => {
+                if report.discard_cleanup_pending {
+                    // Urgent refusal cleanup runs on the owner, never as an
+                    // unbounded suffix of the preparation pool dispatch.
+                    reclaim_discarded_objects(&source.store, task);
+                    report.discard_cleanup_pending = false;
+                }
+                return (source, report, result);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 panic!("checkpoint scheduler lost its preparation task")
             }
@@ -3343,6 +3323,29 @@ fn continue_preparation(
     }
 }
 
+/// Failed preparation cleanup is urgent: do not queue it behind background
+/// GC, or retain a worker after releasing the refused preparation admission.
+/// Drive the same typed cursor directly, releasing the publication barrier at
+/// cooperative boundaries so suspension/urgent publication can proceed.
+fn reclaim_discarded_objects(store: &GraphStore, task: &RuntimeTaskContext) {
+    use hawdb_storage::branch_reclamation::ReclamationStep;
+    let Ok(mut context) = store.checkpoint_reclamation_context() else {
+        return;
+    };
+    let work = CheckpointWorkContext::new(task.clone());
+    let quantum = SchedulerConfig::default().quantum;
+    loop {
+        let started = Instant::now();
+        let result =
+            context.reclaim_discarded_objects_step(&work, &|| started.elapsed() >= quantum);
+        drop(context.take_retired_working_state());
+        match result {
+            Ok(ReclamationStep::Yield) => {}
+            Ok(ReclamationStep::Complete(())) | Err(_) => return,
+        }
+    }
+}
+
 /// Maps a queued owner admission failure: a refusal once the wait ended
 /// keeps the existing denial accounting; a stop (owner stop or suspension)
 /// is reported as such.
@@ -3365,14 +3368,14 @@ fn queued_admission_error(
 /// indefinitely and refuse foreground work (#2081). The WAL/delta and the
 /// scalar planning estimate remain, so the next round re-prepares from
 /// scratch. Other deferrals (execution slots, cancellation) keep the frame.
-fn release_denied_preparation(source: &mut Source, report: &PreparationReport) {
+fn release_denied_preparation(source: &mut Source, report: &mut PreparationReport) {
     if report.memory_denied()
         && let Some(preparing) = source.preparing.take()
     {
         drop(preparing);
-        // Partial content-addressed objects are reclaimed now, not at the
-        // next publication.
-        source.store.reclaim_discarded_checkpoint_objects();
+        // The owning thread completes urgent physical cleanup after this
+        // preparation dispatch returns; it is not another long pool closure.
+        report.discard_cleanup_pending = true;
     }
 }
 
@@ -3559,52 +3562,26 @@ enum RetirementScope {
     CallerRequested,
 }
 
-enum RetirementAdmission {
-    Granted(Option<Box<dyn hawdb_core::RuntimeIoWavePermit>>),
-    Deferred,
-}
-
-fn admit_retirement(
+fn reclaim_retired_generations(
     retired: &mut Retired,
+    pins: &Mutex<ReaderPins>,
     task: &RuntimeTaskContext,
-    scope: RetirementScope,
-) -> Result<RetirementAdmission> {
-    if matches!(scope, RetirementScope::CallerRequested) {
-        return Ok(RetirementAdmission::Granted(None));
-    }
-    // Off-gate: the caller released the control lock before admission.
-    if retired
-        .admission
-        .runtime
-        .resume_queued(task.clone(), checkpoint_admission_until())
-        .is_ok()
-    {
-        let context = retired
-            .admission
-            .runtime
-            .task_context()
-            .expect("retirement execution is admitted");
-        if let Ok(hawdb_core::RuntimeIoWaveTryAcquire::Acquired(wave)) =
-            context.try_acquire_io_wave(std::num::NonZeroUsize::MIN)
-        {
-            return Ok(RetirementAdmission::Granted(wave));
-        }
-    }
-    retired.admission.runtime.pause();
-    retired
-        .candidate
-        .defer_published_generation_reclamation_with_context(&mut retired.selected)?;
-    Ok(RetirementAdmission::Deferred)
-}
-
-fn reclaim_retired_generations(retired: &mut Retired, pins: &Mutex<ReaderPins>) -> Result<()> {
+) -> Result<()> {
     let pinned = pins
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .pinned_physical_generations();
+    let work = hawdb_storage::background::CheckpointWorkContext::new(
+        retired
+            .admission
+            .runtime
+            .task_context()
+            .cloned()
+            .unwrap_or_else(|| task.clone()),
+    );
     retired
         .candidate
-        .reclaim_published_generations_with_context(&mut retired.selected, &pinned)
+        .reclaim_published_generations_with_context_and_work(&mut retired.selected, &pinned, &work)
 }
 
 fn release_retired_state(retired: Retired) {
@@ -3645,6 +3622,7 @@ mod tests {
     mod read_access;
     mod read_gate;
     mod read_handoff;
+    mod reclamation_scheduler;
     mod relational_live_overlay;
     mod relational_schema_pending;
     mod retirement_io;

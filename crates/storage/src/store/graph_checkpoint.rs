@@ -73,6 +73,7 @@ struct PreparationStage {
     generation: u64,
     path: PathBuf,
     armed: bool,
+    unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
 }
 
 impl Drop for PreparationStage {
@@ -146,6 +147,11 @@ impl CheckpointPreparation {
                 Err(HawDBError::from_storage_error(error))
             }
             Err(crate::background::CheckpointOperationError::Operation(error)) => {
+                if let Some(resource) = hawdb_core::error::file_descriptor_error(&error) {
+                    return Err(HawDBError::from_storage_error(work.record_failure(
+                        crate::background::CheckpointWorkError::FileDescriptors(resource),
+                    )));
+                }
                 self.check_source_after_bootstrap_failure(&error, work);
                 // A partial mount or physical error cannot reuse mutated roots.
                 // Discard private artifacts, then rebuild from the same source.
@@ -1290,12 +1296,41 @@ impl GraphStore {
         };
         if plan.stage.is_none() {
             let generation = durable.next_checkpoint_generation()?;
+            let unpublished = if self.checkpoint_block_mode
+                == crate::config::CheckpointBlockMode::Block
+                || durable.checkpoint_block_manifest.is_some()
+            {
+                self.branch_root_pin
+                    .as_ref()
+                    .map(|pin| {
+                        crate::immutable_object::BlockWork(Some(work)).block(
+                            HawDBError::from_storage_error,
+                            || {
+                                pin.registry().unpublished().map_err(|error| {
+                                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                                        HawDBError::from_storage_error(work.record_failure(
+                                            crate::background::CheckpointWorkError::Contended(
+                                                "unpublished checkpoint root custody",
+                                            ),
+                                        ))
+                                    } else {
+                                        HawDBError::from_storage_error(error)
+                                    }
+                                })
+                            },
+                        )
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let path = durable.prepare_checkpoint_staging(generation)?;
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
                 path,
                 armed: true,
+                unpublished,
             });
         }
         let stage = plan.stage.as_ref().expect("owned preparation generation");
@@ -1364,11 +1399,18 @@ impl GraphStore {
             #[cfg(test)]
             eprintln!("bounded-preparation-stage canonical-start");
             charge_stage.switch(crate::background::CheckpointChargeSource::CanonicalWriter);
+            let mut checkpoint_block_manifest = reused_graph
+                .and_then(|bundle| bundle.checkpoint_block_manifest);
             let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
                 (bundle.canonical_manifest, bundle.property_spill_manifest)
             } else {
-                let canonical = plan.canonical.get_or_insert_with(|| CanonicalPreparationState::new(self, durable, generation));
-                canonical.advance(durable, work)?
+                if plan.canonical.is_none() {
+                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
+                }
+                let canonical = plan.canonical.as_mut().expect("created canonical preparation");
+                let advance = canonical.advance(durable, work)?;
+                checkpoint_block_manifest = canonical.block_manifest();
+                advance
             };
             #[cfg(test)]
             eprintln!("bounded-preparation-stage adjacency-start");
@@ -1755,6 +1797,8 @@ impl GraphStore {
             // step. A denied step must leave its earlier plans in this state.
             let artifacts = plan.projected.take().expect("completed projection plan").1;
             Ok(PreparedCheckpoint {
+                reclamation_work: work.clone(),
+                _unpublished: plan.stage.as_mut().expect("owned preparation stage").unpublished.take(),
                 checkpoint_graph_catalog: catalog.clone(),
                 source_commit_epoch: commit_epoch,
                 source_checkpoint_epoch: durable.checkpoint_epoch,
@@ -1778,6 +1822,7 @@ impl GraphStore {
                     checkpoint: checkpoint_artifact,
                     relational_checkpoint: relational_checkpoint_artifact,
                     canonical_manifest: canonical_manifest_artifact,
+                    checkpoint_block_manifest,
                     canonical_adjacency: canonical_adjacency_artifacts,
                     property_spill_manifest: property_spill_manifest_artifact,
                     property_projection_manifest: property_projection_manifest_artifact,
@@ -1978,6 +2023,7 @@ impl GraphStore {
             self.publish_admitted_branch_root()?;
             checkpoint_publish_failpoint(CheckpointPublishStage::BranchHeadPublished)?;
         }
+        drop(prepared._unpublished.take());
         // Generation reclamation is post-commit maintenance. It must run only
         // after every in-memory view has adopted the published generation, and
         // its failure must not change the checkpoint outcome.
@@ -1988,6 +2034,7 @@ impl GraphStore {
                 prepared.source_checkpoint_epoch,
                 pinned_reader_generations,
                 owner.as_deref(),
+                Some(&prepared.reclamation_work),
             );
         }
         self.reclaim_version_history();

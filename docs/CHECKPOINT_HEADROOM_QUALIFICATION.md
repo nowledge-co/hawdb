@@ -25,6 +25,16 @@ For pull requests, required context
 The main root presubmit excludes both leaves, while the compatibility aggregate
 remains available for local and mainline replay.
 
+The automatic GC policy in #2113 changes three controls' scheduling scope:
+`headroom::active_cleanup::foreground_wakeup_does_not_bypass_active_retirement_safety_fence`
+retains the active-cleanup fence without governor execution/I/O charges;
+`headroom::admitted_transaction::concurrent_admitted_commit_completes_after_concurrency_only_retirement`
+and the existing `headroom::foreground` control now finish GC while the caller
+still owns its foreground CPU admission. All rows, pinned reads and reopen
+checks remain. The measurements below describe the older source and names;
+they are not timing evidence for these changes. The execution lane, profile,
+exclusive scheduling and deadlines are unchanged.
+
 ## Source-bound failure evidence
 
 PR 1534 head `055eea6e9517363ba82cf2531b88d6c20b644cd8` failed the unsharded

@@ -259,6 +259,13 @@ per-block namespace binding or closure retention is not yet available. A
 generation manifest that merely lists spill references without binding them to
 blocks does not satisfy this contract.
 
+The current opt-in activation writes inline-only canonical blocks, so carried
+blocks contain no spill IDs. A resumable sizing pass under the caller's work
+context selects the monolithic canonical writer for the entire checkpoint if
+any record cannot fit one inline block. That fallback retains the existing
+monolithic spill contract; it does not claim immutable block spill-namespace
+closure. Default activation remains deferred until that closure is available.
+
 The writer MUST NOT copy a carried block merely to change its generation name.
 The new manifest references the existing content identity.
 

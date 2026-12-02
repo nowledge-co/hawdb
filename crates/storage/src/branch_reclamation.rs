@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bounded maintenance for a live branch project's immutable storage.
+//! Reader-safe maintenance for a live branch project's immutable storage.
 
 use crate::branch_catalog::{self, BranchReclamationPath};
 use crate::branch_head::BranchHead;
@@ -69,20 +69,22 @@ impl BranchReclamationLimits {
     }
 }
 
-/// Per-pass garbage byte budget of an automatic post-checkpoint sweep (#1736).
-/// Every selected unreachable object is fully re-hashed before it is removed,
-/// and the pass runs inside the checkpoint and under the project metadata
-/// lock, so a pre-existing backlog drains over several checkpoints instead of
-/// being hashed at once. Explicit reclamation keeps
-/// [`BranchReclamationLimits::default`].
-pub const AUTOMATIC_RECLAMATION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Automatic reclamation is concurrency-controlled; one job has no byte ceiling.
+pub const AUTOMATIC_RECLAMATION_MAX_BYTES: u64 = u64::MAX;
+/// Automatic reclamation finishes the complete inventory in one logical job.
+pub const AUTOMATIC_RECLAMATION_MAX_OBJECTS: usize = usize::MAX;
 
-/// Per-pass garbage object budget of an automatic sweep; see
-/// [`AUTOMATIC_RECLAMATION_MAX_BYTES`].
-pub const AUTOMATIC_RECLAMATION_MAX_OBJECTS: usize = 4_096;
+/// One cooperative reclamation dispatch. Yield retains the same logical job;
+/// it is not a resource refusal or an overall work-size limit.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ReclamationStep<T> {
+    Yield,
+    Complete(T),
+}
 
 impl BranchReclamationLimits {
-    /// The budget of automatic post-checkpoint sweeps.
+    /// Uncapped automatic post-checkpoint sweeps, controlled by concurrency.
     pub fn automatic() -> Self {
         Self {
             max_objects: AUTOMATIC_RECLAMATION_MAX_OBJECTS,
@@ -138,9 +140,9 @@ impl BranchReclamationReport {
 
 /// Who started a pass. Explicit host calls wait for the catalog metadata
 /// lock and re-hash reachable objects within budget. Automatic passes after
-/// checkpoint publication never wait for a publication, and only check
-/// reachable objects for presence, so their cost follows the garbage they
-/// remove rather than the live data set.
+/// checkpoint publication yield on publication contention. Automatic jobs
+/// authenticate closure metadata and check payload presence; total memory and
+/// I/O are unbounded, with concurrency controlled by the project GC lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReclamationTrigger {
     Explicit,
@@ -192,6 +194,59 @@ pub(crate) fn object_reclamation_failpoint(point: ObjectReclamationFailpoint) ->
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BlockReclamationWork<'a> {
+    progress: &'a std::sync::Mutex<crate::immutable_object::BlockMarkProgress>,
+    work: Option<&'a crate::background::CheckpointWorkContext>,
+    job_id: u64,
+    should_yield: Option<&'a dyn Fn() -> bool>,
+    yield_on_contention: bool,
+}
+
+impl<'a> BlockReclamationWork<'a> {
+    pub(crate) fn new(
+        progress: &'a std::sync::Mutex<crate::immutable_object::BlockMarkProgress>,
+        work: Option<&'a crate::background::CheckpointWorkContext>,
+    ) -> Self {
+        Self {
+            progress,
+            work,
+            job_id: 0,
+            should_yield: None,
+            yield_on_contention: false,
+        }
+    }
+
+    pub(crate) fn cooperative(
+        mut self,
+        job_id: u64,
+        should_yield: &'a dyn Fn() -> bool,
+        yield_on_contention: bool,
+    ) -> Self {
+        self.job_id = job_id;
+        self.should_yield = Some(should_yield);
+        self.yield_on_contention = yield_on_contention;
+        self
+    }
+}
+
+struct ReclamationAttempt<'a> {
+    work: BlockReclamationWork<'a>,
+    yielded: bool,
+}
+
+impl Drop for ReclamationAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.yielded {
+            self.work
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_job(self.work.job_id);
+        }
+    }
+}
+
 pub(crate) fn reclaim_owned_project(
     catalog_path: &Path,
     object_root: &Path,
@@ -199,13 +254,68 @@ pub(crate) fn reclaim_owned_project(
     head: &BranchHead,
     limits: BranchReclamationLimits,
     trigger: ReclamationTrigger,
+    block_work: BlockReclamationWork<'_>,
 ) -> Result<BranchReclamationReport> {
+    let _attempt = ReclamationAttempt {
+        work: block_work,
+        yielded: false,
+    };
+    match reclaim_owned_project_inner(
+        catalog_path,
+        object_root,
+        owner,
+        head,
+        limits,
+        trigger,
+        block_work,
+    )? {
+        ReclamationStep::Complete(report) => Ok(report),
+        ReclamationStep::Yield => Err(HawDBError::StorageIntegrity(
+            "synchronous reclamation yielded unexpectedly".into(),
+        )),
+    }
+}
+
+pub(crate) fn reclaim_owned_project_step(
+    catalog_path: &Path,
+    object_root: &Path,
+    owner: &DatabaseDirectoryLease,
+    head: &BranchHead,
+    limits: BranchReclamationLimits,
+    block_work: BlockReclamationWork<'_>,
+) -> Result<ReclamationStep<BranchReclamationReport>> {
+    let mut attempt = ReclamationAttempt {
+        work: block_work,
+        yielded: false,
+    };
+    let result = reclaim_owned_project_inner(
+        catalog_path,
+        object_root,
+        owner,
+        head,
+        limits,
+        ReclamationTrigger::Automatic,
+        block_work,
+    );
+    attempt.yielded = matches!(result, Ok(ReclamationStep::Yield));
+    result
+}
+
+fn reclaim_owned_project_inner(
+    catalog_path: &Path,
+    object_root: &Path,
+    owner: &DatabaseDirectoryLease,
+    head: &BranchHead,
+    limits: BranchReclamationLimits,
+    trigger: ReclamationTrigger,
+    block_work: BlockReclamationWork<'_>,
+) -> Result<ReclamationStep<BranchReclamationReport>> {
     let directory = catalog_path.parent().ok_or_else(|| {
         HawDBError::StorageIntegrity("branch catalog has no project directory".into())
     })?;
-    // Registered owners declare historical and prepared roots. Metadata
-    // serialization excludes new root registrations and publication throughout
-    // the complete mark/sweep; unregistered owners still defer collection.
+    // Each dispatch validates the complete current root inventory under the
+    // publication barrier. The barrier is released before cooperative Yield;
+    // a changed root snapshot restarts marking before any further unlink.
     let crate::branch_abandonment::ReclamationSnapshot {
         catalog,
         proofs,
@@ -214,11 +324,36 @@ pub(crate) fn reclaim_owned_project(
         ReclamationTrigger::Explicit => {
             crate::branch_abandonment::prepare_reclamation(catalog_path, limits.evidence_limits)?
         }
+        ReclamationTrigger::Automatic if block_work.should_yield.is_some() => {
+            let Some(snapshot) = crate::branch_abandonment::poll_prepare_reclamation(
+                catalog_path,
+                limits.evidence_limits,
+            )?
+            else {
+                return Ok(if block_work.yield_on_contention {
+                    ReclamationStep::Yield
+                } else {
+                    ReclamationStep::Complete(BranchReclamationReport::deferred())
+                });
+            };
+            snapshot
+        }
         ReclamationTrigger::Automatic => crate::branch_abandonment::try_prepare_reclamation(
             catalog_path,
             limits.evidence_limits,
         )?,
     };
+    if !block_work
+        .progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim_job(directory, block_work.job_id)
+        .map_err(HawDBError::from_storage_error)?
+    {
+        return Ok(ReclamationStep::Complete(
+            BranchReclamationReport::deferred(),
+        ));
+    }
     let started = Instant::now();
     if !catalog.branches.iter().any(|record| {
         *record.id.as_uuid().as_bytes() == head.branch_id
@@ -317,46 +452,69 @@ pub(crate) fn reclaim_owned_project(
                 ReclamationTrigger::Explicit => limits.max_bytes,
                 ReclamationTrigger::Automatic => 0,
             },
+            max_closure_metadata_bytes: u64::MAX,
             skip_unverifiable: trigger == ReclamationTrigger::Automatic,
         };
-        let swept =
-            match store.sweep_unreachable_bounded(&retained_roots, &proofs, budget, &mut barrier) {
-                Ok(swept) => swept,
-                Err(error) => {
-                    let damaged_root = match &error {
-                        ImmutableObjectError::ReclamationRoot { root, source }
-                            if live_object_damage(source) =>
-                        {
-                            Some(*root)
+        let mut progress = block_work.progress.lock().map_err(|_| {
+            HawDBError::StorageIntegrity("block mark progress mutex poisoned".into())
+        })?;
+        let mut progress = progress.scoped_work(block_work.work.cloned().unwrap_or_default());
+        let result = if trigger == ReclamationTrigger::Automatic {
+            loop {
+                match store.automatic_sweep_step(
+                    &retained_roots,
+                    &proofs,
+                    &mut progress,
+                    &mut barrier,
+                ) {
+                    Ok(crate::immutable_object::AutomaticSweepStep::Pending) => {
+                        if block_work.should_yield.is_some_and(|probe| probe()) {
+                            return Ok(ReclamationStep::Yield);
                         }
-                        _ => None,
-                    };
-                    let error = HawDBError::from(branch_catalog::reclamation_object_error(
-                        &catalog, &branches, error,
-                    ));
-                    // A pending create's missing baseline keeps its typed
-                    // refusal; any other damaged live closure is reported.
-                    match damaged_root {
-                        Some(root)
-                            if trigger == ReclamationTrigger::Automatic
-                                && !matches!(
-                                    error,
-                                    HawDBError::BranchReclamationBlocked { .. }
-                                ) =>
-                        {
-                            let mut report = BranchReclamationReport {
-                                retry_required: true,
-                                damaged_live_root: Some(root),
-                                ..BranchReclamationReport::default()
-                            };
-                            report.metadata_lock_micros =
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            return Ok(report);
-                        }
-                        _ => return Err(error),
                     }
+                    Ok(crate::immutable_object::AutomaticSweepStep::Complete(report)) => {
+                        break Ok(report)
+                    }
+                    Err(error) => break Err(error),
                 }
-            };
+            }
+        } else {
+            store.sweep_unreachable_bounded(&retained_roots, &proofs, budget, &mut barrier, None)
+        };
+        let swept = match result {
+            Ok(swept) => swept,
+            Err(error) => {
+                let damaged_root = match &error {
+                    ImmutableObjectError::ReclamationRoot { root, source }
+                        if live_object_damage(source) =>
+                    {
+                        Some(*root)
+                    }
+                    _ => None,
+                };
+                let error = HawDBError::from(branch_catalog::reclamation_object_error(
+                    &catalog, &branches, error,
+                ));
+                // A pending create's missing baseline keeps its typed
+                // refusal; any other damaged live closure is reported.
+                match damaged_root {
+                    Some(root)
+                        if trigger == ReclamationTrigger::Automatic
+                            && !matches!(error, HawDBError::BranchReclamationBlocked { .. }) =>
+                    {
+                        let mut report = BranchReclamationReport {
+                            retry_required: true,
+                            damaged_live_root: Some(root),
+                            ..BranchReclamationReport::default()
+                        };
+                        report.metadata_lock_micros =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        return Ok(ReclamationStep::Complete(report));
+                    }
+                    _ => return Err(error),
+                }
+            }
+        };
         // Retiring a deleted branch directory inspects its quarantined
         // private remnants, which only explicit reclamation verifies.
         let reclaimed_branch_directories =
@@ -390,7 +548,7 @@ pub(crate) fn reclaim_owned_project(
         }
     };
     report.metadata_lock_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    Ok(report)
+    Ok(ReclamationStep::Complete(report))
 }
 
 /// Whether a mark failure means a retained closure is damaged on disk, as

@@ -74,6 +74,8 @@ impl SealedBranchSource {
 /// The selected mutable branch binding, separate from its immutable lineage.
 #[derive(Debug, Clone)]
 pub(super) struct BranchRuntimeBinding {
+    pub(super) block_mark_progress:
+        Arc<std::sync::Mutex<crate::immutable_object::BlockMarkProgress>>,
     catalog_path: PathBuf,
     immutable_store_root: PathBuf,
     head_path: PathBuf,
@@ -283,9 +285,10 @@ impl GraphStore {
     pub(super) fn prepare_checkpoint_branch_root(
         &self,
         manifest: DurableManifest,
-        work: Option<&crate::background::CheckpointWorkContext>,
+        verified_block: Option<&crate::checkpoint_block_publication::VerifiedGeneration>,
+        task: &crate::background::CheckpointWorkContext,
     ) -> Result<Option<PreparedCheckpointBranchRoot>> {
-        let work = crate::immutable_object::BlockWork(work);
+        let work = crate::immutable_object::BlockWork(Some(task));
         let durable = self.durable.as_ref().ok_or_else(|| {
             HawDBError::StorageIntegrity("checkpoint root has no durable store".into())
         })?;
@@ -302,7 +305,23 @@ impl GraphStore {
                 })?
                 .registry(),
         );
-        let publication = registry.publication()?;
+        let publication = work.block(HawDBError::from_storage_error, || {
+            registry.try_publication().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    HawDBError::from_storage_error(task.record_failure(
+                        crate::background::CheckpointWorkError::Contended(
+                            "candidate root publication",
+                        ),
+                    ))
+                } else if let Some(resource) = hawdb_core::error::file_descriptor_error(&error) {
+                    HawDBError::from_storage_error(task.record_failure(
+                        crate::background::CheckpointWorkError::FileDescriptors(resource),
+                    ))
+                } else {
+                    HawDBError::from_storage_error(error)
+                }
+            })
+        })?;
         publication.check_capacity()?;
         let mut objects = ImmutableObjectStore::open(&branch.immutable_store_root)
             .map_err(HawDBError::from_storage_error)?;
@@ -316,17 +335,33 @@ impl GraphStore {
         objects
             .publish(durable_manifest, &manifest_bytes)
             .map_err(HawDBError::from_storage_error)?;
+        let block_manifest = manifest.checkpoint_block_manifest_reference();
         let plan = durable.checkpoint_closure_plan_with_work(manifest, work)?;
         let checkpoint_bindings = checkpoint_artifact_bindings(&durable.root_path, plan.inputs())?;
         let closure = plan
             .publish_sealed_with_work(&mut objects, work)
             .map_err(HawDBError::from_storage_error)?;
+        let checkpoint_references = closure.references;
+        if let Some(block_manifest) = block_manifest {
+            verified_block
+                .ok_or_else(|| {
+                    HawDBError::StorageIntegrity(
+                        "candidate block generation has no complete verification receipt".into(),
+                    )
+                })?
+                .require_target(&objects, block_manifest, task)
+                .map_err(crate::checkpoint_block_publication::CheckpointBlockPublicationError::into_checkpoint_read_error)?;
+            // The durable manifest is the block-generation root. Its dynamic
+            // closure is expanded by reclamation and backup; flattening every
+            // block/page into this legacy artifact list both violates its kind
+            // contract and exhausts its 4096-reference limit on large stores.
+        }
         let root = SealedRoot {
             checkpoint_epoch: manifest.checkpoint_commit_epoch,
             commit_epoch: manifest.checkpoint_commit_epoch,
             wal_replay_start_lsn: manifest.wal_replay_start_lsn,
             durable_manifest,
-            checkpoint_references: closure.references,
+            checkpoint_references,
             checkpoint_bindings,
             sealed_wals: Vec::new(),
         };
@@ -460,6 +495,7 @@ impl GraphStore {
             &branch.head,
             limits,
             crate::branch_reclamation::ReclamationTrigger::Explicit,
+            crate::branch_reclamation::BlockReclamationWork::new(&branch.block_mark_progress, None),
         )?;
         durable.record_object_reclamation(&report);
         Ok(report)
@@ -470,12 +506,23 @@ impl GraphStore {
     /// Like every automatic pass, a failure is recorded, never returned.
     #[doc(hidden)]
     pub fn retry_pending_object_reclamation(&self) {
+        self.retry_pending_object_reclamation_with_work_context(
+            &crate::background::CheckpointWorkContext::default(),
+        );
+    }
+
+    /// Retry object debt with caller cancellation; GC is concurrency-controlled.
+    #[doc(hidden)]
+    pub fn retry_pending_object_reclamation_with_work_context(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+    ) {
         if self.ensure_usable().is_err() {
             return;
         }
         if let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
         {
-            durable.retry_object_reclamation(owner);
+            durable.retry_object_reclamation(owner, Some(work));
         }
     }
 
@@ -495,6 +542,18 @@ impl GraphStore {
     /// Returns how long the pass held the catalog metadata lock, if it ran.
     #[doc(hidden)]
     pub fn reclaim_discarded_checkpoint_objects(&self) -> Option<std::time::Duration> {
+        self.reclaim_discarded_checkpoint_objects_with_work_context(
+            &crate::background::CheckpointWorkContext::default(),
+        )
+    }
+
+    /// Direct discard cleanup with caller cancellation. Automatic marking has
+    /// no byte or memory ceiling; it shares the native project GC lease.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_checkpoint_objects_with_work_context(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Option<std::time::Duration> {
         if self.ensure_usable().is_err() {
             return None;
         }
@@ -503,7 +562,7 @@ impl GraphStore {
             return None;
         };
         durable
-            .reclaim_unreachable_objects_now(owner)
+            .reclaim_unreachable_objects_now(owner, Some(work))
             .map(std::time::Duration::from_micros)
     }
 
@@ -1469,6 +1528,7 @@ impl GraphStore {
                 super::durable::DurableStore::open_branch_runtime_read_only(
                     &runtime_directory,
                     &artifact_directory,
+                    request.immutable_store_root,
                     request.durability,
                     request.replay_config,
                     true,
@@ -1489,6 +1549,7 @@ impl GraphStore {
                 super::durable::DurableStore::open_branch_runtime(
                     &runtime_directory,
                     &artifact_directory,
+                    request.immutable_store_root,
                     request.durability,
                     request.replay_config,
                     read_only,
@@ -1617,6 +1678,7 @@ impl GraphStore {
                 durable.allocation_project = project.cloned();
                 let runtime_owner = durable.retain_admitted_runtime();
                 durable.branch_runtime = Some(BranchRuntimeBinding {
+                    block_mark_progress: Arc::default(),
                     catalog_path: request.catalog_path.to_path_buf(),
                     immutable_store_root: request.immutable_store_root.to_path_buf(),
                     head_path: request.head_path.to_path_buf(),
@@ -4318,6 +4380,7 @@ pub(super) mod tests {
 
     mod branch_wal_reclamation;
     mod object_reclamation;
+    mod unpublished_block_publication;
 
     fn write_row(branch: &mut AdmittedBranchStore, body: &str) {
         let (store, catalog) = branch.store_and_catalog_mut();

@@ -41,4 +41,4 @@
 /// generations. Earlier binaries reject that manifest revision.
 /// Version 8 (#1960): outer manifest v3 separates adjacency origins from the
 /// canonical graph bundle while preserving one checkpoint replay boundary.
-pub const PERSISTENT_FORMAT_VERSION: u32 = 8;
+pub const PERSISTENT_FORMAT_VERSION: u32 = 9;
