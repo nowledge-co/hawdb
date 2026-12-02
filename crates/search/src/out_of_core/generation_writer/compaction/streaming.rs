@@ -20,15 +20,18 @@ use hawdb_storage::file_io::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-struct Consumer<'a> {
+struct Consumer<'a, 'g> {
     file: File,
     writer: &'a mut SearchOutOfCoreGenerationWriter,
     reader: &'a SearchOutOfCoreReader,
+    task: &'a RuntimeTaskContext,
+    /// The scheduled merge's QoS slices, admitted once per copied document.
+    gate: Option<&'a mut SliceGate<'g>>,
     content_segment_id: u64,
     documents: usize,
     bytes: u64,
 }
-impl selected_body::Consumer for Consumer<'_> {
+impl selected_body::Consumer for Consumer<'_, '_> {
     fn start(&mut self, id: &str) -> Result<bool> {
         let selected = self
             .reader
@@ -47,6 +50,9 @@ impl selected_body::Consumer for Consumer<'_> {
     fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
         #[cfg(test)]
         stop_after::copied();
+        if let Some(gate) = self.gate.as_deref_mut() {
+            gate.admit(self.task)?;
+        }
         self.writer.push_reader(
             receipt.header.header,
             RangeReader {
@@ -77,6 +83,7 @@ pub(super) fn copy(
     writer: &mut SearchOutOfCoreGenerationWriter,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<SearchOutOfCoreMetrics> {
     let mut previous = None;
     let ordered = reader.segments[selection.start..selection.end]
@@ -88,7 +95,7 @@ pub(super) fn copy(
             ordered
         });
     if !ordered {
-        return merge::copy(reader, selection, writer, memory, task);
+        return merge::copy(reader, selection, writer, memory, task, gate);
     }
     let path = crate::build_memory::path::OwnedPath::join(
         &writer.stage.path,
@@ -105,6 +112,8 @@ pub(super) fn copy(
         file,
         writer,
         reader,
+        task,
+        gate,
         content_segment_id: 0,
         documents: 0,
         bytes: 0,

@@ -715,6 +715,13 @@ impl SearchOutOfCoreGenerationWriter {
     /// [`SearchOutOfCoreSegmentCompactionPolicy`]), this returns `None`. Use
     /// [`Self::segment_compaction_work_plan_with_options`] when the
     /// compaction will run with other build options.
+    ///
+    /// The plan estimates the whole merge: one operation per source
+    /// document. The scheduled form admits it in slices no larger than the
+    /// scheduler's per-work, class and total limits (#2155), so a host that
+    /// admits this plan itself, rather than through
+    /// [`Self::compact_scheduled_background_segments`], may see it exceed a
+    /// per-work limit that the scheduled form would satisfy.
     pub fn segment_compaction_work_plan(
         reader: &super::SearchOutOfCoreReader,
         policy: SearchOutOfCoreSegmentCompactionPolicy,
@@ -752,13 +759,41 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-        compaction::compact(reader, policy, options, task, None)
+        compaction::compact(reader, policy, options, task, None, None)
     }
 
     /// Schedules one bounded segment compaction through a host-owned QoS scheduler.
     ///
     /// This method does not create a task or thread. The caller owns execution and
     /// may use the context-taking form to provide cancellation and resource limits.
+    ///
+    /// The merge is admitted in slices (#2155): each permit covers at most the
+    /// smallest of the scheduler's per-work, projection class and total
+    /// background limits (the last slice only the documents that remain), and
+    /// the merge exchanges it for the next slice's permit as it copies
+    /// documents. If the next slice is deferred, the merge retries with a
+    /// short backoff (1 ms doubling to 50 ms) for at most 5 seconds per slice.
+    /// A cancellation or deadline meanwhile fails it with
+    /// `RuntimeTaskStopped`; when the 5 seconds run out it fails with the
+    /// scheduler's retryable `RuntimeAdmissionRefused` (code
+    /// `background_task_saturated`), drops its stage and releases every
+    /// permit, so contention never holds the merge's runtime admission
+    /// indefinitely. Either failure halves the input of the next round's
+    /// selection, as a deadline stop always has; the failed merge's progress
+    /// is not carried over, but each failure halves the next input, so the
+    /// redone work totals at most twice the first attempt's, down to the
+    /// smallest adjacent pair, which selection always admits.
+    ///
+    /// `BackgroundWorkHint::tenant_budget_remaining_operations` is checked
+    /// against the whole merge's estimated operations (one per source
+    /// document), not per slice: a merge larger than the tenant's remaining
+    /// budget is `Deferred(TenantBudgetExceeded)`.
+    ///
+    /// Every round that does not complete a merge (deferred, rejected or
+    /// failed) advances
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`];
+    /// read it after a failed round with
+    /// [`Self::consecutive_unfinished_compaction_rounds`].
     pub fn compact_scheduled_background_segments(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -779,7 +814,13 @@ impl SearchOutOfCoreGenerationWriter {
     /// Schedules one bounded segment compaction with caller-owned cancellation and resources.
     ///
     /// The scheduler permit is released for every execution result. A defer or
-    /// rejection is returned as a structured stop reason without staging artifacts.
+    /// rejection of the first slice is returned as a structured stop reason
+    /// without staging artifacts. A later slice that is rejected, or deferred
+    /// for longer than the 5 second per-slice wait bound, fails the merge with
+    /// the scheduler's typed `RuntimeAdmissionRefused` (retryable for a
+    /// deferral), and a stop while waiting for one fails it with
+    /// `RuntimeTaskStopped`; either drops the stage. The tenant budget in
+    /// `hint` is checked against the whole merge.
     pub fn compact_scheduled_background_segments_with_context(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -789,6 +830,17 @@ impl SearchOutOfCoreGenerationWriter {
         task: RuntimeTaskContext,
     ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
         compaction::scheduled(reader, scheduler, policy, hint, options, task, None)
+    }
+
+    /// Consecutive scheduled compaction rounds over `root` that did not
+    /// complete a merge, as
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`]
+    /// reports it; zero if the last round completed a merge or found nothing
+    /// to merge, or none ran in this process. `root` is the path the reader
+    /// was opened with. A failed round returns no report, so a host reads the
+    /// count here.
+    pub fn consecutive_unfinished_compaction_rounds(root: &std::path::Path) -> u64 {
+        compaction::consecutive_unfinished_rounds(root)
     }
 
     /// Stages one bounded segment compaction without publishing it.
@@ -815,7 +867,7 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
-        compaction::prepare(reader, policy, options, task, None)
+        compaction::prepare(reader, policy, options, task, None, None)
     }
 
     /// Builds and publishes one generation. For preparation outside an outer

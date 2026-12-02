@@ -902,3 +902,51 @@ mod diskann_budget {
         );
     }
 }
+
+/// #2155: a host reads the count of scheduled compaction rounds that did not
+/// complete a merge from the handle, also after a round that returned an
+/// error and so no report.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2155_handle_reports_unfinished_compaction_rounds() {
+    let (root, handle, _) = four_segment_store("issue_2155_unfinished_rounds");
+    assert_eq!(handle.search_compaction_unfinished_rounds().unwrap(), 0);
+    let starved = hawdb_qos::BackgroundWorkHint {
+        tenant_budget_remaining_operations: Some(1),
+        ..Default::default()
+    };
+    for expected in 1..=2 {
+        let report = handle
+            .compact_search_projection_segments_with_context(
+                pairwise(),
+                starved.clone(),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            report.stop_reason(),
+            SearchOutOfCoreSegmentCompactionStopReason::Deferred(
+                hawdb_qos::QosAdmissionCode::TenantBudgetExceeded
+            )
+        );
+        assert_eq!(report.consecutive_unfinished_rounds(), expected);
+        assert_eq!(
+            handle.search_compaction_unfinished_rounds().unwrap(),
+            expected
+        );
+    }
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    assert_eq!(handle.search_compaction_unfinished_rounds().unwrap(), 0);
+    drop(handle);
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -228,6 +228,18 @@ impl EmbeddedStoreHandle {
     /// periodic host does not loop on a refusal.
     /// `ScheduledSearchOutOfCoreSegmentCompactionReport::skipped_for_vector_budget`
     /// tells "nothing to merge" (0) from "blocked by the budget" (> 0).
+    ///
+    /// The database's local QoS scheduler admits the merge in slices no
+    /// larger than its per-work, class and total background limits (#2155),
+    /// so a merge with more source documents than the per-work limit still
+    /// runs. A later slice deferred for more than 5 seconds fails the call
+    /// with a retryable `RuntimeAdmissionRefused` and halves the next round's
+    /// selection input, as a deadline stop does. The tenant budget in `hint`
+    /// is checked against the whole merge. Every round that does not complete
+    /// a merge advances
+    /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`;
+    /// after a failed round read it with
+    /// [`Self::search_compaction_unfinished_rounds`].
     pub fn compact_search_projection_segments_with_context(
         &self,
         policy: crate::search::SearchOutOfCoreSegmentCompactionPolicy,
@@ -299,6 +311,30 @@ impl EmbeddedStoreHandle {
         }
         drop(permit);
         result
+    }
+
+    /// Consecutive scheduled compaction rounds of this store's incremental
+    /// search projection that did not complete a merge (#2155), as
+    /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`
+    /// reports it. A failed round returns no report, so a host reads the
+    /// count here. Zero after a completed merge or a round with nothing to
+    /// merge, or before any round in this process. Read-only: it takes the
+    /// store's read lock briefly and no admission.
+    pub fn search_compaction_unfinished_rounds(&self) -> Result<u64> {
+        let store = self.read_store()?;
+        let root = store
+            .out_of_core_search_projection
+            .as_ref()
+            .and_then(|projection| projection.maintenance.as_ref())
+            .map(|(root, _)| root)
+            .ok_or_else(|| {
+                HawDBError::Semantic("incremental search maintenance is not configured".into())
+            })?;
+        Ok(
+            crate::search::SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds(
+                root,
+            ),
+        )
     }
 
     /// Admits a search delta publication (labelled `search_delta`).

@@ -31,7 +31,10 @@ use hawdb_qos::{
 };
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+mod slices;
 mod streaming;
+
+use slices::{unfinished_rounds, SliceGate};
 
 /// Selection limits for one immutable out-of-core segment compaction.
 ///
@@ -94,6 +97,27 @@ mod streaming;
 /// vector bound cannot pair with any neighbour and stays terminal at whatever
 /// level it reaches; its peers at the next level are outputs of the same size
 /// class, which may still merge with each other while they fit.
+///
+/// Selection does not depend on the QoS operation limits (#2155). A merge's
+/// work plan estimates one operation per source document, so a merge of large
+/// segments may exceed the scheduler's per-work limit
+/// (`LocalQosPolicy::max_background_operations`). The scheduled form admits
+/// such a merge in slices instead of deferring it: each admitted slice holds
+/// at most the smallest of the per-work, projection class and total
+/// background limits (the last slice only the documents that remain), and
+/// after that many copied documents the merge releases its permit and waits
+/// (with a short backoff, stopping with the task's cancellation or deadline)
+/// for the next one. A slice deferred for 5 seconds fails the merge with the
+/// scheduler's retryable `RuntimeAdmissionRefused` instead of waiting on.
+/// Like a deadline stop, such a mid-merge refusal halves the input of the
+/// next round's selection: the failed merge's progress is not carried over,
+/// but each failure halves the next input, so all redone work totals at most
+/// twice the first attempt's input, down to the smallest adjacent pair, which
+/// selection always admits. A hint's tenant budget is checked against the
+/// whole merge, not a slice. The per-work limit therefore
+/// bounds how much background budget one compaction holds at a time, not how
+/// large a merge may be; capping selection by it would cap segment sizes and
+/// let the segment count grow with the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOutOfCoreSegmentCompactionPolicy {
     level_fan_in: NonZeroUsize,
@@ -253,6 +277,21 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
     /// to do".
     NoEligibleSegments,
     /// The QoS scheduler deferred the work before it began.
+    ///
+    /// Admission asks for the merge's first slice (see
+    /// [`SearchOutOfCoreSegmentCompactionPolicy`]), never for more operations
+    /// than the smallest configured per-work, class or total limit, so a
+    /// merge is not deferred merely because its whole document count exceeds
+    /// the per-work limit. A deferral clears when running background work
+    /// releases budget, unless a limit is zero.
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`]
+    /// tells a host how long the root has gone without a completed merge.
+    ///
+    /// The tenant budget in the hint
+    /// (`BackgroundWorkHint::tenant_budget_remaining_operations`) is checked
+    /// against the whole merge's estimated operations, not a slice: a merge
+    /// with more source documents than the tenant has left is deferred with
+    /// `TenantBudgetExceeded`.
     Deferred(QosAdmissionCode),
     /// The QoS scheduler rejected the work before it began.
     Rejected(QosAdmissionCode),
@@ -270,6 +309,7 @@ pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
     compaction: Option<SearchOutOfCoreSegmentCompactionReport>,
     stop_reason: SearchOutOfCoreSegmentCompactionStopReason,
     skipped_for_vector_budget: usize,
+    consecutive_unfinished_rounds: u64,
 }
 
 /// A staged, bounded immutable segment compaction.
@@ -290,8 +330,13 @@ pub struct SearchOutOfCoreSegmentCompaction {
 
 impl SearchOutOfCoreSegmentCompaction {
     pub fn finish(self) -> Result<SearchOutOfCoreSegmentCompactionReport> {
-        let build =
-            window_throttle::observe(&self.root, self.source_bytes, true, self.writer.finish())?;
+        let build = window_throttle::observe(
+            &self.root,
+            self.source_bytes,
+            true,
+            false,
+            self.writer.finish(),
+        )?;
         Ok(SearchOutOfCoreSegmentCompactionReport {
             build,
             source_segment_count: self.source_segment_count,
@@ -338,6 +383,32 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     pub const fn skipped_for_vector_budget(&self) -> usize {
         self.skipped_for_vector_budget
     }
+
+    /// How many consecutive scheduled rounds over this root, including this
+    /// one, did not complete a merge (#2155).
+    ///
+    /// A round is unfinished when it is `Deferred` or `Rejected`, or when it
+    /// fails: a later slice refused (`RuntimeAdmissionRefused`), a task stop
+    /// (`RuntimeTaskStopped`) or any other error. Only `Completed` and
+    /// `NoEligibleSegments` reset it, so this is zero for them. It is kept
+    /// per root, not per selection, because a refused or stopped merge
+    /// shrinks the next selection. A failed round returns no report; read
+    /// the count with
+    /// [`SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds`].
+    /// A count that keeps growing while other background work comes and goes
+    /// means compaction cannot make progress (for example a QoS limit of
+    /// zero), not that it is temporarily postponed. The count is kept per
+    /// process: a restart forgets it.
+    pub const fn consecutive_unfinished_rounds(&self) -> u64 {
+        self.consecutive_unfinished_rounds
+    }
+}
+
+/// The current count reported by
+/// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`]
+/// for `root`, or zero.
+pub(super) fn consecutive_unfinished_rounds(root: &std::path::Path) -> u64 {
+    unfinished_rounds::count(root)
 }
 
 #[derive(Debug)]
@@ -363,7 +434,8 @@ pub(super) fn segment_background_work_plan(
     Ok(plan_with_skips(reader, policy, inputs, hint)?.0)
 }
 
-/// The work plan and the number of runs the vector bound shrank or skipped.
+/// The work plan for the whole merge and the number of runs the vector bound
+/// shrank or skipped.
 fn plan_with_skips(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
@@ -387,8 +459,9 @@ pub(super) fn compact(
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-    prepare(reader, policy, options, task, host_admission)?
+    prepare(reader, policy, options, task, host_admission, gate)?
         .map_or(Ok(None), |compaction| compaction.finish().map(Some))
 }
 
@@ -405,6 +478,46 @@ pub(super) fn scheduled(
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
 ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
+    let result = schedule_round(
+        reader,
+        scheduler,
+        policy,
+        hint,
+        options,
+        task,
+        host_admission,
+    );
+    match result {
+        Ok(mut report) => {
+            match report.stop_reason {
+                SearchOutOfCoreSegmentCompactionStopReason::Completed
+                | SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments => {
+                    unfinished_rounds::clear(&reader.root);
+                }
+                SearchOutOfCoreSegmentCompactionStopReason::Deferred(_)
+                | SearchOutOfCoreSegmentCompactionStopReason::Rejected(_) => {
+                    report.consecutive_unfinished_rounds = unfinished_rounds::record(&reader.root);
+                }
+            }
+            Ok(report)
+        }
+        Err(error) => {
+            unfinished_rounds::record(&reader.root);
+            Err(error)
+        }
+    }
+}
+
+/// One scheduled round; `scheduled` counts the rounds that do not complete.
+fn schedule_round(
+    reader: &SearchOutOfCoreReader,
+    scheduler: &LocalQosScheduler,
+    policy: SearchOutOfCoreSegmentCompactionPolicy,
+    hint: BackgroundWorkHint,
+    options: SearchOutOfCoreGenerationBuildOptions,
+    task: RuntimeTaskContext,
+    host_admission: Option<HostAdmission>,
+) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
     reader
         .runtime_capabilities
         .require(RuntimeCapability::BackgroundMaintenance)?;
@@ -412,55 +525,66 @@ pub(super) fn scheduled(
 
     let inputs = VectorBuildInputs::of(&options).within(&task);
     let (plan, skipped_for_vector_budget) = plan_with_skips(reader, policy, inputs, hint)?;
-    let Some(plan) = plan else {
-        return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
+    let stopped = |stop_reason| {
+        Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
             compaction: None,
             skipped_for_vector_budget,
-            stop_reason: SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments,
-        });
+            stop_reason,
+            consecutive_unfinished_rounds: 0,
+        })
     };
+    let Some(mut plan) = plan else {
+        return stopped(SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments);
+    };
+    let total = plan.request.estimated_operations;
+    // The per-work limit bounds one admitted slice, not the merge (#2155).
+    plan.request.estimated_operations = slices::slice_operations(scheduler.policy(), total);
     match scheduler.evaluate_background_work(&plan).admission {
         QosAdmission::Admit => {}
         QosAdmission::Defer { code, .. } => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Deferred(code));
         }
         QosAdmission::Reject { code, .. } => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Rejected(code));
         }
     }
+    // The tenant budget is what the tenant has left for the whole merge, so
+    // it is checked against the whole merge, not a slice.
+    if plan
+        .hint
+        .tenant_budget_remaining_operations
+        .is_some_and(|remaining| remaining < total)
+    {
+        return stopped(SearchOutOfCoreSegmentCompactionStopReason::Deferred(
+            QosAdmissionCode::TenantBudgetExceeded,
+        ));
+    }
 
-    let permit = match scheduler.try_start(plan.request) {
+    let permit = match scheduler.try_start(plan.request.clone()) {
         Ok(permit) => permit,
         Err(QosAdmission::Defer { code, .. }) => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Deferred(code));
         }
         Err(QosAdmission::Reject { code, .. }) => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Rejected(code));
         }
         Err(QosAdmission::Admit) => unreachable!("admitted work returns a permit"),
     };
-    let result = compact(reader, policy, options, task, host_admission);
-    permit.finish_with_outcome(result.is_ok());
+    let mut gate = SliceGate::new(scheduler, plan.request, permit, total);
+    let result = compact(
+        reader,
+        policy,
+        options,
+        task,
+        host_admission,
+        Some(&mut gate),
+    );
+    gate.finish(result.is_ok());
     Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
         compaction: result?,
         skipped_for_vector_budget,
         stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Completed,
+        consecutive_unfinished_rounds: 0,
     })
 }
 
@@ -470,6 +594,7 @@ pub(super) fn prepare(
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
     checkpoint(&task)?;
     let mut memory = BuildMemory::new(&task)?;
@@ -483,13 +608,19 @@ pub(super) fn prepare(
         return Ok(None);
     };
     let source_bytes = selection.source_bytes;
-    window_throttle::observe(
-        &reader.root,
-        source_bytes,
-        false,
-        stage(reader, selection, limit, options, memory, task),
-    )
-    .map(Some)
+    let mut gate = gate;
+    let staged = stage(
+        reader,
+        selection,
+        limit,
+        options,
+        memory,
+        task,
+        gate.as_deref_mut(),
+    );
+    // A later slice refused stops the merge part way, as a deadline does.
+    let slice_refused = gate.is_some_and(|gate| gate.refused());
+    window_throttle::observe(&reader.root, source_bytes, false, slice_refused, staged).map(Some)
 }
 
 /// Stages the selected merge: copies every visible source document into a
@@ -503,6 +634,7 @@ fn stage(
     options: SearchOutOfCoreGenerationBuildOptions,
     memory: BuildMemory,
     task: RuntimeTaskContext,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<SearchOutOfCoreSegmentCompaction> {
     #[cfg(not(all(debug_assertions, feature = "vector-search")))]
     let _ = limit;
@@ -550,8 +682,14 @@ fn stage(
         mutation_rewrite,
     });
     let task_context = writer.task_context.clone();
-    let source_read_metrics =
-        streaming::copy(reader, &selection, &mut writer, &memory, &task_context)?;
+    let source_read_metrics = streaming::copy(
+        reader,
+        &selection,
+        &mut writer,
+        &memory,
+        &task_context,
+        gate,
+    )?;
     Ok(SearchOutOfCoreSegmentCompaction {
         writer,
         root: reader.root.clone(),
@@ -722,6 +860,15 @@ impl VectorBuildInputs {
 /// segments can exceed a deadline that dozens of small ones fit. The state
 /// is per process and advisory: a restart only forgets it, and selection
 /// stays valid at any cap.
+///
+/// A scheduled merge whose later QoS slice is refused (#2155) stopped part
+/// way just as a deadline stop does, and is fed back the same way. An
+/// up-front deferral, before staging began, changes nothing. A failed
+/// merge's progress is not carried over: the next round copies its smaller
+/// selection from the start. The redo stays bounded because each failure
+/// halves the next round's input, so all redone work totals at most twice
+/// the first attempt's input, down to the smallest adjacent pair, which the
+/// uncapped fallback in `choose` always admits.
 mod window_throttle {
     use super::{HawDBError, Result};
     use std::collections::BTreeMap;
@@ -741,10 +888,13 @@ mod window_throttle {
 
     /// Records the outcome of staging (`published == false`) or publishing
     /// a merge of `bytes` input. Only a publication counts as completed.
+    /// `slice_refused` marks a refusal of a later QoS slice, which counts as
+    /// a stop.
     pub(super) fn observe<T>(
         root: &Path,
         bytes: u64,
         published: bool,
+        slice_refused: bool,
         result: Result<T>,
     ) -> Result<T> {
         let Ok(mut caps) = CAPS.lock() else {
@@ -752,6 +902,11 @@ mod window_throttle {
         };
         match &result {
             Err(HawDBError::RuntimeTaskStopped(_)) => {
+                let halved = bytes / 2;
+                let cap = caps.entry(root.to_path_buf()).or_insert(halved);
+                *cap = (*cap).min(halved);
+            }
+            Err(HawDBError::RuntimeAdmissionRefused(_)) if slice_refused => {
                 let halved = bytes / 2;
                 let cap = caps.entry(root.to_path_buf()).or_insert(halved);
                 *cap = (*cap).min(halved);
@@ -771,6 +926,8 @@ mod window_throttle {
     }
 }
 
+#[cfg(all(test, feature = "background-maintenance"))]
+pub(super) use slices::hook as slice_hook;
 #[cfg(test)]
 pub(super) use streaming::stop_after;
 #[cfg(test)]
