@@ -214,3 +214,55 @@ fn create_node_lists_keep_operation_affected_row_and_return_budgets() {
     );
     assert_eq!(count(&mut db, PROBE_COUNT), 2);
 }
+
+#[test]
+fn create_node_lists_bare_output_refusals_do_not_publish() {
+    fn check(
+        name: &str,
+        mut execute: impl for<'a> FnMut(QueryRequest<'a>) -> crate::Result<QueryOutput>,
+    ) {
+        for limits in [
+            QueryStreamOptions {
+                max_rows: Some(0),
+                ..Default::default()
+            },
+            QueryStreamOptions {
+                max_payload_bytes: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let result =
+                execute(QueryRequest::new("CREATE (:Probe), (:Probe)").with_output_limits(limits));
+            assert!(
+                result.is_err(),
+                "{name}: unexpected successful output: {result:?}"
+            );
+            assert_eq!(
+                execute(QueryRequest::new(PROBE_COUNT)).unwrap().rows[0]["total"],
+                Value::Int(0)
+            );
+        }
+    }
+    let mut db = Database::new();
+    check("database", |request| db.query_request(request));
+    let mut tx = db.begin_transaction().unwrap();
+    check("transaction", |request| tx.query_request(request));
+    tx.commit().unwrap();
+    assert_eq!(count(&mut db, PROBE_COUNT), 0);
+    let db = ConcurrentDatabase::new(Database::new());
+    check("concurrent", |request| db.query_request(request));
+    for options in [
+        ConcurrentTransactionOptions::optimistic(),
+        ConcurrentTransactionOptions::default(),
+    ] {
+        let mut tx = db.begin_transaction(options).unwrap();
+        check("concurrent transaction", |request| {
+            tx.query_request(request)
+        });
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        db.query(PROBE_COUNT).unwrap().rows[0]["total"],
+        Value::Int(0)
+    );
+}

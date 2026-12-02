@@ -274,10 +274,7 @@ pub fn stage_row_mutations(
             let mut staged = StagedMutations::charged(&ledger()?)?;
             for node in nodes {
                 runtime_checkpoint(task_context)?;
-                staged.push(GraphMutation::CreateNode {
-                    label: node.label.clone(),
-                    properties: node.properties.clone(),
-                })?;
+                staged.push_create_node(&node.label, &node.properties)?;
             }
             Ok(Some(staged))
         }
@@ -384,6 +381,31 @@ pub fn commit_staged_mutations_counted(
                     output_limits,
                     task_context,
                 )
+            },
+        )?;
+        return Ok(MutationExecution { rows, counters });
+    }
+    if matches!(plan, PhysicalPlan::CreateNodes { .. }) {
+        // Bare CREATE exposes one fixed-width node-id summary per command.
+        // Check even zero limits before entering the storage transaction.
+        let summary_row = BTreeMap::from([("node_id".to_owned(), Value::Int(0))]);
+        output_limits.validate(
+            staged.len(),
+            map_payload_bytes(&summary_row).saturating_mul(staged.len()),
+        )?;
+        runtime_checkpoint(task_context)?;
+        let (mutations, _charge) = staged.into_parts();
+        let (rows, counters) = store.commit_mutations_with_output(
+            catalog,
+            mutations,
+            limits,
+            &mut |_, _, summary| {
+                let bytes = summary.rows.iter().fold(0usize, |bytes, row| {
+                    bytes.saturating_add(map_payload_bytes(row))
+                });
+                output_limits.validate(summary.rows.len(), bytes)?;
+                runtime_checkpoint(task_context)?;
+                Ok(summary.rows.clone())
             },
         )?;
         return Ok(MutationExecution { rows, counters });

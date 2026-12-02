@@ -513,6 +513,7 @@ pub(super) fn execute_graph_transaction_plan(
                 }
             };
             let returned_rows = match &optimized.physical_plan {
+                PhysicalPlan::CreateNodes { .. } => Some(summary.rows.clone()),
                 PhysicalPlan::MutationReturn { .. } => {
                     Some(hawdb_executor::mutation::project_mutation_plan_return_rows(
                         &optimized.physical_plan,

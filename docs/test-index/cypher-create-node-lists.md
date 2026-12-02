@@ -15,3 +15,10 @@ autocommit and optimistic/pessimistic concurrent transactions. The existing
 cypher and plan-cypher crate owners also cover list parsing, property-map/string
 commas, whitespace, malformed lists, variable-to-id binding and unsupported shapes.
 No lane, feature matrix, profile or timeout changes.
+
+Review regressions also cover bare CREATE with zero-row or one-byte output
+budgets across autocommit and explicit/concurrent transactions, with no
+published nodes after refusal. The executor staged-mutation owner checks that
+a large property copy refused by the memory ledger leaves no vector allocation
+or retained charge. Replay: `cargo test --locked -p hawdb-executor --lib
+create_node_copy_refusal`.
