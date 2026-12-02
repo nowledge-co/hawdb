@@ -34,7 +34,10 @@ beside the lexical build memory.
 `NoEligibleSegments` instead of being refused on every call. The full-size
 variant (8192-vector deltas, default options) stays ignored because it takes
 about an hour. `scheduled_compaction_reports_runs_skipped_for_the_vector_budget` (search)
-and the scaled test pin `skipped_for_vector_budget` (blocked > 0, idle 0), and
+and the scaled test pin `skipped_for_vector_budget` (blocked > 0, idle 0); the
+search test also pins that a blocked round counts as unfinished
+(`consecutive_unfinished_rounds` 1, 2) and that a round with nothing to merge,
+or a completed merge, resets it to 0; and
 the selection test pins the cap by the task's memory reservation and that a
 shrunk run promotes. `issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succeeds`
 crowds the governor below the 256 MiB reservation: the call is refused with a

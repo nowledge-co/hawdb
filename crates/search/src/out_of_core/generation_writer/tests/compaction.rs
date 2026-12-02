@@ -1033,12 +1033,14 @@ fn compaction_selects_only_merges_that_fit_the_diskann_build_bound() {
 #[test]
 #[cfg(all(feature = "vector-search", feature = "background-maintenance"))]
 fn scheduled_compaction_reports_runs_skipped_for_the_vector_budget() {
-    let scheduled = |root: &Path, options: SearchOutOfCoreGenerationBuildOptions| {
+    let scheduled = |root: &Path,
+                     policy: SearchOutOfCoreSegmentCompactionPolicy,
+                     options: SearchOutOfCoreGenerationBuildOptions| {
         let reader = SearchOutOfCoreReader::open(root).unwrap();
         SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
             &reader,
             &LocalQosScheduler::new(LocalQosPolicy::default()),
-            fan_in(2),
+            policy,
             BackgroundWorkHint::default(),
             options,
         )
@@ -1046,25 +1048,55 @@ fn scheduled_compaction_reports_runs_skipped_for_the_vector_budget() {
     };
     // Vectors per segment: 2, 2. A pair needs 4.
     let root = vector_segments_root("compaction_diskann_skip_report", &[2, 2]);
-    let blocked = scheduled(&root, diskann_budget_options(3));
+    // A merge blocked by the vector budget is an unfinished round.
+    for expected in 1..=2 {
+        let blocked = scheduled(&root, fan_in(2), diskann_budget_options(3));
+        assert_eq!(
+            blocked.stop_reason(),
+            SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+        );
+        assert!(blocked.compaction().is_none());
+        assert_eq!(blocked.skipped_for_vector_budget(), 1);
+        assert_eq!(blocked.consecutive_unfinished_rounds(), expected);
+        assert_eq!(
+            SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds(&root),
+            expected
+        );
+    }
+    // Nothing to merge (two segments below a fan-in of three, whose vectors
+    // fit the budget) resets it.
+    let nothing = scheduled(&root, fan_in(3), diskann_budget_options(4));
     assert_eq!(
-        blocked.stop_reason(),
+        nothing.stop_reason(),
         SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
     );
-    assert!(blocked.compaction().is_none());
-    assert_eq!(blocked.skipped_for_vector_budget(), 1);
-    let merged = scheduled(&root, diskann_budget_options(4));
+    assert_eq!(nothing.skipped_for_vector_budget(), 0);
+    assert_eq!(nothing.consecutive_unfinished_rounds(), 0);
+    assert_eq!(
+        SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds(&root),
+        0
+    );
+    let blocked = scheduled(&root, fan_in(2), diskann_budget_options(3));
+    assert_eq!(blocked.consecutive_unfinished_rounds(), 1);
+    let merged = scheduled(&root, fan_in(2), diskann_budget_options(4));
     assert_eq!(
         merged.stop_reason(),
         SearchOutOfCoreSegmentCompactionStopReason::Completed
     );
     assert_eq!(merged.skipped_for_vector_budget(), 0);
-    let idle = scheduled(&root, diskann_budget_options(4));
+    assert_eq!(merged.consecutive_unfinished_rounds(), 0);
+    // A single segment has nothing to merge.
+    let idle = scheduled(&root, fan_in(2), diskann_budget_options(4));
     assert_eq!(
         idle.stop_reason(),
         SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
     );
     assert_eq!(idle.skipped_for_vector_budget(), 0);
+    assert_eq!(idle.consecutive_unfinished_rounds(), 0);
+    assert_eq!(
+        SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds(&root),
+        0
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

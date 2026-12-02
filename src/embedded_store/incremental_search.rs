@@ -236,7 +236,8 @@ impl EmbeddedStoreHandle {
     /// with a retryable `RuntimeAdmissionRefused` and halves the next round's
     /// selection input, as a deadline stop does. The tenant budget in `hint`
     /// is checked against the whole merge. Every round that does not complete
-    /// a merge advances
+    /// a merge, including one whose merges the vector build budget blocks,
+    /// advances
     /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`;
     /// after a failed round read it with
     /// [`Self::search_compaction_unfinished_rounds`].
@@ -318,7 +319,9 @@ impl EmbeddedStoreHandle {
     /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`
     /// reports it. A failed round returns no report, so a host reads the
     /// count here. Zero after a completed merge or a round with nothing to
-    /// merge, or before any round in this process. Read-only: it takes the
+    /// merge, or before any round in this process. A round whose merges are
+    /// all blocked by the vector build budget (`NoEligibleSegments` with a
+    /// positive `skipped_for_vector_budget`) counts as unfinished. Read-only: it takes the
     /// store's read lock briefly and no admission.
     pub fn search_compaction_unfinished_rounds(&self) -> Result<u64> {
         let store = self.read_store()?;

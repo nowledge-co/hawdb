@@ -277,8 +277,12 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
     /// The current manifest has no bounded range eligible for compaction:
     /// none within the policy's level and byte limits whose vectors also fit
     /// the vector index build bound. Stable until the manifest, the policy or
-    /// the build options change, so a periodic host can treat it as "nothing
-    /// to do".
+    /// the build options change. With
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::skipped_for_vector_budget`]
+    /// zero there is nothing to do and the round resets
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`];
+    /// with it positive merges are wanted but blocked by the vector build
+    /// budget, and the round counts as unfinished.
     NoEligibleSegments,
     /// The QoS scheduler deferred the work before it began.
     ///
@@ -391,10 +395,13 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     /// How many consecutive scheduled rounds over this root, including this
     /// one, did not complete a merge (#2155).
     ///
-    /// A round is unfinished when it is `Deferred` or `Rejected`, or when it
-    /// fails: a later slice refused (`RuntimeAdmissionRefused`), a task stop
-    /// (`RuntimeTaskStopped`) or any other error. Only `Completed` and
-    /// `NoEligibleSegments` reset it, so this is zero for them. It is kept
+    /// A round is unfinished when it is `Deferred` or `Rejected`, when it is
+    /// `NoEligibleSegments` with a positive
+    /// [`Self::skipped_for_vector_budget`] (merges blocked by the vector
+    /// build budget), or when it fails: a later slice refused
+    /// (`RuntimeAdmissionRefused`), a task stop (`RuntimeTaskStopped`) or any
+    /// other error. Only `Completed` and `NoEligibleSegments` with nothing
+    /// skipped for the vector budget reset it, so this is zero for them. It is kept
     /// per root, not per selection, because a refused or stopped merge
     /// shrinks the next selection. A failed round returns no report; read
     /// the count with
@@ -494,11 +501,18 @@ pub(super) fn scheduled(
     match result {
         Ok(mut report) => {
             match report.stop_reason {
-                SearchOutOfCoreSegmentCompactionStopReason::Completed
-                | SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments => {
+                SearchOutOfCoreSegmentCompactionStopReason::Completed => {
                     unfinished_rounds::clear(&reader.root);
                 }
-                SearchOutOfCoreSegmentCompactionStopReason::Deferred(_)
+                // Nothing to merge resets the count; merges blocked by the
+                // vector build budget leave it unfinished.
+                SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+                    if report.skipped_for_vector_budget == 0 =>
+                {
+                    unfinished_rounds::clear(&reader.root);
+                }
+                SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments
+                | SearchOutOfCoreSegmentCompactionStopReason::Deferred(_)
                 | SearchOutOfCoreSegmentCompactionStopReason::Rejected(_) => {
                     report.consecutive_unfinished_rounds = unfinished_rounds::record(&reader.root);
                 }
