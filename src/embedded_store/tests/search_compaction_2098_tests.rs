@@ -91,7 +91,7 @@ fn open_maintained(root: &Path) -> (EmbeddedStoreHandle, EmbeddedStoreOpenOption
 
 /// Pairwise merges, so two compactions over the four level-0 segments each
 /// supersede a pair. The default policy folds all four at once (#2116).
-fn pairwise() -> SearchOutOfCoreSegmentCompactionPolicy {
+pub(super) fn pairwise() -> SearchOutOfCoreSegmentCompactionPolicy {
     SearchOutOfCoreSegmentCompactionPolicy::default()
         .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
         .unwrap()

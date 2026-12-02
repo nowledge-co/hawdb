@@ -84,10 +84,11 @@ pub use mutations::SearchOutOfCoreMutationWriter;
 #[cfg(test)]
 mod tests;
 
+pub(super) use compaction::segment_counts;
 pub use compaction::{
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
-    SearchOutOfCoreSegmentCompactionStopReason,
+    SearchOutOfCoreSegmentCompactionStopReason, SearchProjectionSegmentCounts,
 };
 pub use delta::{SearchOutOfCoreGenerationUpdate, SearchOutOfCorePreparedUpdate};
 pub use governed::{
@@ -789,8 +790,9 @@ impl SearchOutOfCoreGenerationWriter {
     /// document), not per slice: a merge larger than the tenant's remaining
     /// budget is `Deferred(TenantBudgetExceeded)`.
     ///
-    /// Every round that does not complete a merge (deferred, rejected or
-    /// failed) advances
+    /// Every round that does not complete a merge (deferred, rejected,
+    /// failed, or with no eligible merge because the vector build budget
+    /// blocks one) advances
     /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`];
     /// read it after a failed round with
     /// [`Self::consecutive_unfinished_compaction_rounds`].
@@ -836,7 +838,8 @@ impl SearchOutOfCoreGenerationWriter {
     /// complete a merge, as
     /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`]
     /// reports it; zero if the last round completed a merge or found nothing
-    /// to merge, or none ran in this process. `root` is the path the reader
+    /// to merge (no eligible merge and none blocked by the vector build
+    /// budget), or none ran in this process. `root` is the path the reader
     /// was opened with. A failed round returns no report, so a host reads the
     /// count here.
     pub fn consecutive_unfinished_compaction_rounds(root: &std::path::Path) -> u64 {

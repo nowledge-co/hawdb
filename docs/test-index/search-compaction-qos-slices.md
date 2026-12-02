@@ -35,9 +35,11 @@ merge.
 `SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds`
 and `EmbeddedStoreHandle::search_compaction_unfinished_rounds` after a failed
 round) counts consecutive scheduled rounds per root that did not complete a
-merge: deferred, rejected or failed. Only `Completed` and
-`NoEligibleSegments` reset it; it is not keyed by the selection, which
-shrinks after a failure.
+merge: deferred, rejected or failed, or `NoEligibleSegments` with merges
+blocked by the vector build budget (`skipped_for_vector_budget > 0`). Only
+`Completed` and `NoEligibleSegments` with nothing skipped for the vector
+budget reset it; it is not keyed by the selection, which shrinks after a
+failure.
 
 - `..._admits_a_merge_larger_than_the_per_work_limit_in_slices`: two
   four-document segments under per-work and total limits of three complete

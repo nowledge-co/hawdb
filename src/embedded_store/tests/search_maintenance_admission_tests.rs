@@ -17,7 +17,9 @@
     allow(dead_code, unused_imports)
 )]
 
-use super::search_compaction_2098_tests::{delta, files, four_segment_store, BOOTSTRAP_DOCUMENTS};
+use super::search_compaction_2098_tests::{
+    delta, files, four_segment_store, pairwise, BOOTSTRAP_DOCUMENTS,
+};
 use super::*;
 use crate::SearchMaintenanceAdmission;
 use hawdb_core::RuntimeCancellationToken;
@@ -278,6 +280,68 @@ fn catch_up_with_admission_queues_fifo_and_stops_typed() {
     admitted_fifo_behind_queued_waiter(&handle, &plain, &catch_up_call(&handle));
     let snapshot = handle.runtime_governor_snapshot().unwrap();
     assert_eq!(snapshot.admissions, snapshot.completions);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #2140: a host reads the live segment counts of the attached search
+/// projection from the handle, without runtime admission, so the read
+/// succeeds while background maintenance holds every Background slot.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn issue_2140_handle_reports_live_segment_counts_without_admission() {
+    let root = unique_embedded_store_test_dir("issue_2140_graph_only");
+    let (graph_only, _) = EmbeddedStoreHandle::open_with_options(
+        EmbeddedStoreOpenOptions::graph_only(root.join("graph"), GraphMode::WritableCutover),
+    )
+    .unwrap();
+    assert_eq!(graph_only.search_projection_segment_counts().unwrap(), None);
+    drop(graph_only);
+    std::fs::remove_dir_all(root).unwrap();
+
+    let (root, handle, _) = four_segment_store("issue_2140_segment_counts");
+    let governor = governor(&handle);
+    let held = hold_background(&governor);
+    // Compaction needs a Background permit and is refused while they are held.
+    let refused = handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refused, HawDBError::RuntimeAdmissionRefused(_)),
+        "{refused:?}"
+    );
+    let started = Instant::now();
+    let counts = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert!(started.elapsed() < PROMPT);
+    assert_eq!(counts.segment_count(), 4);
+    assert_eq!(
+        counts.segments_by_level().iter().collect::<Vec<_>>(),
+        vec![(&0, &4)]
+    );
+    assert_eq!(counts.document_count(), BOOTSTRAP_DOCUMENTS + 3);
+    assert!(counts.total_bytes() > 0);
+    drop(held);
+
+    let report = handle
+        .compact_search_projection_segments_with_context(
+            pairwise(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(report.compaction().is_some());
+    let after = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert!(after.generation() > counts.generation());
+    assert_eq!(after.segment_count(), 3);
+    assert_eq!(
+        after.segments_by_level().iter().collect::<Vec<_>>(),
+        vec![(&0, &2), (&1, &1)]
+    );
+    assert_eq!(after.document_count(), counts.document_count());
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
