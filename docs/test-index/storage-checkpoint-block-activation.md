@@ -202,18 +202,3 @@ Large-directory urgency/cancellation uses the root general lane as documented
 in [scheduler feedback](scheduler-feedback.md). No lanes, profiles, codec
 limits, timeouts or feature matrices changed. Each native call remains
 non-preemptible; the tests do not establish a hard dispatch latency bound.
-
-Row-page manifest follow-up (review `4765324126`): retained reads/authentication,
-table grammar/validation, canonical root-set hashing and physical-generation
-validation are cooperative too. The full and retained codecs share header,
-table and occupancy validators; current/previous schema layouts and exact
-trailing-byte/coverage checks remain. Storage checked owners
-`retained_row_manifest_matches_full_codec_and_rejects_authenticated_corruption`
-and `retained_manifest_preserves_all_supported_schema_layouts` compare against
-the ordinary full reader, including re-signed semantic corruption, truncated
-payloads and supported row formats v2–v5. Replay:
-`cargo test --locked -p hawdb-storage --lib retained_` (or either exact name).
-The four real scheduler regressions and default-limit fixture are described
-in [scheduler feedback](scheduler-feedback.md). Existing storage/root checked
-lanes own these cases; feature scope, profiles, deadlines and isolation are
-unchanged. Steps do not impose a total job quota or a hard latency guarantee.

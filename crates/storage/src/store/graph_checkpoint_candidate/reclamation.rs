@@ -51,14 +51,6 @@ impl CheckpointReclamationContext {
     pub fn generation_reclamation_pending(&self) -> bool {
         !self.complete && !self.generation_files_reclaimed
     }
-    /// Remaining payload bytes and table records of the active row manifest.
-    /// Observation only; this does not impose a reclamation work quota.
-    #[doc(hidden)]
-    pub fn row_manifest_reclamation_progress(&self) -> Option<(usize, usize)> {
-        self.generation_cursor
-            .as_ref()
-            .and_then(|cursor| cursor.row_manifest_progress())
-    }
     /// Advance urgent discard cleanup directly on its owner. Hosts may bypass
     /// their background queue while retaining cancellation, native GC custody
     /// and complete-closure-before-unlink checks. Yield releases publication

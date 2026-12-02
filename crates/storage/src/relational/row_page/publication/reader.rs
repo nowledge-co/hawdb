@@ -145,7 +145,7 @@ impl RelationalRowPageRootReader {
         Self::from_manifest_inner(directory, manifest, config, work)
     }
 
-    pub(super) fn from_manifest(
+    fn from_manifest(
         directory: &Path,
         manifest: RelationalRowPageRootManifest,
         config: RelationalRowPagePublicationConfig,

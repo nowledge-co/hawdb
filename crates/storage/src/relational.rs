@@ -70,7 +70,6 @@ mod resident_rows;
 mod row_page;
 use resident_rows::RelationalRowPages;
 pub(crate) use row_page::CheckpointSnapshotPointRequest;
-pub(crate) use row_page::RowPageRetentionCursor;
 
 pub use codec::{
     decode_relational_checkpoint, decode_relational_checkpoint_file,

@@ -49,12 +49,3 @@ High checkpoint runs while generation discovery/pruning is still pending;
 the cancellation case stops before object marking, records retry debt and
 releases native custody for direct cleanup. Files, reads and reopen are checked.
 Replay: `cargo test --locked -p hawdb --lib large_generation_cleanup`.
-
-The `large_row_manifest_` cases use 4,096 real relational tables (including
-the runtime table) at default manifest/table limits. The real Low GC pauses
-after a partial payload read and after a partial table decode; each phase
-has completion and cancellation cases. High checkpoint work must run before
-the manifest completes. Cancellation must release native custody; direct
-cleanup, exact table counts and reopen are checked. No artificial delay or
-raised codec limit is used. Replay:
-`cargo test --locked -p hawdb --lib large_row_manifest`.

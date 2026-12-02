@@ -24,7 +24,6 @@ use std::path::Path;
 
 mod compaction;
 mod manifest;
-pub(crate) use manifest::RowPageRetentionCursor;
 mod publisher;
 mod reader;
 mod root;
