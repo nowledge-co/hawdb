@@ -228,6 +228,12 @@ impl EmbeddedStoreHandle {
     /// periodic host does not loop on a refusal.
     /// `ScheduledSearchOutOfCoreSegmentCompactionReport::skipped_for_vector_budget`
     /// tells "nothing to merge" (0) from "blocked by the budget" (> 0).
+    ///
+    /// The database's local QoS scheduler admits the merge in slices no
+    /// larger than its per-work, class and total background limits (#2155),
+    /// so a merge with more source documents than the per-work limit still
+    /// runs. A deferred attempt reports
+    /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_deferrals_same_selection`.
     pub fn compact_search_projection_segments_with_context(
         &self,
         policy: crate::search::SearchOutOfCoreSegmentCompactionPolicy,

@@ -715,6 +715,13 @@ impl SearchOutOfCoreGenerationWriter {
     /// [`SearchOutOfCoreSegmentCompactionPolicy`]), this returns `None`. Use
     /// [`Self::segment_compaction_work_plan_with_options`] when the
     /// compaction will run with other build options.
+    ///
+    /// The plan estimates the whole merge: one operation per source
+    /// document. The scheduled form admits it in slices no larger than the
+    /// scheduler's per-work, class and total limits (#2155), so a host that
+    /// admits this plan itself, rather than through
+    /// [`Self::compact_scheduled_background_segments`], may see it exceed a
+    /// per-work limit that the scheduled form would satisfy.
     pub fn segment_compaction_work_plan(
         reader: &super::SearchOutOfCoreReader,
         policy: SearchOutOfCoreSegmentCompactionPolicy,
@@ -752,13 +759,21 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-        compaction::compact(reader, policy, options, task, None)
+        compaction::compact(reader, policy, options, task, None, None)
     }
 
     /// Schedules one bounded segment compaction through a host-owned QoS scheduler.
     ///
     /// This method does not create a task or thread. The caller owns execution and
     /// may use the context-taking form to provide cancellation and resource limits.
+    ///
+    /// The merge is admitted in slices (#2155): each permit covers at most the
+    /// smallest of the scheduler's per-work, projection class and total
+    /// background limits, and the merge exchanges it for the next slice's
+    /// permit as it copies documents. If the next slice is deferred, the merge
+    /// waits with a short bounded backoff until it is admitted or the task is
+    /// cancelled or reaches its deadline; a task without either waits until
+    /// running background work releases budget.
     pub fn compact_scheduled_background_segments(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -779,7 +794,11 @@ impl SearchOutOfCoreGenerationWriter {
     /// Schedules one bounded segment compaction with caller-owned cancellation and resources.
     ///
     /// The scheduler permit is released for every execution result. A defer or
-    /// rejection is returned as a structured stop reason without staging artifacts.
+    /// rejection of the first slice is returned as a structured stop reason
+    /// without staging artifacts. A later slice that is rejected fails the
+    /// merge with the scheduler's typed `RuntimeAdmissionRefused`, and a stop
+    /// while waiting for one fails it with `RuntimeTaskStopped`; either drops
+    /// the stage.
     pub fn compact_scheduled_background_segments_with_context(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -815,7 +834,7 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
-        compaction::prepare(reader, policy, options, task, None)
+        compaction::prepare(reader, policy, options, task, None, None)
     }
 
     /// Builds and publishes one generation. For preparation outside an outer

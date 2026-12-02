@@ -31,7 +31,10 @@ use hawdb_qos::{
 };
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+mod slices;
 mod streaming;
+
+use slices::{deferrals, SliceGate};
 
 /// Selection limits for one immutable out-of-core segment compaction.
 ///
@@ -94,6 +97,19 @@ mod streaming;
 /// vector bound cannot pair with any neighbour and stays terminal at whatever
 /// level it reaches; its peers at the next level are outputs of the same size
 /// class, which may still merge with each other while they fit.
+///
+/// Selection does not depend on the QoS operation limits (#2155). A merge's
+/// work plan estimates one operation per source document, so a merge of large
+/// segments may exceed the scheduler's per-work limit
+/// (`LocalQosPolicy::max_background_operations`). The scheduled form admits
+/// such a merge in slices instead of deferring it: each admitted slice holds
+/// at most the smallest of the per-work, projection class and total
+/// background limits, and after that many copied documents the merge releases
+/// its permit and waits (with a short backoff, stopping with the task's
+/// cancellation or deadline) for the next one. The per-work limit therefore
+/// bounds how much background budget one compaction holds at a time, not how
+/// large a merge may be; capping selection by it would cap segment sizes and
+/// let the segment count grow with the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOutOfCoreSegmentCompactionPolicy {
     level_fan_in: NonZeroUsize,
@@ -253,6 +269,15 @@ pub enum SearchOutOfCoreSegmentCompactionStopReason {
     /// to do".
     NoEligibleSegments,
     /// The QoS scheduler deferred the work before it began.
+    ///
+    /// Admission asks for the merge's first slice (see
+    /// [`SearchOutOfCoreSegmentCompactionPolicy`]), never for more operations
+    /// than the smallest configured per-work, class or total limit, so a
+    /// merge is not deferred merely because its whole document count exceeds
+    /// the per-work limit. A deferral clears when running background work
+    /// releases budget, unless a limit is zero.
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_deferrals_same_selection`]
+    /// tells a host how long the same selection has been waiting.
     Deferred(QosAdmissionCode),
     /// The QoS scheduler rejected the work before it began.
     Rejected(QosAdmissionCode),
@@ -270,6 +295,7 @@ pub struct ScheduledSearchOutOfCoreSegmentCompactionReport {
     compaction: Option<SearchOutOfCoreSegmentCompactionReport>,
     stop_reason: SearchOutOfCoreSegmentCompactionStopReason,
     skipped_for_vector_budget: usize,
+    consecutive_deferrals_same_selection: u64,
 }
 
 /// A staged, bounded immutable segment compaction.
@@ -338,6 +364,21 @@ impl ScheduledSearchOutOfCoreSegmentCompactionReport {
     pub const fn skipped_for_vector_budget(&self) -> usize {
         self.skipped_for_vector_budget
     }
+
+    /// How many consecutive scheduled attempts over this root, including this
+    /// one, were deferred or rejected with the same selection: the same
+    /// active generation and the same first and last segment (#2155).
+    ///
+    /// Zero unless the stop reason is `Deferred` or `Rejected`. A different
+    /// selection starts over at one; a completed attempt or
+    /// `NoEligibleSegments` resets it. A count that keeps growing while the
+    /// host's other background work comes and goes means the selection can
+    /// never be admitted (for example a QoS limit of zero), not that it is
+    /// temporarily postponed. The count is kept per process: a restart, or an
+    /// attempt that fails with an execution error, does not advance it.
+    pub const fn consecutive_deferrals_same_selection(&self) -> u64 {
+        self.consecutive_deferrals_same_selection
+    }
 }
 
 #[derive(Debug)]
@@ -360,23 +401,37 @@ pub(super) fn segment_background_work_plan(
     inputs: VectorBuildInputs,
     hint: BackgroundWorkHint,
 ) -> Result<Option<BackgroundWorkPlan>> {
-    Ok(plan_with_skips(reader, policy, inputs, hint)?.0)
+    Ok(plan_with_skips(reader, policy, inputs, hint)?
+        .0
+        .map(|(plan, _)| plan))
 }
 
-/// The work plan and the number of runs the vector bound shrank or skipped.
+/// The work plan for the whole merge with its selection key, and the number
+/// of runs the vector bound shrank or skipped.
 fn plan_with_skips(
     reader: &SearchOutOfCoreReader,
     policy: SearchOutOfCoreSegmentCompactionPolicy,
     inputs: VectorBuildInputs,
     hint: BackgroundWorkHint,
-) -> Result<(Option<BackgroundWorkPlan>, usize)> {
+) -> Result<(Option<(BackgroundWorkPlan, deferrals::Key)>, usize)> {
     let task = RuntimeTaskContext::default();
     let limit = VectorBuildLimit::resolve(reader, inputs)?;
     let mut skipped = 0;
     let window = inputs.window_cap(reader);
     let plan =
         select(reader, policy, limit.as_ref(), window, &mut skipped, &task)?.map(|selection| {
-            BackgroundWorkPlan::background(WorkClass::Projection, selection.document_count, hint)
+            (
+                BackgroundWorkPlan::background(
+                    WorkClass::Projection,
+                    selection.document_count,
+                    hint,
+                ),
+                (
+                    reader.generation(),
+                    selection.first_segment_id,
+                    selection.last_segment_id,
+                ),
+            )
         });
     Ok((plan, skipped))
 }
@@ -387,8 +442,9 @@ pub(super) fn compact(
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-    prepare(reader, policy, options, task, host_admission)?
+    prepare(reader, policy, options, task, host_admission, gate)?
         .map_or(Ok(None), |compaction| compaction.finish().map(Some))
 }
 
@@ -412,55 +468,63 @@ pub(super) fn scheduled(
 
     let inputs = VectorBuildInputs::of(&options).within(&task);
     let (plan, skipped_for_vector_budget) = plan_with_skips(reader, policy, inputs, hint)?;
-    let Some(plan) = plan else {
+    let Some((mut plan, selection)) = plan else {
+        deferrals::clear(&reader.root);
         return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
             compaction: None,
             skipped_for_vector_budget,
             stop_reason: SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments,
+            consecutive_deferrals_same_selection: 0,
         });
     };
+    let stopped = |stop_reason| {
+        Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
+            compaction: None,
+            skipped_for_vector_budget,
+            stop_reason,
+            consecutive_deferrals_same_selection: deferrals::record(&reader.root, selection),
+        })
+    };
+    // The per-work limit bounds one admitted slice, not the merge (#2155).
+    plan.request.estimated_operations =
+        slices::slice_operations(scheduler.policy(), plan.request.estimated_operations);
     match scheduler.evaluate_background_work(&plan).admission {
         QosAdmission::Admit => {}
         QosAdmission::Defer { code, .. } => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Deferred(code));
         }
         QosAdmission::Reject { code, .. } => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Rejected(code));
         }
     }
 
-    let permit = match scheduler.try_start(plan.request) {
+    let permit = match scheduler.try_start(plan.request.clone()) {
         Ok(permit) => permit,
         Err(QosAdmission::Defer { code, .. }) => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Deferred(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Deferred(code));
         }
         Err(QosAdmission::Reject { code, .. }) => {
-            return Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-                compaction: None,
-                skipped_for_vector_budget,
-                stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Rejected(code),
-            });
+            return stopped(SearchOutOfCoreSegmentCompactionStopReason::Rejected(code));
         }
         Err(QosAdmission::Admit) => unreachable!("admitted work returns a permit"),
     };
-    let result = compact(reader, policy, options, task, host_admission);
-    permit.finish_with_outcome(result.is_ok());
+    let mut gate = SliceGate::new(scheduler, plan.request, permit);
+    let result = compact(
+        reader,
+        policy,
+        options,
+        task,
+        host_admission,
+        Some(&mut gate),
+    );
+    gate.finish(result.is_ok());
+    let compaction = result?;
+    deferrals::clear(&reader.root);
     Ok(ScheduledSearchOutOfCoreSegmentCompactionReport {
-        compaction: result?,
+        compaction,
         skipped_for_vector_budget,
         stop_reason: SearchOutOfCoreSegmentCompactionStopReason::Completed,
+        consecutive_deferrals_same_selection: 0,
     })
 }
 
@@ -470,6 +534,7 @@ pub(super) fn prepare(
     options: SearchOutOfCoreGenerationBuildOptions,
     task: RuntimeTaskContext,
     host_admission: Option<HostAdmission>,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
     checkpoint(&task)?;
     let mut memory = BuildMemory::new(&task)?;
@@ -487,7 +552,7 @@ pub(super) fn prepare(
         &reader.root,
         source_bytes,
         false,
-        stage(reader, selection, limit, options, memory, task),
+        stage(reader, selection, limit, options, memory, task, gate),
     )
     .map(Some)
 }
@@ -503,6 +568,7 @@ fn stage(
     options: SearchOutOfCoreGenerationBuildOptions,
     memory: BuildMemory,
     task: RuntimeTaskContext,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<SearchOutOfCoreSegmentCompaction> {
     #[cfg(not(all(debug_assertions, feature = "vector-search")))]
     let _ = limit;
@@ -550,8 +616,14 @@ fn stage(
         mutation_rewrite,
     });
     let task_context = writer.task_context.clone();
-    let source_read_metrics =
-        streaming::copy(reader, &selection, &mut writer, &memory, &task_context)?;
+    let source_read_metrics = streaming::copy(
+        reader,
+        &selection,
+        &mut writer,
+        &memory,
+        &task_context,
+        gate,
+    )?;
     Ok(SearchOutOfCoreSegmentCompaction {
         writer,
         root: reader.root.clone(),
@@ -771,6 +843,8 @@ mod window_throttle {
     }
 }
 
+#[cfg(all(test, feature = "background-maintenance"))]
+pub(super) use slices::hook as slice_hook;
 #[cfg(test)]
 pub(super) use streaming::stop_after;
 #[cfg(test)]
