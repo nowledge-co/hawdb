@@ -383,7 +383,8 @@ pub use generation_writer::{
     SearchOutOfCoreSegmentCompaction, SearchOutOfCoreSegmentCompactionPolicy,
     SearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompactionStopReason,
     SearchOutOfCoreUnorderedMutationWriter, SearchOutOfCoreUnorderedReplacementWriter,
-    SearchStagingCleanupReport, SearchUnorderedMutationLimits, SearchUnorderedMutationReport,
+    SearchProjectionSegmentCounts, SearchStagingCleanupReport, SearchUnorderedMutationLimits,
+    SearchUnorderedMutationReport,
 };
 pub(super) use publish_lease::SearchProjectionPublishLease;
 pub use text_seed::{SearchTextSeedOutput, SearchTextSeedReport};
@@ -2384,6 +2385,12 @@ impl SearchOutOfCoreReader {
                 .saturating_add(segment.lexical_manifest_len)
                 .saturating_add(segment.rabitq_artifact_len.unwrap_or_default())
         })
+    }
+
+    /// The live segments of this reader's generation, read from its manifest
+    /// (#2140). Read-only: no I/O and no admission.
+    pub fn segment_counts(&self) -> SearchProjectionSegmentCounts {
+        generation_writer::segment_counts(self)
     }
 
     #[doc(hidden)]

@@ -31,8 +31,12 @@ use hawdb_qos::{
 };
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+mod segment_counts;
 mod slices;
 mod streaming;
+
+pub(in crate::out_of_core) use segment_counts::segment_counts;
+pub use segment_counts::SearchProjectionSegmentCounts;
 
 use slices::{unfinished_rounds, SliceGate};
 
@@ -1497,10 +1501,13 @@ fn prepare_mutation_rewrite(
     }))
 }
 
-fn segment_bytes(
+/// The byte length of every immutable artifact of one live segment: the
+/// descriptor, payload, metadata payload, vector payload, layout, lexical
+/// manifest, lexical projection artifact and vector index artifact.
+fn segment_artifact_lengths(
     segment: &crate::out_of_core::SearchOutOfCoreSegmentManifest,
     lexical_artifact_bytes: u64,
-) -> Result<u64> {
+) -> [u64; 8] {
     [
         segment.descriptor_len,
         segment.payload_len,
@@ -1511,10 +1518,17 @@ fn segment_bytes(
         lexical_artifact_bytes,
         segment.rabitq_artifact_len.unwrap_or_default(),
     ]
-    .into_iter()
-    .try_fold(0u64, |total, bytes| {
-        total
-            .checked_add(bytes)
-            .ok_or_else(|| HawDBError::Storage("search segment byte count overflows".into()))
-    })
+}
+
+fn segment_bytes(
+    segment: &crate::out_of_core::SearchOutOfCoreSegmentManifest,
+    lexical_artifact_bytes: u64,
+) -> Result<u64> {
+    segment_artifact_lengths(segment, lexical_artifact_bytes)
+        .into_iter()
+        .try_fold(0u64, |total, bytes| {
+            total
+                .checked_add(bytes)
+                .ok_or_else(|| HawDBError::Storage("search segment byte count overflows".into()))
+        })
 }

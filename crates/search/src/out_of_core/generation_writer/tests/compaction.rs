@@ -473,6 +473,57 @@ fn compaction_rewrites_a_bounded_append_range_without_changing_reader_results() 
     fs::remove_dir_all(root).unwrap();
 }
 
+/// #2140: the live segment counts come from the manifest. Every append
+/// publishes one level-0 segment; a merge replaces its inputs with one
+/// segment at the next level and keeps the document count.
+#[test]
+fn segment_counts_follow_appends_and_compaction() {
+    let root = append_only_root("compaction_segment_counts", 4);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let counts = reader.segment_counts();
+    assert_eq!(counts.generation(), reader.generation());
+    assert_eq!(counts.segment_count(), 4);
+    assert_eq!(
+        counts.segments_by_level().iter().collect::<Vec<_>>(),
+        vec![(&0, &4)]
+    );
+    assert_eq!(counts.document_count(), 4);
+    // Every artifact of every live segment, including the lexical
+    // projection artifact that `projection_payload_bytes` omits.
+    let lexical = reader
+        .segments
+        .iter()
+        .map(|segment| segment.lexical_projection.artifact_len())
+        .sum::<u64>();
+    assert!(lexical > 0);
+    assert_eq!(
+        counts.total_bytes(),
+        reader.projection_payload_bytes() + lexical
+    );
+
+    SearchOutOfCoreGenerationWriter::compact_segments(
+        &reader,
+        policy(256 * 1024 * 1024),
+        Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    // The pinned reader keeps describing its own generation.
+    assert_eq!(reader.segment_counts(), counts);
+    let compacted = SearchOutOfCoreReader::open(&root).unwrap();
+    let after = compacted.segment_counts();
+    assert!(after.generation() > counts.generation());
+    assert_eq!(after.segment_count(), 3);
+    assert_eq!(
+        after.segments_by_level().iter().collect::<Vec<_>>(),
+        vec![(&0, &2), (&1, &1)]
+    );
+    assert_eq!(after.document_count(), 4);
+    assert!(after.total_bytes() > 0);
+    drop((reader, compacted));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 #[cfg(feature = "full-text-search")]
 fn overlapping_compaction_preserves_exact_scores_and_pinned_readers() {

@@ -337,6 +337,19 @@ impl EmbeddedStoreHandle {
         )
     }
 
+    /// The live segments of this store's out-of-core search projection
+    /// (#2140), or `None` when the store has no out-of-core search projection.
+    /// See [`EmbeddedStore::search_projection_segment_counts`].
+    ///
+    /// Read-only: it takes the store's read lock briefly and no runtime
+    /// admission, so it stays readable while background maintenance holds
+    /// its permit or the background slot.
+    pub fn search_projection_segment_counts(
+        &self,
+    ) -> Result<Option<crate::search::SearchProjectionSegmentCounts>> {
+        Ok(self.read_store()?.search_projection_segment_counts())
+    }
+
     /// Admits a search delta publication (labelled `search_delta`).
     pub(super) fn admit_search_projection_maintenance(
         &self,
@@ -384,6 +397,23 @@ impl EmbeddedStoreHandle {
 }
 
 impl EmbeddedStore {
+    /// The live segments of this store's out-of-core search projection, read
+    /// from the manifest of the reader the store currently serves (#2140), or
+    /// `None` when the store has no out-of-core search projection.
+    ///
+    /// The served reader is the attached head: every delta, catch-up and
+    /// compaction step refreshes it after publishing, but a generation
+    /// published by another writer is not visible until the next refresh.
+    /// Unlike counting `search_projection_segments.<N>.hawdb` files, this
+    /// excludes retired generations that cleanup has not reclaimed yet.
+    pub fn search_projection_segment_counts(
+        &self,
+    ) -> Option<crate::search::SearchProjectionSegmentCounts> {
+        self.out_of_core_search_projection
+            .as_ref()
+            .map(|projection| projection.reader.segment_counts())
+    }
+
     /// The governor and the request that admit search projection maintenance:
     /// `max(blocking_operator_bytes, working_memory_bytes) + input_bytes`.
     fn search_maintenance_request(

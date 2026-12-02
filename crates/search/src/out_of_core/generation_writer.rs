@@ -84,10 +84,11 @@ pub use mutations::SearchOutOfCoreMutationWriter;
 #[cfg(test)]
 mod tests;
 
+pub(super) use compaction::segment_counts;
 pub use compaction::{
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
-    SearchOutOfCoreSegmentCompactionStopReason,
+    SearchOutOfCoreSegmentCompactionStopReason, SearchProjectionSegmentCounts,
 };
 pub use delta::{SearchOutOfCoreGenerationUpdate, SearchOutOfCorePreparedUpdate};
 pub use governed::{
