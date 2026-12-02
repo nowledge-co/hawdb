@@ -106,7 +106,11 @@ use slices::{deferrals, SliceGate};
 /// at most the smallest of the per-work, projection class and total
 /// background limits, and after that many copied documents the merge releases
 /// its permit and waits (with a short backoff, stopping with the task's
-/// cancellation or deadline) for the next one. The per-work limit therefore
+/// cancellation or deadline) for the next one. A slice deferred for 5 seconds
+/// fails the merge with the scheduler's retryable `RuntimeAdmissionRefused`
+/// instead of waiting on; that refusal, unlike a task stop, does not shrink
+/// the next selection. A hint's tenant budget is likewise checked per
+/// admitted slice. The per-work limit therefore
 /// bounds how much background budget one compaction holds at a time, not how
 /// large a merge may be; capping selection by it would cap segment sizes and
 /// let the segment count grow with the data.

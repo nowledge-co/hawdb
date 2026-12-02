@@ -1680,6 +1680,84 @@ fn scheduled_compaction_waiting_for_a_slice_stops_with_its_task() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Contention between slices is bounded: a slice deferred past the wait bound
+/// fails the merge with a retryable typed refusal, not a task stop, so the
+/// stage is dropped and the next selection is not shrunk.
+#[test]
+#[cfg(feature = "background-maintenance")]
+fn scheduled_compaction_refuses_retryably_when_a_slice_waits_too_long() {
+    use super::super::compaction::slice_hook::{self, Event};
+    use super::super::compaction::window_cap_for_tests;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let root = eight_document_root("scheduled_compaction_slice_wait", false);
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    let before = fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    let cap = window_cap_for_tests(&root);
+    let scheduler = three_operation_scheduler();
+    let occupier = Rc::new(RefCell::new(None));
+    {
+        let occupier = Rc::clone(&occupier);
+        slice_hook::arm(move |scheduler, event| {
+            if event == Event::Yield && occupier.borrow().is_none() {
+                *occupier.borrow_mut() = Some(
+                    scheduler
+                        .try_start(WorkRequest::background(WorkClass::Analytics, 3))
+                        .unwrap(),
+                );
+            }
+        });
+    }
+    slice_hook::set_max_slice_wait(std::time::Duration::from_millis(20));
+    let started = std::time::Instant::now();
+    let result = SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
+        &reader,
+        &scheduler,
+        policy(256 * 1024 * 1024),
+        BackgroundWorkHint::default(),
+        Default::default(),
+    );
+    let elapsed = started.elapsed();
+    slice_hook::disarm();
+
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, HawDBError::RuntimeAdmissionRefused(_)),
+        "{error:?}"
+    );
+    assert!(error.is_retryable(), "{error:?}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(20),
+        "{elapsed:?}"
+    );
+    assert_eq!(scheduler.state().running_background_operations, 3);
+    occupier.borrow_mut().take().unwrap().finish();
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    assert_eq!(
+        fs::read(root.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before
+    );
+    assert_eq!(stage_directories(&root), 0);
+    assert_eq!(window_cap_for_tests(&root), cap);
+
+    // Once the contention is gone, the same selection completes.
+    let report = SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments(
+        &reader,
+        &scheduler,
+        policy(256 * 1024 * 1024),
+        BackgroundWorkHint::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.stop_reason(),
+        SearchOutOfCoreSegmentCompactionStopReason::Completed
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// The report counts consecutive deferrals of one selection, so a host can
 /// tell a postponed merge from one that can never be admitted.
 #[test]

@@ -771,9 +771,19 @@ impl SearchOutOfCoreGenerationWriter {
     /// smallest of the scheduler's per-work, projection class and total
     /// background limits, and the merge exchanges it for the next slice's
     /// permit as it copies documents. If the next slice is deferred, the merge
-    /// waits with a short bounded backoff until it is admitted or the task is
-    /// cancelled or reaches its deadline; a task without either waits until
-    /// running background work releases budget.
+    /// retries with a short backoff (1 ms doubling to 50 ms) for at most 5
+    /// seconds per slice. A cancellation or deadline meanwhile fails it with
+    /// `RuntimeTaskStopped`; when the 5 seconds run out it fails with the
+    /// scheduler's retryable `RuntimeAdmissionRefused` (code
+    /// `background_task_saturated`), drops its stage and releases every
+    /// permit, so contention never holds the merge's runtime admission
+    /// indefinitely. Unlike a task stop, that refusal does not shrink the
+    /// next selection; retry the call once background work drains.
+    ///
+    /// `BackgroundWorkHint::tenant_budget_remaining_operations` is checked
+    /// per admitted slice, like every other operation limit: the scheduled
+    /// path checks the tenant budget per admitted slice, not against the
+    /// whole merge's document count that the work plan reports.
     pub fn compact_scheduled_background_segments(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -795,10 +805,12 @@ impl SearchOutOfCoreGenerationWriter {
     ///
     /// The scheduler permit is released for every execution result. A defer or
     /// rejection of the first slice is returned as a structured stop reason
-    /// without staging artifacts. A later slice that is rejected fails the
-    /// merge with the scheduler's typed `RuntimeAdmissionRefused`, and a stop
-    /// while waiting for one fails it with `RuntimeTaskStopped`; either drops
-    /// the stage.
+    /// without staging artifacts. A later slice that is rejected, or deferred
+    /// for longer than the 5 second per-slice wait bound, fails the merge with
+    /// the scheduler's typed `RuntimeAdmissionRefused` (retryable for a
+    /// deferral), and a stop while waiting for one fails it with
+    /// `RuntimeTaskStopped`; either drops the stage. The tenant budget in
+    /// `hint` is checked per admitted slice.
     pub fn compact_scheduled_background_segments_with_context(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
