@@ -84,7 +84,7 @@ impl ObjectAuthentication {
         work: &CheckpointWorkContext,
     ) -> Result<Self, ImmutableObjectError> {
         BlockWork(Some(work)).block(block_work_error, || {
-            if reference.byte_length > store.max_object_bytes {
+            if reference.byte_length > store.streamed_limit(reference.kind) {
                 return Err(ImmutableObjectError::ReferenceMismatch);
             }
             store.check_present(reference)?;
@@ -116,6 +116,10 @@ impl ObjectAuthentication {
                 failed: false,
             })
         })
+    }
+
+    pub(super) fn verified_stamp(&self) -> Option<VerifiedFileStamp> {
+        self.complete.then_some(self.stamp).flatten()
     }
 
     /// Accept at most one 64 KiB chunk. `consume` must either accept the whole

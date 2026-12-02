@@ -6,26 +6,27 @@
 use super::*;
 use crate::background::CheckpointWorkContext;
 use crate::checkpoint_block_table::TableStream;
-mod memory;
-use memory::{Ledger, Owner, BASE_BYTES, REFERENCE_BYTES};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Seek, SeekFrom};
-use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub(crate) struct BlockMarkProgress {
     marks: BTreeMap<ObjectReference, Mark>,
-    ledger: Arc<Ledger>,
     work: CheckpointWorkContext,
+    pub(super) sweep: Option<super::automatic::AutomaticSweep>,
+    job: Option<(u64, crate::branch_catalog::ReclamationLease)>,
+    discarded: Vec<DiscardedMarks>,
 }
 
+/// Large working sets are destroyed by the owner, outside scheduler workers.
 #[derive(Debug)]
-pub(super) struct RootScanMemory {
-    _owner: Owner,
+pub(crate) struct DiscardedMarks {
+    _marks: BTreeMap<ObjectReference, Mark>,
+    _sweep: Option<super::automatic::AutomaticSweep>,
 }
 
 /// The caller's task/scheduler context belongs to one reclamation invocation.
-/// Cached allocations keep only their actual memory permits, never this scope.
+/// Retained mark allocations never retain this invocation context.
 pub(crate) struct BlockMarkWorkScope<'a> {
     progress: &'a mut BlockMarkProgress,
 }
@@ -76,78 +77,83 @@ struct Mark {
     metadata: Vec<(ObjectReference, Option<VerifiedFileStamp>)>,
     reading: Option<MetadataRead>,
     complete: bool,
-    metadata_bound: usize,
-    memory: Owner,
 }
 
 impl BlockMarkProgress {
-    pub(crate) const DEFAULT_MEMORY_BYTES: usize = memory::DEFAULT_LIMIT;
-
-    pub(crate) fn scoped_work(
-        &mut self,
-        limit: usize,
-        work: CheckpointWorkContext,
-    ) -> BlockMarkWorkScope<'_> {
-        self.configure(limit, work);
+    /// Reclamation is concurrency-controlled, not allocation-admitted. The
+    /// invocation context supplies cancellation and is never retained idle.
+    pub(crate) fn scoped_work(&mut self, work: CheckpointWorkContext) -> BlockMarkWorkScope<'_> {
+        self.work = work;
         BlockMarkWorkScope { progress: self }
     }
 
-    pub(crate) fn configure(&mut self, limit: usize, work: CheckpointWorkContext) {
-        if work.memory_ceiling() == 0
-            || (work.has_memory_admission()
-                && self.marks.values().any(|mark| mark.memory.is_ungoverned()))
-        {
-            // A previous plain/manual pass could own ungoverned buffers. Free
-            // them before the governed pass allocates; do not silently adopt
-            // resident state into a task that never admitted it.
-            self.marks.clear();
-        }
-        self.ledger.set_limit(limit);
+    #[cfg(test)]
+    pub(crate) fn configure(&mut self, work: CheckpointWorkContext) {
         self.work = work;
     }
 
-    #[cfg(test)]
-    pub(crate) fn memory_metrics(&self) -> (usize, usize, usize) {
-        let (live, peak) = self.ledger.metrics();
-        (
-            live,
-            peak,
-            self.marks
-                .values()
-                .filter_map(|mark| mark.reading.as_ref())
-                .map(|read| read.bytes.capacity())
-                .max()
-                .unwrap_or(0),
-        )
+    pub(super) fn work(&self) -> &CheckpointWorkContext {
+        &self.work
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_table_child(
+    pub(crate) fn claim_job(&mut self, directory: &Path, id: u64) -> io::Result<bool> {
+        if let Some((active, _)) = &self.job {
+            return Ok(*active == id);
+        }
+        match crate::branch_catalog::ReclamationLease::try_acquire(directory) {
+            Ok(lease) => {
+                self.job = Some((id, lease));
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn clear_job(&mut self, id: u64) {
+        if self.job.as_ref().is_some_and(|(active, _)| *active == id) {
+            self.clear();
+            self.job = None;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let discarded = DiscardedMarks {
+            _marks: std::mem::take(&mut self.marks),
+            _sweep: self.sweep.take(),
+        };
+        if self.job.as_ref().is_some_and(|(id, _)| *id != 0) {
+            self.discarded.push(discarded);
+        }
+    }
+
+    pub(crate) fn take_discarded(&mut self) -> Vec<DiscardedMarks> {
+        std::mem::take(&mut self.discarded)
+    }
+
+    pub(super) fn reference_after(
         &self,
         root: ObjectReference,
-    ) -> Option<(u64, ObjectReference)> {
-        let read = self.marks.get(&root)?.reading.as_ref()?;
-        Some((read.offset, read.pending_child?))
+        after: Option<ObjectReference>,
+    ) -> Option<ObjectReference> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mark = self.marks.get(&root)?;
+        match after {
+            Some(after) => mark
+                .references
+                .range((Excluded(after), Unbounded))
+                .next()
+                .copied(),
+            None => mark.references.first().copied(),
+        }
     }
 
-    pub(super) fn root_scan_memory(
-        &mut self,
-        root_count: usize,
-    ) -> Result<RootScanMemory, ImmutableObjectError> {
-        let bytes = root_count
-            .checked_mul(std::mem::size_of::<(usize, ObjectReference)>() * 3)
-            .and_then(|bytes| bytes.checked_add(BASE_BYTES))
-            .ok_or_else(|| invalid("block root scan memory length overflows"))?;
-        if Owner::initial_charge(bytes).is_none_or(|charge| charge > self.ledger.available()) {
-            // Cached marks are disposable. Release them before a root-inventory
-            // reservation so stale roots cannot prevent their own discovery.
-            self.marks.clear();
-        }
-        let mut owner = Owner::new(&self.ledger);
-        owner
-            .reserve_to(bytes, &self.work)
-            .map_err(block_work_error)?;
-        Ok(RootScanMemory { _owner: owner })
+    pub(super) fn metadata_at(
+        &self,
+        root: ObjectReference,
+        index: usize,
+    ) -> Option<(ObjectReference, Option<VerifiedFileStamp>)> {
+        self.marks.get(&root)?.metadata.get(index).copied()
     }
 
     pub(super) fn retain_roots(&mut self, live: &BTreeSet<ObjectReference>) {
@@ -158,55 +164,47 @@ impl BlockMarkProgress {
         &mut self,
         store: &ImmutableObjectStore,
         root: ObjectReference,
-        budget: &mut u64,
     ) -> Result<Option<&BTreeSet<ObjectReference>>, ImmutableObjectError> {
-        if !self.marks.contains_key(&root) {
-            let mut memory = Owner::new(&self.ledger);
-            memory
-                .reserve_to(BASE_BYTES + REFERENCE_BYTES, &self.work)
-                .map_err(block_work_error)?;
-            self.marks.insert(
-                root,
-                Mark {
-                    pending: VecDeque::from([root]),
-                    references: BTreeSet::from([root]),
-                    metadata: Vec::new(),
-                    reading: None,
-                    complete: false,
-                    metadata_bound: 0,
-                    memory,
-                },
-            );
-        }
-        let mark = self.marks.get_mut(&root).expect("admitted root mark");
-        // Immutable metadata may be reused only while its native identity and
-        // modification stamp remain unchanged. A replaced or damaged file is
-        // re-authenticated before this mark can authorize any removal.
-        if mark.metadata.iter().any(|(reference, stamp)| {
-            if store.check_present(*reference).is_err() {
-                return true;
-            }
-            let file = File::open(store.object_path(*reference));
-            match (file, stamp) {
-                (Ok(file), Some(stamp)) => VerifiedFileStamp::capture(&file) != Some(*stamp),
-                _ => true,
-            }
+        if self.marks.get(&root).is_some_and(|mark| {
+            mark.metadata.iter().any(|(reference, stamp)| {
+                store.check_present(*reference).is_err()
+                    || File::open(store.object_path(*reference))
+                        .ok()
+                        .and_then(|file| VerifiedFileStamp::capture(&file))
+                        != *stamp
+            })
         }) {
-            mark.reading = None;
-            mark.pending = VecDeque::from([root]);
-            mark.references = BTreeSet::from([root]);
-            mark.metadata = Vec::new();
-            mark.complete = false;
+            self.marks.remove(&root);
         }
-        while !mark.complete {
+        while !self.advance_unit(store, root)? {}
+        Ok(Some(
+            &self
+                .marks
+                .get(&root)
+                .expect("complete root mark")
+                .references,
+        ))
+    }
+
+    pub(super) fn advance_unit(
+        &mut self,
+        store: &ImmutableObjectStore,
+        root: ObjectReference,
+    ) -> Result<bool, ImmutableObjectError> {
+        let mark = self.marks.entry(root).or_insert_with(|| Mark {
+            pending: VecDeque::from([root]),
+            references: BTreeSet::from([root]),
+            metadata: Vec::new(),
+            reading: None,
+            complete: false,
+        });
+        if !mark.complete {
+            self.work.checkpoint().map_err(block_work_error)?;
             if mark.reading.is_none() {
                 let Some(reference) = mark.pending.front().copied() else {
                     mark.complete = true;
-                    break;
+                    return Ok(true);
                 };
-                if *budget == 0 {
-                    return Ok(None);
-                }
                 let maximum = match reference.kind {
                     ObjectKind::CheckpointBlockManifest => crate::checkpoint_block_manifest::MAX_CHECKPOINT_BLOCK_MANIFEST_BYTES,
                     ObjectKind::CheckpointBlockTable => crate::checkpoint_block_table::MAX_CHECKPOINT_BLOCK_TABLE_BYTES,
@@ -219,19 +217,6 @@ impl BlockMarkProgress {
                 {
                     return Err(invalid("block metadata reference exceeds its codec bounds"));
                 }
-                let metadata_bound = if reference.kind == ObjectKind::CheckpointBlockTable {
-                    64 * 1024
-                } else {
-                    reference.byte_length as usize * 8
-                };
-                let next_bound = mark.metadata_bound.max(metadata_bound);
-                reserve_mark(
-                    &mut mark.memory,
-                    mark.references.len(),
-                    next_bound,
-                    &self.work,
-                )?;
-                mark.metadata_bound = next_bound;
                 store.check_present(reference)?;
                 let file = map_io(
                     "open block mark metadata",
@@ -269,12 +254,6 @@ impl BlockMarkProgress {
             if let Some(table) = &mut reading.table {
                 loop {
                     if let Some(child) = reading.pending_child {
-                        reserve_mark(
-                            &mut mark.memory,
-                            mark.references.len() + usize::from(!mark.references.contains(&child)),
-                            mark.metadata_bound,
-                            &self.work,
-                        )?;
                         mark.references.insert(child);
                         reading.pending_child = None;
                     }
@@ -300,12 +279,11 @@ impl BlockMarkProgress {
             }
             let remaining = reading.reference.byte_length - reading.offset;
             if remaining > 0 {
-                let count = remaining.min(*budget).min(64 * 1024) as usize;
+                let count = remaining.min(64 * 1024) as usize;
                 if count == 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let start = reading.bytes.len();
-                *budget -= count as u64;
                 map_io(
                     "seek block mark metadata",
                     reading.file.seek(SeekFrom::Start(reading.offset)),
@@ -324,7 +302,7 @@ impl BlockMarkProgress {
                         .map_err(|_| ImmutableObjectError::ReferenceMismatch)?;
                 }
                 reading.offset += count as u64;
-                continue;
+                return Ok(false);
             }
             let reading = mark.reading.as_ref().expect("complete metadata read");
             let children = if reading.table.is_some() {
@@ -332,12 +310,6 @@ impl BlockMarkProgress {
             } else {
                 children(reading.reference, &reading.bytes)?
             };
-            reserve_mark(
-                &mut mark.memory,
-                mark.references.len() + children.len(),
-                mark.metadata_bound,
-                &self.work,
-            )?;
             let reading = mark.reading.take().expect("admitted completed metadata");
             if let Some(table) = &reading.table {
                 if !table.is_complete() {
@@ -369,8 +341,9 @@ impl BlockMarkProgress {
                     mark.pending.push_back(child);
                 }
             }
+            return Ok(false);
         }
-        Ok(Some(&mark.references))
+        Ok(true)
     }
 }
 
@@ -421,30 +394,10 @@ fn invalid_codec(
     }
 }
 
-fn reserve_mark(
-    memory: &mut Owner,
-    references: usize,
-    metadata_bound: usize,
-    work: &CheckpointWorkContext,
-) -> Result<(), ImmutableObjectError> {
-    let total = references
-        .checked_mul(REFERENCE_BYTES)
-        .and_then(|bytes| bytes.checked_add(BASE_BYTES))
-        .and_then(|bytes| bytes.checked_add(metadata_bound))
-        .ok_or_else(|| {
-            block_work_error(crate::background::CheckpointWorkError::Memory(
-                hawdb_core::RuntimeMemoryError::ReservationExceeded {
-                    requested_bytes: u64::MAX,
-                    available_bytes: 0,
-                },
-            ))
-        })?;
-    memory.reserve_to(total, work).map_err(block_work_error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn empty_mark_scope_releases_caller_context_on_return_error_and_unwind() {
@@ -454,9 +407,8 @@ mod tests {
             let weak = Arc::downgrade(&controller);
             let mut progress = BlockMarkProgress::default();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let scope = progress
-                    .scoped_work(BlockMarkProgress::DEFAULT_MEMORY_BYTES, controller.work());
-                assert!(scope.work.has_memory_admission());
+                let _scope = progress.scoped_work(controller.work());
+                assert!(Arc::strong_count(&controller) > 1);
                 match exit {
                     0 => Ok(()),
                     1 => Err(()),
@@ -473,7 +425,6 @@ mod tests {
                 weak.upgrade().is_none(),
                 "a caller controller outlived empty reclamation scope {exit}"
             );
-            assert!(!progress.work.has_memory_admission());
         }
     }
 }

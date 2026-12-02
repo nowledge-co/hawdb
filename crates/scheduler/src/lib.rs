@@ -101,6 +101,8 @@ pub struct TaskContext {
     level: usize,
     cancelled: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
+    dispatch_started: Instant,
+    quantum: Duration,
 }
 
 impl TaskContext {
@@ -120,6 +122,13 @@ impl TaskContext {
     /// priority level; later dispatches can differ after feedback and aging.
     pub const fn level(&self) -> usize {
         self.level
+    }
+
+    /// Whether this dispatch has used its cooperative scheduling quantum.
+    /// This is a yield request, not a total task work/byte/memory quota. A
+    /// task retains its state and key when returning TaskProgress::Yield.
+    pub fn should_yield(&self) -> bool {
+        self.dispatch_started.elapsed() >= self.quantum
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -825,6 +834,7 @@ impl Pool {
                 drop_task(task);
                 continue;
             }
+            let started = Instant::now();
             let context = TaskContext {
                 key: task.key,
                 class: task.class,
@@ -832,8 +842,9 @@ impl Pool {
                 level: task.level,
                 cancelled: Arc::clone(&task.cancelled),
                 shutting_down: Arc::clone(&self.stop),
+                dispatch_started: started,
+                quantum: self.quantum,
             };
-            let started = Instant::now();
             let outcome = task.task.run(&context);
             let elapsed = started.elapsed();
             if self.stop.load(Ordering::Acquire) {

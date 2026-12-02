@@ -134,17 +134,15 @@ fn parked_handoff(shutdown: bool) {
         control.adopt(&mut state, &mut store).unwrap();
     }
     wait(&control, |state| {
-        state.phase == Phase::Retiring
-            && state.retired.is_some()
-            && state.report.deferred_attempts > 0
+        state.phase == Phase::Idle && state.retired.is_none()
     });
+    // Unrelated governor execution is still occupied. The existing MLFQ pool
+    // and project GC lease own reclamation concurrency; no additional memory,
+    // CPU/task or I/O admission is retained by this completed collector.
     assert_eq!(resources.snapshot().active_cpu_slots, 1);
     assert_eq!(resources.snapshot().active_background_tasks, 1);
     assert_eq!(resources.snapshot().active_background_io_slots, 0);
-    assert_eq!(
-        resources.snapshot().admitted_memory_bytes,
-        selected.admitted_memory_bytes
-    );
+    assert!(resources.snapshot().admitted_memory_bytes <= selected.admitted_memory_bytes);
     assert_eq!(std::fs::read(&base).unwrap(), bytes);
     assert_values(&store);
     assert_values(&old);
@@ -180,7 +178,7 @@ fn parked_handoff(shutdown: bool) {
 }
 
 #[test]
-fn handoff_yields_execution_and_retirement_reacquires_after_other_work_finishes() {
+fn handoff_yields_execution_and_gc_finishes_while_other_admission_is_occupied() {
     parked_handoff(false);
 }
 

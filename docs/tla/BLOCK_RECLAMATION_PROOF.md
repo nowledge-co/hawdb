@@ -125,10 +125,11 @@ The model abstracts:
   snapshot also includes every non-deleted branch and its catalog baseline,
   independently of runtime leases; those membership obligations belong to
   `HawDBBranchLifecycle.tla`, not this single-lineage generation model;
-- Rust refinement, incremental metadata-budget progress, reclamation liveness
-  and free-space guarantees. The safety model cannot establish that repeated
-  automatic passes eventually complete a large metadata mark; that requires
-  an implementation regression with the ordinary finite budget.
+- Rust refinement, MLFQ fairness, reclamation liveness and free-space
+  guarantees. The safety model cannot establish eventual completion of an
+  uncapped logical job across cooperative dispatches, or urgent callers'
+  ability to bypass the background queue. Those require implementation
+  regressions; automatic GC deliberately has no total memory/I/O quota.
 
 ## Reproduction
 

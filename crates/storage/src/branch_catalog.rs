@@ -1838,10 +1838,32 @@ impl CatalogMetadataLease {
     }
 }
 
+/// One project-wide reclamation job, retained across cooperative dispatches.
+/// Root publication uses its separate metadata lock and remains available.
+#[derive(Debug)]
+pub(crate) struct ReclamationLease {
+    _lease: CatalogMetadataLease,
+}
+
+impl ReclamationLease {
+    pub(crate) fn try_acquire(directory: &Path) -> io::Result<Self> {
+        Ok(Self {
+            _lease: CatalogMetadataLease::try_lock_file(open_named_lock_file(
+                directory,
+                "reclamation.lock",
+            )?)?,
+        })
+    }
+}
+
 /// Opens the metadata lock read-write, or an existing one read-only on
 /// read-only media: locking never needs write access (#2029).
 fn open_metadata_lock_file(project_directory: &Path) -> io::Result<File> {
-    let path = project_directory.join(METADATA_LOCK_FILE);
+    open_named_lock_file(project_directory, METADATA_LOCK_FILE)
+}
+
+fn open_named_lock_file(project_directory: &Path, name: &str) -> io::Result<File> {
+    let path = project_directory.join(name);
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -3081,6 +3103,25 @@ mod tests {
         assert_eq!(waiting_catalog, before);
         drop(child);
         fs::remove_dir_all(fixture.directory).unwrap();
+    }
+
+    #[test]
+    fn reclamation_job_excludes_other_collectors_without_holding_publication() {
+        let (directory, _) = temporary_catalog_path();
+        let job = ReclamationLease::try_acquire(&directory).unwrap();
+        assert_eq!(
+            ReclamationLease::try_acquire(&directory)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Urgent head/catalog publication has its own lock and can proceed
+        // between collector dispatches, while the logical job remains owned.
+        let publication = CatalogMetadataLease::acquire(&directory).unwrap();
+        drop(publication);
+        drop(job);
+        drop(ReclamationLease::try_acquire(&directory).unwrap());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

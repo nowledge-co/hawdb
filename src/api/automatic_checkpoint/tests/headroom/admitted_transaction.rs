@@ -43,7 +43,7 @@ fn assert_rows(rows: &QueryRows, count: i64) {
 }
 
 #[test]
-fn concurrent_admitted_commit_releases_pressure_wait_after_retirement_denial() {
+fn concurrent_admitted_commit_completes_after_concurrency_only_retirement() {
     let fixture = Fixture::new();
     let (mut db, suspension, mut next) = seeded(&fixture);
     let initial = next;
@@ -67,9 +67,9 @@ fn concurrent_admitted_commit_releases_pressure_wait_after_retirement_denial() {
         .unwrap();
     drop(runtime);
     drop(db.runtime.get_mut().unwrap());
-    wait(&control, |state| {
-        state.retired.is_some() && state.report.deferred_attempts > 0
-    });
+    retirement_started
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap();
     while db
         .runtime
         .peek()
@@ -116,17 +116,11 @@ fn concurrent_admitted_commit_releases_pressure_wait_after_retirement_denial() {
         blocked.recv_timeout(Duration::from_secs(15)).unwrap(),
         Phase::Retiring
     );
-    let response = result.recv_timeout(Duration::from_secs(15));
-    let progressed = response.is_ok();
-    let began_before_rescue = started.try_recv().is_ok();
-    let rescue = if !progressed {
-        control.lock().unwrap().retirement_probe.take();
-        Some(control.suspend().unwrap())
-    } else {
-        None
-    };
-    let (db, committed) =
-        response.unwrap_or_else(|_| result.recv_timeout(Duration::from_secs(15)).unwrap());
+    // The transaction owns the foreground admission; GC can still finish
+    // and release the storage pressure fence without needing that same CPU.
+    resume.send(()).unwrap();
+    let (db, committed) = result.recv_timeout(Duration::from_secs(15)).unwrap();
+    let began_without_rescue = started.try_recv().is_ok();
     producer.join().unwrap();
     committed.unwrap();
     assert_eq!(std::fs::read(&base).unwrap(), bytes);
@@ -136,23 +130,14 @@ fn concurrent_admitted_commit_releases_pressure_wait_after_retirement_denial() {
             .rows,
         initial,
     );
-    let finishing = if progressed {
-        retirement_started
-            .recv_timeout(Duration::from_secs(15))
-            .unwrap();
-        assert_eq!(governor.snapshot().active_foreground_tasks, 0);
-        assert_eq!(governor.snapshot().active_cpu_slots, 1);
-        assert_eq!(governor.snapshot().active_background_tasks, 1);
-        assert_eq!(governor.snapshot().active_background_io_slots, 1);
-        let finishing = control.suspend().unwrap();
-        resume.send(()).unwrap();
-        Some(finishing)
-    } else {
-        rescue
-    };
+    let finishing = control.suspend().unwrap();
     wait(&control, |state| {
         state.phase == Phase::Idle && state.retired.is_none()
     });
+    assert_eq!(governor.snapshot().active_foreground_tasks, 0);
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    assert_eq!(governor.snapshot().active_background_tasks, 0);
+    assert_eq!(governor.snapshot().active_background_io_slots, 0);
     db.checkpoint().unwrap();
     assert_rows(
         &db.query("MATCH (n:Memory) RETURN n.id AS id, n.body AS body ORDER BY id")
@@ -176,11 +161,7 @@ fn concurrent_admitted_commit_releases_pressure_wait_after_retirement_denial() {
         next + 1,
     );
     assert!(
-        began_before_rescue,
+        began_without_rescue,
         "the original pressure wait must occur after actual transaction admission"
-    );
-    assert!(
-        progressed,
-        "admitted commit waited for retirement while retaining its only CPU"
     );
 }

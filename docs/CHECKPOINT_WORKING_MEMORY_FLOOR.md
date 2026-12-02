@@ -117,30 +117,37 @@ and retains the owned cursor. Catalog publication uses a nonblocking attempt,
 so contention yields work while retaining completed verification and unpublished
 custody. It never makes an incomplete candidate authoritative.
 
-Automatic block reclamation reads a table through one 64 KiB buffer and a
-116-byte wire frame. It never retains the full table encoding, a decoded table
-vector or a second block-reference vector. All cached roots of one admitted
-branch share a 256 MiB admission ledger. Its conservative envelope includes a
-256 KiB root allowance, 384 bytes per retained reference (including temporary
-sweep copies), bounded non-table decode scratch, and allocation-owner metadata.
-Allocator bookkeeping and the pinned standard-library tree layout remain
-platform assumptions; ledger peaks are admitted envelopes, not RSS measurements.
-The caller's maintenance memory controller also admits each growth before it
-allocates. Permits stay with partial/completed marks until eviction or runtime
-closure, without retaining execution slots. Root inventory is collected and
-stale marks are removed before new marks grow. A resource refusal keeps the
-pending table entry and offset and authorizes no removal; automatic maintenance
-records retry debt. A closure exceeding this cache budget may need root release
-or explicit reclamation, which retains full binding verification. The cache
-budget is a maintenance resource policy, not an on-disk table validity limit.
+Automatic block reclamation streams tables through one 64 KiB buffer and a
+116-byte wire frame, without retaining the whole wire encoding. Its retained
+reference sets, reachable inventory and deletion inventory have deliberately
+**unbounded per-job memory and I/O**. There is no mark-memory admission ledger,
+per-reference charge, or per-pass byte quota. Codec validity limits still apply;
+they are independent of this maintenance policy. One native project reclamation
+lease serializes logical GC jobs across handles/processes, including yields.
 
-An exempt measured-only pass cannot supply governor admission for a later
-admitted pass: that cache is freed and rebuilt under the governor. Cleanup after
-a memory-denied preparation has released its maintenance admission uses a zero
-memory ceiling, releases cached marks and defers block cleanup instead of
-allocating outside admission. Ordinary monolithic cleanup still runs; a later
-admitted pass can rebuild the block mark. These post-commit refusals do not
-change the selected generation or the checkpoint acknowledgement.
+Post-publication automatic object GC starts at `Priority::Low` in the existing
+background MLFQ and returns `TaskProgress::Yield` at cooperative boundaries.
+It retains the same task key, decoder state and logical job through dispatches,
+so feedback and aging continue to apply. The scheduling quantum limits one
+dispatch's time, not how much data a job may finish. Native filesystem calls
+are not preemptible. Large retired mark/sweep collections are destroyed by the
+owner outside the worker pool. The publication barrier and governor execution
+slots are released before queueing or yielding; the GC lease excludes only
+another collector, not root publication.
+
+Urgent cleanup after a refused/discarded preparation runs the same typed
+cursor directly on the owner, outside the preparation pool dispatch. It
+releases publication locking between quanta and respects owner cancellation;
+it must free unpublished garbage even if no later checkpoint can publish.
+Explicit synchronous checkpoint/backup/compaction retains its direct library
+path and does not queue behind this low-priority GC. Suspending the automatic
+owner cancels a queued job without waiting for a worker; an active dispatch
+observes cancellation at its next safe boundary. Existing caller admission,
+exclusive storage ownership, durability and full-live-closure-before-unlink
+checks still apply. A changed retained-root inventory restarts marking, and
+cancellation before closure completion removes nothing. Physical failures
+record retry debt without changing the selected generation or acknowledgement.
+The older explicit bounded reclamation API retains its host-selected limits.
 
 The measurements below describe the default monolithic layout, not block-mode
 memory qualification.
@@ -196,7 +203,7 @@ once the candidate is published or parked; every memory refusal releases the
 whole round (owner, floor, leases).
 
 The owner's Background-pool admissions (planning, the round owner, execution
-resumes before a publication is requested, and retirement) queue for up to
+resumes before a publication is requested) queue for up to
 `CHECKPOINT_ADMISSION_WAIT` (5 s) at Background rank instead of refusing at
 once (`RuntimeGovernor::admit_waiting_beside`). While queued, immediate
 Background requests that compete with it (host maintenance that re-admits back

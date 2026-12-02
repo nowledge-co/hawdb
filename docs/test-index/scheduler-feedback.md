@@ -1,8 +1,8 @@
 # Feedback scheduling and checkpoint preparation (#2023)
 
-Owner: `crates/scheduler/src/tests.rs`; `crates/qos/src/runtime/blocking_admission_tests.rs` interactive admission cases; `hawdb_runtime_tokio::tests::scheduled_queries_prioritize_high_and_release_cancelled_queued_work`; `api::query_runtime::tests::fast_scheduling_requires_a_proven_identity_point_read`; `embedded_tokio::concurrency_tests::point_read_and_general_queries_enter_distinct_scheduling_levels`; `api::automatic_checkpoint::tests::planning_retry::cancelled_queued_preparation_releases_its_source_before_worker_available`
+Owner: `api::automatic_checkpoint::tests::reclamation_scheduler`; `crates/scheduler/src/tests.rs`; `crates/qos/src/runtime/blocking_admission_tests.rs` interactive admission cases; `hawdb_runtime_tokio::tests::scheduled_queries_prioritize_high_and_release_cancelled_queued_work`; `api::query_runtime::tests::fast_scheduling_requires_a_proven_identity_point_read`; `embedded_tokio::concurrency_tests::point_read_and_general_queries_enter_distinct_scheduling_levels`; `api::automatic_checkpoint::tests::planning_retry::cancelled_queued_preparation_releases_its_source_before_worker_available`
 Lane: `//crates/scheduler:hawdb_scheduler_tests`, `//crates/qos:hawdb_qos_tests` and `//crates/runtime-tokio:hawdb_runtime_tokio_tests` in `//:hawdb_presubmit_crate_tests`; root unit tests; `//:hawdb_unit_checkpoint_lifecycle_tests` in checkpoint controls
-Replay: `cargo test --locked -p hawdb-scheduler`; `cargo test --locked -p hawdb-qos interactive_`; `cargo test --locked -p hawdb-runtime-tokio scheduled_queries_prioritize_high_and_release_cancelled_queued_work`; `cargo test --locked -p hawdb --lib point_read_and_general_queries_enter_distinct_scheduling_levels`; `cargo test --locked -p hawdb --lib cancelled_queued_preparation_releases_its_source_before_worker_available`
+Replay: `cargo test --locked -p hawdb --lib reclamation_scheduler`; `cargo test --locked -p hawdb-scheduler`; `cargo test --locked -p hawdb-qos interactive_`; `cargo test --locked -p hawdb-runtime-tokio scheduled_queries_prioritize_high_and_release_cancelled_queued_work`; `cargo test --locked -p hawdb --lib point_read_and_general_queries_enter_distinct_scheduling_levels`; `cargo test --locked -p hawdb --lib cancelled_queued_preparation_releases_its_source_before_worker_available`
 
 The scheduler cases cover pool isolation, feedback, interval-based aging,
 bounded admission, cancellation, panic isolation and shutdown across worker
@@ -26,3 +26,19 @@ The runtime panic case checks error propagation and resource release.
 permit, queues two normal-priority workload keys, and checks that freshly
 published scheduler feedback orders their admission. QoS cases cover live
 feedback changes, aging, and the boundary to unclassified waiters.
+
+Automatic object GC enters this existing background pool at Low priority.
+Its typed storage cursor retains native job custody and decoder state over
+`TaskProgress::Yield`; `TaskContext::should_yield` requests another dispatch
+without imposing a total work quota. Real GC cases check initial priority,
+stable task keys, aging promotion and completion under competing dispatches.
+They also hold the sole worker and show queued cancellation plus direct
+synchronous maintenance can finish before it is released. The direct path
+retains caller admission and storage/durability checks. No new execution lane
+or optimization profile is introduced, and native calls remain cooperative.
+
+Urgent refused-preparation discard cleanup bypasses the queue on the owner
+thread and drives the same typed cursor with cancellation and publication-lock
+release between quanta. It must not run as an unbounded suffix inside the
+normal-priority preparation closure. Existing `memory_denial_release` root
+cases cover reclamation even when no later checkpoint can publish.

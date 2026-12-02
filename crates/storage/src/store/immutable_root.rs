@@ -495,10 +495,7 @@ impl GraphStore {
             &branch.head,
             limits,
             crate::branch_reclamation::ReclamationTrigger::Explicit,
-            crate::branch_reclamation::BlockReclamationWork {
-                progress: &branch.block_mark_progress,
-                work: None,
-            },
+            crate::branch_reclamation::BlockReclamationWork::new(&branch.block_mark_progress, None),
         )?;
         durable.record_object_reclamation(&report);
         Ok(report)
@@ -514,7 +511,7 @@ impl GraphStore {
         );
     }
 
-    /// Retry object debt with caller memory admission for retained block marks.
+    /// Retry object debt with caller cancellation; GC is concurrency-controlled.
     #[doc(hidden)]
     pub fn retry_pending_object_reclamation_with_work_context(
         &self,
@@ -550,9 +547,8 @@ impl GraphStore {
         )
     }
 
-    /// Discard cleanup with caller memory admission for retained block marks.
-    /// A zero memory ceiling evicts cached marks and defers any block closure
-    /// that needs allocation; ordinary monolithic cleanup can still proceed.
+    /// Direct discard cleanup with caller cancellation. Automatic marking has
+    /// no byte or memory ceiling; it shares the native project GC lease.
     #[doc(hidden)]
     pub fn reclaim_discarded_checkpoint_objects_with_work_context(
         &self,

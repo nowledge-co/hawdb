@@ -1060,8 +1060,8 @@ fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
 }
 
 #[test]
-fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
-    use crate::immutable_object::{BlockMarkProgress, ObjectSweepBudget};
+fn automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quotas() {
+    use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
     let root = test_root("automatic-metadata-progress");
     let mut store = ImmutableObjectStore::open(&root).unwrap();
     let records = (0..37_000u64)
@@ -1083,8 +1083,24 @@ fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
     .unwrap();
     let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
     let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
-    let allowance = crate::branch_reclamation::AUTOMATIC_RECLAMATION_MAX_METADATA_BYTES;
-    assert!(references.table().byte_length > allowance);
+    assert!(references.table().byte_length > 4 * 1024 * 1024);
+    // Two live roots share their large table and payloads. The old per-root
+    // ledger amplified this sharing and could never fit supported inventories.
+    let binding = CheckpointBlockManifest::from_table_and_descriptors(
+        &store,
+        8,
+        10,
+        &CheckpointBlockTable::new(plan.entries().copied().collect()).unwrap(),
+        published.descriptors().to_vec(),
+    )
+    .unwrap();
+    let encoded = checkpoint_block_manifest::encode(&binding).unwrap();
+    let second = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlockManifest,
+        BLOCK_MANIFEST_FORMAT_VERSION,
+        &encoded,
+    );
+    store.publish(second, &encoded).unwrap();
     let mut old_entries = CheckpointBlockEntries::new();
     publish_checkpoint_block_plan(
         &mut store,
@@ -1109,301 +1125,214 @@ fn automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget() {
     obsolete.extend(old_references.descriptor_pages().iter().copied());
     let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan block");
     store.publish(orphan, b"orphan block").unwrap();
-    let budget = ObjectSweepBudget {
-        max_objects: crate::branch_reclamation::AUTOMATIC_RECLAMATION_MAX_OBJECTS,
-        max_bytes: crate::branch_reclamation::AUTOMATIC_RECLAMATION_MAX_BYTES,
-        max_verified_reachable_bytes: 0,
-        max_closure_metadata_bytes: allowance,
-        skip_unverifiable: true,
-    };
-    // A stricter store read limit refuses the oversized table before reading
-    // even its first budget-sized prefix or authorizing any removal.
-    let mut capped = ImmutableObjectStore::open_existing(root.clone(), allowance);
-    assert!(capped
-        .sweep_unreachable_bounded(
-            &[published.manifest()],
-            &Default::default(),
-            budget,
-            &mut || Ok(()),
-            Some(&mut BlockMarkProgress::default())
-        )
-        .is_err());
-    assert!(store.object_path(orphan).exists());
-    let controller =
-        crate::background::checkpoint_charge_tests::BudgetController::new(64 * 1024 * 1024);
+    let roots = [published.manifest(), second];
+    let evidence = Default::default();
     let mut progress = BlockMarkProgress::default();
-    let meter = crate::background::CheckpointMemoryMeter::default();
-    progress.configure(64 * 1024 * 1024, meter.work_context());
-    assert!(
-        store
-            .sweep_unreachable_bounded(
-                &[published.manifest()],
-                &Default::default(),
-                budget,
-                &mut || Ok(()),
-                Some(&mut progress)
-            )
-            .unwrap()
-            .retry_required
-    );
-    assert!(progress.memory_metrics().0 > 0);
-    assert!(meter.peak_bytes() > 0);
-    progress.configure(64 * 1024 * 1024, controller.work());
-    assert_eq!(
-        progress.memory_metrics().0,
-        0,
-        "measured-only cache was adopted without governor admission"
-    );
-    let mut finished = false;
-    for pass in 0..8 {
-        // Production reopens the object-store facade each automatic pass;
-        // progress must belong to the admitted runtime instead of this handle.
-        let mut reopened = ImmutableObjectStore::open(&root).unwrap();
-        let report = reopened
-            .sweep_unreachable_bounded(
-                &[published.manifest()],
-                &Default::default(),
-                budget,
-                &mut || Ok(()),
-                Some(&mut progress),
-            )
-            .unwrap();
-        for reference in references.blocks() {
-            assert!(
-                reopened.object_path(*reference).exists(),
-                "live block lost on pass {pass}"
-            );
-        }
-        if pass == 0 {
-            assert!(report.retry_required);
-            assert!(reopened.object_path(orphan).exists());
-            assert!(obsolete
-                .iter()
-                .all(|reference| reopened.object_path(*reference).exists()));
-        }
-        if !report.retry_required {
-            assert!(!reopened.object_path(orphan).exists());
-            assert!(obsolete
-                .iter()
-                .all(|reference| !reopened.object_path(*reference).exists()));
-            finished = true;
-            break;
-        }
+    // Automatic jobs deliberately do not admit mark memory. A zero memory
+    // reservation must not create an endless retry on an otherwise valid root.
+    let task = hawdb_core::RuntimeTaskContext::default()
+        .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0));
+    progress.configure(crate::background::CheckpointWorkContext::new(task.clone()));
+    for _ in 0..16 {
+        assert!(matches!(
+            store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || panic!(
+                "unlink barrier before full closure"
+            )),
+            Ok(AutomaticSweepStep::Pending)
+        ));
+        assert!(store.object_path(orphan).exists());
+        assert!(obsolete.iter().all(|r| store.object_path(*r).exists()));
     }
-    assert!(
-        finished,
-        "automatic mark did not complete with its unchanged finite budget"
-    );
-    verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
-    // A second live generation shares the data/table but owns a distinct
-    // manifest. Both retained marks must be charged to the same governor and
-    // ledger; a refusal inside its table retains the unaccepted child/offset.
-    let binding = CheckpointBlockManifest::from_table_and_descriptors(
-        &store,
-        8,
-        10,
-        &CheckpointBlockTable::new(plan.entries().copied().collect()).unwrap(),
-        published.descriptors().to_vec(),
-    )
-    .unwrap();
-    let encoded = checkpoint_block_manifest::encode(&binding).unwrap();
-    let second_root = ObjectReference::for_bytes(
-        ObjectKind::CheckpointBlockManifest,
-        BLOCK_MANIFEST_FORMAT_VERSION,
-        &encoded,
-    );
-    store.publish(second_root, &encoded).unwrap();
-    store.publish(orphan, b"orphan block").unwrap();
-    let first_charge = controller.live.load(std::sync::atomic::Ordering::SeqCst);
-    let denied_ceiling = first_charge + 2 * 1024 * 1024;
-    progress.configure(denied_ceiling as usize, controller.work());
-    let error = store
-        .sweep_unreachable_bounded(
-            &[second_root, published.manifest()],
-            &Default::default(),
-            budget,
-            &mut || Ok(()),
-            Some(&mut progress),
-        )
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("remaining reservation"),
-        "{error}"
-    );
-    assert!(
-        progress.pending_table_child(second_root).is_some(),
-        "hard ledger refusal lost the pending entry"
-    );
-    assert!(store.object_path(orphan).exists());
-    controller
-        .budget
-        .store(denied_ceiling, std::sync::atomic::Ordering::SeqCst);
-    progress.configure(64 * 1024 * 1024, controller.work());
-    let error = store
-        .sweep_unreachable_bounded(
-            &[second_root, published.manifest()],
-            &Default::default(),
-            budget,
-            &mut || Ok(()),
-            Some(&mut progress),
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("admission denied"), "{error}");
-    let (stopped_offset, _) = progress
-        .pending_table_child(second_root)
-        .expect("refusal must retain a consumed table entry");
-    assert!(stopped_offset >= 64 * 1024);
-    assert!(store.object_path(orphan).exists());
-    let (live, peak, buffered) = progress.memory_metrics();
-    assert_eq!(
-        live as u64,
-        controller.live.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    assert!(live > first_charge as usize);
-    assert!(peak <= 64 * 1024 * 1024);
-    assert!(buffered <= 64 * 1024, "retained a whole table: {buffered}");
-    assert!(controller.peak.load(std::sync::atomic::Ordering::SeqCst) <= denied_ceiling);
-    controller
-        .budget
-        .store(64 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
-    let mut resumed = false;
-    for _ in 0..8 {
-        progress.configure(64 * 1024 * 1024, controller.work());
-        let report = store
-            .sweep_unreachable_bounded(
-                &[second_root, published.manifest()],
-                &Default::default(),
-                budget,
-                &mut || Ok(()),
-                Some(&mut progress),
-            )
-            .unwrap();
-        if !report.retry_required {
-            resumed = true;
-            break;
-        }
-    }
-    assert!(
-        resumed,
-        "multiple live roots did not resume after memory refusal"
-    );
-    assert!(!store.object_path(orphan).exists());
-    verify_checkpoint_block_generation(&store, second_root).unwrap();
-    let (live, peak, _) = progress.memory_metrics();
-    assert!(
-        live > first_charge as usize * 3 / 2,
-        "second root was not admitted"
-    );
-    assert!(peak <= 64 * 1024 * 1024);
-    assert_eq!(
-        live as u64,
-        controller.live.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    // Memory-denied automatic preparation has already dropped its admission.
-    // A zero-ceiling cleanup must evict retained charges and defer block GC,
-    // then a fresh admitted pass must rebuild and complete safely.
-    store.publish(orphan, b"orphan block").unwrap();
-    progress.configure(
-        64 * 1024 * 1024,
-        crate::background::CheckpointWorkContext::new(
-            hawdb_core::RuntimeTaskContext::default()
-                .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0)),
-        ),
-    );
-    assert_eq!(controller.live.load(std::sync::atomic::Ordering::SeqCst), 0);
+    task.cancellation().cancel();
     assert!(store
-        .sweep_unreachable_bounded(
-            &[second_root, published.manifest()],
-            &Default::default(),
-            budget,
-            &mut || Ok(()),
-            Some(&mut progress)
-        )
+        .automatic_sweep_step(&roots, &evidence, &mut progress, &mut || panic!(
+            "cancelled mark cannot unlink"
+        ))
         .is_err());
     assert!(store.object_path(orphan).exists());
-    let mut rebuilt = false;
-    for _ in 0..8 {
-        progress.configure(64 * 1024 * 1024, controller.work());
-        if !store
-            .sweep_unreachable_bounded(
-                &[second_root, published.manifest()],
-                &Default::default(),
-                budget,
-                &mut || Ok(()),
-                Some(&mut progress),
-            )
-            .unwrap()
-            .retry_required
-        {
-            rebuilt = true;
-            break;
+    assert!(obsolete.iter().all(|r| store.object_path(*r).exists()));
+    progress.configure(crate::background::CheckpointWorkContext::new(
+        hawdb_core::RuntimeTaskContext::default()
+            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0)),
+    ));
+    let mut barriers = 0;
+    let mut steps = 0;
+    let report = loop {
+        // Each call models a dispatch boundary; progress survives reopening
+        // the facade, with no per-pass byte quota and no lost decoder offset.
+        let result = store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || {
+            barriers += 1;
+            Ok(())
+        });
+        steps += 1;
+        assert!(
+            steps < 500_000,
+            "automatic closure made no eventual progress"
+        );
+        match result.unwrap() {
+            AutomaticSweepStep::Pending => {
+                if barriers == 0 {
+                    assert!(store.object_path(orphan).exists());
+                    assert!(obsolete.iter().all(|r| store.object_path(*r).exists()));
+                }
+                if steps % 10_000 == 0 {
+                    store = ImmutableObjectStore::open(&root).unwrap();
+                }
+            }
+            AutomaticSweepStep::Complete(report) => break report,
         }
-    }
-    assert!(rebuilt);
-    assert!(!store.object_path(orphan).exists());
-    // Dropping a retained root must free its charge before a smaller root
-    // inventory grows a new mark, even when the old cache fills that budget.
-    let smaller_limit = first_charge as usize + 1024 * 1024;
-    let mut pruned = false;
-    for _ in 0..8 {
-        progress.configure(smaller_limit, controller.work());
-        if !store
-            .sweep_unreachable_bounded(
-                &[published.manifest()],
-                &Default::default(),
-                budget,
-                &mut || Ok(()),
-                Some(&mut progress),
-            )
-            .unwrap()
-            .retry_required
-        {
-            pruned = true;
-            break;
-        }
-    }
-    assert!(pruned, "stale roots prevented bounded-cache reclamation");
-    assert!(progress.memory_metrics().0 <= smaller_limit);
-    assert_eq!(
-        progress.memory_metrics().0 as u64,
-        controller.live.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert!(
+        steps > 37_000,
+        "fixture did not cross cooperative boundaries"
     );
-    // A same-length metadata mutation invalidates the completed mark. No
-    // cached closure may authorize unlink after the native stamp changes.
+    assert_eq!(barriers, 1);
+    assert!(!report.retry_required);
+    assert!(!store.object_path(orphan).exists());
+    assert!(obsolete.iter().all(|r| !store.object_path(*r).exists()));
+    for live in roots {
+        verify_checkpoint_block_generation(&store, live).unwrap();
+    }
+    // A same-length mutation after a yielded mark must never let a cached
+    // closure authorize unlink. Keep every candidate as corruption evidence.
+    store.publish(orphan, b"orphan block").unwrap();
+    for _ in 0..16 {
+        assert!(matches!(
+            store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || panic!(
+                "incomplete closure"
+            )),
+            Ok(AutomaticSweepStep::Pending)
+        ));
+    }
     let path = store.object_path(references.table());
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[20] ^= 1;
     std::fs::write(&path, bytes).unwrap();
-    store.publish(orphan, b"orphan block").unwrap();
-    // Streaming validates the first corrupt entry immediately, before the
-    // whole-table digest is available on the next bounded pass.
-    let error = store
-        .sweep_unreachable_bounded(
-            &[published.manifest()],
-            &Default::default(),
-            budget,
-            &mut || Ok(()),
-            Some(&mut progress),
-        )
-        .unwrap_err();
+    let error = loop {
+        match store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || {
+            panic!("corrupt live closure cannot unlink")
+        }) {
+            Err(error) => break error,
+            Ok(AutomaticSweepStep::Pending) => {}
+            Ok(AutomaticSweepStep::Complete(_)) => panic!("corrupt closure accepted"),
+        }
+    };
     assert!(
         error
             .to_string()
-            .contains("bucket range endpoints are inverted"),
+            .contains("bucket range endpoints are inverted")
+            || error
+                .to_string()
+                .contains("metadata changed during authentication"),
         "{error}"
     );
     assert!(store.object_path(orphan).exists());
-    assert!(store
-        .sweep_unreachable_bounded(
-            &[published.manifest()],
-            &Default::default(),
-            budget,
-            &mut || Ok(()),
-            Some(&mut progress)
-        )
-        .is_err());
-    assert!(store.object_path(orphan).exists());
     drop(progress);
-    assert_eq!(controller.live.load(std::sync::atomic::Ordering::SeqCst), 0);
+    cleanup(&root);
+}
+
+#[test]
+fn automatic_sweep_restarts_before_unlink_when_a_candidate_becomes_live() {
+    use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
+    let root = test_root("automatic-root-change");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut publish = |key, payload: &'static [u8]| {
+        let mut entries = CheckpointBlockEntries::new();
+        publish_checkpoint_block_plan(
+            &mut store,
+            planner(
+                CheckpointBlockKind::CanonicalNodes,
+                vec![(key, payload)],
+                config(1),
+            ),
+            &mut entries,
+        )
+        .unwrap();
+        publish_checkpoint_block_generation(&mut store, key, key, entries)
+            .unwrap()
+            .manifest()
+    };
+    let first = publish(1, b"first");
+    let second = publish(2, b"second");
+    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    store.publish(orphan, b"orphan").unwrap();
+    let mut progress = BlockMarkProgress::default();
+    let mut barriers = 0;
+    while barriers == 0 {
+        assert!(matches!(
+            store
+                .automatic_sweep_step(&[first], &Default::default(), &mut progress, &mut || {
+                    barriers += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            AutomaticSweepStep::Pending
+        ));
+    }
+    assert!(store.object_path(second).exists());
+    assert!(store.object_path(orphan).exists());
+    // The collector yielded after authentication and its barrier. Publication
+    // now selects the formerly unreachable generation; the next dispatch must
+    // discard the old deletion inventory and establish the new full closure.
+    loop {
+        match store
+            .automatic_sweep_step(
+                &[first, second],
+                &Default::default(),
+                &mut progress,
+                &mut || {
+                    barriers += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        {
+            AutomaticSweepStep::Pending => {}
+            AutomaticSweepStep::Complete(report) => {
+                assert!(!report.retry_required);
+                assert_eq!(report.reclaimed_objects, 1);
+                break;
+            }
+        }
+    }
+    assert_eq!(barriers, 2);
+    for live in [first, second] {
+        verify_checkpoint_block_generation(&store, live).unwrap();
+    }
+    assert!(!store.object_path(orphan).exists());
+    cleanup(&root);
+}
+
+#[test]
+fn automatic_sweep_retains_a_candidate_replaced_between_dispatches() {
+    use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
+    let root = test_root("automatic-candidate-change");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    store.publish(orphan, b"orphan").unwrap();
+    let mut progress = BlockMarkProgress::default();
+    let mut barrier = false;
+    while !barrier {
+        assert!(matches!(
+            store
+                .automatic_sweep_step(&[], &Default::default(), &mut progress, &mut || {
+                    barrier = true;
+                    Ok(())
+                })
+                .unwrap(),
+            AutomaticSweepStep::Pending
+        ));
+    }
+    let replacement = root.join("foreign-object");
+    std::fs::write(&replacement, b"change").unwrap();
+    std::fs::rename(replacement, store.object_path(orphan)).unwrap();
+    let error = store
+        .automatic_sweep_step(&[], &Default::default(), &mut progress, &mut || {
+            panic!("barrier must not be repeated")
+        })
+        .err()
+        .expect("replaced candidate accepted");
+    assert!(matches!(error, ImmutableObjectError::ReferenceMismatch));
+    assert_eq!(std::fs::read(store.object_path(orphan)).unwrap(), b"change");
     cleanup(&root);
 }

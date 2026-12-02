@@ -65,7 +65,7 @@ Coverage:
   replay: `cargo test --locked -p hawdb-storage --lib candidate_block_metadata_verification_resumes_before_root_pin_and_reopens`;
 - failpoints after block, table, descriptor page and generation-manifest
   publication, each verified to leave the previous complete generation;
-- bounded automatic reclamation with a zero block-metadata budget: the complete
+- explicit bounded-sweep primitive with a zero block-metadata budget: the complete
   block closure is retained, an unrelated orphan is reclaimed, and no
   descriptor or table read occurs;
 - allocation-free table decoding agrees with the full codec at one-byte and
@@ -73,36 +73,43 @@ Coverage:
   the small empty/ordered fixtures (`checkpoint_block_table::stream::tests`,
   existing storage unit lane; replay:
   `cargo test --locked -p hawdb-storage --lib checkpoint_block_table::`);
-- automatic 4 MiB metadata reads resume across object-store reopen on a
-  37,000-block generation whose table alone exceeds the allowance. Every
-  partial pass retains live blocks, completion removes an orphan block and an obsolete generation with its metadata, and
-  a later same-length metadata mutation invalidates the cached mark before
-  any unlink. Fixture data files are installed without per-block sync to
-  isolate mark behavior; this is not publication/power-loss evidence. Table
-  bytes are streamed through a 64 KiB buffer and one wire frame;
-- the same 37,000-block fixture keeps two live generation roots under one
-  shared memory ledger and runtime controller. It refuses inside table decode
-  at both the aggregate cap and the controller, retains the unaccepted entry
-  and read offset, then resumes after admission recovers. Assertions cover
-  charged peak/live bytes, actual buffer capacity, orphan retention/removal,
-  measured-to-governed cache replacement, zero-ceiling eviction/rebuild,
-  root removal with a smaller budget, and release of every controller permit.
-  Owner: `checkpoint_block_publication::tests`; existing storage unit lane,
-  unchanged 4 MiB pass allowance and fixture scope. Replay:
-  `cargo test --locked -p hawdb-storage --lib automatic_metadata_mark_resumes_a_table_larger_than_its_per_pass_budget`;
-- reclamation retains allocation permits for live cached marks but releases the
-  caller task context at every invocation exit, including errors and unwinding.
-  This prevents an empty mark cache from retaining a maintenance floor or a
+- one uncapped automatic logical job streams a 37,000-block generation whose
+  shared table exceeds the former 4 MiB quota, with two retained roots and a
+  zero caller memory reservation. Decoder state survives dispatch boundaries
+  and object-store reopen; cancellation before closure completion retains all
+  candidates. The full closure precedes the first unlink barrier, completion
+  removes the orphan and obsolete generation, and same-length metadata damage
+  fails closed. Files are installed without per-block sync to isolate GC,
+  not to qualify publication/power-loss behavior. Owner:
+  `checkpoint_block_publication::tests`; existing storage unit lane; replay:
+  `cargo test --locked -p hawdb-storage --lib automatic_metadata_mark`;
+- `automatic_sweep_` regressions add a root after the pre-unlink barrier
+  (the formerly garbage generation must survive a rebuilt full closure) and
+  replace a verified candidate between dispatches (retain the replacement and
+  fail closed). Existing storage lane; replay:
+  `cargo test --locked -p hawdb-storage --lib automatic_sweep_`;
+- the old fixed memory ledger and per-reference accounting are intentionally
+  removed: valid multi-root closures must not enter an endless resource-refusal
+  loop. Per-job memory/I/O are unbounded; native project custody limits GC
+  concurrency. `branch_catalog::tests::reclamation_job_excludes_other_collectors_without_holding_publication`
+  proves collector exclusion and independent publication locking;
+- retained progress releases the caller task context at every invocation exit,
+  including errors and unwinding. It must not retain a maintenance floor or a
   full caller reservation after checkpoint/compaction. Owner:
   `immutable_object::block_mark::tests`, existing storage unit lane; replay:
   `cargo test --locked -p hawdb-storage --lib empty_mark_scope_releases_caller_context_on_return_error_and_unwind`.
-  Existing admission/compaction idle-governor assertions remain unchanged in
-  their required root and checkpoint-controls CI lanes;
-- shared mark-ledger ownership rejects a second root before allocation,
-  distinguishes local-cap refusal from controller refusal, resumes after
-  either limit recovers, and releases both owners' permits
-  (`immutable_object::block_mark::memory::tests`, existing storage unit lane;
-  replay: `cargo test --locked -p hawdb-storage --lib immutable_object::block_mark::`);
+  Automatic working-set destruction is transferred to the owner outside the
+  worker pool and its task-slot lock. Urgent refused-preparation cleanup drives
+  the same cursor directly on the owner, outside the preparation dispatch,
+  with cancellation and a publication-lock release between quanta. Existing
+  `api::automatic_checkpoint::tests::memory_denial_release` cases retain
+  immediate garbage reclamation, no-head-publication and recovery assertions;
+- real automatic GC uses the shared background MLFQ at Low priority, retains
+  its task key through Yield, is promoted by aging under competing dispatches,
+  and eventually completes. Queued cancellation and direct synchronous
+  maintenance finish while the only background worker is occupied. Owner:
+  `api::automatic_checkpoint::tests::reclamation_scheduler`, root general lane;
+  replay: `cargo test --locked -p hawdb --lib reclamation_scheduler`;
 - cancellation during a block flush: the accumulated records survive, the
   retry publishes them, and reopen returns every original record;
 - every I/O cut during canonical/spill finish and publication retains the
@@ -147,19 +154,22 @@ and its existing manual `RemoveLiveBlock` / `DropPreviousGeneration` mutation
 controls. The model permits reclamation with reader-pinned historical roots
 and a durable prepared manifest; the latter protects its block closure without
 selecting the candidate. See `docs/tla/BLOCK_RECLAMATION_PROOF.md` for the
-implementation mapping and the explicit limits (including metadata-budget
+implementation mapping and the explicit limits (including cooperative scheduling
 liveness and physical power-loss ordering). Replay all three existing Bazel
 targets together; no lane or timeout changes.
 
-Automatic metadata progress is owned by the admitted branch runtime and survives
-individual object-store handles. Authentication reads stop at the 4 MiB byte
-allowance, including partway through a table; complete objects are decoded
-under their existing codec bounds (table at most 64 MiB). The mark follows all
-authenticated descriptor/table edges conservatively; selection and scrub keep
-the full cross-binding verifier. Cached metadata is reused only with an
-unchanged native identity/length/modification stamp. Dropping the runtime
-restarts the mark safely. Reclamation liveness requires repeated passes over
-retained roots; arbitrary root churn is not a latency or free-space guarantee.
+Automatic metadata progress belongs to the branch runtime and survives
+individual object-store handles. One dispatch reads 64 KiB chunks and yields
+at safe boundaries; a logical job has no total byte/memory quota. Codec bounds
+(table at most 64 MiB) still apply. It follows every authenticated
+manifest/descriptor/table edge conservatively; selection and scrub retain full
+cross-binding verification. The job holds native project GC custody across
+Yield, releases root-publication locking, and restarts marking if the root
+snapshot changes. No candidate is unlinked before a complete live closure.
+Dropping/cancelling a context releases custody safely. Arbitrary root churn,
+non-preemptible native calls and unlimited live data do not have a fixed
+latency/free-space guarantee. This policy deliberately replaces bounded mark
+admission; the explicit bounded reclamation API remains separate.
 
 The existing `store::durable::wal::tests::captured_wal_append_prepays_post_write_descriptor_checks`
 fixture and the analogous

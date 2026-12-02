@@ -97,7 +97,6 @@ pub struct CheckpointWorkContext {
 #[derive(Debug, Clone, Default)]
 struct WorkShared {
     task: RuntimeTaskContext,
-    memory_measurement_only: bool,
     scheduler: Option<LocalQosScheduler>,
     /// Held by each unit that has a batch to end or progress to count.
     units: Option<Arc<UnitAccounting>>,
@@ -301,7 +300,6 @@ impl CheckpointWorkContext {
         Self {
             shared: Arc::new(WorkShared {
                 task,
-                memory_measurement_only: false,
                 scheduler: None,
                 units: None,
                 oversized: None,
@@ -309,15 +307,6 @@ impl CheckpointWorkContext {
             }),
             recorded_failure: None,
         }
-    }
-
-    pub(crate) fn with_measured_memory(mut self) -> Self {
-        Arc::make_mut(&mut self.shared).memory_measurement_only = true;
-        self
-    }
-
-    pub(crate) fn has_memory_admission(&self) -> bool {
-        self.shared.task.memory_controller().is_some() && !self.shared.memory_measurement_only
     }
 
     /// Reports canonical records larger than one segment to `log` (#2081).
