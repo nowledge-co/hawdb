@@ -1942,3 +1942,81 @@ mod checkpoint_reader;
 
 #[path = "tests/format_v2.rs"]
 mod format_v2;
+
+#[test]
+fn retained_row_manifest_matches_full_codec_and_rejects_authenticated_corruption() {
+    use hawdb_integrity::IntegrityHasher;
+    let directory = unique_test_dir("retained-manifest-codec");
+    let config = RelationalRowPagePublicationConfig::default();
+    RelationalRowPagePublisher::new(config)
+        .persist_generation(
+            RelationalRowPageGenerationRequest {
+                directory: &directory,
+                generation: 1,
+                source_commit_epoch: 10,
+                base: None,
+                expected_previous_generation: None,
+                overflow_root: None,
+            },
+            vec![table_delta("documents", vec![page(1, 1, 10, 1, 2)])],
+        )
+        .unwrap();
+    let path = directory.join(relational_row_page_manifest_generation_file(1));
+    let original = fs::read(&path).unwrap();
+    let expected = RelationalRowPageRootReader::open_generation(&directory, 1, config).unwrap();
+    let decode = || -> Result<RelationalRowPageRootReader, RelationalRowPagePublicationError> {
+        let mut cursor = RowPageRetentionCursor::open(&directory, 1, config)?;
+        for _ in 0..10000 {
+            if let Some(reader) = cursor.advance(&Default::default())? {
+                return Ok(reader);
+            }
+        }
+        panic!("retained manifest did not complete");
+    };
+    assert_eq!(decode().unwrap().manifest(), expected.manifest());
+    let resign = |encoded: &mut [u8]| {
+        let mut hasher = IntegrityHasher::new();
+        hasher.update(&encoded[..280]);
+        hasher.update(&encoded[316..]);
+        let digest = hasher.finish();
+        encoded[280..284].copy_from_slice(&digest.crc32c.get().to_le_bytes());
+        encoded[284..316].copy_from_slice(digest.sha256.as_bytes());
+    };
+    // Re-sign to exercise semantic validation, not only the checksum gate.
+    for (offset, value) in [
+        (12, 0),
+        (28, 1),
+        (36, 0),
+        (44, 2),
+        (52, 2),
+        (112, 0),
+        (240, 1),
+        (200, 0),
+        (original.len() - 12 - 40 + 24, 0),
+    ] {
+        let mut damaged = original.clone();
+        damaged[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
+        resign(&mut damaged);
+        fs::write(&path, damaged).unwrap();
+        assert!(
+            RelationalRowPageRootReader::open_generation(&directory, 1, config).is_err(),
+            "full codec accepted semantic mutation {offset}"
+        );
+        assert!(
+            decode().is_err(),
+            "retained codec accepted semantic mutation {offset}"
+        );
+    }
+    // Unauthenticated mutation and truncation are also rejected.
+    for damaged in [original[..original.len() - 1].to_vec(), {
+        let mut bytes = original.clone();
+        bytes[316] ^= 128;
+        bytes
+    }] {
+        fs::write(&path, damaged).unwrap();
+        assert!(decode().is_err());
+    }
+    fs::write(&path, original).unwrap();
+    assert_eq!(decode().unwrap().manifest(), expected.manifest());
+    fs::remove_dir_all(directory).unwrap();
+}

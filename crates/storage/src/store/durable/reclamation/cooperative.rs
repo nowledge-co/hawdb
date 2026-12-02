@@ -9,6 +9,7 @@ use crate::background::CheckpointWorkContext;
 use crate::branch_reclamation::ReclamationStep;
 use crate::file_io::SourceDirectory;
 use crate::read_view::PhysicalGenerationPins;
+use crate::relational::RowPageRetentionCursor;
 use std::path::PathBuf;
 
 type References = Box<dyn Iterator<Item = Result<u64>> + Send>;
@@ -47,6 +48,8 @@ pub(in crate::store) struct GenerationReclamationCursor {
     generations: std::collections::VecDeque<u64>,
     family: Family,
     references: Option<References>,
+    row_manifest: Option<RowPageRetentionCursor>,
+    _retired_row_manifests: Vec<RowPageRetentionCursor>,
     // Closed readers retain only metadata here; their large manifests die
     // with this cursor on the owner, outside scheduler workers.
     _retired_readers: Vec<References>,
@@ -110,6 +113,8 @@ impl GenerationReclamationCursor {
             append_segments: BTreeSet::new(),
             family: Family::Overflow,
             references: None,
+            row_manifest: None,
+            _retired_row_manifests: Vec::new(),
             _retired_readers: Vec::new(),
             append: None,
             _retired_appends: Vec::new(),
@@ -125,6 +130,10 @@ impl GenerationReclamationCursor {
             next_wal: 0,
             debt: GenerationReclamationDebt::default(),
         })
+    }
+
+    pub(in crate::store) fn row_manifest_progress(&self) -> Option<(usize, usize)> {
+        self.row_manifest.as_ref().map(|cursor| cursor.progress())
     }
 
     pub(in crate::store) fn matches_pins(&self, pins: &PhysicalGenerationPins) -> bool {
@@ -246,6 +255,22 @@ impl GenerationReclamationCursor {
     }
 
     fn discover_one(&mut self, store: &DurableStore, work: &CheckpointWorkContext) -> Result<()> {
+        if let Some(cursor) = &mut self.row_manifest {
+            if let Some(reader) = cursor
+                .advance(work)
+                .map_err(HawDBError::from_storage_error)?
+            {
+                self.references = Some(Box::new(
+                    reader
+                        .retention_generations()
+                        .map_err(HawDBError::from_storage_error)?
+                        .map(|r| r.map_err(HawDBError::from_storage_error)),
+                ));
+                self._retired_row_manifests
+                    .push(self.row_manifest.take().expect("completed manifest cursor"));
+            }
+            return Ok(());
+        }
         if let Some(references) = &mut self.references {
             if let Some(generation) = references.next() {
                 let generation = generation?;
@@ -315,18 +340,14 @@ impl GenerationReclamationCursor {
                     crate::relational::relational_row_page_manifest_generation_file(generation),
                 );
                 if path.exists() {
-                    let reader = crate::relational::RelationalRowPageRootReader::open_generation(
-                        &store.root_path,
-                        generation,
-                        Default::default(),
-                    )
-                    .map_err(HawDBError::from_storage_error)?;
-                    self.references = Some(Box::new(
-                        reader
-                            .retention_generations()
-                            .map_err(HawDBError::from_storage_error)?
-                            .map(|r| r.map_err(HawDBError::from_storage_error)),
-                    ));
+                    self.row_manifest = Some(
+                        RowPageRetentionCursor::open(
+                            &store.root_path,
+                            generation,
+                            Default::default(),
+                        )
+                        .map_err(HawDBError::from_storage_error)?,
+                    );
                 } else {
                     self.next_family();
                 }

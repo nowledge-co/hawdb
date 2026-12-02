@@ -42,6 +42,7 @@ mod encoding;
 mod live;
 mod mutation;
 mod publication;
+pub(crate) use publication::RowPageRetentionCursor;
 mod recovery;
 mod snapshot;
 mod state;

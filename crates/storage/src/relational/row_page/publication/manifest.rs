@@ -24,7 +24,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 
 mod checkpoint;
+mod retention;
 pub(super) use checkpoint::{encode_manifest_with_work_context, root_set_digest_with_work_context};
+pub(crate) use retention::RowPageRetentionCursor;
 
 use crate::relational::codec::IndexSchemaLayout;
 /// Every row-page manifest magic is this prefix followed by the row-page
@@ -336,11 +338,20 @@ fn manifest_format_version(encoded: &[u8]) -> Option<u16> {
     (version != 0).then_some(version)
 }
 
-fn decode_manifest_inner(
+fn decode_header(
     encoded: &[u8],
+    encoded_len: usize,
     config: RelationalRowPagePublicationConfig,
     work: Option<&crate::background::CheckpointWorkContext>,
-) -> Result<RelationalRowPageRootManifest, RelationalRowPagePublicationError> {
+) -> Result<
+    (
+        RelationalRowPageRootManifest,
+        IndexSchemaLayout,
+        usize,
+        usize,
+    ),
+    RelationalRowPagePublicationError,
+> {
     let unit = start_unit(work)?;
     let layout = match manifest_format_version(encoded) {
         Some(ROW_PAGE_FORMAT_VERSION) => IndexSchemaLayout::Combined,
@@ -398,10 +409,10 @@ fn decode_manifest_inner(
                 "row-page manifest length overflow".to_string(),
             )
         })?;
-    if encoded.len() != expected_len {
+    if encoded_len != expected_len {
         return Err(RelationalRowPagePublicationError::Corrupt(format!(
             "row-page manifest contains {} bytes, expected {expected_len}",
-            encoded.len()
+            encoded_len
         )));
     }
     let page_artifact = decode_artifact(&encoded[68..112]);
@@ -433,8 +444,39 @@ fn decode_manifest_inner(
             root_set_digest: overflow_root_set_digest,
         })
     };
-    let payload = &encoded[MANIFEST_HEADER_BYTES..];
     finish_unit(unit);
+    Ok((
+        RelationalRowPageRootManifest {
+            generation,
+            source_commit_epoch,
+            previous_generation: (previous != 0).then_some(previous),
+            target_page_bytes,
+            max_page_bytes,
+            dirty_page_count,
+            relocated_page_count: 0,
+            root_page_count,
+            page_artifact,
+            root_descriptor_artifact,
+            root_key_artifact,
+            root_set_digest,
+            overflow_root,
+            tables: Vec::new(),
+            physical_generations: Vec::new(),
+        },
+        layout,
+        table_count,
+        payload_len,
+    ))
+}
+
+fn decode_manifest_inner(
+    encoded: &[u8],
+    config: RelationalRowPagePublicationConfig,
+    work: Option<&crate::background::CheckpointWorkContext>,
+) -> Result<RelationalRowPageRootManifest, RelationalRowPagePublicationError> {
+    let (mut manifest, layout, table_count, _) =
+        decode_header(encoded, encoded.len(), config, work)?;
+    let payload = &encoded[MANIFEST_HEADER_BYTES..];
     let mut hasher = IntegrityHasher::new();
     match work {
         Some(work) => {
@@ -501,23 +543,9 @@ fn decode_manifest_inner(
         });
         finish_unit(unit);
     }
-    let manifest = RelationalRowPageRootManifest {
-        generation,
-        source_commit_epoch,
-        previous_generation: (previous != 0).then_some(previous),
-        target_page_bytes,
-        max_page_bytes,
-        dirty_page_count,
-        relocated_page_count,
-        root_page_count,
-        page_artifact,
-        root_descriptor_artifact,
-        root_key_artifact,
-        root_set_digest,
-        overflow_root,
-        tables,
-        physical_generations,
-    };
+    manifest.relocated_page_count = relocated_page_count;
+    manifest.tables = tables;
+    manifest.physical_generations = physical_generations;
     validate_manifest_inner(&manifest, config, ErrorClass::Corrupt, work, layout)?;
     if let Some(work) = work {
         work.checkpoint()
@@ -546,12 +574,11 @@ pub(super) fn encodable_page_sizes(
     }
 }
 
-fn validate_manifest_inner(
+fn validate_manifest_scalars(
     manifest: &RelationalRowPageRootManifest,
     config: RelationalRowPagePublicationConfig,
     class: ErrorClass,
     work: Option<&crate::background::CheckpointWorkContext>,
-    layout: IndexSchemaLayout,
 ) -> Result<(), RelationalRowPagePublicationError> {
     let unit = start_unit(work)?;
     let fail = |message| class.error(message);
@@ -631,7 +658,7 @@ fn validate_manifest_inner(
         )));
     }
     finish_unit(unit);
-    validate_occupancy(manifest, config, class, work)?;
+
     let unit = start_unit(work)?;
     let expected_descriptor_bytes = manifest
         .root_page_count
@@ -656,47 +683,56 @@ fn validate_manifest_inner(
             config.max_tables
         )));
     }
-    let mut expected_descriptor = 0u64;
-    let mut previous_table: Option<&str> = None;
     finish_unit(unit);
-    for table in &manifest.tables {
-        let unit = start_unit(work)?;
-        if table.table.is_empty() || table.table.len() > config.max_table_name_bytes.get() {
-            return Err(fail(format!(
-                "row-page table name contains {} bytes, outside admitted range",
-                table.table.len()
-            )));
-        }
-        if previous_table.is_some_and(|previous| previous >= table.table.as_str()) {
-            return Err(fail(
-                "row-page table roots are not strictly ordered".to_string(),
-            ));
-        }
-        if table.column_count.get() as usize > config.page_limits.max_columns.get() {
-            return Err(fail(format!(
-                "table {} declares {} columns, exceeding limit {}",
-                table.table, table.column_count, config.page_limits.max_columns
-            )));
-        }
-        if table.last_row_id < 0
-            || (!table.schema.primary_key.is_empty() && table.last_row_id != 0)
-            || (table.schema.primary_key.is_empty() && table.row_count > table.last_row_id as u64)
-        {
-            return Err(fail(format!(
-                "table {} has an invalid hidden row ID allocator",
-                table.table
-            )));
-        }
-        if table.schema.name != table.table
-            || table.schema.columns.len() != table.column_count.get() as usize
-        {
-            return Err(fail(format!(
-                "table {} has a mismatched row-page schema",
-                table.table
-            )));
-        }
-        finish_unit(unit);
-        match work {
+    Ok(())
+}
+
+fn validate_table(
+    table: &RelationalRowPageTableRoot,
+    config: RelationalRowPagePublicationConfig,
+    class: ErrorClass,
+    work: Option<&crate::background::CheckpointWorkContext>,
+    expected_descriptor: &mut u64,
+    previous_table: Option<&str>,
+) -> Result<(), RelationalRowPagePublicationError> {
+    let fail = |message| class.error(message);
+    let unit = start_unit(work)?;
+    if table.table.is_empty() || table.table.len() > config.max_table_name_bytes.get() {
+        return Err(fail(format!(
+            "row-page table name contains {} bytes, outside admitted range",
+            table.table.len()
+        )));
+    }
+    if previous_table.is_some_and(|previous| previous >= table.table.as_str()) {
+        return Err(fail(
+            "row-page table roots are not strictly ordered".to_string(),
+        ));
+    }
+    if table.column_count.get() as usize > config.page_limits.max_columns.get() {
+        return Err(fail(format!(
+            "table {} declares {} columns, exceeding limit {}",
+            table.table, table.column_count, config.page_limits.max_columns
+        )));
+    }
+    if table.last_row_id < 0
+        || (!table.schema.primary_key.is_empty() && table.last_row_id != 0)
+        || (table.schema.primary_key.is_empty() && table.row_count > table.last_row_id as u64)
+    {
+        return Err(fail(format!(
+            "table {} has an invalid hidden row ID allocator",
+            table.table
+        )));
+    }
+    if table.schema.name != table.table
+        || table.schema.columns.len() != table.column_count.get() as usize
+    {
+        return Err(fail(format!(
+            "table {} has a mismatched row-page schema",
+            table.table
+        )));
+    }
+    finish_unit(unit);
+    match work {
             Some(work) => work.classify(|work| crate::relational::codec::validate_relational_table_schema_codec_shape_with_work_context(
                 &table.schema, config.page_limits.max_columns.get(), work,
             )).map_err(|error| map_classified_error(error, class)),
@@ -704,82 +740,103 @@ fn validate_manifest_inner(
                 &table.schema, config.page_limits.max_columns.get(),
             ).map_err(|error| fail(error.to_string())),
         }?;
-        let schema_digest = match work {
-            Some(work) => work
-                .classify(|work| {
-                    crate::relational::index_shadow::schema_digest_for_binding(
-                        &table.schema,
-                        Some(table.schema_digest),
-                        Some(work),
-                    )
-                })
-                .map_err(|error| map_classified_error(error, class)),
-            None => crate::relational::index_shadow::schema_digest_for_binding(
-                &table.schema,
-                Some(table.schema_digest),
-                None,
-            )
-            .map_err(|error| fail(error.to_string())),
-        }?;
-        let mut unit = start_unit(work)?;
-        if schema_digest != table.schema_digest {
+    let schema_digest = match work {
+        Some(work) => work
+            .classify(|work| {
+                crate::relational::index_shadow::schema_digest_for_binding(
+                    &table.schema,
+                    Some(table.schema_digest),
+                    Some(work),
+                )
+            })
+            .map_err(|error| map_classified_error(error, class)),
+        None => crate::relational::index_shadow::schema_digest_for_binding(
+            &table.schema,
+            Some(table.schema_digest),
+            None,
+        )
+        .map_err(|error| fail(error.to_string())),
+    }?;
+    let mut unit = start_unit(work)?;
+    if schema_digest != table.schema_digest {
+        return Err(fail(format!(
+            "table {} row-page schema digest mismatch",
+            table.table
+        )));
+    }
+    if table.first_descriptor != *expected_descriptor {
+        return Err(fail(format!(
+            "table {} starts at descriptor {}, expected {expected_descriptor}",
+            table.table, table.first_descriptor
+        )));
+    }
+    *expected_descriptor = expected_descriptor
+        .checked_add(table.page_count)
+        .ok_or_else(|| fail("row-page table descriptor count overflow".to_string()))?;
+    if table.page_count == 0 {
+        if table.row_count != 0 || !table.lower_bound.is_empty() || !table.upper_bound.is_empty() {
             return Err(fail(format!(
-                "table {} row-page schema digest mismatch",
+                "empty table {} has rows or non-empty key bounds",
                 table.table
             )));
         }
-        if table.first_descriptor != expected_descriptor {
+    } else {
+        let max_rows = table
+            .page_count
+            .checked_mul(config.page_limits.max_rows.get() as u64)
+            .ok_or_else(|| fail("row-page table row limit overflow".to_string()))?;
+        if table.row_count < table.page_count || table.row_count > max_rows {
             return Err(fail(format!(
-                "table {} starts at descriptor {}, expected {expected_descriptor}",
-                table.table, table.first_descriptor
+                "table {} declares {} rows across {} pages",
+                table.table, table.row_count, table.page_count
             )));
         }
-        expected_descriptor = expected_descriptor
-            .checked_add(table.page_count)
-            .ok_or_else(|| fail("row-page table descriptor count overflow".to_string()))?;
-        if table.page_count == 0 {
-            if table.row_count != 0
-                || !table.lower_bound.is_empty()
-                || !table.upper_bound.is_empty()
-            {
-                return Err(fail(format!(
-                    "empty table {} has rows or non-empty key bounds",
-                    table.table
-                )));
+        finish_unit(unit.take());
+        let ordering = match work {
+            Some(work) => {
+                super::root::checkpoint::compare(&table.lower_bound, &table.upper_bound, work)?
             }
-        } else {
-            let max_rows = table
-                .page_count
-                .checked_mul(config.page_limits.max_rows.get() as u64)
-                .ok_or_else(|| fail("row-page table row limit overflow".to_string()))?;
-            if table.row_count < table.page_count || table.row_count > max_rows {
-                return Err(fail(format!(
-                    "table {} declares {} rows across {} pages",
-                    table.table, table.row_count, table.page_count
-                )));
-            }
-            finish_unit(unit.take());
-            let ordering = match work {
-                Some(work) => {
-                    super::root::checkpoint::compare(&table.lower_bound, &table.upper_bound, work)?
-                }
-                None => table.lower_bound.cmp(&table.upper_bound),
-            };
-            unit = start_unit(work)?;
-            if table.lower_bound.is_empty()
-                || table.upper_bound.is_empty()
-                || ordering == std::cmp::Ordering::Greater
-                || table.lower_bound.len() > config.page_limits.max_key_bytes.get()
-                || table.upper_bound.len() > config.page_limits.max_key_bytes.get()
-            {
-                return Err(fail(format!(
-                    "table {} has invalid row-page key bounds",
-                    table.table
-                )));
-            }
+            None => table.lower_bound.cmp(&table.upper_bound),
+        };
+        unit = start_unit(work)?;
+        if table.lower_bound.is_empty()
+            || table.upper_bound.is_empty()
+            || ordering == std::cmp::Ordering::Greater
+            || table.lower_bound.len() > config.page_limits.max_key_bytes.get()
+            || table.upper_bound.len() > config.page_limits.max_key_bytes.get()
+        {
+            return Err(fail(format!(
+                "table {} has invalid row-page key bounds",
+                table.table
+            )));
         }
+    }
+    finish_unit(unit);
+    Ok(())
+}
+
+fn validate_manifest_inner(
+    manifest: &RelationalRowPageRootManifest,
+    config: RelationalRowPagePublicationConfig,
+    class: ErrorClass,
+    work: Option<&crate::background::CheckpointWorkContext>,
+    layout: IndexSchemaLayout,
+) -> Result<(), RelationalRowPagePublicationError> {
+    validate_manifest_scalars(manifest, config, class, work)?;
+    validate_occupancy(manifest, config, class, work)?;
+    let fail = |message| class.error(message);
+    let mut expected_descriptor = 0u64;
+    let mut previous_table: Option<&str> = None;
+    for table in &manifest.tables {
+        validate_table(
+            table,
+            config,
+            class,
+            work,
+            &mut expected_descriptor,
+            previous_table,
+        )?;
         previous_table = Some(&table.table);
-        finish_unit(unit);
     }
     if expected_descriptor != manifest.root_page_count {
         return Err(fail(format!(
@@ -797,30 +854,25 @@ fn validate_manifest_inner(
     Ok(())
 }
 
-fn validate_occupancy(
-    manifest: &RelationalRowPageRootManifest,
-    config: RelationalRowPagePublicationConfig,
-    class: ErrorClass,
-    work: Option<&crate::background::CheckpointWorkContext>,
-) -> Result<(), RelationalRowPagePublicationError> {
-    let unit = start_unit(work)?;
-    let fail = |message: &str| class.error(message.to_string());
-    if manifest.physical_generations.len()
-        > config.max_manifest_bytes.get() / PHYSICAL_GENERATION_BYTES
-        || u32::try_from(manifest.physical_generations.len()).is_err()
-    {
-        return Err(fail(
-            "row-page physical-generation inventory exceeds the manifest limit",
-        ));
-    }
-    let mut previous = 0;
-    let mut live_pages = 0u64;
-    let mut current_allocation = 0;
-    let mut current_bytes = 0;
-    finish_unit(unit);
-    for entry in &manifest.physical_generations {
+#[derive(Default)]
+struct OccupancyValidation {
+    previous: u64,
+    live_pages: u64,
+    current_allocation: u64,
+    current_bytes: u64,
+}
+impl OccupancyValidation {
+    fn push(
+        &mut self,
+        entry: &RelationalRowPagePhysicalGeneration,
+        manifest: &RelationalRowPageRootManifest,
+        config: RelationalRowPagePublicationConfig,
+        class: ErrorClass,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<(), RelationalRowPagePublicationError> {
+        let fail = |message: &str| class.error(message.to_string());
         let unit = start_unit(work)?;
-        if entry.generation <= previous || entry.generation > manifest.generation {
+        if entry.generation <= self.previous || entry.generation > manifest.generation {
             return Err(fail(
                 "row-page physical generations are unordered or outside the root generation",
             ));
@@ -839,34 +891,68 @@ fn validate_occupancy(
                 "row-page physical generation has invalid live/allocated counts",
             ));
         }
-        live_pages = live_pages
+        self.live_pages = self
+            .live_pages
             .checked_add(entry.live_pages)
             .ok_or_else(|| fail("row-page live-page count overflow"))?;
         if entry.generation == manifest.generation {
-            current_allocation = entry.allocated_pages;
-            current_bytes = entry.allocated_bytes;
+            self.current_allocation = entry.allocated_pages;
+            self.current_bytes = entry.allocated_bytes;
             if entry.live_pages != entry.allocated_pages
                 || entry.live_bytes != entry.allocated_bytes
             {
                 return Err(fail("new row-page generation contains unreferenced pages"));
             }
         }
-        previous = entry.generation;
+        self.previous = entry.generation;
         finish_unit(unit);
+        Ok(())
     }
+    fn finish(
+        &self,
+        manifest: &RelationalRowPageRootManifest,
+        class: ErrorClass,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<(), RelationalRowPagePublicationError> {
+        let fail = |message: &str| class.error(message.to_string());
+        let unit = start_unit(work)?;
+        if self.live_pages != manifest.root_page_count {
+            return Err(fail("row-page live-page inventory does not cover the root"));
+        }
+        if self.current_allocation != manifest.dirty_page_count + manifest.relocated_page_count
+            || self.current_bytes != manifest.page_artifact.encoded_len
+        {
+            return Err(fail(
+                "row-page current-generation inventory does not match the written pages",
+            ));
+        }
+        finish_unit(unit);
+        Ok(())
+    }
+}
+
+fn validate_occupancy(
+    manifest: &RelationalRowPageRootManifest,
+    config: RelationalRowPagePublicationConfig,
+    class: ErrorClass,
+    work: Option<&crate::background::CheckpointWorkContext>,
+) -> Result<(), RelationalRowPagePublicationError> {
     let unit = start_unit(work)?;
-    if live_pages != manifest.root_page_count {
-        return Err(fail("row-page live-page inventory does not cover the root"));
-    }
-    if current_allocation != manifest.dirty_page_count + manifest.relocated_page_count
-        || current_bytes != manifest.page_artifact.encoded_len
+    let fail = |message: &str| class.error(message.to_string());
+    if manifest.physical_generations.len()
+        > config.max_manifest_bytes.get() / PHYSICAL_GENERATION_BYTES
+        || u32::try_from(manifest.physical_generations.len()).is_err()
     {
         return Err(fail(
-            "row-page current-generation inventory does not match the written pages",
+            "row-page physical-generation inventory exceeds the manifest limit",
         ));
     }
     finish_unit(unit);
-    Ok(())
+    let mut state = OccupancyValidation::default();
+    for entry in &manifest.physical_generations {
+        state.push(entry, manifest, config, class, work)?;
+    }
+    state.finish(manifest, class, work)
 }
 
 fn encode_tables(
@@ -908,6 +994,104 @@ fn encode_tables(
     Ok(encoded)
 }
 
+fn decode_table(
+    payload: &[u8],
+    offset: &mut usize,
+    config: RelationalRowPagePublicationConfig,
+    work: Option<&crate::background::CheckpointWorkContext>,
+    layout: IndexSchemaLayout,
+) -> Result<RelationalRowPageTableRoot, RelationalRowPagePublicationError> {
+    let table = decode_utf8_bytes(
+        payload,
+        offset,
+        config.max_table_name_bytes.get(),
+        "table name",
+        work,
+    )?;
+    let schema_bytes = decode_raw_bytes(
+        payload,
+        offset,
+        config.max_manifest_bytes.get(),
+        "table schema",
+        work,
+    )?;
+    let schema = match work {
+        Some(work) => {
+            crate::relational::codec::decode_relational_table_schema_with_layout_and_work(
+                &schema_bytes,
+                layout,
+                config.max_manifest_bytes.get(),
+                config.page_limits.max_columns.get(),
+                work,
+            )
+        }
+        None => crate::relational::codec::decode_relational_table_schema_for_layout(
+            &schema_bytes,
+            config.max_manifest_bytes.get(),
+            config.page_limits.max_columns.get(),
+            layout,
+        ),
+    }
+    .map_err(map_schema_decode_error)?;
+    let unit = start_unit(work)?;
+    let schema_digest = Sha256Digest::from_bytes(
+        take(payload, offset, SHA256_BYTES, "table schema digest")?
+            .try_into()
+            .expect("schema digest length was checked"),
+    );
+    let column_count = NonZeroU32::new(read_u32(take(payload, offset, 4, "table column count")?))
+        .ok_or_else(|| {
+        RelationalRowPagePublicationError::Corrupt(
+            "row-page table column count contains zero".to_string(),
+        )
+    })?;
+    let row_count = read_u64(take(payload, offset, 8, "table row count")?);
+    let last_row_id = i64::from_le_bytes(
+        take(payload, offset, 8, "last hidden row ID")?
+            .try_into()
+            .expect("fixed width"),
+    );
+    let next_page_id = NonZeroU64::new(read_u64(take(payload, offset, 8, "next logical page id")?))
+        .ok_or_else(|| {
+            RelationalRowPagePublicationError::Corrupt(
+                "row-page table allocator contains zero".to_string(),
+            )
+        })?;
+    let first_descriptor = read_u64(take(payload, offset, 8, "first descriptor ordinal")?);
+    let page_count = read_u64(take(payload, offset, 8, "table page count")?);
+    finish_unit(unit);
+    let lower_bound = decode_raw_bytes(
+        payload,
+        offset,
+        config.page_limits.max_key_bytes.get(),
+        "table lower bound",
+        work,
+    )?;
+    let upper_bound = decode_raw_bytes(
+        payload,
+        offset,
+        config.page_limits.max_key_bytes.get(),
+        "table upper bound",
+        work,
+    )?;
+    let unit = start_unit(work)?;
+    let table = RelationalRowPageTableRoot {
+        last_row_id,
+        table,
+        schema,
+        schema_digest,
+        column_count,
+        row_count,
+        next_page_id,
+        first_descriptor,
+        page_count,
+        lower_bound,
+        upper_bound,
+    };
+    finish_unit(unit);
+    Ok(table)
+}
+
 fn decode_tables(
     payload: &[u8],
     table_count: usize,
@@ -920,104 +1104,7 @@ fn decode_tables(
     finish_unit(unit);
     let mut offset = 0usize;
     for _ in 0..table_count {
-        let table = decode_utf8_bytes(
-            payload,
-            &mut offset,
-            config.max_table_name_bytes.get(),
-            "table name",
-            work,
-        )?;
-        let schema_bytes = decode_raw_bytes(
-            payload,
-            &mut offset,
-            config.max_manifest_bytes.get(),
-            "table schema",
-            work,
-        )?;
-        let schema = match work {
-            Some(work) => {
-                crate::relational::codec::decode_relational_table_schema_with_layout_and_work(
-                    &schema_bytes,
-                    layout,
-                    config.max_manifest_bytes.get(),
-                    config.page_limits.max_columns.get(),
-                    work,
-                )
-            }
-            None => crate::relational::codec::decode_relational_table_schema_for_layout(
-                &schema_bytes,
-                config.max_manifest_bytes.get(),
-                config.page_limits.max_columns.get(),
-                layout,
-            ),
-        }
-        .map_err(map_schema_decode_error)?;
-        let unit = start_unit(work)?;
-        let schema_digest = Sha256Digest::from_bytes(
-            take(payload, &mut offset, SHA256_BYTES, "table schema digest")?
-                .try_into()
-                .expect("schema digest length was checked"),
-        );
-        let column_count = NonZeroU32::new(read_u32(take(
-            payload,
-            &mut offset,
-            4,
-            "table column count",
-        )?))
-        .ok_or_else(|| {
-            RelationalRowPagePublicationError::Corrupt(
-                "row-page table column count contains zero".to_string(),
-            )
-        })?;
-        let row_count = read_u64(take(payload, &mut offset, 8, "table row count")?);
-        let last_row_id = i64::from_le_bytes(
-            take(payload, &mut offset, 8, "last hidden row ID")?
-                .try_into()
-                .expect("fixed width"),
-        );
-        let next_page_id = NonZeroU64::new(read_u64(take(
-            payload,
-            &mut offset,
-            8,
-            "next logical page id",
-        )?))
-        .ok_or_else(|| {
-            RelationalRowPagePublicationError::Corrupt(
-                "row-page table allocator contains zero".to_string(),
-            )
-        })?;
-        let first_descriptor = read_u64(take(payload, &mut offset, 8, "first descriptor ordinal")?);
-        let page_count = read_u64(take(payload, &mut offset, 8, "table page count")?);
-        finish_unit(unit);
-        let lower_bound = decode_raw_bytes(
-            payload,
-            &mut offset,
-            config.page_limits.max_key_bytes.get(),
-            "table lower bound",
-            work,
-        )?;
-        let upper_bound = decode_raw_bytes(
-            payload,
-            &mut offset,
-            config.page_limits.max_key_bytes.get(),
-            "table upper bound",
-            work,
-        )?;
-        let unit = start_unit(work)?;
-        tables.push(RelationalRowPageTableRoot {
-            last_row_id,
-            table,
-            schema,
-            schema_digest,
-            column_count,
-            row_count,
-            next_page_id,
-            first_descriptor,
-            page_count,
-            lower_bound,
-            upper_bound,
-        });
-        finish_unit(unit);
+        tables.push(decode_table(payload, &mut offset, config, work, layout)?);
     }
     if offset != payload.len() {
         return Err(RelationalRowPagePublicationError::Corrupt(

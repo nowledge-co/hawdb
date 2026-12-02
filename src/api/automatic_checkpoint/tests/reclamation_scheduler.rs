@@ -6,6 +6,9 @@ use hawdb_scheduler::{Task, TaskContext, TaskProgress};
 use std::sync::mpsc;
 
 fn fixture_retirement(fixture: &Fixture) -> (Database, Retired) {
+    fixture_retirement_with_tables(fixture, 0)
+}
+fn fixture_retirement_with_tables(fixture: &Fixture, tables: usize) -> (Database, Retired) {
     let defaults = DatabaseConfig::default();
     let mut db = Database::open_with_config(
         &fixture.0,
@@ -19,8 +22,39 @@ fn fixture_retirement(fixture: &Fixture) -> (Database, Retired) {
     .unwrap();
     db.query("CREATE (:Memory)").unwrap();
     let mut guard = db.runtime.get_mut().unwrap();
-    let catalog = guard.catalog.clone();
+    let mut catalog = guard.catalog.clone();
     let store = &mut guard.store;
+    if tables != 0 {
+        use hawdb_storage::relational::{
+            RelationalColumnSchema, RelationalScalarType, RelationalTableSchema,
+            RelationalTransaction, RelationalWrite,
+        };
+        store
+            .commit_relational_transaction(
+                &mut catalog,
+                RelationalTransaction {
+                    writes: (0..tables)
+                        .map(|index| {
+                            RelationalWrite::CreateTable(RelationalTableSchema {
+                                name: format!("t{index:04}_{}", "x".repeat(128)),
+                                columns: vec![RelationalColumnSchema {
+                                    name: "id".into(),
+                                    scalar_type: RelationalScalarType::BigInt,
+                                    nullable: false,
+                                    default: None,
+                                }],
+                                primary_key: vec!["id".into()],
+                                unique_constraints: vec![],
+                                foreign_keys: vec![],
+                                indexes: vec![],
+                                materialized_view: None,
+                            })
+                        })
+                        .collect(),
+                },
+            )
+            .unwrap();
+    }
     let old = store.snapshot_for_read();
     let source = store.checkpoint_source();
     let mut candidate = source
@@ -33,6 +67,7 @@ fn fixture_retirement(fixture: &Fixture) -> (Database, Retired) {
         .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
         .unwrap();
     let selected = store.checkpoint_reclamation_context().unwrap();
+    guard.catalog = catalog;
     let runtime = governor(64 * 1024 * 1024)
         .try_admit_resumable_maintenance(0, 0, RuntimeTaskContext::default())
         .unwrap();
@@ -79,6 +114,8 @@ impl Task for ObservedGc {
 struct GenerationGateGc {
     inner: super::super::reclamation::ReclamationTask,
     dispatches: usize,
+    manifest_stage: Option<bool>,
+    manifest_start_bytes: Option<usize>,
     observed: Option<mpsc::Sender<bool>>,
     resume: mpsc::Receiver<()>,
 }
@@ -88,7 +125,27 @@ impl Task for GenerationGateGc {
     fn run(&mut self, context: &TaskContext) -> TaskProgress<()> {
         let result = self.inner.run(context);
         self.dispatches += 1;
-        if (self.dispatches == 128 || matches!(result, TaskProgress::Done(())))
+        let pause = match self.manifest_stage {
+            None => self.dispatches == 128,
+            Some(reading) => {
+                let slot = self.inner.slot.lock().unwrap();
+                let progress = slot
+                    .as_ref()
+                    .and_then(|r| r.selected.row_manifest_reclamation_progress());
+                progress.is_some_and(|(bytes, tables)| {
+                    if reading {
+                        if tables != 4096 {
+                            return false;
+                        }
+                        let initial = *self.manifest_start_bytes.get_or_insert(bytes);
+                        bytes > 0 && bytes < initial
+                    } else {
+                        bytes == 0 && tables > 0 && tables < 4096
+                    }
+                })
+            }
+        };
+        if (pause || matches!(result, TaskProgress::Done(())))
             && let Some(observed) = self.observed.take()
         {
             let pending = self
@@ -107,9 +164,10 @@ impl Task for GenerationGateGc {
     }
 }
 
-fn large_generation_cleanup(cancel: bool) {
+fn large_generation_cleanup_with_manifest(cancel: bool, manifest_stage: Option<bool>) {
     let fixture = Fixture::new();
-    let (mut db, mut retired) = fixture_retirement(&fixture);
+    let (mut db, mut retired) =
+        fixture_retirement_with_tables(&fixture, if manifest_stage.is_some() { 4095 } else { 0 });
     let data_root = db
         .runtime
         .get()
@@ -121,7 +179,7 @@ fn large_generation_cleanup(cancel: bool) {
     // Unknown files must all be inventoried and preserved. This makes the
     // private-generation phase span many dispatches without changing codec
     // limits or relying on slow disks/timing to observe a long scan.
-    for index in 0..4096 {
+    for index in 0..if manifest_stage.is_some() { 0 } else { 4096 } {
         std::fs::write(data_root.join(format!("unrelated-{index}")), b"keep").unwrap();
     }
     retired.admission.runtime.pause();
@@ -147,6 +205,8 @@ fn large_generation_cleanup(cancel: bool) {
                     sender,
                 },
                 dispatches: 0,
+                manifest_stage,
+                manifest_start_bytes: None,
                 observed: Some(observed),
                 resume: continuation,
             },
@@ -164,6 +224,20 @@ fn large_generation_cleanup(cancel: bool) {
                 .unwrap()
                 .selected
                 .generation_reclamation_pending());
+            if let Some(reading) = manifest_stage {
+                let progress = check_slot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .selected
+                    .row_manifest_reclamation_progress()
+                    .unwrap();
+                assert_eq!(progress.0 > 0, reading);
+                if !reading {
+                    assert!(progress.1 > 0 && progress.1 < 4096);
+                }
+            }
             urgent_db.checkpoint().unwrap();
             if cancel {
                 task.cancellation().cancel();
@@ -182,7 +256,7 @@ fn large_generation_cleanup(cancel: bool) {
     result.unwrap();
     gc.join().unwrap();
     assert_eq!(db.query("MATCH (n:Memory) RETURN n").unwrap().rows.len(), 1);
-    for index in 0..4096 {
+    for index in 0..if manifest_stage.is_some() { 0 } else { 4096 } {
         assert_eq!(
             std::fs::read(data_root.join(format!("unrelated-{index}"))).unwrap(),
             b"keep"
@@ -208,6 +282,18 @@ fn large_generation_cleanup(cancel: bool) {
             .unwrap()
             .generation_reclamation_retry_required
     );
+    if manifest_stage.is_some() {
+        assert_eq!(
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .table_schemas()
+                .count(),
+            4096
+        );
+    }
     release_retired_state(retired);
     scheduler.shutdown();
     drop(db);
@@ -220,16 +306,46 @@ fn large_generation_cleanup(cancel: bool) {
             .len(),
         1
     );
+    if manifest_stage.is_some() {
+        assert_eq!(
+            reopened
+                .runtime
+                .get()
+                .unwrap()
+                .store
+                .relational_state()
+                .table_schemas()
+                .count(),
+            4096
+        );
+    }
 }
 
 #[test]
 fn large_generation_cleanup_yields_to_an_urgent_checkpoint_and_finishes() {
-    large_generation_cleanup(false);
+    large_generation_cleanup_with_manifest(false, None);
 }
 
 #[test]
 fn large_generation_cleanup_cancels_before_object_marking_and_releases_custody() {
-    large_generation_cleanup(true);
+    large_generation_cleanup_with_manifest(true, None);
+}
+
+#[test]
+fn large_row_manifest_read_yields_to_urgent_work_and_finishes() {
+    large_generation_cleanup_with_manifest(false, Some(true));
+}
+#[test]
+fn large_row_manifest_read_cancels_and_releases_custody() {
+    large_generation_cleanup_with_manifest(true, Some(true));
+}
+#[test]
+fn large_row_manifest_decode_yields_to_urgent_work_and_finishes() {
+    large_generation_cleanup_with_manifest(false, Some(false));
+}
+#[test]
+fn large_row_manifest_decode_cancels_and_releases_custody() {
+    large_generation_cleanup_with_manifest(true, Some(false));
 }
 
 #[test]
