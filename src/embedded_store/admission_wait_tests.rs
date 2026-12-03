@@ -1287,6 +1287,9 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
     let mut database = Database::open_with_config(
         &root,
         DatabaseConfig {
+            runtime_capabilities: DatabaseConfig::default()
+                .runtime_capabilities
+                .with(crate::RuntimeCapability::BackgroundMaintenance, false),
             execution_memory: crate::executor::ExecutionMemoryConfig {
                 blocking_operator_bytes: NonZeroUsize::new(32 * 1024).unwrap(),
                 ..DatabaseConfig::default().execution_memory
