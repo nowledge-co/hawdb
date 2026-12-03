@@ -1786,3 +1786,144 @@ fn dirty_backing_cow_preserves_sorted_snapshot_and_denies_unfunded_copy() {
     drop(permit);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+/// A large run is written through bounded chunks, not per-entry writes, and
+/// its encoded bytes match the format golden captured before buffering (#2163).
+#[test]
+fn run_writer_keeps_golden_bytes_for_a_many_entry_run() {
+    use crate::background::CheckpointWorkContext;
+
+    let mut entries = super::DirtyEntries::default();
+    for id in 0..5_000u32 {
+        let row_len = (id as usize * 37) % 300;
+        let key = RowDeltaKey {
+            table_ordinal: id % 3,
+            encoded_primary_key: std::sync::Arc::new(id.to_be_bytes().to_vec()),
+        };
+        let value = RowDeltaValue {
+            is_present: id % 7 != 0,
+            encoded_row: (0..row_len)
+                .map(|byte| (byte as u32 ^ id) as u8)
+                .collect::<Vec<_>>()
+                .into(),
+            last_modified_epoch: 10 + u64::from(id % 11),
+            charged_bytes: 1,
+            _key_memory: Default::default(),
+        };
+        entries
+            .insert(key, value, &CheckpointWorkContext::default())
+            .unwrap();
+    }
+    let directory = unique_test_dir("run-writer-golden");
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("run.tmp");
+    let config = RelationalRowDeltaConfig {
+        max_dirty_bytes: NonZeroUsize::new(64 << 20).unwrap(),
+        ..RelationalRowDeltaConfig::default()
+    };
+    let descriptor = codec::write_run(
+        &path,
+        codec::RunWrite {
+            base: RelationalRowDeltaBaseBinding {
+                generation: 4,
+                source_commit_epoch: 9,
+                root_set_digest: hawdb_integrity::Sha256Digest::from_bytes([0x11; 32]),
+            },
+            delta_generation: 2,
+            schema_set_digest: hawdb_integrity::Sha256Digest::from_bytes([0x22; 32]),
+            ordinal: 3,
+            entries: &entries,
+            lower_bound: RowDeltaBound {
+                table_ordinal: 0,
+                encoded_primary_key: 0u32.to_be_bytes().to_vec(),
+            },
+            upper_bound: RowDeltaBound {
+                table_ordinal: 2,
+                encoded_primary_key: 4_999u32.to_be_bytes().to_vec(),
+            },
+        },
+        config,
+    )
+    .unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(bytes.len() as u64, descriptor.encoded_len);
+    let mut hasher = hawdb_integrity::IntegrityHasher::new();
+    hasher.update(&bytes);
+    assert_eq!(hasher.finish(), descriptor.digest);
+    // Captured from the per-entry writer before chunked writes (#2163).
+    assert_eq!(
+        (descriptor.encoded_len, descriptor.digest.sha256.to_string()),
+        (
+            1_167_576,
+            "9daa83b46ab55aab6b47244f1b9b5294dde0a8c00d934324c5097501571f59f7".to_string()
+        )
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// The chunk writer issues at most one write per full chunk plus one per
+/// oversized field, preserving the exact byte sequence (#2163).
+#[test]
+fn run_chunk_writer_bounds_writes_and_preserves_bytes() {
+    struct Counting {
+        bytes: Vec<u8>,
+        writes: usize,
+        largest: usize,
+    }
+    impl Write for Counting {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.largest = self.largest.max(buffer.len());
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let chunk = codec::RUN_WRITE_CHUNK_BYTES;
+    let mut writer = codec::RunChunkWriter::new(Counting {
+        bytes: Vec::new(),
+        writes: 0,
+        largest: 0,
+    });
+    let mut expected = Vec::new();
+    for id in 0..20_000u32 {
+        let field = vec![id as u8; (id as usize * 13) % 211];
+        writer.write(&field, "field").unwrap();
+        expected.extend_from_slice(&field);
+    }
+    let oversized = vec![0xa5; chunk * 2 + 7];
+    writer.write(&oversized, "oversized").unwrap();
+    expected.extend_from_slice(&oversized);
+    writer.write(b"tail", "tail").unwrap();
+    expected.extend_from_slice(b"tail");
+    let counting = writer.finish("finish").unwrap();
+    assert_eq!(counting.bytes, expected);
+    // Every flushed chunk except the last is more than half full.
+    assert!(
+        counting.writes <= expected.len().div_ceil(chunk / 2) + 2,
+        "{} writes for {} bytes",
+        counting.writes,
+        expected.len()
+    );
+    assert_eq!(counting.largest, oversized.len());
+
+    struct Failing;
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = codec::RunChunkWriter::new(Failing);
+    writer.write(&[1; 16], "first field").unwrap();
+    match writer.write(&vec![2; chunk], "second field") {
+        Err(RelationalRowDeltaError::Durability(message)) => {
+            assert!(message.starts_with("second field: "), "{message}")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

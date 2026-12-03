@@ -987,8 +987,12 @@ pub(super) fn write_run(
         .write(true)
         .open(path)
         .map_err(durability("create row delta run candidate"))?;
-    file.write_all(&[0u8; RUN_HEADER_BYTES])
-        .map_err(durability("reserve row delta run header"))?;
+    // Descriptors and payload are small per entry; write them in bounded
+    // chunks instead of three writes per entry (#2163). The candidate stays
+    // an unpublished temporary until it is synced and renamed, so a failed
+    // chunk leaves the same incomplete evidence a failed small write did.
+    let mut body = RunChunkWriter::new(&mut file);
+    body.write(&[0u8; RUN_HEADER_BYTES], "reserve row delta run header")?;
     let mut content_hasher = IntegrityHasher::new();
     content_hasher.update(&prefix);
     let mut payload_offset = 0u64;
@@ -1008,19 +1012,18 @@ pub(super) fn write_run(
             .ok_or_else(|| {
                 RelationalRowDeltaError::Admission("row delta payload offset overflow".to_string())
             })?;
-        file.write_all(&descriptor)
-            .map_err(durability("write row delta entry descriptor"))?;
+        body.write(&descriptor, "write row delta entry descriptor")?;
         content_hasher.update(&descriptor);
     }
     debug_assert_eq!(payload_offset, payload_bytes);
     for (key, value) in run.entries.iter() {
-        file.write_all(&key.encoded_primary_key)
-            .map_err(durability("write row delta primary key"))?;
-        file.write_all(&value.encoded_row)
-            .map_err(durability("write row delta row"))?;
+        body.write(&key.encoded_primary_key, "write row delta primary key")?;
+        body.write(&value.encoded_row, "write row delta row")?;
         content_hasher.update(&key.encoded_primary_key);
         content_hasher.update(&value.encoded_row);
     }
+    // Every body byte reaches the file before the header rewrite and sync.
+    body.finish("write row delta run body")?;
     let content_digest = content_hasher.finish();
     let mut header = [0; RUN_HEADER_BYTES];
     header[..RUN_INTEGRITY_OFFSET].copy_from_slice(&prefix);
@@ -1049,6 +1052,59 @@ pub(super) fn write_run(
         lower_bound,
         upper_bound,
     })
+}
+
+/// Largest sequential chunk a row delta run candidate buffers before one
+/// write; matches the digest read buffer.
+pub(super) const RUN_WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Buffers a run candidate's sequential bytes and writes them in chunks of at
+/// most [`RUN_WRITE_CHUNK_BYTES`], or one write for a larger field. The bytes
+/// and their order are exactly those of unbuffered writes. A failed write
+/// reports the context of the field whose append flushed the chunk.
+pub(super) struct RunChunkWriter<W: Write> {
+    inner: W,
+    buffer: Vec<u8>,
+}
+
+impl<W: Write> RunChunkWriter<W> {
+    pub(super) fn new(inner: W) -> Self {
+        Self {
+            inner,
+            buffer: Vec::with_capacity(RUN_WRITE_CHUNK_BYTES),
+        }
+    }
+
+    pub(super) fn write(
+        &mut self,
+        bytes: &[u8],
+        context: &'static str,
+    ) -> Result<(), RelationalRowDeltaError> {
+        if self.buffer.len() + bytes.len() > RUN_WRITE_CHUNK_BYTES {
+            self.flush(context)?;
+        }
+        if bytes.len() >= RUN_WRITE_CHUNK_BYTES {
+            return self.inner.write_all(bytes).map_err(durability(context));
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self, context: &'static str) -> Result<(), RelationalRowDeltaError> {
+        if !self.buffer.is_empty() {
+            self.inner
+                .write_all(&self.buffer)
+                .map_err(durability(context))?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// Writes the buffered tail and returns the inner writer.
+    pub(super) fn finish(mut self, context: &'static str) -> Result<W, RelationalRowDeltaError> {
+        self.flush(context)?;
+        Ok(self.inner)
+    }
 }
 
 struct RunHeaderFields {
