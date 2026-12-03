@@ -134,9 +134,25 @@ pub(crate) fn create_candidate_file(
             .open(&path)
         {
             Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if candidate_name_taken(&error, || fs::symlink_metadata(&path).is_ok()) => {
+                continue
+            }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Whether an exclusive-create failure means another entry already holds the
+/// candidate name. Windows reports `ERROR_ACCESS_DENIED` rather than
+/// `ERROR_ALREADY_EXISTS` when the name is a directory or a file in
+/// delete-pending state, so `PermissionDenied` counts as taken when the name
+/// exists. A `PermissionDenied` for a name that does not exist is a real
+/// failure and is reported.
+fn candidate_name_taken(error: &io::Error, exists: impl FnOnce() -> bool) -> bool {
+    match error.kind() {
+        io::ErrorKind::AlreadyExists => true,
+        io::ErrorKind::PermissionDenied => exists(),
+        _ => false,
     }
 }
 
@@ -591,6 +607,29 @@ mod tests {
         let error = super::create_candidate_file(&sequence, missing).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn candidate_name_taken_classifies_permission_denied_by_existence() {
+        let error = |kind| io::Error::from(kind);
+        assert!(super::candidate_name_taken(
+            &error(io::ErrorKind::AlreadyExists),
+            || panic!("AlreadyExists needs no existence probe")
+        ));
+        // Windows: CREATE_NEW on a directory or delete-pending file.
+        assert!(super::candidate_name_taken(
+            &error(io::ErrorKind::PermissionDenied),
+            || true
+        ));
+        // A denied create of a name that does not exist is a real failure.
+        assert!(!super::candidate_name_taken(
+            &error(io::ErrorKind::PermissionDenied),
+            || false
+        ));
+        assert!(!super::candidate_name_taken(
+            &error(io::ErrorKind::NotFound),
+            || true
+        ));
     }
 
     #[test]

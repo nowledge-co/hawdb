@@ -1,0 +1,26 @@
+# Backup entry names are logical and candidate names skip Windows access-denied entries (#2169)
+
+Owner: backup::tests::object_backup_names_are_logical_on_every_platform; backup::tests::backup_names_reject_backslash_separators; store::block_checkpoint_tests::block_checkpoint_scrubs_backs_up_and_restores; durability::tests::candidate_name_taken_classifies_permission_denied_by_existence; durability::tests::candidate_creation_skips_and_keeps_names_it_does_not_own
+Lane: `//:hawdb_unit_general_tests` (existing required native general lane); Weekly Platform CI "Storage Platform (windows-latest)"
+Replay: `cargo test --locked -p hawdb-storage --lib -- object_backup_names backup_names_reject block_checkpoint_scrubs candidate_name_taken candidate_creation_skips`
+
+Backup manifest entry names are logical, `/`-separated names on every
+platform. The backup writer derives an object's name from its relative path's
+components (`hawdb_storage::backup::logical_backup_name`), never from the
+host path's text, and backup verification, restore and the writer map a
+logical name to a host path component by component
+(`hawdb_storage::backup::backup_entry_path`). A `\` in an entry name is
+rejected when a manifest is loaded or a name is validated. No backup with
+`\`-separated names can exist: before this fix the Windows writer verified its
+own output and failed before publishing a manifest, so old backups need no
+normalization. The name test builds a Windows-shaped path from components so it
+runs on every OS and fails if the writer uses the host path text (on Unix a
+`\`-joined path must be refused). The block-checkpoint backup and restore test
+is an ordinary unit test and runs on the Windows lane.
+
+`create_candidate_file` treats `PermissionDenied` as "name taken" when the
+candidate path exists, because Windows `CREATE_NEW` reports
+`ERROR_ACCESS_DENIED` for a directory or a delete-pending file at that name. A
+`PermissionDenied` for a name that does not exist is still reported. The
+classification test covers both cases on every OS; the directory case of the
+creation test exercises the Windows path on the Windows lane.
