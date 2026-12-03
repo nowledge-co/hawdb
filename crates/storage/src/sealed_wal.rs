@@ -182,7 +182,7 @@ pub fn seal_wal_file(
                 source: std::io::Error::other(error),
             }
         })? {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => return Err(SealedWalError::MissingHeader),
             WalOpenOutcome::HeaderTorn { reason } => {
                 return Err(SealedWalError::HeaderTorn { reason })

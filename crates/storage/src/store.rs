@@ -672,7 +672,7 @@ pub fn render_wal_records_for_test(path: &Path) -> std::io::Result<String> {
     let invalid = |reason: String| Error::new(ErrorKind::InvalidData, reason);
     let mut cursor =
         match WalRecordCursor::open(path, None).map_err(|error| invalid(error.to_string()))? {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(invalid("WAL is missing its header".to_string()));
             }

@@ -751,7 +751,7 @@ impl DurableStore {
         }
         let wal_bytes = fs::metadata(&self.wal_path)?.len();
         let mut cursor = match WalRecordCursor::open(&self.wal_path, self.max_record_bytes)? {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(HawDBError::Storage(format!(
                     "WAL generation {} is missing its header during scrub",

@@ -832,7 +832,7 @@ impl GraphStore {
             None => WalRecordCursor::open(&wal_path, config.max_record_bytes)?,
         };
         let cursor = match opened {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(HawDBError::Storage(format!(
                     "WAL generation {wal_generation} is missing its header"

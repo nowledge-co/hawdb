@@ -410,7 +410,7 @@ fn checkpoint_units_wal_payload_actual_suffix_denies_unaccounted_overlap_and_ful
         .unwrap();
 
     let mut cursor = match WalRecordCursor::open(&wal_path, None).unwrap() {
-        WalOpenOutcome::Cursor(cursor) => cursor,
+        WalOpenOutcome::Cursor(cursor) => *cursor,
         _ => panic!("the complete source WAL must have a valid header"),
     };
     let mut last = None;
