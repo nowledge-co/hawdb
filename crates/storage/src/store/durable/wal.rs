@@ -1250,8 +1250,10 @@ mod tests {
             });
             set_wal_append_failpoint(WalAppendFailure::PartialWrite);
             let result = store.create_node(&mut catalog, "Record", BTreeMap::new());
-            assert!(matches!(result, Err(HawDBError::StorageIntegrity(message))
-                if message.contains("WAL name changed during append rollback")));
+            assert!(matches!(result, Err(HawDBError::DiskCapacity(error))
+                if error.kind == hawdb_core::error::DiskCapacityErrorKind::StorageFull
+                    && error.recovery == hawdb_core::error::DiskCapacityRecovery::ReopenRequired
+                    && error.message.contains("WAL name changed during append rollback")));
             assert!(store.ensure_usable().is_err());
             assert_eq!(std::fs::read(&original).unwrap(), before);
             assert_eq!(std::fs::read(&wal_path).unwrap(), foreign);
