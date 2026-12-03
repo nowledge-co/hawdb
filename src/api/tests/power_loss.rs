@@ -1060,6 +1060,145 @@ fn interrupted_legacy_bootstrap_keeps_committed_data_and_reserved_identity() {
     }
 }
 
+/// Power loss while the first branch-layout open retires the adopted legacy
+/// root files (#2162): before any unlink and part way through them. The
+/// selector is durable before the first unlink, so every image reopens as
+/// the branch project with all legacy data; that open removes whatever
+/// legacy files survived, and main's bootstrap root is reclaimed once main
+/// checkpoints past it.
+#[test]
+fn legacy_root_retirement_cuts_reopen_and_finish_cleanup() {
+    use hawdb_storage::config::WalReplayConfig;
+    use hawdb_storage::sealed_root::SealedRoot;
+    use hawdb_storage::store::GraphStore;
+    fn bootstrap_root(root: &Path) -> (String, Vec<String>) {
+        let main = hawdb_storage::branch_catalog::read_catalog(
+            &hawdb_storage::branch_project::catalog_path(root),
+        )
+        .unwrap()
+        .branches
+        .into_iter()
+        .find(|record| record.parent_id.is_none())
+        .unwrap();
+        let digest =
+            hawdb_integrity::Sha256Digest::from_bytes(main.base_root_digest.unwrap()).to_string();
+        let names = SealedRoot::decode(&std::fs::read(sealed_root(root, &digest)).unwrap())
+            .unwrap()
+            .checkpoint_bindings
+            .into_iter()
+            .map(|binding| binding.relative_path)
+            .collect();
+        (digest, names)
+    }
+    fn sealed_root(root: &Path, digest: &str) -> PathBuf {
+        root.join("branches/objects/objects/sealed-root")
+            .join(digest)
+    }
+    fn assert_rows(database: &mut Database, expected: i64) {
+        let rows = database
+            .query("MATCH (m:Memory) RETURN count(m) AS c")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0]["c"], Value::Int(expected));
+        let rows = database
+            .query("MATCH (m:Memory {id: 'legacy-7'}) RETURN m.id AS id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+    }
+    // Sorted bindings: the first unlink, and one in the middle.
+    for (target, boundary, partial) in [
+        (
+            "adjacency-descriptors-1.pages.hawdb",
+            ObservationBoundary::Before,
+            false,
+        ),
+        ("canonical.1.hawdb", ObservationBoundary::Before, true),
+        ("canonical.1.hawdb", ObservationBoundary::After, true),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut catalog = crate::schema::Catalog::default();
+        let mut legacy = GraphStore::open_with_durability_and_replay_config(
+            &fixture.root,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                max_open_files: 32,
+                strict_capacity_limit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in 0..8 {
+            legacy
+                .create_node(
+                    &mut catalog,
+                    "Memory",
+                    BTreeMap::from([("id".into(), Value::String(format!("legacy-{id}")))]),
+                )
+                .unwrap();
+        }
+        legacy.checkpoint(&catalog).unwrap();
+        drop(legacy);
+        fixture
+            .model
+            .observe(ObservationPoint {
+                event: IoEvent::Remove,
+                relative_path: PathBuf::from(target),
+                boundary,
+                skip_matches: 0,
+                include_descendants: false,
+                keep_last: true,
+            })
+            .unwrap();
+        let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+        fixture.model.capture().unwrap();
+        let cut = fixture
+            .model
+            .take_observation()
+            .unwrap()
+            .expect("legacy artifact unlink");
+        assert_eq!(cut.observed_path(), Some(Path::new(target)));
+        drop(database);
+        let (_, adopted) = bootstrap_root(&fixture.root);
+        assert!(adopted.iter().any(|name| name == target), "{adopted:?}");
+        for (persist_all, plan) in [
+            (false, CrashPlan::default()),
+            (true, cut.persist_all_plan()),
+        ] {
+            let root = fixture.image(&cut, &plan);
+            let (base, names) = bootstrap_root(&root);
+            assert_eq!(names, adopted);
+            let surviving = names.iter().filter(|name| root.join(name).exists()).count();
+            // Unsynchronized unlinks may be lost; persisted ones stay done.
+            if persist_all && partial {
+                assert!(0 < surviving && surviving < names.len(), "{surviving}");
+            } else if !partial {
+                assert_eq!(surviving, names.len());
+            }
+            let mut recovered = open(&root, DurabilityPolicy::SyncOnEveryWrite);
+            assert_rows(&mut recovered, 8);
+            let left = names
+                .iter()
+                .filter(|name| root.join(name).exists())
+                .collect::<Vec<_>>();
+            assert!(left.is_empty(), "{target} {boundary:?}: {left:?}");
+            for round in 0..2 {
+                recovered
+                    .query(&format!("CREATE (:Memory {{id: 'after-{round}'}})"))
+                    .unwrap();
+                recovered.checkpoint().unwrap();
+            }
+            recovered
+                .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+                .unwrap();
+            assert!(!sealed_root(&root, &base).exists());
+            drop(recovered);
+            assert_rows(&mut open(&root, DurabilityPolicy::SyncOnEveryWrite), 10);
+        }
+    }
+}
+
 #[test]
 fn source_seal_and_private_rotation_cuts_preserve_complete_recovery_prefixes() {
     for durability in [

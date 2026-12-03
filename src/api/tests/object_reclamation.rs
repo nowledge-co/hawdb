@@ -5,10 +5,10 @@
 //! branch head, creation base root and pinned reader keeps its closure
 //! (#1736).
 
-use crate::{BranchCreateRequest, BranchSelector, Database, Value};
+use crate::{BranchCreateRequest, BranchSelector, Database, DatabaseConfig, Value};
 use hawdb_storage::immutable_object::ImmutableObjectStore;
 use hawdb_storage::sealed_root::SealedRoot;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 fn sealed_root_digests(path: &Path) -> BTreeSet<String> {
@@ -201,6 +201,557 @@ fn parent_checkpoints_keep_child_from_older_root_and_pinned_reader() {
         ),
         string_ids(&["root", "child-only"])
     );
+    drop(database);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+// Legacy root-layout bootstrap (#2162): the adopted legacy generation is
+// unlinked from the project root once the selector is durable, and main's
+// bootstrap root stops being a reclamation root once main's head moved on.
+
+#[cfg(unix)]
+const LEGACY_NODES: usize = 400;
+
+/// Writes `nodes` memories through the legacy root layout and checkpoints,
+/// as an import or a pre-branch release leaves a store before its first
+/// branch-layout open.
+fn write_legacy_root_layout(path: &Path, nodes: usize) {
+    use hawdb_storage::store::GraphStore;
+    let mut catalog = crate::schema::Catalog::default();
+    let mut legacy = GraphStore::open(path, &mut catalog).unwrap();
+    let body = "b".repeat(2048);
+    for id in 0..nodes {
+        legacy
+            .create_node(
+                &mut catalog,
+                "Memory",
+                std::collections::BTreeMap::from([
+                    ("id".into(), Value::String(format!("legacy-{id}"))),
+                    ("body".into(), Value::String(format!("{body}{id}"))),
+                ]),
+            )
+            .unwrap();
+    }
+    legacy.checkpoint(&catalog).unwrap();
+}
+
+fn main_record(path: &Path) -> hawdb_storage::branch_catalog::BranchRecord {
+    hawdb_storage::branch_catalog::read_catalog(&hawdb_storage::branch_project::catalog_path(path))
+        .unwrap()
+        .branches
+        .into_iter()
+        .find(|record| record.parent_id.is_none())
+        .unwrap()
+}
+
+/// Main's catalog creation baseline, its bootstrap sealed root.
+fn main_base_digest(path: &Path) -> String {
+    hawdb_integrity::Sha256Digest::from_bytes(main_record(path).base_root_digest.unwrap())
+        .to_string()
+}
+
+fn sealed_root_path(path: &Path, digest: &str) -> std::path::PathBuf {
+    path.join("branches/objects/objects/sealed-root")
+        .join(digest)
+}
+
+fn decode_root(path: &Path, digest: &str) -> SealedRoot {
+    SealedRoot::decode(&std::fs::read(sealed_root_path(path, digest)).unwrap()).unwrap()
+}
+
+fn object_kind_directory(kind: hawdb_storage::immutable_object::ObjectKind) -> &'static str {
+    use hawdb_storage::immutable_object::ObjectKind;
+    match kind {
+        ObjectKind::Checkpoint => "checkpoint",
+        ObjectKind::SealedWal => "sealed-wal",
+        ObjectKind::SealedRoot => "sealed-root",
+        ObjectKind::CheckpointArtifact => "checkpoint-artifact",
+        ObjectKind::DurableManifest => "durable-manifest",
+        ObjectKind::CheckpointBlock => "checkpoint-block",
+        ObjectKind::CheckpointBlockTable => "checkpoint-block-table",
+        ObjectKind::CheckpointBlockManifest => "checkpoint-block-manifest",
+        ObjectKind::CheckpointBlockDescriptor => "checkpoint-block-descriptor",
+    }
+}
+
+/// Recreates the legacy root file `name` of the bootstrap root `digest` from
+/// its bound immutable object, as if its unlink had not happened.
+fn restore_legacy_file(path: &Path, digest: &str, name: &str) {
+    let binding = decode_root(path, digest)
+        .checkpoint_bindings
+        .into_iter()
+        .find(|binding| binding.relative_path == name)
+        .unwrap();
+    std::fs::copy(
+        path.join("branches/objects/objects")
+            .join(object_kind_directory(binding.reference.kind))
+            .join(binding.reference.sha256.to_string()),
+        path.join(name),
+    )
+    .unwrap();
+}
+
+/// Every object of a sealed root's closure (root included), by kind/name.
+#[cfg(unix)]
+fn closure_objects(path: &Path, digest: &str) -> BTreeSet<(String, String)> {
+    let kind = object_kind_directory;
+    let root = decode_root(path, digest);
+    let mut objects = BTreeSet::from([("sealed-root".to_string(), digest.to_string())]);
+    for reference in std::iter::once(root.durable_manifest)
+        .chain(root.checkpoint_references.iter().copied())
+        .chain(root.sealed_wals.iter().map(|wal| wal.object))
+    {
+        objects.insert((
+            kind(reference.kind).to_string(),
+            reference.sha256.to_string(),
+        ));
+    }
+    objects
+}
+
+/// Every object in the project immutable namespace (staging excluded).
+#[cfg(unix)]
+fn object_inventory(path: &Path) -> BTreeMap<(String, String), u64> {
+    let mut inventory = BTreeMap::new();
+    for kind in std::fs::read_dir(path.join("branches/objects/objects")).unwrap() {
+        let kind = kind.unwrap();
+        let kind_name = kind.file_name().into_string().unwrap();
+        if kind_name.starts_with('.') {
+            continue;
+        }
+        for object in std::fs::read_dir(kind.path()).unwrap() {
+            let object = object.unwrap();
+            inventory.insert(
+                (kind_name.clone(), object.file_name().into_string().unwrap()),
+                object.metadata().unwrap().len(),
+            );
+        }
+    }
+    inventory
+}
+
+/// Every inode in the project with its length; hard links count once.
+#[cfg(unix)]
+fn project_inodes(path: &Path) -> BTreeMap<(u64, u64), u64> {
+    use std::os::unix::fs::MetadataExt;
+    let mut inodes = BTreeMap::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else {
+                inodes.insert((metadata.dev(), metadata.ino()), metadata.len());
+            }
+        }
+    }
+    inodes
+}
+
+#[cfg(unix)]
+fn object_inode(path: &Path, object: &(String, String)) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(
+        path.join("branches/objects/objects")
+            .join(&object.0)
+            .join(&object.1),
+    )
+    .unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+/// Root-relative legacy artifact names adopted by the bootstrap root.
+fn legacy_bindings(path: &Path, digest: &str) -> Vec<String> {
+    decode_root(path, digest)
+        .checkpoint_bindings
+        .into_iter()
+        .map(|binding| binding.relative_path)
+        .collect()
+}
+
+fn present_legacy_files(path: &Path, bindings: &[String]) -> Vec<String> {
+    bindings
+        .iter()
+        .filter(|name| path.join(name).exists())
+        .cloned()
+        .collect()
+}
+
+fn memory_count(database: &mut Database) -> i64 {
+    match &database
+        .query("MATCH (m:Memory) RETURN count(m) AS c")
+        .unwrap()
+        .rows[0]["c"]
+    {
+        Value::Int(count) => *count,
+        other => panic!("unexpected count {other:?}"),
+    }
+}
+
+fn assert_legacy_row(database: &mut Database, id: usize) {
+    let rows = database
+        .query(&format!(
+            "MATCH (m:Memory {{id: 'legacy-{id}'}}) RETURN m.body AS body"
+        ))
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1, "legacy-{id}");
+    assert_eq!(
+        rows[0]["body"],
+        Value::String(format!("{}{id}", "b".repeat(2048)))
+    );
+}
+
+fn main_head_digest(database: &Database, path: &Path) -> String {
+    let main = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap();
+    head_root(path, main.id).sha256.to_string()
+}
+
+/// A store written in the legacy root layout is bootstrapped, indexed and
+/// checkpointed twice: the legacy root files are gone after the bootstrap
+/// open, the bootstrap closure is reclaimed once main's head moved on, the
+/// object store holds exactly the retained heads' closures, the project
+/// occupies about one generation, and everything reads back after reopen.
+#[test]
+#[cfg(unix)]
+fn legacy_bootstrap_generation_is_reclaimed_after_main_moves_on() {
+    let path = super::unique_test_dir("legacy_bootstrap_reclaim");
+    write_legacy_root_layout(&path, LEGACY_NODES);
+    let mut database = Database::open(&path).unwrap();
+    let base = main_base_digest(&path);
+    let bindings = legacy_bindings(&path, &base);
+    assert!(bindings.iter().any(|name| name.starts_with("canonical.")));
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    // Main still selects its bootstrap root, which therefore stays live.
+    assert_eq!(main_head_digest(&database, &path), base);
+    let bootstrap_closure = closure_objects(&path, &base);
+    let inventory = object_inventory(&path);
+    let bootstrap_inodes = bootstrap_closure
+        .iter()
+        .map(|object| (object_inode(&path, object), inventory[object]))
+        .collect::<BTreeMap<_, _>>();
+    let bootstrap_bytes: u64 = bootstrap_inodes.values().sum();
+    assert!(
+        bootstrap_bytes > (LEGACY_NODES * 2048) as u64,
+        "{bootstrap_bytes}"
+    );
+
+    database.query("CREATE INDEX ON :Memory(id)").unwrap();
+    database
+        .query("CREATE (:Memory {id: 'after-bootstrap'})")
+        .unwrap();
+    database.checkpoint().unwrap();
+    let previous = main_head_digest(&database, &path);
+    assert_ne!(previous, base);
+    database.query("CREATE (:Memory {id: 'second'})").unwrap();
+    database.checkpoint().unwrap();
+    let report = database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert!(
+        !report.retry_required && report.pending_objects == 0,
+        "{report:?}"
+    );
+    let head = main_head_digest(&database, &path);
+    assert!(!sealed_root_path(&path, &base).exists());
+    // The catalog binding is unchanged; only its liveness ended.
+    assert_eq!(main_base_digest(&path), base);
+
+    // The object store holds exactly the retained heads' closures.
+    let mut live = closure_objects(&path, &head);
+    if sealed_root_path(&path, &previous).exists() {
+        live.extend(closure_objects(&path, &previous));
+    }
+    let inventory = object_inventory(&path);
+    assert_eq!(inventory.keys().cloned().collect::<BTreeSet<_>>(), live);
+    let live_inodes = live
+        .iter()
+        .map(|object| object_inode(&path, object))
+        .collect::<BTreeSet<_>>();
+    let head_bytes: u64 = closure_objects(&path, &head)
+        .iter()
+        .map(|object| inventory[object])
+        .sum();
+    // No link anywhere in the project (legacy root files, branch data
+    // directory, object store) keeps a bootstrap inode that no retained head
+    // carried.
+    let inodes = project_inodes(&path);
+    let stale = bootstrap_inodes
+        .keys()
+        .filter(|inode| inodes.contains_key(*inode) && !live_inodes.contains(*inode))
+        .collect::<Vec<_>>();
+    assert!(stale.is_empty(), "{stale:?}");
+    // What remains is the current generation plus the predecessor that
+    // `CurrentAndPrevious` keeps in the branch data directory; the bootstrap
+    // generation no longer adds a third copy.
+    let project_bytes: u64 = inodes.values().sum();
+    assert!(
+        project_bytes < 2 * head_bytes + 128 * 1024,
+        "project {project_bytes} head {head_bytes} bootstrap {bootstrap_bytes}"
+    );
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    drop(database);
+
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(memory_count(&mut database), LEGACY_NODES as i64 + 2);
+    assert_legacy_row(&mut database, 0);
+    assert_legacy_row(&mut database, LEGACY_NODES - 1);
+    // Branch creation from main and a further sweep do not dereference the
+    // reclaimed bootstrap root.
+    let current = database.current_branch().unwrap().unwrap();
+    database
+        .create_branch(BranchCreateRequest {
+            name: Some("after_reclaim".into()),
+            parent: BranchSelector::Name("main".into()),
+            expected_source_commit_epoch: current.commit_epoch,
+            owner: None,
+            idempotency_key: "after-reclaim".into(),
+        })
+        .unwrap();
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    database.query_sql("USE BRANCH after_reclaim").unwrap();
+    assert_eq!(memory_count(&mut database), LEGACY_NODES as i64 + 2);
+    drop(database);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// A crash after the selector was published, with none or only some of the
+/// legacy root files unlinked, reopens with all data; that open removes the
+/// rest, and the next checkpoints and reclamation free the bootstrap root.
+#[test]
+fn interrupted_legacy_retirement_is_completed_by_the_next_open() {
+    let path = super::unique_test_dir("legacy_bootstrap_interrupted");
+    write_legacy_root_layout(&path, 32);
+    let database = Database::open(&path).unwrap();
+    drop(database);
+    let base = main_base_digest(&path);
+    let bindings = legacy_bindings(&path, &base);
+    assert!(bindings.len() > 2);
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    // Restore every adopted file (crash before the first unlink), then only
+    // half of them (crash part way through), and reopen each time.
+    for restored in [bindings.len(), bindings.len() / 2] {
+        for name in &bindings[..restored] {
+            restore_legacy_file(&path, &base, name);
+        }
+        assert_eq!(present_legacy_files(&path, &bindings).len(), restored);
+        let mut database = Database::open(&path).unwrap();
+        assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+        assert_eq!(memory_count(&mut database), 32);
+        assert_legacy_row(&mut database, 31);
+    }
+    // Files that reappear while the database is open keep the bootstrap root
+    // until a later open retires them.
+    let mut database = Database::open(&path).unwrap();
+    restore_legacy_file(&path, &base, &bindings[0]);
+    database.query("CREATE (:Memory {id: 'a'})").unwrap();
+    database.checkpoint().unwrap();
+    database.query("CREATE (:Memory {id: 'b'})").unwrap();
+    database.checkpoint().unwrap();
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert!(sealed_root_path(&path, &base).exists());
+    drop(database);
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert!(!sealed_root_path(&path, &base).exists());
+    assert_eq!(memory_count(&mut database), 34);
+    drop(database);
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(memory_count(&mut database), 34);
+    assert_legacy_row(&mut database, 0);
+    drop(database);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// Retiring the adopted legacy files is a writable-open action only: a
+/// read-only open of a project whose legacy files are still present (a crash
+/// before the unlinks) leaves every file byte, length, and mtime unchanged,
+/// and the next writable open removes them (#2162).
+#[test]
+fn read_only_open_never_retires_legacy_files() {
+    fn snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        let mut files = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let file_type = entry.file_type().unwrap();
+                if file_type.is_dir() {
+                    pending.push(entry.path());
+                } else if file_type.is_file() {
+                    let metadata = entry.metadata().unwrap();
+                    files.insert(
+                        entry.path().strip_prefix(root).unwrap().to_path_buf(),
+                        (
+                            std::fs::read(entry.path()).unwrap(),
+                            metadata.modified().unwrap(),
+                        ),
+                    );
+                }
+            }
+        }
+        files
+    }
+
+    let path = super::unique_test_dir("legacy_bootstrap_read_only");
+    write_legacy_root_layout(&path, 16);
+    drop(Database::open(&path).unwrap());
+    let base = main_base_digest(&path);
+    let bindings = legacy_bindings(&path, &base);
+    assert!(bindings.len() > 2);
+    for name in &bindings {
+        restore_legacy_file(&path, &base, name);
+    }
+    assert_eq!(present_legacy_files(&path, &bindings).len(), bindings.len());
+    let before = snapshot(&path);
+    {
+        let mut database = Database::open_with_config(
+            &path,
+            DatabaseConfig {
+                read_only: true,
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(memory_count(&mut database), 16);
+    }
+    assert_eq!(
+        present_legacy_files(&path, &bindings).len(),
+        bindings.len(),
+        "a read-only open must not retire legacy files"
+    );
+    assert!(
+        before == snapshot(&path),
+        "a read-only open must not change any file"
+    );
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    assert_eq!(memory_count(&mut database), 16);
+    drop(database);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// A fresh project bootstraps from an empty legacy root: it opens, keeps its
+/// bootstrap root while main selects it, releases it after main's first
+/// checkpoint, and reopens and forks normally afterwards.
+#[test]
+fn fresh_empty_bootstrap_root_is_released_after_first_checkpoint() {
+    let path = super::unique_test_dir("fresh_bootstrap_release");
+    let mut database = Database::open(&path).unwrap();
+    let base = main_base_digest(&path);
+    assert_eq!(main_head_digest(&database, &path), base);
+    let bindings = legacy_bindings(&path, &base);
+    assert_eq!(present_legacy_files(&path, &bindings), Vec::<String>::new());
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert!(sealed_root_path(&path, &base).exists());
+    database.query("CREATE (:Memory {id: 'fresh'})").unwrap();
+    database.checkpoint().unwrap();
+    database.query("CREATE (:Memory {id: 'fresh-2'})").unwrap();
+    database.checkpoint().unwrap();
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert!(!sealed_root_path(&path, &base).exists());
+    drop(database);
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(memory_count(&mut database), 2);
+    let current = database.current_branch().unwrap().unwrap();
+    database
+        .create_branch(BranchCreateRequest {
+            name: Some("child".into()),
+            parent: BranchSelector::Name("main".into()),
+            expected_source_commit_epoch: current.commit_epoch,
+            owner: None,
+            idempotency_key: "fresh-child".into(),
+        })
+        .unwrap();
+    database.query_sql("USE BRANCH child").unwrap();
+    assert_eq!(memory_count(&mut database), 2);
+    drop(database);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// A child forked while main still selected its bootstrap root records that
+/// root as its own creation baseline and keeps it live across main's
+/// checkpoints and sweeps until the child is deleted.
+#[test]
+fn child_forked_at_bootstrap_root_keeps_it_until_deleted() {
+    let path = super::unique_test_dir("legacy_bootstrap_child");
+    write_legacy_root_layout(&path, 16);
+    let mut database = Database::open(&path).unwrap();
+    let base = main_base_digest(&path);
+    let current = database.current_branch().unwrap().unwrap();
+    let child = database
+        .create_branch(BranchCreateRequest {
+            name: Some("bootstrap_child".into()),
+            parent: BranchSelector::Name("main".into()),
+            expected_source_commit_epoch: current.commit_epoch,
+            owner: None,
+            idempotency_key: "bootstrap-child".into(),
+        })
+        .unwrap();
+    let child_record = hawdb_storage::branch_catalog::read_catalog(
+        &hawdb_storage::branch_project::catalog_path(&path),
+    )
+    .unwrap()
+    .branches
+    .into_iter()
+    .find(|record| record.id.as_uuid() == child.id)
+    .unwrap();
+    assert_eq!(
+        hawdb_integrity::Sha256Digest::from_bytes(child_record.base_root_digest.unwrap())
+            .to_string(),
+        base
+    );
+    database.query_sql("USE BRANCH main").unwrap();
+    for round in 0..3 {
+        database
+            .query(&format!("CREATE (:Memory {{id: 'main-{round}'}})"))
+            .unwrap();
+        database.checkpoint().unwrap();
+    }
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert_ne!(main_head_digest(&database, &path), base);
+    assert!(
+        sealed_root_path(&path, &base).exists(),
+        "the child keeps it"
+    );
+    let base_reference = decode_root(&path, &base).object_reference().unwrap();
+    assert_closure_present(&path, base_reference, "child base");
+    drop(database);
+
+    let mut database = Database::open(&path).unwrap();
+    database.query_sql("USE BRANCH bootstrap_child").unwrap();
+    assert_eq!(memory_count(&mut database), 16);
+    assert_legacy_row(&mut database, 15);
+    database.query_sql("USE BRANCH main").unwrap();
+    database
+        .delete_branch(BranchSelector::Id(child.id))
+        .unwrap();
+    database
+        .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+        .unwrap();
+    assert!(!sealed_root_path(&path, &base).exists());
+    assert_eq!(memory_count(&mut database), 19);
+    drop(database);
+    let mut database = Database::open(&path).unwrap();
+    assert_eq!(memory_count(&mut database), 19);
     drop(database);
     let _ = std::fs::remove_dir_all(path);
 }

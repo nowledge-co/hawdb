@@ -85,7 +85,7 @@ fn concurrent_admitted_commit_completes_after_concurrency_only_retirement() {
         next += 1;
         assert!(next < 320);
     }
-    let base = fixture.0.join("checkpoint.1.hawdb");
+    let base = selected_branch_checkpoint(&fixture.0);
     let bytes = std::fs::read(&base).unwrap();
     let (waiting, blocked) = mpsc::channel();
     control.lock().unwrap().frontend_wait_probe = Some(waiting);

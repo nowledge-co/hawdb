@@ -158,7 +158,7 @@ records, name mappings, and create-request outcomes. A branch record contains:
 | --- | --- |
 | `branch_id`, `name` | Immutable identity and current validated unique name. |
 | `parent_id`, `source_revision` | The resolved source UUID and commit epoch; absent only for bootstrap `main`. |
-| `base_root_digest` | Immutable sealed-root digest captured at create; absent for bootstrap `main`, whose current sealed root is selected by its head. |
+| `base_root_digest` | Immutable sealed-root digest captured at create. For bootstrap `main` it is bound once to the bootstrap sealed root and compared with `main`'s head at physical generation 1; `main`'s current sealed root is selected by its head, and once that head selects another root the bootstrap root is not a reclamation root of `main` (children forked from it retain it through their own records). |
 | `metadata_revision`, `state` | Lifecycle compare-and-swap token and state described below. |
 | `owner` | Optional bounded host metadata; not an authorization mechanism. No expiry field is required by P0. |
 | `create_request_key`, `request_fingerprint` | Stable operation identity and canonical request fingerprint. |
@@ -774,7 +774,10 @@ development-only database, hold its directory lease, durably create a catalog
 and `main` head referencing the existing complete manifest/artifacts, then
 replace the top-level selector last. Before that replacement the legacy root
 is authoritative; after it the catalog's `main` is authoritative. Preserve the
-old artifacts until the new closure is durable. This is metadata adoption,
+old artifacts until the new closure and the selector are durable; afterwards
+they are not a fallback, and the adopted legacy generation files named by the
+bootstrap root's checkpoint bindings are unlinked from the project root
+(idempotently, on every writable open until none remains). This is metadata adoption,
 not a requirement for a compatibility decoder or a data-copy migration. An
 unsealed adopted main may open through the existing library entrypoint, but
 cannot be a branch source until immutable object publication is implemented.

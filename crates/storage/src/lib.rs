@@ -109,6 +109,8 @@ pub mod immutable_object;
 pub mod index_page;
 #[doc(hidden)]
 pub mod io;
+#[doc(hidden)]
+pub mod legacy_bootstrap;
 pub mod mutation;
 mod native_file_identity;
 #[doc(hidden)]
