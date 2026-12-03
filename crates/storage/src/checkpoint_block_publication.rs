@@ -28,9 +28,10 @@
 //!
 //! Encoded block bytes are dropped as soon as their publication returns; only
 //! table entries (block identity, range, part, count and spill namespace) are
-//! retained. The durable checkpoint manifest does not select the generation
-//! yet. Publication is not wired into checkpoint writing; durable selection,
-//! root closure and reader integration remain in #2020.
+//! retained. These primitives publish objects without selecting a generation.
+//! Opt-in canonical checkpoint preparation binds the completed generation in
+//! the durable manifest; retained-root expansion and the block reader follow
+//! that binding. Spill-dependent checkpoints retain the monolithic layout.
 
 use crate::checkpoint_block::{self, CheckpointBlockKind};
 use crate::checkpoint_block_descriptor::{self, CheckpointBlockDescriptorError};
@@ -49,6 +50,56 @@ use crate::immutable_object::{
     ImmutableObjectError, ImmutableObjectStore, ObjectKind, ObjectReference, PublishOutcome,
 };
 use std::fmt::{self, Display, Formatter};
+
+mod verification;
+pub(crate) use verification::{GenerationVerification, VerifiedGeneration};
+
+mod preparation;
+pub(crate) use preparation::{GenerationPreparation, InlineTableReceipt};
+
+/// Test faults at each block-generation publication boundary. Each fires once.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointBlockPublicationFailpoint {
+    AfterBlock,
+    AfterTable,
+    AfterDescriptorPage,
+    AfterManifest,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CHECKPOINT_BLOCK_PUBLICATION_FAILPOINT:
+        std::cell::Cell<Option<CheckpointBlockPublicationFailpoint>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_checkpoint_block_publication_failpoint(
+    failpoint: Option<CheckpointBlockPublicationFailpoint>,
+) {
+    CHECKPOINT_BLOCK_PUBLICATION_FAILPOINT.with(|slot| slot.set(failpoint));
+}
+
+fn block_publication_failpoint(
+    point: CheckpointBlockPublicationFailpoint,
+) -> Result<(), CheckpointBlockPublicationError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if CHECKPOINT_BLOCK_PUBLICATION_FAILPOINT.with(|slot| {
+        let fire = slot.get() == Some(point);
+        if fire {
+            slot.set(None);
+        }
+        fire
+    }) {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "injected checkpoint block publication failure",
+        ));
+    }
+    let _ = point;
+    Ok(())
+}
 
 /// Shared, bounded entry list for one generation table. Node and relationship
 /// plans append to the same list so the combined limit is enforced before any
@@ -118,6 +169,23 @@ impl CheckpointBlockEntries {
         self.limit.saturating_sub(self.entries.len())
     }
 
+    pub(crate) fn reserve_next_with_work(
+        &mut self,
+        memory: &mut Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<(), crate::background::CheckpointWorkError> {
+        if self.entries.len() < self.limit {
+            let required = self.entries.len().saturating_add(1);
+            crate::background::reserve_checkpoint_vector(
+                &mut self.entries,
+                required,
+                memory,
+                work,
+            )?;
+        }
+        Ok(())
+    }
+
     fn ensure_capacity(&self) -> Result<(), CheckpointBlockPublicationError> {
         if self.entries.len() >= self.limit {
             return Err(CheckpointBlockPublicationError::EntryLimitExceeded { max: self.limit });
@@ -161,7 +229,7 @@ impl PublishedCheckpointBlocks {
 
 /// A published block generation: table, per-kind descriptors and generation
 /// manifest. The durable checkpoint manifest does not select it yet.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PublishedCheckpointBlockGeneration {
     generation: u64,
     table: ObjectReference,
@@ -184,6 +252,55 @@ impl PublishedCheckpointBlockGeneration {
 
     pub fn manifest(&self) -> ObjectReference {
         self.manifest
+    }
+}
+
+/// Metadata-only generation closure. Data blocks are listed but not read;
+/// reclamation and backup use this to retain reachability without scanning
+/// block payloads.
+#[derive(Debug)]
+pub struct CheckpointBlockGenerationReferences {
+    generation: u64,
+    table: ObjectReference,
+    descriptors: Vec<CheckpointBlockDescriptorReference>,
+    manifest: ObjectReference,
+    blocks: Vec<ObjectReference>,
+    descriptor_pages: Vec<ObjectReference>,
+    block_count: u64,
+    table_data: CheckpointBlockTable,
+}
+
+impl CheckpointBlockGenerationReferences {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn table(&self) -> ObjectReference {
+        self.table
+    }
+
+    pub fn descriptors(&self) -> &[CheckpointBlockDescriptorReference] {
+        &self.descriptors
+    }
+
+    pub fn manifest(&self) -> ObjectReference {
+        self.manifest
+    }
+
+    pub fn blocks(&self) -> &[ObjectReference] {
+        &self.blocks
+    }
+
+    pub fn descriptor_pages(&self) -> &[ObjectReference] {
+        &self.descriptor_pages
+    }
+
+    pub fn block_count(&self) -> u64 {
+        self.block_count
+    }
+
+    pub fn table_data(&self) -> &CheckpointBlockTable {
+        &self.table_data
     }
 }
 
@@ -249,6 +366,7 @@ impl PublishedCheckpointBlockTable {
 
 #[derive(Debug)]
 pub enum CheckpointBlockPublicationError {
+    Work(crate::background::CheckpointWorkError),
     Plan(CheckpointBlockPlanError),
     Table(CheckpointBlockTableError),
     Block(checkpoint_block::CheckpointBlockError),
@@ -259,11 +377,28 @@ pub enum CheckpointBlockPublicationError {
     SpillClosureUnavailable,
     Corrupt(&'static str),
     EntryLimitExceeded { max: usize },
+    MetadataBudgetExceeded,
+}
+
+impl CheckpointBlockPublicationError {
+    pub(crate) fn into_checkpoint_read_error(self) -> hawdb_core::HawDBError {
+        let error = match self {
+            Self::Work(error) => return hawdb_core::HawDBError::from_storage_error(error),
+            error => error,
+        };
+        match hawdb_core::HawDBError::from_storage_error(error) {
+            hawdb_core::HawDBError::Storage(message) => {
+                hawdb_core::HawDBError::StorageIntegrity(message)
+            }
+            error => error,
+        }
+    }
 }
 
 impl Display for CheckpointBlockPublicationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Work(error) => Display::fmt(error, formatter),
             Self::Plan(error) => Display::fmt(error, formatter),
             Self::Table(error) => Display::fmt(error, formatter),
             Self::Block(error) => Display::fmt(error, formatter),
@@ -279,11 +414,34 @@ impl Display for CheckpointBlockPublicationError {
                 formatter,
                 "checkpoint block table would exceed its {max}-entry limit"
             ),
+            Self::MetadataBudgetExceeded => {
+                formatter.write_str("checkpoint block generation metadata budget exceeded")
+            }
         }
     }
 }
 
-impl std::error::Error for CheckpointBlockPublicationError {}
+impl std::error::Error for CheckpointBlockPublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Work(error) => Some(error),
+            Self::Plan(error) => Some(error),
+            Self::Table(error) => Some(error),
+            Self::Block(error) => Some(error),
+            Self::Payload(error) => Some(error),
+            Self::Descriptor(error) => Some(error),
+            Self::Manifest(error) => Some(error),
+            Self::Object(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::background::CheckpointWorkError> for CheckpointBlockPublicationError {
+    fn from(error: crate::background::CheckpointWorkError) -> Self {
+        Self::Work(error)
+    }
+}
 
 impl From<CheckpointBlockPlanError> for CheckpointBlockPublicationError {
     fn from(error: CheckpointBlockPlanError) -> Self {
@@ -311,7 +469,10 @@ impl From<CheckpointBlockPayloadError> for CheckpointBlockPublicationError {
 
 impl From<CheckpointBlockDescriptorError> for CheckpointBlockPublicationError {
     fn from(error: CheckpointBlockDescriptorError) -> Self {
-        Self::Descriptor(error)
+        match error {
+            CheckpointBlockDescriptorError::MetadataBudgetExceeded => Self::MetadataBudgetExceeded,
+            other => Self::Descriptor(other),
+        }
     }
 }
 
@@ -348,6 +509,36 @@ where
         entries.truncate(start);
     }
     result
+}
+
+/// Publishes one already-encoded block and retains its compact table entry.
+/// The encoded block header must exactly match `entry`; a mismatch is refused
+/// before publication so a caller cannot publish an unreachable object.
+pub fn publish_checkpoint_block_encoded(
+    store: &mut ImmutableObjectStore,
+    encoded: &[u8],
+    entry: CheckpointBlockEntry,
+    entries: &mut CheckpointBlockEntries,
+) -> Result<PublishOutcome, CheckpointBlockPublicationError> {
+    entries.ensure_capacity()?;
+    let block = checkpoint_block::decode(encoded)?;
+    let header = block.header();
+    if header.kind != entry.kind
+        || header.bucket_start != entry.bucket_start
+        || header.bucket_end != entry.bucket_end
+        || header.part != entry.part
+        || header.record_count != entry.record_count
+        || header.spill_namespace != entry.spill_namespace
+        || block.object_reference() != entry.block
+    {
+        return Err(CheckpointBlockPublicationError::Corrupt(
+            "encoded checkpoint block header does not match its table entry",
+        ));
+    }
+    let outcome = store.publish(entry.block, encoded)?;
+    block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterBlock)?;
+    entries.push(entry);
+    Ok(outcome)
 }
 
 fn publish_checkpoint_block_plan_inner<'a, I>(
@@ -408,6 +599,7 @@ pub fn publish_checkpoint_block_generation(
         return Err(CheckpointBlockPublicationError::SpillClosureUnavailable);
     }
     let published_table = publish_checkpoint_block_table(store, entries)?;
+    block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterTable)?;
     let table_reference = published_table.reference();
     let table = published_table.table();
     let kinds: std::collections::BTreeSet<_> =
@@ -416,6 +608,7 @@ pub fn publish_checkpoint_block_generation(
     for kind in kinds {
         let built = checkpoint_block_descriptor::build(kind, table)?;
         let published = checkpoint_block_descriptor::publish(store, built)?;
+        block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterDescriptorPage)?;
         descriptors.push(CheckpointBlockDescriptorReference::new(
             kind,
             published.root(),
@@ -435,6 +628,7 @@ pub fn publish_checkpoint_block_generation(
         &encoded,
     );
     store.publish(manifest_reference, &encoded)?;
+    block_publication_failpoint(CheckpointBlockPublicationFailpoint::AfterManifest)?;
     Ok(PublishedCheckpointBlockGeneration {
         generation,
         table: table_reference,
@@ -443,15 +637,35 @@ pub fn publish_checkpoint_block_generation(
     })
 }
 
-/// Reads and verifies a complete generation closure: manifest, table, every
-/// referenced data block, descriptor roots and every directory/leaf page.
-/// The returned block and page lists are the reclamation and backup closure
-/// for the selected generation. Generations that name a spill namespace are
-/// refused until the artifact and its complete closure can be verified.
-pub fn verify_checkpoint_block_generation(
+fn charge_metadata(budget: &mut u64, bytes: u64) -> Result<(), CheckpointBlockPublicationError> {
+    if *budget < bytes {
+        return Err(CheckpointBlockPublicationError::MetadataBudgetExceeded);
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
+/// Enumerates a generation closure without reading data blocks. Manifest,
+/// table identity, descriptor roots and every descriptor page are verified;
+/// the returned block references are the reachability set for reclamation and
+/// backup.
+pub fn checkpoint_block_generation_references(
     store: &ImmutableObjectStore,
     manifest_reference: ObjectReference,
-) -> Result<VerifiedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+) -> Result<CheckpointBlockGenerationReferences, CheckpointBlockPublicationError> {
+    let mut budget = u64::MAX;
+    checkpoint_block_generation_references_with_budget(store, manifest_reference, &mut budget)
+}
+
+/// [`checkpoint_block_generation_references`] charging every manifest, table
+/// and descriptor-page byte against `budget` before reading it. Exhaustion
+/// returns [`CheckpointBlockPublicationError::MetadataBudgetExceeded`] without
+/// reading the remaining closure.
+pub fn checkpoint_block_generation_references_with_budget(
+    store: &ImmutableObjectStore,
+    manifest_reference: ObjectReference,
+    budget: &mut u64,
+) -> Result<CheckpointBlockGenerationReferences, CheckpointBlockPublicationError> {
     let minimum_manifest_bytes = (BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64;
     if manifest_reference.kind != ObjectKind::CheckpointBlockManifest
         || manifest_reference.format_version != BLOCK_MANIFEST_FORMAT_VERSION
@@ -463,7 +677,9 @@ pub fn verify_checkpoint_block_generation(
             "checkpoint block generation manifest reference is outside the manifest bounds",
         ));
     }
+    charge_metadata(budget, manifest_reference.byte_length)?;
     let manifest = checkpoint_block_manifest::decode(&store.read(manifest_reference)?)?;
+    charge_metadata(budget, manifest.table().byte_length)?;
     let table_bytes = store.read(manifest.table())?;
     let table = checkpoint_block_table::decode(&table_bytes)?;
     manifest.verify(store, &table)?;
@@ -472,17 +688,17 @@ pub fn verify_checkpoint_block_generation(
     }
     let mut blocks = std::collections::BTreeSet::new();
     for entry in table.entries() {
-        authenticate_entry(store, entry)?;
         blocks.insert(entry.block);
     }
     let mut descriptor_pages = Vec::new();
     let mut block_count = 0u64;
     for descriptor in manifest.descriptors() {
-        let closure = checkpoint_block_descriptor::verify_closure(
+        let closure = checkpoint_block_descriptor::verify_closure_with_budget(
             store,
             descriptor.reference(),
             manifest.table(),
             descriptor.kind(),
+            budget,
         )?;
         descriptor_pages.extend_from_slice(closure.pages());
         block_count = block_count.checked_add(closure.block_count()).ok_or(
@@ -496,14 +712,39 @@ pub fn verify_checkpoint_block_generation(
             "checkpoint block generation descriptors do not cover the complete table",
         ));
     }
-    Ok(VerifiedCheckpointBlockGeneration {
+    Ok(CheckpointBlockGenerationReferences {
         generation: manifest.generation(),
         table: manifest.table(),
         descriptors: manifest.descriptors().to_vec(),
         manifest: manifest_reference,
-        descriptor_pages,
         blocks: blocks.into_iter().collect(),
+        descriptor_pages,
         block_count,
+        table_data: table,
+    })
+}
+
+/// Reads and verifies a complete generation closure: manifest, table, every
+/// referenced data block, descriptor roots and every directory/leaf page.
+/// The returned block and page lists are the reclamation and backup closure
+/// for the selected generation. Generations that name a spill namespace are
+/// refused until the artifact and its complete closure can be verified.
+pub fn verify_checkpoint_block_generation(
+    store: &ImmutableObjectStore,
+    manifest_reference: ObjectReference,
+) -> Result<VerifiedCheckpointBlockGeneration, CheckpointBlockPublicationError> {
+    let references = checkpoint_block_generation_references(store, manifest_reference)?;
+    for entry in references.table_data.entries() {
+        authenticate_entry(store, entry)?;
+    }
+    Ok(VerifiedCheckpointBlockGeneration {
+        generation: references.generation,
+        table: references.table,
+        descriptors: references.descriptors,
+        manifest: references.manifest,
+        descriptor_pages: references.descriptor_pages,
+        blocks: references.blocks,
+        block_count: references.block_count,
     })
 }
 
@@ -530,7 +771,14 @@ fn authenticate_entry(
     entry: &CheckpointBlockEntry,
 ) -> Result<(), CheckpointBlockPublicationError> {
     let bytes = store.read(entry.block)?;
-    let block = checkpoint_block::decode(&bytes)?;
+    authenticate_entry_bytes(entry, &bytes)
+}
+
+fn authenticate_entry_bytes(
+    entry: &CheckpointBlockEntry,
+    bytes: &[u8],
+) -> Result<(), CheckpointBlockPublicationError> {
+    let block = checkpoint_block::decode(bytes)?;
     let header = block.header();
     if header.kind != entry.kind
         || header.bucket_start != entry.bucket_start

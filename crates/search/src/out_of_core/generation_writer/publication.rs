@@ -553,14 +553,39 @@ pub(super) fn install_generation(
         content_encoding: super::super::content_blocks::written_content_encoding(),
     };
     let objects = new_segment.objects;
-    let publish_content = input.mutations.is_none() || input.document_count != 0;
-    if !publish_content {
+    // A compaction whose selected range holds no visible document publishes
+    // nothing in its place (#2116): the range is removed, and the rewritten
+    // mutation closure already dropped every entry targeting it. It keeps
+    // the empty output only when it would be the last segment, or when the
+    // range holds the highest segment ID: the next segment ID is one past the
+    // highest active one, and removing it would let a later segment reuse an
+    // ID that was already published.
+    let drops_empty_compaction = compact_range.is_some_and(|(start, end)| {
+        let range_max = segments[start..end]
+            .iter()
+            .map(|segment| segment.segment_id)
+            .max();
+        let remaining_max = segments[..start]
+            .iter()
+            .chain(&segments[end..])
+            .map(|segment| segment.segment_id)
+            .max();
+        input.document_count == 0
+            && remaining_max.is_some_and(|remaining| Some(remaining) > range_max)
+    });
+    let publish_content =
+        (input.mutations.is_none() || input.document_count != 0) && !drops_empty_compaction;
+    match compact_range {
+        Some((start, end)) if publish_content => {
+            segments.splice(start..end, std::iter::once(new_segment));
+        }
+        Some((start, end)) => {
+            segments.drain(start..end);
+        }
         // Delete-only/no-op mutation publication reuses all immutable content.
         // Empty staging artifacts are discarded with the stage directory.
-    } else if let Some((start, end)) = compact_range {
-        segments.splice(start..end, std::iter::once(new_segment));
-    } else {
-        segments.push(new_segment);
+        None if !publish_content => {}
+        None => segments.push(new_segment),
     }
     let _mutation_reference_memory = match (&mutation_name, &mutation_bytes, mutation_entries) {
         (Some(name), Some(encoded), Some(entries)) => {
@@ -652,6 +677,8 @@ pub(super) fn install_generation(
         Some(task),
         "search out-of-core manifest",
     )?;
+    // Readers admit the same limit: never publish a head they would refuse.
+    super::super::manifest_limit::admit_publication(input.root, manifest.len() as u64)?;
     drop(_validation);
     let content_generation_bytes = [
         descriptor_len,

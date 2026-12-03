@@ -105,7 +105,8 @@ impl PhysicalPlan {
             | PhysicalPlan::CreateRelationshipPropertyExistsConstraint { .. } => {
                 PhysicalPlanDomainRef::Schema(SchemaPhysicalPlanRef::new(self))
             }
-            PhysicalPlan::CreateNode { .. }
+            PhysicalPlan::CreateNodes { .. }
+            | PhysicalPlan::CreateNode { .. }
             | PhysicalPlan::UnwindMutation { .. }
             | PhysicalPlan::LoadCsvMutation { .. }
             | PhysicalPlan::MergeNode { .. }

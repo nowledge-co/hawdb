@@ -104,12 +104,17 @@ pub(crate) use transactions::{
     execute_recorded_database_transaction_sql_request,
 };
 mod graph_adapter;
+mod graph_fold;
 mod logical_dump_access;
 mod read;
+pub use graph_fold::{
+    GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
 
 mod artifact_jobs;
 mod automatic_checkpoint;
 pub use automatic_checkpoint::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
 pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;

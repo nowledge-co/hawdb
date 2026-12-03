@@ -231,9 +231,11 @@ fn an_object_leased_while_another_retires_stays_pending_and_the_sweep_succeeds()
                         max_objects: 16,
                         max_bytes: 1 << 20,
                         max_verified_reachable_bytes: 0,
+                        max_closure_metadata_bytes: 0,
                         skip_unverifiable: true,
                     },
                     &mut || Ok(()),
+                    None,
                 )
         });
         let first = pause.wait_paused(LIMIT).unwrap();

@@ -29,18 +29,18 @@ pub use checkpoint::{
     attributed_live_bytes, CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeScope,
     CheckpointChargeSource, CheckpointChargeTotals, CheckpointMemoryCharge,
     CheckpointOperationError, CheckpointOversizedRecord, CheckpointOversizedRecordLog,
-    CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats, CheckpointWorkContext,
-    CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+    CheckpointServedCharges, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
+    CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
 };
 pub(crate) use checkpoint::{
     checkpoint_decode_allocation, CheckpointBytes, CheckpointDecodeContext, CheckpointVectorPush,
     CheckpointWorkUnit,
 };
 pub(crate) use checkpoint::{decode_vector, validate_vector};
+pub(crate) use checkpoint::{reserve_checkpoint_vector, CheckpointSharedValues, CheckpointValues};
 pub(crate) use checkpoint::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
-pub(crate) use checkpoint::{CheckpointSharedValues, CheckpointValues};
 #[doc(hidden)]
 pub use explicit::{
     admit_explicit_maintenance, checkpoint_memory_refusal, classify_explicit_checkpoint,

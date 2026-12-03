@@ -143,6 +143,7 @@ pub(super) fn execute_bindings_with_limit(
         | PhysicalPlan::CreateRelationshipUniqueConstraint { .. }
         | PhysicalPlan::CreateRelationshipPropertyExistsConstraint { .. }
         | PhysicalPlan::CreateNode { .. }
+        | PhysicalPlan::CreateNodes { .. }
         | PhysicalPlan::UnwindMutation { .. }
         | PhysicalPlan::LoadCsvMutation { .. }
         | PhysicalPlan::MergeNode { .. }

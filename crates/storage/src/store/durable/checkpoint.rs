@@ -375,6 +375,7 @@ impl DurableStore {
             checkpoint,
             relational_checkpoint: _,
             canonical_manifest,
+            checkpoint_block_manifest,
             canonical_adjacency,
             property_spill_manifest,
             property_projection_manifest,
@@ -393,6 +394,12 @@ impl DurableStore {
             canonical_manifest_encoded_len: Some(canonical_manifest.encoded_len),
             canonical_manifest_encoded_checksum: Some(canonical_manifest.encoded_checksum),
             canonical_manifest_encoded_sha256: Some(canonical_manifest.encoded_sha256),
+            checkpoint_block_manifest_format_version: checkpoint_block_manifest
+                .map(|reference| reference.format_version),
+            checkpoint_block_manifest_encoded_len: checkpoint_block_manifest
+                .map(|reference| reference.byte_length),
+            checkpoint_block_manifest_encoded_sha256: checkpoint_block_manifest
+                .map(|reference| reference.sha256),
             canonical_adjacency_generation_artifacts: Some(canonical_adjacency.generation),
             property_spill_manifest_encoded_len: Some(property_spill_manifest.encoded_len),
             property_spill_manifest_encoded_checksum: Some(
@@ -498,6 +505,7 @@ impl DurableStore {
         self.canonical_manifest_encoded_len = manifest.canonical_manifest_encoded_len;
         self.canonical_manifest_encoded_checksum = manifest.canonical_manifest_encoded_checksum;
         self.canonical_manifest_encoded_sha256 = manifest.canonical_manifest_encoded_sha256;
+        self.checkpoint_block_manifest = manifest.checkpoint_block_manifest_reference();
         self.canonical_adjacency_generation_artifacts =
             manifest.canonical_adjacency_generation_artifacts;
         self.property_spill_manifest_encoded_len = manifest.property_spill_manifest_encoded_len;
@@ -538,6 +546,9 @@ impl DurableStore {
             GraphManifestOpenBudget::new(self.max_graph_manifest_open_bytes);
         self.canonical_segments = load_published_canonical_segments(
             &self.root_path,
+            self.branch_runtime
+                .as_ref()
+                .map(|branch| branch.immutable_store_root()),
             manifest,
             Arc::clone(&self.segment_cache),
             self.store_id,

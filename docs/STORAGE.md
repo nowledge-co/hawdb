@@ -216,6 +216,16 @@ Version 8 ([#1960](https://github.com/nowledge-co/hawdb/issues/1960)) writes
 the outer manifest `hawdb-storage-v3` described above. It is the first format
 change since 0.38.0; releases that support only v2 refuse a v3 manifest.
 
+Version 9 ([#2020](https://github.com/nowledge-co/hawdb/issues/2020)) adds an
+optional durable-manifest binding to a checkpoint block generation manifest.
+A block-bound generation replaces the monolithic canonical data artifact with
+immutable canonical segment blocks, a block table, paged block descriptors and
+a generation manifest; older readers cannot select that generation and refuse
+the format. The layout is opt-in during activation. A database that never
+selects it keeps the version 8 on-disk codecs, but its
+`PERSISTENT_FORMAT_VERSION` value is 9, so a version 8 reader refuses it. Keep a
+closed copy or a logical dump before opening it with a version 9 release.
+
 #### The first checkpoint by 0.38 or later is one-way
 
 HawDB 0.38 and later open a 0.37 database in place. Opening it, and commits
@@ -524,6 +534,14 @@ on the target, and incremental catch-up resumes from E. Precondition and
 verification refusals are the typed, non-storage
 `HawDBError::SearchProjectionRebuildRefused`. See
 [`SEARCH_PROJECTION_REBUILD.md`](SEARCH_PROJECTION_REBUILD.md).
+
+A projection whose active manifest (one entry per segment and mutation run)
+reaches the 1 MiB limit readers admit needs that rebuild too. Publication
+refuses such a manifest before writing anything, and reading one written by an
+earlier release fails the same way, with the typed, non-storage
+`HawDBError::SearchProjectionRebuildRequired` (#2117). A failed incremental
+reader refresh keeps the previous reader serving and is reported in
+`runtime_status()`.
 
 A projection whose source epoch must catch up with graph commits that changed
 nothing it indexes (import bookkeeping, additive schema statements) is moved
@@ -834,7 +852,8 @@ nothing new to publish retries it only while debt remains. Liveness is the
 project-wide mark that explicit `reclaim_branch_storage` uses: the durable head
 of every non-deleted catalog branch, every catalog creation base root (a child
 or sibling starts from a sealed parent root that may be older than the parent's
-current head), and every root registered by a live owner (each runtime's head,
+current head; `main`'s own base, its bootstrap root, only until `main`'s head
+selects another root, see below), and every root registered by a live owner (each runtime's head,
 reader snapshots, prepared checkpoint candidates and handoffs, derived-artifact
 jobs). An active owner without a root registration defers the pass. The pass
 holds the catalog metadata lock, which serializes every object publication and
@@ -842,7 +861,20 @@ root registration, from its catalog read to its last removal; an automatic pass
 that finds the lock held is deferred rather than waiting behind a publication.
 The one publication outside that lock is the bootstrap of `main`
 (`initialize_immutable_root_head`), which runs before `main` is a `Ready`
-catalog branch; a sweep requires a `Ready` owner, so none can run yet. A
+catalog branch; a sweep requires a `Ready` owner, so none can run yet.
+Bootstrapping a database whose root already holds a legacy root-layout
+generation adopts those files into `main`'s bootstrap root by hard link. They
+are not a recovery fallback once the project selector replaced the legacy
+manifest (open, admission and doctor use the branch layout; an older
+single-root binary rejects the selector), so every writable open of a
+published project unlinks the adopted files named by the bootstrap root's
+checkpoint bindings, after synchronizing the project directory so the selector
+is durable first. Only single-component, generation-numbered artifact names
+whose file length matches the bound object are removed; earlier legacy
+generations the bootstrap did not adopt, legacy WAL files and other root files
+are left alone. The removal is idempotent: a crash or failure part way leaves
+the rest for the next open, and reclamation keeps the bootstrap root (and its
+list of names) until none remains. A
 writer's own pre-publication revalidation of its `Ready` record waits for the
 lock, so another owner's publication or sweep cannot fail its checkpoint as
 busy (branch admission still reports a held lock as busy).
@@ -901,8 +933,14 @@ retries it. A crash between head publication and removal leaves only
 unreachable objects for a later pass. After a checkpoint the store holds the
 selected head's closure, the closure of the head it superseded while a pinned
 reader or branch closure still references it, and the catalog creation
-baseline of each branch (for `main`, the root it was created or bootstrapped
-from). Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
+baseline of each child branch. `main`'s catalog record keeps its bootstrap
+root digest (admission compares it with `main`'s head at physical generation
+1), but once `main`'s durable head selects another root that bootstrap root is
+no longer a reclamation root of its own: it stays only while a child forked
+from it, a pinned reader or a retained head still references it, or while a
+legacy root-layout file it adopted remains at the project root
+([#2162](https://github.com/nowledge-co/hawdb/issues/2162)); its absence is
+then not integrity damage. Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
 parked source before publication; that stale source would otherwise pin the
 superseded immutable root through the sweep. The next automatic attempt
 recaptures the advanced runtime. The default mode keeps the parked source and
@@ -1234,6 +1272,11 @@ threshold (90% of the limit, rounded up). A replay refusal, at open or inside
 a checkpoint, is never retryable: the WAL's recovered delta exceeds
 `max_out_of_core_delta_bytes`, so reopen with a larger limit instead of
 retrying.
+The resident delta is bounded by this limit alone, not by the runtime
+governor, including the tail a checkpoint catch-up replays: its governor
+charge ends when the frontend adopts it. See "The catch-up tail and resident
+delta" in [CHECKPOINT_WORKING_MEMORY_FLOOR.md](CHECKPOINT_WORKING_MEMORY_FLOOR.md)
+(#2124).
 `StorageResidencyReport` exposes canonical bytes and row counts, delta rows and
 estimated bytes, the configured delta limit, statistics freshness, and cache
 resident, pinned, hit, miss, eviction, admission-rejection, and digest-mismatch

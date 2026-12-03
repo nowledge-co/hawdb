@@ -48,6 +48,8 @@ pub mod cache;
 pub mod canonical;
 pub mod canonical_adjacency;
 #[doc(hidden)]
+pub mod canonical_block;
+#[doc(hidden)]
 pub mod checkpoint;
 #[doc(hidden)]
 pub mod checkpoint_block;
@@ -107,6 +109,8 @@ pub mod immutable_object;
 pub mod index_page;
 #[doc(hidden)]
 pub mod io;
+#[doc(hidden)]
+pub mod legacy_bootstrap;
 pub mod mutation;
 mod native_file_identity;
 #[doc(hidden)]

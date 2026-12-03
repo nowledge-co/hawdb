@@ -218,6 +218,95 @@ fn retrieval_and_unknown_statistics_never_turn_output_goals_into_scan_caps() {
 }
 
 #[test]
+fn scalar_order_alternative_survives_local_access_costing_in_both_lowerers() {
+    use super::super::{CascadesOptimizer, OptimizerConfig};
+    use hawdb_plan_cypher::{ComparisonOp, LogicalPlan, Projection, ProjectionExpression};
+    let mut catalog = OptimizerCatalog::default();
+    catalog.label_counts.insert("Memory".into(), 100_000);
+    catalog
+        .range_property_indexes
+        .insert(("Memory".into(), "id".into()));
+    catalog
+        .ordered_range_indexes
+        .insert(("Memory".into(), "id".into()));
+    let logical = |residual: bool| LogicalPlan::Limit {
+        offset: 0,
+        limit: Some(128),
+        input: Box::new(LogicalPlan::Sort {
+            items: vec![SortItem {
+                key: SortKey::Property {
+                    variable: "m".into(),
+                    property: "id".into(),
+                },
+                direction: SortDirection::Asc,
+            }],
+            input: Box::new(LogicalPlan::Project {
+                items: ["id", "created_at"]
+                    .map(|name| Projection {
+                        name: name.into(),
+                        expression: ProjectionExpression::Property {
+                            variable: "m".into(),
+                            property: name.into(),
+                        },
+                    })
+                    .to_vec(),
+                input: Box::new(LogicalPlan::Filter {
+                    predicate: Predicate::And({
+                        let mut parts = vec![Predicate::PropertyCompare {
+                            variable: "m".into(),
+                            property: "id".into(),
+                            op: ComparisonOp::Gt,
+                            value: Value::String(String::new()),
+                        }];
+                        if residual {
+                            parts.push(Predicate::PropertyCompare {
+                                variable: "m".into(),
+                                property: "created_at".into(),
+                                op: ComparisonOp::Gte,
+                                value: Value::Int(100),
+                            });
+                        }
+                        parts
+                    }),
+                    input: Box::new(LogicalPlan::NodeScan {
+                        variable: "m".into(),
+                        label: "Memory".into(),
+                    }),
+                }),
+            }),
+        }),
+    };
+    for max_groups in [1, 1000] {
+        for residual in [false, true] {
+            let (plan, trace) = CascadesOptimizer::new(OptimizerConfig { max_groups })
+                .optimize_with_catalog(&logical(residual), &catalog);
+            let explain = plan.explain(0);
+            assert!(
+                explain.contains("IndexNodeRangeSeek"),
+                "{explain}; {:?}",
+                trace.decisions
+            );
+            assert!(
+                !explain.contains("TopNExec") && !explain.contains("SortExec"),
+                "{explain}"
+            );
+            assert_eq!(
+                trace
+                    .decisions
+                    .iter()
+                    .any(|decision| decision.contains("unproven residual distribution")),
+                residual
+            );
+        }
+        let mut unordered = catalog.clone();
+        unordered.ordered_range_indexes.clear();
+        let (plan, _) = CascadesOptimizer::new(OptimizerConfig { max_groups })
+            .optimize_with_catalog(&logical(false), &unordered);
+        assert!(plan.explain(0).contains("TopNExec"), "{}", plan.explain(0));
+    }
+}
+
+#[test]
 fn bounded_ordered_choice_requires_a_nonrejecting_residual_or_zero_goal() {
     use super::super::{
         CascadesOptimizer, OptimizerCatalogIndexes, OptimizerCatalogStatistics, OptimizerConfig,

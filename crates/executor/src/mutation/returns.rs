@@ -61,6 +61,58 @@ pub fn mutation_return_staging_limits(limits: MutationLimits) -> MutationLimits 
     }
 }
 
+/// A multi-node CREATE produces one Cypher binding row, even though its
+/// storage batch reports one id per created node. Preserve that distinction
+/// for projections, count(*), SKIP and LIMIT, including anonymous nodes.
+pub fn project_mutation_plan_return_rows(
+    plan: &PhysicalPlan,
+    catalog: &Catalog,
+    stores: MutationReturnStores<'_>,
+    mutation_rows: &[Row],
+    limits: MutationLimits,
+    output_limits: OutputLimits,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<Vec<Row>> {
+    let PhysicalPlan::MutationReturn { mutation, returns } = plan else {
+        return Err(HawDBError::Execution(
+            "mutation projection requires a RETURN plan".into(),
+        ));
+    };
+    if let PhysicalPlan::CreateNodes { nodes } = mutation.as_ref() {
+        if mutation_rows.len() != nodes.len() {
+            return Err(HawDBError::Execution(
+                "CREATE batch summary has the wrong node count".into(),
+            ));
+        }
+        let mut row = Row::new();
+        for (index, created) in mutation_rows.iter().enumerate() {
+            runtime_checkpoint(task_context)?;
+            let id = created.get("node_id").ok_or_else(|| {
+                HawDBError::Execution("CREATE batch summary has no node id".into())
+            })?;
+            row.insert(format!("node_{index}_id"), id.clone());
+        }
+        return project_mutation_return_rows(
+            returns,
+            catalog,
+            stores,
+            &[row],
+            limits,
+            output_limits,
+            task_context,
+        );
+    }
+    project_mutation_return_rows(
+        returns,
+        catalog,
+        stores,
+        mutation_rows,
+        limits,
+        output_limits,
+        task_context,
+    )
+}
+
 /// Projects `returns` over each mutation summary row. Written entities are
 /// read from the state the mutation produced, deleted entities from the state
 /// the statement started from. Returned rows obey the mutation result limits

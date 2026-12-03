@@ -58,7 +58,10 @@ type DB struct {
 // room for the same write),
 // "search_projection_mismatch" for a search
 // projection that must be rebuilt from the graph,
-// "search_projection_rebuild_refused" for a rebuild that installed nothing, or
+// "search_projection_rebuild_refused" for a rebuild that installed nothing,
+// "search_projection_rebuild_required" for an out-of-core search projection
+// that must be rebuilt from the graph (its manifest reached the manifest
+// limit; not storage corruption, nothing was published), or
 // "search_projection_epoch_advance_refused" for a metadata-only epoch advance
 // that published nothing, "search_projection_prefix_behind_source" for a
 // bounded catch-up prefix that ends before the source head, or

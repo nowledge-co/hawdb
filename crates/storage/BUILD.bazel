@@ -164,6 +164,23 @@ rust_test(
 )
 
 rust_test(
+    name = "hawdb_storage_checkpoint_block_mutation_fuzz_tests",
+    size = "small",
+    args = [
+        "checkpoint_block_publication::tests::checkpoint_block_generation_mutation_campaign",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+    ],
+    crate = ":hawdb_storage",
+    edition = "2024",
+    tags = ["manual"],
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+)
+
+rust_test(
     name = "hawdb_storage_artifact_binding_fuzz_tests",
     size = "small",
     args = [

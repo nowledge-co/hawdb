@@ -135,6 +135,7 @@ fn binds_node(plan: &PhysicalPlan, name: &str) -> bool {
 mod tests {
     use super::*;
     use hawdb_plan_cypher::{plan, visit_plan, PhysicalPlanKind};
+    use std::collections::BTreeSet;
 
     fn optimize(query: &str) -> PhysicalPlan {
         let logical = plan(&hawdb_cypher::parse(query).unwrap()).unwrap();
@@ -246,6 +247,93 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    /// Variables of the filters directly above each product or join, and of
+    /// the filters directly on each scan beneath one.
+    fn product_filters(plan: &PhysicalPlan) -> (Vec<BTreeSet<String>>, Vec<BTreeSet<String>>) {
+        let joins = |plan: &PhysicalPlan| {
+            matches!(
+                plan,
+                PhysicalPlan::NodeCartesianProductExec { .. } | PhysicalPlan::HashJoinExec { .. }
+            )
+        };
+        let (mut above, mut leaves) = (Vec::new(), Vec::new());
+        visit_plan(plan, &mut |node| match node {
+            PhysicalPlan::FilterExec { predicate, input } if joins(input) => {
+                above.push(hawdb_plan_cypher::predicate_variables(predicate));
+            }
+            PhysicalPlan::NodeCartesianProductExec { left, right }
+            | PhysicalPlan::HashJoinExec { left, right, .. } => {
+                for child in [left, right] {
+                    match child.as_ref() {
+                        PhysicalPlan::FilterExec { predicate, input }
+                            if matches!(**input, PhysicalPlan::SeqNodeScan { .. }) =>
+                        {
+                            leaves.push(hawdb_plan_cypher::predicate_variables(predicate));
+                        }
+                        PhysicalPlan::SeqNodeScan { variable, .. } => {
+                            leaves.push(BTreeSet::from([format!("unfiltered {variable}")]));
+                        }
+                        child => assert!(joins(child), "{}", plan.explain(0)),
+                    }
+                }
+            }
+            _ => {}
+        });
+        leaves.sort();
+        (above, leaves)
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn graph_product_filters_each_input_before_the_product() {
+        // #2125: the soak's bounded self-product forms 32 x 32 rows, not N x N.
+        let plan = optimize("MATCH (a:L), (b:L) WHERE a.id < 32 AND b.id < 32 RETURN a.id, b.id");
+        assert_eq!(
+            product_filters(&plan),
+            (vec![], vec![names(&["a"]), names(&["b"])]),
+            "{}",
+            plan.explain(0)
+        );
+        assert!(plan.explain(0).contains("NodeCartesianProductExec"));
+
+        // The cross-side key stays above and still lowers to a hash join.
+        let plan = optimize(
+            "MATCH (a:L), (b:L) WHERE a.id < 3 AND b.id < 3 AND a.x = b.x RETURN a.id, b.id",
+        );
+        assert_eq!(
+            product_filters(&plan),
+            (vec![names(&["a", "b"])], vec![names(&["a"]), names(&["b"])]),
+            "{}",
+            plan.explain(0)
+        );
+        assert!(plan.explain(0).contains("HashJoinExec left=a.x right=b.x"));
+
+        let plan = optimize(
+            "MATCH (a:L), (b:L), (c:L) WHERE a.id < 2 AND b.id < 2 AND c.id < 2 RETURN a.id",
+        );
+        assert_eq!(
+            product_filters(&plan),
+            (vec![], vec![names(&["a"]), names(&["b"]), names(&["c"])]),
+            "{}",
+            plan.explain(0)
+        );
+
+        // A conjunct that may fail keeps the whole predicate above.
+        let plan = optimize("MATCH (a:L), (b:L) WHERE a.id + 1 > 2 AND b.id < 3 RETURN a.id, b.id");
+        assert_eq!(
+            product_filters(&plan),
+            (
+                vec![names(&["a", "b"])],
+                vec![names(&["unfiltered a"]), names(&["unfiltered b"])]
+            ),
+            "{}",
+            plan.explain(0)
+        );
     }
 
     #[test]

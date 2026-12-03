@@ -57,6 +57,19 @@ pub(crate) enum ExplicitCheckpointWork<'a> {
     Admitted(ExplicitAdmissionRef<'a>),
 }
 
+impl ExplicitCheckpointWork<'_> {
+    pub(crate) fn reclamation_work_context(
+        &mut self,
+    ) -> hawdb_storage::background::CheckpointWorkContext {
+        match self {
+            Self::Unadmitted => Default::default(),
+            Self::Measured(memory) => memory.work_context(),
+            Self::CallerPermit(work) => work.clone(),
+            Self::Admitted(admission) => admission.get_mut().work(),
+        }
+    }
+}
+
 /// Checkpoint working-memory evidence of this handle (#2070): synchronous
 /// schema checkpoints and post-publication adopt steps, which are metered but
 /// never refused, and the working ceilings of admitted explicit checkpoints.
@@ -697,6 +710,7 @@ impl Database {
             self.synchronous_schema_checkpoint_memory
                 .record(memory.peak_bytes());
         }
+        let reclamation_work = explicit.reclamation_work_context();
         let result = match prepared {
             Some(prepared) => {
                 let (oldest_reader_epoch, pinned_reader_generations) = {
@@ -722,7 +736,9 @@ impl Database {
                 runtime.store.reclaim_version_history();
                 // Nothing new to publish: still retry object debt left by an
                 // earlier post-publication sweep (#1736).
-                runtime.store.retry_pending_object_reclamation();
+                runtime
+                    .store
+                    .retry_pending_object_reclamation_with_work_context(&reclamation_work);
                 Ok(())
             }
         };
@@ -1658,9 +1674,12 @@ impl Database {
         let Some(governor) = &self.runtime_governor else {
             return Ok(Some(None));
         };
-        match governor.try_admit(hawdb_qos::RuntimeWorkRequest::background_maintenance(
-            u64::try_from(options.memory_budget_bytes).unwrap_or(u64::MAX),
-        )) {
+        match governor.try_admit(
+            hawdb_qos::RuntimeWorkRequest::background_maintenance(
+                u64::try_from(options.memory_budget_bytes).unwrap_or(u64::MAX),
+            )
+            .with_label("optimizer_statistics"),
+        ) {
             Ok(permit) => Ok(Some(Some(permit))),
             Err(_) => {
                 self.runtime
@@ -1757,6 +1776,17 @@ impl Database {
 
     pub fn adjacency_consolidation_plan(&self) -> Result<AdjacencyConsolidationPlan> {
         Ok(self.runtime.get()?.store.adjacency_consolidation_plan())
+    }
+
+    /// Corrections of the incrementally maintained adjacency debt
+    /// (`StoragePressureSnapshot::adjacency_debt_entries`): each time a
+    /// consolidation planning walk found a direction's maintained total
+    /// different from the walked value and corrected it, and each time a
+    /// write found a direction's total below the value it removed and
+    /// saturated it at zero instead of wrapping. Zero unless that maintenance
+    /// has a bug; nonzero values are worth reporting (#2112).
+    pub fn adjacency_debt_corrections(&self) -> Result<u64> {
+        Ok(self.runtime.get()?.store.adjacency_debt_corrections())
     }
 
     pub fn storage_checkpoint_background_work_plan(

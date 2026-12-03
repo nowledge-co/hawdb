@@ -308,7 +308,8 @@ impl Database {
             .store
             .publish_branch_project_selector(selector)?;
         // Release the old directory/WAL owner before admitting any data runtime.
-        // Its immutable closure and old files remain durable recovery evidence.
+        // The adopted legacy generation files are retired by the branch-project
+        // open below, after the selector is durable (#2162).
         let config = database.config.clone();
         drop(database);
         let metadata = hawdb_storage::branch_project::ProjectMetadata::from_files(files)?;
@@ -323,6 +324,10 @@ impl Database {
         let branch_create_recovery = if config.read_only {
             None
         } else {
+            // Best effort: the legacy root files are unreachable once the
+            // selector is published. A failure leaves them for the next open
+            // and reclamation keeps the bootstrap root meanwhile (#2162).
+            let _ = metadata.retire_legacy_bootstrap_artifacts();
             Some(metadata.recover_pending_creates(config.branch_create_recovery_limits)?)
         };
         let files = metadata.file_descriptors().clone();

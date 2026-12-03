@@ -42,7 +42,7 @@ fn assert_rows(rows: &QueryRows, count: i64) {
 }
 
 #[test]
-fn foreground_denial_wakeup_does_not_bypass_an_admitted_retirement() {
+fn foreground_wakeup_does_not_bypass_active_retirement_safety_fence() {
     let fixture = Fixture::new();
     let (mut db, suspension, mut next) = seeded(&fixture);
     let initial = next;
@@ -61,9 +61,7 @@ fn foreground_denial_wakeup_does_not_bypass_an_admitted_retirement() {
     governor.update_resources(critical);
     drop(runtime);
     drop(db.runtime.get_mut().unwrap());
-    wait(&control, |state| {
-        state.retired.is_some() && state.report.deferred_attempts > 0
-    });
+    wait(&control, |state| state.phase == Phase::Retiring);
     while db
         .runtime
         .peek()
@@ -79,7 +77,7 @@ fn foreground_denial_wakeup_does_not_bypass_an_admitted_retirement() {
         next += 1;
         assert!(next < 320);
     }
-    let base = fixture.0.join("checkpoint.1.hawdb");
+    let base = selected_branch_checkpoint(&fixture.0);
     let bytes = std::fs::read(&base).unwrap();
     let epoch_before = control.lock().unwrap().debt.unwrap().commit_epoch;
     let (waiting, blocked) = mpsc::channel();
@@ -98,19 +96,23 @@ fn foreground_denial_wakeup_does_not_bypass_an_admitted_retirement() {
         blocked.recv_timeout(Duration::from_secs(15)).unwrap(),
         Phase::Retiring
     );
+    {
+        let _state = control.lock().unwrap();
+        control.changed.notify_all();
+    }
     frontend_woken
         .recv_timeout(Duration::from_secs(15))
         .unwrap();
-    // The caller has already observed a denial, but has not reevaluated
-    // its wait. Let that same real retirement acquire execution and I/O.
+    // A wakeup and healthier governor must not bypass an active storage
+    // safety fence. GC no longer admits memory or byte/I/O work quotas.
     governor.update_resources(healthy);
     control.changed.notify_all();
     cleanup_started
         .recv_timeout(Duration::from_secs(15))
         .unwrap();
-    assert_eq!(governor.snapshot().active_cpu_slots, 1);
-    assert_eq!(governor.snapshot().active_background_tasks, 1);
-    assert_eq!(governor.snapshot().active_background_io_slots, 1);
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    assert_eq!(governor.snapshot().active_background_tasks, 0);
+    assert_eq!(governor.snapshot().active_background_io_slots, 0);
     assert_eq!(std::fs::read(&base).unwrap(), bytes);
     resume_frontend.send(()).unwrap();
     let reblocked = blocked.recv_timeout(Duration::from_secs(3));

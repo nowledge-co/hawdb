@@ -52,9 +52,13 @@ mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
 mod background_maintenance;
+mod block_checkpoint;
 mod canonical_snapshot;
+mod cartesian_predicate_pushdown;
 #[cfg(feature = "background-maintenance")]
 mod checkpoint_beside_queued_waiters;
+#[cfg(feature = "background-maintenance")]
+mod checkpoint_owner_queue;
 mod community_assignments;
 mod community_cleanup;
 mod community_lifecycle;
@@ -172,6 +176,7 @@ mod pattern_expressions;
 mod pattern_identity_imports;
 mod point_read_reuse;
 mod predicates;
+mod pressure_snapshot_cost;
 mod projected_graph_artifacts;
 mod projected_graph_execution;
 mod projection_generations;

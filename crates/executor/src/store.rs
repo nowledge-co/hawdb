@@ -824,6 +824,16 @@ pub trait GraphExecutionWrite: GraphExecutionRead {
         limits: MutationLimits,
     ) -> Result<QueryCounters>;
 
+    /// Applies one atomic batch to a private working copy. Publication waits
+    /// for output projection and validation, exactly as for a single mutation.
+    fn commit_mutations_with_output(
+        &mut self,
+        catalog: &mut Catalog,
+        mutations: Vec<GraphMutation>,
+        limits: MutationLimits,
+        project: &mut crate::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<crate::Row>, QueryCounters)>;
+
     /// Applies `mutation` to a private working copy and passes the working
     /// catalog, the unchanged and working stores and the storage summary to
     /// `project`. The mutation is

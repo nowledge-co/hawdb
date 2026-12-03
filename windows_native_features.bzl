@@ -16,7 +16,7 @@
 # scripts/check-windows-native-features.py checks these against Cargo manifests.
 WINDOWS_NATIVE_ALL_FEATURES = {
     "hawdb": ["test-zstd", "acl", "background-maintenance", "default", "full-text-search", "graph-analytics", "loom-tests", "opentelemetry", "qualification", "test-support", "tokio-runtime", "vector-search"],
-    "hawdb-search": ["test-zstd", "acl", "background-maintenance", "default", "full-text-search", "graph-analytics", "qualification", "vector-search"],
+    "hawdb-search": ["test-zstd", "acl", "background-maintenance", "default", "full-text-search", "graph-analytics", "qualification", "test-support", "vector-search"],
     "hawdb-storage": ["test-zstd", "default", "artifact-mmap", "test-support"],
     "hawdb-system-sql": ["default", "loom-tests"],
     "hawdb-telemetry": ["default", "opentelemetry"],
@@ -26,14 +26,14 @@ WINDOWS_NATIVE_ALL_FEATURES = {
 WINDOWS_NATIVE_FEATURE_PROFILES = {
     "facade_all": {
         "hawdb": ["acl", "background-maintenance", "default", "full-text-search", "graph-analytics", "loom-tests", "opentelemetry", "qualification", "test-support", "test-zstd", "tokio-runtime", "vector-search"],
-        "hawdb-search": ["acl", "background-maintenance", "full-text-search", "graph-analytics", "qualification", "vector-search"],
+        "hawdb-search": ["acl", "background-maintenance", "full-text-search", "graph-analytics", "qualification", "test-support", "vector-search"],
         "hawdb-storage": ["artifact-mmap", "test-support", "test-zstd"],
         "hawdb-system-sql": ["default", "loom-tests"],
         "hawdb-telemetry": ["default", "opentelemetry"],
     },
     "search_all": {
         "hawdb": ["default", "background-maintenance", "full-text-search", "graph-analytics", "tokio-runtime", "vector-search"],
-        "hawdb-search": ["acl", "background-maintenance", "default", "full-text-search", "graph-analytics", "qualification", "test-zstd", "vector-search"],
+        "hawdb-search": ["acl", "background-maintenance", "default", "full-text-search", "graph-analytics", "qualification", "test-support", "test-zstd", "vector-search"],
         "hawdb-storage": ["artifact-mmap", "test-zstd"],
         "hawdb-system-sql": ["default"],
         "hawdb-telemetry": ["default"],
@@ -55,7 +55,7 @@ WINDOWS_NATIVE_FEATURE_PROFILES = {
     # Linux root lane for tests gated on the root `test-support` feature (#1965).
     "facade_test_support": {
         "hawdb": ["background-maintenance", "default", "full-text-search", "graph-analytics", "test-support", "tokio-runtime", "vector-search"],
-        "hawdb-search": ["background-maintenance", "full-text-search", "graph-analytics", "vector-search"],
+        "hawdb-search": ["background-maintenance", "full-text-search", "graph-analytics", "test-support", "vector-search"],
         "hawdb-storage": ["artifact-mmap", "test-support", "test-zstd"],
         "hawdb-system-sql": ["default"],
         "hawdb-telemetry": ["default"],

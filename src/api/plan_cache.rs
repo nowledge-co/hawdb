@@ -1304,6 +1304,7 @@ fn optimizer_catalog_access_for_logical<S: crate::executor::ExecutionStore>(
     }
     let shape = match logical {
         LogicalPlan::CreateNode { .. } => "graph-independent CreateNode",
+        LogicalPlan::CreateNodes { .. } => "graph-independent CreateNodes",
         LogicalPlan::UnwindMutation {
             operation: BatchMutationOperation::CreateNode { .. },
             ..

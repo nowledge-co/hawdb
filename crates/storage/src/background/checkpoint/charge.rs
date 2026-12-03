@@ -174,6 +174,15 @@ pub(crate) mod tests {
         fn bytes(&self) -> u64 {
             self.bytes
         }
+
+        fn shrink_to(&mut self, bytes: u64) -> bool {
+            let Some(released) = self.bytes.checked_sub(bytes) else {
+                return false;
+            };
+            self.live.fetch_sub(released, Ordering::SeqCst);
+            self.bytes = bytes;
+            true
+        }
     }
 
     impl Drop for BudgetPermit {

@@ -305,20 +305,10 @@ fn publishes_and_reuses_the_manifest_object() {
     store.verify_stored(reference).unwrap();
     drop(store);
 
-    let mut reopened = ImmutableObjectStore::open(&root).unwrap();
+    let reopened = ImmutableObjectStore::open(&root).unwrap();
     let inventory = reopened.inventory(16, 1024 * 1024).unwrap();
     assert_eq!(inventory.objects, vec![reference]);
     reopened.verify_stored(reference).unwrap();
-    let report = reopened
-        .reclaim_unreachable(&inventory.objects, &[reference])
-        .unwrap();
-    assert_eq!(report.retained_objects, 1);
-    assert_eq!(report.reclaimed_objects, 0);
-    let report = reopened
-        .reclaim_unreachable(&inventory.objects, &[])
-        .unwrap();
-    assert_eq!(report.reclaimed_objects, 1);
-    assert!(reopened.verify_stored(reference).is_err());
 
     cleanup(&root);
 }

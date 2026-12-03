@@ -21,6 +21,10 @@
 //! one of them. Both are swept by the same post-publication pass and report
 //! failures through the same retryable debt receipt.
 
+#[path = "reclamation/cooperative.rs"]
+mod cooperative;
+pub(in crate::store) use cooperative::GenerationReclamationCursor;
+
 use super::{DurableStore, GenerationReclamationDebt, ObjectReclamationDebt};
 use crate::artifact_files::parse_generation_file;
 use crate::error::{HawDBError, Result};
@@ -129,6 +133,7 @@ impl DurableStore {
         previous_checkpoint_generation: u64,
         pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
         owner: Option<&DatabaseDirectoryLease>,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) {
         let mut debt = self.try_reclaim_old_generations(
             current_generation,
@@ -136,7 +141,7 @@ impl DurableStore {
             pinned_reader_generations,
         );
         debt.objects = match owner {
-            Some(owner) => self.try_reclaim_unreachable_objects(owner),
+            Some(owner) => self.try_reclaim_unreachable_objects_timed(owner, work).0,
             None => self.generation_reclamation_debt().objects,
         };
         // Filesystem work stays outside this lock. Publish the complete debt
@@ -147,13 +152,94 @@ impl DurableStore {
             .unwrap_or_else(|error| error.into_inner()) = debt;
     }
 
+    pub(in crate::store) fn finish_generation_reclamation_for_job(
+        &self,
+        mut debt: GenerationReclamationDebt,
+    ) {
+        debt.objects = self.generation_reclamation_debt().objects;
+        *self
+            .generation_reclamation_debt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = debt;
+    }
+
+    pub(in crate::store) fn claim_reclamation_job(&self, id: u64) -> Result<bool> {
+        let Some(branch) = &self.branch_runtime else {
+            return Ok(true);
+        };
+        let _operation = self
+            .file_descriptor_context()
+            .internal_operation()
+            .map_err(HawDBError::from_storage_error)?;
+        let directory = branch.catalog_path().parent().ok_or_else(|| {
+            HawDBError::StorageIntegrity("reclamation catalog has no project directory".into())
+        })?;
+        branch
+            .block_mark_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim_job(directory, id)
+            .map_err(HawDBError::from_storage_error)
+    }
+
+    pub(in crate::store) fn reclaim_object_job_step(
+        &self,
+        job_id: u64,
+        owner: &DatabaseDirectoryLease,
+        work: &crate::background::CheckpointWorkContext,
+        should_yield: &dyn Fn() -> bool,
+        yield_on_contention: bool,
+    ) -> Result<crate::branch_reclamation::ReclamationStep<()>> {
+        use crate::branch_reclamation::ReclamationStep;
+        work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        if self.read_only {
+            return Ok(ReclamationStep::Complete(()));
+        }
+        let Some(branch) = &self.branch_runtime else {
+            return Ok(ReclamationStep::Complete(()));
+        };
+        let _descriptor_operation = self
+            .file_descriptor_context()
+            .internal_operation()
+            .map_err(HawDBError::from_storage_error)?;
+        match crate::branch_reclamation::reclaim_owned_project_step(
+            branch.catalog_path(),
+            branch.immutable_store_root(),
+            owner,
+            &branch.head,
+            crate::branch_reclamation::BranchReclamationLimits::automatic(),
+            crate::branch_reclamation::BlockReclamationWork::new(
+                &branch.block_mark_progress,
+                Some(work),
+            )
+            .cooperative(job_id, should_yield, yield_on_contention),
+        ) {
+            Ok(ReclamationStep::Yield) => Ok(ReclamationStep::Yield),
+            Ok(ReclamationStep::Complete(report)) => {
+                self.record_object_reclamation(&report);
+                Ok(ReclamationStep::Complete(()))
+            }
+            Err(error) => {
+                self.generation_reclamation_debt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .objects
+                    .retry_required = true;
+                work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                let _ = error;
+                Ok(ReclamationStep::Complete(()))
+            }
+        }
+    }
+
     /// Runs the immutable-object sweep unconditionally and records its debt,
     /// after an unpublished candidate was discarded (#2081).
     pub(in crate::store) fn reclaim_unreachable_objects_now(
         &self,
         owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Option<u64> {
-        let (objects, lock_micros) = self.try_reclaim_unreachable_objects_timed(owner);
+        let (objects, lock_micros) = self.try_reclaim_unreachable_objects_timed(owner, work);
         self.generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -163,11 +249,15 @@ impl DurableStore {
 
     /// Retries only the immutable-object sweep, for a checkpoint request that
     /// found nothing new to publish while object debt remains.
-    pub(in crate::store) fn retry_object_reclamation(&self, owner: &DatabaseDirectoryLease) {
+    pub(in crate::store) fn retry_object_reclamation(
+        &self,
+        owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) {
         if !self.generation_reclamation_debt().objects.retry_required {
             return;
         }
-        let objects = self.try_reclaim_unreachable_objects(owner);
+        let objects = self.try_reclaim_unreachable_objects_timed(owner, work).0;
         self.generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -201,18 +291,12 @@ impl DurableStore {
     /// head and the catalog are synchronized before the first removal. Any
     /// deferral or failure keeps all objects and is recorded as retryable
     /// debt for the next checkpoint or reclamation call.
-    fn try_reclaim_unreachable_objects(
-        &self,
-        owner: &DatabaseDirectoryLease,
-    ) -> ObjectReclamationDebt {
-        self.try_reclaim_unreachable_objects_timed(owner).0
-    }
-
     /// The automatic pass, and how long it held the catalog metadata lock
     /// (`None` if it did not run under the lock).
     fn try_reclaim_unreachable_objects_timed(
         &self,
         owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) -> (ObjectReclamationDebt, Option<u64>) {
         let previous = self.generation_reclamation_debt().objects;
         if self.read_only {
@@ -235,6 +319,7 @@ impl DurableStore {
             &branch.head,
             crate::branch_reclamation::BranchReclamationLimits::automatic(),
             crate::branch_reclamation::ReclamationTrigger::Automatic,
+            crate::branch_reclamation::BlockReclamationWork::new(&branch.block_mark_progress, work),
         ) {
             Ok(report) => (
                 object_debt_from_report(&report, previous),

@@ -106,6 +106,8 @@ impl File {
                 permit,
                 #[cfg(any(test, feature = "test-support"))]
                 trace: file.trace.clone(),
+                #[cfg(any(test, feature = "test-support"))]
+                probed: file.probed,
             }),
         })
     }

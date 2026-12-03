@@ -260,7 +260,9 @@ fn allocation_admitted_candidate_finishes_beyond_whole_estimate_with_a_fixed_sma
     drop(admission);
     assert_eq!(governor.snapshot().active_cpu_slots, 0);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
-    assert!(governor.snapshot().admitted_memory_bytes > 0);
+    // The published store serves the caught-up row as resident delta, which
+    // the delta limit bounds: publication released its charge (#2124).
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     drop(store);
     drop(source);
     drop(old);

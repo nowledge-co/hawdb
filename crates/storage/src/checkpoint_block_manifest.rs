@@ -25,12 +25,11 @@
 //! generation must use [`CheckpointBlockManifest::from_table_and_descriptors`],
 //! and callers selecting a decoded manifest must call
 //! [`CheckpointBlockManifest::verify`] with the authenticated table and object
-//! store before publishing or traversing it.
+//! store before publishing or traversing it. Internal governed preparation may
+//! instead complete the equivalent retained metadata/descriptor verifier.
 //!
-//! The binding does not contain data blocks and is not selected by production
-//! checkpoint writing or reads yet. Manifest selection, canonical writer and
-//! reader integration, reclamation roots and the persistent-format selection
-//! remain Phase 1B work in #2020.
+//! Opt-in block checkpoints bind this complete generation into the durable
+//! checkpoint manifest. The binding contains metadata, not data-block bytes.
 
 use crate::checkpoint_block::CheckpointBlockKind;
 use crate::checkpoint_block_descriptor::{
@@ -95,11 +94,79 @@ pub struct CheckpointBlockManifest {
     spill_namespaces: Vec<Sha256Digest>,
 }
 
+fn descriptor_receipt_bindings(
+    table: ObjectReference,
+    kinds: &BTreeSet<CheckpointBlockKind>,
+    descriptors: &[crate::checkpoint_block_descriptor::DescriptorReceipt],
+) -> Result<BTreeMap<CheckpointBlockKind, ObjectReference>, CheckpointBlockManifestError> {
+    let mut provided = BTreeMap::new();
+    for receipt in descriptors {
+        if receipt.table() != table || provided.insert(receipt.kind(), receipt.root()).is_some() {
+            return Err(CheckpointBlockManifestError::Corrupt(
+                "prepared descriptor table binding or kind is inconsistent",
+            ));
+        }
+    }
+    if provided.keys().copied().collect::<BTreeSet<_>>() != *kinds {
+        return Err(CheckpointBlockManifestError::Corrupt(
+            "prepared descriptor kinds do not cover the inline table",
+        ));
+    }
+    Ok(provided)
+}
+
 impl CheckpointBlockManifest {
+    pub(crate) fn from_prepared_inline_table(
+        generation: u64,
+        source_commit_epoch: u64,
+        table: &crate::checkpoint_block_publication::InlineTableReceipt,
+        descriptors: &[crate::checkpoint_block_descriptor::DescriptorReceipt],
+    ) -> Result<Self, CheckpointBlockManifestError> {
+        // Opaque producer receipts bind the exact validated table to the
+        // deterministic descriptor build that durably published every page.
+        // Full reopen/scrub verification still reconstructs this binding.
+        let provided = descriptor_receipt_bindings(table.reference(), table.kinds(), descriptors)?;
+        Self::new(
+            generation,
+            source_commit_epoch,
+            table.reference(),
+            provided
+                .into_iter()
+                .map(|(kind, reference)| CheckpointBlockDescriptorReference::new(kind, reference))
+                .collect(),
+            Vec::new(),
+        )
+    }
+
+    /// Verify the same deterministic binding after caller-governed metadata
+    /// authentication. Data blocks remain a separate verification contract.
+    pub(crate) fn verify_descriptor_receipts(
+        &self,
+        table: ObjectReference,
+        kinds: &BTreeSet<CheckpointBlockKind>,
+        descriptors: &[crate::checkpoint_block_descriptor::DescriptorReceipt],
+    ) -> Result<(), CheckpointBlockManifestError> {
+        if self.table != table || !self.spill_namespaces.is_empty() {
+            return Err(CheckpointBlockManifestError::Corrupt(
+                "verified table or inline namespace binding differs from manifest",
+            ));
+        }
+        let provided = descriptor_receipt_bindings(table, kinds, descriptors)?
+            .into_iter()
+            .map(|(kind, reference)| CheckpointBlockDescriptorReference::new(kind, reference))
+            .collect::<Vec<_>>();
+        if provided != self.descriptors {
+            return Err(CheckpointBlockManifestError::Corrupt(
+                "verified descriptor roots differ from manifest",
+            ));
+        }
+        Ok(())
+    }
+
     /// Syntactic construction from a table identity, descriptor references and
     /// an already-known namespace list. Binding a real generation must use
     /// [`Self::from_table_and_descriptors`], and selecting a decoded manifest
-    /// must call [`Self::verify`].
+    /// must call [`Self::verify`] or the internal retained metadata verifier.
     fn new(
         generation: u64,
         source_commit_epoch: u64,

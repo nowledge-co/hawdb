@@ -41,6 +41,13 @@ use crate::value::{
 ///
 /// `Database()` opens an empty in-memory database; `Database(path)` opens
 /// a durable project directory.
+///
+/// Calls that can wait on the engine release the GIL while they wait:
+/// opening, statements, `transaction()`, `commit`, `rollback`,
+/// `read_transaction()`, checkpoints and `close`. Other Python threads keep
+/// running while one thread waits, for example at an automatic checkpoint's
+/// capacity fence (#2163). A handle stays bound to the thread that opened it;
+/// other threads are refused as before.
 #[pyclass(module = "hawdb", name = "Database", unsendable)]
 pub struct Database {
     inner: Option<HawDBEmbedded>,
@@ -49,6 +56,7 @@ pub struct Database {
 
 impl Database {
     fn open_impl(
+        py: Python<'_>,
         path: Option<PathBuf>,
         read_only: bool,
         max_read_result_rows: Option<usize>,
@@ -78,21 +86,23 @@ impl Database {
             let config = with_open_options(DatabaseConfig::default());
             let governor = runtime_governor_config(&config);
             return Ok(Self {
-                inner: Some(HawDBEmbedded::open_in_memory_with_runtime_governor_config(
-                    config,
-                    Some(governor),
-                )),
+                inner: Some(py.detach(|| {
+                    HawDBEmbedded::open_in_memory_with_runtime_governor_config(
+                        config,
+                        Some(governor),
+                    )
+                })),
                 path: None,
             });
         };
         let path = prepare_database_path(&path, read_only)?;
-        let inner = if read_only {
+        let options = if read_only {
             let config = with_open_options(DatabaseConfig {
                 read_only: true,
                 recovery_mode: hawdb::RecoveryMode::Strict,
                 ..Default::default()
             });
-            HawDBEmbedded::open_with_options(HawDBEmbeddedOpenOptions {
+            HawDBEmbeddedOpenOptions {
                 path: path.clone(),
                 durability: DurabilityPolicy::default(),
                 deployment_profile: EmbeddedDeploymentProfile::SharedHost,
@@ -101,16 +111,20 @@ impl Database {
                 resource_snapshot: None,
                 runtime_governor_config: Some(runtime_governor_config(&config)),
                 config,
-            })
+            }
         } else {
             let options = HawDBEmbeddedOpenOptions::new(path.clone());
             let config = with_open_options(options.config);
-            HawDBEmbedded::open_with_options(HawDBEmbeddedOpenOptions {
+            HawDBEmbeddedOpenOptions {
                 runtime_governor_config: Some(runtime_governor_config(&config)),
                 config,
                 ..options
-            })
+            }
         };
+        // Opening takes the project's file locks, reads its metadata and
+        // finishes pending branch creations; branch recovery itself is
+        // deferred to the first statement or transaction.
+        let inner = py.detach(move || HawDBEmbedded::open_with_options(options));
         match inner {
             Ok(inner) => Ok(Self {
                 inner: Some(inner),
@@ -231,6 +245,7 @@ impl Database {
     #[new]
     #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
     fn new(
+        py: Python<'_>,
         path: Option<PathBuf>,
         read_only: bool,
         max_read_result_rows: Option<usize>,
@@ -238,6 +253,7 @@ impl Database {
         namespace_durability_anchor: Option<PathBuf>,
     ) -> PyResult<Self> {
         Self::open_impl(
+            py,
             path,
             read_only,
             max_read_result_rows,
@@ -473,9 +489,8 @@ impl Database {
     fn transaction(slf: Py<Self>, py: Python<'_>) -> PyResult<Transaction> {
         {
             let mut database = slf.borrow_mut(py);
-            database
-                .required()?
-                .begin_transaction()
+            let embedded = database.required()?;
+            py.detach(|| embedded.begin_transaction())
                 .map_err(|error| format_hawdb_error(&error))?;
         }
         Ok(Transaction {
@@ -489,10 +504,10 @@ impl Database {
     /// `with db.read_transaction() as tx:` runs `tx.execute`/`tx.execute_sql`
     /// against one snapshot; write statements raise the engine's
     /// read-transaction error.
-    fn read_transaction(&mut self) -> PyResult<ReadTransaction> {
-        let inner = self
-            .required()?
-            .begin_read_transaction()
+    fn read_transaction(&mut self, py: Python<'_>) -> PyResult<ReadTransaction> {
+        let database = self.required()?;
+        let inner = py
+            .detach(move || database.begin_read_transaction())
             .map_err(|error| format_hawdb_error(&error))?;
         Ok(ReadTransaction { inner: Some(inner) })
     }
@@ -532,8 +547,12 @@ impl Database {
     }
 
     /// Closes the database handle. Safe to call more than once.
-    fn close(&mut self) {
-        self.inner = None;
+    fn close(&mut self, py: Python<'_>) {
+        // Closing stops the background checkpoint owner, which can wait for
+        // its current unit of work.
+        if let Some(inner) = self.inner.take() {
+            py.detach(move || drop(inner));
+        }
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -542,11 +561,12 @@ impl Database {
 
     fn __exit__(
         &mut self,
+        py: Python<'_>,
         _exc_type: &Bound<'_, pyo3::types::PyAny>,
         _exc_value: &Bound<'_, pyo3::types::PyAny>,
         _traceback: &Bound<'_, pyo3::types::PyAny>,
     ) -> bool {
-        self.close();
+        self.close(py);
         false
     }
 
@@ -974,10 +994,10 @@ impl Transaction {
             return Ok(());
         }
         self.active = false;
-        self.db
-            .borrow_mut(py)
-            .required()?
-            .rollback_transaction()
+        let mut db = self.db.borrow_mut(py);
+        let embedded = db.required()?;
+        // Dropping a large staged write set is not free.
+        py.detach(|| embedded.rollback_transaction())
             .map_err(|error| format_hawdb_error(&error))
     }
 
@@ -1275,6 +1295,7 @@ impl ReadTransaction {
 #[pyfunction]
 #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
 pub fn open(
+    py: Python<'_>,
     path: Option<PathBuf>,
     read_only: bool,
     max_read_result_rows: Option<usize>,
@@ -1282,6 +1303,7 @@ pub fn open(
     namespace_durability_anchor: Option<PathBuf>,
 ) -> PyResult<Database> {
     Database::open_impl(
+        py,
         path,
         read_only,
         max_read_result_rows,
@@ -1331,7 +1353,7 @@ mod tests {
     fn open(py: Python<'_>) -> Py<Database> {
         let db = Py::new(
             py,
-            Database::open_impl(None, false, None, None, None).unwrap(),
+            Database::open_impl(py, None, false, None, None, None).unwrap(),
         )
         .unwrap();
         execute_sql(py, &db, CREATE).unwrap();

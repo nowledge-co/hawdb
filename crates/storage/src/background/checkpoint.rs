@@ -34,12 +34,13 @@ pub(crate) use buffer::CheckpointBytes;
 pub use buffer::CheckpointSharedBytes;
 
 mod values;
-pub(crate) use values::{CheckpointSharedValues, CheckpointValues};
+pub(crate) use values::{reserve_checkpoint_vector, CheckpointSharedValues, CheckpointValues};
 
 mod allocation;
 mod attribution;
 mod charge;
 mod oversized;
+mod served;
 pub(crate) use allocation::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
@@ -51,6 +52,7 @@ pub use attribution::{
 pub(crate) use charge::tests as charge_tests;
 pub use charge::CheckpointMemoryCharge;
 pub use oversized::{CheckpointOversizedRecord, CheckpointOversizedRecordLog};
+pub use served::CheckpointServedCharges;
 
 /// Maximum number of bounded builder units charged to one local QoS
 /// admission (#1616). Each unit is already bounded by its builder's record,
@@ -100,6 +102,9 @@ struct WorkShared {
     units: Option<Arc<UnitAccounting>>,
     /// Receives the canonical records larger than one segment (#2081).
     oversized: Option<Arc<CheckpointOversizedRecordLog>>,
+    /// Records the catch-up leases whose charge ends when a store serves
+    /// them (#2124); `task` reserves through it.
+    served: Option<Arc<CheckpointServedCharges>>,
 }
 
 /// What a started unit needs when it ends. Kept apart from the task so a
@@ -298,6 +303,7 @@ impl CheckpointWorkContext {
                 scheduler: None,
                 units: None,
                 oversized: None,
+                served: None,
             }),
             recorded_failure: None,
         }
@@ -337,6 +343,21 @@ impl CheckpointWorkContext {
             }
             Some(refusal) => Err(self.record_failure(CheckpointWorkError::Memory(refusal))),
         }
+    }
+
+    /// Records every lease this context reserves in `charges`, whose
+    /// governor charge ends when a store serves the candidate's data
+    /// (#2124). For a candidate's catch-up only: preparation builds the new
+    /// base, whose memory is ordinary checkpoint working memory.
+    pub fn with_served_charges(mut self, charges: Arc<CheckpointServedCharges>) -> Self {
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.task = charges.attribute(shared.task.clone());
+        shared.served = Some(charges);
+        self
+    }
+
+    pub(crate) fn served_charges(&self) -> Option<Arc<CheckpointServedCharges>> {
+        self.shared.served.clone()
     }
 
     pub fn with_scheduler(mut self, scheduler: LocalQosScheduler) -> Self {

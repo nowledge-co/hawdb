@@ -123,6 +123,7 @@ impl<'a> GenerationIo<'a> {
     pub(super) fn read(&self, path: &Path, max_bytes: u64) -> Result<AdmittedBytes> {
         let mut file = self.native(&[path], || File::open(path))??;
         let length = file.metadata()?.len();
+        crate::out_of_core::manifest_limit::admit_read(path, length)?;
         if length > max_bytes {
             return Err(HawDBError::Storage(format!(
                 "search generation file requires {length} bytes, exceeding {max_bytes}"

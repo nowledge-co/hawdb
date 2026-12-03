@@ -178,6 +178,34 @@ fn publication_barrier_excludes_a_concurrent_sweep_until_the_root_is_registered(
     drop((first, next));
 }
 
+#[test]
+fn unpublished_dependencies_defer_gc_until_the_last_owned_guard_retires() {
+    let fixture = Fixture::new();
+    let first = fixture.open(root(1));
+    let one = first.registry().unpublished().unwrap();
+    let two = first.registry().unpublished().unwrap();
+    assert_eq!(fixture.roots(2).unwrap(), None);
+    // The guard retains a native lease, not the catalog metadata lock.
+    drop(CatalogMetadataLease::acquire(&fixture.project).unwrap());
+    drop(one);
+    assert_eq!(fixture.roots(2).unwrap(), None);
+    let next = first
+        .registry()
+        .publication()
+        .unwrap()
+        .pin(root(2))
+        .unwrap();
+    drop(two);
+    assert_eq!(fixture.roots(2).unwrap(), Some(vec![root(1), root(2)]));
+    // The permanent coordination directory is harmless after the native
+    // lease closes, including after an abandoned preparation.
+    let abandoned = first.registry().unpublished().unwrap();
+    assert_eq!(fixture.roots(2).unwrap(), None);
+    drop(abandoned);
+    assert_eq!(fixture.roots(2).unwrap(), Some(vec![root(1), root(2)]));
+    drop((first, next));
+}
+
 #[cfg(unix)]
 #[test]
 fn root_publication_preserves_and_rejects_dangling_destinations() {
@@ -219,9 +247,14 @@ fn a_live_foreign_process_declares_roots_and_a_killed_owner_cannot_keep_authorit
         let branch = project.join(hawdb_core::Uuid::from_bytes(BRANCH).to_string());
         let lease = Arc::new(DatabaseDirectoryLease::acquire(&branch).unwrap());
         let _root = RootRegistry::open(&project, &branch, PROJECT, BRANCH, lease, root(7)).unwrap();
+        let unpublished = _root.registry().unpublished().unwrap();
         println!("root-pin-child-ready");
         std::io::stdout().flush().unwrap();
         let mut byte = [0];
+        std::io::stdin().read_exact(&mut byte).unwrap();
+        drop(unpublished);
+        println!("root-pin-child-published");
+        std::io::stdout().flush().unwrap();
         std::io::stdin().read_exact(&mut byte).unwrap();
         return;
     }
@@ -247,6 +280,22 @@ fn a_live_foreign_process_declares_roots_and_a_killed_owner_cannot_keep_authorit
         DatabaseDirectoryLease::acquire(&fixture.branch),
         Err(DatabaseDirectoryLeaseError::AlreadyOpen)
     ));
+    assert_eq!(
+        fixture.roots(1).unwrap(),
+        None,
+        "foreign unpublished dependencies must defer collection"
+    );
+    child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(
+            output.read_line(&mut line).unwrap() > 0,
+            "child exited before releasing unpublished custody"
+        );
+        if line.contains("root-pin-child-published") {
+            break;
+        }
+    }
     assert_eq!(fixture.roots(1).unwrap(), Some(vec![root(7)]));
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());

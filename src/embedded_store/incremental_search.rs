@@ -15,8 +15,8 @@
 use super::*;
 use crate::search::{
     SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
-    SearchOutOfCoreGenerationWriter,
 };
+use hawdb_core::time::Instant;
 use std::num::NonZeroU64;
 
 /// Explicit development maintenance for an already bootstrapped projection.
@@ -51,6 +51,88 @@ impl IncrementalSearchMaintenanceOptions {
             ));
         }
         Ok(())
+    }
+}
+
+/// Admission for an explicit search projection maintenance call (a delta
+/// publication or a catch-up) that may queue for runtime capacity.
+///
+/// The resource pool is always `Background`: the type has no channel field,
+/// so a caller cannot promote maintenance into the Foreground pool, matching
+/// the rule that task contexts never promote background maintenance. The
+/// request reserves the search working memory (`working_memory_bytes`,
+/// 256 MiB by default, or the larger blocking-operator budget) plus the
+/// estimated input bytes, one CPU slot and one I/O slot.
+///
+/// - `wait`: what admission does when the pool is short. The default,
+///   [`RuntimeAdmissionWait::Refuse`], refuses at once with a retryable
+///   `RuntimeAdmissionRefused` (the behaviour of the entry points without
+///   this argument). A plain refusing caller also yields with `queued_ahead`
+///   to any queued waiter, so it rarely gets in while other maintenance
+///   queues. Pass a wait window at least as long as the longest single
+///   Background hold (an automatic checkpoint, a compaction or another
+///   delta) so the call queues FIFO behind it instead of being refused.
+/// - `deadline` and `cancellation`: bound the whole call. Stopping while
+///   queued returns `RuntimeTaskStopped` and applies nothing; the store lock
+///   wait honours them too.
+///
+/// The queue rank is also fixed at `Background`: the governor never ranks a
+/// request above its pool, so waiters for this call queue FIFO with other
+/// Background maintenance.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct SearchMaintenanceAdmission {
+    pub wait: RuntimeAdmissionWait,
+    pub deadline: Option<Instant>,
+    pub cancellation: Option<hawdb_core::RuntimeCancellationToken>,
+}
+
+impl Default for SearchMaintenanceAdmission {
+    fn default() -> Self {
+        Self {
+            wait: RuntimeAdmissionWait::Refuse,
+            deadline: None,
+            cancellation: None,
+        }
+    }
+}
+
+impl SearchMaintenanceAdmission {
+    /// Refuses at once when capacity is short, like the plain entry points.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Waits up to `timeout` (from now) in the admission queue.
+    pub fn with_wait(self, timeout: std::time::Duration) -> Self {
+        let wait = Instant::now()
+            .checked_add(timeout)
+            .map_or(RuntimeAdmissionWait::Unbounded, RuntimeAdmissionWait::Until);
+        self.with_wait_policy(wait)
+    }
+
+    pub fn with_wait_policy(mut self, wait: RuntimeAdmissionWait) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn with_cancellation(mut self, cancellation: hawdb_core::RuntimeCancellationToken) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// The task context the admission and the maintenance run under. Its
+    /// admission priority and queue rank are pinned to `Background`.
+    pub(super) fn task_context(&self) -> RuntimeTaskContext {
+        RuntimeTaskContext::new(self.cancellation.clone().unwrap_or_default(), self.deadline)
+            .with_admission_priority(RuntimeWorkPriority::Background)
+            .with_admission_queue_priority(RuntimeWorkPriority::Background)
+            .with_admission_wait_policy(self.wait)
     }
 }
 
@@ -93,6 +175,10 @@ impl OutOfCoreSearchProjection {
         self.maintenance.as_ref().ok_or_else(|| {
             HawDBError::Semantic("qualified out-of-core search is not a maintenance target".into())
         })?;
+        #[cfg(test)]
+        if let Some(error) = super::search_refresh_health::refresh_fault::take() {
+            return Err(error);
+        }
         SearchOutOfCoreReader::refresh_shared(&mut self.reader)
     }
 }
@@ -102,72 +188,179 @@ impl EmbeddedStoreHandle {
     /// Large artifact reads run without holding the store's write lock. Queries
     /// keep their pinned generation, and a concurrent publisher makes the
     /// compaction fail its generation check instead of replacing newer data.
+    ///
+    /// # Admission and memory
+    ///
+    /// After pinning the reader (below), the call admits one Background
+    /// Maintenance permit of `max(blocking_operator_bytes, working_memory_bytes)`
+    /// under the task's admission policy, holding no store lock. With the default `RuntimeAdmissionWait::Refuse`, a
+    /// governor without that memory refuses at once with a retryable
+    /// `RuntimeAdmissionRefused` before anything is selected or built. The
+    /// build then charges every significant buffer, including the complete
+    /// DiskANN construction bound, to a ledger capped at `working_memory_bytes`
+    /// and refuses with `ResourceBudgetExceeded` rather than growing past it.
+    /// The build runs under this permit (`SearchGenerationAdmission::from_permit`),
+    /// so the compaction's own generation cleanup reclaims the superseded
+    /// generations (#2098).
+    ///
+    /// # Store lock
+    ///
+    /// The store write lock is taken twice, only around reader refreshes: at
+    /// the start, to attach the durable head (a no-op when unchanged), pin the
+    /// store's immutable reader and read the maintenance configuration; and
+    /// after publication, to attach the new generation. It is never held while
+    /// admitting, selecting or building. Waiting for
+    /// it honours the task: cancellation or the task deadline stops the wait
+    /// with `RuntimeTaskStopped`. At the start nothing has been built yet. If
+    /// the closing wait stops, the compaction's result is still returned: the
+    /// merge does not change search results, and the store attaches the new
+    /// generation at its next refresh (the next delta or compaction).
+    ///
+    /// # Selection
+    ///
+    /// Selection only picks a merge whose stored vectors fit the DiskANN
+    /// build bound: `rabitq_build_memory_bytes` (128 MiB by default, capped by
+    /// what `working_memory_bytes` leaves after `lexical_build_memory_bytes`),
+    /// the backend's degree and beam, and the projection's dimension. A wider
+    /// run shrinks to a fitting prefix. When no run fits, the call returns `Ok`
+    /// with stop reason
+    /// `SearchOutOfCoreSegmentCompactionStopReason::NoEligibleSegments` and
+    /// does no work. It is never refused for the vector build budget, so a
+    /// periodic host does not loop on a refusal.
+    /// `ScheduledSearchOutOfCoreSegmentCompactionReport::skipped_for_vector_budget`
+    /// tells "nothing to merge" (0) from "blocked by the budget" (> 0).
+    ///
+    /// The database's local QoS scheduler admits the merge in slices no
+    /// larger than its per-work, class and total background limits (#2155),
+    /// so a merge with more source documents than the per-work limit still
+    /// runs. A later slice deferred for more than 5 seconds fails the call
+    /// with a retryable `RuntimeAdmissionRefused` and halves the next round's
+    /// selection input, as a deadline stop does. The tenant budget in `hint`
+    /// is checked against the whole merge. Every round that does not complete
+    /// a merge, including one whose merges the vector build budget blocks,
+    /// advances
+    /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`;
+    /// after a failed round read it with
+    /// [`Self::search_compaction_unfinished_rounds`].
     pub fn compact_search_projection_segments_with_context(
         &self,
         policy: crate::search::SearchOutOfCoreSegmentCompactionPolicy,
         hint: hawdb_qos::BackgroundWorkHint,
         task: RuntimeTaskContext,
     ) -> Result<crate::search::ScheduledSearchOutOfCoreSegmentCompactionReport> {
-        let permit = self.admit_search_projection_maintenance_context(
-            RuntimeWorkPriority::Background,
-            0,
-            &task,
-        )?;
-        let (path, options, scheduler) = {
-            let store = self.read_store()?;
+        let (reader, options, scheduler, (governor, request)) = {
+            let mut store = self.write_store_with_task(&task)?;
             store.graph.check_runtime_context(&task)?;
-            let (path, options) = store
+            let options = store
                 .out_of_core_search_projection
                 .as_ref()
                 .and_then(|projection| projection.maintenance.as_ref())
+                .map(|(_, options)| options.clone())
                 .ok_or_else(|| {
                     HawDBError::Semantic(
                         "segment compaction requires incremental search maintenance".into(),
                     )
                 })?;
+            // Attach the durable head (a no-op when it is unchanged) and pin
+            // the store's immutable snapshot instead of opening a second,
+            // uncharged reader over every segment.
+            store.refresh_incremental_search_reader()?;
+            let reader = store
+                .out_of_core_search_projection
+                .as_ref()
+                .map(|projection| projection.reader.clone())
+                .ok_or_else(|| {
+                    HawDBError::Semantic("incremental search maintenance is not configured".into())
+                })?;
             (
-                path.clone(),
-                options.clone(),
+                reader,
+                options,
                 store.graph.database().local_qos_scheduler(),
+                {
+                    let (governor, request) =
+                        store.search_maintenance_request(RuntimeWorkPriority::Background, 0);
+                    (governor, request.with_label("search_compaction"))
+                },
             )
+            // The store lock is released here, before admission and build.
         };
-        let projection = OutOfCoreSearchProjection::open_incremental(&path, options.clone())?;
-        let task = permit.bind_task_context(task).with_memory_reservation(
-            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0),
-        );
-        let result =
-            SearchOutOfCoreGenerationWriter::compact_scheduled_background_segments_with_context(
-                &projection.reader,
+        // Admit without holding the store guard, so a waiting caller never
+        // blocks the writer whose permit it waits for.
+        let permit = std::sync::Arc::new(admit_runtime(&governor, request, &task)?);
+        let lock_task = task.clone();
+        let task = task.with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
+            options.working_memory_bytes.get(),
+            0,
+        ));
+        let result = SearchGenerationAdmission::from_permit(permit.clone())
+            .compact_scheduled_background_segments(
+                &reader,
                 &scheduler,
                 policy,
                 hint,
                 options.build_options,
                 task,
             );
+        drop(reader);
         // Publication may have completed even if its response was lost. Refresh
         // on execution errors too; never infer rollback from an error alone.
-        let mut store = self.write_store()?;
-        store.refresh_incremental_search_reader()?;
+        match self.write_store_with_task(&lock_task) {
+            Ok(mut store) => store.refresh_incremental_search_reader()?,
+            // A merge leaves search results unchanged; the next refresh
+            // attaches it. Report what the compaction itself did.
+            Err(HawDBError::RuntimeTaskStopped(_)) => {}
+            Err(error) => return Err(error),
+        }
+        drop(permit);
         result
     }
 
+    /// Consecutive scheduled compaction rounds of this store's incremental
+    /// search projection that did not complete a merge (#2155), as
+    /// `ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`
+    /// reports it. A failed round returns no report, so a host reads the
+    /// count here. Zero after a completed merge or a round with nothing to
+    /// merge, or before any round in this process. A round whose merges are
+    /// all blocked by the vector build budget (`NoEligibleSegments` with a
+    /// positive `skipped_for_vector_budget`) counts as unfinished. Read-only: it takes the
+    /// store's read lock briefly and no admission.
+    pub fn search_compaction_unfinished_rounds(&self) -> Result<u64> {
+        let store = self.read_store()?;
+        let root = store
+            .out_of_core_search_projection
+            .as_ref()
+            .and_then(|projection| projection.maintenance.as_ref())
+            .map(|(root, _)| root)
+            .ok_or_else(|| {
+                HawDBError::Semantic("incremental search maintenance is not configured".into())
+            })?;
+        Ok(
+            crate::search::SearchOutOfCoreGenerationWriter::consecutive_unfinished_compaction_rounds(
+                root,
+            ),
+        )
+    }
+
+    /// The live segments of this store's out-of-core search projection
+    /// (#2140), or `None` when the store has no out-of-core search projection.
+    /// See [`EmbeddedStore::search_projection_segment_counts`].
+    ///
+    /// Read-only: it takes the store's read lock briefly and no runtime
+    /// admission, so it stays readable while background maintenance holds
+    /// its permit or the background slot.
+    pub fn search_projection_segment_counts(
+        &self,
+    ) -> Result<Option<crate::search::SearchProjectionSegmentCounts>> {
+        Ok(self.read_store()?.search_projection_segment_counts())
+    }
+
+    /// Admits a search delta publication (labelled `search_delta`).
     pub(super) fn admit_search_projection_maintenance(
         &self,
         input_bytes: usize,
     ) -> Result<RuntimePermit> {
-        self.admit_search_projection_maintenance_with_priority(
-            RuntimeWorkPriority::Background,
-            input_bytes,
-        )
-    }
-
-    pub(super) fn admit_search_projection_maintenance_with_priority(
-        &self,
-        priority: RuntimeWorkPriority,
-        input_bytes: usize,
-    ) -> Result<RuntimePermit> {
         self.admit_search_projection_maintenance_context(
-            priority,
+            RuntimeWorkPriority::Background,
             input_bytes,
             &RuntimeTaskContext::default(),
         )
@@ -182,24 +375,68 @@ impl EmbeddedStoreHandle {
         input_bytes: usize,
         task_context: &RuntimeTaskContext,
     ) -> Result<RuntimePermit> {
-        let (governor, working) = {
+        self.admit_search_projection_maintenance_labelled(
+            priority,
+            input_bytes,
+            task_context,
+            "search_delta",
+        )
+    }
+
+    /// [`Self::admit_search_projection_maintenance_context`] labelled for
+    /// `active_background_tasks`.
+    pub(super) fn admit_search_projection_maintenance_labelled(
+        &self,
+        priority: RuntimeWorkPriority,
+        input_bytes: usize,
+        task_context: &RuntimeTaskContext,
+        label: &'static str,
+    ) -> Result<RuntimePermit> {
+        let (governor, request) = {
             let store = self.read_store()?;
-            let configured = store.incremental_search_memory_bytes();
-            let working = u64::try_from(
-                store
-                    .graph
-                    .database()
-                    .config()
-                    .execution_memory
-                    .blocking_operator_bytes
-                    .get(),
-            )
-            .unwrap_or(u64::MAX)
-            .max(configured);
-            (store.graph.runtime_governor().clone(), working)
+            store.search_maintenance_request(priority, input_bytes)
         };
-        admit_runtime(
-            &governor,
+        admit_runtime(&governor, request.with_label(label), task_context)
+    }
+}
+
+impl EmbeddedStore {
+    /// The live segments of this store's out-of-core search projection, read
+    /// from the manifest of the reader the store currently serves (#2140), or
+    /// `None` when the store has no out-of-core search projection.
+    ///
+    /// The served reader is the attached head: every delta, catch-up and
+    /// compaction step refreshes it after publishing, but a generation
+    /// published by another writer is not visible until the next refresh.
+    /// Unlike counting `search_projection_segments.<N>.hawdb` files, this
+    /// excludes retired generations that cleanup has not reclaimed yet.
+    pub fn search_projection_segment_counts(
+        &self,
+    ) -> Option<crate::search::SearchProjectionSegmentCounts> {
+        self.out_of_core_search_projection
+            .as_ref()
+            .map(|projection| projection.reader.segment_counts())
+    }
+
+    /// The governor and the request that admit search projection maintenance:
+    /// `max(blocking_operator_bytes, working_memory_bytes) + input_bytes`.
+    fn search_maintenance_request(
+        &self,
+        priority: RuntimeWorkPriority,
+        input_bytes: usize,
+    ) -> (RuntimeGovernor, RuntimeWorkRequest) {
+        let working = u64::try_from(
+            self.graph
+                .database()
+                .config()
+                .execution_memory
+                .blocking_operator_bytes
+                .get(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(self.incremental_search_memory_bytes());
+        (
+            self.graph.runtime_governor().clone(),
             RuntimeWorkRequest::new(priority, RuntimeWorkKind::Maintenance)
                 .with_cpu_slots(1)
                 .with_memory_bytes(
@@ -207,33 +444,20 @@ impl EmbeddedStoreHandle {
                 )
                 .with_io_slots(1)
                 .with_blocking(true),
-            task_context,
         )
     }
-}
 
-impl EmbeddedStore {
     pub(super) fn refresh_incremental_search_reader(&mut self) -> Result<()> {
         let projection = self.out_of_core_search_projection.as_mut().ok_or_else(|| {
             HawDBError::Semantic("incremental search maintenance is not configured".into())
         })?;
-        match projection.refresh_reader() {
-            Ok(_) => {}
-            Err(error @ HawDBError::FileDescriptors(_)) => {
-                // Refresh leaves the old immutable reader intact. Keep its
-                // native pins and maintenance configuration so releasing a long
-                // read allows the same handle to retry; propagate the resource
-                // refusal rather than pretending the durable head was attached.
-                return Err(error);
-            }
-            Err(error) => {
-                // Keep published evidence on disk, but do not serve a stale
-                // generation after failing to attach the durable head.
-                self.out_of_core_search_projection = None;
-                return Err(error);
-            }
-        }
-        Ok(())
+        // A failed refresh leaves the old immutable reader intact, whatever
+        // the cause (#2117). Keep serving it, with its native pins and
+        // maintenance configuration, so the same handle can retry once the
+        // cause is fixed; propagate the error rather than pretending the
+        // durable head was attached, and report it in `runtime_status()`.
+        let result = projection.refresh_reader().map(|_| ());
+        self.record_search_projection_refresh(result)
     }
 
     fn incremental_search_memory_bytes(&self) -> u64 {
@@ -253,6 +477,7 @@ impl EmbeddedStore {
         &mut self,
         delta: SearchProjectionDelta,
         permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
     ) -> Result<SearchProjectionDeltaReport> {
         // A previous response may have been lost after publication. Re-read the
         // durable head before retrying instead of assuming that it rolled back.
@@ -267,9 +492,15 @@ impl EmbeddedStore {
         // the permit lets cleanup verify under it (#1755): a governor-bound
         // task without its permit forms no read admission, so every embedded
         // incremental publication used to refuse its generation cleanup.
-        let task = RuntimeTaskContext::default().with_memory_reservation(
-            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0),
-        );
+        // The caller's deadline and cancellation bound the build; the plain
+        // entry points pass a default context.
+        let task =
+            caller
+                .clone()
+                .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
+                    options.working_memory_bytes.get(),
+                    0,
+                ));
         let result = SearchGenerationAdmission::from_permit(permit)
             .prepare_update_with_context(
                 &projection.reader,
@@ -290,6 +521,7 @@ impl EmbeddedStore {
         max_batches: usize,
         mut hydrator: F,
         permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
     ) -> Result<SearchProjectionCatchUpReport>
     where
         F: FnMut(
@@ -308,7 +540,7 @@ impl EmbeddedStore {
         })?;
         let start = projection.freshness();
         let graph_epoch = self.graph.database().commit_epoch()?;
-        let task = permit.bind_task_context(RuntimeTaskContext::default());
+        let task = permit.bind_task_context(caller.clone());
         let mut batch_count = 0usize;
         let mut operation_count = 0usize;
         while batch_count < max_batches {
@@ -337,7 +569,7 @@ impl EmbeddedStore {
                     &self.externally_owned_search_kinds,
                 )?;
             drop(snapshot);
-            self.apply_incremental_search_delta(delta, permit.clone())?;
+            self.apply_incremental_search_delta(delta, permit.clone(), caller)?;
             batch_count = batch_count.saturating_add(1);
             operation_count = operation_count.saturating_add(count);
         }
@@ -356,6 +588,7 @@ impl EmbeddedStore {
     pub(super) fn admit_incremental_search_maintenance(
         &self,
         input_bytes: usize,
+        label: &'static str,
     ) -> Result<RuntimePermit> {
         self.graph.try_admit_runtime(
             RuntimeWorkRequest::background_maintenance(
@@ -363,7 +596,8 @@ impl EmbeddedStore {
                     .saturating_add(u64::try_from(input_bytes).unwrap_or(u64::MAX)),
             )
             .with_io_slots(1)
-            .with_blocking(true),
+            .with_blocking(true)
+            .with_label(label),
         )
     }
 }

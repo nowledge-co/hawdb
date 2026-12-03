@@ -82,12 +82,16 @@ struct BudgetOverride(PathBuf);
 
 impl BudgetOverride {
     fn new(path: &Path, bytes: u64) -> Self {
+        // Database opens canonicalize the project root. Match that identity,
+        // including macOS /var -> /private/var temporary-directory aliases.
+        std::fs::create_dir_all(path).unwrap();
+        let path = std::fs::canonicalize(path).unwrap();
         let config = RelationalRowPagePublicationConfig {
             max_dirty_bytes: NonZeroU64::new(bytes).unwrap(),
             ..Default::default()
         };
-        set_relational_row_publication_config_override_for_test(path, Some(config));
-        Self(path.to_path_buf())
+        set_relational_row_publication_config_override_for_test(&path, Some(config));
+        Self(path)
     }
 }
 

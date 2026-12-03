@@ -183,6 +183,9 @@ pub enum PhysicalPlan {
         resource_profile: crate::VectorExecutionResourceProfile,
     },
     VectorIndexScan(Box<crate::VectorIndexScan<PhysicalPlan>>),
+    CreateNodes {
+        nodes: Vec<crate::NodeCreate>,
+    },
     CreateNode {
         label: String,
         properties: BTreeMap<String, Value>,

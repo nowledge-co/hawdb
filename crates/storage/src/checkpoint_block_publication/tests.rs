@@ -809,3 +809,530 @@ fn refuses_a_generation_with_an_unverified_spill_closure() {
     ));
     cleanup(&root);
 }
+
+#[test]
+fn enumerates_metadata_closure_without_reading_data_blocks() {
+    let root = test_root("generation-references");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert_eq!(references.generation(), 7);
+    assert_eq!(references.manifest(), published.manifest());
+    assert_eq!(references.table(), published.table());
+    assert_eq!(references.descriptors(), published.descriptors());
+    assert_eq!(references.block_count(), 2);
+    assert_eq!(references.blocks().len(), 2);
+    assert!(!references.descriptor_pages().is_empty());
+
+    std::fs::remove_file(store.object_path(references.blocks()[0])).unwrap();
+    // Reachability enumeration stays metadata-only; full verification fails.
+    checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert!(verify_checkpoint_block_generation(&store, published.manifest()).is_err());
+
+    cleanup(&root);
+}
+
+#[test]
+fn reference_enumeration_rejects_missing_descriptor_pages() {
+    let root = test_root("generation-references-page");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    std::fs::remove_file(store.object_path(references.descriptor_pages()[0])).unwrap();
+    assert!(checkpoint_block_generation_references(&store, published.manifest()).is_err());
+    cleanup(&root);
+}
+
+#[test]
+fn reclamation_retains_the_complete_generation_closure() {
+    for via_durable_manifest in [false, true] {
+        let root = test_root(if via_durable_manifest {
+            "reclaim-durable"
+        } else {
+            "reclaim-manifest"
+        });
+        let mut store = ImmutableObjectStore::open(&root).unwrap();
+        let published = publish_test_generation(&mut store);
+        let root_reference = if via_durable_manifest {
+            let manifest_bytes = checkpoint_block_manifest::encode(
+                &checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut durable = crate::durable_manifest::DurableManifest::initial_generation();
+            durable.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+            durable.checkpoint_block_manifest_encoded_len = Some(manifest_bytes.len() as u64);
+            durable.checkpoint_block_manifest_encoded_sha256 = Some(published.manifest().sha256);
+            let text = durable.encode();
+            let reference = ObjectReference::for_bytes(
+                ObjectKind::DurableManifest,
+                ObjectKind::DurableManifest.current_format_version(),
+                text.as_bytes(),
+            );
+            store.publish(reference, text.as_bytes()).unwrap();
+            reference
+        } else {
+            published.manifest()
+        };
+        let inventory = store.inventory(256, 64 * 1024 * 1024).unwrap();
+        let report = store
+            .reclaim_unreachable(&inventory.objects, &[root_reference])
+            .unwrap();
+        assert_eq!(report.reclaimed_objects, 0);
+        assert_eq!(report.retained_objects, inventory.objects.len() as u64);
+        for reference in &inventory.objects {
+            store.verify_stored(*reference).unwrap();
+        }
+
+        let report = store.reclaim_unreachable(&inventory.objects, &[]).unwrap();
+        assert_eq!(report.reclaimed_objects, inventory.objects.len() as u64);
+        cleanup(&root);
+    }
+}
+
+fn xorshift(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
+}
+
+#[test]
+#[ignore = "manual mutation campaign; run through its Bazel target"]
+fn checkpoint_block_generation_mutation_campaign() {
+    let root = test_root("mutation-campaign");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let published = publish_test_generation(&mut store);
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    let mut objects: Vec<ObjectReference> = vec![published.manifest(), references.table()];
+    objects.extend(references.descriptors().iter().map(|d| d.reference()));
+    objects.extend(references.descriptor_pages().iter().copied());
+    objects.extend(references.blocks().iter().copied());
+    let mut state = 0x5eed_1234_abcd_9876u64;
+    for iteration in 0..2_000u64 {
+        let index = (xorshift(&mut state) as usize) % objects.len();
+        let reference = objects[index];
+        let path = store.object_path(reference);
+        let original = std::fs::read(&path).unwrap();
+        let mut mutated = original.clone();
+        let mutations = 1 + (xorshift(&mut state) as usize % 4);
+        for _ in 0..mutations {
+            let offset = (xorshift(&mut state) as usize) % mutated.len();
+            let mask = (xorshift(&mut state) as u8) | 1;
+            mutated[offset] ^= mask;
+        }
+        std::fs::write(&path, &mutated).unwrap();
+        assert!(
+            verify_checkpoint_block_generation(&store, published.manifest()).is_err(),
+            "iteration {iteration} mutation of {reference:?} was accepted"
+        );
+        std::fs::write(&path, &original).unwrap();
+        verify_checkpoint_block_generation(&store, published.manifest()).unwrap();
+    }
+    // Decoder truncation and extension never panic and always refuse.
+    let block = std::fs::read(store.object_path(references.blocks()[0])).unwrap();
+    let table = std::fs::read(store.object_path(references.table())).unwrap();
+    let manifest = std::fs::read(store.object_path(published.manifest())).unwrap();
+    assert!(checkpoint_block::decode(&block[..block.len() - 1]).is_err());
+    let mut extended = block;
+    extended.push(0);
+    assert!(checkpoint_block::decode(&extended).is_err());
+    assert!(checkpoint_block_table::decode(&table[..table.len() - 1]).is_err());
+    let mut extended = table;
+    extended.push(0);
+    assert!(checkpoint_block_table::decode(&extended).is_err());
+    assert!(checkpoint_block_manifest::decode(&manifest[..manifest.len() - 1]).is_err());
+    let mut extended = manifest;
+    extended.push(0);
+    assert!(checkpoint_block_manifest::decode(&extended).is_err());
+    cleanup(&root);
+}
+
+#[test]
+fn bounded_sweep_retains_block_closure_when_metadata_budget_is_exhausted() {
+    let root = test_root("bounded-metadata");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut entries = CheckpointBlockEntries::new();
+    let records = (0..300u64)
+        .map(|key| (key, b"payload".as_slice()))
+        .collect::<Vec<_>>();
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(CheckpointBlockKind::CanonicalNodes, records, config(1)),
+        &mut entries,
+    )
+    .unwrap();
+    let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert!(references.descriptor_pages().len() > 1);
+    // Exhaust after the manifest/table, then after the first descriptor page.
+    let manifest =
+        checkpoint_block_manifest::decode(&store.read(published.manifest()).unwrap()).unwrap();
+    let base_budget = published.manifest().byte_length + references.table().byte_length;
+    let first_descriptor_bytes = manifest.descriptors()[0].reference().byte_length;
+    for allowance in [base_budget, base_budget + first_descriptor_bytes] {
+        let mut remaining = allowance;
+        assert!(matches!(
+            checkpoint_block_generation_references_with_budget(
+                &store,
+                published.manifest(),
+                &mut remaining
+            ),
+            Err(CheckpointBlockPublicationError::MetadataBudgetExceeded)
+        ));
+    }
+    let orphan = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"orphan");
+    store.publish(orphan, b"orphan").unwrap();
+    let inventory = store.inventory(1_000, 64 * 1024 * 1024).unwrap();
+    let budget = crate::immutable_object::ObjectSweepBudget {
+        max_objects: 16,
+        max_bytes: 64 * 1024 * 1024,
+        max_verified_reachable_bytes: 0,
+        max_closure_metadata_bytes: 0,
+        skip_unverifiable: false,
+    };
+    let mut before_first_unlink = || Ok(());
+    let report = store
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &crate::branch_abandonment::QuarantinedObjects::default(),
+            budget,
+            &mut before_first_unlink,
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.reclaimed_objects, 1);
+    assert_eq!(report.reclaimed_bytes, b"orphan".len() as u64);
+    assert!(report.retained_objects >= 300);
+    for reference in inventory.objects.iter().filter(|reference| {
+        matches!(
+            reference.kind,
+            ObjectKind::CheckpointBlock
+                | ObjectKind::CheckpointBlockTable
+                | ObjectKind::CheckpointBlockManifest
+                | ObjectKind::CheckpointBlockDescriptor
+        )
+    }) {
+        store.verify_stored(*reference).unwrap();
+    }
+    assert!(store.verify_stored(orphan).is_err());
+
+    // A later pass with a real metadata budget expands the closure and makes
+    // progress on block-kind garbage without touching the live generation.
+    let orphan_block = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"unreachable block",
+    );
+    store.publish(orphan_block, b"unreachable block").unwrap();
+    let budget = crate::immutable_object::ObjectSweepBudget {
+        max_objects: 16,
+        max_bytes: 64 * 1024 * 1024,
+        max_verified_reachable_bytes: 0,
+        max_closure_metadata_bytes: u64::MAX,
+        skip_unverifiable: false,
+    };
+    let report = store
+        .sweep_unreachable_bounded(
+            &[published.manifest()],
+            &crate::branch_abandonment::QuarantinedObjects::default(),
+            budget,
+            &mut before_first_unlink,
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.reclaimed_objects, 1);
+    assert!(store.verify_stored(orphan_block).is_err());
+    for reference in inventory.objects.iter().filter(|reference| {
+        matches!(
+            reference.kind,
+            ObjectKind::CheckpointBlock
+                | ObjectKind::CheckpointBlockTable
+                | ObjectKind::CheckpointBlockManifest
+                | ObjectKind::CheckpointBlockDescriptor
+        )
+    }) {
+        store.verify_stored(*reference).unwrap();
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quotas() {
+    use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
+    let root = test_root("automatic-metadata-progress");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let records = (0..37_000u64)
+        .map(|key| (key, b"payload".as_slice()))
+        .collect();
+    let plan = plan(CheckpointBlockKind::CanonicalNodes, records, config(1));
+    // Construct a valid, closed immutable fixture without measuring thousands
+    // of per-block synchronization barriers. This test qualifies mark/sweep,
+    // not publication durability; the ordinary publisher authenticates it.
+    let first = &plan.blocks()[0];
+    store.publish(first.entry().block, first.encoded()).unwrap();
+    for block in &plan.blocks()[1..] {
+        std::fs::write(store.object_path(block.entry().block), block.encoded()).unwrap();
+    }
+    let entries = CheckpointBlockEntries::with_capacity(
+        plan.entries().copied().collect(),
+        MAX_CHECKPOINT_BLOCK_TABLE_ENTRIES,
+    )
+    .unwrap();
+    let published = publish_checkpoint_block_generation(&mut store, 7, 9, entries).unwrap();
+    let references = checkpoint_block_generation_references(&store, published.manifest()).unwrap();
+    assert!(references.table().byte_length > 4 * 1024 * 1024);
+    // Two live roots share their large table and payloads. The old per-root
+    // ledger amplified this sharing and could never fit supported inventories.
+    let binding = CheckpointBlockManifest::from_table_and_descriptors(
+        &store,
+        8,
+        10,
+        &CheckpointBlockTable::new(plan.entries().copied().collect()).unwrap(),
+        published.descriptors().to_vec(),
+    )
+    .unwrap();
+    let encoded = checkpoint_block_manifest::encode(&binding).unwrap();
+    let second = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlockManifest,
+        BLOCK_MANIFEST_FORMAT_VERSION,
+        &encoded,
+    );
+    store.publish(second, &encoded).unwrap();
+    let mut old_entries = CheckpointBlockEntries::new();
+    publish_checkpoint_block_plan(
+        &mut store,
+        planner(
+            CheckpointBlockKind::CanonicalNodes,
+            vec![(100_000, b"old")],
+            config(1),
+        ),
+        &mut old_entries,
+    )
+    .unwrap();
+    let old = publish_checkpoint_block_generation(&mut store, 6, 8, old_entries).unwrap();
+    let old_references = checkpoint_block_generation_references(&store, old.manifest()).unwrap();
+    let mut obsolete = vec![old.manifest(), old_references.table()];
+    obsolete.extend(old_references.blocks().iter().copied());
+    obsolete.extend(
+        old_references
+            .descriptors()
+            .iter()
+            .map(|descriptor| descriptor.reference()),
+    );
+    obsolete.extend(old_references.descriptor_pages().iter().copied());
+    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan block");
+    store.publish(orphan, b"orphan block").unwrap();
+    let roots = [published.manifest(), second];
+    let evidence = Default::default();
+    let mut progress = BlockMarkProgress::default();
+    // Automatic jobs deliberately do not admit mark memory. A zero memory
+    // reservation must not create an endless retry on an otherwise valid root.
+    let task = hawdb_core::RuntimeTaskContext::default()
+        .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0));
+    progress.configure(crate::background::CheckpointWorkContext::new(task.clone()));
+    for _ in 0..16 {
+        assert!(matches!(
+            store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || panic!(
+                "unlink barrier before full closure"
+            )),
+            Ok(AutomaticSweepStep::Pending)
+        ));
+        assert!(store.object_path(orphan).exists());
+        assert!(obsolete.iter().all(|r| store.object_path(*r).exists()));
+    }
+    task.cancellation().cancel();
+    assert!(store
+        .automatic_sweep_step(&roots, &evidence, &mut progress, &mut || panic!(
+            "cancelled mark cannot unlink"
+        ))
+        .is_err());
+    assert!(store.object_path(orphan).exists());
+    assert!(obsolete.iter().all(|r| store.object_path(*r).exists()));
+    progress.configure(crate::background::CheckpointWorkContext::new(
+        hawdb_core::RuntimeTaskContext::default()
+            .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(0, 0)),
+    ));
+    let mut barriers = 0;
+    let mut steps = 0;
+    let report = loop {
+        // Each call models a dispatch boundary; progress survives reopening
+        // the facade, with no per-pass byte quota and no lost decoder offset.
+        let result = store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || {
+            barriers += 1;
+            Ok(())
+        });
+        steps += 1;
+        assert!(
+            steps < 500_000,
+            "automatic closure made no eventual progress"
+        );
+        match result.unwrap() {
+            AutomaticSweepStep::Pending => {
+                if barriers == 0 {
+                    assert!(store.object_path(orphan).exists());
+                    assert!(obsolete.iter().all(|r| store.object_path(*r).exists()));
+                }
+                if steps % 10_000 == 0 {
+                    store = ImmutableObjectStore::open(&root).unwrap();
+                }
+            }
+            AutomaticSweepStep::Complete(report) => break report,
+        }
+    };
+    assert!(
+        steps > 37_000,
+        "fixture did not cross cooperative boundaries"
+    );
+    assert_eq!(barriers, 1);
+    assert!(!report.retry_required);
+    assert!(!store.object_path(orphan).exists());
+    assert!(obsolete.iter().all(|r| !store.object_path(*r).exists()));
+    for live in roots {
+        verify_checkpoint_block_generation(&store, live).unwrap();
+    }
+    // A same-length mutation after a yielded mark must never let a cached
+    // closure authorize unlink. Keep every candidate as corruption evidence.
+    store.publish(orphan, b"orphan block").unwrap();
+    for _ in 0..16 {
+        assert!(matches!(
+            store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || panic!(
+                "incomplete closure"
+            )),
+            Ok(AutomaticSweepStep::Pending)
+        ));
+    }
+    let path = store.object_path(references.table());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[20] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let error = loop {
+        match store.automatic_sweep_step(&roots, &evidence, &mut progress, &mut || {
+            panic!("corrupt live closure cannot unlink")
+        }) {
+            Err(error) => break error,
+            Ok(AutomaticSweepStep::Pending) => {}
+            Ok(AutomaticSweepStep::Complete(_)) => panic!("corrupt closure accepted"),
+        }
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("bucket range endpoints are inverted")
+            || error
+                .to_string()
+                .contains("metadata changed during authentication"),
+        "{error}"
+    );
+    assert!(store.object_path(orphan).exists());
+    drop(progress);
+    cleanup(&root);
+}
+
+#[test]
+fn automatic_sweep_restarts_before_unlink_when_a_candidate_becomes_live() {
+    use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
+    let root = test_root("automatic-root-change");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let mut publish = |key, payload: &'static [u8]| {
+        let mut entries = CheckpointBlockEntries::new();
+        publish_checkpoint_block_plan(
+            &mut store,
+            planner(
+                CheckpointBlockKind::CanonicalNodes,
+                vec![(key, payload)],
+                config(1),
+            ),
+            &mut entries,
+        )
+        .unwrap();
+        publish_checkpoint_block_generation(&mut store, key, key, entries)
+            .unwrap()
+            .manifest()
+    };
+    let first = publish(1, b"first");
+    let second = publish(2, b"second");
+    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    store.publish(orphan, b"orphan").unwrap();
+    let mut progress = BlockMarkProgress::default();
+    let mut barriers = 0;
+    while barriers == 0 {
+        assert!(matches!(
+            store
+                .automatic_sweep_step(&[first], &Default::default(), &mut progress, &mut || {
+                    barriers += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            AutomaticSweepStep::Pending
+        ));
+    }
+    assert!(store.object_path(second).exists());
+    assert!(store.object_path(orphan).exists());
+    // The collector yielded after authentication and its barrier. Publication
+    // now selects the formerly unreachable generation; the next dispatch must
+    // discard the old deletion inventory and establish the new full closure.
+    loop {
+        match store
+            .automatic_sweep_step(
+                &[first, second],
+                &Default::default(),
+                &mut progress,
+                &mut || {
+                    barriers += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        {
+            AutomaticSweepStep::Pending => {}
+            AutomaticSweepStep::Complete(report) => {
+                assert!(!report.retry_required);
+                assert_eq!(report.reclaimed_objects, 1);
+                break;
+            }
+        }
+    }
+    assert_eq!(barriers, 2);
+    for live in [first, second] {
+        verify_checkpoint_block_generation(&store, live).unwrap();
+    }
+    assert!(!store.object_path(orphan).exists());
+    cleanup(&root);
+}
+
+#[test]
+fn automatic_sweep_retains_a_candidate_replaced_between_dispatches() {
+    use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
+    let root = test_root("automatic-candidate-change");
+    let mut store = ImmutableObjectStore::open(&root).unwrap();
+    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    store.publish(orphan, b"orphan").unwrap();
+    let mut progress = BlockMarkProgress::default();
+    let mut barrier = false;
+    while !barrier {
+        assert!(matches!(
+            store
+                .automatic_sweep_step(&[], &Default::default(), &mut progress, &mut || {
+                    barrier = true;
+                    Ok(())
+                })
+                .unwrap(),
+            AutomaticSweepStep::Pending
+        ));
+    }
+    let replacement = root.join("foreign-object");
+    std::fs::write(&replacement, b"change").unwrap();
+    std::fs::rename(replacement, store.object_path(orphan)).unwrap();
+    let error = store
+        .automatic_sweep_step(&[], &Default::default(), &mut progress, &mut || {
+            panic!("barrier must not be repeated")
+        })
+        .err()
+        .expect("replaced candidate accepted");
+    assert!(matches!(error, ImmutableObjectError::ReferenceMismatch));
+    assert_eq!(std::fs::read(store.object_path(orphan)).unwrap(), b"change");
+    cleanup(&root);
+}

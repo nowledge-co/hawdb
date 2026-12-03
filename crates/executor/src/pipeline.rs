@@ -33,6 +33,24 @@ pub enum BatchControl {
 
 pub type BindingBatch = Vec<Binding>;
 
+pub(crate) fn batch_row_budget_error(bytes: usize, budget: usize) -> HawDBError {
+    hawdb_core::ResourceBudgetError {
+        resource: hawdb_core::ResourceBudgetKind::MemoryBytes,
+        scope: hawdb_core::ResourceBudgetScope::Operator,
+        owner: "intermediate row".into(),
+        memory_class: Some(QueryMemoryClass::PipelineBatch.as_str()),
+        requested: bytes as u64,
+        used: 0,
+        budget: budget as u64,
+        budget_option: "ExecutionMemoryConfig.batch_payload_bytes",
+        message: format!(
+            "intermediate row uses {bytes} bytes, exceeding batch_payload_bytes {budget}"
+        ),
+        retryable: false,
+    }
+    .into()
+}
+
 /// Call after admitting the next row's storage. Spare configured slots are
 /// not part of that admission; grow only for the row about to be inserted.
 pub(crate) fn reserve_binding_slot(bindings: &mut BindingBatch) {
@@ -186,10 +204,7 @@ impl TransformBatchBuilder {
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         if bytes > self.payload_bytes {
-            return Err(HawDBError::Execution(format!(
-                "intermediate row uses {bytes} bytes, exceeding batch_payload_bytes {}",
-                self.payload_bytes
-            )));
+            return Err(batch_row_budget_error(bytes, self.payload_bytes));
         }
         if self.used_payload_bytes.saturating_add(bytes) > self.payload_bytes
             && !self.bindings.is_empty()
@@ -374,10 +389,7 @@ impl AccountedBindingBatch {
 
     pub(crate) fn check_row_size(&self, bytes: usize) -> Result<()> {
         if bytes > self.tracker.budget_bytes {
-            return Err(HawDBError::Execution(format!(
-                "intermediate row uses {bytes} bytes, exceeding batch_payload_bytes {}",
-                self.tracker.budget_bytes
-            )));
+            return Err(batch_row_budget_error(bytes, self.tracker.budget_bytes));
         }
         Ok(())
     }

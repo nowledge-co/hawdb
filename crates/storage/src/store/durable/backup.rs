@@ -94,6 +94,7 @@ impl DurableStore {
         let graph_generation = manifest
             .graph_generation()
             .expect("checkpoint has graph identity");
+        let checkpoint_block_manifest = manifest.checkpoint_block_manifest_reference();
         let input = |path: PathBuf| -> Result<CheckpointArtifactInput> {
             let digest = digest_closure_artifact(
                 &path,
@@ -172,18 +173,17 @@ impl DurableStore {
                     .map_err(HawDBError::from_storage_error)
             };
         if manifest.canonical_manifest_encoded_len.is_some() {
+            let mut names = vec![
+                hawdb_storage::canonical::canonical_segment_descriptor_page_file(graph_generation),
+                hawdb_storage::canonical::canonical_segment_descriptor_root_file(graph_generation),
+            ];
+            if checkpoint_block_manifest.is_none() {
+                names.push(canonical_artifact_generation_file(graph_generation));
+            }
             add(
                 &mut plan,
                 CheckpointArtifactFamily::Canonical,
-                map_paths(vec![
-                    canonical_artifact_generation_file(graph_generation),
-                    hawdb_storage::canonical::canonical_segment_descriptor_page_file(
-                        graph_generation,
-                    ),
-                    hawdb_storage::canonical::canonical_segment_descriptor_root_file(
-                        graph_generation,
-                    ),
-                ])?,
+                map_paths(names)?,
             )?;
         } else {
             plan.mark_family_empty(CheckpointArtifactFamily::Canonical)
@@ -466,11 +466,13 @@ impl DurableStore {
                 sources.insert(name.clone(), self.root_path.join(name));
             }
             if self.canonical_manifest_encoded_len.is_some() {
-                sources.insert(
-                    canonical_artifact_generation_file(graph_generation),
-                    self.root_path
-                        .join(canonical_artifact_generation_file(graph_generation)),
-                );
+                if self.checkpoint_block_manifest.is_none() {
+                    sources.insert(
+                        canonical_artifact_generation_file(graph_generation),
+                        self.root_path
+                            .join(canonical_artifact_generation_file(graph_generation)),
+                    );
+                }
                 sources.insert(
                     canonical_manifest_generation_file(graph_generation),
                     self.root_path
@@ -485,6 +487,42 @@ impl DurableStore {
                     ),
                 ] {
                     sources.insert(name.clone(), self.root_path.join(name));
+                }
+                if let Some(block_manifest) = self.checkpoint_block_manifest {
+                    let objects =
+                        crate::immutable_object::ImmutableObjectStore::open(&self.root_path)
+                            .map_err(HawDBError::from_storage_error)?;
+                    let references =
+                        crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                            &objects,
+                            block_manifest,
+                        )
+                        .map_err(HawDBError::from_storage_error)?;
+                    let mut add_reference = |reference| -> Result<()> {
+                        let path = objects.object_path(reference);
+                        let name = path
+                            .strip_prefix(&self.root_path)
+                            .map_err(|_| {
+                                HawDBError::Storage(
+                                    "checkpoint block object is outside its database root".into(),
+                                )
+                            })?
+                            .to_string_lossy()
+                            .into_owned();
+                        sources.insert(name, path);
+                        Ok(())
+                    };
+                    add_reference(block_manifest)?;
+                    add_reference(references.table())?;
+                    for descriptor in references.descriptors() {
+                        add_reference(descriptor.reference())?;
+                    }
+                    for page in references.descriptor_pages() {
+                        add_reference(*page)?;
+                    }
+                    for block in references.blocks() {
+                        add_reference(*block)?;
+                    }
                 }
             }
             if let Some(binding) = self.canonical_adjacency_generation_artifacts {
@@ -590,7 +628,11 @@ impl DurableStore {
             }
             let mut files = Vec::with_capacity(sources.len());
             for (name, source) in sources {
-                files.push(copy_backup_file(&source, &destination.join(&name), &name)?);
+                let target = destination.join(&name);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                files.push(copy_backup_file(&source, &target, &name)?);
             }
             if self.branch_runtime.is_some() {
                 files.push(self.write_checkpoint_backup_wal(destination)?);

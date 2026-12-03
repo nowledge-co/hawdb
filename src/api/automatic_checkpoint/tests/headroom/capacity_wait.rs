@@ -242,10 +242,17 @@ fn assert_cleanup_fences_capacity_growth(phase: Phase) {
     assert_eq!(completion.recv().unwrap(), Phase::Idle);
 }
 
+/// The capacity wait is a liveness bound (#2163): every progress the
+/// drain's builder reports restarts the limit, so a writer is not refused
+/// while the drain advances, however long it takes; the fence still admits
+/// nothing meanwhile. A checkpoint counter update is not drain progress and
+/// does not restart it, and once progress stops the limit expires into the
+/// retryable busy result. (Before #2163 neither renewed: #1637.)
 #[test]
-fn checkpoint_or_builder_progress_does_not_renew_total_capacity_deadline() {
+fn capacity_wait_limit_restarts_at_drain_progress_until_progress_stops() {
     for checkpoint_progress in [false, true] {
-        let control = cleanup_control(Phase::Preparing, capacity_boundary(16 * 1024));
+        let boundary = capacity_boundary(16 * 1024);
+        let control = cleanup_control(Phase::Preparing, boundary);
         let now = Instant::now();
         control.set_frontend_time(now);
         let (waiting, entered) = mpsc::channel();
@@ -261,29 +268,48 @@ fn checkpoint_or_builder_progress_does_not_renew_total_capacity_deadline() {
             entered.recv_timeout(Duration::from_secs(15)).unwrap(),
             Phase::Preparing
         );
-        let progress_at = now + PREPARATION_CAPACITY_WAIT_LIMIT - Duration::from_nanos(1);
-        control.set_frontend_time(progress_at);
-        assert_eq!(
-            entered.recv_timeout(Duration::from_secs(15)).unwrap(),
-            Phase::Preparing
-        );
-        {
-            let mut state = control.lock().unwrap();
-            if checkpoint_progress {
-                state.report.completed_checkpoints += 1;
-            } else {
-                control.work_progress.fetch_add(1, Ordering::Relaxed);
+        // Progress every 4 s keeps the writer waiting for 4 limits' worth
+        // of policy time; each step is past the previous step's first limit.
+        let step = PREPARATION_CAPACITY_WAIT_LIMIT - Duration::from_secs(1);
+        let rounds = if checkpoint_progress { 1 } else { 4 };
+        let mut progress_at = now;
+        for round in 1..=rounds {
+            {
+                let state = &mut control.lock().unwrap();
+                if checkpoint_progress {
+                    state.report.completed_checkpoints += 1;
+                } else {
+                    control.work_progress.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            control.notify_all();
+            progress_at = now + step * round;
+            control.set_frontend_time(progress_at);
+            assert_eq!(
+                entered.recv_timeout(Duration::from_secs(15)).unwrap(),
+                Phase::Preparing
+            );
+            assert!(matches!(
+                completion.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
         }
-        assert_eq!(
-            entered.recv_timeout(Duration::from_secs(15)).unwrap(),
-            Phase::Preparing
-        );
-        // The builder can report progress without freeing serving capacity.
-        // Neither that progress nor a checkpoint counter update renews the
-        // caller's total wait while the capacity predicate remains critical.
-        control.set_frontend_time(now + PREPARATION_CAPACITY_WAIT_LIMIT);
+        let expires = if checkpoint_progress {
+            // A checkpoint counter is not drain progress: the first limit.
+            now + PREPARATION_CAPACITY_WAIT_LIMIT
+        } else {
+            // Past the limit of the first wait, still waiting.
+            control.set_frontend_time(progress_at + Duration::from_secs(1));
+            assert_eq!(
+                entered.recv_timeout(Duration::from_secs(15)).unwrap(),
+                Phase::Preparing
+            );
+            assert!(matches!(
+                completion.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            progress_at + PREPARATION_CAPACITY_WAIT_LIMIT
+        };
+        control.set_frontend_time(expires);
         let result = completion.recv_timeout(Duration::from_secs(15)).unwrap();
         caller.join().unwrap();
         assert!(matches!(
@@ -293,5 +319,87 @@ fn checkpoint_or_builder_progress_does_not_renew_total_capacity_deadline() {
                 ..
             })
         ));
+        let report = control.lock().unwrap().report.clone();
+        assert_eq!(report.capacity_fence_waits, 1);
+        assert_eq!(
+            report.capacity_fence_renewals,
+            if checkpoint_progress { 0 } else { 4 }
+        );
+        assert_eq!(report.capacity_fence_refusals, 1);
+        assert_eq!(
+            report.last_capacity_fence,
+            Some(AutomaticCheckpointCapacityFence {
+                limit: AutomaticCheckpointLimit::OutOfCoreDeltaBytes,
+                used: boundary,
+                max: 16 * 1024,
+            })
+        );
     }
+}
+
+/// Progress renews the capacity limit, but never past the wait's total bound
+/// (#2163): a drain that keeps progressing too slowly to free capacity still
+/// returns the retryable busy result at `CAPACITY_WAIT_TOTAL_LIMIT` (here a
+/// short test override), counted as a refusal.
+#[test]
+fn slowly_progressing_drain_refuses_the_writer_at_the_total_wait_bound() {
+    let total = Duration::from_secs(12);
+    let control = cleanup_control(Phase::Preparing, capacity_boundary(16 * 1024));
+    control.lock().unwrap().capacity_wait_total_for_test = Some(total);
+    let now = Instant::now();
+    control.set_frontend_time(now);
+    let (waiting, entered) = mpsc::channel();
+    control.lock().unwrap().frontend_wait_probe = Some(waiting);
+    let frontend = control.clone();
+    let (finished, completion) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        finished
+            .send(frontend.lock_frontend().map(|state| state.phase))
+            .unwrap();
+    });
+    assert_eq!(
+        entered.recv_timeout(Duration::from_secs(15)).unwrap(),
+        Phase::Preparing
+    );
+    // Progress every 4 s: each renewal is within the 5 s limit, so only the
+    // total bound can end the wait.
+    let step = PREPARATION_CAPACITY_WAIT_LIMIT - Duration::from_secs(1);
+    for round in 1..=2 {
+        control.work_progress.fetch_add(1, Ordering::Relaxed);
+        control.set_frontend_time(now + step * round);
+        assert_eq!(
+            entered.recv_timeout(Duration::from_secs(15)).unwrap(),
+            Phase::Preparing
+        );
+        assert!(matches!(
+            completion.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+    // The last renewal reached 13 s; the total bound ends the wait at 12 s
+    // although progress continues.
+    control.work_progress.fetch_add(1, Ordering::Relaxed);
+    control.set_frontend_time(now + total - Duration::from_nanos(1));
+    assert_eq!(
+        entered.recv_timeout(Duration::from_secs(15)).unwrap(),
+        Phase::Preparing
+    );
+    assert!(matches!(
+        completion.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    control.set_frontend_time(now + total);
+    let result = completion.recv_timeout(Duration::from_secs(15)).unwrap();
+    caller.join().unwrap();
+    assert!(matches!(
+        result,
+        Err(HawDBError::BranchBusy {
+            resource: "automatic checkpoint capacity",
+            ..
+        })
+    ));
+    let report = control.lock().unwrap().report.clone();
+    assert_eq!(report.capacity_fence_waits, 1);
+    assert_eq!(report.capacity_fence_renewals, 3);
+    assert_eq!(report.capacity_fence_refusals, 1);
 }

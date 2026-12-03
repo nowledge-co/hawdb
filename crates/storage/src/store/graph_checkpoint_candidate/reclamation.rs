@@ -20,9 +20,87 @@ use super::*;
 #[derive(Debug)]
 pub struct CheckpointReclamationContext {
     durable: DurableStore,
+    job_id: u64,
+    generation_files_reclaimed: bool,
+    generation_cursor: Option<crate::store::durable::GenerationReclamationCursor>,
+    retired_generation_states:
+        std::sync::Mutex<Vec<crate::store::durable::GenerationReclamationCursor>>,
+    complete: bool,
     _branch_lease: Option<Arc<crate::ownership::DatabaseDirectoryLease>>,
     _runtime_owner: Option<Arc<crate::file_descriptors::AdmittedRuntimeOwner>>,
     _file_context: Option<crate::file_descriptors::FileOpenContext>,
+}
+
+impl Drop for CheckpointReclamationContext {
+    fn drop(&mut self) {
+        if let Some(branch) = &self.durable.branch_runtime {
+            branch
+                .block_mark_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_job(self.job_id);
+        }
+        drop(self.take_retired_working_state());
+    }
+}
+
+impl CheckpointReclamationContext {
+    /// Whether the logical job is still discovering/pruning private physical
+    /// generations, before immutable-object marking begins.
+    #[doc(hidden)]
+    pub fn generation_reclamation_pending(&self) -> bool {
+        !self.complete && !self.generation_files_reclaimed
+    }
+    /// Advance urgent discard cleanup directly on its owner. Hosts may bypass
+    /// their background queue while retaining cancellation, native GC custody
+    /// and complete-closure-before-unlink checks. Yield releases publication
+    /// locking without surrendering this job's identity.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_objects_step(
+        &mut self,
+        work: &crate::background::CheckpointWorkContext,
+        should_yield: &dyn Fn() -> bool,
+    ) -> Result<crate::branch_reclamation::ReclamationStep<()>> {
+        use crate::branch_reclamation::ReclamationStep;
+        if self.complete {
+            return Ok(ReclamationStep::Complete(()));
+        }
+        let result = match self._branch_lease.as_deref() {
+            Some(owner) => {
+                self.durable
+                    .reclaim_object_job_step(self.job_id, owner, work, should_yield, false)
+            }
+            None => Ok(ReclamationStep::Complete(())),
+        };
+        if result.is_err() {
+            self.durable.defer_generation_reclamation();
+        }
+        let result = result?;
+        if matches!(result, ReclamationStep::Complete(())) {
+            self.complete = true;
+        }
+        Ok(result)
+    }
+
+    /// Take large discarded mark/sweep collections in constant time. Drop the
+    /// returned owner outside scheduler workers and outside the task-slot lock.
+    #[doc(hidden)]
+    pub fn take_retired_working_state(&self) -> impl Send + use<> {
+        let marks = self.durable.branch_runtime.as_ref().map(|branch| {
+            branch
+                .block_mark_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_discarded()
+        });
+        let generations = std::mem::take(
+            &mut *self
+                .retired_generation_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        (marks, generations)
+    }
 }
 
 impl GraphStore {
@@ -34,8 +112,14 @@ impl GraphStore {
         })?;
         // Cleanup cannot append to the serving WAL or retain its append handle.
         durable.wal_append_file = None;
+        static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(CheckpointReclamationContext {
             durable,
+            job_id: NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            generation_files_reclaimed: false,
+            generation_cursor: None,
+            retired_generation_states: Default::default(),
+            complete: false,
             _branch_lease: self.branch_lease.clone(),
             _runtime_owner: self.branch_runtime_owner.clone(),
             _file_context: self.file_descriptor_context(),
@@ -52,6 +136,23 @@ impl CheckpointCandidate {
         context: &mut CheckpointReclamationContext,
         pinned_reader_generations: &crate::read_view::PhysicalGenerationPins,
     ) -> Result<()> {
+        self.reclaim_published_generations_with_context_and_work(
+            context,
+            pinned_reader_generations,
+            &crate::background::CheckpointWorkContext::default(),
+        )
+    }
+
+    /// The same post-publication cleanup with caller cancellation. Automatic
+    /// mark/sweep is concurrency-controlled and has no memory or byte ceiling;
+    /// physical failures become debt without changing committed publication.
+    #[doc(hidden)]
+    pub fn reclaim_published_generations_with_context_and_work(
+        &self,
+        context: &mut CheckpointReclamationContext,
+        pinned_reader_generations: &crate::read_view::PhysicalGenerationPins,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<()> {
         let (durable, generation, previous) =
             self.reclamation_durable_runtime(&mut context.durable)?;
         durable.reclaim_old_generations(
@@ -59,7 +160,126 @@ impl CheckpointCandidate {
             previous,
             Some(pinned_reader_generations),
             context._branch_lease.as_deref(),
+            Some(work),
         );
+        Ok(())
+    }
+
+    /// Advance one automatic logical reclamation job until a safe scheduler
+    /// boundary. The caller retains this context and task identity on Yield.
+    /// The job has no byte or mark-memory ceiling; concurrency belongs to the
+    /// host's background scheduler. Root-publication locks never cross Yield.
+    #[doc(hidden)]
+    pub fn reclaim_published_generations_step(
+        &self,
+        context: &mut CheckpointReclamationContext,
+        pins: &crate::read_view::PhysicalGenerationPins,
+        work: &crate::background::CheckpointWorkContext,
+        should_yield: &dyn Fn() -> bool,
+    ) -> Result<crate::branch_reclamation::ReclamationStep<()>> {
+        use crate::branch_reclamation::ReclamationStep;
+        let (durable, generation, previous) =
+            self.reclamation_durable_runtime(&mut context.durable)?;
+        if context.complete {
+            return Ok(ReclamationStep::Complete(()));
+        }
+        work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        if !context.generation_files_reclaimed {
+            if !durable
+                .claim_reclamation_job(context.job_id)
+                .unwrap_or(false)
+            {
+                durable.defer_generation_reclamation();
+                context.complete = true;
+                return Ok(ReclamationStep::Complete(()));
+            }
+            if context
+                .generation_cursor
+                .as_ref()
+                .is_some_and(|cursor| !cursor.matches_pins(pins))
+                && let Some(old) = context.generation_cursor.take()
+            {
+                context
+                    .retired_generation_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(old);
+            }
+            if context.generation_cursor.is_none() {
+                match crate::store::durable::GenerationReclamationCursor::new(
+                    durable, generation, previous, pins,
+                ) {
+                    Ok(cursor) => context.generation_cursor = Some(cursor),
+                    Err(_) => {
+                        durable.finish_generation_reclamation_for_job(
+                            crate::store::durable::GenerationReclamationDebt {
+                                retry_required: true,
+                                ..Default::default()
+                            },
+                        );
+                        context.generation_files_reclaimed = true;
+                    }
+                }
+            }
+            while let Some(cursor) = context.generation_cursor.as_mut() {
+                let result = cursor.advance(durable, work);
+                let debt = match result {
+                    Ok(ReclamationStep::Yield) => {
+                        if should_yield() {
+                            return Ok(ReclamationStep::Yield);
+                        }
+                        continue;
+                    }
+                    Ok(ReclamationStep::Complete(debt)) => debt,
+                    Err(_) => {
+                        work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                        crate::store::durable::GenerationReclamationDebt {
+                            retry_required: true,
+                            ..Default::default()
+                        }
+                    }
+                };
+                durable.finish_generation_reclamation_for_job(debt);
+                let old = context
+                    .generation_cursor
+                    .take()
+                    .expect("completed generation cursor");
+                context
+                    .retired_generation_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(old);
+                context.generation_files_reclaimed = true;
+                if should_yield() {
+                    return Ok(ReclamationStep::Yield);
+                }
+            }
+        }
+        let result = match context._branch_lease.as_deref() {
+            Some(owner) => {
+                durable.reclaim_object_job_step(context.job_id, owner, work, should_yield, true)?
+            }
+            None => ReclamationStep::Complete(()),
+        };
+        if matches!(result, ReclamationStep::Complete(())) {
+            context.complete = true;
+        }
+        Ok(result)
+    }
+
+    /// Cancel a cooperative job without discarding its committed publication.
+    #[doc(hidden)]
+    pub fn cancel_reclamation_job(&self, context: &mut CheckpointReclamationContext) -> Result<()> {
+        let (durable, _, _) = self.reclamation_durable_runtime(&mut context.durable)?;
+        if let Some(branch) = &durable.branch_runtime {
+            branch
+                .block_mark_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_job(context.job_id);
+        }
+        durable.defer_generation_reclamation();
+        context.complete = true;
         Ok(())
     }
 

@@ -1417,6 +1417,154 @@ fn user_read_transaction_allows_a_writer_to_commit_before_it_finishes() {
     result.unwrap();
 }
 
+#[test]
+fn user_read_transaction_context_stops_before_the_callback_and_releases_admission() {
+    let handle = app_read_handle();
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph()
+        .runtime_governor()
+        .clone();
+    let cancellation = RuntimeCancellationToken::new();
+    assert!(cancellation.cancel());
+    for (context, expected) in [
+        (
+            RuntimeTaskContext::without_deadline(cancellation),
+            crate::RuntimeCancellationReason::Cancelled,
+        ),
+        (
+            RuntimeTaskContext::with_timeout(std::time::Duration::ZERO),
+            crate::RuntimeCancellationReason::DeadlineExceeded,
+        ),
+    ] {
+        let mut called = false;
+        let result = handle.with_read_transaction_context(4096, &context, |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(crate::HawDBError::RuntimeTaskStopped(reason)) if reason == expected)
+        );
+        assert!(!called, "stopped admission entered the host callback");
+        let resources = governor.snapshot();
+        assert_eq!(resources.active_foreground_tasks, 0);
+        assert_eq!(resources.active_cpu_slots, 0);
+        assert_eq!(resources.active_blocking_tasks, 0);
+        assert_eq!(resources.admitted_memory_bytes, 0);
+    }
+    handle.with_read_transaction(4096, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn user_read_transaction_context_is_inherited_by_later_page_queries() {
+    let handle = app_read_handle();
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph()
+        .runtime_governor()
+        .clone();
+    let before = governor.snapshot();
+    let result = handle.with_read_transaction_context(4096, &context, |read| {
+        let query = "MATCH (m:Memory) RETURN m.id AS id LIMIT 1";
+        assert_eq!(read.query(query)?.rows.len(), 1);
+        assert!(cancellation.cancel());
+        // The caller need not remember to attach the context to each page.
+        let error = read.query(query).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled)
+        ));
+        Err::<(), _>(error)
+    });
+    assert!(result.is_err(), "a cancelled continuation must not succeed");
+    let after = governor.snapshot();
+    assert_eq!(after.admissions, before.admissions + 1);
+    assert_eq!(after.completions, before.completions + 1);
+    assert_eq!(after.active_foreground_tasks, 0);
+    assert_eq!(after.admitted_memory_bytes, 0);
+}
+
+#[test]
+fn user_read_transaction_context_pages_share_one_view_and_keep_statement_limits() {
+    let mut database = Database::new_with_config(DatabaseConfig {
+        max_read_result_rows: Some(1),
+        max_read_result_payload_bytes: Some(4096),
+        ..DatabaseConfig::default()
+    });
+    for id in 1..=3 {
+        database
+            .query(&format!("CREATE (:Event {{id: {id}}})"))
+            .unwrap();
+    }
+    database.query("CREATE RANGE INDEX ON :Event(id)").unwrap();
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(
+        EmbeddedGraph::from_database_with_runtime_governor(
+            database,
+            GraphMode::WritableCutover,
+            snapshot_governor(),
+        ),
+        None,
+    ))
+    .unwrap();
+    let context = RuntimeTaskContext::with_timeout(std::time::Duration::from_secs(30));
+    let ids = handle
+        .with_read_transaction_context(4096, &context, |read| {
+            let mut ids = Vec::new();
+            for after in 0..=3 {
+                let result = read.query_with_params(
+                    "MATCH (e:Event) WHERE e.id > $after RETURN e.id AS id ORDER BY e.id LIMIT 1",
+                    &BTreeMap::from([("after".into(), Value::Int(after))]),
+                )?;
+                if after == 0 {
+                    handle.with_transaction(|write| {
+                        write.query("CREATE (:Event {id: 4})")?;
+                        Ok(())
+                    })?;
+                }
+                ids.extend(result.rows.iter().map(|row| row["id"].clone()));
+            }
+            // A two-row result still violates the one-row per-statement limit.
+            assert!(read
+                .query("MATCH (e:Event) RETURN e.id AS id LIMIT 2")
+                .is_err());
+            Ok(ids)
+        })
+        .unwrap();
+    assert_eq!(ids, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+    let latest = handle
+        .with_read_transaction(4096, |read| {
+            read.query("MATCH (e:Event) WHERE e.id = 4 RETURN e.id AS id")
+        })
+        .unwrap();
+    assert_eq!(latest.rows[0]["id"], Value::Int(4));
+}
+
+#[test]
+fn user_read_transaction_context_cannot_publish_a_stopped_host_result() {
+    let handle = app_read_handle();
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let result = handle.with_read_transaction_context(4096, &context, |_| {
+        assert!(cancellation.cancel());
+        Ok(42)
+    });
+    assert!(result.is_err());
+    // A terminal caller error remains the cause even if cancellation also lands.
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let result: crate::Result<()> = handle.with_read_transaction_context(4096, &context, |_| {
+        assert!(cancellation.cancel());
+        Err(crate::HawDBError::Execution("host decode failed".into()))
+    });
+    assert!(
+        matches!(result, Err(crate::HawDBError::Execution(message)) if message == "host decode failed")
+    );
+}
+
 fn read_canonical_pair(
     handle: &EmbeddedStoreHandle,
     bounded: bool,

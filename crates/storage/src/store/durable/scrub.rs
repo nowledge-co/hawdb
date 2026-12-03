@@ -341,13 +341,23 @@ impl DurableStore {
             let canonical_path = self
                 .root_path
                 .join(canonical_artifact_generation_file(generation));
-            scrub.verify_path(
-                &canonical_path,
-                artifact.artifact_len,
-                artifact.artifact_digest.0,
-                artifact.artifact_sha256,
-                "canonical artifact",
-            )?;
+            if let Some(block_manifest) = manifest.checkpoint_block_manifest_reference() {
+                let objects = crate::immutable_object::ImmutableObjectStore::open(&self.root_path)
+                    .map_err(HawDBError::from_storage_error)?;
+                crate::checkpoint_block_publication::verify_checkpoint_block_generation(
+                    &objects,
+                    block_manifest,
+                )
+                .map_err(HawDBError::from_storage_error)?;
+            } else {
+                scrub.verify_path(
+                    &canonical_path,
+                    artifact.artifact_len,
+                    artifact.artifact_digest.0,
+                    artifact.artifact_sha256,
+                    "canonical artifact",
+                )?;
+            }
             let descriptor_paths = GraphDescriptorTreePaths::new(
                 self.root_path.join(
                     hawdb_storage::canonical::canonical_segment_descriptor_page_file(generation),
@@ -541,21 +551,23 @@ impl DurableStore {
                 descriptor_root.root().page_artifact_sha256,
                 "property spill descriptor pages",
             )?;
-            let selected = self
-                .canonical_segments
-                .as_ref()
-                .and_then(CanonicalSegmentReader::property_spill_manifest)
-                .ok_or_else(|| {
-                    HawDBError::StorageIntegrity(
-                        "property spill manifest is selected without an open spill reader during scrub"
+            if manifest.checkpoint_block_manifest_reference().is_none() {
+                let selected = self
+                    .canonical_segments
+                    .as_ref()
+                    .and_then(CanonicalSegmentReader::property_spill_manifest)
+                    .ok_or_else(|| {
+                        HawDBError::StorageIntegrity(
+                            "property spill manifest is selected without an open spill reader during scrub"
+                                .to_string(),
+                        )
+                    })?;
+                if selected != &artifact {
+                    return Err(HawDBError::StorageIntegrity(
+                        "open property spill reader identity drifted from the selected manifest during scrub"
                             .to_string(),
-                    )
-                })?;
-            if selected != &artifact {
-                return Err(HawDBError::StorageIntegrity(
-                    "open property spill reader identity drifted from the selected manifest during scrub"
-                        .to_string(),
-                ));
+                    ));
+                }
             }
         }
 
@@ -739,7 +751,7 @@ impl DurableStore {
         }
         let wal_bytes = fs::metadata(&self.wal_path)?.len();
         let mut cursor = match WalRecordCursor::open(&self.wal_path, self.max_record_bytes)? {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(HawDBError::Storage(format!(
                     "WAL generation {} is missing its header during scrub",

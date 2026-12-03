@@ -85,6 +85,17 @@ pub const DEFAULT_MAX_GRAPH_MANIFEST_OPEN_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Canonical checkpoint representation selected for new generations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CheckpointBlockMode {
+    /// One monolithic canonical segment artifact per generation.
+    #[default]
+    Monolithic,
+    /// One immutable block per stable canonical segment; unchanged blocks can
+    /// be shared across generations.
+    Block,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StorageResidencyMode {
     #[default]
@@ -165,6 +176,9 @@ pub struct WalReplayConfig {
     /// Checkpoint generations retained after publication. Reader pins still
     /// protect every generation a live snapshot can reference.
     pub checkpoint_generation_retention: CheckpointGenerationRetention,
+    /// Canonical checkpoint representation for new generations. A generation
+    /// already bound to a block manifest keeps the block layout on reopen.
+    pub checkpoint_block_mode: CheckpointBlockMode,
 }
 
 impl Default for WalReplayConfig {
@@ -189,6 +203,7 @@ impl Default for WalReplayConfig {
             graph_columnar_shadow_checkpoint: false,
             relational_index_mode: RelationalIndexMode::default(),
             checkpoint_generation_retention: CheckpointGenerationRetention::default(),
+            checkpoint_block_mode: CheckpointBlockMode::default(),
         }
     }
 }

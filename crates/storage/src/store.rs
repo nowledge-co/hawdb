@@ -73,6 +73,7 @@ impl hawdb_storage::background::BackgroundWorkAdmission for RuntimeGovernorBackg
                 io_slots: request.io_slots,
                 io_reservation_scope: hawdb_qos::RuntimeIoReservationScope::Task,
                 result_bytes: 0,
+                label: Some("storage_background"),
                 blocking: false,
             })
             .map(|permit| {
@@ -671,7 +672,7 @@ pub fn render_wal_records_for_test(path: &Path) -> std::io::Result<String> {
     let invalid = |reason: String| Error::new(ErrorKind::InvalidData, reason);
     let mut cursor =
         match WalRecordCursor::open(path, None).map_err(|error| invalid(error.to_string()))? {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(invalid("WAL is missing its header".to_string()));
             }
@@ -1121,6 +1122,12 @@ pub struct GraphStore {
     read_summary_collapses: Arc<AtomicU64>,
     /// Full logical-record byte walks; shared by snapshots (#2032).
     logical_record_byte_walks: Arc<AtomicU64>,
+    /// Adjacency groups visited by consolidation planning walks; shared by
+    /// snapshots. Storage pressure reads must not add to it (#2112).
+    adjacency_consolidation_groups_visited: Arc<AtomicU64>,
+    /// Planning walks that corrected drifted maintained adjacency debt;
+    /// shared by snapshots (#2112).
+    adjacency_debt_corrections: Arc<AtomicU64>,
     nodes: crate::cow::CowNodeMap,
     relationships: crate::cow::CowRelMap,
     basic_statistics: BasicStatisticsState,
@@ -1155,6 +1162,7 @@ pub struct GraphStore {
     node_tombstones: CowSegment<BTreeSet<NodeId>>,
     relationship_tombstones: CowSegment<BTreeSet<RelId>>,
     residency_mode: StorageResidencyMode,
+    checkpoint_block_mode: crate::config::CheckpointBlockMode,
     auto_materialize_checkpoint_bytes: u64,
     max_out_of_core_delta_bytes: Option<u64>,
     post_wal_apply_poisoned: Arc<AtomicBool>,
@@ -1187,6 +1195,10 @@ pub struct GraphStore {
     durable: Option<DurableStore>,
     // Data/COW runtime owners above must drop before decoded allocation leases.
     checkpoint_allocations: crate::background::CheckpointAllocationOwner,
+    /// A checkpoint candidate's catch-up leases, wherever they sit in this
+    /// store; released when this store starts serving them (#2124). Never
+    /// inherited by snapshots.
+    checkpoint_served_charges: Option<Arc<crate::background::CheckpointServedCharges>>,
 }
 
 impl hawdb_storage::graph_engine::GraphMutationEngine for GraphStore {
@@ -2171,6 +2183,8 @@ impl GraphStore {
             read_dependency_validation_failures: Arc::new(Default::default()),
             read_summary_collapses: Arc::new(AtomicU64::new(0)),
             logical_record_byte_walks: Arc::new(AtomicU64::new(0)),
+            adjacency_consolidation_groups_visited: Arc::new(AtomicU64::new(0)),
+            adjacency_debt_corrections: Arc::new(AtomicU64::new(0)),
             nodes: crate::cow::CowNodeMap::default(),
             relationships: crate::cow::CowRelMap::default(),
             basic_statistics: BasicStatisticsState::default(),
@@ -2204,6 +2218,7 @@ impl GraphStore {
             node_tombstones: CowSegment::default(),
             relationship_tombstones: CowSegment::default(),
             residency_mode: replay_config.residency_mode,
+            checkpoint_block_mode: replay_config.checkpoint_block_mode,
             auto_materialize_checkpoint_bytes: replay_config.auto_materialize_checkpoint_bytes,
             max_out_of_core_delta_bytes: replay_config.max_out_of_core_delta_bytes,
             post_wal_apply_poisoned: Arc::new(AtomicBool::new(false)),
@@ -2231,6 +2246,7 @@ impl GraphStore {
             snapshot_residency_observer: None,
             durable: Some(durable),
             checkpoint_allocations: Default::default(),
+            checkpoint_served_charges: None,
         };
         if replay_config
             .relational_index_mode
@@ -2711,6 +2727,10 @@ impl GraphStore {
             ),
             read_summary_collapses: Arc::clone(&self.read_summary_collapses),
             logical_record_byte_walks: Arc::clone(&self.logical_record_byte_walks),
+            adjacency_consolidation_groups_visited: Arc::clone(
+                &self.adjacency_consolidation_groups_visited,
+            ),
+            adjacency_debt_corrections: Arc::clone(&self.adjacency_debt_corrections),
             nodes: self.nodes.clone(),
             relationships: self.relationships.clone(),
             basic_statistics: self.basic_statistics.clone(),
@@ -2746,6 +2766,7 @@ impl GraphStore {
             node_tombstones: self.node_tombstones.clone(),
             relationship_tombstones: self.relationship_tombstones.clone(),
             residency_mode: self.residency_mode,
+            checkpoint_block_mode: self.checkpoint_block_mode,
             auto_materialize_checkpoint_bytes: self.auto_materialize_checkpoint_bytes,
             max_out_of_core_delta_bytes: self.max_out_of_core_delta_bytes,
             post_wal_apply_poisoned: Arc::clone(&self.post_wal_apply_poisoned),
@@ -2775,6 +2796,7 @@ impl GraphStore {
             snapshot_residency_observer: self.residency_observer(),
             durable: None,
             checkpoint_allocations: self.checkpoint_allocations.clone(),
+            checkpoint_served_charges: None,
         }
     }
 
@@ -4346,6 +4368,10 @@ impl hawdb_storage::graph_engine::GraphReadEngine for GraphStore {
 mod snapshot_retention_tests;
 
 #[cfg(test)]
+#[path = "store/block_checkpoint_tests.rs"]
+mod block_checkpoint_tests;
+
+#[cfg(test)]
 mod tests {
     mod id_eq_mutation;
     mod id_in_mutation;
@@ -5065,6 +5091,7 @@ mod tests {
     include!("store/tests/graph_store_cases_1.rs");
     include!("store/tests/graph_store_cases_2.rs");
     include!("store/tests/logical_record_bytes.rs");
+    include!("store/tests/adjacency_debt_correction.rs");
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

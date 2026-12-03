@@ -1909,7 +1909,7 @@ fn rejects_and_quarantines_non_contiguous_wal_lsn() {
     // Rebuild the WAL with well-formed framing but a gap in the LSN
     // sequence: the second record claims LSN 3 instead of 2.
     let mut cursor = match super::WalRecordCursor::open(&wal_path, None).unwrap() {
-        super::WalOpenOutcome::Cursor(cursor) => cursor,
+        super::WalOpenOutcome::Cursor(cursor) => *cursor,
         _ => panic!("test WAL is missing its header"),
     };
     let generation = cursor.generation();

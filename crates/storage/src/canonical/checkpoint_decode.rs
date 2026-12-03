@@ -199,11 +199,11 @@ pub(super) fn node(
     id: u64,
     payload: &[u8],
     spills: Option<&PropertySpillReader>,
-    keys: &[String],
+    keys: Option<&[String]>,
     work: &CheckpointWorkContext,
 ) -> Result<CheckpointRecord<NodeRecord>, CanonicalSegmentError> {
     let decoder = Decoder::new(work);
-    let record = record_decode::node(id, payload, spills, Some(keys), &decoder)?;
+    let record = record_decode::node(id, payload, spills, keys, &decoder)?;
     decoder.finish(record)
 }
 
@@ -211,11 +211,11 @@ pub(super) fn relationship(
     id: u64,
     payload: &[u8],
     spills: Option<&PropertySpillReader>,
-    keys: &[String],
+    keys: Option<&[String]>,
     work: &CheckpointWorkContext,
 ) -> Result<CheckpointRecord<RelRecord>, CanonicalSegmentError> {
     let decoder = Decoder::new(work);
-    let record = record_decode::relationship(id, payload, spills, Some(keys), &decoder)?;
+    let record = record_decode::relationship(id, payload, spills, keys, &decoder)?;
     decoder.finish(record)
 }
 

@@ -20,6 +20,7 @@ mod foreground;
 mod notifications;
 mod preparation_backoff;
 mod queued_callers;
+mod stalled_drain;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 fn pause() -> (Arc<OwnerPauseProbe>, Receiver<()>, Sender<()>) {
@@ -33,6 +34,36 @@ fn pause() -> (Arc<OwnerPauseProbe>, Receiver<()>, Sender<()>) {
         observation,
         resume,
     )
+}
+
+/// The newest checkpoint file of the main branch's data root, which a
+/// concurrent retirement must leave intact. The project root's legacy
+/// `checkpoint.1.hawdb` is not a runtime file; the first open retires it
+/// (#2162).
+fn selected_branch_checkpoint(project: &std::path::Path) -> std::path::PathBuf {
+    let hawdb_storage::branch_project::ProjectManifest::Branch(selector) =
+        hawdb_storage::branch_project::inspect_project_manifest(project).unwrap()
+    else {
+        panic!("expected a branch project")
+    };
+    let data = project
+        .join("branches")
+        .join(selector.main_branch_id().as_uuid().to_string())
+        .join("data");
+    std::fs::read_dir(&data)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().ok()?;
+            let generation = name
+                .strip_prefix("checkpoint.")?
+                .strip_suffix(".hawdb")?
+                .parse::<u64>()
+                .ok()?;
+            Some((generation, data.join(name)))
+        })
+        .max()
+        .expect("main has a checkpoint")
+        .1
 }
 
 fn create(db: &mut Database, id: i64) -> Result<()> {

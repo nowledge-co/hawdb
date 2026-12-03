@@ -167,6 +167,22 @@ impl MixedSoakConfig {
                 "mixed soak {name} must be greater than zero"
             )));
         }
+        // Every checkpoint reserves the working-memory floor up front, and the
+        // automatic owner and an explicit checkpoint can each hold one at once
+        // (#2091, #2070). Below two floors a checkpoint is refused partway
+        // through the soak; refuse the configuration up front instead (#2121).
+        let minimum_budget = 2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+        if self.runtime_memory_budget_bytes < minimum_budget {
+            return Err(MixedSoakError::new(format!(
+                "mixed soak runtime_memory_budget_bytes {} is below the minimum {minimum_budget}: \
+                 the automatic checkpoint owner and an explicit checkpoint each reserve the \
+                 checkpoint working-memory floor ({} bytes) up front; use at least \
+                 2 x floor plus a margin for the workload (the default is {})",
+                self.runtime_memory_budget_bytes,
+                hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+                MIXED_SOAK_RUNTIME_MEMORY_BYTES,
+            )));
+        }
         if self.source_revision.trim().is_empty() {
             return Err(MixedSoakError::new(
                 "mixed soak source_revision must not be empty",
@@ -814,33 +830,49 @@ fn wait_for_automatic_checkpoint(
     }
 }
 
-fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
+/// The soak's executor memory limits, derived from its budget and data size.
+///
+/// The background DISTINCT and cartesian rounds spill the whole dataset in
+/// `blocking_operator_bytes` chunks, so one query can hold about
+/// `raw bytes / blocking_operator_bytes` live runs (about 1,000 at 16,384
+/// nodes of 4.2 KiB and 64 KiB chunks). The shared live-run cap of the spill
+/// directory is therefore derived like the per-query cap instead of keeping
+/// the executor default of 512 (#2124). One background query spills at a
+/// time (`background_task_limit` is one), so one query's cap bounds the pool.
+fn execution_memory_config(config: &MixedSoakConfig) -> ExecutionMemoryConfig {
     let raw_bytes = raw_dataset_bytes(config);
     let batch_payload_bytes =
         usize::try_from((config.runtime_memory_budget_bytes / 16).clamp(8 * 1024, 256 * 1024))
             .unwrap_or(256 * 1024);
-    let max_spill_runs = config.node_count.saturating_mul(2).max(2);
+    let max_spill_runs = NonZeroUsize::new(config.node_count.saturating_mul(2).max(2)).unwrap();
     let merge_levels = usize::BITS.saturating_sub(config.node_count.leading_zeros());
     let spill_amplification = u64::from(merge_levels).saturating_add(2);
+    let defaults = ExecutionMemoryConfig::default();
+    ExecutionMemoryConfig {
+        batch_rows: NonZeroUsize::new(256).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(batch_payload_bytes).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(config.blocking_operator_bytes).unwrap(),
+        max_spill_bytes: NonZeroU64::new(
+            raw_bytes
+                .saturating_mul(spill_amplification)
+                .max(1024 * 1024),
+        )
+        .unwrap(),
+        max_spill_runs,
+        max_total_spill_runs: max_spill_runs.max(defaults.max_total_spill_runs),
+        spill_directory: config.database_path.with_extension("spill"),
+        ..defaults
+    }
+}
+
+fn embedded_options(config: &MixedSoakConfig) -> HawDBEmbeddedOpenOptions {
+    let raw_bytes = raw_dataset_bytes(config);
     let database = DatabaseConfig {
         max_read_result_rows: Some(config.node_count.saturating_add(16)),
         max_read_result_payload_bytes: Some(
             usize::try_from(config.result_budget_bytes).unwrap_or(usize::MAX),
         ),
-        execution_memory: ExecutionMemoryConfig {
-            batch_rows: NonZeroUsize::new(256).unwrap(),
-            batch_payload_bytes: NonZeroUsize::new(batch_payload_bytes).unwrap(),
-            blocking_operator_bytes: NonZeroUsize::new(config.blocking_operator_bytes).unwrap(),
-            max_spill_bytes: NonZeroU64::new(
-                raw_bytes
-                    .saturating_mul(spill_amplification)
-                    .max(1024 * 1024),
-            )
-            .unwrap(),
-            max_spill_runs: NonZeroUsize::new(max_spill_runs).unwrap(),
-            spill_directory: config.database_path.with_extension("spill"),
-            ..ExecutionMemoryConfig::default()
-        },
+        execution_memory: execution_memory_config(config),
         mutation_limits: MutationLimits {
             max_affected_rows: NonZeroUsize::new(1_024).unwrap(),
             max_operations: NonZeroUsize::new(1_024).unwrap(),
@@ -1334,6 +1366,23 @@ mod tests {
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn mixed_soak_refuses_a_runtime_budget_below_two_checkpoint_floors() {
+        let mut config = MixedSoakConfig::scheduled(
+            std::env::temp_dir().join("hawdb-soak-2121-does-not-exist"),
+            "test-revision",
+        );
+        config.runtime_memory_budget_bytes = 2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1;
+        config.node_count =
+            usize::try_from(4 * config.runtime_memory_budget_bytes).unwrap() / config.payload_bytes;
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("below the minimum"), "{error}");
+        config.runtime_memory_budget_bytes = 2 * hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
+        config.node_count =
+            usize::try_from(4 * config.runtime_memory_budget_bytes).unwrap() / config.payload_bytes;
+        config.validate().unwrap();
+    }
+
+    #[test]
     fn refused_checkpoint_publication_rule_allows_only_automatic_publications() {
         let state = |checkpoint_epoch, automatic_completed| CheckpointState {
             commit_epoch: 10,
@@ -1354,6 +1403,30 @@ mod tests {
         // went backwards.
         assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 8)).is_err());
         assert!(refused_checkpoint_published_nothing(state(3, 7), state(2, 7)).is_err());
+    }
+
+    #[test]
+    fn soak_spill_pool_holds_one_query_spilling_the_whole_dataset() {
+        // Nowledge Mem's sizing (#2124): 16,384 nodes of about 4.2 KiB spill
+        // in 64 KiB blocking-operator chunks, about 1,000 live runs.
+        let mut config = MixedSoakConfig::scheduled("/nonexistent/soak", "revision");
+        config.node_count = 16_384;
+        config.payload_bytes = 4_300;
+        config.blocking_operator_bytes = 64 * 1024;
+        let memory = execution_memory_config(&config);
+        let live_runs = usize::try_from(raw_dataset_bytes(&config))
+            .unwrap()
+            .div_ceil(config.blocking_operator_bytes);
+
+        assert!(live_runs > 1_000);
+        assert!(memory.max_spill_runs.get() >= live_runs);
+        assert!(memory.max_total_spill_runs >= memory.max_spill_runs);
+        // A small dataset keeps the executor's default pool.
+        config.node_count = 16;
+        assert_eq!(
+            execution_memory_config(&config).max_total_spill_runs,
+            ExecutionMemoryConfig::default().max_total_spill_runs
+        );
     }
 
     #[test]
@@ -1378,8 +1451,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn small_mixed_soak_emits_non_production_typed_evidence() {
+    /// The small soak: two checkpoint floors plus the margin, over a raw
+    /// dataset twice that budget.
+    fn small_soak_config() -> (PathBuf, MixedSoakConfig) {
         let id = TEST_ID.fetch_add(1, Ordering::SeqCst);
         let root =
             std::env::temp_dir().join(format!("hawdb-qualification-{}-{id}", std::process::id()));
@@ -1407,7 +1481,12 @@ mod tests {
         // Avoid treating shared-runner scheduling delays as workload failures.
         config.task_timeout = Duration::from_secs(120);
         assert!(raw_dataset_bytes(&config) >= 2 * config.runtime_memory_budget_bytes);
+        (root, config)
+    }
 
+    #[test]
+    fn small_mixed_soak_emits_non_production_typed_evidence() {
+        let (root, config) = small_soak_config();
         let report = run_mixed_soak(&config).unwrap();
 
         assert_eq!(report.protocol, MIXED_SOAK_PROTOCOL);
@@ -1465,5 +1544,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
+    }
+
+    /// Tasks that exceed their deadline release their permits: a soak whose
+    /// tasks time out ends with no task and no memory admitted (#2124).
+    #[test]
+    fn mixed_soak_task_timeouts_release_runtime_permits() {
+        let (root, mut config) = small_soak_config();
+        config.task_timeout = Duration::from_millis(1);
+        let report = run_mixed_soak(&config);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(config.database_path.with_extension("spill"));
+        let report = report.unwrap();
+
+        assert!(
+            report.runtime.deadline_exceeded_delta > 0,
+            "{:?}",
+            report.runtime
+        );
+        assert_eq!(report.runtime.final_active_foreground_tasks, 0);
+        assert_eq!(report.runtime.final_active_background_tasks, 0);
+        assert_eq!(report.runtime.final_active_blocking_tasks, 0);
+        assert_eq!(report.runtime.final_admitted_memory_bytes, 0);
+        assert!(
+            !report
+                .blocker_codes
+                .iter()
+                .any(|code| code == "runtime_permit_leak"),
+            "{:?}",
+            report.blocker_codes
+        );
     }
 }

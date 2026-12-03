@@ -478,10 +478,10 @@ fn emit_byte_bounded_batches(
     for binding in &batch {
         let row = binding_sizes(binding);
         if row.memory > max_payload_bytes {
-            return Err(HawDBError::Execution(format!(
-                "intermediate row uses {} bytes, exceeding batch_payload_bytes {max_payload_bytes}",
-                row.memory
-            )));
+            return Err(crate::pipeline::batch_row_budget_error(
+                row.memory,
+                max_payload_bytes,
+            ));
         }
         batch_bytes = batch_bytes.saturating_add(row.memory);
         batch_payload_bytes = batch_payload_bytes.saturating_add(row.payload);
@@ -1178,6 +1178,7 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
         | PhysicalPlan::CreateRelationshipPropertyExistsConstraint { .. }
         | PhysicalPlan::ProjectGraph { .. }
         | PhysicalPlan::CreateNode { .. }
+        | PhysicalPlan::CreateNodes { .. }
         | PhysicalPlan::UnwindMutation { .. }
         | PhysicalPlan::LoadCsvMutation { .. }
         | PhysicalPlan::MergeNode { .. }

@@ -433,6 +433,14 @@ fn incremental_publication_reuses_clean_pages_and_keeps_pinned_roots() {
     let current_descriptors = collect_descriptors(&current, "documents");
     assert_eq!(page_id_values(&current_descriptors), vec![1, 2, 3]);
     assert_eq!(physical_generations(&current_descriptors), vec![2, 1, 2]);
+    assert_eq!(
+        current
+            .retention_generations()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![2, 1, 2]
+    );
     let inventory = &current.manifest().physical_generations;
     assert_eq!(
         inventory
@@ -458,6 +466,14 @@ fn incremental_publication_reuses_clean_pages_and_keeps_pinned_roots() {
     let pinned_descriptors = collect_descriptors(&pinned, "documents");
     assert_eq!(page_id_values(&pinned_descriptors), vec![1, 2]);
     assert_eq!(physical_generations(&pinned_descriptors), vec![1, 1]);
+    assert_eq!(
+        pinned
+            .retention_generations()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![1, 1]
+    );
     assert_eq!(pinned.manifest().physical_generations[0].live_pages, 2);
     assert!(directory
         .join(relational_row_page_artifact_file(1))

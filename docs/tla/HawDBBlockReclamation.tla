@@ -170,12 +170,19 @@ Removed(retained) ==
        THEN unreferenced \cup {CHOOSE block \in LiveBlocks(retained): TRUE}
        ELSE unreferenced
 
+(* A prepared manifest and reader pins remain roots even when they are not
+   selected by the retention policy. Production serializes root capture with
+   publication; this action uses the same atomic root snapshot. *)
+PinnedRoots == {readerGeneration[r] : r \in {r \in Readers: readerGeneration[r] >= 0}}
+
 Reclaim ==
-    /\ writerPhase = "idle"
-    /\ NoReaders
-    /\ LET retained == RetainedAfterDrop
+    /\ writerPhase \in {"idle", "manifestDurable"}
+    /\ LET retained == RetainedAfterDrop \cup PinnedRoots
+            protected == IF writerPhase = "manifestDurable"
+                         THEN retained \cup {targetGeneration}
+                         ELSE retained
        IN /\ availableGenerations' = retained
-          /\ publishedBlocks' = publishedBlocks \ Removed(retained)
+          /\ publishedBlocks' = publishedBlocks \ Removed(protected)
     /\ UNCHANGED <<
         currentGeneration,
         manifestBlocks,

@@ -19,6 +19,42 @@ recovery path, because incremental catch-up is replay-only.
 projection from the current graph with bounded working memory, into a new
 directory.
 
+## Manifest limit (#2117)
+
+The active manifest lists every segment and mutation run, so it grows with the
+segment count (about 2.4 KB per segment). Readers admit at most 1 MiB, about
+420 segments. A publication (delta, catch-up, compaction, epoch advance) whose
+manifest would exceed that limit is refused before anything is published, with
+`HawDBError::SearchProjectionRebuildRequired { reason: ManifestLimitExceeded {
+manifest_bytes, limit_bytes }, projection, message }` (code
+`search_projection_rebuild_required`, not retryable). The current generation
+stays selected and keeps serving search. Earlier releases published such a
+manifest; opening or refreshing it now returns the same typed error instead of
+an untyped `Storage` error. In both cases the projection files are intact: it
+is not storage corruption, and HawDB does not poison the store for it.
+
+Recovery is a rebuild, which starts with few segments:
+
+1. If the handle is open (a refused publication or refresh keeps it serving
+   its last reader), call `rebuild_out_of_core_search_projection` on it. If
+   the projection no longer opens, open the graph alone
+   (`EmbeddedStoreOpenOptions::graph_only`) and rebuild from that handle.
+2. Switch to the rebuilt directory and catch up, as in "Switch semantics"
+   below.
+
+A segment compaction that brings the manifest back under the limit also lets
+publication continue.
+
+A failed incremental reader refresh, for this or any other reason, no longer
+detaches the projection: the store keeps serving its previous immutable reader
+and reports the failure in `runtime_status().search_projection_refresh_failure`
+(`code`, `message`, `failed_at_unix_ms`, `consecutive_failures`,
+`serving_generation`; JSON `projection.refresh_failure`). Maintenance keeps
+refusing until a refresh succeeds, which clears the report. A
+`search_projection_rebuild_required` refresh failure cannot heal by itself, so
+it also adds the `search_projection_rebuild_required` blocker to
+`production_status()`; other refresh failures do not block cutover.
+
 ## API
 
 ```rust

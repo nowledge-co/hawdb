@@ -832,7 +832,7 @@ impl GraphStore {
             None => WalRecordCursor::open(&wal_path, config.max_record_bytes)?,
         };
         let cursor = match opened {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(HawDBError::Storage(format!(
                     "WAL generation {wal_generation} is missing its header"
@@ -1023,6 +1023,34 @@ impl GraphStore {
             wal_repair: tail_repair,
             recovered_commit_epoch: self.commit_epoch,
         })
+    }
+
+    /// Releases the runtime-governor charge of the values a checkpoint
+    /// candidate decoded while catching up (#2124), keeping the values.
+    ///
+    /// Accounting model: the governor admits the working memory of running
+    /// tasks. A candidate's decoded catch-up tail is such working memory while
+    /// the candidate is private: it duplicates records the serving store
+    /// still holds. Once this store serves those records they are ordinary
+    /// resident out-of-core delta, which `max_out_of_core_delta_bytes`
+    /// bounds exactly like foreground-written delta, so their governor charge
+    /// is released here, in the same step that makes this store serve them.
+    /// Without this the charge outlived the data (a later checkpoint folds the
+    /// delta into the canonical base) and, inherited by every snapshot and
+    /// candidate, starved the checkpoint that would drain it. Snapshots and
+    /// retired stores sharing these allocations keep the values, not the
+    /// charge. The catch-up's leases are recorded by its work context
+    /// ([`crate::background::CheckpointServedCharges`]), so the decoded
+    /// values, copied rows and page growth are all released. Returns the
+    /// logical bytes released.
+    #[doc(hidden)]
+    pub fn release_decoded_checkpoint_charges(&mut self) -> u64 {
+        let recorded = self
+            .checkpoint_served_charges
+            .take()
+            .map_or(0, |charges| charges.release());
+        // Decoded value inventories replayed without a recorded context.
+        recorded.saturating_add(self.checkpoint_allocations.release_charges())
     }
 
     /// The same transaction/epoch boundary is used by ordinary recovery and

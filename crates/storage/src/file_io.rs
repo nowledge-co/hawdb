@@ -42,6 +42,9 @@ pub(crate) mod captured_immutable;
 
 mod read;
 mod wal_rollback;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod write_probe;
 #[doc(hidden)]
 pub use read::{AdmittedFileRead, ReadAdmissionControl};
 
@@ -98,6 +101,10 @@ struct NativeFile {
     permit: DescriptorPermit,
     #[cfg(any(test, feature = "test-support"))]
     trace: Option<Box<crate::power_loss::NativeTrace>>,
+    /// Whether this thread's [`write_probe::NativeWriteProbe`] selected the
+    /// file when it was opened.
+    #[cfg(any(test, feature = "test-support"))]
+    probed: bool,
 }
 
 impl NativeFile {
@@ -195,6 +202,8 @@ impl File {
                     permit,
                     #[cfg(any(test, feature = "test-support"))]
                     trace: file.trace.clone(),
+                    #[cfg(any(test, feature = "test-support"))]
+                    probed: file.probed,
                 })
             }
         };
@@ -411,6 +420,10 @@ impl File {
                     }
                 };
                 #[cfg(any(test, feature = "test-support"))]
+                if file.probed {
+                    write_probe::sync();
+                }
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(trace) = &file.trace {
                     return trace.sync(sync);
                 }
@@ -429,6 +442,16 @@ impl File {
     fn write_sequential(&self, buffer: &[u8]) -> io::Result<usize> {
         #[cfg(any(test, feature = "test-support"))]
         if let FileBacking::Native(file) = &self.backing
+            && file.probed
+        {
+            return write_probe::write(buffer.len(), || self.write_sequential_unprobed(buffer));
+        }
+        self.write_sequential_unprobed(buffer)
+    }
+
+    fn write_sequential_unprobed(&self, buffer: &[u8]) -> io::Result<usize> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let FileBacking::Native(file) = &self.backing
             && let Some(trace) = &file.trace
         {
             return trace.write(&file.inner, buffer);
@@ -437,6 +460,19 @@ impl File {
     }
 
     fn write_sequential_vectored(&self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let FileBacking::Native(file) = &self.backing
+            && file.probed
+        {
+            let requested = buffers.iter().map(|buffer| buffer.len()).sum();
+            return write_probe::write(requested, || {
+                self.write_sequential_vectored_unprobed(buffers)
+            });
+        }
+        self.write_sequential_vectored_unprobed(buffers)
+    }
+
+    fn write_sequential_vectored_unprobed(&self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
         #[cfg(any(test, feature = "test-support"))]
         if let FileBacking::Native(file) = &self.backing
             && let Some(trace) = &file.trace
@@ -656,6 +692,8 @@ impl OpenOptions {
                 permit,
                 #[cfg(any(test, feature = "test-support"))]
                 trace,
+                #[cfg(any(test, feature = "test-support"))]
+                probed: write_probe::selects(path),
             }),
         })
     }
