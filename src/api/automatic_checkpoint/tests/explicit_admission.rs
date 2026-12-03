@@ -117,11 +117,8 @@ fn measured_peak(fixture: &Fixture, rows: usize) -> u64 {
     report.last_peak_bytes
 }
 
-/// Properties of an oversized node, each just under the spill threshold so
-/// they stay inline: a record of about 12 MB, larger than one 4 MiB canonical
-/// segment (#2081). Its writer payload and buffer need about 24 MB, more than
-/// the up-front floor covers, so the checkpoint admits the rest partway
-/// through, beyond its floor.
+/// An oversized node exercises canonical writing before row-page planning.
+/// Each value stays just below the spill threshold.
 const OVERSIZED_PROPERTIES: usize = 200;
 const OVERSIZED_VALUE_BYTES: usize = 60_000;
 
@@ -138,26 +135,6 @@ fn add_oversized_node(db: &mut Database) {
         )]),
     )
     .unwrap();
-}
-
-// Create a checkpointed row base and a large live delta so row capture and
-// planning exercise incremental admission above the production floor.
-fn add_large_row_delta(db: &mut Database) {
-    db.query_sql("CREATE TABLE admission_rows (id BIGINT PRIMARY KEY, body TEXT)")
-        .unwrap();
-    db.checkpoint().unwrap();
-    let body = crate::Value::String("r".repeat(1024));
-    for chunk in (0..40_000_i64).collect::<Vec<_>>().chunks(512) {
-        let mut tx = db.begin_transaction().unwrap();
-        for &id in chunk {
-            tx.query_sql_with_params(
-                "INSERT INTO admission_rows (id, body) VALUES ($1, $2)",
-                &[crate::Value::Int(id), body.clone()],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-    }
 }
 
 /// Available memory whose dynamic budget is the checkpoint working-memory
@@ -236,12 +213,11 @@ fn idle_governor_admits_a_checkpoint_above_its_dynamic_budget() {
 fn mid_checkpoint_charge_refusal_is_a_typed_budget_refusal() {
     let fixture = Fixture::new();
     let mut db = seeded(&fixture, 8);
-    add_large_row_delta(&mut db);
+    crate::test_checkpoint_fixture::add_checkpoint_key_delta(&mut db);
     add_oversized_node(&mut db);
-    // The owner charge and the floor fit the budget up front; the oversized
-    // record's memory beyond the floor (admitted partway through) does not.
-    // (Before the floor, 512 small rows at a budget below their peak.)
-    let governor = pinned_governor(4, floor_plus(4 * MIB));
+    // The floor fits up front; captured and planned row keys require an
+    // additional charge that competing work prevents from being admitted.
+    let governor = pinned_governor(4, floor_plus(256 * KIB));
     db.set_runtime_governor(governor.clone());
     // Another active task keeps the progress floor off.
     let other = hold_cpu(&governor);
@@ -699,11 +675,10 @@ fn queued_concurrent_checkpoint_lets_writers_commit() {
 fn concurrent_mid_checkpoint_charge_refusal_stays_typed() {
     let fixture = Fixture::new();
     let mut db = seeded(&fixture, 8);
-    add_large_row_delta(&mut db);
+    crate::test_checkpoint_fixture::add_checkpoint_key_delta(&mut db);
     add_oversized_node(&mut db);
-    // As `mid_checkpoint_charge_refusal_is_a_typed_budget_refusal`: owner and
-    // floor fit up front, the oversized record's extra memory does not.
-    let governor = pinned_governor(4, floor_plus(4 * MIB));
+    // As above, the row-key charges exceed the admitted floor.
+    let governor = pinned_governor(4, floor_plus(256 * KIB));
     db.set_runtime_governor(governor.clone());
     let db = db.into_concurrent();
     let other = hold_cpu(&governor);

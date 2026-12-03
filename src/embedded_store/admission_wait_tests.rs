@@ -1303,26 +1303,8 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
             ))
             .unwrap();
     }
-    database
-        .query_sql("CREATE TABLE admission_rows (id BIGINT PRIMARY KEY, body TEXT)")
-        .unwrap();
-    database.checkpoint().unwrap();
-    let body = Value::String("r".repeat(1024));
-    for chunk in (0..40_000_i64).collect::<Vec<_>>().chunks(512) {
-        let mut tx = database.begin_transaction().unwrap();
-        for &id in chunk {
-            tx.query_sql_with_params(
-                "INSERT INTO admission_rows (id, body) VALUES ($1, $2)",
-                &[Value::Int(id), body.clone()],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-    }
-    // One oversized node (#2081): a ~12 MB record, beyond one canonical
-    // segment. Its writer buffers need about 24 MB, more than the up-front
-    // working-memory floor covers, so the checkpoint admits the rest partway
-    // through.
+    crate::test_checkpoint_fixture::add_checkpoint_key_delta(&mut database);
+    // Exercise an oversized canonical record before row-page planning.
     let properties = (0..200)
         .map(|index| format!("p{index}: $value"))
         .collect::<Vec<_>>()
@@ -1337,11 +1319,10 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
     // was the blocking-operator memory plus the columnar shadow allowance).
     let owner = hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
     // The owner charge and the working-memory floor fit the budget up front
-    // (#2070; the budget was 1 MiB before the floor); the oversized record's
-    // memory beyond the floor does not while another active task holds the
-    // governor.
+    // (#2070); the row-key charges exceed the floor while another task holds
+    // the governor.
     let floor = crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
-    let budget = owner + floor + (4 << 20);
+    let budget = owner + floor + (256 << 10);
     let governor = budget_governor(budget);
     let graph = EmbeddedGraph::from_database_with_runtime_governor(
         database,

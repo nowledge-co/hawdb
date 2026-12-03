@@ -1428,7 +1428,7 @@ mod tests {
         config.dataset_id = "test-dataset".to_string();
         // Larger payloads keep the node count, and with it the background
         // DISTINCT result, within the 128 KiB result budget.
-        config.payload_bytes = 32 * 1024;
+        config.payload_bytes = 64 * 1024;
         config.foreground_workers = 2;
         config.foreground_rounds_per_worker = 2;
         config.background_rounds = 1;

@@ -55,6 +55,8 @@ pub use sql_session::{SqlSession, SqlSessionTransaction};
 
 #[cfg(test)]
 mod store_facade_tests;
+#[cfg(test)]
+pub(crate) mod test_checkpoint_fixture;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_heap;
 

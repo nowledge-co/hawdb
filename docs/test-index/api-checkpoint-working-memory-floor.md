@@ -29,8 +29,7 @@ stage; see `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
 
 Oversized records (#2081 round 2): one node of about 12 MB (200 inline
 60,000-byte properties), larger than the 4 MiB target and within the 16 MiB
-maximum record, needs about 24 MB, more than the floor still covers. With the
-real floor in force: (a) a governor of floor + 16 MiB admits the extra memory
+maximum record, needs about 24 MB. With a reduced test floor: (a) a governor of floor + 16 MiB admits the extra memory
 before buffering and completes; (b) the same governor crowded by a competing
 retained reservation refuses it retryably, the owner holds 0 bytes (no owner
 charge, floor or lease), a foreground admission succeeds, and the checkpoint
@@ -38,7 +37,8 @@ completes once the reservation drops; (c) floor + 2 MiB refuses it not
 retryably. `AutomaticCheckpointReport::last_oversized_record` names the node,
 its size and the bytes needed in each case. `writer_record_term_is_reachable`
 reaches the 3 x target record-buffer term (first node record of about
-32.7 KB, then 118,000 minimal nodes). The flags: `capacity_below_checkpoint_floor`
+32.7 KB, then 118,000 minimal nodes). A separate case verifies that the same
+record fits within the production floor. The flags: `capacity_below_checkpoint_floor`
 is reported right after open/governor replacement before any attempt
 (Database, ConcurrentDatabase, handle); `budget_below_checkpoint_floor`
 follows a simulated drop of sensed availability, the owner is refused
