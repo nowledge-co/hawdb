@@ -252,7 +252,7 @@ impl crate::embedded_store::EmbeddedStoreHandle {
         state: T,
         fold: impl for<'row> FnMut(&mut T, RowRef<'row>) -> Result<()>,
     ) -> Result<GraphReadFoldOutput<T>> {
-        self.with_read_transaction_context(request.limits.batch_bytes.get(), task_context, |read| {
+        self.with_fold_read_transaction_context(request.limits, task_context, |read| {
             read.fold_graph_query_context(request, task_context, state, fold)
         })
     }

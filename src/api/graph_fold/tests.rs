@@ -447,3 +447,82 @@ fn graph_fold_parent_limits_and_unknown_state_size_fail_closed() {
         )
         .is_err());
 }
+
+#[test]
+fn graph_fold_embedded_admission_is_independent_of_ordinary_output_ceiling() {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    for ordinary_payload in [Some(1024), None] {
+        let mut db = Database::new_with_config(DatabaseConfig {
+            max_read_result_rows: Some(1),
+            max_read_result_payload_bytes: ordinary_payload,
+            ..Default::default()
+        });
+        seed(&mut db, 3);
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(8 * 1024 * 1024),
+                result_budget_bytes: 1024 * 1024,
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(8).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(8, 2),
+        );
+        let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(
+            EmbeddedGraph::from_database_with_runtime_governor(
+                db,
+                GraphMode::WritableCutover,
+                governor.clone(),
+            ),
+            None,
+        ))
+        .unwrap();
+        let params = BTreeMap::new();
+        let query = request("MATCH (m:Memory) RETURN m.rank AS rank", &params);
+        // The configured ordinary query workspace is much larger than this
+        // governor. A fold must reserve its own live request, not that workspace
+        // or the ordinary result quota (which may be absent).
+        let held = governor
+            .try_admit(RuntimeWorkRequest::foreground_query(6 * 1024 * 1024, 0))
+            .unwrap();
+        let mut callbacks = 0;
+        let error = handle
+            .fold_graph_query_context(query, &RuntimeTaskContext::default(), 0usize, |_, _| {
+                callbacks += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, HawDBError::RuntimeAdmissionRefused(ref cause)
+            if cause.code == hawdb_core::RuntimeAdmissionCode::MemorySaturated.as_str() && cause.retryable),
+            "{error}"
+        );
+        assert_eq!(callbacks, 0);
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 6 * 1024 * 1024);
+        drop(held);
+        let output = handle
+            .fold_graph_query_context(query, &RuntimeTaskContext::default(), 0usize, |count, _| {
+                assert_eq!(
+                    governor.snapshot().admitted_memory_bytes,
+                    (query.limits.memory_bytes.get() + query.limits.batch_bytes.get()) as u64
+                );
+                *count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(output.state, 3);
+        assert_eq!(output.report.output_rows, 3);
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+        assert!(
+            handle
+                .with_read_transaction(query.limits.batch_bytes.get(), |_| Ok(()))
+                .is_err(),
+            "ordinary admission must keep its existing contract"
+        );
+    }
+}

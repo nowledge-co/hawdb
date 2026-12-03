@@ -28,3 +28,13 @@ Oversized intermediate rows retain their diagnostic text and now carry a
 typed memory/Operator refusal through the common batch buffer and byte-split
 boundaries; the existing no-partial-prefix test asserts its fields.
 No new execution lane, profile, timeout or CI/fuzz job is introduced.
+
+Embedded admission regressions also cover ordinary payload ceilings of 1 KiB
+and None with a 16 KiB fold batch. An 8 MiB governor admits only the fold's
+explicit working/result reservation (not the ordinary 256 MiB workspace),
+refuses while 6 MiB is held by a real competing permit before any callback,
+and succeeds after release with no leaked admission. The ordinary read API
+keeps its existing payload contract. Root integration case
+`api::tests::row_bound_pattern_properties::unwind_read_source_enforces_payload_and_result_budgets`
+asserts the typed intermediate-memory refusal's resource, scope and configured
+limit while retaining its diagnostic check.
