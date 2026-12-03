@@ -198,11 +198,13 @@ pub fn checkpoint_unit_group_stats() -> CheckpointUnitGroupStats {
     }
 }
 
-const FIELD_BITS: u32 = 24;
+const FIELD_BITS: u32 = 20;
 const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
 const STARTED_ONE: u64 = 1;
 const ACTIVE_SHIFT: u32 = FIELD_BITS;
 const ACTIVE_ONE: u64 = 1 << ACTIVE_SHIFT;
+const FINISHED_SHIFT: u32 = 2 * FIELD_BITS;
+const FINISHED_ONE: u64 = 1 << FINISHED_SHIFT;
 /// The open group ends when its last live builder unit ends.
 const CLOSING: u64 = 1 << 61;
 /// An accounted unit is held for this group.
@@ -216,6 +218,11 @@ const fn started(state: u64) -> u64 {
 #[inline]
 const fn active(state: u64) -> u64 {
     (state >> ACTIVE_SHIFT) & FIELD_MASK
+}
+
+#[inline]
+const fn finished(state: u64) -> u64 {
+    (state >> FINISHED_SHIFT) & FIELD_MASK
 }
 
 /// The shared group of a grouped context and its clones.
@@ -236,13 +243,12 @@ pub(super) struct UnitGroup {
     opened_at: AtomicU64,
     #[cfg(test)]
     clock: Option<Arc<dyn GroupClock>>,
-    /// Packed `started | active << 24 | CLOSING | OPEN`: builder units
-    /// started in the open group, and live builder units (carried from
-    /// group to group). Builder units join with one compare-exchange; the
-    /// group opens and ends under `held`.
+    /// Packed `started | active << 20 | finished << 40 | CLOSING | OPEN`:
+    /// builder units started in the open group, live builder units (carried
+    /// from group to group), and counted builder units finished since the
+    /// open group started. Builder units join with one compare-exchange and
+    /// end with one atomic add; the group opens and ends under `held`.
     state: AtomicU64,
-    /// Counted builder units finished since the open group started.
-    finished: AtomicU64,
     /// A builder unit was dropped unfinished, or the operation failed: the
     /// open group ends abandoned and counts no progress.
     failed: AtomicBool,
@@ -289,7 +295,6 @@ impl UnitGroup {
             #[cfg(test)]
             clock: None,
             state: AtomicU64::new(0),
-            finished: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             held: Mutex::new(HeldUnit::default()),
         }
@@ -314,7 +319,6 @@ impl UnitGroup {
             #[cfg(test)]
             clock: self.clock.clone(),
             state: AtomicU64::new(0),
-            finished: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             held: Mutex::new(HeldUnit::default()),
         }
@@ -435,7 +439,7 @@ impl UnitGroup {
             }
             if state & OPEN != 0 {
                 self.record_hold();
-                self.end_accounted(held.observer.take(), started(state), progress, batch);
+                self.end_accounted(held.observer.take(), state, progress, batch);
             }
         } else {
             self.state.store(opened, Ordering::Release);
@@ -456,12 +460,16 @@ impl UnitGroup {
         progress: Option<&AtomicU64>,
         batch: &UnitBatch,
     ) {
-        if !success {
-            self.failed.store(true, Ordering::Relaxed);
-        } else if counted {
-            self.finished.fetch_add(1, Ordering::Relaxed);
-        }
-        let state = self.state.fetch_sub(ACTIVE_ONE, Ordering::AcqRel);
+        let state = if success && counted {
+            // One add: finished + 1 and active - 1 (active >= 1, so no borrow).
+            self.state
+                .fetch_add(FINISHED_ONE - ACTIVE_ONE, Ordering::AcqRel)
+        } else {
+            if !success {
+                self.failed.store(true, Ordering::Relaxed);
+            }
+            self.state.fetch_sub(ACTIVE_ONE, Ordering::AcqRel)
+        };
         if active(state) == 1 && state & CLOSING != 0 {
             self.end(progress, batch, false);
         }
@@ -511,7 +519,7 @@ impl UnitGroup {
             }
         }
         self.record_hold();
-        self.end_accounted(held.observer.take(), started(state), progress, batch);
+        self.end_accounted(held.observer.take(), state, progress, batch);
         true
     }
 
@@ -530,7 +538,7 @@ impl UnitGroup {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .observer
             .take();
-        self.end_accounted(observer, started(state), progress, batch);
+        self.end_accounted(observer, state, progress, batch);
     }
 
     fn record_hold(&self) {
@@ -540,18 +548,18 @@ impl UnitGroup {
         );
     }
 
-    /// End the accounted unit of a group that started `started` builder
-    /// units, publishing the counted units finished meanwhile unless a unit
-    /// was dropped or the operation failed.
+    /// End the accounted unit of a group from its final `state`, publishing
+    /// the counted units finished in it unless a unit was dropped or the
+    /// operation failed.
     fn end_accounted(
         &self,
         observer: Option<(Arc<dyn QosTelemetrySink>, usize)>,
-        started: u64,
+        state: u64,
         progress: Option<&AtomicU64>,
         batch: &UnitBatch,
     ) {
         let success = !self.failed.swap(false, Ordering::Relaxed);
-        let finished = self.finished.swap(0, Ordering::Relaxed);
+        let (started, finished) = (started(state), finished(state));
         if success
             && finished > 0
             && let Some(progress) = progress
