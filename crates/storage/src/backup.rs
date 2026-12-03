@@ -29,7 +29,7 @@ use hawdb_core::{HawDBError, Result};
 use hawdb_integrity::{checksum_u64, IntegrityHasher, Sha256Digest};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const BACKUP_MANIFEST_FILE: &str = "backup.hawdb";
 pub const BACKUP_HEADER_V1: &str = "HAWDB_BACKUP_V1";
@@ -296,7 +296,85 @@ fn split_backup_manifest_checksum(text: &str) -> Result<(&str, u64)> {
     Ok((body, checksum))
 }
 
+/// Logical name of a backup manifest entry for a path relative to the
+/// database (or backup) root.
+///
+/// Backup entry names are logical, platform-independent names: components
+/// are always joined with `/`, never with the host separator, so a backup
+/// written on Windows names `objects\<kind>\<digest>` exactly as
+/// `objects/<kind>/<digest>`. Only plain UTF-8 components are accepted; a
+/// component containing `\` (possible on Unix) is rejected rather than
+/// producing an ambiguous name.
+pub fn logical_backup_name(relative: &Path) -> Result<String> {
+    let mut name = String::new();
+    for component in relative.components() {
+        let Component::Normal(component) = component else {
+            return Err(HawDBError::Storage(format!(
+                "backup entry path is not a plain relative path: {}",
+                relative.display()
+            )));
+        };
+        let component = component.to_str().ok_or_else(|| {
+            HawDBError::Storage(format!(
+                "backup entry path is not UTF-8: {}",
+                relative.display()
+            ))
+        })?;
+        if component.is_empty() || component.contains(['/', '\\']) {
+            return Err(HawDBError::Storage(format!(
+                "backup entry path has an invalid component: {}",
+                relative.display()
+            )));
+        }
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(component);
+    }
+    if name.is_empty() {
+        return Err(HawDBError::Storage(
+            "backup entry path is empty".to_string(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Host path of the logical backup entry `name` under `base`.
+///
+/// The logical name is split on `/` and joined component by component, so the
+/// result uses the host separator. Names containing `\`, empty, `.` or `..`
+/// components are rejected; callers still validate the name against the
+/// backup allowlist with [`validate_backup_file_name`].
+pub fn backup_entry_path(base: &Path, name: &str) -> Result<PathBuf> {
+    reject_non_logical_backup_name(name)?;
+    let mut path = base.to_path_buf();
+    for component in name.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(HawDBError::Storage(format!(
+                "backup contains unsupported file name: {name}"
+            )));
+        }
+        path.push(component);
+    }
+    Ok(path)
+}
+
+/// Backup entry names are `/`-separated logical names. A `\` is never part of
+/// a valid name: Windows would treat it as a separator, and accepting it
+/// would let two spellings name one file. Backups that carried `\` names
+/// could never be published (the writer validated its own output before
+/// writing the manifest), so there is no legacy spelling to accept.
+fn reject_non_logical_backup_name(name: &str) -> Result<()> {
+    if name.contains('\\') {
+        return Err(HawDBError::Storage(format!(
+            "backup file name must use '/' separators: {name}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_backup_file_name(name: &str) -> Result<()> {
+    reject_non_logical_backup_name(name)?;
     let allowed = name == STORAGE_MANIFEST_FILE
         || name == STABLE_ID_MAPPING_FILE
         || parse_generation_file(name, "stable_ids.").is_some()
@@ -433,6 +511,80 @@ mod tests {
             std::process::id(),
             NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    const OBJECT_DIGEST: &str = "29e6459e0d5e4f3f8d1b5c0a7e9f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9c1d3b57";
+
+    #[test]
+    fn object_backup_names_are_logical_on_every_platform() {
+        // Built from components, so this is the host path the writer sees on
+        // Windows (`objects\kind\digest`) and on Unix (`objects/kind/digest`).
+        let relative: PathBuf = ["objects", "checkpoint-block-descriptor", OBJECT_DIGEST]
+            .iter()
+            .collect();
+        let name = logical_backup_name(&relative).unwrap();
+        assert_eq!(
+            name,
+            format!("objects/checkpoint-block-descriptor/{OBJECT_DIGEST}")
+        );
+        validate_backup_file_name(&name).unwrap();
+        let base = Path::new("backup-root");
+        assert_eq!(
+            backup_entry_path(base, &name).unwrap(),
+            base.join(&relative)
+        );
+        assert_eq!(
+            logical_backup_name(Path::new(STORAGE_MANIFEST_FILE)).unwrap(),
+            STORAGE_MANIFEST_FILE
+        );
+        for invalid in ["", "..", "objects/../escape", "/objects"] {
+            assert!(
+                logical_backup_name(Path::new(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        // A `\`-joined path is several components on Windows and must name the
+        // same logical entry; on Unix it is one component holding `\`, which
+        // is not a valid logical name.
+        let backslashed = format!("objects\\checkpoint-block-descriptor\\{OBJECT_DIGEST}");
+        let from_backslashes = logical_backup_name(Path::new(&backslashed));
+        if cfg!(windows) {
+            assert_eq!(from_backslashes.unwrap(), name);
+        } else {
+            assert!(from_backslashes.is_err());
+        }
+    }
+
+    #[test]
+    fn backup_names_reject_backslash_separators() {
+        let name = format!("objects\\checkpoint-block-descriptor\\{OBJECT_DIGEST}");
+        let error = validate_backup_file_name(&name).unwrap_err().to_string();
+        assert!(error.contains("'/' separators"), "{error}");
+        assert!(backup_entry_path(Path::new("root"), &name).is_err());
+        let mixed = format!("objects/checkpoint-block-descriptor\\{OBJECT_DIGEST}");
+        assert!(validate_backup_file_name(&mixed).is_err());
+        assert!(validate_backup_file_name("checkpoint\\.1").is_err());
+        for invalid in ["objects//x", "objects/./x", "objects/../x", ""] {
+            assert!(
+                backup_entry_path(Path::new("root"), invalid).is_err(),
+                "{invalid}"
+            );
+        }
+
+        let directory = test_directory();
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(BACKUP_MANIFEST_FILE);
+        let digest = Sha256Digest::from_bytes([0; 32]);
+        let files = vec![BackupFileEntry {
+            name,
+            encoded_len: 1,
+            encoded_checksum: 2,
+            sha256: digest,
+        }];
+        BackupManifest::write(&path, 7, 11, files).unwrap();
+        let error = BackupManifest::load(&path).unwrap_err().to_string();
+        assert!(error.contains("'/' separators"), "{error}");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

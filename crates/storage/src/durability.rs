@@ -126,6 +126,7 @@ pub(crate) fn create_candidate_file(
     sequence: &std::sync::atomic::AtomicU64,
     name: impl Fn(u64) -> PathBuf,
 ) -> io::Result<(PathBuf, fs::File)> {
+    let mut attempts = 0usize;
     loop {
         let path = name(sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         match fs::OpenOptions::new()
@@ -134,9 +135,36 @@ pub(crate) fn create_candidate_file(
             .open(&path)
         {
             Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if candidate_name_taken(&error, || fs::symlink_metadata(&path).is_ok()) => {
+                attempts += 1;
+                // Bounded: if every candidate keeps reporting a taken name
+                // (e.g. a directory that refuses all creates on a platform
+                // that maps that to PermissionDenied), report the last
+                // filesystem error itself rather than skipping forever.
+                if attempts >= MAX_CANDIDATE_NAME_ATTEMPTS {
+                    return Err(error);
+                }
+            }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Upper bound on consecutive taken candidate names before the last
+/// filesystem error is returned.
+const MAX_CANDIDATE_NAME_ATTEMPTS: usize = 1024;
+
+/// Whether an exclusive-create failure means another entry already holds the
+/// candidate name. Windows reports `ERROR_ACCESS_DENIED` rather than
+/// `ERROR_ALREADY_EXISTS` when the name is a directory or a file in
+/// delete-pending state, so `PermissionDenied` counts as taken when the name
+/// exists. A `PermissionDenied` for a name that does not exist is a real
+/// failure and is reported.
+fn candidate_name_taken(error: &io::Error, exists: impl FnOnce() -> bool) -> bool {
+    match error.kind() {
+        io::ErrorKind::AlreadyExists => true,
+        io::ErrorKind::PermissionDenied => exists(),
+        _ => false,
     }
 }
 
@@ -569,6 +597,31 @@ mod tests {
     }
 
     #[test]
+    fn candidate_creation_is_bounded_and_returns_the_last_filesystem_error() {
+        let root = unique_test_dir();
+        fs::create_dir_all(&root).unwrap();
+        // Every candidate name is the same existing directory: each attempt
+        // reports a taken name, so the loop must stop and surface the
+        // filesystem error instead of skipping forever.
+        let occupied = root.join("occupied");
+        fs::create_dir(&occupied).unwrap();
+        let sequence = AtomicU64::new(0);
+        let error = super::create_candidate_file(&sequence, |_| occupied.clone()).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            sequence.load(std::sync::atomic::Ordering::Relaxed),
+            super::MAX_CANDIDATE_NAME_ATTEMPTS as u64
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn candidate_creation_skips_and_keeps_names_it_does_not_own() {
         let root = unique_test_dir();
         fs::create_dir_all(&root).unwrap();
@@ -591,6 +644,29 @@ mod tests {
         let error = super::create_candidate_file(&sequence, missing).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn candidate_name_taken_classifies_permission_denied_by_existence() {
+        let error = |kind| io::Error::from(kind);
+        assert!(super::candidate_name_taken(
+            &error(io::ErrorKind::AlreadyExists),
+            || panic!("AlreadyExists needs no existence probe")
+        ));
+        // Windows: CREATE_NEW on a directory or delete-pending file.
+        assert!(super::candidate_name_taken(
+            &error(io::ErrorKind::PermissionDenied),
+            || true
+        ));
+        // A denied create of a name that does not exist is a real failure.
+        assert!(!super::candidate_name_taken(
+            &error(io::ErrorKind::PermissionDenied),
+            || false
+        ));
+        assert!(!super::candidate_name_taken(
+            &error(io::ErrorKind::NotFound),
+            || true
+        ));
     }
 
     #[test]
