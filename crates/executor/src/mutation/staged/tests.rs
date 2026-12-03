@@ -533,3 +533,15 @@ fn store_unwind_mutations_charge_the_configured_execution_memory() {
     assert_eq!(result.unwrap().len(), 50 * ODD_PEOPLE);
     assert_eq!(relationships, 50 * ODD_PEOPLE);
 }
+
+#[test]
+fn create_node_copy_refusal_keeps_staged_batch_empty() {
+    let ledger = ledger(1024);
+    let mut staged = StagedMutations::charged(&ledger).unwrap();
+    let before = staged.charged_bytes();
+    let properties = BTreeMap::from([("payload".to_owned(), Value::String("x".repeat(64 * 1024)))]);
+    assert!(staged.push_create_node("Probe", &properties).is_err());
+    assert!(staged.is_empty());
+    assert_eq!(staged.mutations.capacity(), 0);
+    assert_eq!(staged.charged_bytes(), before);
+}

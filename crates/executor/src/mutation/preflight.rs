@@ -119,6 +119,22 @@ pub fn execute_mutation_counted(
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<MutationExecution> {
     runtime_checkpoint(task_context)?;
+    if matches!(plan, PhysicalPlan::CreateNodes { .. })
+        || matches!(plan, PhysicalPlan::MutationReturn { mutation, .. } if matches!(mutation.as_ref(), PhysicalPlan::CreateNodes { .. }))
+    {
+        let staged =
+            stage_row_mutations(plan, &BTreeMap::new(), None, limits, memory, task_context)?
+                .expect("CREATE batch is staged");
+        return commit_staged_mutations_counted(
+            plan,
+            staged,
+            catalog,
+            store,
+            limits,
+            output_limits,
+            task_context,
+        );
+    }
     if let PhysicalPlan::UnwindMutation {
         rows,
         variable,
@@ -236,6 +252,32 @@ pub fn stage_row_mutations(
 ) -> Result<Option<StagedMutations>> {
     let ledger = || QueryMemoryLedger::for_query(memory, task_context);
     match plan {
+        PhysicalPlan::MutationReturn { mutation, .. }
+            if matches!(mutation.as_ref(), PhysicalPlan::CreateNodes { .. }) =>
+        {
+            stage_row_mutations(
+                mutation,
+                parameters,
+                csv_import,
+                limits,
+                memory,
+                task_context,
+            )
+        }
+        PhysicalPlan::CreateNodes { nodes } => {
+            if nodes.len() > limits.max_operations.get() {
+                return Err(HawDBError::Execution(format!(
+                    "CREATE batch would exceed max_mutation_operations {}",
+                    limits.max_operations
+                )));
+            }
+            let mut staged = StagedMutations::charged(&ledger()?)?;
+            for node in nodes {
+                runtime_checkpoint(task_context)?;
+                staged.push_create_node(&node.label, &node.properties)?;
+            }
+            Ok(Some(staged))
+        }
         PhysicalPlan::LoadCsvMutation { source, operation } => {
             let mut rows = open_load_csv(csv_import, source, parameters)?;
             materialize_load_csv_mutations(
@@ -320,6 +362,66 @@ pub fn commit_staged_mutations_counted(
     output_limits: OutputLimits,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<MutationExecution> {
+    if let PhysicalPlan::MutationReturn { mutation, .. } = plan
+        && matches!(mutation.as_ref(), PhysicalPlan::CreateNodes { .. })
+    {
+        runtime_checkpoint(task_context)?;
+        let (mutations, _charge) = staged.into_parts();
+        let (rows, counters) = store.commit_mutations_with_output(
+            catalog,
+            mutations,
+            super::mutation_return_staging_limits(limits),
+            &mut |catalog, stores, summary| {
+                super::project_mutation_plan_return_rows(
+                    plan,
+                    catalog,
+                    stores,
+                    &summary.rows,
+                    limits,
+                    output_limits,
+                    task_context,
+                )
+            },
+        )?;
+        return Ok(MutationExecution { rows, counters });
+    }
+    if matches!(plan, PhysicalPlan::CreateNodes { .. }) {
+        // Bare CREATE exposes one fixed-width node-id summary per command.
+        // Check even zero limits before entering the storage transaction.
+        // QueryRows charges column names once, then each row's values.
+        let payload_bytes = if staged.is_empty() {
+            0
+        } else {
+            "node_id"
+                .len()
+                .saturating_add(value_payload_bytes(&Value::Int(0)).saturating_mul(staged.len()))
+        };
+        output_limits.validate(staged.len(), payload_bytes)?;
+        runtime_checkpoint(task_context)?;
+        let (mutations, _charge) = staged.into_parts();
+        let (rows, counters) = store.commit_mutations_with_output(
+            catalog,
+            mutations,
+            limits,
+            &mut |_, _, summary| {
+                let names = summary.rows.first().map_or(0, |row| {
+                    row.keys()
+                        .fold(0usize, |bytes, name| bytes.saturating_add(name.len()))
+                });
+                let bytes = summary
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.values())
+                    .fold(names, |bytes, value| {
+                        bytes.saturating_add(value_payload_bytes(value))
+                    });
+                output_limits.validate(summary.rows.len(), bytes)?;
+                runtime_checkpoint(task_context)?;
+                Ok(summary.rows.clone())
+            },
+        )?;
+        return Ok(MutationExecution { rows, counters });
+    }
     let output = match plan {
         PhysicalPlan::UnwindMutation {
             operation: BatchMutationOperation::MergeRelationship(merge),

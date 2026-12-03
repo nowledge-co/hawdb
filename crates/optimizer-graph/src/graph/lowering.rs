@@ -591,6 +591,7 @@ impl GroupExpr {
             | LogicalPlan::TextSeed { .. }
             | LogicalPlan::GraphSeed { .. }
             | LogicalPlan::CreateNode { .. }
+            | LogicalPlan::CreateNodes { .. }
             | LogicalPlan::Unwind { .. }
             | LogicalPlan::UnwindMutation { .. }
             | LogicalPlan::LoadCsvMutation { .. }
@@ -915,6 +916,7 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         | LogicalPlan::TextSeed { .. }
         | LogicalPlan::GraphSeed { .. }
         | LogicalPlan::CreateNode { .. }
+        | LogicalPlan::CreateNodes { .. }
         | LogicalPlan::Unwind { .. }
         | LogicalPlan::UnwindMutation { .. }
         | LogicalPlan::LoadCsvMutation { .. }

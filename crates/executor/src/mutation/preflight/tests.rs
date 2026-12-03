@@ -485,6 +485,16 @@ impl GraphExecutionWrite for RecordingStore {
         Ok(hawdb_core::QueryCounters::default())
     }
 
+    fn commit_mutations_with_output(
+        &mut self,
+        _: &mut Catalog,
+        _: Vec<GraphMutation>,
+        _: MutationLimits,
+        _: &mut crate::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
+        unreachable!("recording store has no transaction workspace for batch RETURN")
+    }
+
     fn commit_mutation_with_output(
         &mut self,
         catalog: &mut Catalog,
