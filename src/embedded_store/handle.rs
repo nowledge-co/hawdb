@@ -2559,6 +2559,52 @@ impl EmbeddedStoreHandle {
         crate::DatabaseReadTransaction,
         crate::DatabaseInstanceIdentity,
     )> {
+        self.canonical_read_transaction_for_request(max_rows, task_context, |config| {
+            typed_read_request(config, max_estimated_payload_bytes)
+        })
+    }
+
+    /// Fold working/result reservations are independent of ordinary materialized
+    /// query output ceilings. Keep admission and immutable publication ownership
+    /// identical to the other canonical reads.
+    pub(crate) fn with_fold_read_transaction_context<T>(
+        &self,
+        limits: crate::GraphReadFoldLimits,
+        task_context: &RuntimeTaskContext,
+        operation: impl FnOnce(&mut crate::DatabaseReadTransaction) -> Result<T>,
+    ) -> Result<T> {
+        task_context.checkpoint()?;
+        let (_permit, mut transaction, _) =
+            self.canonical_read_transaction_for_request(None, task_context, |config| {
+                let working = limits
+                    .memory_bytes
+                    .min(config.execution_memory.query_memory_bytes)
+                    .get();
+                let result = limits.batch_bytes.get().min(working);
+                Ok(
+                    RuntimeWorkRequest::foreground_query(working as u64, result as u64)
+                        .with_io_slots(1)
+                        .with_blocking(true),
+                )
+            })?;
+        task_context.checkpoint()?;
+        let result = operation(&mut transaction).and_then(|output| {
+            task_context.checkpoint()?;
+            Ok(output)
+        });
+        self.finish_canonical_read(result)
+    }
+
+    fn canonical_read_transaction_for_request(
+        &self,
+        max_rows: Option<usize>,
+        task_context: &RuntimeTaskContext,
+        request: impl FnOnce(&DatabaseConfig) -> Result<RuntimeWorkRequest>,
+    ) -> Result<(
+        RuntimePermit,
+        crate::DatabaseReadTransaction,
+        crate::DatabaseInstanceIdentity,
+    )> {
         // Admission emits host telemetry. Never invoke it while holding the
         // publication lock: a sink may reenter the embedded handle.
         let (governor, request) = {
@@ -2569,10 +2615,7 @@ impl EmbeddedStoreHandle {
             published.view.snapshot.ensure_usable()?;
             (
                 published.governor.clone(),
-                typed_read_request(
-                    published.view.snapshot.config(),
-                    max_estimated_payload_bytes,
-                )?,
+                request(published.view.snapshot.config())?,
             )
         };
         let permit = admit_runtime(&governor, request, task_context)?;
