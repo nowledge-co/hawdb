@@ -275,6 +275,25 @@ impl BranchRuntimeCell {
         })
     }
 
+    /// Like [`Self::get_mut`], for a caller whose task bounds its wait at
+    /// the publication barrier (#2177): beginning a transaction, or an
+    /// autocommit write, under a [`hawdb_core::RuntimeTaskContext`].
+    ///
+    /// A cancelled task, or one past its deadline, stops the wait with its
+    /// own `RuntimeTaskStopped`; its wait deadline
+    /// ([`hawdb_core::RuntimeTaskContext::wait_deadline`]) ends a bounded
+    /// automatic-checkpoint capacity wait early with the same retryable
+    /// `BranchBusy { resource: "automatic checkpoint capacity", .. }` that
+    /// `CAPACITY_WAIT_TOTAL_LIMIT` (30 s) returns otherwise. With `None` it
+    /// is exactly [`Self::get_mut`]. On any error nothing is held: neither
+    /// the runtime nor the publication barrier.
+    pub(super) fn get_mut_for_task(
+        &mut self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<AdmittedBranchRuntimeMut<'_>> {
+        self.get_mut_waiting(FrontendWait::new(task))
+    }
+
     /// Like [`Self::get_mut`], for a commit whose caller's task bounds its
     /// wait at the publication barrier (see [`FrontendWait`]).
     fn get_mut_waiting(&mut self, wait: FrontendWait<'_>) -> Result<AdmittedBranchRuntimeMut<'_>> {
