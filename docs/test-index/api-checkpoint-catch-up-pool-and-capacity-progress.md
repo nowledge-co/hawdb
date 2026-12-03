@@ -16,8 +16,10 @@ of 100 bytes take one chunk; without the pool they take 1,000 exact leases),
 the governor always covers every live draw with less than two chunks of
 slack, a release ends the pool's charge once (released draws hold none and do
 not merge with new ones), larger allocations keep their own recorded lease,
-and a refused chunk falls back to the exact lease without refusing what that
-admits.
+a refused chunk falls back to the exact lease without refusing what that
+admits, and a draw under a lower memory ceiling than the chunks were reserved
+under (a resumed context with a smaller reservation) does not use their slack
+but takes the exact path, so the pool never exceeds the caller's ceiling.
 
 `capacity_wait_limit_restarts_at_drain_progress_until_progress_stops` drives a
 frozen policy clock: owner work progress every 4 s keeps a fenced writer

@@ -109,10 +109,19 @@ struct Pool {
     reserved: u64,
     /// The bytes live draws of this generation hold, at most `reserved`.
     drawn: u64,
+    /// The lowest memory ceiling any current chunk was reserved under. A
+    /// draw under a lower ceiling (a resumed context with a smaller
+    /// reservation) must not use slack admitted under the higher one, so it
+    /// takes the exact per-allocation path instead.
+    ceiling: Option<u64>,
 }
 
 impl Pool {
     /// Draws `charged` bytes when the chunks cover them.
+    fn admits_ceiling(&self, ceiling: u64) -> bool {
+        self.ceiling.is_none_or(|admitted| ceiling >= admitted)
+    }
+
     fn draw(&mut self, charged: u64) -> Option<u64> {
         (self.reserved - self.drawn >= charged).then(|| {
             self.drawn += charged;
@@ -134,6 +143,9 @@ impl Pool {
             };
             self.reserved -= chunk.bytes();
             surplus.push(chunk);
+        }
+        if self.chunks.is_empty() {
+            self.ceiling = None;
         }
         surplus
     }
@@ -166,6 +178,7 @@ impl CheckpointServedCharges {
             pool.generation = pool.generation.wrapping_add(1);
             pool.reserved = 0;
             pool.drawn = 0;
+            pool.ceiling = None;
             let chunks = std::mem::take(&mut pool.chunks);
             (std::mem::take(&mut list.leases), chunks)
         };
@@ -223,7 +236,11 @@ impl ServedController {
     fn draw(&self, bytes: u64, ceiling: u64) -> Option<Box<dyn RuntimeMemoryPermit>> {
         let charged = bytes + DRAW_PAYLOAD_BYTES;
         loop {
-            if let Some(generation) = self.charges.lock().pool.draw(charged) {
+            let mut list = self.charges.lock();
+            if !list.pool.admits_ceiling(ceiling) {
+                return None;
+            }
+            if let Some(generation) = list.pool.draw(charged) {
                 return Some(Box::new(PooledPermit {
                     charges: self.charges.clone(),
                     generation,
@@ -231,11 +248,13 @@ impl ServedController {
                     charged,
                 }));
             }
+            drop(list);
             // Reserve outside the pool's lock: the governor may wake waiters.
             let chunk = self.inner.reserve(POOL_CHUNK_BYTES, ceiling).ok()?;
             let mut list = self.charges.lock();
             list.pool.reserved += chunk.bytes();
             list.pool.chunks.push(chunk);
+            list.pool.ceiling = Some(list.pool.ceiling.map_or(ceiling, |c| c.min(ceiling)));
         }
     }
 }
@@ -413,6 +432,43 @@ mod tests {
         let task = charges
             .attribute(RuntimeTaskContext::default().with_memory_controller(controller.clone()));
         (controller, charges, task)
+    }
+
+    /// Slack admitted under one memory ceiling is not reused by a draw under
+    /// a lower one (a resumed context with a smaller reservation): that draw
+    /// takes the exact per-allocation path, so the pool never lets catch-up
+    /// exceed the ceiling it was called with.
+    #[test]
+    fn a_lower_ceiling_does_not_draw_on_slack_admitted_under_a_higher_one() {
+        let (controller, charges, _task) = catch_up_task(64 << 20);
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let served = ServedController {
+            inner: controller.clone(),
+            charges: charges.clone(),
+        };
+        let live = || controller.live.load(Ordering::SeqCst);
+        let high = served.reserve(100, 32 << 20).unwrap();
+        assert_eq!(live(), POOL_CHUNK_BYTES);
+        assert_eq!(
+            charges.pool_bytes(),
+            (POOL_CHUNK_BYTES, 100 + DRAW_PAYLOAD_BYTES)
+        );
+        // Plenty of slack remains, but not under this smaller ceiling.
+        let low = served.reserve(100, POOL_CHUNK_BYTES / 2).unwrap();
+        assert_eq!(
+            charges.pool_bytes(),
+            (POOL_CHUNK_BYTES, 100 + DRAW_PAYLOAD_BYTES)
+        );
+        assert_eq!(live(), POOL_CHUNK_BYTES + 100);
+        // An equal or higher ceiling draws on the pool again.
+        let again = served.reserve(100, 32 << 20).unwrap();
+        assert_eq!(
+            charges.pool_bytes(),
+            (POOL_CHUNK_BYTES, 2 * (100 + DRAW_PAYLOAD_BYTES))
+        );
+        drop((high, low, again));
+        assert_eq!(charges.release(), POOL_CHUNK_BYTES);
+        assert_eq!(live(), 0);
     }
 
     /// Allocations above the pool's draw size keep their own recorded lease.
