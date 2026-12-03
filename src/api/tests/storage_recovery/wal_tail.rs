@@ -451,7 +451,14 @@ fn rollback_and_sync_failures_poison_the_handle() {
         let before = fs::metadata(&wal).unwrap().len();
         set_wal_append_failpoint(failure);
         let error = db.query("CREATE (:Memory {id: 'uncertain'})").unwrap_err();
-        assert!(matches!(error, HawDBError::StorageIntegrity(_)), "{error}");
+        assert!(error.requires_storage_reopen(), "{error}");
+        if failure == WalAppendFailure::Rollback {
+            assert!(matches!(&error, HawDBError::DiskCapacity(error)
+                if error.kind == crate::DiskCapacityErrorKind::StorageFull
+                && error.recovery == crate::DiskCapacityRecovery::ReopenRequired));
+        } else {
+            assert!(matches!(&error, HawDBError::StorageIntegrity(_)));
+        }
         assert!(db.storage_handle_poisoned().unwrap());
         let damaged = fs::read(&wal).unwrap();
         assert!(damaged.len() as u64 > before);

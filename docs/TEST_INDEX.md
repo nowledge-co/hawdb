@@ -1,5 +1,22 @@
 # Test ownership and known slow paths
 
+Disk capacity policy uses `pressure::disk_capacity::tests` and
+`store::tests::disk_capacity_policy_refuses_without_mutation_and_recovers_without_reopen`
+in the existing `//crates/storage:hawdb_storage_tests` lane. Injected volume
+capacity covers threshold bounds, capped hysteresis, unknown observations,
+pre-WAL refusal, unchanged data, same-handle retry and reopen. Existing
+`user_snapshot_observes_fatal_single_and_batch_wal_errors_but_allows_recoverable_append`
+and root `api::tests::storage_recovery::wal_tail` cases retain rollback, poison,
+damaged-byte retention and recovery assertions with typed capacity errors.
+`error::disk_capacity::tests` runs in the existing core unit lane and verifies
+native full/quota classification through wrapped causes without prose matching.
+`store::durable::wal::tests::disk_capacity_refusal_refreshes_cached_probe_before_retry`
+ensures an unchanged WAL watermark cannot retain a stale full-disk refusal.
+Replay with `cargo test --locked -p hawdb-storage --lib disk_capacity` and
+`cargo test --locked -p hawdb-core --lib disk_capacity`. No real disk is filled;
+these deterministic failures do not independently establish power-loss safety.
+No test profile, fixture, timeout, isolation or CI selection is removed.
+
 Checkpoint crash temporaries ([#1974](https://github.com/nowledge-co/hawdb/issues/1974))
 are covered by `artifact_files::checkpoint_cleanup_tests` in the existing
 `//crates/storage:hawdb_storage_tests` crates presubmit. These cases preserve

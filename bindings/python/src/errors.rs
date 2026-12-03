@@ -168,6 +168,7 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
             attributes.err().unwrap_or(exception)
         }),
         HawDBError::FileDescriptors(_) => DescriptorError::new_err(message),
+        HawDBError::DiskCapacity(_) => StorageError::new_err(message),
         HawDBError::StorageIntegrity(_) => IntegrityError::new_err(message),
         HawDBError::ResourceBudgetExceeded(budget) => Python::attach(|py| {
             let exception = ResourceBudgetError::new_err(message);

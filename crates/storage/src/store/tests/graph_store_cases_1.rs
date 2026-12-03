@@ -922,9 +922,19 @@ fn user_snapshot_observes_fatal_single_and_batch_wal_errors_but_allows_recoverab
                 store.append_durable_wal_single(op.clone())
             };
             assert!(result.is_err());
+            if failure != WalAppendFailure::Sync {
+                let expected = if failure == WalAppendFailure::PartialWrite {
+                    hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable
+                } else {
+                    hawdb_core::error::DiskCapacityRecovery::ReopenRequired
+                };
+                assert!(matches!(&result, Err(HawDBError::DiskCapacity(error))
+                    if error.kind == hawdb_core::error::DiskCapacityErrorKind::StorageFull
+                    && error.recovery == expected));
+            }
             let fatal = failure != WalAppendFailure::PartialWrite;
             assert_eq!(
-                matches!(result, Err(HawDBError::StorageIntegrity(_))),
+                result.as_ref().is_err_and(|error| error.requires_storage_reopen()),
                 fatal
             );
             // Then old and current views share the fatal state without requiring publication.
@@ -7458,4 +7468,67 @@ fn writable_open_reclaims_abandoned_future_checkpoint_generation() {
     assert!(!path.join(".checkpoint.1.prepare").exists());
     drop(recovered);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn disk_capacity_policy_refuses_without_mutation_and_recovers_without_reopen() {
+    use crate::pressure::{DiskCapacityPolicy, DiskCapacityState};
+    use hawdb_core::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+    let path = unique_test_dir("disk_capacity_policy");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        WalReplayConfig {
+            disk_capacity_policy: Some(DiskCapacityPolicy::new(1, 2, 3, None).unwrap()),
+            ..WalReplayConfig::default()
+        },
+    )
+    .unwrap();
+    let sample = |store: &mut GraphStore, available: Option<u64>| {
+        let durable = store.durable.as_mut().unwrap();
+        durable.disk_capacity_sample_override = Some(available.map(|bytes| (bytes, 100_000_000)));
+        durable.set_wal_available_space_override(100_000_000);
+    };
+    sample(&mut store, Some(900_000));
+    let error = store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+        .unwrap_err();
+    assert!(
+        matches!(error, HawDBError::DiskCapacity(error) if error.kind == DiskCapacityErrorKind::Admission && error.recovery == DiskCapacityRecovery::RetryAfterSpaceAvailable)
+    );
+    assert!(!store.storage_handle_poisoned());
+    assert_eq!(store.scan_nodes(None).count(), 0);
+    assert!(!store.durable.as_ref().unwrap().wal_path.exists());
+    sample(&mut store, Some(2_500_000));
+    let pressure = store.storage_pressure_snapshot(None);
+    assert!(!pressure.admits_mutation());
+    assert_eq!(
+        pressure.disk_capacity.unwrap().state,
+        DiskCapacityState::Stopped
+    );
+    assert!(!pressure.recommends_checkpoint());
+    sample(&mut store, None);
+    assert!(
+        matches!(store.create_node(&mut catalog, "Memory", BTreeMap::new()), Err(HawDBError::DiskCapacity(error)) if error.kind == DiskCapacityErrorKind::ProbeUnavailable)
+    );
+    sample(&mut store, Some(4_000_000));
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(2))]))
+        .unwrap();
+    assert_eq!(store.scan_nodes(None).count(), 1);
+    sample(&mut store, Some(1_500_000));
+    let pressure = store.storage_pressure_snapshot(None);
+    assert!(pressure.admits_mutation());
+    assert_eq!(
+        pressure.disk_capacity.unwrap().state,
+        DiskCapacityState::Low
+    );
+    assert!(!pressure.recommends_checkpoint());
+    drop(store);
+    let reopened = GraphStore::open(&path, &mut Catalog::default()).unwrap();
+    assert_eq!(reopened.scan_nodes(None).count(), 1);
+    drop(reopened);
+    fs::remove_dir_all(path).unwrap();
 }

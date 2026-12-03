@@ -1798,7 +1798,10 @@ impl GraphStore {
 
     #[doc(hidden)]
     pub fn poison_on_storage_error<T>(&self, result: &Result<T>) {
-        if matches!(result, Err(HawDBError::StorageIntegrity(_))) {
+        if result
+            .as_ref()
+            .is_err_and(|error| error.requires_storage_reopen())
+        {
             self.integrity_poisoned.store(true, AtomicOrdering::Release);
         }
     }

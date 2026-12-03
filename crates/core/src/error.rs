@@ -15,6 +15,8 @@
 use crate::RuntimeCapability;
 use std::fmt::{Display, Formatter};
 
+mod disk_capacity;
+pub use disk_capacity::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
 mod resource;
 pub use resource::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 mod transaction;
@@ -210,6 +212,7 @@ pub enum HawDBError {
     Parse(String),
     Semantic(String),
     Storage(String),
+    DiskCapacity(DiskCapacityError),
     /// A relational constraint violation, such as a duplicate key or a NULL
     /// in a NOT NULL column. It displays as `Storage` or `Execution` would,
     /// by `surface`; `message` is the relational text after that prefix.
@@ -457,6 +460,7 @@ impl Display for HawDBError {
         match self {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
+            HawDBError::DiskCapacity(error) => Display::fmt(error, f),
             HawDBError::Storage(message) => write!(f, "storage error: {message}"),
             HawDBError::Constraint { surface, message }
             | HawDBError::Schema { surface, message } => {
@@ -634,6 +638,7 @@ impl Display for HawDBError {
 impl std::error::Error for HawDBError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::DiskCapacity(error) => Some(error),
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
             Self::ReadBudgetExceeded(error) => Some(error),
@@ -707,7 +712,9 @@ impl HawDBError {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
         }
-        if let Some(resource) = file_descriptor_error(&error) {
+        if let Some(capacity) = disk_capacity::find(&error) {
+            Self::DiskCapacity(capacity)
+        } else if let Some(resource) = file_descriptor_error(&error) {
             Self::FileDescriptors(resource)
         } else if let Some(resource) = resource::find_resource_budget_error(&error) {
             Self::from(resource)
@@ -744,6 +751,35 @@ impl HawDBError {
                 message: format!("{context}: {message}"),
             },
             error => error,
+        }
+    }
+
+    /// Integrity/capacity failures that activate the existing storage poison gates.
+    /// Other variants (such as uncertain directory publication) retain their
+    /// owner-specific recovery contract; false is not permission to retry.
+    pub fn requires_storage_reopen(&self) -> bool {
+        matches!(self, Self::StorageIntegrity(_))
+            || matches!(self, Self::DiskCapacity(error) if error.recovery == DiskCapacityRecovery::ReopenRequired)
+    }
+
+    /// Preserve a capacity cause when a storage owner knows the outcome boundary.
+    pub fn with_storage_outcome(
+        self,
+        operation: &str,
+        recovery: DiskCapacityRecovery,
+        message: String,
+    ) -> Self {
+        match self {
+            Self::DiskCapacity(mut error) => {
+                error.operation = operation.into();
+                error.recovery = recovery;
+                error.message = message;
+                Self::DiskCapacity(error)
+            }
+            _ if recovery == DiskCapacityRecovery::ReopenRequired => {
+                Self::StorageIntegrity(message)
+            }
+            _ => Self::Storage(message),
         }
     }
 

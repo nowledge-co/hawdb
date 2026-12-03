@@ -433,6 +433,7 @@ impl ExpectedErrorClass {
                 surface: RelationalErrorSurface::Storage,
                 ..
             }
+            | HawDBError::DiskCapacity(_)
             | HawDBError::StorageIntegrity(_)
             | HawDBError::WalRecoveryIo { .. }
             | HawDBError::PublishOutcomeUnknown { .. }

@@ -322,6 +322,7 @@ impl Database {
             ) => Err(HawDBError::StorageIntegrity(format!(
                 "canonical relational row schema checkpoint failed after {context}; the durable WAL remains authoritative and writable reopen will retry: {error}"
             ))),
+            Err(error) if error.requires_storage_reopen() => Err(error),
             // A resource or budget refusal publishes nothing: the previous
             // checkpoint stays selected and the WAL stays authoritative. The
             // committed operation stands; the checkpoint stays pending

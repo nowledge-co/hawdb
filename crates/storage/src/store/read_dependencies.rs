@@ -348,7 +348,7 @@ impl GraphStore {
         match durable.synchronize_source_prefix() {
             Ok(epoch) => Ok(epoch),
             Err(error) => {
-                if matches!(error, HawDBError::StorageIntegrity(_)) {
+                if error.requires_storage_reopen() {
                     self.post_wal_apply_poisoned
                         .store(true, AtomicOrdering::Release);
                 }

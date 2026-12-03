@@ -87,6 +87,9 @@ pub struct DatabaseConfig {
     /// met by evicting idle handles. Defaults to false. Internal control I/O,
     /// recovery and maintenance admission always use a non-strict policy.
     pub strict_capacity_limit: bool,
+    /// Optional volume-percentage admission policy. No disk space is allocated.
+    /// None retains only the existing operation-specific space checks.
+    pub disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     pub max_wal_quarantine_bytes: u64,
     /// Largest encoded WAL record one commit may write (persistent
     /// databases). A larger commit is refused before anything is written with
@@ -236,6 +239,7 @@ impl DatabaseConfig {
         WalReplayConfig {
             max_open_files: self.max_open_files,
             strict_capacity_limit: self.strict_capacity_limit,
+            disk_capacity_policy: self.disk_capacity_policy,
             recovery_mode: self.recovery_mode,
             max_entries: self.max_wal_replay_entries,
             max_bytes: self.max_wal_replay_bytes,
@@ -280,6 +284,7 @@ impl Default for DatabaseConfig {
                 hawdb_storage::config::DEFAULT_MAX_BRANCH_SEALED_WAL_INTERVALS,
             max_open_files: hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
             strict_capacity_limit: false,
+            disk_capacity_policy: None,
             max_wal_quarantine_bytes: hawdb_storage::config::DEFAULT_MAX_WAL_QUARANTINE_BYTES,
             max_wal_record_bytes: Some(hawdb_storage::config::DEFAULT_MAX_WAL_RECORD_BYTES),
             max_wal_batch_operations: Some(hawdb_storage::config::DEFAULT_MAX_WAL_BATCH_OPERATIONS),

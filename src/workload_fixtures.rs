@@ -732,6 +732,7 @@ fn error_class(error: &crate::HawDBError) -> String {
             ..
         }
         | crate::HawDBError::FileDescriptors(_)
+        | crate::HawDBError::DiskCapacity(_)
         | crate::HawDBError::StorageIntegrity(_)
         | crate::HawDBError::WalRecoveryIo { .. }
         | crate::HawDBError::PublishOutcomeUnknown { .. }

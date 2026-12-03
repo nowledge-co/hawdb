@@ -83,6 +83,7 @@ impl QueryBridge {
                     HawDBError::Parse(_) => "parse",
                     HawDBError::Semantic(_) => "semantic",
                     HawDBError::Storage(_) => "storage",
+                    HawDBError::DiskCapacity(_) => "disk_capacity",
                     HawDBError::Constraint { .. } => "constraint",
                     HawDBError::Schema { .. } => "schema",
                     HawDBError::ProjectionBusy => "projection_busy",
