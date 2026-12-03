@@ -3018,9 +3018,11 @@ fn run(
                 // All builders and physical publication waves have returned.
                 // Retain the private candidate's memory while yielding CPU
                 // and the background task slot before waiting for recovery.
-                // A parked candidate holds no unused floor.
+                // A parked candidate holds no unused floor, nor pooled
+                // catch-up slack (#2163).
                 admission.runtime.pause();
                 admission.runtime.release_unused_floor();
+                candidate.served_charges().reclaim_slack();
                 let mut state = control
                     .state
                     .lock()

@@ -486,7 +486,17 @@ struct RuntimeGovernorInner {
     /// host snapshot fresh. Caller-supplied snapshots (`new*`) never get one.
     host_refresh: Option<HostRefreshGate>,
     telemetry: RwLock<Option<Arc<dyn RuntimeTelemetrySink>>>,
+    /// Lock-free memory admission signal for owners that pool admitted
+    /// memory (#2163): bit 0 is set while memory pressure is `Critical`; the
+    /// rest counts memory refusals and pressure changes. See
+    /// [`hawdb_core::RuntimeMemoryController::pooled_admission`].
+    memory_admission: AtomicU64,
 }
+
+/// Bit 0 of [`RuntimeGovernorInner::memory_admission`].
+const MEMORY_ADMISSION_CRITICAL: u64 = 1;
+/// One step of the epoch in [`RuntimeGovernorInner::memory_admission`].
+const MEMORY_ADMISSION_EPOCH: u64 = 2;
 
 /// Rate gate for re-sampling the host from admission, checked without taking
 /// the governor state lock.
@@ -887,6 +897,9 @@ impl RuntimeGovernor {
                 resource_detector: Mutex::new(resource_detector),
                 host_refresh,
                 telemetry: RwLock::new(None),
+                memory_admission: AtomicU64::new(memory_admission_critical_bit(
+                    resources.memory.pressure,
+                )),
             }),
         };
         if let Some(process_memory_policy) = process_memory_policy {
@@ -1162,6 +1175,13 @@ impl RuntimeGovernor {
             }
             match error {
                 Some(error) => {
+                    if matches!(
+                        error.code,
+                        RuntimeAdmissionCode::MemorySaturated
+                            | RuntimeAdmissionCode::MemoryPressure
+                    ) {
+                        self.inner.note_memory_refusal();
+                    }
                     if error.is_retryable() {
                         state.retryable_admission_rejections =
                             state.retryable_admission_rejections.saturating_add(1);
@@ -1533,6 +1553,9 @@ impl RuntimeGovernor {
                 state.admitted_memory_bytes,
             );
             let changed = state.resources != resources || state.limits != limits;
+            if state.resources.memory.pressure != resources.memory.pressure {
+                self.inner.note_memory_pressure(resources.memory.pressure);
+            }
             state.resources = resources;
             state.limits = limits;
             if changed {
@@ -1822,7 +1845,50 @@ impl Drop for RuntimePermit {
     }
 }
 
+fn memory_admission_critical_bit(pressure: RuntimeMemoryPressure) -> u64 {
+    if pressure == RuntimeMemoryPressure::Critical {
+        MEMORY_ADMISSION_CRITICAL
+    } else {
+        0
+    }
+}
+
 impl RuntimeGovernorInner {
+    /// The pooled-admission signal: `(critical, epoch)`, one atomic load.
+    pub(super) fn memory_admission(&self) -> (bool, u64) {
+        let signal = self.memory_admission.load(Ordering::Acquire);
+        (
+            signal & MEMORY_ADMISSION_CRITICAL != 0,
+            signal / MEMORY_ADMISSION_EPOCH,
+        )
+    }
+
+    /// A memory refusal, by the governor or one of its working-memory
+    /// controllers: memory pools return their unused part (#2163).
+    pub(super) fn note_memory_refusal(&self) {
+        self.memory_admission
+            .fetch_add(MEMORY_ADMISSION_EPOCH, Ordering::AcqRel);
+    }
+
+    /// A memory pressure change; called under the state lock.
+    fn note_memory_pressure(&self, pressure: RuntimeMemoryPressure) {
+        let critical = memory_admission_critical_bit(pressure);
+        let mut signal = self.memory_admission.load(Ordering::Acquire);
+        loop {
+            let next = ((signal & !MEMORY_ADMISSION_CRITICAL).wrapping_add(MEMORY_ADMISSION_EPOCH))
+                | critical;
+            match self.memory_admission.compare_exchange_weak(
+                signal,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => signal = current,
+            }
+        }
+    }
+
     fn record(&self, event: RuntimeTelemetryEvent) {
         let telemetry = read_lock(&self.telemetry).clone();
         if let Some(telemetry) = telemetry {

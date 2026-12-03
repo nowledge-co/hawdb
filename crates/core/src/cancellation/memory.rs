@@ -36,6 +36,17 @@ pub trait RuntimeMemoryPermit: std::fmt::Debug + Send + Sync {
         Err(incoming)
     }
 
+    /// Returns the part of this lease's charge above `bytes` to its ledger,
+    /// for a lease whose backing was never allocated beyond `bytes` (a pool
+    /// of admitted memory handing out draws). `bytes` must not exceed
+    /// [`Self::bytes`]. Returns whether the lease shrank; on `false` the
+    /// charge is unchanged. Leases without this support never shrink.
+    #[doc(hidden)]
+    fn shrink_to(&mut self, bytes: u64) -> bool {
+        let _ = bytes;
+        false
+    }
+
     /// Optional backend identity for merging compatible concrete leases.
     #[doc(hidden)]
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -61,6 +72,22 @@ pub trait RuntimeMemoryController: std::fmt::Debug + Send + Sync {
     fn reserve_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
         let _ = bytes;
         Ok(0)
+    }
+
+    /// Lock-free admission signal for an owner that pools memory admitted
+    /// by [`Self::reserve`] and hands it out without another call (#2163).
+    ///
+    /// `None` while a new reservation may be refused whatever its size: the
+    /// ledger is closed, or memory pressure sheds this owner's new charges.
+    /// The pool then returns its unused part and reserves each allocation
+    /// exactly, so the ledger decides as it would without the pool.
+    /// `Some(epoch)` otherwise; the epoch changes whenever the ledger refuses
+    /// memory to anyone or its pressure changes, and the pool returns its
+    /// unused part before drawing under a new epoch. Ledgers without either
+    /// state return `Some(0)`.
+    #[doc(hidden)]
+    fn pooled_admission(&self) -> Option<u64> {
+        Some(0)
     }
 }
 

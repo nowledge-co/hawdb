@@ -54,6 +54,7 @@
 //! decoded values never enter a decode inventory or this tracker.
 
 use super::attribution::CheckpointChargeSource;
+use hawdb_core::time::{Duration, Instant};
 use hawdb_core::{
     RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeTaskContext,
 };
@@ -68,6 +69,11 @@ const POOL_CHUNK_BYTES: u64 = 256 * 1024;
 /// Allocations above this size take their own recorded lease, so one chunk
 /// always covers several draws.
 const POOL_MAX_DRAW_BYTES: u64 = POOL_CHUNK_BYTES / 4;
+/// After a memory refusal anywhere in the governor, the pool returns its
+/// slack and reserves every allocation exactly for this long, so the refused
+/// user's retry (or a woken admission waiter) finds the memory before the
+/// pool takes another chunk. Renewed by every further refusal.
+const POOL_CONTENTION_BACKOFF: Duration = Duration::from_millis(50);
 /// The heap payload of one draw, charged with it.
 const DRAW_PAYLOAD_BYTES: u64 = std::mem::size_of::<PooledPermit>() as u64;
 
@@ -81,9 +87,25 @@ const DRAW_PAYLOAD_BYTES: u64 = std::mem::size_of::<PooledPermit>() as u64;
 /// bytes to the pool. The governor therefore still charges every live draw
 /// (the pool never hands out more than it reserved), plus less than two
 /// chunks of slack: chunks the live draws no longer need are returned as
-/// soon as the slack reaches two chunks. A chunk the governor refuses falls
-/// back to the exact per-allocation lease, so pooling never refuses what an
-/// exact reservation would admit.
+/// soon as the slack reaches two chunks.
+///
+/// The slack never decides an admission (#2172 review):
+/// - A chunk the governor refuses falls back to the exact per-allocation
+///   lease; an exact reservation the governor refuses returns the slack
+///   (the chunks shrink to what live draws hold) and is retried once. So
+///   pooling refuses nothing the exact reservations would have admitted.
+/// - Before every draw the pool reads the controller's lock-free
+///   [`RuntimeMemoryController::pooled_admission`]. A closed controller or
+///   pressure that sheds this owner's charges makes the pool return its
+///   slack and every allocation take the exact path, which refuses it as
+///   it would without the pool. Any memory refusal by the governor, to this
+///   owner or another, or a pressure change returns the slack before the
+///   next draw; when there was slack to return, draws then reserve exactly
+///   for [`POOL_CONTENTION_BACKOFF`], so the refused user's retry finds the
+///   memory. A parked candidate returns its slack too
+///   ([`CheckpointServedCharges::reclaim_slack`]). Another user can still
+///   meet one retryable refusal while slack is held: the governor cannot
+///   reclaim it synchronously.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct CheckpointServedCharges {
@@ -114,6 +136,11 @@ struct Pool {
     /// reservation) must not use slack admitted under the higher one, so it
     /// takes the exact per-allocation path instead.
     ceiling: Option<u64>,
+    /// The controller's pooled-admission epoch the slack was admitted under.
+    epoch: u64,
+    /// Until then draws take the exact path: the governor recently refused
+    /// memory ([`POOL_CONTENTION_BACKOFF`]).
+    backoff_until: Option<Instant>,
 }
 
 impl Pool {
@@ -148,6 +175,40 @@ impl Pool {
             self.ceiling = None;
         }
         surplus
+    }
+
+    /// Returns the slack: detaches the chunks live draws do not need and
+    /// shrinks the last kept one, so the chunks cover exactly the live
+    /// draws. Returns the bytes returned and the detached chunks, to be
+    /// dropped outside the lock. A chunk that cannot shrink keeps its slack.
+    /// The shrink itself runs under the pool's lock: the governor never
+    /// calls back into the pool, so the order is pool, then ledger.
+    fn reclaim(&mut self) -> (u64, Vec<Box<dyn RuntimeMemoryPermit>>) {
+        let mut returned = 0;
+        let mut surplus = Vec::new();
+        while self
+            .chunks
+            .last()
+            .is_some_and(|chunk| self.reserved - chunk.bytes() >= self.drawn)
+        {
+            let chunk = self.chunks.pop().expect("a last chunk");
+            self.reserved -= chunk.bytes();
+            returned += chunk.bytes();
+            surplus.push(chunk);
+        }
+        let excess = self.reserved - self.drawn;
+        if excess > 0
+            && let Some(chunk) = self.chunks.last_mut()
+            // The loop kept the last chunk only when it covers live draws.
+            && chunk.shrink_to(chunk.bytes() - excess)
+        {
+            self.reserved -= excess;
+            returned += excess;
+        }
+        if self.chunks.is_empty() {
+            self.ceiling = None;
+        }
+        (returned, surplus)
     }
 }
 
@@ -200,6 +261,16 @@ impl CheckpointServedCharges {
         released
     }
 
+    /// Returns the pool's slack to the governor, keeping what live draws
+    /// hold. Returns the bytes returned. Called when an exact reservation is
+    /// refused and when the owner parks the candidate.
+    pub fn reclaim_slack(&self) -> u64 {
+        let (returned, surplus) = self.lock().pool.reclaim();
+        // Dropped outside the pool's lock: it may wake governor waiters.
+        drop(surplus);
+        returned
+    }
+
     /// The governor bytes the pool holds and the bytes its live draws hold.
     #[cfg(test)]
     fn pool_bytes(&self) -> (u64, u64) {
@@ -231,12 +302,40 @@ struct ServedController {
 
 impl ServedController {
     /// Draws a small allocation from the pool, growing it by one chunk when
-    /// needed. `None` when the governor refuses the chunk: the caller then
-    /// reserves the allocation exactly.
+    /// needed. `None` when the controller refuses pooled draws or the chunk:
+    /// the caller then reserves the allocation exactly.
     fn draw(&self, bytes: u64, ceiling: u64) -> Option<Box<dyn RuntimeMemoryPermit>> {
         let charged = bytes + DRAW_PAYLOAD_BYTES;
+        // Lock-free: a closed controller, shedding pressure or a memory
+        // refusal anywhere since the slack was admitted is seen here.
+        let admission = self.inner.pooled_admission();
         loop {
             let mut list = self.charges.lock();
+            if admission != Some(list.pool.epoch) {
+                // Refused outright, or the governor refused memory (to
+                // anyone) or changed pressure since the slack was admitted:
+                // return the slack, and back off to exact reservations when
+                // the slack may have been what the refused user lacked.
+                let (returned, surplus) = list.pool.reclaim();
+                let Some(epoch) = admission else {
+                    drop(list);
+                    drop(surplus);
+                    return None;
+                };
+                list.pool.epoch = epoch;
+                if returned > 0 {
+                    list.pool.backoff_until = Some(Instant::now() + POOL_CONTENTION_BACKOFF);
+                }
+                drop(list);
+                drop(surplus);
+                continue;
+            }
+            if let Some(until) = list.pool.backoff_until {
+                if Instant::now() < until {
+                    return None;
+                }
+                list.pool.backoff_until = None;
+            }
             if !list.pool.admits_ceiling(ceiling) {
                 return None;
             }
@@ -264,6 +363,10 @@ impl RuntimeMemoryController for ServedController {
         self.inner.reserve_ahead(bytes)
     }
 
+    fn pooled_admission(&self) -> Option<u64> {
+        self.inner.pooled_admission()
+    }
+
     fn reserve(
         &self,
         bytes: u64,
@@ -283,7 +386,22 @@ impl RuntimeMemoryController for ServedController {
         {
             return Ok(permit);
         }
-        let permit = self.inner.reserve(bytes, ceiling)?;
+        let permit = match self.inner.reserve(bytes, ceiling) {
+            Ok(permit) => permit,
+            // The pool's slack may be what this allocation lacks: return it
+            // and retry once, so pooling refuses nothing the exact
+            // reservations would have admitted.
+            Err(
+                error @ (RuntimeMemoryError::AdmissionDenied { .. }
+                | RuntimeMemoryError::ReservationExceeded { .. }),
+            ) => {
+                if self.charges.reclaim_slack() == 0 {
+                    return Err(error);
+                }
+                self.inner.reserve(bytes, ceiling)?
+            }
+            Err(error) => return Err(error),
+        };
         let lease = Arc::new(Mutex::new(Some(permit)));
         self.charges.record(&lease);
         Ok(Box::new(ServedPermit { bytes, lease }))
@@ -564,6 +682,240 @@ mod tests {
         assert_eq!(charges.release(), 100);
         drop(permit);
         assert_eq!(controller.live.load(Ordering::SeqCst), 0);
+    }
+
+    /// A real governor with `budget` bytes of working memory and an
+    /// incremental Background owner on it, as an automatic checkpoint's
+    /// catch-up runs (no up-front floor: every charge reaches the governor).
+    mod governed {
+        use super::*;
+        use hawdb_qos::{
+            IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMaintenanceWork,
+            RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot,
+            RuntimeWorkRequest,
+        };
+        use std::num::NonZeroUsize;
+
+        pub(super) const OWNER: u64 = 4096;
+
+        /// Host memory with `available` bytes free: under 10% is `Critical`.
+        pub(super) fn host(available: u64) -> RuntimeResourceSnapshot {
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(
+                    Some(1 << 30),
+                    Some(available),
+                    None,
+                    None,
+                    None,
+                ),
+            )
+        }
+
+        pub(super) fn governor(budget: u64) -> RuntimeGovernor {
+            RuntimeGovernor::new(
+                RuntimeGovernorConfig {
+                    memory_budget_bytes: Some(budget),
+                    ..RuntimeGovernorConfig::shared_host()
+                },
+                host(1 << 30),
+                IoConcurrencyBudget::new(2, 1),
+            )
+        }
+
+        pub(super) struct CatchUp {
+            pub(super) work: RuntimeMaintenanceWork,
+            pub(super) charges: Arc<CheckpointServedCharges>,
+            /// The pooled catch-up context and the owner's raw one.
+            pub(super) task: RuntimeTaskContext,
+            pub(super) raw: RuntimeTaskContext,
+        }
+
+        pub(super) fn catch_up(governor: &RuntimeGovernor) -> CatchUp {
+            let work = governor
+                .try_admit_incremental_maintenance(OWNER, 1 << 30, 1, RuntimeTaskContext::default())
+                .unwrap();
+            let raw = work.task_context().unwrap().clone();
+            let charges = CheckpointServedCharges::new();
+            let task = charges.attribute(raw.clone());
+            CatchUp {
+                work,
+                charges,
+                task,
+                raw,
+            }
+        }
+
+        /// Another user of the same governor (a 1 KiB foreground query).
+        pub(super) fn other_user(governor: &RuntimeGovernor) -> hawdb_qos::RuntimePermit {
+            governor
+                .try_admit(RuntimeWorkRequest::foreground_query(1024, 0))
+                .unwrap()
+        }
+    }
+
+    /// #2172 review: a pooled chunk's slack must not refuse a later
+    /// allocation the exact per-allocation leases admitted. Under a real
+    /// governor with about 300 KiB to spare, a 100-byte draw takes a 256 KiB
+    /// chunk; a 70 KiB allocation (exact path) is then refused against the
+    /// slack, so the pool returns it and the retry is admitted. Likewise a
+    /// small draw whose chunk growth and exact fallback both fail against the
+    /// slack of earlier draws.
+    #[test]
+    fn slack_is_returned_before_a_later_allocation_is_refused() {
+        use governed::*;
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let budget = OWNER + 300 * 1024;
+        let governor = governor(budget);
+        let admitted = || governor.snapshot().admitted_memory_bytes;
+        let run = catch_up(&governor);
+        let small = run.task.reserve_working_memory(100).unwrap().unwrap();
+        assert_eq!(run.charges.pool_bytes().0, POOL_CHUNK_BYTES);
+        // The old path admits both: 100 B + 70 KiB fit 300 KiB easily.
+        let large = run.task.reserve_working_memory(70 * 1024).unwrap().unwrap();
+        let drawn = 100 + DRAW_PAYLOAD_BYTES;
+        assert_eq!(run.charges.pool_bytes(), (drawn, drawn));
+        assert!(admitted() < OWNER + drawn + 70 * 1024 + 1024);
+        drop((small, large));
+        assert_eq!(run.charges.release(), drawn);
+        assert_eq!(admitted(), OWNER);
+        drop(run);
+
+        // Draws fill one chunk; the next needs a chunk the governor refuses
+        // and an exact lease the slack refuses: the slack is returned.
+        let run = catch_up(&governor);
+        let mut held = vec![run.task.reserve_working_memory(100).unwrap().unwrap()];
+        held.extend((0..3).map(|_| {
+            run.task
+                .reserve_working_memory(POOL_MAX_DRAW_BYTES)
+                .unwrap()
+                .unwrap()
+        }));
+        assert_eq!(run.charges.pool_bytes().0, POOL_CHUNK_BYTES);
+        held.push(
+            run.task
+                .reserve_working_memory(POOL_MAX_DRAW_BYTES)
+                .unwrap()
+                .unwrap(),
+        );
+        let drawn = 100 + 3 * POOL_MAX_DRAW_BYTES + 4 * DRAW_PAYLOAD_BYTES;
+        assert_eq!(run.charges.pool_bytes(), (drawn, drawn));
+        assert!(admitted() <= budget);
+        drop(held);
+        run.charges.release();
+        assert_eq!(admitted(), OWNER);
+    }
+
+    /// #2172 review: pool slack does not keep another governor user out.
+    /// It can meet one retryable refusal while the slack is held (the
+    /// governor cannot reclaim it synchronously); that refusal returns the
+    /// slack at catch-up's next draw, which then reserves exactly for the
+    /// back-off, so the user's retry is admitted. A parked candidate returns
+    /// its slack as well.
+    #[test]
+    fn pool_slack_is_returned_to_another_governor_user_after_a_refusal() {
+        use governed::*;
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let budget = OWNER + 1024 + 400 * 1024;
+        let governor = governor(budget);
+        let admitted = || governor.snapshot().admitted_memory_bytes;
+        let other = other_user(&governor);
+        let run = catch_up(&governor);
+        let first = run.task.reserve_working_memory(100).unwrap().unwrap();
+        assert_eq!(run.charges.pool_bytes().0, POOL_CHUNK_BYTES);
+        // 200 KiB fits beside the live draw, not beside the chunk's slack.
+        let refusal = other.reserve_retained_memory(200 * 1024).unwrap_err();
+        assert!(refusal.is_retryable());
+        // Catch-up's next draw returns the slack and reserves exactly.
+        let second = run.task.reserve_working_memory(100).unwrap().unwrap();
+        let drawn = 100 + DRAW_PAYLOAD_BYTES;
+        assert_eq!(run.charges.pool_bytes(), (drawn, drawn));
+        let retried = other.reserve_retained_memory(200 * 1024).unwrap();
+        // While backing off the pool takes no chunk.
+        let third = run.task.reserve_working_memory(100).unwrap().unwrap();
+        assert_eq!(run.charges.pool_bytes(), (drawn, drawn));
+        assert!(admitted() <= budget);
+        drop((retried, second, third));
+
+        // A parked candidate keeps only what its live draws hold.
+        std::thread::sleep(POOL_CONTENTION_BACKOFF);
+        let fourth = run.task.reserve_working_memory(100).unwrap().unwrap();
+        assert_eq!(run.charges.pool_bytes().1, 2 * drawn);
+        assert!(run.charges.pool_bytes().0 > 2 * drawn);
+        let before = admitted();
+        let returned = run.charges.reclaim_slack();
+        assert!(returned > 0);
+        assert_eq!(run.charges.pool_bytes(), (2 * drawn, 2 * drawn));
+        assert_eq!(admitted(), before - returned);
+        drop((first, fourth));
+        run.charges.release();
+        drop(run);
+        drop(other);
+        assert_eq!(admitted(), 0);
+    }
+
+    /// #2172 review: pooled draws keep the governor's pressure and closure
+    /// checks. After the pool is primed under normal pressure, `Critical`
+    /// pressure refuses a draw exactly as the exact lease is refused (and
+    /// returns the slack); back to normal it pools again. A closed
+    /// controller refuses draws with `Closed`, as the exact path does.
+    #[test]
+    fn pooled_draws_are_refused_under_critical_pressure_and_after_closure() {
+        use governed::*;
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let governor = governor(64 << 20);
+        let run = catch_up(&governor);
+        let primed = run.task.reserve_working_memory(100).unwrap().unwrap();
+        let drawn = 100 + DRAW_PAYLOAD_BYTES;
+        assert_eq!(run.charges.pool_bytes(), (POOL_CHUNK_BYTES, drawn));
+
+        governor.update_resources(host(64 << 20));
+        let pooled = run.task.reserve_working_memory(100).unwrap_err();
+        let exact = run.raw.reserve_working_memory(100).unwrap_err();
+        assert_eq!(pooled, exact);
+        assert!(matches!(
+            pooled,
+            RuntimeMemoryError::AdmissionDenied {
+                available_bytes: 0,
+                retryable: true,
+                ..
+            }
+        ));
+        assert_eq!(run.charges.pool_bytes(), (drawn, drawn));
+
+        governor.update_resources(host(1 << 30));
+        let resumed = run.task.reserve_working_memory(100).unwrap().unwrap();
+        assert_eq!(
+            run.charges.pool_bytes(),
+            (drawn + POOL_CHUNK_BYTES, 2 * drawn)
+        );
+
+        // Closure: the owner's work ends while catch-up's controller lives.
+        let pooled = ServedController {
+            inner: run.raw.memory_controller().unwrap().clone(),
+            charges: run.charges.clone(),
+        };
+        let exact = run.raw.memory_controller().unwrap().clone();
+        let CatchUp {
+            work,
+            charges,
+            task,
+            raw,
+        } = run;
+        drop(work);
+        assert_eq!(
+            pooled.reserve(100, u64::MAX).unwrap_err(),
+            RuntimeMemoryError::Closed
+        );
+        assert_eq!(
+            exact.reserve(100, u64::MAX).unwrap_err(),
+            RuntimeMemoryError::Closed
+        );
+        assert_eq!(charges.pool_bytes(), (2 * drawn, 2 * drawn));
+        drop((primed, resumed));
+        charges.release();
+        drop((task, raw, pooled, exact));
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     }
 
     /// Memory reserved outside catch-up (a round's own buffers, the base
