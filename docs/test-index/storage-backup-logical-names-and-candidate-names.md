@@ -1,6 +1,6 @@
 # Backup entry names are logical and candidate names skip Windows access-denied entries (#2169)
 
-Owner: backup::tests::object_backup_names_are_logical_on_every_platform; backup::tests::backup_names_reject_backslash_separators; store::block_checkpoint_tests::block_checkpoint_scrubs_backs_up_and_restores; durability::tests::candidate_name_taken_classifies_permission_denied_by_existence; durability::tests::candidate_creation_skips_and_keeps_names_it_does_not_own
+Owner: backup::tests::object_backup_names_are_logical_on_every_platform; backup::tests::backup_names_reject_backslash_separators; store::block_checkpoint_tests::block_checkpoint_scrubs_backs_up_and_restores; durability::tests::candidate_name_taken_classifies_permission_denied_by_existence; durability::tests::candidate_creation_skips_and_keeps_names_it_does_not_own; durability::tests::candidate_creation_is_bounded_and_returns_the_last_filesystem_error
 Lane: `//:hawdb_unit_general_tests` (existing required native general lane); Weekly Platform CI "Storage Platform (windows-latest)"
 Replay: `cargo test --locked -p hawdb-storage --lib -- object_backup_names backup_names_reject block_checkpoint_scrubs candidate_name_taken candidate_creation_skips`
 
@@ -24,3 +24,9 @@ candidate path exists, because Windows `CREATE_NEW` reports
 `PermissionDenied` for a name that does not exist is still reported. The
 classification test covers both cases on every OS; the directory case of the
 creation test exercises the Windows path on the Windows lane.
+
+`candidate_creation_is_bounded_and_returns_the_last_filesystem_error`: when
+every candidate name reports a taken name (here one existing directory), the
+loop stops after `MAX_CANDIDATE_NAME_ATTEMPTS` (1024) attempts and returns the
+last filesystem error itself, never skipping forever or reporting a misleading
+"names exhausted" error. Removing the bound makes the test hang.
