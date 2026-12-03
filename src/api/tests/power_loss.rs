@@ -1162,30 +1162,66 @@ fn source_seal_and_private_rotation_cuts_preserve_complete_recovery_prefixes() {
     }
 }
 
+/// Keeps sealed checkpoint producers on independent inodes for the seeding
+/// session, as the copying fallback (and every pre-#1928 database) does, so
+/// the reopen below must still mount each checkpoint artifact by alias.
+struct CopiedCheckpointLayout;
+
+impl CopiedCheckpointLayout {
+    fn new() -> Self {
+        hawdb_storage::immutable_object::set_sealed_inode_sharing_disabled(true);
+        Self
+    }
+}
+
+impl Drop for CopiedCheckpointLayout {
+    fn drop(&mut self) {
+        hawdb_storage::immutable_object::set_sealed_inode_sharing_disabled(false);
+    }
+}
+
+fn data_alias_link(
+    main: Uuid,
+    boundary: ObservationBoundary,
+    skip_matches: usize,
+) -> ObservationPoint {
+    ObservationPoint {
+        event: IoEvent::HardLink,
+        relative_path: PathBuf::from("branches")
+            .join(main.to_string())
+            .join("data"),
+        boundary,
+        skip_matches,
+        include_descendants: true,
+        keep_last: false,
+    }
+}
+
+/// Seeds one synchronized mixed transaction and closes the database.
+fn seed_admission_fixture(copied_layout: bool) -> (Fixture, Uuid, u64) {
+    let layout = copied_layout.then(CopiedCheckpointLayout::new);
+    let fixture = Fixture::new();
+    let mut database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+    commit_mixed(&mut database);
+    let main = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    let epoch = database.commit_epoch().unwrap();
+    drop(database);
+    drop(layout);
+    (fixture, main, epoch)
+}
+
+/// Copied (unshared) producer layout: reopen replaces each producer with an
+/// alias of its published object. A cut at that link must still recover.
 #[test]
 fn interrupted_admission_alias_mount_keeps_authoritative_schema_and_data() {
     for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
-        let mut fixture = Fixture::new();
-        let mut database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
-        commit_mixed(&mut database);
-        let main = database
-            .describe_branch(BranchSelector::Name("main".into()))
-            .unwrap()
-            .id;
-        let epoch = database.commit_epoch().unwrap();
-        drop(database);
+        let (mut fixture, main, epoch) = seed_admission_fixture(true);
         fixture
             .model
-            .observe(ObservationPoint {
-                event: IoEvent::HardLink,
-                relative_path: PathBuf::from("branches")
-                    .join(main.to_string())
-                    .join("data"),
-                boundary,
-                skip_matches: 0,
-                include_descendants: true,
-                keep_last: false,
-            })
+            .observe(data_alias_link(main, boundary, 0))
             .unwrap();
         let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
         assert_eq!(database.commit_epoch().unwrap(), epoch);
@@ -1203,6 +1239,85 @@ fn interrupted_admission_alias_mount_keeps_authoritative_schema_and_data() {
             assert!(assert_atomic(&mut recovered, main));
         }
     }
+}
+
+/// Bound on cuts per (event, boundary) pair in the shared-inode reopen sweep.
+/// Reopen currently performs at most four events of any one kind; the bound
+/// keeps the sweep's runtime fixed if admission grows more IO.
+const SHARED_REOPEN_CUTS_PER_EVENT: usize = 8;
+
+/// Shared-inode layout (#1928): the producer already is the published object,
+/// so reopen binds it without any namespace change under `data/`. Every IO
+/// reopen does perform is a cut whose images keep the committed transaction.
+#[test]
+fn shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers() {
+    for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
+        let (fixture, main, epoch) = seed_admission_fixture(false);
+        fixture
+            .model
+            .observe(data_alias_link(main, boundary, 0))
+            .unwrap();
+        let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(database.commit_epoch().unwrap(), epoch);
+        fixture.model.capture().unwrap();
+        assert!(
+            fixture.model.take_observation().unwrap().is_none(),
+            "shared-inode reopen must not relink checkpoint aliases"
+        );
+    }
+    let mut cuts = 0;
+    for event in [
+        IoEvent::Rename,
+        IoEvent::Remove,
+        IoEvent::HardLink,
+        IoEvent::CreateFile,
+        IoEvent::CreateDirectory,
+        IoEvent::Write,
+        IoEvent::Truncate,
+        IoEvent::FileSync,
+        IoEvent::DirectorySync,
+    ] {
+        for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
+            for skip_matches in 0..SHARED_REOPEN_CUTS_PER_EVENT {
+                let (mut fixture, main, epoch) = seed_admission_fixture(false);
+                fixture
+                    .model
+                    .observe(ObservationPoint {
+                        event,
+                        relative_path: PathBuf::new(),
+                        boundary,
+                        skip_matches,
+                        include_descendants: true,
+                        keep_last: false,
+                    })
+                    .unwrap();
+                let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+                assert_eq!(database.commit_epoch().unwrap(), epoch);
+                fixture.model.capture().unwrap();
+                let Some(cut) = fixture.model.take_observation().unwrap() else {
+                    break;
+                };
+                drop(database);
+                let path = cut.observed_path().map(Path::to_path_buf);
+                for plan in publication_fault_plans(&cut) {
+                    let context =
+                        format!("{event:?} {boundary:?} #{skip_matches} {path:?} {plan:?}");
+                    let root = fixture.image(&cut, &plan);
+                    let mut recovered = open(&root, DurabilityPolicy::SyncOnEveryWrite);
+                    assert_eq!(recovered.commit_epoch().unwrap(), epoch, "{context}");
+                    assert!(assert_atomic(&mut recovered, main), "{context}");
+                    drop(recovered);
+                    let mut reopened = open(&root, DurabilityPolicy::SyncOnEveryWrite);
+                    assert_eq!(reopened.commit_epoch().unwrap(), epoch, "{context}: reopen");
+                    assert!(assert_atomic(&mut reopened, main), "{context}: reopen");
+                }
+                cuts += 1;
+            }
+        }
+    }
+    // Reopen writes and synchronizes runtime state; a sweep that reached no
+    // cut would no longer qualify admission.
+    assert!(cuts > 0, "shared-inode reopen performed no observable IO");
 }
 
 #[test]
