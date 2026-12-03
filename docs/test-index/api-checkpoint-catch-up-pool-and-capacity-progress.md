@@ -1,6 +1,6 @@
 # Checkpoint catch-up draws on one pooled lease; fenced writers wait while the drain progresses (#2163)
 
-Owner: `background::checkpoint::served::tests`; `api::automatic_checkpoint::tests::headroom::capacity_wait::capacity_wait_limit_restarts_at_drain_progress_until_progress_stops`; `api::automatic_checkpoint::tests::headroom::stalled_drain`
+Owner: `background::checkpoint::served::tests`; `api::automatic_checkpoint::tests::headroom::capacity_wait::capacity_wait_limit_restarts_at_drain_progress_until_progress_stops`; `api::automatic_checkpoint::tests::headroom::capacity_wait::slowly_progressing_drain_refuses_the_writer_at_the_total_wait_bound`; `api::automatic_checkpoint::tests::headroom::stalled_drain`
 Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//:hawdb_unit_checkpoint_headroom_controls_tests` (existing exclusive headroom controls lane, default features)
 Replay: `cargo test --locked -p hawdb-storage --lib served::`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::headroom::capacity_wait`; `cargo test --locked -p hawdb --lib automatic_checkpoint::tests::headroom::stalled_drain`; `cargo run --locked --release --example checkpoint_catchup_bench -- <new-root> seconds=120 out=<dir>`
 
@@ -26,6 +26,10 @@ progress stops the writer gets the retryable `automatic checkpoint capacity`
 busy result one limit after the last progress. It also checks the report's
 fence counters and the limit that began the fence. Without the renewal it
 fails at the second step (busy at 8 s).
+`slowly_progressing_drain_refuses_the_writer_at_the_total_wait_bound` keeps
+renewing every 4 s with a 12 s test override of `CAPACITY_WAIT_TOTAL_LIMIT`
+(30 s): the writer is refused busy at 12 s with three renewals and one
+counted refusal; without the total bound it keeps waiting and fails.
 
 `stalled_drain` is the non-converging drain: the prepared candidate's catch-up
 is parked by the catch-up probe while one writer commits until it is refused.

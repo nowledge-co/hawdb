@@ -161,6 +161,12 @@ pub(super) const HEADROOM_DRAIN_WAIT_LIMIT: Duration = PREPARATION_CAPACITY_WAIT
 /// How often a writer fenced for capacity looks at the drain's progress,
 /// which renews its wait limit (#2163). Progress itself does not notify.
 const CAPACITY_PROGRESS_POLL: Duration = Duration::from_millis(50);
+/// The total bound of one capacity wait however much progress renews its
+/// limit (#2163): a drain that keeps progressing too slowly to free capacity
+/// still returns the retryable busy result after this long. A caller's own
+/// earlier wait deadline ([`RuntimeTaskContext::wait_deadline`], e.g. a
+/// handle admission wait) ends it sooner.
+const CAPACITY_WAIT_TOTAL_LIMIT: Duration = Duration::from_secs(30);
 /// The resource a commit reports busy when the owner cannot make room in time.
 pub(super) const AUTOMATIC_CHECKPOINT_CAPACITY: &str = "automatic checkpoint capacity";
 /// The planning traversal's admission; it keeps only scalar totals.
@@ -247,9 +253,11 @@ pub struct AutomaticCheckpointReport {
     /// Times a fenced writer's wait limit was renewed because the owner's
     /// drain made progress since the wait began or was last renewed (#2163).
     pub capacity_fence_renewals: u64,
-    /// Fenced writers that waited the whole limit without any drain progress
-    /// and returned the retryable `automatic checkpoint capacity` busy result
-    /// (#2163). A caller's own earlier deadline is not counted.
+    /// Fenced writers that returned the retryable `automatic checkpoint
+    /// capacity` busy result because the drain made no progress for the whole
+    /// limit, or because the wait reached its 30 s total bound however much
+    /// progress renewed it (#2163). A caller's own earlier deadline is not
+    /// counted.
     pub capacity_fence_refusals: u64,
     /// The limit that began the latest capacity fence, with the debt and the
     /// limit at that moment (#2163).
@@ -794,6 +802,9 @@ pub(super) struct State {
     /// can still produce them on small governors (`Some(0)`: no floor).
     #[cfg(test)]
     floor_for_test: Option<u64>,
+    /// Replaces `CAPACITY_WAIT_TOTAL_LIMIT` (#2163).
+    #[cfg(test)]
+    capacity_wait_total_for_test: Option<Duration>,
     /// The owner admission's memory report at the latest completion.
     #[cfg(test)]
     completed_memory_report: Option<hawdb_qos::RuntimeMaintenanceMemoryReport>,
@@ -1287,6 +1298,9 @@ impl Control {
         // The owner's work progress when the capacity wait began or was last
         // renewed (#2163).
         let mut capacity_progress = None;
+        // When the capacity wait began on the policy clock: it ends at
+        // `CAPACITY_WAIT_TOTAL_LIMIT` after that, renewed or not (#2163).
+        let mut capacity_total_deadline = None;
         // Real time, unlike the policy clock: when the bounded capacity wait
         // began, for the `waited` of its busy result.
         let mut capacity_started = None;
@@ -1345,10 +1359,13 @@ impl Control {
                 // a drain that stops making progress still returns the
                 // retryable busy result after the limit. Publication that
                 // frees capacity changes the predicate and lets the loop
-                // continue. (Before #2163 this was a total bound, so a drain
-                // slower than the writers refused them part way, #1637.)
+                // continue. (Before #2163 this was a total 5 s bound, so a
+                // drain slower than the writers refused them part way, #1637.)
+                // `CAPACITY_WAIT_TOTAL_LIMIT` still bounds the whole wait.
                 let now = self.frontend_now();
                 let progress = self.work_progress.load(Ordering::Acquire);
+                let total = *capacity_total_deadline
+                    .get_or_insert_with(|| now + capacity_wait_total_limit(&state));
                 match capacity_progress {
                     None => {
                         state.report.capacity_fence_waits =
@@ -1357,15 +1374,16 @@ impl Control {
                             capacity_fence_limit(&state).or_else(|| headroom_limit(&state));
                     }
                     Some(observed) if observed != progress => {
-                        capacity_deadline = Some(now + PREPARATION_CAPACITY_WAIT_LIMIT);
+                        capacity_deadline =
+                            Some((now + PREPARATION_CAPACITY_WAIT_LIMIT).min(total));
                         state.report.capacity_fence_renewals =
                             state.report.capacity_fence_renewals.saturating_add(1);
                     }
                     Some(_) => {}
                 }
                 capacity_progress = Some(progress);
-                let deadline =
-                    capacity_deadline.get_or_insert_with(|| now + PREPARATION_CAPACITY_WAIT_LIMIT);
+                let deadline = capacity_deadline
+                    .get_or_insert_with(|| (now + PREPARATION_CAPACITY_WAIT_LIMIT).min(total));
                 let started = *capacity_started.get_or_insert_with(hawdb_core::time::Instant::now);
                 let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
@@ -3073,6 +3091,16 @@ fn run(
             drop(state);
         }
     }
+}
+
+/// [`CAPACITY_WAIT_TOTAL_LIMIT`], or a test's shorter override.
+fn capacity_wait_total_limit(state: &State) -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = state.capacity_wait_total_for_test {
+        return limit;
+    }
+    let _ = state;
+    CAPACITY_WAIT_TOTAL_LIMIT
 }
 
 fn needs_headroom(state: &State) -> bool {

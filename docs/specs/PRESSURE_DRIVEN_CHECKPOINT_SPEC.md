@@ -326,7 +326,9 @@ alone cannot extend that stall deadline. The rejected call performs no mutation;
 the application may retry after resource recovery or invoke the synchronous
 manual checkpoint API. Progress observation uses an atomic counter without
 calling a host callback from builder units; a fenced writer reads it every
-50 ms (#2163). `AutomaticCheckpointReport` counts capacity-fence waits,
+50 ms (#2163). However much progress renews it, one capacity wait ends with
+the same busy result after 30 s in total (`CAPACITY_WAIT_TOTAL_LIMIT`), or at
+the caller's earlier wait deadline. `AutomaticCheckpointReport` counts capacity-fence waits,
 renewals and refusals, names the limit that began the latest fence
 (`last_capacity_fence`), reports the backlog beside each limit (`backlog`) and
 the catch-up throughput (`catch_up_commits` over `catch_up_time`), so a fence
