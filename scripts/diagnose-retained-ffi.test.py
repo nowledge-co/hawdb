@@ -57,6 +57,20 @@ class DiagnosticTests(unittest.TestCase):
             self.assertNotIn("returncode", parallel)
             self.assertNotIn("returncode", serial)
 
+    def test_node_selector_is_used_in_both_modes(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            kwargs["stdout"].write(b"running 26 tests\ntest result: ok. 26 passed;\n")
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            selector = "api::retained_query::node::tests"
+            diagnostic.diagnose(Path("fixture.exe"), Path(directory), run, selector)
+            self.assertEqual([command[1] for command in calls], [selector, selector])
+            self.assertTrue(json.loads((Path(directory) / "parallel.json").read_text())["positive_terminal_summary"])
+
     def test_zero_exit_without_summary_is_not_complete(self):
         def run(command, **kwargs):
             kwargs["stdout"].write(b"running 19 tests\n")

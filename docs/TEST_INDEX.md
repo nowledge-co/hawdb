@@ -41,6 +41,11 @@ logs offline. Controls run in `//:rust_test_summaries_script_test`,
 `//:cargo_test_required_script_test` and the Windows native Clippy job. Prow
 lanes defined outside this repository are not covered by this change.
 
+Core Bazel tests require the explicit `--//:compression_test_support=true` flag.
+Apply it to replay commands below, including older command examples. Ordinary
+library builds and binding-only tests omit it; bindings install their own codec.
+The flag is not set in `.bazelrc`.
+
 Checkpoint crash temporaries ([#1974](https://github.com/nowledge-co/hawdb/issues/1974))
 are covered by `artifact_files::checkpoint_cleanup_tests` in the existing
 `//crates/storage:hawdb_storage_tests` crates presubmit. These cases preserve

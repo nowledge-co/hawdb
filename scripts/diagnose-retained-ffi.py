@@ -2,7 +2,7 @@
 # Copyright 2026 Nowledge
 # SPDX-License-Identifier: Apache-2.0
 
-"""Capture bounded direct-process evidence after an incomplete Bazel FFI run."""
+"""Capture bounded direct-process evidence after incomplete retained tests."""
 
 import argparse
 import json
@@ -12,10 +12,10 @@ import re
 import subprocess
 
 
-def diagnose(binary, output, run=subprocess.run):
+def diagnose(binary, output, run=subprocess.run, selector="retained::"):
     output.mkdir(parents=True, exist_ok=True)
     for mode, extra in [("parallel", []), ("serial", ["--test-threads=1"])]:
-        command = [str(binary), "retained::", "--nocapture", *extra]
+        command = [str(binary), selector, "--nocapture", *extra]
         record = {"command": command, "timeout_seconds": 60}
         with (output / f"{mode}.stdout.txt").open("wb") as stdout:
             with (output / f"{mode}.stderr.txt").open("wb") as stderr:
@@ -43,5 +43,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--selector", default="retained::")
     args = parser.parse_args()
-    diagnose(args.binary, args.output)
+    diagnose(args.binary, args.output, selector=args.selector)

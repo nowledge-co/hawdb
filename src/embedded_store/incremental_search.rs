@@ -16,6 +16,7 @@ use super::*;
 use crate::search::{
     SearchGenerationAdmission, SearchLexicalSourcePolicy, SearchOutOfCoreGenerationBuildOptions,
 };
+use hawdb_core::time::Instant;
 use std::num::NonZeroU64;
 
 /// Explicit development maintenance for an already bootstrapped projection.

@@ -74,6 +74,7 @@ on:
       - ".github/actions/windows-bazel/**"
       - "tests/in_memory_portable.rs"
       - "tests/branch_project_open.rs"
+      - "bindings/compression-zstd/**"
       - "bindings/ffi/**"
       - "bindings/bun/**"
       - "bindings/go/**"
@@ -210,12 +211,13 @@ jobs:
       - name: Test original generation spool ownership
         run: >-
           bash scripts/run-bazel-test-checked.sh --require-passed
-          --test_output=errors --test_arg=generation_spool
+          --//:compression_test_support=true --test_output=errors --test_arg=generation_spool
           //crates/search:hawdb_search_tests
 
       - name: Test consumer publication and reopen on Unix
         run: >-
           bash scripts/run-bazel-test-checked.sh --test_output=errors
+          --//:compression_test_support=true
           //:hawdb_search_projection_consumer_tests
           //:hawdb_search_projection_consumer_minimal_tests
 
@@ -232,6 +234,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: >-
           bash scripts/run-bazel-test-checked.sh --config=release --test_output=errors
+          --//:compression_test_support=true
           //crates/executor:hawdb_query_observer_release_tests
 
       - name: Install Go for the race detector

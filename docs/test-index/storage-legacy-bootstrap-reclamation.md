@@ -16,7 +16,9 @@ bootstrap closure as a reclamation root forever (an LDBC SF0.1 import kept
   two checkpoints, then explicit reclamation: the bootstrap sealed root is
   gone while the catalog binding is unchanged, the object store equals the
   retained heads' closures, no link anywhere in the project keeps a bootstrap
-  inode no retained head carried, total unique bytes stay below two head
+  inode no retained head carried, and an open handle to each such original
+  inode reports zero links. The handles prevent inode-number reuse during the
+  audit and are dropped before measuring remaining bytes. Total unique bytes stay below two head
   closures (current plus the predecessor `CurrentAndPrevious` keeps in the
   branch data directory), and data, a new child branch from `main` and a
   further sweep work after reopen.
