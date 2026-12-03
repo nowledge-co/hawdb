@@ -50,4 +50,4 @@ if ! command -v "$python" >/dev/null 2>&1; then python=python; fi
 "$python" "$(native_path "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/check-rust-test-summaries.py")" \
   bazel --bep "$(native_path "$bep")" \
   --rust-targets-file "$(native_path "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rust-test-sh-wrappers.txt")" \
-  "${checker_options[@]}"
+  ${checker_options[@]+"${checker_options[@]}"}

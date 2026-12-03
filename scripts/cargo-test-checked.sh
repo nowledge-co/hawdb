@@ -35,4 +35,4 @@ checker="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/check-rust-test-summaries
 if command -v cygpath >/dev/null 2>&1; then checker="$(cygpath -m "$checker")"; fi
 python="${PYTHON:-python3}"
 if ! command -v "$python" >/dev/null 2>&1; then python=python; fi
-exec "$python" "$checker" run "${checker_options[@]}" -- "${cargo_command[@]}"
+exec "$python" "$checker" run ${checker_options[@]+"${checker_options[@]}"} -- "${cargo_command[@]}"
