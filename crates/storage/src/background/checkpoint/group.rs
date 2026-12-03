@@ -471,7 +471,12 @@ impl UnitGroup {
             self.state.fetch_sub(ACTIVE_ONE, Ordering::AcqRel)
         };
         if active(state) == 1 && state & CLOSING != 0 {
-            self.end(progress, batch, false);
+            // Only the group that was closing: a unit started meanwhile may
+            // have handed over to a new open group, which must not end here.
+            let mut held = self.lock();
+            if self.state.load(Ordering::Acquire) & CLOSING != 0 {
+                self.end_locked(&mut held, progress, batch, false);
+            }
         }
     }
 
