@@ -46,6 +46,9 @@ pub(crate) use published::WrittenStamp as ObjectStamp;
 #[doc(hidden)]
 pub use published::{forget_published_object, published_object_skipped_rehashes};
 pub use published::{record_verified_file, verified_file_unchanged, VerifiedFileStamp};
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use sealed::set_sealed_inode_sharing_disabled;
 
 const OBJECTS_DIRECTORY: &str = "objects";
 const STAGING_DIRECTORY: &str = ".staging";
