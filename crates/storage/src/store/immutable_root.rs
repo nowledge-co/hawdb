@@ -2517,7 +2517,7 @@ fn validate_source_wal(
     )
     .map_err(HawDBError::from_storage_error)?;
     let mut cursor = match crate::wal::WalRecordCursor::open(path, config.max_record_bytes)? {
-        crate::wal::WalOpenOutcome::Cursor(cursor) => cursor,
+        crate::wal::WalOpenOutcome::Cursor(cursor) => *cursor,
         _ => {
             return Err(HawDBError::StorageIntegrity(
                 "source private WAL has an invalid header".into(),
