@@ -1,8 +1,8 @@
 # Checkpoint catch-up charges its builder units to local QoS in groups (#2163)
 
-Owner: `background::checkpoint::batch_tests` (the `grouped_*`, `failed_classification_ends_its_group_abandoned_without_progress`, `competing_background_work_takes_the_operation_at_a_group_boundary` and `dropping_a_grouped_context_ends_its_open_group` tests); `store::graph_checkpoint_candidate::unit_qos_tests::grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes`; `api::automatic_checkpoint::tests::qos_units`
-Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`)
-Replay: `cargo test --locked -p hawdb-storage --lib background::checkpoint::batch_tests`; `cargo test --locked -p hawdb-storage --lib unit_qos_tests`; `cargo test --locked -p hawdb --lib api::automatic_checkpoint::tests::qos_units`; `cargo run --locked --release --example checkpoint_catchup_bench -- <new-root> seconds=120 out=<dir>`
+Owner: `background::checkpoint::batch_tests` (the `grouped_*`, `failed_classification_ends_its_group_abandoned_without_progress`, `competing_background_work_takes_the_operation_at_a_group_boundary` and `dropping_a_grouped_context_ends_its_open_group`, `a_group_past_its_time_cap_ends_at_the_next_builder_unit`, `group_stats_record_how_long_each_group_held_the_slot` tests); `thread_admission_tests` (hawdb-qos); `store::graph_checkpoint_candidate::unit_qos_tests::grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes`; `api::automatic_checkpoint::tests::qos_units` (including `commit_wait_counters_count_the_barrier_and_no_local_qos_admission`)
+Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//crates/qos:hawdb_qos_tests` (existing qos unit lane); `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`)
+Replay: `cargo test --locked -p hawdb-storage --lib background::checkpoint::batch_tests`; `cargo test --locked -p hawdb-qos --lib thread_admission`; `cargo test --locked -p hawdb-storage --lib unit_qos_tests`; `cargo test --locked -p hawdb --lib api::automatic_checkpoint::tests::qos_units`; `cargo run --locked --release --example checkpoint_catchup_bench -- <new-root> seconds=120 out=<dir>`
 
 Catch-up replays single-row commits through about 3,400 builder units per
 commit (one cloned key value or one pushed entry of a copied page each).
@@ -10,8 +10,10 @@ Charging every unit to the batched local admission was about a quarter of
 catch-up CPU. A grouped work context (`with_grouped_units`, used by the
 automatic owner's catch-up and by `catch_up_with_task_context`) charges up to
 `CHECKPOINT_UNITS_PER_GROUP` (16) consecutive builder units as one accounted
-unit; each builder unit is then a cancellation check and one
-compare-exchange.
+unit, and a group also ends at its first builder unit after it has held the
+local QoS slot for `CHECKPOINT_UNIT_GROUP_TIME_CAP` (2 ms, read from the
+coarse monotonic clock); each builder unit is then a cancellation check, a
+coarse clock read and one compare-exchange.
 
 What the tests pin:
 
@@ -31,6 +33,20 @@ What the tests pin:
 - The group's accounted unit stays charged between its builder units, so
   competing background work takes the operation only at a group boundary or
   after `release_unit_batch` (owners call it before they wait).
+- Time cap: with a manual group clock, units within the cap join; the first
+  unit at the cap ends the group after 3 builder units and opens the next;
+  one long gap ends the next group at once; fast groups still end at 16.
+  Removing the cap check fails it. The other grouped tests use a still
+  clock so their counts do not depend on test speed.
+- Diagnostics (unstable, doc-hidden, no compatibility guarantee): the
+  process-wide group hold histogram
+  (`hawdb_storage::background::unstable::checkpoint_unit_group_stats`), the
+  writer thread's local QoS admissions
+  (`hawdb_qos::unstable::take_thread_local_qos_admissions`; a commit
+  requests none) and its time at the automatic checkpoint barrier and
+  adoption (`hawdb::unstable::take_automatic_checkpoint_thread_waits`),
+  which the benchmark reports per commit (`slow_commits.csv`) and as
+  distributions (`waits`).
 - A failed classified operation ends its group abandoned with no progress
   (failing the batch); dropping the last context ends an open group.
 

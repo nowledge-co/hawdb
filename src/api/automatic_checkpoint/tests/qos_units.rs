@@ -173,3 +173,38 @@ fn actual_owner_prepares_and_replays_with_one_local_operation_available() {
         );
     }
 }
+
+/// #2163: the writer-thread wait counters the catch-up benchmark reads. A
+/// commit passes the automatic checkpoint's publication barrier (counted
+/// with its time) and requests no local QoS slot.
+#[test]
+fn commit_wait_counters_count_the_barrier_and_no_local_qos_admission() {
+    let fixture = Fixture::new();
+    let mut db = crate::Database::open_with_config(
+        &fixture.0,
+        DatabaseConfig {
+            automatic_checkpoint_max_age: Duration::from_secs(3600),
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    db.query("CREATE (:Waits {id: 0})").unwrap();
+    let _ = crate::unstable::take_automatic_checkpoint_thread_waits();
+    let _ = hawdb_qos::unstable::take_thread_local_qos_admissions();
+    let mut transaction = db.begin_transaction().unwrap();
+    transaction.query("CREATE (:Waits {id: 1})").unwrap();
+    transaction.commit().unwrap();
+    let waits = crate::unstable::take_automatic_checkpoint_thread_waits();
+    assert!(waits.barrier_waits >= 1, "{waits:?}");
+    assert!(waits.barrier_lock <= waits.barrier, "{waits:?}");
+    assert_eq!(waits.adoptions, 0);
+    assert_eq!(
+        hawdb_qos::unstable::take_thread_local_qos_admissions().admissions,
+        0
+    );
+    // Taken: reset.
+    assert_eq!(
+        crate::unstable::take_automatic_checkpoint_thread_waits(),
+        crate::unstable::AutomaticCheckpointThreadWaits::default()
+    );
+}

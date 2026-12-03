@@ -34,8 +34,17 @@
 //!   dropped. The builder work between the units of a group is therefore
 //!   accounted as running work, and an idle batch is never charged for more
 //!   than one unfinished group.
+//! - A group also ends at the first builder unit that starts after it has
+//!   held the slot for [`CHECKPOINT_UNIT_GROUP_TIME_CAP`] (2 ms): a group
+//!   whose units are slow, or that spans a wait between units, does not keep
+//!   the slot for 16 of them. The check reads the coarse monotonic clock
+//!   (Linux `CLOCK_MONOTONIC_COARSE`, one tick of resolution, about 3 ns),
+//!   so a group ends between the cap and the cap plus one tick.
 //! - A builder unit of a group holds nothing and its end touches nothing:
-//!   starting one is a cancellation check and one atomic compare-exchange.
+//!   starting one is a cancellation check, a coarse clock read and one
+//!   atomic compare-exchange.
+//! - `background::unstable::checkpoint_unit_group_stats` reports how long groups held the slot
+//!   (a process-wide diagnostic histogram).
 //! - Progress counts the builder units of groups that end successfully,
 //!   published when the group ends (so at most one group late), without
 //!   the classification unit of `classify`. A group ended by a failed
@@ -52,10 +61,118 @@ use super::UnitBatch;
 use hawdb_qos::{QosTelemetrySink, QosUnitEvent, QosUnitPhase, WorkClass};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Builder units charged as one accounted unit by a grouped context
 /// ([`super::CheckpointWorkContext::with_grouped_units`]).
 pub const CHECKPOINT_UNITS_PER_GROUP: usize = 16;
+
+/// A group ends at its next builder unit once it has held the local QoS
+/// slot this long (#2163).
+pub const CHECKPOINT_UNIT_GROUP_TIME_CAP: Duration = Duration::from_millis(2);
+
+/// A test's replacement of the group clock (monotonic nanoseconds; precise
+/// and coarse readings share one base, the coarse one lagging by less than
+/// one tick).
+#[cfg(test)]
+pub(super) trait GroupClock: std::fmt::Debug + Send + Sync {
+    fn precise_nanos(&self) -> u64;
+    fn coarse_nanos(&self) -> u64;
+}
+
+#[cfg(target_os = "linux")]
+fn clock_nanos(clock: libc::clockid_t) -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec; both clock ids exist on
+    // every supported Linux kernel, and a failure leaves it zeroed.
+    unsafe {
+        libc::clock_gettime(clock, &mut now);
+    }
+    (now.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(now.tv_nsec as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn epoch_nanos() -> u64 {
+    static EPOCH: std::sync::OnceLock<hawdb_core::time::Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(hawdb_core::time::Instant::now);
+    u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn system_precise_nanos() -> u64 {
+    #[cfg(target_os = "linux")]
+    return clock_nanos(libc::CLOCK_MONOTONIC);
+    #[cfg(not(target_os = "linux"))]
+    return epoch_nanos();
+}
+
+#[inline]
+fn system_coarse_nanos() -> u64 {
+    #[cfg(target_os = "linux")]
+    return clock_nanos(libc::CLOCK_MONOTONIC_COARSE);
+    #[cfg(not(target_os = "linux"))]
+    return epoch_nanos();
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Groups ended, groups ended by the time cap, and how long they held the
+/// local QoS slot, for every grouped context of the process (#2163).
+/// Diagnostic; `hold_buckets[i]` counts holds in `[2^i, 2^(i+1))` ns.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointUnitGroupStats {
+    pub groups: u64,
+    pub capped_groups: u64,
+    pub hold_buckets: [u64; CHECKPOINT_GROUP_HOLD_BUCKETS],
+    pub max_hold_nanos: u64,
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+#[doc(hidden)]
+pub const CHECKPOINT_GROUP_HOLD_BUCKETS: usize = 40;
+
+struct GroupHistogram {
+    groups: AtomicU64,
+    capped: AtomicU64,
+    buckets: [AtomicU64; CHECKPOINT_GROUP_HOLD_BUCKETS],
+    max: AtomicU64,
+}
+
+static GROUP_HISTOGRAM: GroupHistogram = GroupHistogram {
+    groups: AtomicU64::new(0),
+    capped: AtomicU64::new(0),
+    buckets: [const { AtomicU64::new(0) }; CHECKPOINT_GROUP_HOLD_BUCKETS],
+    max: AtomicU64::new(0),
+};
+
+fn record_hold(nanos: u64) {
+    let histogram = &GROUP_HISTOGRAM;
+    histogram.groups.fetch_add(1, Ordering::Relaxed);
+    let bucket = (u64::BITS - nanos.max(1).leading_zeros() - 1) as usize;
+    histogram.buckets[bucket.min(CHECKPOINT_GROUP_HOLD_BUCKETS - 1)]
+        .fetch_add(1, Ordering::Relaxed);
+    histogram.max.fetch_max(nanos, Ordering::Relaxed);
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// The process-wide [`CheckpointUnitGroupStats`] so far.
+#[doc(hidden)]
+pub fn checkpoint_unit_group_stats() -> CheckpointUnitGroupStats {
+    let histogram = &GROUP_HISTOGRAM;
+    CheckpointUnitGroupStats {
+        groups: histogram.groups.load(Ordering::Relaxed),
+        capped_groups: histogram.capped.load(Ordering::Relaxed),
+        hold_buckets: std::array::from_fn(|index| histogram.buckets[index].load(Ordering::Relaxed)),
+        max_hold_nanos: histogram.max.load(Ordering::Relaxed),
+    }
+}
 
 const FIELD_BITS: u32 = 24;
 const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
@@ -80,6 +197,12 @@ const fn uncounted(state: u64) -> u64 {
 pub(super) struct UnitGroup {
     /// Builder units per accounted unit, `1..=FIELD_MASK`.
     limit: u64,
+    /// [`CHECKPOINT_UNIT_GROUP_TIME_CAP`] in nanoseconds.
+    cap_nanos: u64,
+    /// Precise clock reading when the open group started its accounted unit.
+    opened_at: AtomicU64,
+    #[cfg(test)]
+    clock: Option<Arc<dyn GroupClock>>,
     /// Packed `started | uncounted << 24 | OPEN`. Builder units join with
     /// one compare-exchange; the group opens and ends under `held`.
     state: AtomicU64,
@@ -115,14 +238,62 @@ impl UnitGroup {
             limit: u64::try_from(limit)
                 .unwrap_or(u64::MAX)
                 .clamp(1, FIELD_MASK),
+            cap_nanos: u64::try_from(CHECKPOINT_UNIT_GROUP_TIME_CAP.as_nanos()).unwrap_or(u64::MAX),
+            opened_at: AtomicU64::new(0),
+            #[cfg(test)]
+            clock: None,
             state: AtomicU64::new(0),
             held: Mutex::new(HeldUnit::default()),
         }
     }
 
+    /// A group with another time cap and clock, for tests.
+    #[cfg(test)]
+    pub(super) fn with_clock(limit: usize, cap: Duration, clock: Arc<dyn GroupClock>) -> Self {
+        Self {
+            cap_nanos: u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX),
+            clock: Some(clock),
+            ..Self::new(limit)
+        }
+    }
+
     /// The same configuration without an open group.
     pub(super) fn fresh(&self) -> Self {
-        Self::new(usize::try_from(self.limit).unwrap_or(usize::MAX))
+        Self {
+            limit: self.limit,
+            cap_nanos: self.cap_nanos,
+            opened_at: AtomicU64::new(0),
+            #[cfg(test)]
+            clock: self.clock.clone(),
+            state: AtomicU64::new(0),
+            held: Mutex::new(HeldUnit::default()),
+        }
+    }
+
+    #[inline]
+    fn precise_nanos(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.precise_nanos();
+        }
+        system_precise_nanos()
+    }
+
+    #[inline]
+    fn coarse_nanos(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.coarse_nanos();
+        }
+        system_coarse_nanos()
+    }
+
+    /// The open group has held its slot for the time cap.
+    #[inline]
+    fn expired(&self) -> bool {
+        self.coarse_nanos()
+            .saturating_sub(self.opened_at.load(Ordering::Relaxed))
+            >= self.cap_nanos
     }
 
     fn lock(&self) -> MutexGuard<'_, HeldUnit> {
@@ -141,10 +312,14 @@ impl UnitGroup {
     }
 
     /// Join the open group without touching the batch. Fails when no group
-    /// is open or the open one is full. `counted` units count as progress.
+    /// is open, or the open one is full or has reached the time cap.
+    /// `counted` units count as progress.
     #[inline]
     pub(super) fn try_join(&self, counted: bool) -> bool {
-        let mut state = self.state.load(Ordering::Relaxed);
+        let mut state = self.state.load(Ordering::Acquire);
+        if state & OPEN == 0 || self.expired() {
+            return false;
+        }
         while state & OPEN != 0 && started(state) < self.limit {
             match self.state.compare_exchange_weak(
                 state,
@@ -172,6 +347,10 @@ impl UnitGroup {
         if self.try_join(counted) {
             return SlowStart::Joined;
         }
+        let state = self.state.load(Ordering::Acquire);
+        if state & OPEN != 0 && started(state) < self.limit {
+            GROUP_HISTOGRAM.capped.fetch_add(1, Ordering::Relaxed);
+        }
         self.end_locked(&mut held, progress, batch, true);
         SlowStart::Open(held)
     }
@@ -185,6 +364,8 @@ impl UnitGroup {
         counted: bool,
     ) {
         held.observer = observer;
+        self.opened_at
+            .store(self.precise_nanos(), Ordering::Relaxed);
         self.state
             .store(OPEN | Self::increment(counted), Ordering::Release);
     }
@@ -205,6 +386,7 @@ impl UnitGroup {
     ) {
         let state = self.state.swap(0, Ordering::AcqRel);
         if state & OPEN != 0 {
+            self.record_hold();
             Self::end_accounted(held.observer.take(), state, progress, batch, success);
         }
     }
@@ -215,6 +397,7 @@ impl UnitGroup {
         if state & OPEN == 0 {
             return;
         }
+        self.record_hold();
         let observer = self
             .held
             .get_mut()
@@ -222,6 +405,13 @@ impl UnitGroup {
             .observer
             .take();
         Self::end_accounted(observer, state, progress, batch, true);
+    }
+
+    fn record_hold(&self) {
+        record_hold(
+            self.precise_nanos()
+                .saturating_sub(self.opened_at.load(Ordering::Relaxed)),
+        );
     }
 
     fn end_accounted(

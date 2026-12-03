@@ -89,6 +89,12 @@ pub use analytics::{
     PageRankOptions, PageRankProcedureOptions, PageRankScore, ProjectedGraph, ProjectionLayout,
     ProjectionMemoryAdmissionError, ProjectionMemoryBudget, ProjectionMemoryEstimate,
 };
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Per-thread time at the automatic checkpoint frontend, for attributing
+/// slow commits (#2163).
+#[doc(hidden)]
+pub use api::unstable;
 pub use api::AutomaticCheckpointStall;
 pub use api::CheckpointOversizedRecord;
 pub use api::SearchProjectionEpochAdvanceVerification;

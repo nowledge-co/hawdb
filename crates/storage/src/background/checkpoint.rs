@@ -52,7 +52,10 @@ pub use attribution::{
 #[cfg(test)]
 pub(crate) use charge::tests as charge_tests;
 pub use charge::CheckpointMemoryCharge;
-pub use group::CHECKPOINT_UNITS_PER_GROUP;
+pub use group::{
+    checkpoint_unit_group_stats, CheckpointUnitGroupStats, CHECKPOINT_GROUP_HOLD_BUCKETS,
+    CHECKPOINT_UNITS_PER_GROUP, CHECKPOINT_UNIT_GROUP_TIME_CAP,
+};
 pub use oversized::{CheckpointOversizedRecord, CheckpointOversizedRecordLog};
 pub use served::CheckpointServedCharges;
 
@@ -392,6 +395,20 @@ impl CheckpointWorkContext {
     pub fn with_grouped_units(mut self, per_group: usize) -> Self {
         Arc::make_mut(&mut self.shared)
             .set_units(|units| units.group = Some(group::UnitGroup::new(per_group)));
+        self
+    }
+
+    /// [`Self::with_grouped_units`] with another time cap and group clock.
+    #[cfg(test)]
+    fn with_grouped_units_clocked(
+        mut self,
+        per_group: usize,
+        cap: std::time::Duration,
+        clock: Arc<dyn group::GroupClock>,
+    ) -> Self {
+        Arc::make_mut(&mut self.shared).set_units(|units| {
+            units.group = Some(group::UnitGroup::with_clock(per_group, cap, clock))
+        });
         self
     }
 

@@ -1083,8 +1083,12 @@ impl Control {
     }
 
     pub(super) fn lock_frontend(&self) -> Result<MutexGuard<'_, State>> {
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         self.ensure_healthy()?;
-        let state = self.lock()?;
+        let state = {
+            let _lock = ThreadWaitTimer::new(ThreadWaitKind::BarrierLock);
+            self.lock()?
+        };
         self.wait_frontend(state, FrontendWait::default())
     }
 
@@ -1094,9 +1098,13 @@ impl Control {
         self: &'a Arc<Self>,
         wait: FrontendWait<'_>,
     ) -> Result<MutexGuard<'a, State>> {
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         self.ensure_healthy()?;
         let _cancellation = wait.register_cancellation(self);
-        let state = self.lock()?;
+        let state = {
+            let _lock = ThreadWaitTimer::new(ThreadWaitKind::BarrierLock);
+            self.lock()?
+        };
         self.wait_frontend(state, wait)
     }
 
@@ -1130,6 +1138,7 @@ impl Control {
         drain: &mut HeadroomDrainWait<'_>,
         demand: RelationalLiveOverlayShortfall,
     ) -> Result<()> {
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         drain.wait.check()?;
         let (_, bound) = drain.bounds();
         let _cancellation = drain.wait.register_cancellation(self);
@@ -1674,6 +1683,7 @@ impl Control {
         let Some(selected) = state.selected.take() else {
             return Ok(());
         };
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Adoption);
         self.handoff_ready.store(false, Ordering::Release);
         // Adoption makes the frontend serve the selected store, and with it
         // the caught-up tail as resident delta: `adopt_selected_checkpoint`
@@ -3095,6 +3105,91 @@ fn run(
                 .unwrap_or_else(|error| error.into_inner());
             drop(state);
         }
+    }
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Time the calling thread spent at the automatic checkpoint's frontend
+/// (#2163): diagnostic counters for attributing a slow commit. Read and
+/// reset with [`take_automatic_checkpoint_thread_waits`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutomaticCheckpointThreadWaits {
+    /// Calls that acquired the publication barrier (including the capacity
+    /// fence) or waited for live-overlay headroom.
+    pub barrier_waits: u64,
+    /// Time in those calls: waiting for the owner's state lock, the
+    /// capacity fence, the publication gate and headroom drains.
+    pub barrier: Duration,
+    /// The part of `barrier` spent acquiring the owner's state lock on
+    /// entry (held by the owner while it publishes or reports).
+    pub barrier_lock: Duration,
+    /// Adoptions of a published checkpoint this thread performed.
+    pub adoptions: u64,
+    /// Time adopting them (the frontend swaps to the new store).
+    pub adoption: Duration,
+}
+
+thread_local! {
+    static THREAD_WAITS: std::cell::Cell<AutomaticCheckpointThreadWaits> =
+        const { std::cell::Cell::new(AutomaticCheckpointThreadWaits {
+            barrier_waits: 0,
+            barrier: Duration::ZERO,
+            barrier_lock: Duration::ZERO,
+            adoptions: 0,
+            adoption: Duration::ZERO,
+        }) };
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Returns and resets this thread's [`AutomaticCheckpointThreadWaits`].
+#[doc(hidden)]
+pub fn take_automatic_checkpoint_thread_waits() -> AutomaticCheckpointThreadWaits {
+    THREAD_WAITS.with(|waits| waits.take())
+}
+
+#[derive(Clone, Copy)]
+enum ThreadWaitKind {
+    Barrier,
+    BarrierLock,
+    Adoption,
+}
+
+/// Adds its lifetime to this thread's waits of `kind`.
+struct ThreadWaitTimer {
+    kind: ThreadWaitKind,
+    started: Instant,
+}
+
+impl ThreadWaitTimer {
+    fn new(kind: ThreadWaitKind) -> Self {
+        Self {
+            kind,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for ThreadWaitTimer {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        THREAD_WAITS.with(|waits| {
+            let mut current = waits.get();
+            match self.kind {
+                ThreadWaitKind::Barrier => {
+                    current.barrier_waits += 1;
+                    current.barrier += elapsed;
+                }
+                ThreadWaitKind::BarrierLock => current.barrier_lock += elapsed,
+                ThreadWaitKind::Adoption => {
+                    current.adoptions += 1;
+                    current.adoption += elapsed;
+                }
+            }
+            waits.set(current);
+        });
     }
 }
 

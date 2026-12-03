@@ -443,11 +443,17 @@ fn unscheduled_units_count_progress_and_observe_cancellation_at_every_unit() {
 
 const G: usize = CHECKPOINT_UNITS_PER_GROUP;
 
+/// A grouped context whose group clock stands still: only the unit bound
+/// ends a group, so the counts do not depend on how fast the test runs.
 fn grouped(
     probe: &Arc<CheckpointWorkProbe>,
     scheduler: &LocalQosScheduler,
 ) -> CheckpointWorkContext {
-    probe.context(scheduler.clone()).with_grouped_units(G)
+    probe.context(scheduler.clone()).with_grouped_units_clocked(
+        G,
+        CHECKPOINT_UNIT_GROUP_TIME_CAP,
+        Arc::new(ManualClock::default()),
+    )
 }
 
 #[test]
@@ -609,9 +615,15 @@ fn grouped_deadline_is_checked_at_every_batch_of_groups() {
         probe.cancellation.clone(),
         Some(Instant::now() + Duration::from_millis(50)),
     );
+    // The group clock stands still, so only the unit bound ends groups
+    // (the time cap has its own test).
     let work = CheckpointWorkContext::new(short)
         .with_scheduler(scheduler.clone())
-        .with_grouped_units(G);
+        .with_grouped_units_clocked(
+            G,
+            CHECKPOINT_UNIT_GROUP_TIME_CAP,
+            Arc::new(ManualClock::default()),
+        );
     work.start_unit().unwrap().finish();
     std::thread::sleep(std::time::Duration::from_millis(60));
     // At most the rest of this batch of `N` groups runs before the next
@@ -646,5 +658,91 @@ fn dropping_a_grouped_context_ends_its_open_group() {
     drop(work);
     assert_eq!(progress.load(Ordering::Relaxed), 5);
     assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+    probe.assert_released(&scheduler);
+}
+
+/// A manual group clock (nanoseconds); coarse and precise readings agree.
+#[derive(Debug, Default)]
+struct ManualClock(AtomicU64);
+
+impl super::group::GroupClock for ManualClock {
+    fn precise_nanos(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn coarse_nanos(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_group_past_its_time_cap_ends_at_the_next_builder_unit() {
+    const CAP: Duration = CHECKPOINT_UNIT_GROUP_TIME_CAP;
+    let cap = CAP.as_nanos() as u64;
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let clock = Arc::new(ManualClock::default());
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let work = probe
+        .context(scheduler.clone())
+        .with_progress_counter(progress.clone())
+        .with_grouped_units_clocked(G, CAP, clock.clone());
+    // Opens a group at t0; units within the cap join it.
+    work.start_unit().unwrap().finish();
+    clock.0.fetch_add(cap - 1, Ordering::SeqCst);
+    work.start_unit().unwrap().finish();
+    work.start_unit().unwrap().finish();
+    assert_eq!(work.unit_batch_stats().units, 1);
+    assert_eq!(progress.load(Ordering::Relaxed), 0);
+    // The group has now held the slot for the cap: the next builder unit
+    // ends it (3 builder units, far below `G`) and opens the next group.
+    clock.0.fetch_add(1, Ordering::SeqCst);
+    work.start_unit().unwrap().finish();
+    let stats = work.unit_batch_stats();
+    assert_eq!((stats.units, stats.finished_units), (2, 1));
+    assert_eq!(stats.builder_units, 3);
+    assert_eq!(progress.load(Ordering::Relaxed), 3);
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+    // The next group starts its own cap: one long gap ends it at once.
+    for _ in 0..3 {
+        work.start_unit().unwrap().finish();
+    }
+    clock.0.fetch_add(10 * cap, Ordering::SeqCst);
+    work.start_unit().unwrap().finish();
+    let stats = work.unit_batch_stats();
+    assert_eq!(stats.units, 3);
+    assert_eq!(stats.builder_units, 7);
+    // A group whose units are fast still ends at `G` units.
+    for _ in 1..G {
+        work.start_unit().unwrap().finish();
+    }
+    assert_eq!(work.unit_batch_stats().units, 3);
+    work.start_unit().unwrap().finish();
+    assert_eq!(work.unit_batch_stats().units, 4);
+    work.release_unit_batch();
+    assert_eq!(progress.load(Ordering::Relaxed), (8 + G) as u64);
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn group_stats_record_how_long_each_group_held_the_slot() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let clock = Arc::new(ManualClock::default());
+    let work = probe.context(scheduler.clone()).with_grouped_units_clocked(
+        G,
+        CHECKPOINT_UNIT_GROUP_TIME_CAP,
+        clock.clone(),
+    );
+    let before = super::group::checkpoint_unit_group_stats();
+    work.start_unit().unwrap().finish();
+    // A hold far above anything a concurrent test records.
+    clock.0.fetch_add(1 << 38, Ordering::SeqCst);
+    work.release_unit_batch();
+    let after = super::group::checkpoint_unit_group_stats();
+    assert!(after.groups > before.groups);
+    assert!(after.hold_buckets[38] > before.hold_buckets[38]);
+    assert!(after.max_hold_nanos >= 1 << 38);
     probe.assert_released(&scheduler);
 }
