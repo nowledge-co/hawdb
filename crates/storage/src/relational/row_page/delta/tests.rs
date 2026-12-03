@@ -1927,3 +1927,106 @@ fn run_chunk_writer_bounds_writes_and_preserves_bytes() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+/// Seals one large run through the real builder and native files. The chunk
+/// buffer is fully written before the header rewrite and the sync, and an
+/// injected `StorageFull` on the third chunk fails that seal at once with its
+/// write context: nothing after the failed write, no sync, no renamed run and
+/// no manifest. A retry without the fault publishes the same bytes (#2163).
+#[test]
+fn run_seal_write_failure_fails_the_seal_and_publishes_nothing() {
+    use crate::file_io::write_probe::{NativeWriteEvent, NativeWriteProbe};
+
+    let body = "b".repeat(200);
+    let changes = || RelationalRowChangeCapture::Captured {
+        changes: (2..2_002).map(|id| change(id, Some(&body))).collect(),
+        encoded_bytes: 0,
+    };
+    let config = RelationalRowDeltaConfig::default();
+    let seal = |directory: &Path, base: &RelationalRowPageRootReader, fail_write| {
+        let mut builder = builder(directory, base, 1, None, config);
+        builder.record(2, changes()).unwrap();
+        let probe = NativeWriteProbe::arm(".run.hawdb.tmp", fail_write);
+        let result = builder.finish(2, None);
+        (result, probe.events())
+    };
+    let run_path = |directory: &Path, base: &RelationalRowPageRootReader| {
+        directory.join(relational_row_delta_run_file(
+            base.manifest().generation,
+            1,
+            0,
+        ))
+    };
+
+    let control = unique_test_dir("seal-control");
+    let control_base = publish_and_open_base(&control);
+    let (result, control_events) = seal(&control, &control_base, None);
+    assert_eq!(result.unwrap().runs, 1);
+    let control_bytes = fs::read(run_path(&control, &control_base)).unwrap();
+    assert!(control_bytes.len() > 3 * codec::RUN_WRITE_CHUNK_BYTES);
+    // Body chunks, then the header rewrite, then one sync: nothing buffered
+    // is left for after the header or the sync.
+    let (sync, rest) = control_events.split_last().unwrap();
+    assert_eq!(*sync, NativeWriteEvent::Sync);
+    let (header, body_writes) = rest.split_last().unwrap();
+    assert_eq!(*header, NativeWriteEvent::Write(codec::RUN_HEADER_BYTES));
+    let mut body_bytes = 0;
+    for event in body_writes {
+        let NativeWriteEvent::Write(bytes) = *event else {
+            panic!("unexpected {event:?} before the header rewrite");
+        };
+        assert!(bytes <= codec::RUN_WRITE_CHUNK_BYTES);
+        body_bytes += bytes;
+    }
+    assert_eq!(body_bytes, control_bytes.len());
+    assert!(body_writes.len() <= control_bytes.len() / (codec::RUN_WRITE_CHUNK_BYTES / 2) + 1);
+
+    let directory = unique_test_dir("seal-storage-full");
+    let base = publish_and_open_base(&directory);
+    let (result, events) = seal(&directory, &base, Some(3));
+    match result {
+        Err(RelationalRowDeltaError::Durability(message)) => {
+            assert!(message.starts_with("write row delta "), "{message}");
+            assert!(
+                message.contains("injected native write failure"),
+                "{message}"
+            );
+        }
+        other => panic!("seal with a failed chunk write returned {other:?}"),
+    }
+    // The failure surfaced at the failed write: no later write and no sync.
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(
+        matches!(events[2], NativeWriteEvent::Failed(_)),
+        "{events:?}"
+    );
+    assert!(!run_path(&directory, &base).exists());
+    assert!(!directory.join(RELATIONAL_ROW_DELTA_MANIFEST_FILE).exists());
+    assert!(
+        RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+            .unwrap()
+            .is_none()
+    );
+
+    let (result, retry_events) = seal(&directory, &base, None);
+    assert_eq!(result.unwrap().runs, 1);
+    assert_eq!(retry_events, control_events);
+    assert_eq!(
+        fs::read(run_path(&directory, &base)).unwrap(),
+        control_bytes
+    );
+    let reader = RelationalRowDeltaReader::open_latest(&directory, &base, 2, config)
+        .unwrap()
+        .unwrap();
+    let mut visited = 0;
+    reader
+        .visit_entries(|_, _, _, _| {
+            visited += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(visited, 2_000);
+
+    fs::remove_dir_all(control).unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
