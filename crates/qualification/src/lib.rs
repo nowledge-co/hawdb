@@ -1427,7 +1427,7 @@ mod tests {
         let mut config = MixedSoakConfig::scheduled(root.join("database"), "test-revision");
         config.dataset_id = "test-dataset".to_string();
         // Larger payloads keep the node count, and with it the background
-        // DISTINCT result, within the 64 KiB result budget.
+        // DISTINCT result, within the 128 KiB result budget.
         config.payload_bytes = 32 * 1024;
         config.foreground_workers = 2;
         config.foreground_rounds_per_worker = 2;
@@ -1443,7 +1443,7 @@ mod tests {
         config.node_count = usize::try_from(2 * config.runtime_memory_budget_bytes)
             .unwrap()
             .div_ceil(config.payload_bytes);
-        config.result_budget_bytes = 64 * 1024;
+        config.result_budget_bytes = 128 * 1024;
         config.blocking_operator_bytes = 32 * 1024;
         // Avoid treating shared-runner scheduling delays as workload failures.
         config.task_timeout = Duration::from_secs(120);

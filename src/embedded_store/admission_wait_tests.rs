@@ -1303,6 +1303,22 @@ fn typed_checkpoint_refusals_stay_typed_and_never_poison() {
             ))
             .unwrap();
     }
+    database
+        .query_sql("CREATE TABLE admission_rows (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    database.checkpoint().unwrap();
+    let body = Value::String("r".repeat(1024));
+    for chunk in (0..40_000_i64).collect::<Vec<_>>().chunks(512) {
+        let mut tx = database.begin_transaction().unwrap();
+        for &id in chunk {
+            tx.query_sql_with_params(
+                "INSERT INTO admission_rows (id, body) VALUES ($1, $2)",
+                &[Value::Int(id), body.clone()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
     // One oversized node (#2081): a ~12 MB record, beyond one canonical
     // segment. Its writer buffers need about 24 MB, more than the up-front
     // working-memory floor covers, so the checkpoint admits the rest partway

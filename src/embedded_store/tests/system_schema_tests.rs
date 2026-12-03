@@ -1120,6 +1120,25 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
     let required = apply_requirement();
     let governor = pinned_governor(4, 2, 2 << 30);
     let handle = open_with_governor(&root, &governor);
+    {
+        let mut store = handle.write_store().unwrap();
+        let db = store.graph_mut().database_mut();
+        db.query_sql("CREATE TABLE admission_rows (id BIGINT PRIMARY KEY, body TEXT)")
+            .unwrap();
+        db.checkpoint().unwrap();
+        let body = Value::String("r".repeat(1024));
+        for chunk in (0..40_000_i64).collect::<Vec<_>>().chunks(512) {
+            let mut tx = db.begin_transaction().unwrap();
+            for &id in chunk {
+                tx.query_sql_with_params(
+                    "INSERT INTO admission_rows (id, body) VALUES ($1, $2)",
+                    &[Value::Int(id), body.clone()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+    }
     // One ~12 MB node (#2081), beyond one canonical segment: its writer
     // buffers need about 24 MB, more than the floor covers.
     let properties = (0..200)
