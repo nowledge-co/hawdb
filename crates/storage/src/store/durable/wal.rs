@@ -23,7 +23,7 @@ use crate::store::{
     WalEntry, WalOp, CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER, MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES,
     WAL_BINARY_FILE_HEADER_BYTES,
 };
-use hawdb_core::{WalRecordLimit, WalRecordLimitError};
+use hawdb_core::{WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError};
 use hawdb_storage::{
     config::DurabilityPolicy,
     durability::{
@@ -230,7 +230,7 @@ impl DurableStore {
             self.wal_namespace_known_durable = true;
         }
         self.require_captured_wal_append(file)?;
-        self.known_durable_commit_epoch = self.wal_commit_epoch;
+        self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
         process_crash_failpoint("after_wal_sync");
         Ok(group.into_flush(elapsed_micros(started)))
     }
@@ -467,7 +467,7 @@ impl DurableStore {
             self.next_lsn += 1;
             self.wal_commit_epoch = self.wal_commit_epoch.saturating_add(1);
             if self.durability == DurabilityPolicy::SyncOnEveryWrite && !sync_deferred {
-                self.known_durable_commit_epoch = self.wal_commit_epoch;
+                self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
             }
             self.wal_bytes = self.wal_bytes.saturating_add(byte_count);
             self.wal_free_space_probe.wal_bytes_since_probe = self
@@ -553,12 +553,18 @@ impl DurableStore {
                 message,
             )
         })?;
-        self.known_durable_commit_epoch = self.wal_commit_epoch;
+        self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
         Ok(self.known_durable_commit_epoch)
     }
 
     pub(in crate::store) const fn known_durable_commit_epoch(&self) -> u64 {
         self.known_durable_commit_epoch
+    }
+
+    /// Records that every commit through `epoch` is on stable storage. The
+    /// known-durable epoch never decreases (#2066).
+    pub(in crate::store) fn advance_known_durable_commit_epoch(&mut self, epoch: u64) {
+        self.known_durable_commit_epoch = self.known_durable_commit_epoch.max(epoch);
     }
 
     fn rollback_failed_wal_write(&mut self, file: &File) -> Result<()> {
@@ -646,15 +652,12 @@ impl DurableStore {
             .map(|reason| reason.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let recovery = if pressure
-            .reason_codes
-            .contains(&hawdb_storage::pressure::StoragePressureReasonCode::IntegrityPoisoned)
-        {
+        use hawdb_storage::pressure::StoragePressureReasonCode as Reason;
+        let has = |reason| pressure.reason_codes.contains(&reason);
+        let checkpoint_recovers = !has(Reason::IntegrityPoisoned) && !has(Reason::FreeSpaceReserve);
+        let recovery = if has(Reason::IntegrityPoisoned) {
             "close and reopen the database before retrying"
-        } else if pressure
-            .reason_codes
-            .contains(&hawdb_storage::pressure::StoragePressureReasonCode::FreeSpaceReserve)
-        {
+        } else if has(Reason::FreeSpaceReserve) {
             "free storage space before retrying"
         } else {
             "checkpoint the database before retrying"
@@ -680,7 +683,43 @@ impl DurableStore {
                 },
             ))
         } else {
-            Err(HawDBError::Storage(message))
+            // The WAL reaching `max_wal_bytes` is typed and retryable after a
+            // checkpoint when the append alone fits (#2093); other refusals stay
+            // untyped. Both display the same text.
+            let wal_cause = if has(Reason::WalHardLimit) {
+                Some(WalLimitCause::OverLimit)
+            } else if has(Reason::WalDeferThreshold) {
+                Some(WalLimitCause::StoragePressure)
+            } else {
+                None
+            };
+            match (wal_cause, self.max_wal_bytes) {
+                (Some(cause), Some(limit)) if checkpoint_recovers => {
+                    // A checkpoint starts a fresh WAL, so the same record is
+                    // appended with the file header; it is admitted only below
+                    // the deferral threshold.
+                    let header = WAL_BINARY_FILE_HEADER_BYTES as u64;
+                    let current = projected_wal_bytes.saturating_sub(pending_wal_bytes);
+                    let record = if current == 0 {
+                        pending_wal_bytes.saturating_sub(header)
+                    } else {
+                        pending_wal_bytes
+                    };
+                    let fits_after_checkpoint = record.saturating_add(header)
+                        < hawdb_storage::pressure::storage_pressure_defer_bytes(limit);
+                    Err(HawDBError::WalLimitExceeded {
+                        limit: Box::new(WalLimitError::new(
+                            cause,
+                            current,
+                            pending_wal_bytes,
+                            limit,
+                            fits_after_checkpoint,
+                        )),
+                        message,
+                    })
+                }
+                _ => Err(HawDBError::Storage(message)),
+            }
         }
     }
 
@@ -1068,6 +1107,13 @@ mod tests {
 
     #[test]
     fn captured_wal_append_prepays_post_write_descriptor_checks() {
+        // Full-project reservations also consume the shared process allowance.
+        #[cfg(any(unix, windows))]
+        if crate::file_descriptors::run_descriptor_child(
+            "store::durable::wal::tests::captured_wal_append_prepays_post_write_descriptor_checks",
+        ) {
+            return;
+        }
         let root = path();
         let mut catalog = Catalog::default();
         let mut store = GraphStore::open(&root, &mut catalog).unwrap();

@@ -316,13 +316,15 @@ impl RelationalIndexLiveOverlay {
         commit_epoch: u64,
         capture: RelationalIndexChangeCapture,
         limits: RelationalIndexChangeCaptureLimits,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RelationalIndexLiveRefusal> {
         let (changes, encoded_bytes) = match capture {
             RelationalIndexChangeCapture::Captured {
                 changes,
                 encoded_bytes,
             } => (changes, encoded_bytes),
-            RelationalIndexChangeCapture::Invalidated { reason } => return Err(reason),
+            RelationalIndexChangeCapture::Invalidated { reason, limit } => {
+                return Err(RelationalIndexLiveRefusal { reason, limit })
+            }
         };
         if changes.is_empty() {
             return Ok(self.clone());
@@ -339,14 +341,20 @@ impl RelationalIndexLiveOverlay {
             let commit = (changes.len(), encoded_bytes);
             return Err(
                 match live_index_shortfall(commit, (self.entry_count, self.encoded_bytes), limits) {
-                    Err(never_fits) => format!(
-                    "relational index live overlay exceeds max_entries={} or max_bytes={}: {never_fits}",
-                    limits.max_entries, limits.max_bytes
-                ),
-                    Ok(_) => format!(
-                        "relational index live overlay exceeds max_entries={} or max_bytes={}",
-                        limits.max_entries, limits.max_bytes
-                    ),
+                    Err(never_fits) => RelationalIndexLiveRefusal {
+                        reason: format!(
+                            "relational index live overlay exceeds max_entries={} or max_bytes={}: {never_fits}",
+                            limits.max_entries, limits.max_bytes
+                        ),
+                        limit: Some(Box::new(never_fits.limit)),
+                    },
+                    Ok(shortfall) => RelationalIndexLiveRefusal {
+                        reason: format!(
+                            "relational index live overlay exceeds max_entries={} or max_bytes={}",
+                            limits.max_entries, limits.max_bytes
+                        ),
+                        limit: shortfall.map(|shortfall| Box::new(shortfall.limit())),
+                    },
                 },
             );
         }
@@ -380,7 +388,8 @@ impl RelationalIndexLiveOverlay {
         if captured_bytes != encoded_bytes {
             return Err(format!(
                 "relational index live capture declares {encoded_bytes} bytes but contains {captured_bytes} bytes"
-            ));
+            )
+            .into());
         }
 
         let batch_count = self
@@ -735,7 +744,7 @@ impl RelationalIndexReadView {
         next_commit_epoch: u64,
         capture: Option<RelationalIndexChangeCapture>,
         limits: RelationalIndexChangeCaptureLimits,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RelationalIndexLiveRefusal> {
         let expected = self
             .identity
             .visible_commit_epoch
@@ -744,10 +753,11 @@ impl RelationalIndexReadView {
         if next_commit_epoch != expected {
             return Err(format!(
                 "relational index read view expected commit epoch {expected}, got {next_commit_epoch}"
-            ));
+            )
+            .into());
         }
         if self.is_poisoned() {
-            return Err("relational index read view is poisoned".to_string());
+            return Err("relational index read view is poisoned".to_string().into());
         }
         let live = capture.map_or_else(
             || Ok(self.live.clone()),
@@ -1593,13 +1603,40 @@ fn live_index_shortfall(
     commit: (usize, usize),
     retained: (usize, usize),
     limits: RelationalIndexChangeCaptureLimits,
-) -> Result<Option<crate::relational::RelationalLiveOverlayShortfall>, String> {
+) -> Result<
+    Option<crate::relational::RelationalLiveOverlayShortfall>,
+    crate::relational::RelationalLiveOverlayLimitRefusal,
+> {
     crate::relational::RelationalLiveOverlayShortfall::classify(
         crate::relational::RelationalLiveOverlayKind::Index,
         commit,
         retained,
         (limits.max_entries.get(), limits.max_bytes.get()),
     )
+}
+
+/// Why the relational index live overlay refused a commit. Displays as
+/// `reason`; `limit` is set when the overlay or capture limits refused it
+/// (#2057).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationalIndexLiveRefusal {
+    pub reason: String,
+    pub limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
+}
+
+impl From<String> for RelationalIndexLiveRefusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            limit: None,
+        }
+    }
+}
+
+impl std::fmt::Display for RelationalIndexLiveRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)
+    }
 }
 
 fn admission(message: impl Into<String>) -> RelationalIndexShadowError {

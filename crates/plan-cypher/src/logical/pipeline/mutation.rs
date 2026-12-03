@@ -433,8 +433,56 @@ fn bind_atomic_mutation_pipeline(
     match &clause.kind {
         ClauseKind::Create(patterns) => {
             let projection = mutation_return(tail, "CREATE")?;
+            if patterns.len() > 1 {
+                if !input.patterns.is_empty()
+                    || patterns.iter().any(|pattern| !pattern.steps.is_empty())
+                {
+                    return Err(unsupported(
+                        "multi-pattern CREATE requires independent node patterns without MATCH",
+                    ));
+                }
+                let mut variables = BTreeSet::new();
+                let mut bindings = Vec::new();
+                let mut nodes = Vec::with_capacity(patterns.len());
+                for (index, pattern) in patterns.iter().enumerate() {
+                    require_unbound_path(pattern)?;
+                    require_node_label(&pattern.first)?;
+                    if pattern.first.label.contains(':') {
+                        return Err(unsupported(
+                            "multi-pattern CREATE requires one label per node",
+                        ));
+                    }
+                    if !pattern.first.anonymous {
+                        if !variables.insert(pattern.first.variable.clone()) {
+                            return Err(unsupported(
+                                "multi-pattern CREATE cannot redefine a node variable",
+                            ));
+                        }
+                        bindings.push(MutationReturnBinding {
+                            variable: pattern.first.variable.clone(),
+                            entity: MutationReturnEntity::Node,
+                            column: format!("node_{index}_id"),
+                        });
+                    }
+                    nodes.push(crate::NodeCreate {
+                        label: pattern.first.label.clone(),
+                        properties: bind_properties(&pattern.first.properties, parameters)?,
+                    });
+                }
+                let plan = LogicalPlan::CreateNodes { nodes };
+                return match projection {
+                    Some(projection) => returns::bind(
+                        plan,
+                        MutationReturnState::Written,
+                        bindings,
+                        projection,
+                        parameters,
+                    ),
+                    None => Ok(plan),
+                };
+            }
             let [pattern] = patterns.as_slice() else {
-                return Err(unsupported("atomic CREATE requires one connected pattern"));
+                return Err(unsupported("CREATE requires a pattern"));
             };
             require_unbound_path(pattern)?;
             let plan = relationship::bind_create(&input, pattern, parameters)?;

@@ -216,6 +216,16 @@ Version 8 ([#1960](https://github.com/nowledge-co/hawdb/issues/1960)) writes
 the outer manifest `hawdb-storage-v3` described above. It is the first format
 change since 0.38.0; releases that support only v2 refuse a v3 manifest.
 
+Version 9 ([#2020](https://github.com/nowledge-co/hawdb/issues/2020)) adds an
+optional durable-manifest binding to a checkpoint block generation manifest.
+A block-bound generation replaces the monolithic canonical data artifact with
+immutable canonical segment blocks, a block table, paged block descriptors and
+a generation manifest; older readers cannot select that generation and refuse
+the format. The layout is opt-in during activation. A database that never
+selects it keeps the version 8 on-disk codecs, but its
+`PERSISTENT_FORMAT_VERSION` value is 9, so a version 8 reader refuses it. Keep a
+closed copy or a logical dump before opening it with a version 9 release.
+
 #### The first checkpoint by 0.38 or later is one-way
 
 HawDB 0.38 and later open a 0.37 database in place. Opening it, and commits
@@ -238,7 +248,7 @@ needs a call from the host to checkpoint, and the first needs no write:
   behind counts. Leaving a 0.37 database open in 0.38 or later for a minute
   can therefore be enough.
 - **Schema changes.** A commit that creates or alters a relational table
-  checkpoints before it returns, so a pending host `SystemSchemaRegistry`
+  checkpoints before it returns, so a pending host `SchemaMigrationRegistry`
   migration makes the upgrade one-way during open.
 - **Recovery** that must publish a row checkpoint before it returns a writable
   handle, and branch operations that publish a checkpoint.
@@ -256,7 +266,7 @@ rewrites the complete relational state to produce it. To carry data back to an
 older release, export a logical dump with the newer release and import it with
 the older one. An import there is subject to that release's own limits: for
 example, releases through 0.40 cannot import a dump that holds the migration
-records of a host `SystemSchemaRegistry`
+records of a host `SchemaMigrationRegistry`
 ([#1975](https://github.com/nowledge-co/hawdb/issues/1975)).
 
 ### PostgreSQL partial indexes
@@ -524,6 +534,14 @@ on the target, and incremental catch-up resumes from E. Precondition and
 verification refusals are the typed, non-storage
 `HawDBError::SearchProjectionRebuildRefused`. See
 [`SEARCH_PROJECTION_REBUILD.md`](SEARCH_PROJECTION_REBUILD.md).
+
+A projection whose active manifest (one entry per segment and mutation run)
+reaches the 1 MiB limit readers admit needs that rebuild too. Publication
+refuses such a manifest before writing anything, and reading one written by an
+earlier release fails the same way, with the typed, non-storage
+`HawDBError::SearchProjectionRebuildRequired` (#2117). A failed incremental
+reader refresh keeps the previous reader serving and is reported in
+`runtime_status()`.
 
 A projection whose source epoch must catch up with graph commits that changed
 nothing it indexes (import bookkeeping, additive schema statements) is moved
@@ -834,7 +852,8 @@ nothing new to publish retries it only while debt remains. Liveness is the
 project-wide mark that explicit `reclaim_branch_storage` uses: the durable head
 of every non-deleted catalog branch, every catalog creation base root (a child
 or sibling starts from a sealed parent root that may be older than the parent's
-current head), and every root registered by a live owner (each runtime's head,
+current head; `main`'s own base, its bootstrap root, only until `main`'s head
+selects another root, see below), and every root registered by a live owner (each runtime's head,
 reader snapshots, prepared checkpoint candidates and handoffs, derived-artifact
 jobs). An active owner without a root registration defers the pass. The pass
 holds the catalog metadata lock, which serializes every object publication and
@@ -842,7 +861,20 @@ root registration, from its catalog read to its last removal; an automatic pass
 that finds the lock held is deferred rather than waiting behind a publication.
 The one publication outside that lock is the bootstrap of `main`
 (`initialize_immutable_root_head`), which runs before `main` is a `Ready`
-catalog branch; a sweep requires a `Ready` owner, so none can run yet. A
+catalog branch; a sweep requires a `Ready` owner, so none can run yet.
+Bootstrapping a database whose root already holds a legacy root-layout
+generation adopts those files into `main`'s bootstrap root by hard link. They
+are not a recovery fallback once the project selector replaced the legacy
+manifest (open, admission and doctor use the branch layout; an older
+single-root binary rejects the selector), so every writable open of a
+published project unlinks the adopted files named by the bootstrap root's
+checkpoint bindings, after synchronizing the project directory so the selector
+is durable first. Only single-component, generation-numbered artifact names
+whose file length matches the bound object are removed; earlier legacy
+generations the bootstrap did not adopt, legacy WAL files and other root files
+are left alone. The removal is idempotent: a crash or failure part way leaves
+the rest for the next open, and reclamation keeps the bootstrap root (and its
+list of names) until none remains. A
 writer's own pre-publication revalidation of its `Ready` record waits for the
 lock, so another owner's publication or sweep cannot fail its checkpoint as
 busy (branch admission still reports a held lock as busy).
@@ -901,8 +933,14 @@ retries it. A crash between head publication and removal leaves only
 unreachable objects for a later pass. After a checkpoint the store holds the
 selected head's closure, the closure of the head it superseded while a pinned
 reader or branch closure still references it, and the catalog creation
-baseline of each branch (for `main`, the root it was created or bootstrapped
-from). Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
+baseline of each child branch. `main`'s catalog record keeps its bootstrap
+root digest (admission compares it with `main`'s head at physical generation
+1), but once `main`'s durable head selects another root that bootstrap root is
+no longer a reclamation root of its own: it stays only while a child forked
+from it, a pinned reader or a retained head still references it, or while a
+legacy root-layout file it adopted remains at the project root
+([#2162](https://github.com/nowledge-co/hawdb/issues/2162)); its absence is
+then not integrity damage. Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
 parked source before publication; that stale source would otherwise pin the
 superseded immutable root through the sweep. The next automatic attempt
 recaptures the advanced runtime. The default mode keeps the parked source and
@@ -1226,6 +1264,19 @@ Out-of-core writes copy only touched base records into a mutable delta. Both
 foreground WAL append and recovery replay check
 `max_out_of_core_delta_bytes` before applying a complete mutation batch. The
 admission failure is explicit and never appends or applies a partial batch.
+It is the typed `HawDBError::OutOfCoreDeltaLimitExceeded` (code
+`out_of_core_delta_limit_exceeded`, #2093). It is retryable exactly when the
+same batch is admitted once a checkpoint has emptied the delta: on a live
+commit its estimate alone must stay below the storage-pressure deferral
+threshold (90% of the limit, rounded up). A replay refusal, at open or inside
+a checkpoint, is never retryable: the WAL's recovered delta exceeds
+`max_out_of_core_delta_bytes`, so reopen with a larger limit instead of
+retrying.
+The resident delta is bounded by this limit alone, not by the runtime
+governor, including the tail a checkpoint catch-up replays: its governor
+charge ends when the frontend adopts it. See "The catch-up tail and resident
+delta" in [CHECKPOINT_WORKING_MEMORY_FLOOR.md](CHECKPOINT_WORKING_MEMORY_FLOOR.md)
+(#2124).
 `StorageResidencyReport` exposes canonical bytes and row counts, delta rows and
 estimated bytes, the configured delta limit, statistics freshness, and cache
 resident, pinned, hit, miss, eviction, admission-rejection, and digest-mismatch
@@ -1239,7 +1290,17 @@ space is sampled on the first append and after each 64 MiB of admitted WAL
 writes; cached samples are reduced by the WAL bytes written since the probe, so
 the hot commit path does not perform one filesystem query per mutation. A probe
 failure or non-admitting pressure state rejects the mutation before the WAL can
-grow and reports a stable pressure reason code.
+grow and reports a stable pressure reason code. A rejection because the WAL reached
+`max_wal_bytes` is the typed `HawDBError::WalLimitExceeded` (code
+`wal_limit_exceeded`, #2093), retryable exactly when the append's record plus
+the WAL file header stays below the WAL deferral threshold, i.e. it is
+admitted on the fresh WAL a checkpoint starts; the other rejections remain
+`Storage`. `storage_pressure_snapshot()` reports both deferral thresholds in
+bytes, `wal_defer_bytes` and `delta_defer_bytes` (`None` without a limit): a
+write whose projected WAL or delta reaches one is deferred, below it is
+admitted as far as that limit goes. Hosts schedule proactive checkpoints
+against these values, not against `max_wal_bytes` /
+`max_out_of_core_delta_bytes`.
 
 The ignored
 `larger_than_cache_query_reports_process_and_storage_resource_evidence` test is
@@ -2414,7 +2475,8 @@ uses bytes available to the caller, rather than privileged filesystem reserve.
 With a cap, scale the whole band proportionally: the recovery threshold is
 `min(total * recovery_percent / 100, cap)` and the other thresholds are that
 value times their percentage divided by the recovery percentage. Integer bytes
-round down. In the example the three thresholds on a large volume are roughly
+round down; zero available bytes always stops admission, even when a tiny cap
+rounds the stop threshold to zero. In the example the three thresholds on a large volume are roughly
 171, 341 and 512 MiB, not three independent 512 MiB reserves.
 
 WAL admission measures the volume and subtracts the pending WAL bytes before
@@ -2429,7 +2491,7 @@ volume. Checkpoint/recovery work keeps its own space requirements and is not
 blanket-blocked by this foreground policy. Percentages are not a substitute for
 its temporary-space estimates. No space is reserved from other processes.
 
-`HawDBError::DiskCapacity` preserves native full/quota classification and the
+`HawDBError::DiskCapacity` (stable code `disk_capacity`) preserves native full/quota classification and the
 recovery requirement, without matching diagnostics. Admission refusal and a
 verified WAL append rollback permit retry after space is available. An uncertain
 write/sync or failed rollback requires reopening; a missing acknowledgement is
@@ -2444,3 +2506,27 @@ uses the existing recovery mode and retains incomplete-tail evidence before any
 permitted repair. Do not replay application writes automatically or delete WALs
 in response to a capacity error. Default synchronous commit and explicit relaxed
 mode semantics are unchanged; this policy adds no new power-loss guarantee.
+
+### SQLSTATE resource classification
+
+`HawDBError::sqlstate()` exposes a deliberately partial mapping using
+[PostgreSQL resource error codes](https://www.postgresql.org/docs/18/errcodes-appendix.html).
+`code()` remains HawDB's stable variant code; `sqlstate()` is an additional
+cause classification, not a wire-protocol compatibility promise.
+
+| Condition | SQLSTATE | Meaning |
+| --- | --- | --- |
+| Capacity admission refusal before effects | `53000` | Insufficient resources |
+| Native storage full or quota exhausted | `53100` | Disk full |
+| Configured WAL, WAL-record, live-overlay, checkpoint-capture or out-of-core delta limit | `53400` | Configuration limit exceeded |
+| Capacity probe unavailable | `58030` | I/O observation unavailable, not evidence of a full disk |
+
+Unmapped errors return `None`; diagnostic text is never classified. `53200`
+(out of memory) and `53300` (too many connections) are not substituted for disk
+pressure or file-descriptor limits. This PR does not add a connection service.
+Hosts may reject affected requests using the code, while consulting the typed
+recovery requirement separately. A verified rollback and an uncertain write
+can both have `53100`, but only the first permits retry after space recovery.
+Reads remain available after a pre-effect capacity refusal; uncertain effects
+retain the existing fail-closed handle behavior. No process exit is imposed by
+the embedded library.

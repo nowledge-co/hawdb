@@ -259,6 +259,7 @@ pub(super) fn score_entries_refusal(
         budget: entries(budget),
         budget_option,
         message,
+        retryable: false,
     }
     .into()
 }

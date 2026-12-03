@@ -362,7 +362,9 @@ fn row_page_compaction_dirty_and_materialized_limits_release_admission() {
     assert_eq!(report.published_generation, candidate_generation);
     assert_eq!(report.source_commit_epoch, epoch);
     assert_eq!(report.dirty_pages_written, 2);
-    assert_eq!(engine.runtime_governor().snapshot().admissions, 4);
+    // Each compaction admits its planning scan and then its explicit
+    // maintenance owner (#2070): two admissions for each of the four calls.
+    assert_eq!(engine.runtime_governor().snapshot().admissions, 8);
     for table in 1..=2 {
         let output = engine
             .database_mut()
@@ -467,7 +469,15 @@ fn row_page_compaction_admits_before_building_and_shares_shadow_capacity() {
         assert_eq!(snapshot.admitted_memory_bytes, 0);
         assert_eq!(snapshot.admissions, snapshot.completions);
         if memory_bytes == 1 {
-            assert!(result.unwrap_err().to_string().contains("admission denied"));
+            // A typed, non-poisoning admission refusal (#2070).
+            assert!(
+                matches!(
+                    result.as_ref().unwrap_err(),
+                    hawdb::HawDBError::RuntimeAdmissionRefused(_)
+                ),
+                "{result:?}"
+            );
+            assert!(!engine.database_mut().storage_handle_poisoned().unwrap());
             assert_eq!(snapshot.admissions, 0);
             assert_eq!(
                 engine
@@ -481,7 +491,9 @@ fn row_page_compaction_admits_before_building_and_shares_shadow_capacity() {
         } else {
             let report = result.unwrap();
             assert_eq!(report.allocated_pages, report.root_pages);
-            assert_eq!(snapshot.admissions, 1);
+            // One planning admission, then the explicit maintenance owner
+            // (#2070); the shadow draws on the owner and admits nothing.
+            assert_eq!(snapshot.admissions, 2);
             assert_eq!(snapshot.admission_rejections, 0);
             assert_eq!(
                 engine

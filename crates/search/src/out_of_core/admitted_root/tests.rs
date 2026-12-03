@@ -720,6 +720,7 @@ fn cleanup_uses_one_captured_namespace_with_scratch_probe(retry: bool, check_scr
         rabitq_remove_all: current.rabitq_generations.is_empty(),
         retained_lexical: current.lexical_generations,
         retained_out_of_core: current.out_of_core_generations,
+        retained_mutation_runs: current.mutation_run_generations,
         retained_rabitq: current.rabitq_generations,
         out_of_core_discovery_failed: false,
         rabitq_discovery_failed: false,

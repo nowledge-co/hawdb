@@ -281,7 +281,9 @@ impl<'a> Source<'a> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        self.admit(file.metadata()?.len())?;
+        let length = file.metadata()?.len();
+        super::manifest_limit::admit_read_at(None, length)?;
+        self.admit(length)?;
         Ok(Some(file))
     }
     pub(super) fn head(&self) -> Result<Option<Vec<u8>>> {

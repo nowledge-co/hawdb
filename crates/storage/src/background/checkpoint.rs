@@ -34,12 +34,25 @@ pub(crate) use buffer::CheckpointBytes;
 pub use buffer::CheckpointSharedBytes;
 
 mod values;
-pub(crate) use values::{CheckpointSharedValues, CheckpointValues};
+pub(crate) use values::{reserve_checkpoint_vector, CheckpointSharedValues, CheckpointValues};
 
 mod allocation;
+mod attribution;
+mod charge;
+mod oversized;
+mod served;
 pub(crate) use allocation::{
     CheckpointAllocationLookup, CheckpointAllocationOwner, CheckpointAllocationToken,
 };
+pub use attribution::{
+    attributed_live_bytes, CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeScope,
+    CheckpointChargeSource, CheckpointChargeTotals,
+};
+#[cfg(test)]
+pub(crate) use charge::tests as charge_tests;
+pub use charge::CheckpointMemoryCharge;
+pub use oversized::{CheckpointOversizedRecord, CheckpointOversizedRecordLog};
+pub use served::CheckpointServedCharges;
 
 /// Maximum number of bounded builder units charged to one local QoS
 /// admission (#1616). Each unit is already bounded by its builder's record,
@@ -87,6 +100,11 @@ struct WorkShared {
     scheduler: Option<LocalQosScheduler>,
     /// Held by each unit that has a batch to end or progress to count.
     units: Option<Arc<UnitAccounting>>,
+    /// Receives the canonical records larger than one segment (#2081).
+    oversized: Option<Arc<CheckpointOversizedRecordLog>>,
+    /// Records the catch-up leases whose charge ends when a store serves
+    /// them (#2124); `task` reserves through it.
+    served: Option<Arc<CheckpointServedCharges>>,
 }
 
 /// What a started unit needs when it ends. Kept apart from the task so a
@@ -284,9 +302,62 @@ impl CheckpointWorkContext {
                 task,
                 scheduler: None,
                 units: None,
+                oversized: None,
+                served: None,
             }),
             recorded_failure: None,
         }
+    }
+
+    /// Reports canonical records larger than one segment to `log` (#2081).
+    pub fn with_oversized_record_log(mut self, log: Arc<CheckpointOversizedRecordLog>) -> Self {
+        Arc::make_mut(&mut self.shared).oversized = Some(log);
+        self
+    }
+
+    /// Admits a canonical record larger than one segment before it is
+    /// encoded or buffered (#2081): its payload and an exactly sized buffer,
+    /// beyond what the owner's up-front floor still covers. A refusal is the
+    /// governor's typed memory refusal, recorded on this context like every
+    /// other; the record and the bytes it needs go to the oversized log.
+    pub(crate) fn admit_oversized_record(
+        &self,
+        mut record: CheckpointOversizedRecord,
+    ) -> Result<(), CheckpointWorkError> {
+        let result = self
+            .shared
+            .task
+            .reserve_working_memory_ahead(record.needed_bytes);
+        match result {
+            Ok(admitted) => record.admitted_bytes = admitted,
+            Err(refusal) => record.refusal = Some(refusal),
+        }
+        let refusal = record.refusal;
+        if let Some(log) = &self.shared.oversized {
+            log.record(record);
+        }
+        match refusal {
+            None => Ok(()),
+            Some(RuntimeMemoryError::Stopped(reason)) => {
+                Err(self.record_failure(CheckpointWorkError::Stopped(reason)))
+            }
+            Some(refusal) => Err(self.record_failure(CheckpointWorkError::Memory(refusal))),
+        }
+    }
+
+    /// Records every lease this context reserves in `charges`, whose
+    /// governor charge ends when a store serves the candidate's data
+    /// (#2124). For a candidate's catch-up only: preparation builds the new
+    /// base, whose memory is ordinary checkpoint working memory.
+    pub fn with_served_charges(mut self, charges: Arc<CheckpointServedCharges>) -> Self {
+        let shared = Arc::make_mut(&mut self.shared);
+        shared.task = charges.attribute(shared.task.clone());
+        shared.served = Some(charges);
+        self
+    }
+
+    pub(crate) fn served_charges(&self) -> Option<Arc<CheckpointServedCharges>> {
+        self.shared.served.clone()
     }
 
     pub fn with_scheduler(mut self, scheduler: LocalQosScheduler) -> Self {
@@ -511,6 +582,18 @@ impl CheckpointWorkContext {
             .acquire_io_wave(NonZeroUsize::MIN)
             .map_err(CheckpointWorkError::Io)
             .map_err(|error| self.record_failure(error))
+    }
+
+    /// [`Self::reserve_memory`] without recording a refusal on the context,
+    /// for an optional larger reservation that falls back to the exact one.
+    pub(crate) fn try_reserve_memory_unrecorded(
+        &self,
+        bytes: usize,
+    ) -> Option<Option<Box<dyn RuntimeMemoryPermit>>> {
+        self.shared
+            .task
+            .reserve_working_memory(u64::try_from(bytes).ok()?)
+            .ok()
     }
 
     pub(crate) fn reserve_memory(

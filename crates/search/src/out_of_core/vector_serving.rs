@@ -70,6 +70,7 @@ pub(super) fn rabitq_working_budget_refusal(
         budget: available,
         budget_option,
         message,
+        retryable: false,
     }
     .into()
 }
@@ -789,6 +790,7 @@ impl SearchOutOfCoreReader {
                             message: format!(
                                 "search vector uniqueness check requires more than {max_scored_documents} document ids"
                             ),
+                            retryable: false,
                         }
                         .into());
                     }
@@ -878,6 +880,7 @@ impl SearchOutOfCoreReader {
                     budget: self.config.max_vector_candidates.get() as u64,
                     budget_option: "SearchOutOfCoreConfig.max_vector_candidates",
                     message: "vector rank window exceeds the candidate limit".into(),
+                    retryable: false,
                 }
                 .into(),
             ));
@@ -901,6 +904,7 @@ impl SearchOutOfCoreReader {
                          SearchOutOfCoreConfig.max_vector_candidates {}",
                         self.config.max_vector_candidates
                     ),
+                    retryable: false,
                 }
                 .into(),
             ));

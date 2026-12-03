@@ -390,6 +390,7 @@ fn append(
             budget: options.max_documents.get() as u64,
             budget_option: "VectorIndexBuildOptions.max_documents",
             message: "complete vector source exceeds document admission".into(),
+            retryable: false,
         }
         .into());
     }

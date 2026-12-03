@@ -156,7 +156,11 @@ pub unsafe extern "C" fn hawdb_export(
                     kind: "transaction_open".to_string(),
                     message: "hawdb: export is refused while a transaction is open on this handle"
                         .to_string(),
+                    retryable: false,
                     resource_budget: None,
+                    reason_fields: None,
+                    live_overlay_limit: None,
+                    storage_limit: None,
                 });
             }
             inner

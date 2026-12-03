@@ -14,6 +14,10 @@
 
 """Explicit multi-statement transactions on both backends."""
 
+import sys
+import threading
+import time
+
 import pytest
 
 import hawdb
@@ -201,3 +205,56 @@ def test_read_transaction_closed_after_block(db):
         pass
     with pytest.raises(Exception, match="closed"):
         tx.execute("MATCH (i:Item) RETURN i.id AS id")
+
+
+def test_transaction_begin_releases_the_gil_while_the_engine_waits(tmp_path):
+    """Another Python thread runs while `transaction()` waits in the engine.
+
+    A reopened durable project defers branch recovery to its first
+    transaction, so `db.transaction()` replays the earlier writes. The same
+    begin path waits at an automatic checkpoint's capacity fence (#2163).
+    Holding the GIL there froze every Python thread for the whole wait.
+    """
+    path = tmp_path / "db"
+    with hawdb.open(path) as db:
+        db.execute_sql("CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT)")
+        db.executemany_sql(
+            "INSERT INTO items (id, label) VALUES ($1, $2)",
+            [[i, "x" * 100] for i in range(20_000)],
+        )
+
+    previous_interval = sys.getswitchinterval()
+    sys.setswitchinterval(0.001)
+    ticks = []
+    stop = threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            ticks.append(time.monotonic())
+
+    db = hawdb.open(path)
+    spinner = threading.Thread(target=spin)
+    try:
+        spinner.start()
+        while not ticks:
+            time.sleep(0.001)
+        started = time.monotonic()
+        tx = db.transaction()
+        finished = time.monotonic()
+    finally:
+        stop.set()
+        spinner.join()
+        sys.setswitchinterval(previous_interval)
+    try:
+        waited = finished - started
+        # The recovery wait must be long enough to tell a released GIL from
+        # the spinner's turn after the call returns.
+        assert waited > 0.02, f"begin recovered in {waited:.4f}s; grow the fixture"
+        midpoint = started + waited / 2
+        during_first_half = [tick for tick in ticks if started < tick < midpoint]
+        assert during_first_half, (
+            f"no other thread ran during the first half of a {waited:.3f}s begin"
+        )
+    finally:
+        tx.rollback()
+        db.close()

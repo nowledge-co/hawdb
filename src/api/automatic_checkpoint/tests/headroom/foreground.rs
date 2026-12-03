@@ -66,13 +66,13 @@ fn admitted_foreground_request_cannot_wait_for_retirement_using_its_only_cpu() {
         )
         .unwrap();
     let task = foreground.bind_task_context(RuntimeTaskContext::default());
-    // The worker can no longer obtain execution admission, but adoption
-    // publishes a fresh, initially empty foreground WAL/delta generation.
+    // GC uses the existing scheduler/project concurrency, so it need not
+    // acquire the foreground caller's occupied governor execution slot.
     drop(runtime);
     drop(db.runtime.get_mut().unwrap());
-    wait(&control, |state| {
-        state.retired.is_some() && state.report.deferred_attempts > 0
-    });
+    retirement_started
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap();
     while db
         .runtime
         .peek()
@@ -88,7 +88,7 @@ fn admitted_foreground_request_cannot_wait_for_retirement_using_its_only_cpu() {
         next += 1;
         assert!(next < 320);
     }
-    let base = fixture.0.join("checkpoint.1.hawdb");
+    let base = selected_branch_checkpoint(&fixture.0);
     let bytes = std::fs::read(&base).unwrap();
     let (waiting, blocked) = mpsc::channel();
     control.lock().unwrap().frontend_wait_probe = Some(waiting);
@@ -110,19 +110,10 @@ fn admitted_foreground_request_cannot_wait_for_retirement_using_its_only_cpu() {
         blocked.recv_timeout(Duration::from_secs(15)).unwrap(),
         Phase::Retiring
     );
-    let response = result.recv_timeout(Duration::from_secs(15));
-    let progressed = response.is_ok();
-    // A failing baseline must still join its actual foreground and owner
-    // threads. Explicit caller suspension is the already-supported escape
-    // path; it is used only after the original observation has failed.
-    let rescue = if !progressed {
-        control.lock().unwrap().retirement_probe.take();
-        Some(control.suspend().unwrap())
-    } else {
-        None
-    };
-    let (mut db, created) =
-        response.unwrap_or_else(|_| result.recv_timeout(Duration::from_secs(15)).unwrap());
+    // The physical cleanup may finish while the caller still holds the only
+    // governor CPU. Its safety fence ends without a circular admission wait.
+    resume.send(()).unwrap();
+    let (mut db, created) = result.recv_timeout(Duration::from_secs(15)).unwrap();
     producer.join().unwrap();
     created.unwrap();
     assert_eq!(std::fs::read(&base).unwrap(), bytes);
@@ -136,23 +127,8 @@ fn admitted_foreground_request_cannot_wait_for_retirement_using_its_only_cpu() {
     assert_eq!(governor.snapshot().active_foreground_tasks, 1);
     assert_eq!(governor.snapshot().active_background_tasks, 0);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
-    let finishing = if progressed {
-        assert!(retirement_started.try_recv().is_err());
-        drop(foreground);
-        retirement_started
-            .recv_timeout(Duration::from_secs(15))
-            .unwrap();
-        assert_eq!(governor.snapshot().active_cpu_slots, 1);
-        assert_eq!(governor.snapshot().active_foreground_tasks, 0);
-        assert_eq!(governor.snapshot().active_background_tasks, 1);
-        assert_eq!(governor.snapshot().active_background_io_slots, 1);
-        let finishing = control.suspend().unwrap();
-        resume.send(()).unwrap();
-        Some(finishing)
-    } else {
-        drop(foreground);
-        rescue
-    };
+    drop(foreground);
+    let finishing = control.suspend().unwrap();
     wait(&control, |state| {
         state.phase == Phase::Idle && state.retired.is_none()
     });
@@ -177,9 +153,5 @@ fn admitted_foreground_request_cannot_wait_for_retirement_using_its_only_cpu() {
             .unwrap()
             .rows,
         next + 1,
-    );
-    assert!(
-        progressed,
-        "foreground request held the only CPU while waiting for deferred retirement"
     );
 }

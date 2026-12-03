@@ -750,6 +750,42 @@ pub(crate) fn try_prepare_reclamation(
     })
 }
 
+/// A cooperative automatic job yields instead of blocking a background worker
+/// behind root publication. No partially verified ownership snapshot escapes.
+pub(crate) fn poll_prepare_reclamation(
+    catalog_path: &Path,
+    limits: BranchAbandonmentLimits,
+) -> Result<Option<ReclamationSnapshot>> {
+    let directory = catalog_path
+        .parent()
+        .ok_or_else(|| invalid("branch catalog has no project directory"))?;
+    let acquire = || -> Result<Option<CatalogMetadataLease>> {
+        match CatalogMetadataLease::acquire(directory) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let catalog = {
+        let Some(_metadata) = acquire()? else {
+            return Ok(None);
+        };
+        branch_catalog::read_catalog(catalog_path)?
+    };
+    let proofs = automatic_reclamation_evidence(directory, &catalog, limits);
+    let Some(metadata) = acquire()? else {
+        return Ok(None);
+    };
+    if branch_catalog::read_catalog(catalog_path)? != catalog {
+        return Ok(None);
+    }
+    Ok(Some(ReclamationSnapshot {
+        catalog,
+        proofs: proofs?,
+        metadata,
+    }))
+}
+
 fn prepare_reclamation_with_verifier(
     catalog_path: &Path,
     blocking: bool,
@@ -775,9 +811,9 @@ fn prepare_reclamation_with_verifier(
     let proofs = verify(directory, &catalog);
     let metadata = acquire(directory)?;
     if branch_catalog::read_catalog(catalog_path)? != catalog {
-        return Err(HawDBError::BranchBusy {
-            resource: "catalog changed during quarantine verification; retry reclamation",
-        });
+        return Err(HawDBError::branch_busy(
+            "catalog changed during quarantine verification; retry reclamation",
+        ));
     }
     Ok(ReclamationSnapshot {
         catalog,

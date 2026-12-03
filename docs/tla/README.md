@@ -535,6 +535,23 @@ Reader actions map to `Database::begin_read_transaction` and `ReaderPin::drop`.
 Publication and reclamation map to `DurableStore::publish_checkpoint_manifest`
 and `DurableStore::reclaim_old_generations`.
 
+## Block Checkpoint Reclamation
+
+`HawDBBlockReclamation.tla` models block-level COW checkpoint generations. A
+manifest may become durable only after every block it references is published,
+and selecting that manifest is the generation commit point. The selected
+manifest and every retained or reader-pinned manifest are block roots:
+reclamation may remove only blocks that no retained manifest references, so
+blocks shared by generations survive and a live block is never swept. A crash
+keeps the selected generation, retained manifests and published blocks while
+dropping transient writer and reader state, so it cannot select an incomplete
+generation. Reclamation is disabled while a reader exists. The active
+retention policy is chosen nondeterministically in `Init`: `current-and-previous`
+keeps the selected generation and its immediate predecessor, while
+`current-only` may drop the predecessor and its exclusive blocks. The
+[action mapping, inductive safety argument, mutation controls and proof
+limits](BLOCK_RECLAMATION_PROOF.md) are recorded separately.
+
 ## External Search Projection Changefeed
 
 `HawDBProjectionChangefeed.tla` models the unified graph and relational
@@ -1337,6 +1354,19 @@ Foreground priority and a request no larger than sensed available memory.
 from an idle governor; the capacity properties above are unchanged. Dropping
 the idle condition from `FloorAdmits` reports `BudgetOvercommitOnlyFromIdle`.
 
+The incremental floor ([#2070](https://github.com/nowledge-co/hawdb/issues/2070))
+extends the floor to allocation charges of an admitted owner (`Grow`): a
+charge within the uncommitted budget is admitted, and above it only when the
+owner is the only admitted one and the total stays within capacity. The
+implementation further requires a running Foreground owner with a memory
+controller (explicit checkpoint, backup and compaction) and a total no larger
+than sensed available memory. `BudgetOvercommitOnlyFromIdle` now allows an
+over-budget step only from at most one admitted owner, and
+`SharedGovernorNeverGrowsAboveBudget` checks that a step growing the
+admitted bytes of a governor with two or more admitted owners never ends
+above the budget. Dropping
+`SoleOwner` from `GrowFloorAdmits` reports `BudgetOvercommitOnlyFromIdle`.
+
 Mutation testing sizes the instance (`MaxCapacity = 3`, two waiters): skipping
 the static capacity check reports `SubmissionNeverWaitsAboveCapacity`, letting
 a refresh raise budget above capacity reports `TypeOK` alongside
@@ -1483,7 +1513,7 @@ They are implementation evidence, not a machine-checked refinement proof.
 | A whole-Thread delete discovers the exact owned and message-referenced document closure, treats missing and repeated deletes as epoch-preserving preflight no-ops, removes graph Thread/identity/Message and relational anchor/message/document ownership in one durable epoch, preserves unrelated payloads, and survives checkpoint/reopen | frozen `thread_owned_document_ids`, `thread_message_document_ids`, `thread_message_count`, `delete_anchors_by_document`, `delete_messages_by_thread`, and `delete_content_document_by_id` statements, `GraphMutationTransaction`, `DatabaseTransactionState`, `qualify_thread_delete` | `initial_content_store_tables_are_qualified_through_canonical_row_pages`, `thread_delete_is_bound_to_mixed_transaction_evidence`, `HawDBContentThreadDelete.tla` |
 | A column-group catalog publishes artifacts and changed table directories before one generation-CAS manifest; reopen ignores orphan candidates and fails closed on referenced corruption | `ColumnGroupTableDirectory::write_immutable`, `ColumnGroupManifest::{publish,open}`, `PublishedColumnGroupCatalog::scrub_artifacts` | `publishes_reopens_and_reuses_untouched_table_directory`, `stale_publishers_are_serialized_and_one_fails_closed`, `orphan_candidate_is_ignored_and_corrupt_published_metadata_fails_closed`, `deep_scrub_detects_payload_corruption_not_read_by_reopen` |
 | The columnar shadow never influences canonical recovery or checkpoint success; recovery discards a corrupt shadow and rebuilds all-dirty after an epoch gap; a shadow failure preserves dirty state and later converges. Codec body-size symmetry and pre-allocation metadata accounting are finite byte contracts outside the publication model and are checked directly at the Rust refinement boundary. | `GraphStore::{mount_columnar_shadow_for_recovery, record_columnar_shadow_checkpoint}`, `column_group::encoding::{finish_chunk,decompress_body}`, `ShadowMetadataBudget` | `restart_validates_the_shadow_and_replayed_mutations_mark_dirty_tables`, `shadow_publish_failure_never_fails_the_canonical_checkpoint_and_retries`, `shadow_reconstruction_matches_canonical_scan_and_reuses_untouched_tables`, `writer_and_reader_enforce_the_same_chunk_body_limit`, `metadata_budget_rejects_new_schema_before_allocating_or_publishing`, `metadata_budget_is_charged_before_dictionary_serialization` |
-| System schema objects and migration identities publish atomically; invalid, future, read-only, failed-DDL, and crash-recovered states never return a usable partially upgraded handle | `Database::{apply_system_schema_registry,apply_system_schema_registries}`, `execute_database_transaction_sql`, `GraphStore::commit_mutation_transaction_and_relational` | `application_system_schema_upgrades_and_reopens_idempotently`, `application_system_schema_upgrade_crash_recovers_a_consistent_registry_and_schema`, `application_system_schema_rejects_changed_applied_migration`, `application_system_schema_rejects_a_database_from_a_newer_binary`, `failed_application_system_schema_upgrade_does_not_publish_version`, `read_only_database_rejects_pending_application_system_schema_upgrade`, `batched_system_schema_registries_publish_one_commit_and_no_checkpoint`, `deferred_system_schema_survives_a_process_crash_and_replay`, `failed_batched_system_schema_registry_publishes_no_owner`, `batched_system_schema_crash_recovers_every_owner_or_none`, `batched_system_schema_registries_are_whole_or_absent_across_power_loss` |
+| System schema objects and migration identities publish atomically; invalid, future, read-only, failed-DDL, and crash-recovered states never return a usable partially upgraded handle | `Database::{apply_schema_migration_registry,apply_schema_migration_registries}`, `execute_database_transaction_sql`, `GraphStore::commit_mutation_transaction_and_relational` | `application_system_schema_upgrades_and_reopens_idempotently`, `application_system_schema_upgrade_crash_recovers_a_consistent_registry_and_schema`, `application_system_schema_rejects_changed_applied_migration`, `application_system_schema_rejects_a_database_from_a_newer_binary`, `failed_application_system_schema_upgrade_does_not_publish_version`, `read_only_database_rejects_pending_application_system_schema_upgrade`, `batched_system_schema_registries_publish_one_commit_and_no_checkpoint`, `deferred_system_schema_survives_a_process_crash_and_replay`, `failed_batched_system_schema_registry_publishes_no_owner`, `batched_system_schema_crash_recovers_every_owner_or_none`, `batched_system_schema_registries_are_whole_or_absent_across_power_loss` |
 | HawDB Lightning derives a registry-complete export without advancing an in-memory source epoch and imports only a valid stream into an empty or verified engine-only target | `Database::hawdb_lightning_relational_state`, `Database::hawdb_lightning_initial_import_apply_internal`, `GraphStore::import_hawdb_snapshot_rows_with_source_fingerprint` | `hawdb_lightning_initial_import_apply_imports_database_state_into_empty_target`, `hawdb_lightning_initial_import_rejects_stream_without_engine_registry` |
 
 ## In-memory Snapshot Publication

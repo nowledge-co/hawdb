@@ -46,6 +46,7 @@ fn assert_deferred(db: &mut Database, error: &HawDBError) {
                 available: 0,
                 retryable: true,
                 waited: None,
+                ..
             })
         ),
         "{error}"
@@ -86,9 +87,7 @@ fn admitted<T>(
 }
 
 fn empty_output(_: &DerivedArtifactJob) -> Result<QueryOutput> {
-    Ok(QueryOutput {
-        rows: Vec::new().into(),
-    })
+    Ok(QueryOutput::from_query_rows(Vec::new().into()))
 }
 
 #[test]

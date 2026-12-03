@@ -121,6 +121,10 @@ pub struct DatabaseConfig {
     /// `CurrentOnly` reclaims every unpinned generation below the selected one
     /// at the next checkpoint; reader pins still protect live snapshots.
     pub checkpoint_generation_retention: hawdb_storage::config::CheckpointGenerationRetention,
+    /// Canonical checkpoint representation for new generations. The block
+    /// layout publishes stable immutable canonical segment blocks and is
+    /// opt-in while spill-artifact closure binding remains incomplete.
+    pub checkpoint_block_mode: hawdb_storage::config::CheckpointBlockMode,
     /// Size threshold for graph materialization under `Auto`. Defaults to
     /// 64 MiB. Explicit residency modes do not consult this threshold.
     pub auto_materialize_checkpoint_bytes: u64,
@@ -257,6 +261,7 @@ impl DatabaseConfig {
             graph_columnar_shadow_checkpoint: self.graph_columnar_shadow_checkpoint,
             relational_index_mode: self.relational_index_mode,
             checkpoint_generation_retention: self.checkpoint_generation_retention,
+            checkpoint_block_mode: self.checkpoint_block_mode,
         }
     }
 }
@@ -309,6 +314,7 @@ impl Default for DatabaseConfig {
             storage_residency_mode: hawdb_storage::config::StorageResidencyMode::Auto,
             checkpoint_generation_retention:
                 hawdb_storage::config::CheckpointGenerationRetention::default(),
+            checkpoint_block_mode: hawdb_storage::config::CheckpointBlockMode::default(),
             auto_materialize_checkpoint_bytes:
                 hawdb_storage::config::DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES,
             max_out_of_core_delta_bytes: Some(

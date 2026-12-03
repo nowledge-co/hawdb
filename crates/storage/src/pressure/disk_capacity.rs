@@ -109,7 +109,7 @@ impl DiskCapacityMonitor {
         let current = loop {
             let next = match sample {
                 None => previous,
-                Some((available, _)) if available < thresholds.stop_bytes => 3,
+                Some((available, _)) if available == 0 || available < thresholds.stop_bytes => 3,
                 Some((available, _)) if previous == 3 && available < thresholds.recovery_bytes => 3,
                 Some((available, _)) if available < thresholds.warning_bytes => 2,
                 Some((available, _)) if previous == 2 && available < thresholds.recovery_bytes => 2,
@@ -187,6 +187,19 @@ mod tests {
                 .recovery_bytes,
             u64::MAX
         );
+    }
+
+    #[test]
+    fn zero_space_stops_even_when_percentages_round_to_zero() {
+        for (total, cap) in [(1, None), (10_000, Some(1))] {
+            let policy = DiskCapacityPolicy::new(1, 2, 3, cap).unwrap();
+            let monitor = DiskCapacityMonitor::default();
+            let full = monitor.observe(policy, Some((0, total)));
+            assert_eq!(full.thresholds.stop_bytes, 0);
+            assert_eq!(full.state, DiskCapacityState::Stopped);
+            assert!(!full.admits_mutation());
+            assert!(monitor.observe(policy, Some((1, total))).admits_mutation());
+        }
     }
 
     #[test]

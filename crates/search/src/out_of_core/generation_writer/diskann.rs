@@ -185,7 +185,7 @@ impl DiskAnnArtifactBuilder {
     }
 }
 
-fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBError {
+pub(super) fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBError {
     match error {
         hawdb_vector_projection::ProjectionError::ResourceBudgetExceeded {
             required,
@@ -200,6 +200,7 @@ fn error(error: hawdb_vector_projection::ProjectionError) -> HawDBError {
             budget: available as u64,
             budget_option: "SearchOutOfCoreGenerationBuildOptions.rabitq_build_memory_bytes",
             message: "DiskANN construction exceeds its admitted vector working memory".into(),
+            retryable: false,
         }
         .into(),
         error => crate::rabitq_projection::map_projection_error(error, "search DiskANN graph"),

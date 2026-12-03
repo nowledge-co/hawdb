@@ -17,6 +17,11 @@ EXTENDS Integers, Naturals, FiniteSets
 (* such request here over-approximates it for the safety properties. The   *)
 (* model has no retained memory: the implementation's "no active permit"   *)
 (* is "nothing admitted" here, and retained bytes count toward capacity.    *)
+(* Incremental floor (#2070): an admitted owner charges further bytes one   *)
+(* allocation at a time (Grow). A charge within the uncommitted budget is   *)
+(* admitted; above it, only when this owner is the only admitted one and    *)
+(* the total stays within capacity. The implementation further limits this  *)
+(* to a running Foreground owner and to sensed availability.                *)
 (***************************************************************************)
 
 CONSTANT MaxCapacity, Waiters
@@ -49,6 +54,16 @@ FloorAdmits(size) == AdmittedBytes = 0 /\ size <= capacity
 
 Admissible(size) == size <= UncommittedBudget \/ FloorAdmits(size)
 
+AdmittedWaiters == {waiter \in Waiters: status[waiter] = "admitted"}
+
+SoleOwner(waiter) == AdmittedWaiters = {waiter}
+
+GrowFloorAdmits(waiter, size) ==
+    SoleOwner(waiter) /\ AdmittedBytes + size <= capacity
+
+GrowAdmissible(waiter, size) ==
+    size <= UncommittedBudget \/ GrowFloorAdmits(waiter, size)
+
 Init ==
     /\ capacity \in 0..MaxCapacity
     /\ budget \in 0..capacity
@@ -78,6 +93,18 @@ Retry(waiter) ==
           ELSE /\ Admissible(requested[waiter])
                /\ status' = [status EXCEPT ![waiter] = "admitted"]
     /\ UNCHANGED <<capacity, budget, requested>>
+
+(***************************************************************************)
+(* An admitted owner charges one more allocation. A refused charge leaves  *)
+(* the owner and its earlier charges unchanged (no step), so it is not      *)
+(* modelled. Release refunds the owner and all of its charges.              *)
+(***************************************************************************)
+Grow(waiter, size) ==
+    /\ status[waiter] = "admitted"
+    /\ requested[waiter] + size <= MaxCapacity + 1
+    /\ GrowAdmissible(waiter, size)
+    /\ requested' = [requested EXCEPT ![waiter] = @ + size]
+    /\ UNCHANGED <<capacity, budget, status>>
 
 (***************************************************************************)
 (* A resource refresh may move both capacity and budget, including to zero. *)
@@ -114,6 +141,7 @@ Reset(waiter) ==
 Next ==
     \/ \E waiter \in Waiters: \E size \in Sizes: Submit(waiter, size)
     \/ \E waiter \in Waiters: Retry(waiter)
+    \/ \E waiter \in Waiters: \E size \in Sizes: Grow(waiter, size)
     \/ Refresh
     \/ \E waiter \in Waiters: Release(waiter)
     \/ \E waiter \in Waiters: Cancel(waiter)
@@ -164,10 +192,23 @@ CapacityOvercommitNeverGrows ==
 (***************************************************************************)
 (* Only the progress floor admits above the budget, and only when nothing  *)
 (* else is admitted, so it never stacks a second over-budget reservation.  *)
+(* The incremental floor grows only a sole admitted owner: an over-budget  *)
+(* step starts from at most one admitted owner, and an admission that adds *)
+(* a second owner never ends above the budget.                             *)
 (***************************************************************************)
 BudgetOvercommitOnlyFromIdle ==
     [][AdmittedBytes' > AdmittedBytes /\ AdmittedBytes' > budget'
-        => AdmittedBytes = 0]_vars
+        => Cardinality(AdmittedWaiters) <= 1
+           /\ Cardinality(AdmittedWaiters') <= 1]_vars
+
+(***************************************************************************)
+(* With two or more admitted owners, admitted bytes above the budget can   *)
+(* only be left over from a refresh or an earlier sole-owner floor; no     *)
+(* step increases them.                                                    *)
+(***************************************************************************)
+SharedGovernorNeverGrowsAboveBudget ==
+    [][Cardinality(AdmittedWaiters) >= 2 /\ AdmittedBytes' > AdmittedBytes
+        => AdmittedBytes' <= budget']_vars
 
 Spec == Init /\ [][Next]_vars
 

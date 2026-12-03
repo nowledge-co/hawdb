@@ -407,7 +407,7 @@ pub struct PublishedReadView {
 
 /// Checkpoint, canonical graph and adjacency bases retained by live readers.
 /// Separate families avoid retaining unrelated files at an adjacency origin.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhysicalGenerationPins {
     checkpoints: std::collections::BTreeSet<u64>,
     graphs: std::collections::BTreeSet<u64>,

@@ -21,6 +21,20 @@ pub use disk_capacity::{
 pub const STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION: u32 = 700_000;
 pub const STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION: u32 = 900_000;
 
+/// The storage-pressure deferral threshold of `limit` in bytes (#2093): the
+/// smallest WAL or out-of-core delta size that mutation admission defers
+/// (90% of `limit`, rounded up) or, at `limit` itself, refuses. A size is
+/// admitted, as far as that limit goes, exactly when it is below this
+/// value. Hosts target proactive checkpoints at it, not at the limit.
+pub const fn storage_pressure_defer_bytes(limit: u64) -> u64 {
+    if limit == 0 {
+        // Pressure treats any byte over a zero limit as unbounded.
+        return 1;
+    }
+    let scaled = limit as u128 * STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION as u128;
+    scaled.div_ceil(1_000_000) as u64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoragePressureState {
     Healthy,
@@ -146,7 +160,10 @@ pub struct StoragePressureSignals {
     pub integrity_poisoned: bool,
 }
 
+/// Storage debt and its admission state. `#[non_exhaustive]`: later
+/// releases may add fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StoragePressureSnapshot {
     pub state: StoragePressureState,
     pub current_commit_epoch: u64,
@@ -154,9 +171,21 @@ pub struct StoragePressureSnapshot {
     pub wal_bytes: u64,
     pub wal_age_millis: u64,
     pub max_wal_bytes: Option<u64>,
+    /// WAL size at which mutation admission starts deferring writes (90% of
+    /// `max_wal_bytes`, rounded up; see [`storage_pressure_defer_bytes`]): a
+    /// write whose WAL would reach it is refused with
+    /// `HawDBError::WalLimitExceeded`. Target proactive checkpoints here.
+    /// `None` without a WAL limit (#2093).
+    pub wal_defer_bytes: Option<u64>,
     pub wal_pressure_ratio_per_million: Option<u32>,
     pub delta_bytes: u64,
     pub max_delta_bytes: Option<u64>,
+    /// Out-of-core delta size at which live mutation admission starts
+    /// deferring writes (90% of `max_delta_bytes`, rounded up): a mutation
+    /// whose projected delta would reach it is refused with
+    /// `HawDBError::OutOfCoreDeltaLimitExceeded`. Target proactive
+    /// checkpoints here. `None` without a delta limit (#2093).
+    pub delta_defer_bytes: Option<u64>,
     pub delta_pressure_ratio_per_million: Option<u32>,
     pub adjacency_debt_entries: usize,
     pub projection_debt_operations: usize,
@@ -351,9 +380,11 @@ impl StorageDebtController {
             wal_bytes: signals.wal_bytes,
             wal_age_millis: signals.wal_age_millis,
             max_wal_bytes: signals.max_wal_bytes,
+            wal_defer_bytes: signals.max_wal_bytes.map(storage_pressure_defer_bytes),
             wal_pressure_ratio_per_million: wal_ratio,
             delta_bytes: signals.delta_bytes,
             max_delta_bytes: signals.max_delta_bytes,
+            delta_defer_bytes: signals.max_delta_bytes.map(storage_pressure_defer_bytes),
             delta_pressure_ratio_per_million: delta_ratio,
             adjacency_debt_entries: signals.adjacency_debt_entries,
             projection_debt_operations: signals.projection_debt_operations,
@@ -426,6 +457,47 @@ fn classify_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The byte threshold is exactly where evaluation stops admitting (#2093).
+    #[test]
+    fn defer_bytes_is_the_first_size_that_is_not_admitted() {
+        for limit in (0..2_000).chain([u64::MAX / 3, u64::MAX - 1, u64::MAX]) {
+            let threshold = storage_pressure_defer_bytes(limit);
+            let probes = [
+                threshold.saturating_sub(2),
+                threshold.saturating_sub(1),
+                threshold,
+                threshold.saturating_add(1),
+                limit,
+            ];
+            for bytes in probes {
+                for (wal, delta) in [(bytes, 0), (0, bytes)] {
+                    let snapshot = StorageDebtController.evaluate(StoragePressureSignals {
+                        wal_bytes: wal,
+                        max_wal_bytes: Some(limit),
+                        delta_bytes: delta,
+                        max_delta_bytes: Some(limit),
+                        ..Default::default()
+                    });
+                    assert_eq!(
+                        snapshot.admits_mutation(),
+                        bytes < threshold,
+                        "limit={limit} bytes={bytes} wal={wal}"
+                    );
+                    assert_eq!(snapshot.wal_defer_bytes, Some(threshold));
+                    assert_eq!(snapshot.delta_defer_bytes, Some(threshold));
+                }
+            }
+        }
+        assert_eq!(storage_pressure_defer_bytes(111), 100);
+        assert_eq!(storage_pressure_defer_bytes(112), 101);
+        assert_eq!(storage_pressure_defer_bytes(8 * 1024), 7_373);
+        let unlimited = StorageDebtController.evaluate(StoragePressureSignals::default());
+        assert_eq!(
+            (unlimited.wal_defer_bytes, unlimited.delta_defer_bytes),
+            (None, None)
+        );
+    }
 
     #[test]
     fn pressure_escalates_from_soft_debt_to_mutation_stop() {

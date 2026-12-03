@@ -235,9 +235,21 @@ pub(in crate::graph) fn satisfies_ordering(
     let provided = selected_ordering(plan, catalog);
     let required: Vec<_> = required
         .iter()
-        .map(|item| SortItem {
-            key: canonical_key(&item.key),
-            direction: item.direction,
+        .map(|item| {
+            let mut key = canonical_key(&item.key);
+            if let PhysicalPlan::NodeProjectionScanExec { items, .. } = plan
+                && !items.is_empty()
+                && unique_projection_names(items)
+                && let SortKey::Property { variable, property } = &key
+                && let Some(projection) = items.iter().find(|item| {
+                    matches!(&item.expression, ProjectionExpression::Property { variable: source, property: name } if source == variable && name == property)
+                })
+            {
+                // The fused producer replaces the node binding with scalar
+                // columns. Translate only an exact, unambiguous projection.
+                key = SortKey::Column(projection.name.clone());
+            }
+            SortItem { key, direction: item.direction }
         })
         .collect();
     // Report strings are not identifiers: e.g. dotted/backtick names can

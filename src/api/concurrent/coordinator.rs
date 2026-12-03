@@ -104,6 +104,13 @@ impl CommitSequencer {
         }
     }
 
+    /// The checkpoint control of the sequenced database: a commit that
+    /// yielded for a live-overlay drain waits on it after releasing the
+    /// sequencer (#1933).
+    pub(super) fn checkpoint_control(&self) -> &Arc<super::super::automatic_checkpoint::Control> {
+        &self.checkpoint_control
+    }
+
     pub(super) fn lock(&self) -> Result<CommitGuard<'_>> {
         let waiting = self.metrics.sequencer_wait.start();
         let database = self.database.lock()?;
@@ -1436,11 +1443,7 @@ mod group_commit_tests {
     }
 
     fn successful_task() -> CommitTask {
-        Box::new(|_| {
-            Ok(QueryOutput {
-                rows: Vec::new().into(),
-            })
-        })
+        Box::new(|_| Ok(QueryOutput::from_query_rows(Vec::new().into())))
     }
 
     #[test]
@@ -1477,9 +1480,7 @@ mod group_commit_tests {
         // is no longer owned at that point, but the next loop iteration can
         // still consume its result and must not report an inconsistency.
         request
-            .complete(Ok(QueryOutput {
-                rows: Vec::new().into(),
-            }))
+            .complete(Ok(QueryOutput::from_query_rows(Vec::new().into())))
             .unwrap();
         assert!(state.assert_commit_is_accounted_for(&request).is_ok());
         assert!(request

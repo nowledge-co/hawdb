@@ -15,6 +15,29 @@ thread_local! {
     pub(super) static NEXT_LINK_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SEALED_INODE_SHARING_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes sealed checkpoint publication on this thread take the copying
+/// fallback (as when a native link is unavailable), so producers keep an
+/// independent inode. Power-loss tests use it to exercise the copied layout
+/// that pre-#1928 databases and link-less filesystems still mount by alias.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_sealed_inode_sharing_disabled(disabled: bool) {
+    SEALED_INODE_SHARING_DISABLED.with(|slot| slot.set(disabled));
+}
+
+fn sealed_inode_sharing_disabled() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if SEALED_INODE_SHARING_DISABLED.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
 fn link_source(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(test)]
     if let Some(kind) = NEXT_LINK_ERROR.with(|slot| slot.take()) {
@@ -64,8 +87,9 @@ impl ImmutableObjectStore {
             )
         } else if map_io("inspect sealed checkpoint binding", handles.binding(source))?.is_some() {
             (self.publish_file_with_work(reference, source, work)?, true)
-        } else if let Some(result) =
-            self.publish_fresh_sealed_file(reference, source, &destination, work)?
+        } else if !sealed_inode_sharing_disabled()
+            && let Some(result) =
+                self.publish_fresh_sealed_file(reference, source, &destination, work)?
         {
             (result, true)
         } else {

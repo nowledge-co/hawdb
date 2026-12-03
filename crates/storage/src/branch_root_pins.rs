@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 const DIRECTORY: &str = "root-pins";
 const RECORD: &str = "roots.hawdb";
 const PENDING: &str = "roots.pending";
+const UNPUBLISHED: &str = "unpublished";
 const MAGIC: &[u8; 8] = b"HAWPIN01";
 const HEADER_BYTES: usize = 48;
 const ENTRY_BYTES: usize = 50;
@@ -38,6 +39,8 @@ const MAX_RECORD_BYTES: usize = HEADER_BYTES + ENTRY_BYTES * MAX_ROOTS + CHECKSU
 struct RootSet {
     next_id: u64,
     roots: BTreeMap<u64, ObjectReference>,
+    unpublished_count: usize,
+    unpublished_lease: Option<DatabaseDirectoryLease>,
 }
 
 #[derive(Debug)]
@@ -59,12 +62,51 @@ pub struct RootPin {
     root: ObjectReference,
 }
 
+/// A preparation has immutable dependencies that do not yet form a sealed
+/// root. Its native lease makes every process defer GC until a complete root
+/// has been registered or the preparation has been abandoned.
+#[derive(Debug)]
+pub(crate) struct UnpublishedRootGuard {
+    registry: Arc<RootRegistry>,
+}
+
 pub(crate) struct RootPublication<'a> {
     registry: &'a Arc<RootRegistry>,
     _metadata: CatalogMetadataLease,
 }
 
 impl RootRegistry {
+    pub(crate) fn unpublished(self: &Arc<Self>) -> io::Result<UnpublishedRootGuard> {
+        let _metadata = CatalogMetadataLease::acquire(&self.project_directory)?;
+        let mut state = self.roots.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "root registry is busy")
+            }
+            std::sync::TryLockError::Poisoned(_) => invalid("root registry poisoned"),
+        })?;
+        let count = state
+            .unpublished_count
+            .checked_add(1)
+            .ok_or_else(|| invalid("unpublished root count overflow"))?;
+        if state.unpublished_lease.is_none() {
+            let directory = self.directory.join(UNPUBLISHED);
+            match fs::create_dir(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            if !fs::symlink_metadata(&directory)?.is_dir() {
+                return Err(invalid("unpublished root custody must be a directory"));
+            }
+            state.unpublished_lease =
+                Some(DatabaseDirectoryLease::acquire(&directory).map_err(lease_error)?);
+        }
+        state.unpublished_count = count;
+        Ok(UnpublishedRootGuard {
+            registry: Arc::clone(self),
+        })
+    }
+
     pub(crate) fn open(
         project_directory: &Path,
         branch_directory: &Path,
@@ -121,6 +163,13 @@ impl RootRegistry {
         // The UUID and registration leases exclude every earlier owner. The
         // metadata barrier excludes GC until this complete replacement exists.
         registry.pin_locked(root)
+    }
+
+    pub(crate) fn try_publication(self: &Arc<Self>) -> io::Result<RootPublication<'_>> {
+        Ok(RootPublication {
+            registry: self,
+            _metadata: CatalogMetadataLease::acquire(&self.project_directory)?,
+        })
     }
 
     pub(crate) fn publication(self: &Arc<Self>) -> io::Result<RootPublication<'_>> {
@@ -224,6 +273,23 @@ impl Drop for RootPin {
     }
 }
 
+impl Drop for UnpublishedRootGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .registry
+            .roots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.unpublished_count -= 1;
+        if state.unpublished_count == 0 {
+            // Close under the state lock, so a new preparation cannot race
+            // the native unlock. No pathname cleanup or descriptor admission
+            // is needed to settle an abandoned preparation.
+            drop(state.unpublished_lease.take());
+        }
+    }
+}
+
 /// The caller owns metadata serialization and has observed an active UUID
 /// lease. None means the owner is not registered, so GC must still defer.
 pub(crate) fn active_roots(
@@ -244,6 +310,17 @@ pub(crate) fn active_roots(
         Ok(_inactive) => return Ok(None),
         Err(DatabaseDirectoryLeaseError::AlreadyOpen) => {}
         Err(error) => return Err(lease_error(error)),
+    }
+    let unpublished = directory.join(UNPUBLISHED);
+    match fs::symlink_metadata(&unpublished) {
+        Ok(metadata) if metadata.is_dir() => match DatabaseDirectoryLease::acquire(&unpublished) {
+            Ok(_inactive) => {}
+            Err(DatabaseDirectoryLeaseError::AlreadyOpen) => return Ok(None),
+            Err(error) => return Err(lease_error(error)),
+        },
+        Ok(_) => return Err(invalid("unpublished root custody must be a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let path = directory.join(RECORD);
     if !fs::symlink_metadata(&path)?.is_file() {

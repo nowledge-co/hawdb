@@ -18,6 +18,7 @@
 use super::*;
 
 mod interrupted;
+mod wait_policy;
 
 /// One py-tpcc district: 3,000 orders of ten lines, about 45% of the default
 /// resident-byte envelope at 997 bytes per line.
@@ -52,12 +53,62 @@ fn order_line_statements(lines: std::ops::Range<i64>) -> impl Iterator<Item = St
         .map(move |start| order_lines_sql(start..(start + LINES_PER_STATEMENT).min(end)))
 }
 
+/// A task for a commit that may wait for a drain. Its long deadline replaces
+/// the 5 s default bound of that wait, so a drain that takes longer on a
+/// loaded host is still waited for (#1933); only a broken run reaches it.
+fn waiting_task() -> RuntimeTaskContext {
+    RuntimeTaskContext::new(
+        hawdb_core::RuntimeCancellationToken::new(),
+        Some(Instant::now() + Duration::from_secs(600)),
+    )
+}
+
 fn insert_line_range(db: &mut Database, lines: std::ops::Range<i64>) -> Result<()> {
+    insert_line_range_in(db, lines, Some(waiting_task()))
+}
+
+/// Commits `lines` under `task`; `None` keeps the default 5 s drain wait.
+fn insert_line_range_in(
+    db: &mut Database,
+    lines: std::ops::Range<i64>,
+    task: Option<RuntimeTaskContext>,
+) -> Result<()> {
     let mut transaction = db.begin_transaction()?;
     for sql in order_line_statements(lines) {
         transaction.query_sql(&sql)?;
     }
+    transaction.task_context = task;
     transaction.commit().map(|_| ())
+}
+
+/// A host governor with ample memory that admits a district transaction; the
+/// checkpoint owner keeps its own resources.
+fn transaction_governor() -> hawdb_qos::RuntimeGovernor {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(1024 * 1024 * 1024),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(std::num::NonZeroUsize::new(4).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 31), Some(1 << 31), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    )
+}
+
+fn district_permit(governor: &hawdb_qos::RuntimeGovernor) -> hawdb_qos::RuntimePermit {
+    use hawdb_qos::{RuntimeWorkPriority, RuntimeWorkRequest};
+    governor
+        .try_admit(
+            RuntimeWorkRequest::mutation(RuntimeWorkPriority::Foreground, 256 * 1024 * 1024)
+                .with_result_bytes(1024 * 1024),
+        )
+        .unwrap()
 }
 
 fn completed(db: &Database) -> u64 {
@@ -186,10 +237,12 @@ fn a_district_commit_retries_while_its_drain_fails_and_succeeds_once_the_fault_c
     let mut busy_retries = 0;
     let mut cleared = false;
     loop {
-        match insert_line_range(&mut db, lines..lines + LARGE_DISTRICT_LINES) {
+        // The default bound: each attempt returns `BranchBusy` within 5 s.
+        match insert_line_range_in(&mut db, lines..lines + LARGE_DISTRICT_LINES, None) {
             Ok(()) => break,
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 100 => busy_retries += 1,
             Err(error) => panic!(
                 "district failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
@@ -230,28 +283,51 @@ fn assert_within_envelope(db: &Database) {
     }
 }
 
-/// The owner can drain but its attempt is deferred (a background admission
-/// denial, as under memory pressure): the commit that needs that drain gets
-/// the retryable `BranchBusy`, not the live-view admission error, applies
-/// nothing, and commits once the owner can drain again (#1637).
+/// The owner can drain but its attempts are deferred (a background admission
+/// denial, as under memory pressure): once the caller's wait deadline passes,
+/// the commit that needs that drain gets the retryable `BranchBusy` with the
+/// time it waited, not the live-view admission error, applies nothing, and
+/// commits once the owner can drain again (#1637, #1933).
 #[test]
 fn a_deferred_drain_returns_retryable_busy_and_applies_nothing() {
     let fixture = Fixture::new();
     let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
     let lines = fill_below_trigger(&mut db);
     let (epoch, checkpoints) = (db.commit_epoch().unwrap(), completed(&db));
-    db.set_runtime_governor(governor(1));
-    let error = insert_line_range(&mut db, lines..lines + LARGE_DISTRICT_LINES).unwrap_err();
+    // Other work holds the memory the owner's up-front floor needs: its
+    // admission is refused retryably, so the drain is deferred, not
+    // impossible. (A governor below the floor cannot drain at all, and the
+    // writer gets the live-view admission error at once, #2081.)
+    let crowded = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 1024 * 1024);
+    let competing = crowded
+        .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
+        .unwrap();
+    let held = competing.reserve_retained_memory(2 * 1024 * 1024).unwrap();
+    drop(competing);
+    db.set_runtime_governor(crowded);
+    // An explicit wait deadline. It is set before the commit's first
+    // attempt, which takes seconds in an unoptimized build on a loaded host,
+    // and must leave the owner time to attempt (and defer) the drain.
+    let wait = Duration::from_secs(20);
+    let error = {
+        let mut transaction = db.begin_transaction().unwrap();
+        for sql in order_line_statements(lines..lines + LARGE_DISTRICT_LINES) {
+            transaction.query_sql(&sql).unwrap();
+        }
+        transaction.task_context = Some(RuntimeTaskContext::default().with_admission_wait(wait));
+        transaction.commit().unwrap_err()
+    };
     let report = db.automatic_checkpoint_report().unwrap().unwrap();
-    assert!(
-        matches!(
-            error,
-            HawDBError::BranchBusy {
-                resource: "automatic checkpoint capacity"
-            }
-        ),
-        "{error}; {report:?}"
-    );
+    let HawDBError::BranchBusy {
+        resource: "automatic checkpoint capacity",
+        waited: Some(waited),
+        ..
+    } = error
+    else {
+        panic!("{error}; {report:?}");
+    };
+    assert!(waited <= wait + Duration::from_secs(60), "{waited:?}");
+    assert!(error.is_retryable());
     assert!(report.deferred_attempts >= 1, "{report:?}");
     assert!(!report.operation_retry_exhausted, "{report:?}");
     assert!(!db.storage_handle_poisoned().unwrap());
@@ -259,6 +335,7 @@ fn a_deferred_drain_returns_retryable_busy_and_applies_nothing() {
     assert_eq!(completed(&db), checkpoints);
     assert_within_envelope(&db);
     assert_order_lines(&mut db, lines);
+    drop(held);
     db.set_runtime_governor(governor(8 * 1024 * 1024 * 1024));
     let mut busy_retries = 0;
     commit_with_busy_retries(
@@ -303,6 +380,45 @@ fn assert_unable_owner_keeps_the_rejection<G>(disable: impl FnOnce(&Arc<Control>
             && message.contains("before WAL append")
             && message.contains("a checkpoint must drain the overlay first"),
         "{message}; {report:?}"
+    );
+    // Typed for embedders (#2057): the row overlay already holds entries a
+    // checkpoint would drain; the commit alone fits.
+    let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+        panic!("expected LiveOverlayLimitExceeded: {error:?}");
+    };
+    assert_eq!(limit.overlay, crate::LiveOverlayKind::Row);
+    assert!(!limit.single_commit);
+    assert!(!error.is_retryable());
+    assert_eq!(error.code(), "live_overlay_limit_exceeded");
+    let (commit_entries, commit_bytes) =
+        (limit.commit_entries.unwrap(), limit.commit_bytes.unwrap());
+    let (retained_entries, retained_bytes) = (
+        limit.retained_entries.unwrap(),
+        limit.retained_bytes.unwrap(),
+    );
+    assert_eq!(commit_entries, LARGE_DISTRICT_LINES as usize);
+    assert!(retained_entries > 0 && retained_bytes > 0);
+    assert!(commit_entries <= limit.max_entries && commit_bytes <= limit.max_bytes);
+    assert!(
+        retained_entries + commit_entries > limit.max_entries
+            || retained_bytes + commit_bytes > limit.max_bytes
+    );
+    // Rendered byte for byte as the untyped `Storage` refusal it replaces.
+    assert_eq!(
+        message,
+        format!(
+            "storage error: canonical relational row view rejected commit {} before WAL append: \
+             relational row live-view admission failed: live row overlay would retain {} \
+             entries/{} resident bytes, exceeding limits {}/{} (the commit adds {} entries/{} \
+             bytes; a checkpoint must drain the overlay first)",
+            epoch + 1,
+            retained_entries + commit_entries,
+            retained_bytes + commit_bytes,
+            limit.max_entries,
+            limit.max_bytes,
+            commit_entries,
+            commit_bytes,
+        )
     );
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(db.commit_epoch().unwrap(), epoch);
@@ -407,6 +523,7 @@ fn a_commit_waiting_on_an_exhausted_owner_re_arms_it_and_commits() {
         Ok(()) => {}
         Err(HawDBError::BranchBusy {
             resource: "automatic checkpoint capacity",
+            ..
         }) => {
             // Rejected before WAL append: nothing applied, retry is safe.
             assert_eq!(db.commit_epoch().unwrap(), epoch);
@@ -467,6 +584,10 @@ fn a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_
         "CREATE TABLE wide (id BIGINT PRIMARY KEY, {columns})"
     ))
     .unwrap();
+    // The owner may settle the new table's schema checkpoint at any point
+    // below (#2063). A drain it starts there overlaps the wide commits, and
+    // the explicit checkpoint captures that drain's recovery delta with the
+    // live overlay: live admission keeps both within one capture (#2065).
     let lines = fill_order_lines(&mut db);
     let epoch = db.commit_epoch().unwrap();
     let checkpoints = completed(&db);
@@ -478,7 +599,16 @@ fn a_commit_larger_than_the_whole_envelope_is_rejected_with_its_size_and_writes_
             .query_sql(&wide_rows_sql(start..start + WIDE_ROWS_PER_STATEMENT))
             .unwrap();
     }
+    // A long caller deadline does not make a commit that can never fit wait
+    // for a drain: it is refused at once, non-retryably (#1933).
+    transaction.task_context = Some(RuntimeTaskContext::with_timeout(Duration::from_secs(600)));
+    let started = Instant::now();
     let error = transaction.commit().unwrap_err();
+    assert!(
+        started.elapsed() < HEADROOM_DRAIN_WAIT_LIMIT,
+        "{:?}",
+        started.elapsed()
+    );
     assert_never_fits(&db, error, epoch, checkpoints);
     let count = db
         .query_sql("SELECT COUNT(*) AS n FROM wide")
@@ -538,6 +668,40 @@ fn assert_never_fits(db: &Database, error: HawDBError, epoch: u64, checkpoints: 
                 && message.contains("a single commit changes at least")
                 && message.contains("split it into smaller commits"),
             "{message}"
+        );
+        // Typed for embedders (#2057): no drain makes room, so split it.
+        let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+            panic!("expected LiveOverlayLimitExceeded: {error:?}");
+        };
+        assert_eq!(limit.overlay, crate::LiveOverlayKind::Row);
+        assert!(limit.single_commit);
+        assert!(!error.is_retryable());
+        assert_eq!(error.code(), "live_overlay_limit_exceeded");
+        assert_eq!(
+            (limit.max_entries, limit.max_bytes),
+            (
+                DEFAULT_MAX_RELATIONAL_ROW_CHANGES,
+                DEFAULT_MAX_RELATIONAL_ROW_CHANGE_BYTES
+            )
+        );
+        assert_eq!((limit.retained_entries, limit.retained_bytes), (None, None));
+        // Capture stopped at the limit, so the counts are lower bounds.
+        assert!(limit.commit_is_lower_bound);
+        let (entries, bytes) = (limit.commit_entries.unwrap(), limit.commit_bytes.unwrap());
+        assert!(entries >= limit.max_entries || bytes > limit.max_bytes);
+        // Rendered byte for byte as the untyped `Storage` refusal it replaces.
+        assert_eq!(
+            message,
+            format!(
+                "storage error: canonical relational row view rejected commit {} before WAL \
+                 append: relational row live view invalidated: relational row WAL delta cannot \
+                 be encoded within capture limits: max_entries={}, max_bytes={}; a single \
+                 commit changes at least {entries} rows/{bytes} encoded bytes, so split it into \
+                 smaller commits",
+                epoch + 1,
+                limit.max_entries,
+                limit.max_bytes,
+            )
         );
         assert!(!db.storage_handle_poisoned().unwrap());
         assert_eq!(db.commit_epoch().unwrap(), epoch);
@@ -683,8 +847,9 @@ fn stage_district(
 const TICKS: i64 = 20;
 
 /// While a district commit on a concurrent handle waits for the drain it
-/// requested, readers keep their published view and another writer queues
-/// behind the commit sequencer; both finish once the drain publishes. The
+/// requested, readers keep their published view and another writer waits at
+/// the drain's fence (not behind the commit sequencer, which the waiting
+/// commit released, #1933); both finish once the drain publishes. The
 /// owner holds that drain before publication, so the reads provably happen
 /// during the wait, without free-running threads competing with the drain.
 #[test]
@@ -694,6 +859,9 @@ fn concurrent_writer_and_reader_progress_around_a_pre_drained_commit() {
     create_order_line(&mut db);
     db.query_sql("CREATE TABLE ticks (id BIGINT PRIMARY KEY, payload TEXT)")
         .unwrap();
+    // Nothing may be due when the pause is installed: settle the new
+    // table's schema before the owner does it on its own (#2063).
+    db.settle_pending_schema_checkpoints().unwrap();
     let lines = fill_order_lines(&mut db);
     let before = completed(&db);
     let pause = RequestedDrainPause::install(&db);
@@ -703,7 +871,11 @@ fn concurrent_writer_and_reader_progress_around_a_pre_drained_commit() {
     std::thread::scope(|scope| {
         let district = scope.spawn(|| {
             let mut transaction = db
-                .begin_transaction(crate::ConcurrentTransactionOptions::default())
+                .begin_admitted_transaction(
+                    crate::ConcurrentTransactionOptions::default(),
+                    district_permit(&transaction_governor()),
+                    waiting_task(),
+                )
                 .unwrap();
             stage_district(&mut transaction, lines..lines + DISTRICT_LINES);
             transaction.commit().map(|_| ())
@@ -749,4 +921,42 @@ fn concurrent_writer_and_reader_progress_around_a_pre_drained_commit() {
     assert_order_lines(&mut reopened, lines);
     reopened.checkpoint().unwrap();
     assert_order_line_totals(&mut reopened, lines);
+}
+
+/// Other work holds the memory the owner's checkpoint floor needs, so every
+/// drain attempt is deferred retryably (#2091).
+fn crowd_owner_memory(db: &mut Database) -> hawdb_qos::RuntimeRetainedMemory {
+    let crowded = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 1024 * 1024);
+    let competing = crowded
+        .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
+        .unwrap();
+    let held = competing.reserve_retained_memory(2 * 1024 * 1024).unwrap();
+    drop(competing);
+    db.set_runtime_governor(crowded);
+    held
+}
+
+/// Waits until the owner deferred `attempts` more drain attempts than
+/// `deferred`, failing if the commit returned first.
+fn wait_for_deferred_attempts<T: std::fmt::Debug>(
+    control: &Control,
+    deferred: u64,
+    attempts: u64,
+    commit: &std::sync::mpsc::Receiver<T>,
+) {
+    let bound = Instant::now() + Duration::from_secs(600);
+    loop {
+        let report = control.report().unwrap().unwrap();
+        if report.deferred_attempts >= deferred + attempts {
+            return;
+        }
+        if let Ok(result) = commit.try_recv() {
+            panic!("the commit returned while its drains were deferred: {result:?}; {report:?}");
+        }
+        assert!(
+            Instant::now() < bound,
+            "no deferred drain attempt: {report:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

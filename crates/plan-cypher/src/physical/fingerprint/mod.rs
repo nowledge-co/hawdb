@@ -360,6 +360,16 @@ impl PhysicalPlan {
                 }
                 output.push(')');
             }
+            PhysicalPlan::CreateNodes { nodes } => {
+                output.push_str("CreateNodes(");
+                for node in nodes {
+                    write_identifier(output, &node.label);
+                    output.push(',');
+                    write_properties(output, &node.properties);
+                    output.push(';');
+                }
+                output.push(')');
+            }
             PhysicalPlan::CreateNode { label, properties } => {
                 output.push_str("CreateNode(");
                 write_identifier(output, label);

@@ -678,7 +678,7 @@ impl RelationalIndexRecoveryBuilder {
             )));
         }
         let RelationalIndexChangeCapture::Captured { changes, .. } = capture else {
-            let RelationalIndexChangeCapture::Invalidated { reason } = capture else {
+            let RelationalIndexChangeCapture::Invalidated { reason, .. } = capture else {
                 unreachable!()
             };
             return Err(RelationalIndexShadowError::Admission(reason));

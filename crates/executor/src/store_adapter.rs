@@ -807,8 +807,8 @@ impl GraphExecutionWrite for GraphStore {
         ids: &[NodeId],
         assignments: &[NodeSetAssignment],
         limits: MutationLimits,
-    ) -> Result<Vec<NodeId>> {
-        GraphStore::set_node_properties_by_ids_with_limits(self, catalog, ids, assignments, limits)
+    ) -> Result<hawdb_core::QueryCounters> {
+        GraphStore::set_node_properties_by_ids_counted(self, catalog, ids, assignments, limits)
     }
 
     fn delete_node_ids_with_limits(
@@ -817,21 +817,19 @@ impl GraphExecutionWrite for GraphStore {
         ids: &[NodeId],
         detach: bool,
         limits: MutationLimits,
-    ) -> Result<Vec<NodeId>> {
-        GraphStore::delete_node_ids_with_limits(self, catalog, ids, detach, limits)
+    ) -> Result<hawdb_core::QueryCounters> {
+        GraphStore::delete_node_ids_counted(self, catalog, ids, detach, limits)
     }
 
-    fn commit_mutation_with_output(
+    fn commit_mutations_with_output(
         &mut self,
         catalog: &mut Catalog,
-        mutation: GraphMutation,
+        mutations: Vec<GraphMutation>,
         limits: MutationLimits,
         project: &mut crate::store::MutationOutputProjector<'_>,
-    ) -> Result<Vec<crate::Row>> {
-        // The transaction workspace is a private snapshot: projection reads
-        // the mutated state, and nothing is published unless it succeeds.
+    ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
         let mut transaction = self.begin_mutation_transaction(catalog);
-        let summary = transaction.stage_mutation_without_commit_rows(mutation, limits)?;
+        let summary = transaction.stage_mutations_without_commit_rows(mutations, limits)?;
         let rows = project(
             transaction.catalog(),
             crate::store::MutationReturnStores {
@@ -846,6 +844,16 @@ impl GraphExecutionWrite for GraphStore {
             hawdb_storage::relational::RelationalTransaction::default(),
             limits,
         )?;
-        Ok(rows)
+        Ok((rows, summary.counters))
+    }
+
+    fn commit_mutation_with_output(
+        &mut self,
+        catalog: &mut Catalog,
+        mutation: GraphMutation,
+        limits: MutationLimits,
+        project: &mut crate::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
+        self.commit_mutations_with_output(catalog, vec![mutation], limits, project)
     }
 }

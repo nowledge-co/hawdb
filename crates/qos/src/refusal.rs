@@ -104,13 +104,12 @@ impl QosAdmission {
             && within(policy.max_total_background_operations)
             && within(policy.max_background_operations_by_class[class]);
         Some(HawDBError::RuntimeAdmissionRefused(
-            RuntimeAdmissionRefusal {
-                code: runtime_code.as_str(),
-                requested: operations(request.estimated_operations),
-                available: limit.map_or(0, |limit| operations(limit.saturating_sub(running))),
-                retryable: deferred && fits,
-                waited: None,
-            },
+            RuntimeAdmissionRefusal::new(
+                runtime_code.as_str(),
+                operations(request.estimated_operations),
+                limit.map_or(0, |limit| operations(limit.saturating_sub(running))),
+                deferred && fits,
+            ),
         ))
     }
 }
@@ -193,13 +192,7 @@ mod tests {
             let refusal = refusal(admission.refusal_error(&policy, &state, &request).unwrap());
             assert_eq!(
                 refusal,
-                RuntimeAdmissionRefusal {
-                    code: "background_task_saturated",
-                    requested: 4,
-                    available: 2,
-                    retryable,
-                    waited: None,
-                }
+                RuntimeAdmissionRefusal::new("background_task_saturated", 4, 2, retryable)
             );
         }
         assert!(QosAdmission::Admit
@@ -299,13 +292,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             refusal(error),
-            RuntimeAdmissionRefusal {
-                code: "background_task_saturated",
-                requested: 2,
-                available: 1,
-                retryable: true,
-                waited: None,
-            }
+            RuntimeAdmissionRefusal::new("background_task_saturated", 2, 1, true)
         );
         held.finish();
         scheduler

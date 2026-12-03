@@ -440,7 +440,8 @@ impl Database {
                             result_bytes.min(governor.snapshot().limits.result_budget_bytes),
                         )
                         .with_blocking(true)
-                        .with_io_slots(1),
+                        .with_io_slots(1)
+                        .with_label("graph_analytics"),
                 )
             })
             .transpose()

@@ -400,7 +400,7 @@ fn transaction_checkpoint_and_invalidation_fail_without_advancing() {
         Err(RelationalError::Admission(message)) if message.contains("canonical checkpoint for tables nodes")
     ));
     assert!(matches!(
-        rows.stage_advance(RelationalRowChangeCapture::Invalidated { reason: "capture unavailable".into() }),
+        rows.stage_advance(RelationalRowChangeCapture::Invalidated { reason: "capture unavailable".into(), limit: None }),
         Err(RelationalError::Admission(message)) if message.contains("capture unavailable")
     ));
     assert_eq!(rows.read_view().identity(), identity);

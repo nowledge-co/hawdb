@@ -8070,21 +8070,30 @@ fn grouped_evidence_complete_text_preserves_graph_eligibility_and_retained_reads
 mod catch_up_admission_tests;
 mod externally_owned_search_kinds_tests;
 mod initial_import_checkpoint_tests;
+mod live_overlay_report_tests;
 mod missing_search_projection_tests;
 mod object_reclamation_tests;
 mod qualified_search_epoch_tests;
 mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;
+mod schema_checkpoint_settle_tests;
 mod schema_maintenance_tests;
 mod search_catch_up_probe_tests;
 mod search_cleanup_ceiling_tests;
+mod search_compaction_2098_tests;
+mod search_delta_bytes_tests;
 mod search_epoch_advance_tests;
+mod search_maintenance_admission_tests;
+mod search_manifest_limit_tests;
 mod search_marker_tests;
 mod search_projection_document_lookup_tests;
 mod search_projection_rebuild_tests;
+mod search_publication_busy_tests;
 mod stale_memory_pressure_tests;
 mod storage_pressure_tests;
+mod system_schema_tests;
 mod wal_generation_reclamation_tests;
+mod writable_open_permission_tests;
 mod write_task_context_tests;
 
 #[cfg(feature = "vector-search")]

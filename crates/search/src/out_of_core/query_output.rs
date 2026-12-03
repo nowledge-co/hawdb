@@ -190,6 +190,7 @@ impl<'a> Frame<'a> {
                 budget: self.limit as u64,
                 budget_option: "RuntimePermit.request.result_bytes",
                 message: "search output exceeds admitted retained capacity".into(),
+                retryable: false,
             }
             .into());
         }

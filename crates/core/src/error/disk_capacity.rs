@@ -29,6 +29,17 @@ pub struct DiskCapacityError {
     pub message: String,
 }
 
+impl DiskCapacityError {
+    /// Resource cause, independent of whether effects require reopening.
+    pub const fn sqlstate(&self) -> &'static str {
+        match self.kind {
+            DiskCapacityErrorKind::Admission => "53000",
+            DiskCapacityErrorKind::StorageFull | DiskCapacityErrorKind::QuotaExceeded => "53100",
+            DiskCapacityErrorKind::ProbeUnavailable => "58030",
+        }
+    }
+}
+
 impl fmt::Display for DiskCapacityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -79,6 +90,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sqlstate_preserves_cause_independently_of_recovery() {
+        for (kind, sqlstate) in [
+            (DiskCapacityErrorKind::Admission, "53000"),
+            (DiskCapacityErrorKind::StorageFull, "53100"),
+            (DiskCapacityErrorKind::QuotaExceeded, "53100"),
+            (DiskCapacityErrorKind::ProbeUnavailable, "58030"),
+        ] {
+            for recovery in [
+                DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                DiskCapacityRecovery::ReopenRequired,
+            ] {
+                let error = HawDBError::DiskCapacity(DiskCapacityError {
+                    kind,
+                    recovery,
+                    operation: "sample".into(),
+                    os_code: None,
+                    message: "diagnostic wording does not select the code".into(),
+                });
+                assert_eq!(error.sqlstate(), Some(sqlstate));
+                assert!(!error.is_retryable());
+                assert_eq!(
+                    error.requires_storage_reopen(),
+                    recovery == DiskCapacityRecovery::ReopenRequired
+                );
+            }
+        }
+        let mut configured_limits = 0;
+        for error in super::super::every_variant_sample() {
+            if matches!(
+                error,
+                HawDBError::LiveOverlayLimitExceeded { .. }
+                    | HawDBError::CheckpointCaptureLimitExceeded { .. }
+                    | HawDBError::OutOfCoreDeltaLimitExceeded { .. }
+                    | HawDBError::WalLimitExceeded { .. }
+                    | HawDBError::WalRecordLimitExceeded(_)
+            ) {
+                assert_eq!(error.sqlstate(), Some("53400"));
+                configured_limits += 1;
+            } else if !matches!(error, HawDBError::DiskCapacity(_)) {
+                assert_eq!(error.sqlstate(), None);
+            }
+        }
+        assert_eq!(configured_limits, 5);
+        assert_eq!(
+            HawDBError::Storage("disk full ENOSPC".into()).sqlstate(),
+            None
+        );
+    }
+
+    #[test]
     fn preserves_capacity_kind_and_never_matches_prose() {
         for (io_kind, kind) in [
             (
@@ -93,6 +154,8 @@ mod tests {
             let error = HawDBError::from(io::Error::other(io::Error::from(io_kind)));
             assert!(matches!(&error, HawDBError::DiskCapacity(error) if error.kind == kind));
             assert!(error.requires_storage_reopen());
+            assert_eq!(error.code(), "disk_capacity");
+            assert!(!error.is_retryable());
             assert_eq!(HawDBError::from_storage_error(error.clone()), error);
         }
         assert!(matches!(
@@ -101,7 +164,7 @@ mod tests {
         ));
         assert!(matches!(
             HawDBError::from(io::Error::from(io::ErrorKind::PermissionDenied)),
-            HawDBError::Storage(_)
+            HawDBError::StoragePermissionDenied { .. }
         ));
     }
 }

@@ -99,19 +99,27 @@ impl GraphStore {
         );
         if let Some(node) = self.nodes.get(&id).cloned() {
             self.add_node_to_basic_statistics(&node);
-            for label_id in &node.labels {
-                for (property, value) in &node.properties {
-                    if !catalog.has_scalar_property_index(*label_id, property) {
-                        continue;
-                    }
-                    self.property_index
-                        .entry_or_default((*label_id, property.clone(), value.clone()))
-                        .insert(id);
-                }
-            }
-            self.add_node_to_composite_property_indexes(catalog, &node);
-            self.add_node_to_full_text_property_indexes(catalog, &node);
+            self.add_node_to_resident_indexes(catalog, &node);
         }
+    }
+
+    /// Adds a node that became resident to every resident node property
+    /// index: scalar, composite and full-text. Node creation and
+    /// materialization of a canonical node share it, so a resident index
+    /// always covers every resident node (#2019, #2040).
+    fn add_node_to_resident_indexes(&mut self, catalog: &Catalog, node: &NodeRecord) {
+        for label_id in &node.labels {
+            for (property, value) in &node.properties {
+                if !catalog.has_scalar_property_index(*label_id, property) {
+                    continue;
+                }
+                self.property_index
+                    .entry_or_default((*label_id, property.clone(), value.clone()))
+                    .insert(node.id);
+            }
+        }
+        self.add_node_to_composite_property_indexes(catalog, node);
+        self.add_node_to_full_text_property_indexes(catalog, node);
     }
 
     pub(super) fn apply_schema_maintenance_op(&mut self, catalog: &mut Catalog, op: WalOp) {
@@ -261,36 +269,99 @@ impl GraphStore {
                 consolidated_estimated_entries.saturating_add(candidate.estimated_entries);
         }
 
+        // Planning reconciles the maintained debt with this walk too.
+        let remaining = self.adjacency_consolidation_plan();
         AdjacencyConsolidationReport {
             planned,
             consolidated_group_count,
             consolidated_delta_entry_count,
             consolidated_estimated_entries,
-            remaining: self.adjacency_consolidation_plan(),
+            remaining,
         }
     }
 
+    /// Entries adjacency consolidation would rewrite, read in constant time
+    /// from the sums the adjacency maps maintain on every posting mutation.
+    /// Every path that changes a posting (commit, rollback copy, checkpoint
+    /// adoption, recovery rebuild, consolidation) goes through the map API,
+    /// so this always equals
+    /// `adjacency_consolidation_plan().estimated_entries`, which walks every
+    /// group (#2112).
+    pub fn adjacency_debt_entries(&self) -> usize {
+        usize::try_from(
+            self.outgoing
+                .consolidation_debt_entries()
+                .saturating_add(self.incoming.consolidation_debt_entries()),
+        )
+        .unwrap_or(usize::MAX)
+    }
+
+    /// Adjacency groups visited by consolidation planning walks, shared with
+    /// snapshots of this store.
+    #[doc(hidden)]
+    pub fn adjacency_consolidation_groups_visited(&self) -> u64 {
+        self.adjacency_consolidation_groups_visited
+            .load(AtomicOrdering::Relaxed)
+    }
+
+    /// Corrections of drifted maintained adjacency debt (#2112): planning
+    /// walks that found a direction's maintained total different from the
+    /// walked value and corrected it (shared with snapshots of this store),
+    /// plus mutations that found a direction's total below the value they
+    /// removed and saturated it at zero instead of wrapping (carried with
+    /// the adjacency maps). Always zero unless incremental maintenance has a
+    /// bug; debug builds assert at both points instead.
+    #[doc(hidden)]
+    pub fn adjacency_debt_corrections(&self) -> u64 {
+        self.adjacency_debt_corrections
+            .load(AtomicOrdering::Relaxed)
+            .saturating_add(self.outgoing.consolidation_debt_saturations())
+            .saturating_add(self.incoming.consolidation_debt_saturations())
+    }
+
+    /// Walks every adjacency group. Each walk also checks the maintained debt
+    /// per direction against what it walked and corrects any drift.
     fn adjacency_consolidation_candidates(&self) -> Vec<AdjacencyConsolidationCandidate> {
-        [
+        self.adjacency_consolidation_groups_visited.fetch_add(
+            u64::try_from(self.outgoing.len().saturating_add(self.incoming.len()))
+                .unwrap_or(u64::MAX),
+            AtomicOrdering::Relaxed,
+        );
+        let mut candidates = Vec::new();
+        let mut corrections = 0u64;
+        for (direction, adjacency) in [
             (AdjacencyDirection::Outgoing, &self.outgoing),
             (AdjacencyDirection::Incoming, &self.incoming),
-        ]
-        .into_iter()
-        .flat_map(|(direction, adjacency)| {
-            adjacency.iter().filter_map(move |(key, posting)| {
-                posting
-                    .needs_consolidation()
-                    .then_some(AdjacencyConsolidationCandidate {
-                        direction,
-                        key: *key,
-                        delta_entry_count: posting.mini_delta_len(),
-                        estimated_entries: posting
-                            .pivot_len()
-                            .saturating_add(posting.mini_delta_len()),
-                    })
-            })
-        })
-        .collect()
+        ] {
+            let mut walked = 0u64;
+            for (key, posting) in adjacency.iter() {
+                if !posting.needs_consolidation() {
+                    continue;
+                }
+                let estimated_entries = posting.consolidation_estimated_entries();
+                walked =
+                    walked.saturating_add(u64::try_from(estimated_entries).unwrap_or(u64::MAX));
+                candidates.push(AdjacencyConsolidationCandidate {
+                    direction,
+                    key: *key,
+                    delta_entry_count: posting.mini_delta_len(),
+                    estimated_entries,
+                });
+            }
+            if let Some(maintained) = adjacency.reconcile_consolidation_debt_entries(walked) {
+                debug_assert!(
+                    crate::cow::maintained_weight_drift_expected(),
+                    "maintained {direction:?} adjacency debt {maintained} diverged from the \
+                     consolidation walk {walked}"
+                );
+                corrections += 1;
+            }
+        }
+        if corrections > 0 {
+            self.adjacency_debt_corrections
+                .fetch_add(corrections, AtomicOrdering::Relaxed);
+        }
+        candidates
     }
 
     pub(super) fn apply_project_graph_definition(
@@ -449,7 +520,7 @@ impl GraphStore {
         }
     }
 
-    fn materialize_node_for_write(&mut self, id: NodeId) -> Result<bool> {
+    fn materialize_node_for_write(&mut self, catalog: &Catalog, id: NodeId) -> Result<bool> {
         if self.node_tombstones.contains(&id) {
             return Ok(false);
         }
@@ -465,6 +536,10 @@ impl GraphStore {
         else {
             return Ok(false);
         };
+        // Index seeks skip canonical candidates the delta overrides, so a node
+        // materialized by a write to another property must stay findable
+        // through every resident index (#2019, #2040).
+        self.add_node_to_resident_indexes(catalog, &node);
         self.nodes.insert(id, node);
         Ok(true)
     }
@@ -526,6 +601,9 @@ impl GraphStore {
             )));
         }
         if self.uses_sparse_read_only_relational_recovery() {
+            // Sparse recovery captures no row changes, so an in-memory replay
+            // view could not follow this commit (#2029).
+            self.relational_row_pages.read_only_replay_view = None;
             if batch.transaction.changes_schema() {
                 return Err(HawDBError::Storage(
                     "read-only sparse relational recovery rejects schema-changing WAL until a new canonical checkpoint is published"
@@ -731,7 +809,7 @@ impl GraphStore {
                 property,
                 value,
             } => {
-                self.materialize_node_for_write(id)?;
+                self.materialize_node_for_write(catalog, id)?;
                 let affected_indexes = self.nodes.get(&id).map_or_else(Vec::new, |node| {
                     node_property_index_sample_updates(catalog, node, &property, &value)
                 });
@@ -757,7 +835,7 @@ impl GraphStore {
                     .transpose()?
                     .flatten()
                     .is_some();
-                self.materialize_node_for_write(id)?;
+                self.materialize_node_for_write(catalog, id)?;
                 let affected_indexes = self.nodes.get(&id).map_or_else(Vec::new, |node| {
                     node_delete_index_sample_updates(catalog, node)
                 });

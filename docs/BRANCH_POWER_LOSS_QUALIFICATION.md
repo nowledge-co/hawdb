@@ -13,12 +13,24 @@ and
 `api::tests::power_loss::object_reclamation::shared_checkpoint_publication_cuts_preserve_atomicity_and_child`.
 The first starts with unsynchronized producer bytes, rejects any staging payload
 write, and requires the acknowledged object to survive loss of every uncovered
-operation. The facade case observes before/after staging and object hardlinks
-and the final branch-head rename, then checks default, complete, reversed and
-isolated pending persistence plans. Baseline data must survive, a mixed
+operation. The facade case observes before/after the first producer
+installation hardlink, object hardlinks and the final branch-head rename, then
+checks default, complete, reversed and isolated pending persistence plans. On
+Unix the installation is a direct producer link into `checkpoint-artifact`
+(#1961), cut at every such link; elsewhere it is the `.staging` link. Baseline data must survive, a mixed
 graph/schema/relational transaction must remain atomic, the child must retain
 its original data, and reopening must preserve the recovered result. Completed
 checkpoint acknowledgment must retain the whole transaction.
+
+Reopen after inode sharing needs no alias mount: the producer already is the
+published object. `api::tests::power_loss::shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers`
+requires that a shared-layout reopen makes no hardlink under `branches/<main>/data`
+and that a cut at every IO event of that reopen keeps the committed
+transaction under the same plans. The original alias-mount cut,
+`api::tests::power_loss::interrupted_admission_alias_mount_keeps_authoritative_schema_and_data`,
+now seeds the copied layout of the link fallback and of pre-#1928 databases
+(test-support `set_sealed_inode_sharing_disabled`), where reopen still relinks
+each producer to its object (#2011, #1941).
 
 Local macOS arm64 execution on 2026-11-23 passed the facade case (600.49s)
 and the storage regression selection (39 cases, extended to 40 with the

@@ -50,6 +50,7 @@ impl PhysicalPlan {
             PhysicalPlan::GraphSeedScan { .. } => PhysicalPlanKind::GraphSeedScan,
             PhysicalPlan::VectorIndexScan(_) => PhysicalPlanKind::VectorIndexScan,
             PhysicalPlan::TextSeedScan { .. } => PhysicalPlanKind::TextSeedScan,
+            PhysicalPlan::CreateNodes { .. } => PhysicalPlanKind::CreateNodes,
             PhysicalPlan::CreateNode { .. } => PhysicalPlanKind::CreateNode,
             PhysicalPlan::UnwindExec { .. } => PhysicalPlanKind::UnwindExec,
             PhysicalPlan::UnwindRowsExec { .. } => PhysicalPlanKind::UnwindRowsExec,
@@ -191,6 +192,7 @@ impl PhysicalPlan {
             | PhysicalPlan::GraphSeedScan { .. }
             | PhysicalPlan::TextSeedScan { .. }
             | PhysicalPlan::CreateNode { .. }
+            | PhysicalPlan::CreateNodes { .. }
             | PhysicalPlan::UnwindMutation { .. }
             | PhysicalPlan::LoadCsvMutation { .. }
             | PhysicalPlan::MergeNode { .. }

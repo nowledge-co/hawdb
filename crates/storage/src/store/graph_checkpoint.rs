@@ -73,6 +73,7 @@ struct PreparationStage {
     generation: u64,
     path: PathBuf,
     armed: bool,
+    unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
 }
 
 impl Drop for PreparationStage {
@@ -122,12 +123,18 @@ impl CheckpointPreparation {
             let Some(prepared) = self.prepare_with_work_context(work)? else {
                 return Ok(None);
             };
+            let _stage = crate::background::CheckpointChargeScope::enter(
+                crate::background::CheckpointChargeSource::Bootstrap,
+            );
             self.bootstrap = Some(self.source.checkpoint_candidate_from_prepared(
                 &self.catalog,
                 prepared,
                 work,
             ));
         }
+        let _stage = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::Bootstrap,
+        );
         let result = work.classify(|work| {
             self.bootstrap
                 .as_mut()
@@ -140,6 +147,11 @@ impl CheckpointPreparation {
                 Err(HawDBError::from_storage_error(error))
             }
             Err(crate::background::CheckpointOperationError::Operation(error)) => {
+                if let Some(resource) = hawdb_core::error::file_descriptor_error(&error) {
+                    return Err(HawDBError::from_storage_error(work.record_failure(
+                        crate::background::CheckpointWorkError::FileDescriptors(resource),
+                    )));
+                }
                 self.check_source_after_bootstrap_failure(&error, work);
                 // A partial mount or physical error cannot reuse mutated roots.
                 // Discard private artifacts, then rebuild from the same source.
@@ -269,19 +281,31 @@ fn exact_overflow_publication_error(
 
 fn push_property_projection_definition(
     definitions: &mut Vec<PersistentPropertyProjectionDefinition>,
-    admission: &mut PersistentPropertyProjectionDefinitionAdmission,
+    admission: &mut ProjectionDefinitionAdmission<'_>,
     definition: PersistentPropertyProjectionDefinition,
     work: &crate::background::CheckpointDecodeContext,
 ) -> Result<()> {
-    admission
-        .admit(&definition)
-        .map_err(HawDBError::from_storage_error)?;
+    #[cfg(any(test, feature = "test-support", debug_assertions))]
+    if let Some(error) = admission.refusals.take_forced() {
+        admission.refusals.record(&error);
+        return Err(HawDBError::from_storage_error(error));
+    }
+    admission.admission.admit(&definition).map_err(|error| {
+        admission.refusals.record(&error);
+        HawDBError::from_storage_error(error)
+    })?;
     work.push(definitions, definition)
+}
+
+/// Definition admission that records budget refusals for the residency report.
+struct ProjectionDefinitionAdmission<'a> {
+    admission: PersistentPropertyProjectionDefinitionAdmission,
+    refusals: &'a durable::PropertyProjectionBudgetRefusals,
 }
 
 fn push_relationship_property_projection_definitions(
     definitions: &mut Vec<PersistentPropertyProjectionDefinition>,
-    admission: &mut PersistentPropertyProjectionDefinitionAdmission,
+    admission: &mut ProjectionDefinitionAdmission<'_>,
     rel_type: RelTypeId,
     property: &str,
     work: &crate::background::CheckpointDecodeContext,
@@ -382,11 +406,34 @@ impl GraphStore {
         config: RelationalRowPageCompactionConfig,
         task: &RuntimeTaskContext,
     ) -> Result<RelationalRowPageCompactionReport> {
+        self.compact_relational_row_pages_admitted(
+            catalog,
+            oldest_reader_commit_epoch,
+            config,
+            task,
+            None,
+        )
+    }
+
+    /// [`Self::compact_relational_row_pages`] under an explicit admission
+    /// the caller made before suspending the automatic owner (#2070); its
+    /// ceiling is re-estimated on this store and raised when it grew. `None`
+    /// admits here, when the store has a governor.
+    #[doc(hidden)]
+    pub fn compact_relational_row_pages_admitted(
+        &mut self,
+        catalog: &Catalog,
+        oldest_reader_commit_epoch: Option<u64>,
+        config: RelationalRowPageCompactionConfig,
+        task: &RuntimeTaskContext,
+        admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
+    ) -> Result<RelationalRowPageCompactionReport> {
         let result = self.compact_relational_row_pages_inner(
             catalog,
             oldest_reader_commit_epoch,
             config,
             task,
+            admission,
         );
         if result
             .as_ref()
@@ -397,15 +444,15 @@ impl GraphStore {
         result
     }
 
-    fn compact_relational_row_pages_inner(
-        &mut self,
-        catalog: &Catalog,
-        oldest_reader_commit_epoch: Option<u64>,
+    /// The fixed admission of a row-page compaction: its configured
+    /// allowance, the materialized sidecar allowance and the columnar shadow
+    /// allowance. Validates the configuration and the store first.
+    #[doc(hidden)]
+    pub fn relational_row_page_compaction_admission_bytes(
+        &self,
         config: RelationalRowPageCompactionConfig,
-        task: &RuntimeTaskContext,
-    ) -> Result<RelationalRowPageCompactionReport> {
+    ) -> Result<u64> {
         self.ensure_usable()?;
-        row_compaction_checkpoint(task)?;
         config
             .rewrite
             .validate()
@@ -436,30 +483,46 @@ impl GraphStore {
             0
         };
         let shadow_bytes = self.columnar_shadow_admission_bytes();
-        let admitted_memory_bytes = config
+        config
             .admission_bytes()?
             .checked_add(materialized_bytes)
             .and_then(|bytes| bytes.checked_add(shadow_bytes))
             .ok_or_else(|| {
                 HawDBError::Storage("row-page compaction admission byte count overflow".to_string())
-            })?;
-        let _permit = match &self.runtime_governor {
-            Some(governor) => Some(
-                governor
-                    .try_admit(hawdb_storage::background::BackgroundWorkRequest {
-                        cpu_slots: 1,
-                        memory_bytes: admitted_memory_bytes,
-                        io_slots: 1,
-                    })
-                    // A string admission refusal carries no task stop.
-                    .map_err(|error| {
-                        HawDBError::Storage(format!(
-                            "row-page compaction admission denied: {error}"
-                        ))
-                    })?,
-            ),
-            None => None,
-        };
+            })
+    }
+
+    fn compact_relational_row_pages_inner(
+        &mut self,
+        catalog: &Catalog,
+        oldest_reader_commit_epoch: Option<u64>,
+        config: RelationalRowPageCompactionConfig,
+        task: &RuntimeTaskContext,
+        admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
+    ) -> Result<RelationalRowPageCompactionReport> {
+        self.ensure_usable()?;
+        row_compaction_checkpoint(task)?;
+        let admitted_memory_bytes = self.relational_row_page_compaction_admission_bytes(config)?;
+        let durable = self.durable.as_ref().expect("validated durable store");
+        let materialized_sidecars = !self.canonical_base_out_of_core
+            || !self.relational_state.canonical_row_metadata_only();
+        let shadow_bytes = self.columnar_shadow_admission_bytes();
+        // Explicit maintenance admission (#2070): a typed, non-poisoning
+        // refusal; the fixed compaction allowance is the owner charge.
+        let mut own_admission = None;
+        let admission = self.explicit_compaction_admission(
+            admission,
+            &mut own_admission,
+            admitted_memory_bytes,
+            task,
+        )?;
+        let admitted_task = admission.as_ref().map(|admission| admission.task());
+        let task = admitted_task.as_ref().unwrap_or(task);
+        let work = admission.as_ref().map_or_else(
+            crate::background::CheckpointWorkContext::default,
+            |admission| admission.work(),
+        );
+        let admitted = admission.is_some();
         if materialized_sidecars {
             let graph_bytes = if self.canonical_base_out_of_core {
                 0
@@ -481,15 +544,23 @@ impl GraphStore {
         }
         row_compaction_checkpoint(task)?;
         let prepared = self
-            .prepare_checkpoint_with_maintenance(
-                catalog,
-                DerivedArtifactBuildConfig::default(),
-                None,
-                Some(RelationalRowCompactionCheckpoint {
-                    config,
-                    admitted_memory_bytes,
-                    task,
-                }),
+            .prepare_explicit_maintenance_checkpoint(
+                &work,
+                admitted,
+                "relational row-page compaction",
+                |store, work| {
+                    store.prepare_checkpoint_with_maintenance_controlled(
+                        catalog,
+                        DerivedArtifactBuildConfig::default(),
+                        None,
+                        Some(RelationalRowCompactionCheckpoint {
+                            config,
+                            admitted_memory_bytes,
+                            task,
+                        }),
+                        work,
+                    )
+                },
             )?
             .ok_or_else(|| {
                 HawDBError::Storage(
@@ -511,6 +582,9 @@ impl GraphStore {
                 .as_ref()
                 .map(|_| ColumnarShadowAdmission::pre_admitted(shadow_bytes)),
         )?;
+        if let Some(admission) = &admission {
+            admission.release_unused_floor();
+        }
         Ok(report)
     }
 
@@ -522,11 +596,33 @@ impl GraphStore {
         config: RelationalOverflowCompactionConfig,
         task: &RuntimeTaskContext,
     ) -> Result<RelationalOverflowCompactionReport> {
+        self.compact_relational_overflow_admitted(
+            catalog,
+            oldest_reader_commit_epoch,
+            config,
+            task,
+            None,
+        )
+    }
+
+    /// [`Self::compact_relational_overflow`] under an explicit admission the
+    /// caller made before suspending the automatic owner (#2070); see
+    /// [`Self::compact_relational_row_pages_admitted`].
+    #[doc(hidden)]
+    pub fn compact_relational_overflow_admitted(
+        &mut self,
+        catalog: &Catalog,
+        oldest_reader_commit_epoch: Option<u64>,
+        config: RelationalOverflowCompactionConfig,
+        task: &RuntimeTaskContext,
+        admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
+    ) -> Result<RelationalOverflowCompactionReport> {
         let result = self.compact_relational_overflow_inner(
             catalog,
             oldest_reader_commit_epoch,
             config,
             task,
+            admission,
         );
         if result
             .as_ref()
@@ -543,6 +639,7 @@ impl GraphStore {
         oldest_reader_commit_epoch: Option<u64>,
         config: RelationalOverflowCompactionConfig,
         task: &RuntimeTaskContext,
+        admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
     ) -> Result<RelationalOverflowCompactionReport> {
         self.ensure_usable()?;
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
@@ -557,39 +654,45 @@ impl GraphStore {
             ));
         }
         let admitted_memory_bytes = config.admission_bytes()?;
-        let _permit = match &self.runtime_governor {
-            Some(governor) => Some(
-                governor
-                    .try_admit(hawdb_storage::background::BackgroundWorkRequest {
-                        cpu_slots: 1,
-                        memory_bytes: admitted_memory_bytes,
-                        io_slots: 1,
-                    })
-                    // A string admission refusal carries no task stop.
-                    .map_err(|error| {
-                        HawDBError::Storage(format!(
-                            "relational overflow compaction admission denied: {error}"
-                        ))
-                    })?,
-            ),
-            None => None,
-        };
+        // Explicit maintenance admission (#2070): a typed, non-poisoning
+        // refusal; the fixed compaction allowance is the owner charge.
+        let mut own_admission = None;
+        let admission = self.explicit_compaction_admission(
+            admission,
+            &mut own_admission,
+            admitted_memory_bytes,
+            task,
+        )?;
+        let admitted_task = admission.as_ref().map(|admission| admission.task());
+        let task = admitted_task.as_ref().unwrap_or(task);
+        let work = admission.as_ref().map_or_else(
+            crate::background::CheckpointWorkContext::default,
+            |admission| admission.work(),
+        );
         let generation = durable.next_checkpoint_generation()?;
         let (references, scan) =
             self.collect_exact_relational_overflow_closure(generation, config, task)?;
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let prepared = self
-            .prepare_checkpoint_with_maintenance(
-                catalog,
-                DerivedArtifactBuildConfig::default(),
-                Some(ExactRelationalOverflowCheckpoint {
-                    references: &references,
-                    scan,
-                    admitted_memory_bytes,
-                    max_rewrite_bytes: config.max_rewrite_bytes,
-                    task,
-                }),
-                None,
+            .prepare_explicit_maintenance_checkpoint(
+                &work,
+                admission.is_some(),
+                "relational overflow compaction",
+                |store, work| {
+                    store.prepare_checkpoint_with_maintenance_controlled(
+                        catalog,
+                        DerivedArtifactBuildConfig::default(),
+                        Some(ExactRelationalOverflowCheckpoint {
+                            references: &references,
+                            scan,
+                            admitted_memory_bytes,
+                            max_rewrite_bytes: config.max_rewrite_bytes,
+                            task,
+                        }),
+                        None,
+                        work,
+                    )
+                },
             )?
             .ok_or_else(|| {
                 HawDBError::Storage(
@@ -606,6 +709,9 @@ impl GraphStore {
                 )
             })?;
         self.publish_prepared_checkpoint(prepared, oldest_reader_commit_epoch)?;
+        if let Some(admission) = &admission {
+            admission.release_unused_floor();
+        }
         Ok(report)
     }
 
@@ -614,12 +720,41 @@ impl GraphStore {
         catalog: &Catalog,
         destination: impl AsRef<Path>,
     ) -> Result<StorageBackupReport> {
+        self.backup_to_admitted(catalog, destination, None)
+    }
+
+    /// [`Self::backup_to`] whose checkpoint runs under an explicit
+    /// maintenance admission the caller made before suspending the
+    /// automatic owner (#2070); its ceiling is re-estimated on this store and
+    /// raised when it grew. `None` runs it unadmitted, as before.
+    #[doc(hidden)]
+    pub fn backup_to_admitted(
+        &mut self,
+        catalog: &Catalog,
+        destination: impl AsRef<Path>,
+        admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
+    ) -> Result<StorageBackupReport> {
         if self.durable.is_none() {
             return Err(HawDBError::Storage(
                 "an in-memory database cannot create a durable backup".to_string(),
             ));
         }
-        self.checkpoint(catalog)?;
+        match admission {
+            None => self.checkpoint(catalog)?,
+            Some(admission) => {
+                self.refresh_explicit_checkpoint_ceiling(admission)?;
+                match self.prepare_explicit_checkpoint(
+                    catalog,
+                    &admission.work(),
+                    "backup checkpoint",
+                )? {
+                    Some(prepared) => self.publish_prepared_checkpoint(prepared, None)?,
+                    None => self.reclaim_version_history(),
+                }
+                // Published: the copy below charges incrementally.
+                admission.release_unused_floor();
+            }
+        }
         self.durable
             .as_ref()
             .expect("durable store must exist after checkpoint")
@@ -700,6 +835,155 @@ impl GraphStore {
         durable.prepare_checkpoint_wal_tail(prepared, self.commit_epoch)
     }
 
+    /// Plans and admits an explicit checkpoint on this store (#2070): a scan
+    /// of this store estimates the working ceiling (under a small Foreground
+    /// planning admission when `planning_admission`, otherwise with no permit
+    /// of its own), then Foreground maintenance with `owner_memory_bytes`
+    /// plus the checkpoint working-memory floor up front is admitted. When
+    /// they exceed the governor's memory capacity the call is refused before
+    /// planning with a non-retryable `RuntimeAdmissionRefused`, holding
+    /// nothing. Call it on an owned snapshot, holding no lock and no
+    /// automatic checkpoint suspension: both admissions may wait under
+    /// `task`'s policy.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_explicit_checkpoint(
+        &self,
+        governor: &hawdb_qos::RuntimeGovernor,
+        owner_memory_bytes: u64,
+        blocking: bool,
+        planning_admission: bool,
+        task: &RuntimeTaskContext,
+        wait: hawdb_core::RuntimeAdmissionWait,
+    ) -> Result<crate::background::ExplicitCheckpointAdmission> {
+        if let Some(refusal) =
+            crate::background::explicit_checkpoint_floor_refusal(governor, owner_memory_bytes)
+        {
+            return Err(refusal);
+        }
+        let ceiling = if planning_admission {
+            let planning = crate::background::admit_explicit_maintenance(
+                governor,
+                crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+                0,
+                crate::background::EXPLICIT_CHECKPOINT_PLANNING_MEMORY_BYTES,
+                false,
+                task,
+                wait,
+            )?;
+            self.estimate_explicit_checkpoint_memory(&crate::background::explicit_work_task(
+                &planning,
+            ))?
+        } else {
+            self.estimate_explicit_checkpoint_memory(task)?
+        };
+        // The floor is admitted with the owner charge (#2081): other work
+        // cannot crowd out the checkpoint's fixed working memory once it
+        // starts.
+        let owner = crate::background::admit_explicit_maintenance(
+            governor,
+            owner_memory_bytes,
+            crate::background::EXPLICIT_CHECKPOINT_FLOOR_BEYOND_OWNER_BYTES,
+            ceiling,
+            blocking,
+            task,
+            wait,
+        )?;
+        Ok(crate::background::ExplicitCheckpointAdmission::new(
+            owner, ceiling,
+        ))
+    }
+
+    /// Re-estimates the working ceiling on this (fresh) source and raises
+    /// the admitted owner's ceiling when the source grew since planning
+    /// (#2070). No new admission: each charge is still admitted against the
+    /// governor. Returns whether the ceiling was raised.
+    #[doc(hidden)]
+    pub fn refresh_explicit_checkpoint_ceiling(
+        &self,
+        admission: &mut crate::background::ExplicitCheckpointAdmission,
+    ) -> Result<bool> {
+        let estimate = self.estimate_explicit_checkpoint_memory(&admission.task())?;
+        Ok(admission.raise_working_ceiling(estimate))
+    }
+
+    /// Estimates an explicit checkpoint's working ceiling. The scan keeps
+    /// only scalar totals and charges no memory; `task` supplies its
+    /// cancellation and deadline. The estimate is a ceiling, not a
+    /// reservation.
+    #[doc(hidden)]
+    pub fn estimate_explicit_checkpoint_memory(&self, task: &RuntimeTaskContext) -> Result<u64> {
+        let work = crate::background::CheckpointWorkContext::new(task.clone());
+        crate::background::classify_explicit_checkpoint(
+            &work,
+            "explicit checkpoint planner",
+            |work| self.checkpoint_candidate_admission_bytes_with_work_context(work),
+        )
+    }
+
+    /// Prepares an explicit checkpoint whose allocations are charged to
+    /// `work` (an explicit maintenance admission). A refused charge is the
+    /// typed `ResourceBudgetExceeded` owned by `owner`, never poisoning.
+    #[doc(hidden)]
+    pub fn prepare_explicit_checkpoint(
+        &self,
+        catalog: &Catalog,
+        work: &crate::background::CheckpointWorkContext,
+        owner: &str,
+    ) -> Result<Option<PreparedCheckpoint>> {
+        self.prepare_explicit_maintenance_checkpoint(work, true, owner, |store, work| {
+            store.prepare_checkpoint_with_work_context(catalog, work)
+        })
+    }
+
+    fn prepare_explicit_maintenance_checkpoint(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+        admitted: bool,
+        owner: &str,
+        prepare: impl FnOnce(
+            &Self,
+            &crate::background::CheckpointWorkContext,
+        ) -> Result<Option<PreparedCheckpoint>>,
+    ) -> Result<Option<PreparedCheckpoint>> {
+        if !admitted {
+            return prepare(self, work);
+        }
+        crate::background::classify_explicit_checkpoint(work, owner, |work| prepare(self, work))
+    }
+
+    /// The explicit admission of a compaction (#2070). A caller admission
+    /// (made before the automatic owner was suspended) has its ceiling
+    /// re-estimated on this store and raised if it grew; otherwise, with a
+    /// governor, this store plans and admits now into `own`. `None` without a
+    /// governor.
+    fn explicit_compaction_admission<'a>(
+        &self,
+        admission: Option<&'a mut crate::background::ExplicitCheckpointAdmission>,
+        own: &'a mut Option<crate::background::ExplicitCheckpointAdmission>,
+        owner_memory_bytes: u64,
+        task: &RuntimeTaskContext,
+    ) -> Result<Option<&'a mut crate::background::ExplicitCheckpointAdmission>> {
+        if let Some(admission) = admission {
+            self.refresh_explicit_checkpoint_ceiling(admission)?;
+            return Ok(Some(admission));
+        }
+        let Some(governor) = self.explicit_maintenance_governor() else {
+            return Ok(None);
+        };
+        let wait = crate::background::explicit_maintenance_wait(task);
+        // A storage-level caller owns the invariant: hold no runtime guard or suspension while this waits (#2070).
+        *own = Some(self.admit_explicit_checkpoint(
+            &governor,
+            owner_memory_bytes,
+            false,
+            true,
+            task,
+            wait,
+        )?);
+        Ok(own.as_mut())
+    }
+
     fn prepare_checkpoint_with_build_config(
         &self,
         catalog: &Catalog,
@@ -773,6 +1057,10 @@ impl GraphStore {
             return Ok(None);
         };
         work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        // Charge attribution only (#2081 follow-up); never changes a charge.
+        let charge_stage = crate::background::CheckpointChargeScope::enter(
+            crate::background::CheckpointChargeSource::Projection,
+        );
         let reused_graph =
             durable.reusable_graph_bundle(catalog, self.graph_change_commit_epoch, build_config);
         let reused_adjacency = reused_graph.map(|bundle| bundle.adjacency).or_else(|| {
@@ -864,8 +1152,12 @@ impl GraphStore {
             memory: std::cell::RefCell::default(),
         };
         let mut property_projection_definitions = Vec::new();
-        let mut property_projection_definition_admission =
-            PersistentPropertyProjectionDefinitionAdmission::new(build_config.property_projection);
+        let mut property_projection_definition_admission = ProjectionDefinitionAdmission {
+            admission: PersistentPropertyProjectionDefinitionAdmission::new(
+                build_config.property_projection,
+            ),
+            refusals: &durable.property_projection_budget_refusals,
+        };
         if reused_graph.is_none() {
             for index in catalog.property_indexes() {
                 let kind = match index.kind {
@@ -1010,12 +1302,41 @@ impl GraphStore {
         };
         if plan.stage.is_none() {
             let generation = durable.next_checkpoint_generation()?;
+            let unpublished = if self.checkpoint_block_mode
+                == crate::config::CheckpointBlockMode::Block
+                || durable.checkpoint_block_manifest.is_some()
+            {
+                self.branch_root_pin
+                    .as_ref()
+                    .map(|pin| {
+                        crate::immutable_object::BlockWork(Some(work)).block(
+                            HawDBError::from_storage_error,
+                            || {
+                                pin.registry().unpublished().map_err(|error| {
+                                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                                        HawDBError::from_storage_error(work.record_failure(
+                                            crate::background::CheckpointWorkError::Contended(
+                                                "unpublished checkpoint root custody",
+                                            ),
+                                        ))
+                                    } else {
+                                        HawDBError::from_storage_error(error)
+                                    }
+                                })
+                            },
+                        )
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let path = durable.prepare_checkpoint_staging(generation)?;
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
                 path,
                 armed: true,
+                unpublished,
             });
         }
         let stage = plan.stage.as_ref().expect("owned preparation generation");
@@ -1025,6 +1346,7 @@ impl GraphStore {
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
             #[cfg(test)]
             eprintln!("bounded-preparation-stage append-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             if plan.append_report.is_none() {
                 let append_rows = self.append_state.checkpoint_rows_with_work_context(
                     self.append_publication_config.segment.max_rows, work,
@@ -1044,6 +1366,7 @@ impl GraphStore {
                     durable.root_path(), append_report.generation_artifacts, self.append_publication_config, work,
                 ).map_err(HawDBError::from_storage_error)?);
             }
+            charge_stage.switch(crate::background::CheckpointChargeSource::Projection);
             if let Some(encoded) = plan
                 .projected
                 .as_ref()
@@ -1081,14 +1404,23 @@ impl GraphStore {
             let source_scan_publication = plan.source_publication.expect("completed Source publication");
             #[cfg(test)]
             eprintln!("bounded-preparation-stage canonical-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::CanonicalWriter);
+            let mut checkpoint_block_manifest = reused_graph
+                .and_then(|bundle| bundle.checkpoint_block_manifest);
             let (canonical_manifest_artifact, property_spill_manifest_artifact) = if let Some(bundle) = reused_graph {
                 (bundle.canonical_manifest, bundle.property_spill_manifest)
             } else {
-                let canonical = plan.canonical.get_or_insert_with(|| CanonicalPreparationState::new(self, durable, generation));
-                canonical.advance(durable, work)?
+                if plan.canonical.is_none() {
+                    plan.canonical = Some(CanonicalPreparationState::new(self, durable, generation));
+                }
+                let canonical = plan.canonical.as_mut().expect("created canonical preparation");
+                let advance = canonical.advance(durable, work)?;
+                checkpoint_block_manifest = canonical.block_manifest();
+                advance
             };
             #[cfg(test)]
             eprintln!("bounded-preparation-stage adjacency-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             if plan.adjacency.is_none() {
                 plan.adjacency = Some(if let Some(adjacency) = reused_adjacency { adjacency } else { match adjacency_relationships {
                 Some(relationships) => durable.write_canonical_adjacency(
@@ -1146,6 +1478,7 @@ impl GraphStore {
             let property_projection_manifest_artifact = plan.property_projection.expect("completed property projection publication");
             #[cfg(test)]
             eprintln!("bounded-preparation-stage relational-start");
+            charge_stage.switch(crate::background::CheckpointChargeSource::RowPublication);
             // The row-page and overflow roots published below carry the
             // complete relational state, so this checkpoint writes only their
             // changed generations instead of a legacy full-row file (#1737).
@@ -1211,6 +1544,7 @@ impl GraphStore {
                 generation,
                 commit_epoch,
                 row_publication_config,
+                work,
             )?;
             let max_materialized_overflow_bytes =
                 usize::try_from(overflow_publication_config.max_new_extent_bytes.get())
@@ -1425,6 +1759,7 @@ impl GraphStore {
                     })
                 })
                 .transpose()?;
+            charge_stage.switch(crate::background::CheckpointChargeSource::Artifacts);
             let relational_index_candidate =
                 self.prepare_relational_index_candidate(generation, commit_epoch);
             self.require_authoritative_relational_index_candidate(&relational_index_candidate)?;
@@ -1468,6 +1803,8 @@ impl GraphStore {
             // step. A denied step must leave its earlier plans in this state.
             let artifacts = plan.projected.take().expect("completed projection plan").1;
             Ok(PreparedCheckpoint {
+                reclamation_work: work.clone(),
+                _unpublished: plan.stage.as_mut().expect("owned preparation stage").unpublished.take(),
                 checkpoint_graph_catalog: catalog.clone(),
                 source_commit_epoch: commit_epoch,
                 source_checkpoint_epoch: durable.checkpoint_epoch,
@@ -1491,6 +1828,7 @@ impl GraphStore {
                     checkpoint: checkpoint_artifact,
                     relational_checkpoint: relational_checkpoint_artifact,
                     canonical_manifest: canonical_manifest_artifact,
+                    checkpoint_block_manifest,
                     canonical_adjacency: canonical_adjacency_artifacts,
                     property_spill_manifest: property_spill_manifest_artifact,
                     property_projection_manifest: property_projection_manifest_artifact,
@@ -1671,7 +2009,15 @@ impl GraphStore {
             .transpose()?
             .flatten();
         self.source_scan_manifest = source_scan_manifest.into();
-        self.adopt_prepared_checkpoint_state(&mut prepared)?;
+        // Past the point of no return: the manifest is published, so this
+        // step is never refused. Meter it instead (#2070).
+        let adopt_memory = crate::background::CheckpointMemoryMeter::default();
+        self.checkpoint_adopt_peak_bytes = None;
+        self.adopt_prepared_checkpoint_state_with_work_context(
+            &mut prepared,
+            &adopt_memory.work_context(),
+        )?;
+        self.checkpoint_adopt_peak_bytes = Some(adopt_memory.peak_bytes());
         // Derived shadow double-write: published after the row-oriented
         // checkpoint so its `source_commit_epoch` is the epoch this
         // checkpoint made durable. The checkpoint's Result reflects
@@ -1683,6 +2029,7 @@ impl GraphStore {
             self.publish_admitted_branch_root()?;
             checkpoint_publish_failpoint(CheckpointPublishStage::BranchHeadPublished)?;
         }
+        drop(prepared._unpublished.take());
         // Generation reclamation is post-commit maintenance. It must run only
         // after every in-memory view has adopted the published generation, and
         // its failure must not change the checkpoint outcome.
@@ -1693,6 +2040,7 @@ impl GraphStore {
                 prepared.source_checkpoint_epoch,
                 pinned_reader_generations,
                 owner.as_deref(),
+                Some(&prepared.reclamation_work),
             );
         }
         self.reclaim_version_history();
@@ -1700,17 +2048,8 @@ impl GraphStore {
     }
 
     /// Mount the prepared base without publishing a selector. Private suffix
-    /// replay and ordinary strict publication share exactly this adoption path.
-    pub(super) fn adopt_prepared_checkpoint_state(
-        &mut self,
-        prepared: &mut PreparedCheckpoint,
-    ) -> Result<()> {
-        self.adopt_prepared_checkpoint_state_with_work_context(
-            prepared,
-            &crate::background::CheckpointWorkContext::default(),
-        )
-    }
-
+    /// replay and ordinary strict publication share exactly this adoption
+    /// path; strict publication meters it (#2070).
     pub(super) fn adopt_prepared_checkpoint_state_with_work_context(
         &mut self,
         prepared: &mut PreparedCheckpoint,
@@ -1751,8 +2090,9 @@ impl GraphStore {
             self.relationships = crate::cow::CowRelMap::default();
             self.node_tombstones = CowSegment::default();
             self.relationship_tombstones = CowSegment::default();
-            self.outgoing = CowSegmentedMap::default();
-            self.incoming = CowSegmentedMap::default();
+            // Keep the adjacency maps' saturation counters (#2112).
+            self.outgoing = self.outgoing.emptied();
+            self.incoming = self.incoming.emptied();
             self.property_index = CowSegmentedMap::default();
             self.composite_property_index = CowSegmentedMap::default();
             self.full_text_property_index = CowSegmentedMap::default();
@@ -1882,6 +2222,85 @@ impl GraphStore {
             .property_spill_manifest()
     }
 
+    /// Whether seeks on this graph property index can use the persistent
+    /// property projection. Resident stores serve every index from memory.
+    /// The registry checkpoint decision and the residency report both use
+    /// this, so they never disagree (#2019).
+    pub fn persistent_projection_serves_index(
+        &self,
+        label_id: LabelId,
+        properties: &[String],
+        kind: PersistentPropertyProjectionKind,
+    ) -> bool {
+        if !self.canonical_base_out_of_core {
+            return true;
+        }
+        self.persistent_property_projection
+            .as_ref()
+            .map(PersistentPropertyProjectionReader::manifest)
+            .is_some_and(|manifest| match kind {
+                PersistentPropertyProjectionKind::CompositeEquality => {
+                    manifest.supports_composite_equality(label_id, properties)
+                }
+                kind => properties
+                    .first()
+                    .is_some_and(|property| manifest.supports(label_id, property, kind)),
+            })
+    }
+
+    /// Catalog graph property indexes the persistent property projection does
+    /// not serve on an out-of-core store. Empty for resident stores.
+    pub fn graph_indexes_not_served_by_persistent_projection(
+        &self,
+        catalog: &Catalog,
+    ) -> Vec<crate::residency::UnservedGraphPropertyIndex> {
+        if !self.canonical_base_out_of_core {
+            return Vec::new();
+        }
+        let single = catalog.property_indexes().map(|index| {
+            let kind = match index.kind {
+                IndexKind::Equality => PersistentPropertyProjectionKind::Equality,
+                IndexKind::Range => PersistentPropertyProjectionKind::Range,
+                IndexKind::FullText => PersistentPropertyProjectionKind::FullText,
+            };
+            (index.label_id, vec![index.property.clone()], kind)
+        });
+        let composite = catalog.composite_property_indexes().map(|index| {
+            (
+                index.label_id,
+                index.properties.clone(),
+                PersistentPropertyProjectionKind::CompositeEquality,
+            )
+        });
+        single
+            .chain(composite)
+            .filter(|(label_id, properties, kind)| {
+                !self.persistent_projection_serves_index(*label_id, properties, *kind)
+            })
+            .map(
+                |(label_id, properties, kind)| crate::residency::UnservedGraphPropertyIndex {
+                    label: catalog
+                        .label_name(label_id)
+                        .unwrap_or("<unknown>")
+                        .to_string(),
+                    properties,
+                    kind,
+                },
+            )
+            .collect()
+    }
+
+    /// Refuses the next `builds` persistent property projection builds as if
+    /// they exceeded the definition budget, so tests can observe the refusal
+    /// report and the retry (#2019). Shared by checkpoint-source clones.
+    #[cfg(any(test, feature = "test-support", debug_assertions))]
+    #[doc(hidden)]
+    pub fn force_property_projection_budget_refusals(&self, builds: u64) {
+        if let Some(durable) = &self.durable {
+            durable.property_projection_budget_refusals.force(builds);
+        }
+    }
+
     pub fn persistent_property_projection_manifest(
         &self,
     ) -> Option<&PersistentPropertyProjectionManifest> {
@@ -1917,6 +2336,9 @@ impl GraphStore {
                 })
             })
             .unwrap_or_default();
+        let projection_refusals = self.durable.as_ref().map_or((0, None), |durable| {
+            durable.property_projection_budget_refusals.snapshot()
+        });
         StorageResidencyReport {
             out_of_core: self.canonical_base_out_of_core,
             canonical_generation: manifest.map(|manifest| manifest.generation.0),
@@ -1929,6 +2351,10 @@ impl GraphStore {
                 .persistent_property_projection
                 .as_ref()
                 .map_or(0, |reader| reader.manifest().artifact_len),
+            // Needs the catalog; `Database::storage_residency_report` fills it.
+            unserved_graph_property_indexes: Vec::new(),
+            persistent_property_projection_budget_refusals: projection_refusals.0,
+            last_persistent_property_projection_budget_refusal: projection_refusals.1,
             canonical_node_count: manifest.map_or(0, |manifest| manifest.node_count),
             canonical_relationship_count: manifest
                 .map_or(0, |manifest| manifest.relationship_count),
@@ -1947,6 +2373,7 @@ impl GraphStore {
                 .checkpoint_statistics
                 .advanced_statistics_freshness(self.commit_epoch)
                 != AdvancedStatisticsFreshness::Fresh,
+            optimizer_statistics: self.optimizer_statistics_maintenance_report(),
             graph_manifest_open_budget_bytes,
             graph_manifest_encoded_bytes,
             segment_cache_capacity_bytes: cache.capacity_bytes,
@@ -2071,7 +2498,7 @@ impl GraphStore {
             } else {
                 None
             },
-            adjacency_debt_entries: self.adjacency_consolidation_plan().estimated_entries,
+            adjacency_debt_entries: self.adjacency_debt_entries(),
             projection_debt_operations: property_projection_debt,
             generation_reclamation_retry_required,
             generation_reclamation_pending_files,
@@ -2185,7 +2612,27 @@ impl GraphStore {
             .saturating_add(relationship_index_bytes)
     }
 
-    pub(super) fn estimated_logical_record_bytes(&self) -> u64 {
+    /// Logical bytes of the canonical base plus every resident or delta
+    /// record. Constant time: node and relationship maps maintain the sum of
+    /// the same per-record estimate on every insert, update and removal, so
+    /// commit admission and pressure reports do not grow with the graph
+    /// (#2032). [`Self::estimated_logical_record_bytes_reference`] is the
+    /// full-walk reference.
+    #[doc(hidden)]
+    pub fn estimated_logical_record_bytes(&self) -> u64 {
+        self.canonical_base
+            .as_ref()
+            .map_or(0, |reader| reader.manifest().artifact_len)
+            .saturating_add(self.nodes.delta_pressure_bytes())
+            .saturating_add(self.relationships.delta_pressure_bytes())
+    }
+
+    /// Full-walk reference for [`Self::estimated_logical_record_bytes`], for
+    /// tests and consistency checks. Each call counts one walk.
+    #[doc(hidden)]
+    pub fn estimated_logical_record_bytes_reference(&self) -> u64 {
+        self.logical_record_byte_walks
+            .fetch_add(1, AtomicOrdering::Relaxed);
         let base_bytes = self
             .canonical_base
             .as_ref()
@@ -2198,5 +2645,11 @@ impl GraphStore {
             .saturating_add(self.relationships.values().fold(0, |bytes, relationship| {
                 bytes.saturating_add(estimated_relationship_record_bytes(relationship))
             }))
+    }
+
+    /// Full logical-record walks performed by this database's stores.
+    #[doc(hidden)]
+    pub fn logical_record_byte_walks(&self) -> u64 {
+        self.logical_record_byte_walks.load(AtomicOrdering::Relaxed)
     }
 }

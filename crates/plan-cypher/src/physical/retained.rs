@@ -7,7 +7,7 @@
 use super::*;
 use hawdb_core::{checked_retained_heap_sum, RetainedHeapBytes};
 
-// plan-core stays independent of the value/core crate. Its public vector IR
+// Shared vector planning stays independent of the value/core crate. Its vector IR
 // can be accounted here without reversing that dependency boundary.
 fn resource_profile_heap_bytes(profile: &crate::VectorExecutionResourceProfile) -> Option<usize> {
     fn require_copy<T: Copy>(_: &T) {}
@@ -230,6 +230,9 @@ impl RetainedHeapBytes for PhysicalPlan {
                 checked_retained_heap_sum([value0.retained_heap_bytes()])
             }
             Self::MatchSetExec(value0) => checked_retained_heap_sum([value0.retained_heap_bytes()]),
+            Self::CreateNodes { nodes } => {
+                hawdb_core::RetainedHeapBytes::retained_heap_bytes(nodes)
+            }
             Self::CreateNode { label, properties } => checked_retained_heap_sum([
                 label.retained_heap_bytes(),
                 properties.retained_heap_bytes(),

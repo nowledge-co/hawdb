@@ -40,13 +40,14 @@ pub const ENGINE_SYSTEM_SCHEMA_REGISTRY_INSERT_SQL: &str = "INSERT INTO hawdb_sc
     (migration_id, owner, version, name, checksum) VALUES ($1, $2, $3, $4, $5)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemSchemaMigration {
+pub struct SchemaMigration {
     version: u64,
     name: String,
     statements: Vec<String>,
+    cypher_statements: Vec<String>,
 }
 
-impl SystemSchemaMigration {
+impl SchemaMigration {
     pub fn new(
         version: u64,
         name: impl Into<String>,
@@ -56,7 +57,18 @@ impl SystemSchemaMigration {
             version,
             name: name.into(),
             statements: statements.into_iter().map(Into::into).collect(),
+            cypher_statements: Vec::new(),
         }
+    }
+
+    /// Adds Cypher graph schema DDL (index and constraint creation) to this
+    /// migration. It runs after the migration's SQL statements, in the same
+    /// transaction as every other pending migration and the registry records.
+    #[must_use]
+    pub fn with_cypher(mut self, statements: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.cypher_statements
+            .extend(statements.into_iter().map(Into::into));
+        self
     }
 
     pub const fn version(&self) -> u64 {
@@ -67,8 +79,14 @@ impl SystemSchemaMigration {
         &self.name
     }
 
+    /// The migration's SQL statements.
     pub fn statements(&self) -> &[String] {
         &self.statements
+    }
+
+    /// The migration's Cypher graph schema statements, applied after its SQL.
+    pub fn cypher_statements(&self) -> &[String] {
+        &self.cypher_statements
     }
 
     pub fn checksum(&self, owner: &str) -> String {
@@ -80,20 +98,28 @@ impl SystemSchemaMigration {
         for statement in &self.statements {
             hash_component(&mut hasher, statement.as_bytes());
         }
+        // SQL-only migrations keep their original checksum; a Cypher section
+        // is tagged so it cannot collide with an SQL statement of the same text.
+        if !self.cypher_statements.is_empty() {
+            hash_component(&mut hasher, b"hawdb-system-schema-cypher-v1");
+            for statement in &self.cypher_statements {
+                hash_component(&mut hasher, statement.as_bytes());
+            }
+        }
         hasher.finish().sha256.to_string()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemSchemaRegistry {
+pub struct SchemaMigrationRegistry {
     owner: String,
-    migrations: Vec<SystemSchemaMigration>,
+    migrations: Vec<SchemaMigration>,
 }
 
-impl SystemSchemaRegistry {
+impl SchemaMigrationRegistry {
     pub fn new(
         owner: impl Into<String>,
-        migrations: impl IntoIterator<Item = SystemSchemaMigration>,
+        migrations: impl IntoIterator<Item = SchemaMigration>,
     ) -> Self {
         Self {
             owner: owner.into(),
@@ -105,19 +131,17 @@ impl SystemSchemaRegistry {
         &self.owner
     }
 
-    pub fn migrations(&self) -> &[SystemSchemaMigration] {
+    pub fn migrations(&self) -> &[SchemaMigration] {
         &self.migrations
     }
 
     pub fn current_version(&self) -> u64 {
-        self.migrations
-            .last()
-            .map_or(0, SystemSchemaMigration::version)
+        self.migrations.last().map_or(0, SchemaMigration::version)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemSchemaUpgradeReport {
+pub struct SchemaMigrationReport {
     pub owner: String,
     pub previous_version: u64,
     pub current_version: u64,
@@ -128,7 +152,7 @@ pub struct SystemSchemaUpgradeReport {
 
 /// One owner's installed and expected system schema versions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemSchemaStatus {
+pub struct SchemaMigrationStatus {
     pub owner: String,
     /// The last applied version, 0 when none is.
     pub installed_version: u64,
@@ -267,7 +291,7 @@ impl SystemSchemaLedger {
     /// Requires every application owner with records to be one of
     /// `registries` and its records to be a prefix of that registry. An owner
     /// with fewer records than its registry has pending migrations.
-    pub fn validate_registries(&self, registries: &[SystemSchemaRegistry]) -> Result<()> {
+    pub fn validate_registries(&self, registries: &[SchemaMigrationRegistry]) -> Result<()> {
         for (owner, applied) in self.application_owners() {
             let registry = registries
                 .iter()
@@ -305,12 +329,12 @@ fn valid_system_schema_migration_name(name: &str) -> bool {
 }
 
 /// Returns the append-only registry reserved for HawDB's own relational
-/// bootstrap. Hosts may use separate [`SystemSchemaRegistry`] owners.
+/// bootstrap. Hosts may use separate [`SchemaMigrationRegistry`] owners.
 #[doc(hidden)]
-pub fn engine_system_schema_registry() -> SystemSchemaRegistry {
-    SystemSchemaRegistry::new(
+pub fn engine_system_schema_registry() -> SchemaMigrationRegistry {
+    SchemaMigrationRegistry::new(
         ENGINE_SYSTEM_SCHEMA_OWNER,
-        [SystemSchemaMigration::new(
+        [SchemaMigration::new(
             1,
             "create_schema_registry",
             [ENGINE_SYSTEM_SCHEMA_REGISTRY_TABLE_DDL],
@@ -319,7 +343,7 @@ pub fn engine_system_schema_registry() -> SystemSchemaRegistry {
 }
 
 #[doc(hidden)]
-pub fn validate_system_schema_registry(registry: &SystemSchemaRegistry) -> Result<()> {
+pub fn validate_system_schema_registry(registry: &SchemaMigrationRegistry) -> Result<()> {
     if !valid_system_schema_owner(&registry.owner) {
         return Err(HawDBError::Semantic(
             "system schema owner must contain 1-128 ASCII letters, digits, '.', '_' or '-'"
@@ -346,10 +370,11 @@ pub fn validate_system_schema_registry(registry: &SystemSchemaRegistry) -> Resul
                 registry.owner, migration.version
             )));
         }
-        if migration.statements.is_empty()
+        if (migration.statements.is_empty() && migration.cypher_statements.is_empty())
             || migration
                 .statements
                 .iter()
+                .chain(&migration.cypher_statements)
                 .any(|statement| statement.trim().is_empty())
         {
             return Err(HawDBError::Semantic(format!(
@@ -509,7 +534,7 @@ pub fn decode_applied_system_schema_migration_query_row(
 /// Validates the applied prefix before a system-schema write can begin.
 #[doc(hidden)]
 pub fn validate_applied_system_schema_migrations(
-    registry: &SystemSchemaRegistry,
+    registry: &SchemaMigrationRegistry,
     applied: &[AppliedSystemSchemaMigration],
     registry_table_present: bool,
 ) -> Result<()> {
@@ -671,20 +696,92 @@ fn hash_component(hasher: &mut IntegrityHasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+// Former public names, kept as plain aliases so existing embedders compile
+// unchanged. They will be marked `#[deprecated]` in a later release; new code
+// should use the `SchemaMigration*` names. "System schema" refers only to the
+// schema the HawDB engine owns.
+/// Former name of [`SchemaMigrationRegistry`].
+pub type SystemSchemaRegistry = SchemaMigrationRegistry;
+/// Former name of [`SchemaMigration`].
+pub type SystemSchemaMigration = SchemaMigration;
+/// Former name of [`SchemaMigrationReport`].
+pub type SystemSchemaUpgradeReport = SchemaMigrationReport;
+/// Former name of [`SchemaMigrationStatus`].
+pub type SystemSchemaStatus = SchemaMigrationStatus;
+
 #[cfg(test)]
 mod tests {
     use super::{
         engine_system_schema_registry, is_engine_system_schema_bootstrap,
         read_applied_system_schema_migrations, state_with_engine_system_schema,
         statement_writes_system_schema_registry, validate_engine_system_schema_state,
-        validate_system_schema_registry, SystemSchemaMigration, SystemSchemaRegistry,
+        validate_system_schema_registry, SchemaMigration, SchemaMigrationRegistry,
         ENGINE_SYSTEM_SCHEMA_OWNER,
     };
     use hawdb_storage::relational::RelationalState;
 
+    /// Checksums recorded by earlier releases must keep verifying: an
+    /// SQL-only migration hashes exactly as before Cypher sections existed.
+    /// The literal was computed on main before this change (d0f843719).
+    #[test]
+    fn sql_only_migration_checksum_is_unchanged_and_cypher_is_bound() {
+        let sql_only = SchemaMigration::new(
+            3,
+            "create_documents",
+            [
+                "CREATE TABLE documents (id TEXT PRIMARY KEY)",
+                "CREATE INDEX documents_id ON documents (id)",
+            ],
+        );
+        assert_eq!(
+            sql_only.checksum("nowledge.content_store"),
+            "49f206e403a6f05cf9bc6d09d6dc30634ecf1a6781bb2f9f4e68de951fcedc32"
+        );
+        assert_eq!(
+            sql_only
+                .clone()
+                .with_cypher(Vec::<String>::new())
+                .checksum("nowledge.content_store"),
+            sql_only.checksum("nowledge.content_store")
+        );
+        let with_cypher = sql_only
+            .clone()
+            .with_cypher(["CREATE INDEX ON :Memory(id)"]);
+        assert_ne!(
+            with_cypher.checksum("nowledge.content_store"),
+            sql_only.checksum("nowledge.content_store")
+        );
+        // A Cypher statement never hashes like an SQL statement of the same text.
+        let as_sql = SchemaMigration::new(
+            3,
+            "create_documents",
+            [
+                "CREATE TABLE documents (id TEXT PRIMARY KEY)",
+                "CREATE INDEX documents_id ON documents (id)",
+                "CREATE INDEX ON :Memory(id)",
+            ],
+        );
+        assert_ne!(
+            with_cypher.checksum("nowledge.content_store"),
+            as_sql.checksum("nowledge.content_store")
+        );
+        // A Cypher-only migration is valid; empty Cypher text is not.
+        let cypher_only = SchemaMigrationRegistry::new(
+            "nowledge.graph",
+            [SchemaMigration::new(1, "index", Vec::<String>::new())
+                .with_cypher(["CREATE INDEX ON :Memory(id)"])],
+        );
+        validate_system_schema_registry(&cypher_only).unwrap();
+        let blank = SchemaMigrationRegistry::new(
+            "nowledge.graph",
+            [SchemaMigration::new(1, "index", Vec::<String>::new()).with_cypher([" "])],
+        );
+        assert!(validate_system_schema_registry(&blank).is_err());
+    }
+
     #[test]
     fn migration_checksum_binds_owner_order_and_statement_boundaries() {
-        let migration = SystemSchemaMigration::new(
+        let migration = SchemaMigration::new(
             1,
             "create_documents",
             [
@@ -692,7 +789,7 @@ mod tests {
                 "CREATE INDEX documents_id",
             ],
         );
-        let reordered = SystemSchemaMigration::new(
+        let reordered = SchemaMigration::new(
             1,
             "create_documents",
             [
@@ -713,15 +810,11 @@ mod tests {
 
     #[test]
     fn registry_validation_requires_a_safe_contiguous_non_empty_contract() {
-        let valid = SystemSchemaRegistry::new(
+        let valid = SchemaMigrationRegistry::new(
             "nowledge.content",
             [
-                SystemSchemaMigration::new(
-                    1,
-                    "create_documents",
-                    ["CREATE TABLE documents (id TEXT)"],
-                ),
-                SystemSchemaMigration::new(
+                SchemaMigration::new(1, "create_documents", ["CREATE TABLE documents (id TEXT)"]),
+                SchemaMigration::new(
                     2,
                     "add_title",
                     ["ALTER TABLE documents ADD COLUMN title TEXT"],
@@ -731,25 +824,25 @@ mod tests {
         assert!(validate_system_schema_registry(&valid).is_ok());
 
         let invalid_registries = [
-            SystemSchemaRegistry::new(
+            SchemaMigrationRegistry::new(
                 "invalid owner",
-                [SystemSchemaMigration::new(
+                [SchemaMigration::new(
                     1,
                     "create_documents",
                     ["CREATE TABLE documents (id TEXT)"],
                 )],
             ),
-            SystemSchemaRegistry::new(
+            SchemaMigrationRegistry::new(
                 "nowledge.content",
-                [SystemSchemaMigration::new(
+                [SchemaMigration::new(
                     2,
                     "create_documents",
                     ["CREATE TABLE documents (id TEXT)"],
                 )],
             ),
-            SystemSchemaRegistry::new(
+            SchemaMigrationRegistry::new(
                 "nowledge.content",
-                [SystemSchemaMigration::new(1, "create_documents", ["  "])],
+                [SchemaMigration::new(1, "create_documents", ["  "])],
             ),
         ];
         for registry in invalid_registries {
@@ -813,13 +906,12 @@ mod tests {
         use super::{system_schema_migration_id, SystemSchemaLedger};
         use hawdb_core::Value;
 
-        let registry = SystemSchemaRegistry::new(
+        let registry = SchemaMigrationRegistry::new(
             "example.content",
-            (1..=10).map(|version| {
-                SystemSchemaMigration::new(version, "step", ["CREATE TABLE t (id TEXT)"])
-            }),
+            (1..=10)
+                .map(|version| SchemaMigration::new(version, "step", ["CREATE TABLE t (id TEXT)"])),
         );
-        let row = |owner: &str, migration: &SystemSchemaMigration| {
+        let row = |owner: &str, migration: &SchemaMigration| {
             vec![
                 Value::String(system_schema_migration_id(owner, migration.version())),
                 Value::String(owner.to_string()),
@@ -858,8 +950,10 @@ mod tests {
             (1..=10).collect::<Vec<_>>()
         );
         assert!(decoded.validate_registries(&[]).is_err());
-        let behind =
-            SystemSchemaRegistry::new(registry.owner(), registry.migrations()[..9].iter().cloned());
+        let behind = SchemaMigrationRegistry::new(
+            registry.owner(),
+            registry.migrations()[..9].iter().cloned(),
+        );
         assert!(decoded.validate_registries(&[behind]).is_err());
 
         assert!(ledger(&[]).unwrap().validate_engine().is_err());

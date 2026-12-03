@@ -62,7 +62,7 @@ fn checkpoint_units_canonical_decode_matches_independent_all_value_and_float_bit
     for value in values {
         let bytes = payload(&value, false);
         let ordinary = decode_node_with_property_spills(9, &bytes, None, Some(&keys)).unwrap();
-        let controlled = node(9, &bytes, None, &keys, &work).unwrap();
+        let controlled = node(9, &bytes, None, Some(&keys), &work).unwrap();
         assert_eq!(controlled.id, ordinary.id);
         assert_eq!(controlled.labels, ordinary.labels);
         assert_eq!(
@@ -72,7 +72,7 @@ fn checkpoint_units_canonical_decode_matches_independent_all_value_and_float_bit
         let bytes = payload(&value, true);
         let ordinary =
             decode_relationship_with_property_spills(17, &bytes, None, Some(&keys)).unwrap();
-        let controlled = relationship(17, &bytes, None, &keys, &work).unwrap();
+        let controlled = relationship(17, &bytes, None, Some(&keys), &work).unwrap();
         assert_eq!(controlled.id, ordinary.id);
         assert_eq!(controlled.source, ordinary.source);
         assert_eq!(controlled.target, ordinary.target);
@@ -119,13 +119,13 @@ fn checkpoint_units_canonical_decode_matches_independent_corrupt_record_rejectio
                         .is_err()
                 );
                 assert!(matches!(
-                    relationship(17, &bytes, None, &keys, &work),
+                    relationship(17, &bytes, None, Some(&keys), &work),
                     Err(CanonicalSegmentError::Corrupt(_))
                 ));
             } else {
                 assert!(decode_node_with_property_spills(9, &bytes, None, Some(&keys)).is_err());
                 assert!(matches!(
-                    node(9, &bytes, None, &keys, &work),
+                    node(9, &bytes, None, Some(&keys), &work),
                     Err(CanonicalSegmentError::Corrupt(_))
                 ));
             }
@@ -195,7 +195,7 @@ fn checkpoint_units_canonical_shared_record_backend_generated_byte_mutations_agr
                         )
                     };
                     let controlled = if is_relationship {
-                        relationship(17, &mutated, None, &keys, &work).map(|record| {
+                        relationship(17, &mutated, None, Some(&keys), &work).map(|record| {
                             (
                                 record.id.0,
                                 record.source.0,
@@ -206,7 +206,7 @@ fn checkpoint_units_canonical_shared_record_backend_generated_byte_mutations_agr
                             )
                         })
                     } else {
-                        node(9, &mutated, None, &keys, &work).map(|record| {
+                        node(9, &mutated, None, Some(&keys), &work).map(|record| {
                             (
                                 record.id.0,
                                 0,

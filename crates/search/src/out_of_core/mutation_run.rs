@@ -86,6 +86,7 @@ impl MutationRunBudget {
                     "search mutation-run working set requires {total} bytes, exceeding {}",
                     self.limit,
                 ),
+                retryable: false,
             }
             .into());
         }

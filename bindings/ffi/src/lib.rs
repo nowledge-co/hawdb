@@ -26,8 +26,44 @@
 //! may hop OS threads between calls. Every buffer the library writes is
 //! heap-allocated and must be released exactly once with
 //! [`hawdb_buffer_free`]. On failure a query fills `err_out` with a JSON
-//! object `{"kind": "<engine error kind>", "message": "<text>"}` carrying
-//! the same error kind the engine reports; a failed statement leaves the
+//! object `{"kind": "<engine error code>", "message": "<text>"}`. `kind` is
+//! the engine's stable `HawDBError::code()` (or a contract kind such as
+//! `invalid_argument`). Retryable errors (`HawDBError::is_retryable()`: busy,
+//! a retryable admission refusal, a transaction conflict; nothing was
+//! applied) also carry `"retryable": true`; the key is absent otherwise.
+//! A busy or admission refusal may repeat the same call; a transaction
+//! conflict must roll back and rerun the whole transaction.
+//! A `runtime_admission_refused` error carries the refused resource's reason
+//! code as `"reason"`. A `storage_permission_denied` error also carries `"reason"`
+//! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
+//! engine knew which file or directory was refused.
+//! A `search_projection_rebuild_required` error (an out-of-core search
+//! projection that must be rebuilt from the graph, for example because its
+//! active manifest reached the manifest limit; not storage corruption and
+//! not retryable) carries `"reason"` (`manifest_limit_exceeded`) and
+//! `"path"`, the projection directory, when the engine knew it.
+//! A `live_overlay_limit_exceeded` error (a commit the bounded relational
+//! live overlay could not hold; nothing was written) also carries a
+//! `"live_overlay_limit"` object: `overlay` (`row` or `index`),
+//! `single_commit` (`true`: the commit alone exceeds the limits, split it;
+//! `false`: a checkpoint that drains the overlay makes room), `commit_entries`
+//! and `commit_bytes` (what the commit adds, `null` when unknown),
+//! `commit_is_lower_bound` (`true` when capture stopped at the limit, so the
+//! commit is at least that large), `retained_entries` and
+//! `retained_bytes` (what the overlay already holds; `null` for a single
+//! commit), and `max_entries` and `max_bytes`.
+//! An `out_of_core_delta_limit_exceeded` error (an out-of-core graph
+//! mutation the bounded delta could not admit; nothing was written) also
+//! carries an `"out_of_core_delta_limit"` object, and a `wal_limit_exceeded`
+//! error (a write refused because the WAL reached `max_wal_bytes`; nothing
+//! was appended) a `"wal_limit"` object. Both hold `cause` (`over_limit` or
+//! `storage_pressure`), `current_bytes`, `projected_bytes` and `limit_bytes`,
+//! plus what the write adds: `mutation_bytes` for the delta, `append_bytes`
+//! for the WAL. They are retryable (checkpoint, then retry the same write)
+//! exactly when the write is admitted after a checkpoint, i.e. stays below
+//! the storage-pressure deferral threshold (90% of `limit_bytes`) on an empty
+//! delta or a fresh WAL; otherwise split the write or raise the limit.
+//! Hosts must ignore keys they do not know. A failed statement leaves the
 //! database handle usable. Passing NULL for an out parameter discards that
 //! output.
 
@@ -64,6 +100,8 @@ pub use transaction::*;
 
 #[cfg(test)]
 mod concurrency_tests;
+#[cfg(test)]
+mod counters_tests;
 #[cfg(test)]
 mod dump_tests;
 #[cfg(test)]
@@ -159,7 +197,21 @@ pub struct HawdbBuffer {
 struct FfiError {
     kind: String,
     message: String,
+    /// Whether retrying the whole call (or transaction) can succeed
+    /// unchanged; see `HawDBError::is_retryable`.
+    retryable: bool,
     resource_budget: Option<serde_json::Value>,
+    /// `reason` (and, when known, `path`) of an error that has one: a
+    /// `storage_permission_denied` refusal or a `runtime_admission_refused`
+    /// one. Boxed to keep the error small.
+    reason_fields: Option<Box<ReasonFields>>,
+    /// The typed limit of a `live_overlay_limit_exceeded` refusal. Boxed to
+    /// keep the error small.
+    live_overlay_limit: Option<Box<hawdb::LiveOverlayLimitError>>,
+    /// The typed limit of an `out_of_core_delta_limit_exceeded` or
+    /// `wal_limit_exceeded` refusal: its JSON key and object. Boxed to keep
+    /// the error small.
+    storage_limit: Option<Box<(&'static str, serde_json::Value)>>,
 }
 
 impl FfiError {
@@ -169,7 +221,11 @@ impl FfiError {
         Self {
             kind: "invalid_argument".to_string(),
             message: message.into(),
+            retryable: false,
             resource_budget: None,
+            reason_fields: None,
+            live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -178,7 +234,11 @@ impl FfiError {
         Self {
             kind: "no_transaction".to_string(),
             message: message.into(),
+            retryable: false,
             resource_budget: None,
+            reason_fields: None,
+            live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -187,7 +247,11 @@ impl FfiError {
         Self {
             kind: "transaction_open".to_string(),
             message: message.into(),
+            retryable: false,
             resource_budget: None,
+            reason_fields: None,
+            live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
@@ -195,23 +259,42 @@ impl FfiError {
         Self {
             kind: "panic".to_string(),
             message: "hawdb: panic while executing statement".to_string(),
+            retryable: false,
             resource_budget: None,
+            reason_fields: None,
+            live_overlay_limit: None,
+            storage_limit: None,
         }
     }
 
     /// A query error carrying the engine's own kind: the `HawDBError`
     /// variant for database failures, `admission` or `stopped` otherwise.
     fn query(error: &EmbeddedQueryError) -> Self {
-        let kind = match error {
-            EmbeddedQueryError::Database(inner) => variant_name(inner),
-            EmbeddedQueryError::Admission(_) => "admission".to_string(),
-            EmbeddedQueryError::Stopped(_) => "stopped".to_string(),
+        let (kind, retryable) = match error {
+            EmbeddedQueryError::Database(inner) => (inner.code().to_string(), inner.is_retryable()),
+            EmbeddedQueryError::Admission(admission) => {
+                ("admission".to_string(), admission.is_retryable())
+            }
+            EmbeddedQueryError::Stopped(_) => ("stopped".to_string(), false),
         };
         Self {
             kind,
             message: error.to_string(),
+            retryable,
             resource_budget: match error {
                 EmbeddedQueryError::Database(inner) => resource_budget_json(inner),
+                _ => None,
+            },
+            reason_fields: match error {
+                EmbeddedQueryError::Database(inner) => reason_fields(inner),
+                _ => None,
+            },
+            live_overlay_limit: match error {
+                EmbeddedQueryError::Database(inner) => live_overlay_limit(inner),
+                _ => None,
+            },
+            storage_limit: match error {
+                EmbeddedQueryError::Database(inner) => storage_limit(inner),
                 _ => None,
             },
         }
@@ -219,10 +302,75 @@ impl FfiError {
 
     fn open(error: &HawDBError) -> Self {
         Self {
-            kind: variant_name(error),
+            kind: error.code().to_string(),
             message: error.to_string(),
+            retryable: error.is_retryable(),
             resource_budget: resource_budget_json(error),
+            reason_fields: reason_fields(error),
+            live_overlay_limit: live_overlay_limit(error),
+            storage_limit: storage_limit(error),
         }
+    }
+}
+
+#[derive(Debug)]
+struct ReasonFields {
+    reason: &'static str,
+    path: Option<String>,
+}
+
+fn reason_fields(error: &HawDBError) -> Option<Box<ReasonFields>> {
+    match error {
+        HawDBError::StoragePermissionDenied { reason, path, .. } => Some(Box::new(ReasonFields {
+            reason: reason.as_str(),
+            path: path.as_ref().map(|path| path.display().to_string()),
+        })),
+        HawDBError::SearchProjectionRebuildRequired {
+            reason, projection, ..
+        } => Some(Box::new(ReasonFields {
+            reason: reason.as_str(),
+            path: projection
+                .as_ref()
+                .map(|projection| projection.display().to_string()),
+        })),
+        HawDBError::RuntimeAdmissionRefused(refusal) => Some(Box::new(ReasonFields {
+            reason: refusal.code,
+            path: None,
+        })),
+        _ => None,
+    }
+}
+
+fn live_overlay_limit(error: &HawDBError) -> Option<Box<hawdb::LiveOverlayLimitError>> {
+    match error {
+        HawDBError::LiveOverlayLimitExceeded { limit, .. } => Some(limit.clone()),
+        _ => None,
+    }
+}
+
+fn storage_limit(error: &HawDBError) -> Option<Box<(&'static str, serde_json::Value)>> {
+    match error {
+        HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } => Some(Box::new((
+            "out_of_core_delta_limit",
+            json!({
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "mutation_bytes": limit.mutation_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+            }),
+        ))),
+        HawDBError::WalLimitExceeded { limit, .. } => Some(Box::new((
+            "wal_limit",
+            json!({
+                "cause": limit.cause.as_str(),
+                "current_bytes": limit.current_bytes,
+                "append_bytes": limit.append_bytes,
+                "projected_bytes": limit.projected_bytes,
+                "limit_bytes": limit.limit_bytes,
+            }),
+        ))),
+        _ => None,
     }
 }
 
@@ -240,26 +388,6 @@ fn resource_budget_json(error: &HawDBError) -> Option<serde_json::Value> {
         "budget": budget.budget,
         "budget_option": budget.budget_option,
     }))
-}
-
-/// Extract the enum variant name of an error as snake_case, e.g.
-/// `CapabilityUnavailable` -> `capability_unavailable`. Derived from the
-/// `Debug` representation so it stays in sync with the engine's taxonomy.
-fn variant_name(error: &impl std::fmt::Debug) -> String {
-    let text = format!("{error:?}");
-    let end = text.find(['(', ' ', '{']).unwrap_or(text.len());
-    let mut snake = String::with_capacity(end + 4);
-    for (index, ch) in text[..end].chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if index > 0 {
-                snake.push('_');
-            }
-            snake.push(ch.to_ascii_lowercase());
-        } else {
-            snake.push(ch);
-        }
-    }
-    snake
 }
 
 /// Write `text` into `*out` as a heap-allocated buffer. A NULL `out`
@@ -307,8 +435,36 @@ unsafe fn clear_buffer(out: *mut HawdbBuffer) {
 /// `err_out` must be NULL or point to writable [`HawdbBuffer`] storage.
 unsafe fn set_error(err_out: *mut HawdbBuffer, error: FfiError) {
     let mut payload = json!({ "kind": error.kind, "message": error.message });
+    // Additive: only retryable errors carry the key, so every other error
+    // keeps its existing shape. Absent means not retryable.
+    if error.retryable {
+        payload["retryable"] = json!(true);
+    }
     if let Some(budget) = error.resource_budget {
         payload["resource_budget"] = budget;
+    }
+    if let Some(fields) = error.reason_fields {
+        payload["reason"] = json!(fields.reason);
+        if let Some(path) = fields.path {
+            payload["path"] = json!(path);
+        }
+    }
+    if let Some(limit) = error.live_overlay_limit {
+        payload["live_overlay_limit"] = json!({
+            "overlay": limit.overlay.as_str(),
+            "single_commit": limit.single_commit,
+            "commit_entries": limit.commit_entries,
+            "commit_bytes": limit.commit_bytes,
+            "commit_is_lower_bound": limit.commit_is_lower_bound,
+            "retained_entries": limit.retained_entries,
+            "retained_bytes": limit.retained_bytes,
+            "max_entries": limit.max_entries,
+            "max_bytes": limit.max_bytes,
+        });
+    }
+    if let Some(limit) = error.storage_limit {
+        let (key, value) = *limit;
+        payload[key] = value;
     }
     unsafe { set_buffer(err_out, payload) };
 }
@@ -467,14 +623,49 @@ fn json_to_value(value: &serde_json::Value) -> Result<Value, String> {
 }
 
 /// Materialize a [`QueryOutput`] into the result envelope:
-/// `{"columns": [...], "rows": [[...], ...]}`.
+/// `{"columns": [...], "rows": [[...], ...], "counters": {...}}`.
 fn output_to_json(output: &QueryOutput) -> serde_json::Value {
     let columns = output.schema().columns();
     let rows: Vec<serde_json::Value> = output
         .value_rows()
         .map(|row| serde_json::Value::Array(row.iter().map(value_to_json).collect()))
         .collect();
-    json!({ "columns": columns, "rows": rows })
+    json!({
+        "columns": columns,
+        "rows": rows,
+        "counters": counters_to_json(&output.counters),
+    })
+}
+
+/// The envelope's `"counters"` object: every [`hawdb::QueryCounters`] field
+/// under its Rust name, always present, so hosts never test for absent keys.
+fn counters_to_json(counters: &hawdb::QueryCounters) -> serde_json::Value {
+    let hawdb::QueryCounters {
+        nodes_created,
+        nodes_deleted,
+        relationships_created,
+        relationships_deleted,
+        properties_set,
+        labels_added,
+        labels_removed,
+        indexes_added,
+        indexes_removed,
+        constraints_added,
+        constraints_removed,
+    } = *counters;
+    json!({
+        "nodes_created": nodes_created,
+        "nodes_deleted": nodes_deleted,
+        "relationships_created": relationships_created,
+        "relationships_deleted": relationships_deleted,
+        "properties_set": properties_set,
+        "labels_added": labels_added,
+        "labels_removed": labels_removed,
+        "indexes_added": indexes_added,
+        "indexes_removed": indexes_removed,
+        "constraints_added": constraints_added,
+        "constraints_removed": constraints_removed,
+    })
 }
 
 /// Open a HawDB database at `path`, creating it if needed.
@@ -614,8 +805,21 @@ pub unsafe extern "C" fn hawdb_close(db: *mut HawdbDatabase) {
 /// tagged forms `{"$binary": "<base64>"}` and `{"$uuid": "<text>"}`).
 ///
 /// On success returns true and `result_out` receives the result envelope
-/// `{"columns": [...], "rows": [[...], ...]}`; on failure returns false
-/// and `err_out` receives `{"kind", "message"}`.
+/// `{"columns": [...], "rows": [[...], ...], "counters": {...}}`; on
+/// failure returns false and `err_out` receives `{"kind", "message"}`.
+///
+/// `"counters"` holds the write operations the statement executed, as
+/// non-negative integers under every key: `nodes_created`, `nodes_deleted`,
+/// `relationships_created`, `relationships_deleted`, `properties_set`,
+/// `labels_added`, `labels_removed`, `indexes_added`, `indexes_removed`,
+/// `constraints_added` and `constraints_removed`. They count writes
+/// executed, not data changed (`SET n.p = v` counts 1 even when `n.p`
+/// already equals `v`). A read, a pattern that matches nothing, every SQL
+/// statement and a transaction commit report all zeros, but
+/// `properties_set == 0` does not imply that nothing matched.
+/// `labels_removed`, `indexes_removed` and `constraints_removed` stay 0
+/// until the Cypher dialect parses `REMOVE` and `DROP`. Hosts must ignore
+/// envelope keys they do not know.
 ///
 /// # Safety
 /// `db` must be a live [`hawdb_open`] handle; `cypher` and `params_json`

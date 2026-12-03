@@ -127,7 +127,10 @@ impl<'a> ProjectionAdmission<'a> {
         result.map_err(|error| self.refusal(error))
     }
 
-    fn charge_work(&self, units: usize) -> std::result::Result<(), CanonicalSegmentError> {
+    pub(super) fn charge_work(
+        &self,
+        units: usize,
+    ) -> std::result::Result<(), CanonicalSegmentError> {
         self.work
             .charge_work(units)
             .map_err(|error| self.refusal(error))

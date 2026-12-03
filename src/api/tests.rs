@@ -52,9 +52,13 @@ mod augmentation_jobs_interrupt;
 mod augmentation_jobs_lifecycle;
 mod augmentation_jobs_reads;
 mod background_maintenance;
+mod block_checkpoint;
 mod canonical_snapshot;
+mod cartesian_predicate_pushdown;
 #[cfg(feature = "background-maintenance")]
 mod checkpoint_beside_queued_waiters;
+#[cfg(feature = "background-maintenance")]
+mod checkpoint_owner_queue;
 mod community_assignments;
 mod community_cleanup;
 mod community_lifecycle;
@@ -91,6 +95,7 @@ mod hidden_row_id;
 mod identity_group_keys;
 #[cfg(feature = "test-support")]
 pub(super) mod immutable_retirement_reads;
+mod index_twin_differential;
 mod induced_edge_reads;
 mod joint_ndv_statistics;
 mod knowledge_community_entity_visibility;
@@ -139,7 +144,9 @@ mod kuzu_string_cast;
 mod label_lifecycle;
 mod list_functions;
 mod list_literals;
+mod live_overlay_report;
 mod load_csv;
+mod logical_record_bytes;
 mod materialized_views;
 mod meeting_join;
 mod mem_query_contract;
@@ -148,16 +155,19 @@ mod merge_nodes;
 mod merge_relationships;
 mod multi_with_normalization;
 mod mutation_guards;
+mod mutation_index_seek;
 mod mutation_persistence;
 mod mutation_returns;
 mod neighbor_reads;
 mod node_column_lookup_conjuncts;
 mod nowledge_graph_adapter;
 mod object_reclamation;
+mod ooc_index_projection;
 mod optional_match;
 mod order_by_expressions;
 mod ordered_composite;
 mod ordered_range;
+mod out_of_core_delta_and_wal_limit_errors;
 mod out_of_core_labeled_expand;
 mod out_of_core_relationship_set;
 mod pagerank;
@@ -166,15 +176,18 @@ mod pattern_expressions;
 mod pattern_identity_imports;
 mod point_read_reuse;
 mod predicates;
+mod pressure_snapshot_cost;
 mod projected_graph_artifacts;
 mod projected_graph_execution;
 mod projection_generations;
 mod property_defaults;
 mod published_object_verification;
 mod qos_admission_refusals;
+mod query_counters;
 mod query_execution;
 mod query_observability;
 mod race;
+mod read_only_zero_writes;
 mod read_transactions;
 mod relational_access_cost;
 mod relational_checkpoint_format;
@@ -184,6 +197,7 @@ mod relational_explain_output;
 mod relational_from_scopes;
 mod relational_having;
 mod relational_intermediate_row_limit;
+mod relational_live_overlay_limit_error;
 mod relational_octet_length;
 mod relational_ordering;
 mod relational_overlay_scans;
@@ -231,9 +245,11 @@ mod source_revisions;
 mod sql_current_timestamp;
 mod sql_timestamp;
 mod statistics;
+mod statistics_refresh_policy;
 mod storage_recovery;
 mod synthesized_source_reads;
 mod system_introspection;
+mod system_schema_cypher;
 mod system_schema_registry;
 mod system_variables;
 mod temporal;
@@ -2823,13 +2839,12 @@ fn idempotent_raw_insert_and_dirty_mark_commit_atomically_on_both_paths() {
 fn assert_background_refusal(error: &HawDBError, requested: u64, available: u64, retryable: bool) {
     assert_eq!(
         error,
-        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal {
-            code: "background_task_saturated",
+        &HawDBError::RuntimeAdmissionRefused(crate::RuntimeAdmissionRefusal::new(
+            "background_task_saturated",
             requested,
             available,
-            retryable,
-            waited: None,
-        }),
+            retryable
+        )),
         "{error}"
     );
 }

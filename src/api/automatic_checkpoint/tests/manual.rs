@@ -189,7 +189,7 @@ fn complete_manual<T: ManualHost>(
     assert_eq!(reopened.query(VALUES).unwrap().rows, expected(&[1, 2]));
 }
 
-fn copy_project(source: &std::path::Path, target: &std::path::Path) {
+pub(super) fn copy_project(source: &std::path::Path, target: &std::path::Path) {
     for entry in std::fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
         let destination = target.join(entry.file_name());
@@ -346,7 +346,7 @@ fn concurrent_manual_during_automatic_preparation_resumes_automatic_progress() {
     overlap(true);
 }
 
-fn complete_while_pending<T: ManualHost>(
+fn complete_after_release<T: ManualHost>(
     fixture: &Fixture,
     mut host: T,
     mut old: DatabaseReadTransaction,
@@ -354,7 +354,11 @@ fn complete_while_pending<T: ManualHost>(
     governor: &RuntimeGovernor,
 ) {
     let before = host.watermark();
-    assert!(control.lock().unwrap().pending.is_some());
+    // Intentionally reverses the old "keep the parked candidate's memory"
+    // design per #2081 ("hold nothing while queued"): the refused candidate
+    // was released, and the manual checkpoint still completes.
+    assert!(control.lock().unwrap().pending.is_none());
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     // Background admission stays unavailable throughout the manual operation.
     host.checkpoint().unwrap();
     let after = host.watermark();
@@ -402,6 +406,9 @@ fn pending_manual(concurrent: bool) {
     let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
     let control = db.runtime.checkpoint_control_for_test();
     let governor = governor(512 * 1024 * 1024);
+    // Pressure refuses charges beyond the up-front floor; this case needs one
+    // on a small store, so it runs without the floor (#2081).
+    control.lock().unwrap().floor_for_test = Some(0);
     db.set_runtime_governor(governor.clone());
     let (sealed, observation) = std::sync::mpsc::channel();
     let (resume, continuation) = std::sync::mpsc::channel();
@@ -418,12 +425,19 @@ fn pending_manual(concurrent: bool) {
     let mut resources = governor.snapshot().resources;
     resources.memory.pressure = hawdb_qos::RuntimeMemoryPressure::Critical;
     governor.update_resources(resources);
+    // Freeze the owner's backoff clock so no retry starts while asserting.
+    control.set_frontend_time(Instant::now());
     resume.send(()).unwrap();
     wait_for(&db, |report| report.deferred_attempts > 0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while control.lock().unwrap().phase != Phase::Idle {
+        assert!(Instant::now() < deadline, "owner did not release");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     if concurrent {
-        complete_while_pending(&fixture, db.into_concurrent(), old, &control, &governor);
+        complete_after_release(&fixture, db.into_concurrent(), old, &control, &governor);
     } else {
-        complete_while_pending(&fixture, db, old, &control, &governor);
+        complete_after_release(&fixture, db, old, &control, &governor);
     }
 }
 
@@ -511,12 +525,12 @@ fn denied_retirement_manual(concurrent: bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = control.lock().unwrap();
-        if state.retired.is_some() && state.report.deferred_attempts > 0 {
+        if state.retired.is_none() && state.phase == Phase::Idle {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "retirement did not defer: {:?}",
+            "concurrency-only retirement did not complete: {:?}",
             state.report
         );
         drop(state);
@@ -530,11 +544,11 @@ fn denied_retirement_manual(concurrent: bool) {
 }
 
 #[test]
-fn ordinary_manual_completes_while_adopted_retirement_admission_is_denied() {
+fn ordinary_manual_completes_after_gc_under_critical_background_pressure() {
     denied_retirement_manual(false);
 }
 
 #[test]
-fn concurrent_manual_completes_while_adopted_retirement_admission_is_denied() {
+fn concurrent_manual_completes_after_gc_under_critical_background_pressure() {
     denied_retirement_manual(true);
 }

@@ -55,6 +55,8 @@ impl selected_body::Consumer for Capture<'_> {
     }
 
     fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+        #[cfg(test)]
+        super::stop_after::copied();
         checkpoint(self.task)?;
         let bytes = streamed::record_len(receipt.header.header(), receipt.body_bytes)?
             .checked_add(16)
@@ -110,6 +112,7 @@ pub(super) fn copy(
     writer: &mut SearchOutOfCoreGenerationWriter,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
+    mut gate: Option<&mut SliceGate<'_>>,
 ) -> Result<SearchOutOfCoreMetrics> {
     let body_path = crate::build_memory::path::OwnedPath::join(
         &writer.stage.path,
@@ -257,6 +260,9 @@ pub(super) fn copy(
             return Err(HawDBError::Storage(
                 "duplicate visible document during compaction".into(),
             ));
+        }
+        if let Some(gate) = gate.as_deref_mut() {
+            gate.admit(task)?;
         }
         let (header, body, bytes) = record.into_body()?;
         writer.push_admitted_reader(

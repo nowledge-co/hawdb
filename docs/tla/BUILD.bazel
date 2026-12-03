@@ -62,6 +62,19 @@ alias(
 
 [
     tla_check(
+        name = "HawDBBlockReclamation" + control + "_check",
+        module = "HawDBBlockReclamation.tla",
+        config = "mutants/HawDBBlockReclamation" + control + ".cfg",
+        expect = "invariant_violation",
+        tags = ["manual"],
+        timeout_seconds = 1800,
+        tlc_args = ["-cleanup", "-workers", "auto"],
+    )
+    for control in ["RemoveLiveBlock", "DropPreviousGeneration"]
+]
+
+[
+    tla_check(
         name = "HawDBSearchStageCleanup" + control + "_check",
         module = "HawDBSearchStageCleanup.tla",
         config = "mutants/HawDBSearchStageCleanup" + control + ".cfg",

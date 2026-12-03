@@ -244,6 +244,7 @@ pub(super) fn operators() -> Vec<(PhysicalPlan, bool)> {
             },
             true,
         ),
+        (PhysicalPlan::CreateNodes { nodes: Vec::new() }, false),
         (
             PhysicalPlan::CreateNode {
                 label: String::new(),

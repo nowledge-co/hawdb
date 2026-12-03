@@ -261,11 +261,40 @@ impl DurableStore {
         }
     }
 
+    /// Refuses to discard a generation published state references (#2081).
+    /// `self` is the candidate's private mount, so on-disk state is the
+    /// authority: the branch head's sealed-root manifest for a branch-root
+    /// store (which has no local manifest), else the local `manifest.hawdb`.
+    /// A prepared generation is always newer than the published one; a crash
+    /// before or during the removal leaves only unreferenced files, which the
+    /// next preparation of that generation replaces.
+    fn ensure_prepared_generation_unpublished(&self, generation: u64) -> Result<()> {
+        let manifest = match &self.branch_runtime {
+            Some(branch) => Some(branch.published_manifest()?),
+            None if self.manifest_path.try_exists()? => {
+                Some(DurableManifest::load(&self.manifest_path)?)
+            }
+            None => None,
+        };
+        if manifest.is_some_and(|manifest| {
+            manifest.checkpoint_generation == Some(generation)
+                || manifest.graph_artifact_generation == Some(generation)
+                || manifest.wal_generation == generation
+        }) {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "refusing to discard checkpoint generation {generation}: published state \
+                 references it"
+            )));
+        }
+        Ok(())
+    }
+
     pub(in crate::store) fn discard_prepared_checkpoint(
         &self,
         generation: u64,
         staging_path: &Path,
     ) -> Result<()> {
+        self.ensure_prepared_generation_unpublished(generation)?;
         let _descriptor_operation = self.file_descriptor_context().internal_operation()?;
         for file in [
             checkpoint_generation_file(generation),
@@ -346,6 +375,7 @@ impl DurableStore {
             checkpoint,
             relational_checkpoint: _,
             canonical_manifest,
+            checkpoint_block_manifest,
             canonical_adjacency,
             property_spill_manifest,
             property_projection_manifest,
@@ -364,6 +394,12 @@ impl DurableStore {
             canonical_manifest_encoded_len: Some(canonical_manifest.encoded_len),
             canonical_manifest_encoded_checksum: Some(canonical_manifest.encoded_checksum),
             canonical_manifest_encoded_sha256: Some(canonical_manifest.encoded_sha256),
+            checkpoint_block_manifest_format_version: checkpoint_block_manifest
+                .map(|reference| reference.format_version),
+            checkpoint_block_manifest_encoded_len: checkpoint_block_manifest
+                .map(|reference| reference.byte_length),
+            checkpoint_block_manifest_encoded_sha256: checkpoint_block_manifest
+                .map(|reference| reference.sha256),
             canonical_adjacency_generation_artifacts: Some(canonical_adjacency.generation),
             property_spill_manifest_encoded_len: Some(property_spill_manifest.encoded_len),
             property_spill_manifest_encoded_checksum: Some(
@@ -469,6 +505,7 @@ impl DurableStore {
         self.canonical_manifest_encoded_len = manifest.canonical_manifest_encoded_len;
         self.canonical_manifest_encoded_checksum = manifest.canonical_manifest_encoded_checksum;
         self.canonical_manifest_encoded_sha256 = manifest.canonical_manifest_encoded_sha256;
+        self.checkpoint_block_manifest = manifest.checkpoint_block_manifest_reference();
         self.canonical_adjacency_generation_artifacts =
             manifest.canonical_adjacency_generation_artifacts;
         self.property_spill_manifest_encoded_len = manifest.property_spill_manifest_encoded_len;
@@ -509,6 +546,9 @@ impl DurableStore {
             GraphManifestOpenBudget::new(self.max_graph_manifest_open_bytes);
         self.canonical_segments = load_published_canonical_segments(
             &self.root_path,
+            self.branch_runtime
+                .as_ref()
+                .map(|branch| branch.immutable_store_root()),
             manifest,
             Arc::clone(&self.segment_cache),
             self.store_id,

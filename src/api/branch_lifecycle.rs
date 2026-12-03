@@ -1238,7 +1238,8 @@ mod tests {
         assert!(matches!(
             child_context.query_sql("USE BRANCH main"),
             Err(HawDBError::BranchBusy {
-                resource: "unfinished background work"
+                resource: "unfinished background work",
+                ..
             })
         ));
         assert_eq!(child_context.derived_artifact_jobs(), vec![job]);
@@ -2688,7 +2689,7 @@ impl From<BranchLifecycleError> for HawDBError {
             return error;
         }
         if let BranchLifecycleError::SourceBusy(resource) = error {
-            return HawDBError::BranchBusy { resource };
+            return HawDBError::branch_busy(resource);
         }
         if matches!(
             error,
@@ -2699,9 +2700,7 @@ impl From<BranchLifecycleError> for HawDBError {
                     )
                 )
         ) {
-            return HawDBError::BranchBusy {
-                resource: "target runtime or project metadata",
-            };
+            return HawDBError::branch_busy("target runtime or project metadata");
         }
         if let BranchLifecycleError::Admission(
             hawdb_storage::store::BranchAdmissionError::Recovery(error),

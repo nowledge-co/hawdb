@@ -318,7 +318,7 @@ These rules are what lets every later release read a version 1 dump:
 
 ## System schema registries
 
-A host that registers a `SystemSchemaRegistry` has its installed migrations
+A host that registers a `SchemaMigrationRegistry` has its installed migrations
 recorded in `hawdb_schema_migrations`. The dump carries those records and the
 tables the migrations created, like any other table; it does not carry the
 migrations themselves, which belong to the host. After import the host opens
@@ -350,7 +350,7 @@ values in a dump detect damage, not a deliberate rewrite, so a dump deserves
 the trust of the place it was kept, as a database directory does. The host's
 registry is what decides:
 
-- `Database::import_logical_dump_with_system_schema(src, dest, &options,
+- `Database::import_logical_dump_with_schema_migrations(src, dest, &options,
   &registries)` verifies the records before anything is written. Every
   application owner in the dump must be one of `registries`, and its records a
   checksum-verified prefix of that registry. A missing owner, a changed
@@ -368,7 +368,7 @@ The registry verifies the identity of the migrations, not the tables. As for a
 database opened in place, import does not compare the tables in the dump with
 what the migrations would create. A rewritten dump can carry records with
 exactly the host's checksums but lack or change the tables they describe. Both
-the open and `import_logical_dump_with_system_schema` accept it, because they
+the open and `import_logical_dump_with_schema_migrations` accept it, because they
 detect only migration definitions that differ from the host's.
 
 ## Publication
@@ -469,7 +469,7 @@ tracked under issue #1655.
 | `hawdb::PERSISTENT_FORMAT_VERSION`, `persistent_format_version()` | `uint32_t hawdb_format_version(void)` | `library.formatVersion()` |
 | `hawdb::LOGICAL_DUMP_FORMAT_VERSION` | `uint32_t hawdb_dump_format_version(void)` | `library.dumpFormatVersion()` |
 | `Database::export_logical_dump(dest)`, `DatabaseReadTransaction::export_logical_dump(dest, &options)`, `HawDBEmbedded::export_logical_dump(dest)` | `bool hawdb_export(db, dest, dest_len, report_out, err_out)` | `database.export(dest)` |
-| `Database::import_logical_dump_with_system_schema(src, dest, &options, &registries)` | none | none |
+| `Database::import_logical_dump_with_schema_migrations(src, dest, &options, &registries)` | none | none |
 | `Database::import_logical_dump(src, dest)`, `HawDBEmbedded::import_logical_dump(src, dest)` | `bool hawdb_import(src, src_len, dest, dest_len, report_out, err_out)` | `library.import(src, dest)` |
 | `hawdb::verify_logical_dump(path)` | `bool hawdb_verify_dump(path, path_len, report_out, err_out)` | `library.verifyDump(path)` |
 | `hawdb::confirm_logical_dump_publication(dest)` | `bool hawdb_confirm_dump_publication(dest, dest_len, err_out)` | `library.confirmDumpPublication(dest)` |

@@ -45,48 +45,48 @@ jobs:
         run: cargo check -p hawdb-qualification
 
       - name: Test resource detection
-        run: cargo test -p hawdb-qos resource::tests
+        run: bash scripts/cargo-test-checked.sh -p hawdb-qos resource::tests
 
       - name: Test cgroup v2 detection
-        run: cargo test -p hawdb-cgroup
+        run: bash scripts/cargo-test-checked.sh -p hawdb-util cgroup::tests
 
       - name: Test expression IR
-        run: cargo test -p hawdb-expression
+        run: bash scripts/cargo-test-checked.sh -p hawdb-expression
 
       - name: Test telemetry contract
-        run: cargo test -p hawdb-telemetry
+        run: bash scripts/cargo-test-checked.sh -p hawdb-telemetry
 
       - name: Test process memory metrics
-        run: cargo test -p hawdb-qos process_memory::tests
+        run: bash scripts/cargo-test-checked.sh -p hawdb-qos process_memory::tests
 
       - name: Test embedded process RSS admission and native recovery
         run: |
           cargo clippy --locked -p hawdb --features tokio-runtime --test process_memory_policy_contract -- -D warnings
-          cargo test --locked -p hawdb --features tokio-runtime --test process_memory_policy_contract -- --nocapture
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --test process_memory_policy_contract -- --nocapture
 
       - name: Test Tokio adapter
-        run: cargo test -p hawdb-runtime-tokio
+        run: bash scripts/cargo-test-checked.sh -p hawdb-runtime-tokio
 
       - name: Test admitted planning
-        run: cargo test -p hawdb --features tokio-runtime --lib api::query_runtime::tests
+        run: bash scripts/cargo-test-checked.sh -p hawdb --features tokio-runtime --lib api::query_runtime::tests
 
       - name: Test synchronous query entrypoints
-        run: cargo test -p hawdb --features tokio-runtime --lib embedded::tests
+        run: bash scripts/cargo-test-checked.sh -p hawdb --features tokio-runtime --lib embedded::tests
 
       - name: Test native indexed node view ownership
-        run: cargo test --locked -p hawdb --features tokio-runtime --lib api::retained_query::node::tests -- --nocapture
+        run: bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib api::retained_query::node::tests -- --nocapture
 
       - name: Test immutable catalog symbol ownership
-        run: cargo test --locked -p hawdb-core --lib schema::tests
+        run: bash scripts/cargo-test-checked.sh --locked -p hawdb-core --lib schema::tests
 
       - name: Test request context constraints
         run: |
-          cargo test --locked -p hawdb-core --lib cancellation::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb-core --lib cancellation::
 
       - name: Test shared query request contracts
         run: |
-          cargo test --locked -p hawdb --lib api::query_request::
-          cargo test --locked -p hawdb --features acl --lib api::query_request::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --lib api::query_request::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features acl --lib api::query_request::
 
       - name: Test prepared source admission and private query fixtures
         run: |
@@ -98,25 +98,25 @@ jobs:
 
       - name: Test borrowed result delivery
         run: |
-          cargo test --locked -p hawdb-executor --lib result_delivery::tests::borrowed::
-          cargo test --locked -p hawdb-executor --lib numeric::
-          cargo test --locked -p hawdb --lib api::tests::query_execution::read_transaction_exposes_validated_compact_borrowed_rows
-          cargo test --locked -p hawdb --lib api::tests::query_execution::read_transaction_borrowed_stream_refuses_limits_without_delivering_a_prefix
-          cargo test --locked -p hawdb --lib api::tests::query_execution::native_numeric_results_preserve_borrowing_validation_and_owned_parity
+          bash scripts/cargo-test-checked.sh --locked -p hawdb-executor --lib result_delivery::tests::borrowed::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb-executor --lib numeric::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --lib api::tests::query_execution::read_transaction_exposes_validated_compact_borrowed_rows
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --lib api::tests::query_execution::read_transaction_borrowed_stream_refuses_limits_without_delivering_a_prefix
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --lib api::tests::query_execution::native_numeric_results_preserve_borrowing_validation_and_owned_parity
 
       - name: Test Tokio query entrypoints
         run: |
-          cargo test --locked -p hawdb --features tokio-runtime --lib embedded_tokio::
-          cargo test --locked -p hawdb --features tokio-runtime,acl --lib embedded_tokio::request_tests
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib embedded_tokio::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime,acl --lib embedded_tokio::request_tests
 
       - name: Test Mem shared publication ownership
         run: |
-          cargo test --locked -p hawdb --features tokio-runtime --lib api::concurrent::autocommit::tests::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib api::concurrent::autocommit::tests::
           bash scripts/cargo-test-required.sh --locked -p hawdb --features tokio-runtime --lib api::concurrent::autocommit::sql::tests::
-          cargo test --locked -p hawdb --features tokio-runtime --lib api::concurrent::graph_preparation_tests::
-          cargo test --locked -p hawdb --features tokio-runtime --lib embedded_store::concurrent_owner::
-          cargo test --locked -p hawdb --features tokio-runtime --lib embedded_store::read_execution::
-          cargo test --locked -p hawdb --features tokio-runtime --lib embedded_store::app_read_snapshot_tests
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib api::concurrent::graph_preparation_tests::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib embedded_store::concurrent_owner::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib embedded_store::read_execution::
+          bash scripts/cargo-test-checked.sh --locked -p hawdb --features tokio-runtime --lib embedded_store::app_read_snapshot_tests
 
   vector-projection-platform:
     if: ${{ !inputs.scope || inputs.scope == 'all' }}
@@ -155,22 +155,22 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             export RUST_TEST_THREADS=1
           fi
-          cargo test -p hawdb-search
-          cargo test -p hawdb-search --no-default-features
-          cargo test -p hawdb-search --no-default-features --features full-text-search
-          cargo test -p hawdb-search --no-default-features --features vector-search
-          cargo test -p hawdb-search --no-default-features --features background-maintenance
-          cargo test -p hawdb-search --no-default-features --features full-text-search,vector-search
-          cargo test -p hawdb-search --no-default-features --features full-text-search,background-maintenance
-          cargo test -p hawdb-search --no-default-features --features vector-search,background-maintenance
+          bash scripts/cargo-test-checked.sh -p hawdb-search
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features --features full-text-search
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features --features vector-search
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features --features background-maintenance
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features --features full-text-search,vector-search
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features --features full-text-search,background-maintenance
+          bash scripts/cargo-test-checked.sh -p hawdb-search --no-default-features --features vector-search,background-maintenance
 
       - name: Test RaBitQ projection
-        run: cargo test -p hawdb-vector-projection
+        run: bash scripts/cargo-test-checked.sh -p hawdb-vector-projection
 
       - name: Test admitted RaBitQ artifact IO
         shell: bash
         run: |
-          cargo test --locked -p hawdb-vector-projection --features storage-io
+          bash scripts/cargo-test-checked.sh --locked -p hawdb-vector-projection --features storage-io
           bash scripts/cargo-test-required.sh --locked -p hawdb-vector-projection --features storage-io --lib artifact::descriptor_tests::
 
       - name: Test RaBitQ search projection
@@ -179,7 +179,7 @@ jobs:
           bash scripts/cargo-test-required.sh --locked -p hawdb-search --lib rabitq_projection::tests
 
       - name: Test vector qualification protocol
-        run: cargo test -p hawdb-qualification production_vector
+        run: bash scripts/cargo-test-checked.sh -p hawdb-qualification production_vector
 
   storage-platform:
     if: ${{ !inputs.scope || inputs.scope == 'all' }}
@@ -197,7 +197,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Test storage artifacts and ownership
-        run: cargo test -p hawdb-storage
+        run: bash scripts/cargo-test-checked.sh -p hawdb-storage
 
       - name: Test ordinary project opening and pending recovery
         shell: bash
@@ -217,7 +217,7 @@ jobs:
           bash scripts/cargo-test-required.sh --locked -p hawdb --features acl --lib api::branch_lifecycle::tests::
 
       - name: Test durable storage recovery
-        run: cargo test -p hawdb --features acl --lib api::tests::storage_recovery
+        run: bash scripts/cargo-test-checked.sh -p hawdb --features acl --lib api::tests::storage_recovery
 
       - name: Test row-page compaction and reclamation
         shell: bash
@@ -245,12 +245,12 @@ jobs:
           set -euo pipefail
           mkdir -p storage-resource-results
           set +e
-          cargo test -p hawdb --features acl --lib \
+          bash scripts/cargo-test-required.sh -p hawdb --features acl --lib \
             api::tests::storage_recovery::platform_storage_resource_profile_emits_bound_evidence \
             -- --exact --nocapture 2>&1 \
             | tee storage-resource-results/resource-profile-test-output.txt
           resource_status=${PIPESTATUS[0]}
-          cargo test -p hawdb --features acl --lib \
+          bash scripts/cargo-test-required.sh -p hawdb --features acl --lib \
             api::tests::storage_recovery::canonical_row_overflow_backup_reopen_and_reclaim_follow_physical_closure \
             -- --exact --nocapture 2>&1 \
             | tee storage-resource-results/row-overflow-lifecycle-test-output.txt
@@ -482,7 +482,7 @@ jobs:
           set -o pipefail
           mkdir -p storage-crash-results
           set +e
-          cargo test -p hawdb --features acl --lib \
+          bash scripts/cargo-test-required.sh -p hawdb --features acl --lib \
             api::tests::storage_recovery::subprocess_crash_matrix_recovers_whole_batches_and_artifact_generations \
             -- --nocapture 2>&1 | tee storage-crash-results/test-output.txt
           test_status=${PIPESTATUS[0]}

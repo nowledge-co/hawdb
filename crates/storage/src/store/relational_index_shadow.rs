@@ -3274,9 +3274,39 @@ mod tests {
                     }],
                 },
             );
-            assert!(
-                matches!(live_budget_failure, Err(HawDBError::Storage(message)) if message.contains("capture"))
+            // Typed for embedders (#2057): the commit alone exceeds the
+            // index capture limits, which report no commit size.
+            let Err(error @ HawDBError::LiveOverlayLimitExceeded { .. }) = live_budget_failure
+            else {
+                panic!("expected LiveOverlayLimitExceeded: {live_budget_failure:?}");
+            };
+            let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+                unreachable!()
+            };
+            assert_eq!(
+                **limit,
+                hawdb_core::error::LiveOverlayLimitError::single_commit(
+                    hawdb_core::error::LiveOverlayKind::Index,
+                    None,
+                    None,
+                    1,
+                    default_live_limits.max_bytes.get(),
+                )
             );
+            // Rendered byte for byte as the untyped `Storage` refusal.
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "storage error: relational admission failed: authoritative relational \
+                     index change capture is unavailable: relational index WAL delta cannot be \
+                     encoded within capture limits: max_entries=1, max_bytes={}",
+                    default_live_limits.max_bytes
+                )
+            );
+            assert!(!store
+                .integrity_poisoned
+                .load(std::sync::atomic::Ordering::Acquire));
+
             assert_eq!(store.commit_epoch, base_epoch);
             assert_eq!(
                 store.durable.as_ref().expect("durable store").next_lsn,
@@ -3341,6 +3371,60 @@ mod tests {
             assert!(!store
                 .relational_state()
                 .materialized_index_postings_resident());
+            // A commit that fits the capture limits but not beside what the
+            // live overlay already retains: typed as retained (#2057).
+            let view = store
+                .relational_index_shadow
+                .current_read_view(store.commit_epoch)
+                .expect("authoritative index view");
+            let (retained_entries, retained_bytes) =
+                (view.live_entry_count(), view.live_encoded_bytes());
+            store.relational_index_shadow.live_limits = RelationalIndexChangeCaptureLimits {
+                max_entries: NonZeroUsize::new(retained_entries).expect("retained entries"),
+                max_bytes: default_live_limits.max_bytes,
+            };
+            let retained_failure = store.commit_relational_transaction(
+                &mut catalog,
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::Insert {
+                        table: "accounts".to_string(),
+                        rows: vec![constraint_account_row(
+                            "account-c",
+                            "tenant-3",
+                            RelationalValue::Text("c@example.test".to_string()),
+                            "carol",
+                        )],
+                        mode: RelationalInsertMode::Error,
+                    }],
+                },
+            );
+            let Err(error @ HawDBError::LiveOverlayLimitExceeded { .. }) = retained_failure else {
+                panic!("expected LiveOverlayLimitExceeded: {retained_failure:?}");
+            };
+            let HawDBError::LiveOverlayLimitExceeded { limit, .. } = &error else {
+                unreachable!()
+            };
+            assert_eq!(limit.overlay, hawdb_core::error::LiveOverlayKind::Index);
+            assert!(!limit.single_commit);
+            assert_eq!(limit.retained_entries, Some(retained_entries));
+            assert_eq!(limit.retained_bytes, Some(retained_bytes));
+            assert_eq!(
+                (limit.max_entries, limit.max_bytes),
+                (retained_entries, default_live_limits.max_bytes.get())
+            );
+            assert!(limit.commit_entries.is_some_and(|entries| entries > 0));
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "storage error: authoritative relational index could not stage commit {}: \
+                     relational index live overlay exceeds max_entries={retained_entries} or \
+                     max_bytes={}",
+                    base_epoch + 2,
+                    default_live_limits.max_bytes
+                )
+            );
+            assert_eq!(store.commit_epoch, base_epoch + 1);
+            store.relational_index_shadow.live_limits = default_live_limits;
         }
         {
             let mut catalog = Catalog::default();

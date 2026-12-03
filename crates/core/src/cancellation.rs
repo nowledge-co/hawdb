@@ -305,7 +305,10 @@ impl Error for RuntimeIoWaveError {
 mod admission;
 mod memory;
 mod work;
-pub use admission::{RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeWorkPriority};
+pub use admission::{
+    RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeWorkPriority,
+    DEFAULT_MAINTENANCE_ADMISSION_WAIT,
+};
 pub use memory::{
     RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryTarget,
 };
@@ -323,7 +326,9 @@ pub struct RuntimeTaskContext {
     work_budget: Option<Arc<work::RuntimeWorkBudget>>,
     admission_priority: RuntimeWorkPriority,
     admission_queue_priority: RuntimeWorkPriority,
-    admission_wait: RuntimeAdmissionWait,
+    /// `None` until a caller sets a policy; it then reads as
+    /// [`RuntimeAdmissionWait::Refuse`].
+    admission_wait: Option<RuntimeAdmissionWait>,
     admission_trace: Option<RuntimeAdmissionTrace>,
 }
 
@@ -380,7 +385,7 @@ impl RuntimeTaskContext {
             work_budget: None,
             admission_priority: RuntimeWorkPriority::Foreground,
             admission_queue_priority: RuntimeWorkPriority::Foreground,
-            admission_wait: RuntimeAdmissionWait::Refuse,
+            admission_wait: None,
             admission_trace: None,
         }
     }
@@ -483,8 +488,14 @@ impl RuntimeTaskContext {
             admission_queue_priority: self
                 .admission_queue_priority
                 .lowered_by(request.admission_queue_priority),
+            // An inner explicit policy wins over an enclosing Refuse; an
+            // explicit Refuse with nothing set inside stays explicit, so it
+            // is never mistaken for an unset policy (#2073).
             admission_wait: match self.admission_wait {
-                RuntimeAdmissionWait::Refuse => request.admission_wait,
+                None => request.admission_wait,
+                Some(RuntimeAdmissionWait::Refuse) => {
+                    request.admission_wait.or(self.admission_wait)
+                }
                 wait => wait,
             },
             admission_trace: self
@@ -575,14 +586,65 @@ impl RuntimeTaskContext {
     }
 
     /// Like [`Self::with_admission_wait`] with an explicit policy, including
-    /// [`RuntimeAdmissionWait::Refuse`] to restore the default.
+    /// [`RuntimeAdmissionWait::Refuse`] to restore the default. An explicitly
+    /// set `Refuse` never waits, even in an operation that applies its own
+    /// default wait to a context whose policy is unset (see
+    /// [`Self::explicit_admission_wait`]).
     pub fn with_admission_wait_policy(mut self, wait: RuntimeAdmissionWait) -> Self {
-        self.admission_wait = wait;
+        self.admission_wait = Some(wait);
         self
     }
 
+    /// The admission wait policy; [`RuntimeAdmissionWait::Refuse`] when none
+    /// was set.
     pub fn admission_wait(&self) -> RuntimeAdmissionWait {
+        self.admission_wait.unwrap_or_default()
+    }
+
+    /// The admission wait policy a caller set explicitly, or `None` when it
+    /// was left unset. An explicitly set [`RuntimeAdmissionWait::Refuse`]
+    /// never waits; an unset policy lets an operation apply its own default
+    /// wait (Consumer publication waits up to 5 s).
+    pub fn explicit_admission_wait(&self) -> Option<RuntimeAdmissionWait> {
         self.admission_wait
+    }
+
+    /// The explicit admission wait policy, or a wait of `default` from now
+    /// when the caller left it unset. An explicit
+    /// [`RuntimeAdmissionWait::Refuse`] still refuses at once. A default that
+    /// overflows the clock waits without an admission deadline.
+    pub fn admission_wait_or_default(
+        &self,
+        default: crate::time::Duration,
+    ) -> RuntimeAdmissionWait {
+        self.admission_wait.unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(default)
+                .map_or(RuntimeAdmissionWait::Unbounded, RuntimeAdmissionWait::Until)
+        })
+    }
+
+    /// The caller's deadline for an engine-internal wait that is not a
+    /// governor admission, such as a commit waiting for the automatic
+    /// checkpoint owner to make room or a registry operation waiting for the
+    /// branch catalog lock: the earlier of the task deadline and an explicit
+    /// [`RuntimeAdmissionWait::Until`] instant, or `None` when the caller set
+    /// neither. Such a wait then applies its own documented default bound
+    /// (5 s for both). `Refuse` and `Unbounded` set no deadline here, but a
+    /// commit's drain wait honours them: `Refuse` requests one drain and
+    /// returns `BranchBusy` when it completes no checkpoint, and `Unbounded`
+    /// without a task deadline waits with no cap (cancellation still stops
+    /// it at once, and a stalled checkpoint owner ends it with a typed
+    /// refusal). The catalog-lock wait applies only the deadline.
+    pub fn wait_deadline(&self) -> Option<Instant> {
+        let until = match self.admission_wait {
+            Some(RuntimeAdmissionWait::Until(until)) => Some(until),
+            _ => None,
+        };
+        match (self.deadline, until) {
+            (Some(deadline), Some(until)) => Some(deadline.min(until)),
+            (deadline, until) => deadline.or(until),
+        }
     }
 
     /// Records each runtime admission made for this task, and how long it
@@ -675,6 +737,23 @@ impl RuntimeTaskContext {
         self
     }
 
+    /// The bound allocation controller, if any. Diagnostics wrap it to
+    /// attribute charges by source without changing what is charged. Not API.
+    #[doc(hidden)]
+    pub fn memory_controller(&self) -> Option<&Arc<dyn RuntimeMemoryController>> {
+        self.memory_controller.as_ref()
+    }
+
+    /// Admits the next `bytes` of allocations in advance; see
+    /// [`RuntimeMemoryController::reserve_ahead`]. Ungoverned contexts admit
+    /// nothing and return `Ok(0)`.
+    pub fn reserve_working_memory_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
+        self.checkpoint().map_err(RuntimeMemoryError::Stopped)?;
+        self.memory_controller
+            .as_ref()
+            .map_or(Ok(0), |controller| controller.reserve_ahead(bytes))
+    }
+
     /// Reserve before allocating and retain the returned lease until destruction.
     /// Clones and children share their controller. Ungoverned contexts return
     /// `None`; a supplied static ceiling still limits an individual allocation.
@@ -706,6 +785,16 @@ impl RuntimeTaskContext {
     /// Binds the controller owned by a successful runtime admission.
     pub fn with_io_wave_controller(mut self, controller: Arc<dyn RuntimeIoWaveController>) -> Self {
         self.io_wave_controller = Some(controller);
+        self
+    }
+
+    /// This context without its I/O wave controller: storage I/O made under
+    /// it is unmetered, as on a raw context, while cancellation, deadline and
+    /// memory ownership stay. For work run under a caller's admitted permit
+    /// whose I/O reservation was not sized for it (#2070: Cypher `CHECKPOINT`
+    /// inside an admitted query).
+    pub fn without_io_wave_controller(mut self) -> Self {
+        self.io_wave_controller = None;
         self
     }
 
@@ -866,6 +955,32 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::task::Wake;
 
+    /// The wait deadline is the earlier of the task deadline and an explicit
+    /// admission wait instant; other policies set none (#1933).
+    #[test]
+    fn wait_deadline_is_the_earlier_caller_bound() {
+        let now = Instant::now();
+        let (early, late) = (now + Duration::from_secs(1), now + Duration::from_secs(9));
+        let token = RuntimeCancellationToken::new();
+        assert_eq!(RuntimeTaskContext::default().wait_deadline(), None);
+        let unbounded = RuntimeTaskContext::default()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Unbounded);
+        assert_eq!(unbounded.wait_deadline(), None);
+        let refuse =
+            RuntimeTaskContext::default().with_admission_wait_policy(RuntimeAdmissionWait::Refuse);
+        assert_eq!(refuse.wait_deadline(), None);
+        let deadline = RuntimeTaskContext::new(token.clone(), Some(early));
+        assert_eq!(deadline.wait_deadline(), Some(early));
+        let until = RuntimeTaskContext::default()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Until(late));
+        assert_eq!(until.wait_deadline(), Some(late));
+        for (deadline, until) in [(early, late), (late, early)] {
+            let both = RuntimeTaskContext::new(token.clone(), Some(deadline))
+                .with_admission_wait_policy(RuntimeAdmissionWait::Until(until));
+            assert_eq!(both.wait_deadline(), Some(early));
+        }
+    }
+
     #[derive(Debug)]
     struct RecordingIoController {
         active_slots: Arc<AtomicUsize>,
@@ -1024,6 +1139,43 @@ mod tests {
             RuntimeWorkPriority::Foreground
         );
         assert_eq!(default.admission_wait(), RuntimeAdmissionWait::Refuse);
+        assert_eq!(default.explicit_admission_wait(), None);
+        assert_eq!(
+            default
+                .clone()
+                .with_admission_wait_policy(RuntimeAdmissionWait::Refuse)
+                .explicit_admission_wait(),
+            Some(RuntimeAdmissionWait::Refuse)
+        );
+
+        // Merging keeps an explicit Refuse explicit when nothing is set
+        // inside, and lets an inner explicit policy override it.
+        let refuse = default
+            .clone()
+            .with_admission_wait_policy(RuntimeAdmissionWait::Refuse);
+        assert_eq!(
+            refuse
+                .constrained_by(&RuntimeTaskContext::default())
+                .unwrap()
+                .explicit_admission_wait(),
+            Some(RuntimeAdmissionWait::Refuse)
+        );
+        assert_eq!(
+            refuse
+                .constrained_by(
+                    &RuntimeTaskContext::default().with_admission_wait(crate::time::Duration::MAX)
+                )
+                .unwrap()
+                .explicit_admission_wait(),
+            Some(RuntimeAdmissionWait::Unbounded)
+        );
+        assert_eq!(
+            default
+                .constrained_by(&RuntimeTaskContext::default())
+                .unwrap()
+                .explicit_admission_wait(),
+            None
+        );
 
         let unbounded = default
             .clone()

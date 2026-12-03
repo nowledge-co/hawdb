@@ -975,6 +975,13 @@ mod tests {
 
     #[test]
     fn internal_source_sync_progresses_at_strict_capacity() {
+        // The fixture occupies every project slot, including process quota.
+        #[cfg(any(unix, windows))]
+        if crate::file_descriptors::run_descriptor_child(
+            "store::read_dependencies::tests::internal_source_sync_progresses_at_strict_capacity",
+        ) {
+            return;
+        }
         use crate::config::DurabilityPolicy;
         let (path, _, store) = source_fixture(DurabilityPolicy::SyncOnCheckpoint);
         let epoch = store.commit_epoch();

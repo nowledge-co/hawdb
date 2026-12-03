@@ -357,7 +357,7 @@ impl GraphStore {
         let Some(durable) = &self.durable else {
             return Ok(());
         };
-        if !durable.checkpoint_path.exists() {
+        if !fs::try_exists(&durable.checkpoint_path)? {
             if durable.checkpoint_commit_epoch != 0 {
                 return Err(HawDBError::Storage(format!(
                     "manifest checkpoint generation {} is missing",
@@ -719,6 +719,50 @@ impl GraphStore {
         self.replay_wal_interval_with_file(catalog, config, relational_recovery_source, &mut None)
     }
 
+    /// The recovery result of the header-only WAL anchor that a branch mount
+    /// writes for its manifest generation, without reading or writing it: a
+    /// read-only admission leaves the disposable runtime unmounted (#2029).
+    pub(super) fn replay_virtual_empty_wal_anchor(
+        &mut self,
+        config: WalReplayConfig,
+    ) -> Result<StorageRecoveryReport> {
+        let commit_epoch = self.commit_epoch;
+        let durable = self.durable.as_mut().ok_or_else(|| {
+            HawDBError::Storage("branch admission requires durable storage".to_string())
+        })?;
+        if !durable.read_only {
+            return Err(HawDBError::StorageIntegrity(
+                "a virtual WAL anchor requires a read-only branch admission".into(),
+            ));
+        }
+        let checkpoint_present = fs::try_exists(&durable.checkpoint_path)?;
+        let wal_replay_start_lsn = durable.wal_replay_start_lsn;
+        durable.next_lsn = wal_replay_start_lsn;
+        durable.wal_commit_epoch = commit_epoch;
+        Ok(StorageRecoveryReport {
+            open_timings: Default::default(),
+            durable: true,
+            recovery_mode: config.recovery_mode,
+            max_wal_replay_entries: config.max_entries,
+            max_wal_replay_bytes: config.max_bytes,
+            max_wal_record_bytes: config.max_record_bytes,
+            checkpoint_epoch: checkpoint_present.then_some(durable.checkpoint_epoch),
+            checkpoint_commit_epoch: checkpoint_present.then_some(durable.checkpoint_commit_epoch),
+            wal_present: true,
+            wal_generation: Some(durable.wal_generation),
+            wal_replay_start_lsn: Some(wal_replay_start_lsn),
+            next_lsn_after_replay: Some(wal_replay_start_lsn),
+            replayed_wal_entries: 0,
+            replayed_wal_bytes: 0,
+            torn_tail_ignored: false,
+            torn_tail_repaired: false,
+            discarded_wal_tail_bytes: 0,
+            torn_tail_reason: None,
+            wal_repair: None,
+            recovered_commit_epoch: commit_epoch,
+        })
+    }
+
     pub(super) fn replay_wal_interval_with_file(
         &mut self,
         catalog: &mut Catalog,
@@ -740,7 +784,7 @@ impl GraphStore {
         let mut torn_tail_reason = tail_repair
             .as_ref()
             .map(|_| "resumed interrupted repair of an incomplete final WAL record".to_string());
-        let checkpoint_present = durable.checkpoint_path.exists();
+        let checkpoint_present = fs::try_exists(&durable.checkpoint_path)?;
         let mut replayed_entries = 0_usize;
         let mut replayed_bytes = 0u64;
         let wal_present = captured || wal_path.exists();
@@ -788,7 +832,7 @@ impl GraphStore {
             None => WalRecordCursor::open(&wal_path, config.max_record_bytes)?,
         };
         let cursor = match opened {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             WalOpenOutcome::MissingHeader => {
                 return Err(HawDBError::Storage(format!(
                     "WAL generation {wal_generation} is missing its header"
@@ -979,6 +1023,34 @@ impl GraphStore {
             wal_repair: tail_repair,
             recovered_commit_epoch: self.commit_epoch,
         })
+    }
+
+    /// Releases the runtime-governor charge of the values a checkpoint
+    /// candidate decoded while catching up (#2124), keeping the values.
+    ///
+    /// Accounting model: the governor admits the working memory of running
+    /// tasks. A candidate's decoded catch-up tail is such working memory while
+    /// the candidate is private: it duplicates records the serving store
+    /// still holds. Once this store serves those records they are ordinary
+    /// resident out-of-core delta, which `max_out_of_core_delta_bytes`
+    /// bounds exactly like foreground-written delta, so their governor charge
+    /// is released here, in the same step that makes this store serve them.
+    /// Without this the charge outlived the data (a later checkpoint folds the
+    /// delta into the canonical base) and, inherited by every snapshot and
+    /// candidate, starved the checkpoint that would drain it. Snapshots and
+    /// retired stores sharing these allocations keep the values, not the
+    /// charge. The catch-up's leases are recorded by its work context
+    /// ([`crate::background::CheckpointServedCharges`]), so the decoded
+    /// values, copied rows and page growth are all released. Returns the
+    /// logical bytes released.
+    #[doc(hidden)]
+    pub fn release_decoded_checkpoint_charges(&mut self) -> u64 {
+        let recorded = self
+            .checkpoint_served_charges
+            .take()
+            .map_or(0, |charges| charges.release());
+        // Decoded value inventories replayed without a recorded context.
+        recorded.saturating_add(self.checkpoint_allocations.release_charges())
     }
 
     /// The same transaction/epoch boundary is used by ordinary recovery and

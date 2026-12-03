@@ -60,6 +60,7 @@ pub enum PhysicalPlanKind {
     TextSeedScan,
     GraphSeedScan,
     VectorIndexScan,
+    CreateNodes,
     CreateNode,
     UnwindExec,
     UnwindRowsExec,
@@ -173,6 +174,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::TextSeedScan,
             PhysicalPlanKind::GraphSeedScan,
             PhysicalPlanKind::VectorIndexScan,
+            PhysicalPlanKind::CreateNodes,
             PhysicalPlanKind::CreateNode,
             PhysicalPlanKind::UnwindExec,
             PhysicalPlanKind::UnwindRowsExec,
@@ -264,6 +266,7 @@ impl PhysicalPlanKind {
             PhysicalPlanKind::TextSeedScan => "TextSeedScan",
             PhysicalPlanKind::GraphSeedScan => "GraphSeedScan",
             PhysicalPlanKind::VectorIndexScan => "VectorIndexScan",
+            PhysicalPlanKind::CreateNodes => "CreateNodes",
             PhysicalPlanKind::CreateNode => "CreateNode",
             PhysicalPlanKind::UnwindExec => "UnwindExec",
             PhysicalPlanKind::UnwindRowsExec => "UnwindRowsExec",
@@ -352,7 +355,8 @@ impl PhysicalPlanKind {
             | PhysicalPlanKind::CreateRelationshipPropertyExistsConstraint => {
                 PhysicalPlanClass::Schema
             }
-            PhysicalPlanKind::CreateNode
+            PhysicalPlanKind::CreateNodes
+            | PhysicalPlanKind::CreateNode
             | PhysicalPlanKind::UnwindMutationExec
             | PhysicalPlanKind::LoadCsvMutationExec
             | PhysicalPlanKind::MergeNode

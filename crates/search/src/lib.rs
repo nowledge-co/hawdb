@@ -36,11 +36,6 @@ use hawdb_optimizer_predicate::{
     normalize_search_enum_value, search_field_is_enum_like, SearchPredicate, SearchPredicateOp,
     SearchPredicateSet, SearchScalarValue,
 };
-use hawdb_optimizer_vector::{
-    select_adaptive_vector_backend, AdaptiveVectorBackend, AdaptiveVectorBackendDecision,
-    AdaptiveVectorBackendInput, AdaptiveVectorBackendPolicy, VectorCompressionPreference,
-};
-use hawdb_plan_core::{VectorBackendSelectionReason, VectorCandidateSource};
 use hawdb_qos::{
     BackgroundWorkHint, BackgroundWorkPlan, LocalQosPolicy, LocalQosScheduler, LocalQosState,
     WorkClass, WorkRequest,
@@ -55,6 +50,11 @@ use hawdb_storage::{
 };
 use hawdb_storage::{NodeId, NodeRecord};
 use hawdb_telemetry::{KernelTelemetry, KernelTelemetryOperation, TelemetrySink};
+use hawdb_vector_planning::{
+    select_adaptive_vector_backend, AdaptiveVectorBackend, AdaptiveVectorBackendDecision,
+    AdaptiveVectorBackendInput, AdaptiveVectorBackendPolicy, VectorCompressionPreference,
+};
+use hawdb_vector_planning::{VectorBackendSelectionReason, VectorCandidateSource};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -102,6 +102,12 @@ mod lexical_snapshot_test_gate;
 mod lexical_source_policy;
 mod lexical_term_policy;
 mod out_of_core;
+/// Test support (#2117): only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use out_of_core::manifest_limit::test_override::{
+    override_out_of_core_manifest_limit_for_tests, SearchManifestLimitOverride,
+};
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]
@@ -254,9 +260,9 @@ pub use out_of_core::{
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
     SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreUnorderedMutationWriter,
     SearchOutOfCoreUnorderedReplacementWriter, SearchProjectionEpochAdvanceReport,
-    SearchQueryError, SearchQueryResult, SearchRetainedOutput, SearchStagingCleanupReport,
-    SearchTextSeedOutput, SearchTextSeedReport, SearchUnorderedMutationLimits,
-    SearchUnorderedMutationReport, SearchVerifiedBody,
+    SearchProjectionSegmentCounts, SearchQueryError, SearchQueryResult, SearchRetainedOutput,
+    SearchStagingCleanupReport, SearchTextSeedOutput, SearchTextSeedReport,
+    SearchUnorderedMutationLimits, SearchUnorderedMutationReport, SearchVerifiedBody,
 };
 pub use resident_text_seed::SearchResidentTextSeedOutput;
 // These are internal ownership seams. Hosts continue to use the embedded facade.
@@ -7892,6 +7898,7 @@ fn query_matches_bounded(
                     message: format!(
                         "search matched-span hydration requires {span_bytes} bytes, exceeding {remaining_bytes}"
                     ),
+                    retryable: false,
                 }
                 .into());
             }
@@ -7997,6 +8004,7 @@ impl MatchedSpanCollector<'_> {
                         "search matched-span hydration requires {} bytes, exceeding {remaining_bytes}",
                         self.span_bytes
                     ),
+                    retryable: false,
                 }
                 .into());
             }

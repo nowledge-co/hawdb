@@ -440,6 +440,47 @@ impl RelationalOverflowRootReader {
         Ok(())
     }
 
+    /// One authenticated descriptor per scheduling unit, preserving the
+    /// ordering witness and native descriptor handle across resumes.
+    pub(crate) fn retention_generations(
+        &self,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<u64, RelationalOverflowPublicationError>> + Send>,
+        RelationalOverflowPublicationError,
+    > {
+        let reader = self.clone();
+        let mut descriptors = Some(
+            File::open(self.descriptor_path())
+                .map_err(durability("open overflow retention descriptors"))?,
+        );
+        let mut previous_digest = None;
+        let mut ordinal = 0;
+        let mut failed = false;
+        Ok(Box::new(std::iter::from_fn(move || {
+            if failed || ordinal == reader.manifest.extent_count {
+                descriptors.take();
+                return None;
+            }
+            let result = reader
+                .read_descriptor_from(
+                    descriptors.as_mut().expect("retention descriptors"),
+                    ordinal,
+                )
+                .and_then(|descriptor| {
+                    if previous_digest.is_some_and(|digest| digest >= descriptor.reference.digest) {
+                        return Err(RelationalOverflowPublicationError::Corrupt(
+                            "overflow descriptors are not strictly ordered".into(),
+                        ));
+                    }
+                    previous_digest = Some(descriptor.reference.digest);
+                    Ok(descriptor.physical_generation)
+                });
+            ordinal += 1;
+            failed = result.is_err();
+            Some(result)
+        })))
+    }
+
     pub(super) fn read_descriptor_from(
         &self,
         descriptors: &mut File,
@@ -484,7 +525,7 @@ fn publication_error(error: RelationalError) -> RelationalOverflowPublicationErr
             RelationalOverflowPublicationError::FileDescriptors(error)
         }
         RelationalError::Stopped(reason) => RelationalOverflowPublicationError::Stopped(reason),
-        RelationalError::Admission(message) => {
+        RelationalError::Admission(message) | RelationalError::LiveOverlayLimit { message, .. } => {
             RelationalOverflowPublicationError::Admission(message)
         }
         RelationalError::Durability(message) => {

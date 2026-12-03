@@ -374,6 +374,30 @@ impl ProcessMemoryReservation {
         true
     }
 
+    /// Moves up to `bytes` of this reservation's unobserved backing into a
+    /// new reservation of the same policy, leaving the total unchanged.
+    pub(crate) fn split_off(&mut self, bytes: u64) -> Self {
+        let mut state = policy_lock(&self.policy.inner);
+        let id = state.next_reservation_id;
+        state.next_reservation_id = state.next_reservation_id.wrapping_add(1).max(1);
+        let moved = match state.unobserved_reservations.get_mut(&self.id) {
+            Some(remaining) if !self.released => {
+                let moved = (*remaining).min(bytes);
+                *remaining -= moved;
+                moved
+            }
+            _ => 0,
+        };
+        let previous = state.unobserved_reservations.insert(id, moved);
+        debug_assert!(previous.is_none(), "reservation ids do not collide");
+        drop(state);
+        Self {
+            policy: self.policy.clone(),
+            id,
+            released: false,
+        }
+    }
+
     pub(crate) fn shrink_to(&mut self, bytes: u64) {
         let (changed, notifiers) = {
             let mut state = policy_lock(&self.policy.inner);

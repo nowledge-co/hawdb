@@ -2548,11 +2548,9 @@ mod tests {
                     fs::read(source.join(SEARCH_SNAPSHOT_FILE)).unwrap(),
                     snapshot
                 );
-                assert!(matches!(
-                    ConsumerProjection::open(&source),
-                    Err(HawDBError::Storage(message))
-                        if message == "another search projection publication is active"
-                ));
+                let busy = ConsumerProjection::open(&source).unwrap_err();
+                assert!(matches!(busy, HawDBError::ProjectionBusy), "{busy:?}");
+                assert!(busy.is_retryable());
                 if occupied {
                     assert_eq!(fs::read(destination.join("foreign")).unwrap(), b"keep");
                 } else {

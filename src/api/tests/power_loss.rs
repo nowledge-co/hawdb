@@ -1060,6 +1060,145 @@ fn interrupted_legacy_bootstrap_keeps_committed_data_and_reserved_identity() {
     }
 }
 
+/// Power loss while the first branch-layout open retires the adopted legacy
+/// root files (#2162): before any unlink and part way through them. The
+/// selector is durable before the first unlink, so every image reopens as
+/// the branch project with all legacy data; that open removes whatever
+/// legacy files survived, and main's bootstrap root is reclaimed once main
+/// checkpoints past it.
+#[test]
+fn legacy_root_retirement_cuts_reopen_and_finish_cleanup() {
+    use hawdb_storage::config::WalReplayConfig;
+    use hawdb_storage::sealed_root::SealedRoot;
+    use hawdb_storage::store::GraphStore;
+    fn bootstrap_root(root: &Path) -> (String, Vec<String>) {
+        let main = hawdb_storage::branch_catalog::read_catalog(
+            &hawdb_storage::branch_project::catalog_path(root),
+        )
+        .unwrap()
+        .branches
+        .into_iter()
+        .find(|record| record.parent_id.is_none())
+        .unwrap();
+        let digest =
+            hawdb_integrity::Sha256Digest::from_bytes(main.base_root_digest.unwrap()).to_string();
+        let names = SealedRoot::decode(&std::fs::read(sealed_root(root, &digest)).unwrap())
+            .unwrap()
+            .checkpoint_bindings
+            .into_iter()
+            .map(|binding| binding.relative_path)
+            .collect();
+        (digest, names)
+    }
+    fn sealed_root(root: &Path, digest: &str) -> PathBuf {
+        root.join("branches/objects/objects/sealed-root")
+            .join(digest)
+    }
+    fn assert_rows(database: &mut Database, expected: i64) {
+        let rows = database
+            .query("MATCH (m:Memory) RETURN count(m) AS c")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0]["c"], Value::Int(expected));
+        let rows = database
+            .query("MATCH (m:Memory {id: 'legacy-7'}) RETURN m.id AS id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+    }
+    // Sorted bindings: the first unlink, and one in the middle.
+    for (target, boundary, partial) in [
+        (
+            "adjacency-descriptors-1.pages.hawdb",
+            ObservationBoundary::Before,
+            false,
+        ),
+        ("canonical.1.hawdb", ObservationBoundary::Before, true),
+        ("canonical.1.hawdb", ObservationBoundary::After, true),
+    ] {
+        let mut fixture = Fixture::new();
+        let mut catalog = crate::schema::Catalog::default();
+        let mut legacy = GraphStore::open_with_durability_and_replay_config(
+            &fixture.root,
+            &mut catalog,
+            DurabilityPolicy::SyncOnEveryWrite,
+            WalReplayConfig {
+                max_open_files: 32,
+                strict_capacity_limit: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in 0..8 {
+            legacy
+                .create_node(
+                    &mut catalog,
+                    "Memory",
+                    BTreeMap::from([("id".into(), Value::String(format!("legacy-{id}")))]),
+                )
+                .unwrap();
+        }
+        legacy.checkpoint(&catalog).unwrap();
+        drop(legacy);
+        fixture
+            .model
+            .observe(ObservationPoint {
+                event: IoEvent::Remove,
+                relative_path: PathBuf::from(target),
+                boundary,
+                skip_matches: 0,
+                include_descendants: false,
+                keep_last: true,
+            })
+            .unwrap();
+        let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+        fixture.model.capture().unwrap();
+        let cut = fixture
+            .model
+            .take_observation()
+            .unwrap()
+            .expect("legacy artifact unlink");
+        assert_eq!(cut.observed_path(), Some(Path::new(target)));
+        drop(database);
+        let (_, adopted) = bootstrap_root(&fixture.root);
+        assert!(adopted.iter().any(|name| name == target), "{adopted:?}");
+        for (persist_all, plan) in [
+            (false, CrashPlan::default()),
+            (true, cut.persist_all_plan()),
+        ] {
+            let root = fixture.image(&cut, &plan);
+            let (base, names) = bootstrap_root(&root);
+            assert_eq!(names, adopted);
+            let surviving = names.iter().filter(|name| root.join(name).exists()).count();
+            // Unsynchronized unlinks may be lost; persisted ones stay done.
+            if persist_all && partial {
+                assert!(0 < surviving && surviving < names.len(), "{surviving}");
+            } else if !partial {
+                assert_eq!(surviving, names.len());
+            }
+            let mut recovered = open(&root, DurabilityPolicy::SyncOnEveryWrite);
+            assert_rows(&mut recovered, 8);
+            let left = names
+                .iter()
+                .filter(|name| root.join(name).exists())
+                .collect::<Vec<_>>();
+            assert!(left.is_empty(), "{target} {boundary:?}: {left:?}");
+            for round in 0..2 {
+                recovered
+                    .query(&format!("CREATE (:Memory {{id: 'after-{round}'}})"))
+                    .unwrap();
+                recovered.checkpoint().unwrap();
+            }
+            recovered
+                .reclaim_branch_storage(crate::BranchReclamationLimits::default())
+                .unwrap();
+            assert!(!sealed_root(&root, &base).exists());
+            drop(recovered);
+            assert_rows(&mut open(&root, DurabilityPolicy::SyncOnEveryWrite), 10);
+        }
+    }
+}
+
 #[test]
 fn source_seal_and_private_rotation_cuts_preserve_complete_recovery_prefixes() {
     for durability in [
@@ -1162,30 +1301,66 @@ fn source_seal_and_private_rotation_cuts_preserve_complete_recovery_prefixes() {
     }
 }
 
+/// Keeps sealed checkpoint producers on independent inodes for the seeding
+/// session, as the copying fallback (and every pre-#1928 database) does, so
+/// the reopen below must still mount each checkpoint artifact by alias.
+struct CopiedCheckpointLayout;
+
+impl CopiedCheckpointLayout {
+    fn new() -> Self {
+        hawdb_storage::immutable_object::set_sealed_inode_sharing_disabled(true);
+        Self
+    }
+}
+
+impl Drop for CopiedCheckpointLayout {
+    fn drop(&mut self) {
+        hawdb_storage::immutable_object::set_sealed_inode_sharing_disabled(false);
+    }
+}
+
+fn data_alias_link(
+    main: Uuid,
+    boundary: ObservationBoundary,
+    skip_matches: usize,
+) -> ObservationPoint {
+    ObservationPoint {
+        event: IoEvent::HardLink,
+        relative_path: PathBuf::from("branches")
+            .join(main.to_string())
+            .join("data"),
+        boundary,
+        skip_matches,
+        include_descendants: true,
+        keep_last: false,
+    }
+}
+
+/// Seeds one synchronized mixed transaction and closes the database.
+fn seed_admission_fixture(copied_layout: bool) -> (Fixture, Uuid, u64) {
+    let layout = copied_layout.then(CopiedCheckpointLayout::new);
+    let fixture = Fixture::new();
+    let mut database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+    commit_mixed(&mut database);
+    let main = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    let epoch = database.commit_epoch().unwrap();
+    drop(database);
+    drop(layout);
+    (fixture, main, epoch)
+}
+
+/// Copied (unshared) producer layout: reopen replaces each producer with an
+/// alias of its published object. A cut at that link must still recover.
 #[test]
 fn interrupted_admission_alias_mount_keeps_authoritative_schema_and_data() {
     for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
-        let mut fixture = Fixture::new();
-        let mut database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
-        commit_mixed(&mut database);
-        let main = database
-            .describe_branch(BranchSelector::Name("main".into()))
-            .unwrap()
-            .id;
-        let epoch = database.commit_epoch().unwrap();
-        drop(database);
+        let (mut fixture, main, epoch) = seed_admission_fixture(true);
         fixture
             .model
-            .observe(ObservationPoint {
-                event: IoEvent::HardLink,
-                relative_path: PathBuf::from("branches")
-                    .join(main.to_string())
-                    .join("data"),
-                boundary,
-                skip_matches: 0,
-                include_descendants: true,
-                keep_last: false,
-            })
+            .observe(data_alias_link(main, boundary, 0))
             .unwrap();
         let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
         assert_eq!(database.commit_epoch().unwrap(), epoch);
@@ -1203,6 +1378,85 @@ fn interrupted_admission_alias_mount_keeps_authoritative_schema_and_data() {
             assert!(assert_atomic(&mut recovered, main));
         }
     }
+}
+
+/// Bound on cuts per (event, boundary) pair in the shared-inode reopen sweep.
+/// Reopen currently performs at most four events of any one kind; the bound
+/// keeps the sweep's runtime fixed if admission grows more IO.
+const SHARED_REOPEN_CUTS_PER_EVENT: usize = 8;
+
+/// Shared-inode layout (#1928): the producer already is the published object,
+/// so reopen binds it without any namespace change under `data/`. Every IO
+/// reopen does perform is a cut whose images keep the committed transaction.
+#[test]
+fn shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers() {
+    for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
+        let (fixture, main, epoch) = seed_admission_fixture(false);
+        fixture
+            .model
+            .observe(data_alias_link(main, boundary, 0))
+            .unwrap();
+        let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(database.commit_epoch().unwrap(), epoch);
+        fixture.model.capture().unwrap();
+        assert!(
+            fixture.model.take_observation().unwrap().is_none(),
+            "shared-inode reopen must not relink checkpoint aliases"
+        );
+    }
+    let mut cuts = 0;
+    for event in [
+        IoEvent::Rename,
+        IoEvent::Remove,
+        IoEvent::HardLink,
+        IoEvent::CreateFile,
+        IoEvent::CreateDirectory,
+        IoEvent::Write,
+        IoEvent::Truncate,
+        IoEvent::FileSync,
+        IoEvent::DirectorySync,
+    ] {
+        for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
+            for skip_matches in 0..SHARED_REOPEN_CUTS_PER_EVENT {
+                let (mut fixture, main, epoch) = seed_admission_fixture(false);
+                fixture
+                    .model
+                    .observe(ObservationPoint {
+                        event,
+                        relative_path: PathBuf::new(),
+                        boundary,
+                        skip_matches,
+                        include_descendants: true,
+                        keep_last: false,
+                    })
+                    .unwrap();
+                let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+                assert_eq!(database.commit_epoch().unwrap(), epoch);
+                fixture.model.capture().unwrap();
+                let Some(cut) = fixture.model.take_observation().unwrap() else {
+                    break;
+                };
+                drop(database);
+                let path = cut.observed_path().map(Path::to_path_buf);
+                for plan in publication_fault_plans(&cut) {
+                    let context =
+                        format!("{event:?} {boundary:?} #{skip_matches} {path:?} {plan:?}");
+                    let root = fixture.image(&cut, &plan);
+                    let mut recovered = open(&root, DurabilityPolicy::SyncOnEveryWrite);
+                    assert_eq!(recovered.commit_epoch().unwrap(), epoch, "{context}");
+                    assert!(assert_atomic(&mut recovered, main), "{context}");
+                    drop(recovered);
+                    let mut reopened = open(&root, DurabilityPolicy::SyncOnEveryWrite);
+                    assert_eq!(reopened.commit_epoch().unwrap(), epoch, "{context}: reopen");
+                    assert!(assert_atomic(&mut reopened, main), "{context}: reopen");
+                }
+                cuts += 1;
+            }
+        }
+    }
+    // Reopen writes and synchronizes runtime state; a sweep that reached no
+    // cut would no longer qualify admission.
+    assert!(cuts > 0, "shared-inode reopen performed no observable IO");
 }
 
 #[test]
@@ -1367,12 +1621,12 @@ fn schema_indexes_and_nested_data_survive_power_loss_in_configured_residencies()
 const SYSTEM_SCHEMA_BATCH_OWNERS: usize = 3;
 
 /// Registries that each create an empty table and an index on it (#1942).
-fn system_schema_batch() -> Vec<crate::SystemSchemaRegistry> {
+fn system_schema_batch() -> Vec<crate::SchemaMigrationRegistry> {
     (0..SYSTEM_SCHEMA_BATCH_OWNERS)
         .map(|ordinal| {
-            crate::SystemSchemaRegistry::new(
+            crate::SchemaMigrationRegistry::new(
                 format!("power.batch{ordinal}"),
-                [crate::SystemSchemaMigration::new(
+                [crate::SchemaMigration::new(
                     1,
                     "initial",
                     [
@@ -1461,11 +1715,18 @@ fn batched_system_schema_registries_are_whole_or_absent_across_power_loss() {
             DurabilityPolicy::SyncOnCheckpoint,
         ] {
             let mut fixture = Fixture::new();
+            let defaults = DatabaseConfig::default();
+            // The observed publication is the first row-writing commit's
+            // synchronous schema checkpoint: no automatic owner may settle
+            // it first (#2063).
             let config = DatabaseConfig {
                 max_open_files: 32,
                 strict_capacity_limit: true,
                 storage_residency_mode: mode,
-                ..Default::default()
+                runtime_capabilities: defaults
+                    .runtime_capabilities
+                    .with(crate::RuntimeCapability::BackgroundMaintenance, false),
+                ..defaults
             };
             let open = |root: &Path| {
                 Database::open_with_durability_and_config(root, durability, config.clone()).unwrap()
@@ -1480,7 +1741,7 @@ fn batched_system_schema_registries_are_whole_or_absent_across_power_loss() {
             // schema checkpoint. The first rows in them run it (#1942).
             let applied_epoch = database.commit_epoch().unwrap() + 1;
             database
-                .apply_system_schema_registries(&system_schema_batch())
+                .apply_schema_migration_registries(&system_schema_batch())
                 .unwrap();
             assert_eq!(
                 database

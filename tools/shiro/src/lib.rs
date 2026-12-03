@@ -2186,13 +2186,14 @@ fn error_class(error: &HawDBError) -> &'static str {
         | HawDBError::TransactionReadDependencyRefused { .. }
         | HawDBError::BranchCommandUnsupported { .. }
         | HawDBError::SearchProjectionRebuildRefused { .. }
+        | HawDBError::SearchProjectionRebuildRequired { .. }
         | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
         | HawDBError::SearchProjectionOwnershipMismatch { .. }
         | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
         | HawDBError::SearchProjectionPrefixBehindSource { .. }
         | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
         | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
-        | HawDBError::SystemSchemaUpgradeRequired { .. }
+        | HawDBError::SchemaMigrationRequired { .. }
         | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::Storage(_)
         | HawDBError::Constraint {
@@ -2215,6 +2216,9 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::BranchEvidenceBudgetExceeded { .. } => "execution",
         HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        // HawDBError is non-exhaustive. Keep an unclassified typed cause
+        // distinct instead of guessing its class from display text.
+        _ => error.code(),
     }
 }
 
@@ -2320,6 +2324,21 @@ impl Error for FuzzError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_class_preserves_unclassified_typed_causes_without_reading_prose() {
+        let error = HawDBError::StoragePermissionDenied {
+            reason: hawdb::StoragePermissionReason::PermissionDenied,
+            path: None,
+            message: "synthetic execution error".into(),
+        };
+        assert_eq!(error_class(&error), "storage_permission_denied");
+        assert_eq!(error_class(&error), error.code());
+        assert_ne!(
+            error_class(&error),
+            error_class(&HawDBError::Execution("synthetic execution error".into(),))
+        );
+    }
 
     fn row(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Row {
         entries

@@ -402,7 +402,7 @@ fn inspect_wal_tail_locked(path: &Path, options: WalDoctorOptions) -> Result<Wal
     }
 
     let mut cursor = match WalRecordCursor::open(&wal_path, options.max_record_bytes)? {
-        WalOpenOutcome::Cursor(cursor) => cursor,
+        WalOpenOutcome::Cursor(cursor) => *cursor,
         WalOpenOutcome::MissingHeader => {
             return Err(HawDBError::Storage(format!(
                 "WAL generation {} is missing its header",

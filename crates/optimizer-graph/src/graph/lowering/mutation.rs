@@ -17,6 +17,9 @@ use hawdb_plan_cypher::LogicalPlan;
 
 pub(super) fn lower(logical: &LogicalPlan) -> Option<PhysicalPlan> {
     match logical {
+        LogicalPlan::CreateNodes { nodes } => Some(PhysicalPlan::CreateNodes {
+            nodes: nodes.clone(),
+        }),
         LogicalPlan::CreateNode { label, properties } => Some(PhysicalPlan::CreateNode {
             label: label.clone(),
             properties: properties.clone(),

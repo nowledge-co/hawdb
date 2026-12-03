@@ -1219,6 +1219,9 @@ impl Drop for DescriptorPermit {
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+pub(crate) use tests::run_descriptor_child;
+
 #[cfg(test)]
 #[path = "file_descriptors/tests.rs"]
 mod tests;

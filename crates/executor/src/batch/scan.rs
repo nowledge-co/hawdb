@@ -1026,6 +1026,7 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
                 message: format!(
                     "intermediate row uses {candidate_bytes} bytes, exceeding the per-row batch_payload_bytes ceiling {batch_payload_bytes}; releasing buffered rows cannot make this row fit"
                 ),
+                retryable: false,
             }
             .into());
         }

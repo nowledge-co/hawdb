@@ -93,6 +93,7 @@ fn hydrated_documents_refusal(
         budget: u64::try_from(budget).unwrap_or(u64::MAX),
         budget_option: "SearchOutOfCoreConfig.max_hydrated_documents",
         message,
+        retryable: false,
     }
     .into()
 }
@@ -346,6 +347,7 @@ pub(crate) fn open_stationary_candidate(
 }
 pub(crate) mod artifact_key;
 mod epoch_advance;
+pub(crate) mod manifest_limit;
 pub use epoch_advance::SearchProjectionEpochAdvanceReport;
 mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
@@ -381,7 +383,8 @@ pub use generation_writer::{
     SearchOutOfCoreSegmentCompaction, SearchOutOfCoreSegmentCompactionPolicy,
     SearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompactionStopReason,
     SearchOutOfCoreUnorderedMutationWriter, SearchOutOfCoreUnorderedReplacementWriter,
-    SearchStagingCleanupReport, SearchUnorderedMutationLimits, SearchUnorderedMutationReport,
+    SearchProjectionSegmentCounts, SearchStagingCleanupReport, SearchUnorderedMutationLimits,
+    SearchUnorderedMutationReport,
 };
 pub(super) use publish_lease::SearchProjectionPublishLease;
 pub use text_seed::{SearchTextSeedOutput, SearchTextSeedReport};
@@ -402,6 +405,8 @@ const LEGACY_POSTINGS_OUT_OF_CORE_LAYOUT_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_COR
 const POSTINGLESS_OUT_OF_CORE_LAYOUT_FORMAT: &str = "HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V2";
 /// V1 stored zstd-compressed decimal-text vector sidecars. Readers refuse it.
 const SUPERSEDED_OUT_OF_CORE_LAYOUT_FORMATS: &[&str] = &["HAWDB_SEARCH_OUT_OF_CORE_LAYOUT_V1"];
+/// The largest active manifest a reader admits and a publication may write
+/// (#2117). See [`manifest_limit`].
 pub(crate) const MAX_OUT_OF_CORE_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_MARKER_BYTES: u64 = 64 * 1024;
 const CANDIDATE_FILE_HEADER: &[u8; 8] = b"SKNCAND1";
@@ -2380,6 +2385,12 @@ impl SearchOutOfCoreReader {
                 .saturating_add(segment.lexical_manifest_len)
                 .saturating_add(segment.rabitq_artifact_len.unwrap_or_default())
         })
+    }
+
+    /// The live segments of this reader's generation, read from its manifest
+    /// (#2140). Read-only: no I/O and no admission.
+    pub fn segment_counts(&self) -> SearchProjectionSegmentCounts {
+        generation_writer::segment_counts(self)
     }
 
     #[doc(hidden)]
@@ -5073,7 +5084,13 @@ fn load_artifact_closure_with_context(
 pub(super) struct PublishedArtifactGenerations {
     pub(super) active_generation: u64,
     pub(super) lexical_generations: BTreeSet<u64>,
+    /// Generations of the content segments the manifest references.
     pub(super) out_of_core_generations: BTreeSet<u64>,
+    /// Generations of the mutation runs the manifest references. Kept apart
+    /// from content: a compaction that rewrites the mutation closure drops a
+    /// run whose generation may still name a live content segment, and that
+    /// run must not be retained by it (#2116).
+    pub(super) mutation_run_generations: BTreeSet<u64>,
     pub(super) rabitq_generations: BTreeSet<u64>,
 }
 
@@ -5420,11 +5437,15 @@ fn artifact_generations(closure: &LoadedArtifactClosure) -> PublishedArtifactGen
             rabitq_generations.insert(artifact.generation);
         }
     }
-    out_of_core_generations.extend(manifest.mutation_runs.iter().map(|run| run.generation));
     PublishedArtifactGenerations {
         active_generation: manifest.generation,
         lexical_generations,
         out_of_core_generations,
+        mutation_run_generations: manifest
+            .mutation_runs
+            .iter()
+            .map(|run| run.generation)
+            .collect(),
         rabitq_generations,
     }
 }
@@ -5779,6 +5800,7 @@ fn publish_out_of_core_projection(
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     let tmp_path = manifest_path.with_extension(format!("tmp.{generation}"));
     let manifest_bytes = manifest.encode()?;
+    manifest_limit::admit_publication(root, manifest_bytes.len() as u64)?;
     {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&manifest_bytes)?;
@@ -7831,7 +7853,8 @@ mod tests {
             .unwrap();
         assert_eq!(generations.active_generation, 2);
         assert_eq!(generations.lexical_generations, BTreeSet::from([1]));
-        assert_eq!(generations.out_of_core_generations, BTreeSet::from([1, 2]));
+        assert_eq!(generations.out_of_core_generations, BTreeSet::from([1]));
+        assert_eq!(generations.mutation_run_generations, BTreeSet::from([2]));
 
         let cleanup = index.retry_projection_cleanup(SearchProjectionCleanupOptions::default());
         assert_eq!(cleanup.generation_discovery_failures, 0);
@@ -8940,9 +8963,13 @@ mod tests {
 
         install_delete_mutation_runs(&path, &[(&first, 0), (&outside, 2)], 3);
         let reader = SearchOutOfCoreReader::open(&path).unwrap();
+        // Pairwise, so the outside segment stays unselected (#2116 folds
+        // whole runs by default).
         let policy =
             crate::out_of_core::generation_writer::SearchOutOfCoreSegmentCompactionPolicy::default(
-            );
+            )
+            .with_max_merge_segments(NonZeroUsize::new(2).unwrap())
+            .unwrap();
         let report =
             SearchOutOfCoreGenerationWriter::compact_segments(&reader, policy, Default::default())
                 .unwrap()
@@ -9377,6 +9404,7 @@ mod tests {
         assert_eq!(generations.active_generation, 2);
         assert_eq!(generations.lexical_generations, BTreeSet::from([1, 2]));
         assert_eq!(generations.out_of_core_generations, BTreeSet::from([1, 2]));
+        assert!(generations.mutation_run_generations.is_empty());
         #[cfg(feature = "vector-search")]
         assert_eq!(generations.rabitq_generations, BTreeSet::from([1, 2]));
         #[cfg(not(feature = "vector-search"))]

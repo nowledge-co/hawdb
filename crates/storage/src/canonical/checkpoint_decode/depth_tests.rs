@@ -61,7 +61,7 @@ fn checkpoint_units_canonical_decode_rejects_twenty_nested_nonempty_maps() {
     ));
     assert!(
         matches!(
-            node(9, &bytes, None, &keys, &work),
+            node(9, &bytes, None, Some(&keys), &work),
             Err(CanonicalSegmentError::Corrupt(_))
         ),
         "controlled canonical decoding must reject the ordinary map-depth violation"
@@ -72,7 +72,7 @@ fn checkpoint_units_canonical_decode_rejects_twenty_nested_nonempty_maps() {
         Err(CanonicalSegmentError::Corrupt(_))
     ));
     assert!(matches!(
-        relationship(17, &bytes, None, &keys, &work),
+        relationship(17, &bytes, None, Some(&keys), &work),
         Err(CanonicalSegmentError::Corrupt(_))
     ));
 }
@@ -102,7 +102,7 @@ fn checkpoint_units_canonical_decode_generated_depth_boundaries_match_ordinary()
                 let value = nested_value(&containers, leaf);
                 let bytes = record_payload(&value, false);
                 let ordinary = decode_node_with_property_spills(9, &bytes, None, Some(&keys));
-                let controlled = node(9, &bytes, None, &keys, &work);
+                let controlled = node(9, &bytes, None, Some(&keys), &work);
                 assert_eq!(
                     ordinary.is_ok(),
                     controlled.is_ok(),
@@ -125,7 +125,7 @@ fn checkpoint_units_canonical_decode_generated_depth_boundaries_match_ordinary()
                 let bytes = record_payload(&value, true);
                 let ordinary =
                     decode_relationship_with_property_spills(17, &bytes, None, Some(&keys));
-                let controlled = relationship(17, &bytes, None, &keys, &work);
+                let controlled = relationship(17, &bytes, None, Some(&keys), &work);
                 assert_eq!(
                     ordinary.is_ok(),
                     controlled.is_ok(),

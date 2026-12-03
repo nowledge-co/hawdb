@@ -104,12 +104,24 @@ pub(crate) use transactions::{
     execute_recorded_database_transaction_sql_request,
 };
 mod graph_adapter;
+mod graph_fold;
 mod logical_dump_access;
 mod read;
+pub use graph_fold::{
+    GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
 
 mod artifact_jobs;
 mod automatic_checkpoint;
-pub use automatic_checkpoint::AutomaticCheckpointReport;
+pub use automatic_checkpoint::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
+    AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+};
+pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
+pub(crate) use database_maintenance::{
+    admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, CheckpointAdmission,
+};
+pub use hawdb_storage::background::CheckpointOversizedRecord;
 mod branch_lifecycle;
 mod canonical_snapshot;
 mod concurrent;
@@ -320,11 +332,15 @@ pub use source_candidates::{
     KnowledgeSourceCandidateRow, KnowledgeSourceCandidateScanOrigin,
     KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
 };
-pub(crate) use system_schema::validate_system_schema_registries;
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+pub use system_schema::FailSystemSchemaCheckpoint;
 pub use system_schema::{
-    engine_system_schema_expected_version, SystemSchemaMigration, SystemSchemaRegistry,
-    SystemSchemaStatus, SystemSchemaUpgradeReport,
+    engine_system_schema_expected_version, SchemaMigration, SchemaMigrationApplyReport,
+    SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration,
+    SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
 };
+pub(crate) use system_schema::{validate_system_schema_registries, PostSchemaCheckpoint};
 pub use system_variables::QuerySystemVariables;
 
 fn hawdb_lightning_initial_import_source_fingerprint_key(
@@ -388,6 +404,8 @@ pub struct Database {
     telemetry: Option<Arc<dyn TelemetrySink>>,
     runtime_governor: Option<hawdb_qos::RuntimeGovernor>,
     retained_runtime: Arc<retained_query::RetainedRuntime>,
+    synchronous_schema_checkpoint_memory:
+        database_maintenance::SynchronousSchemaCheckpointMemoryLedger,
 }
 
 pub(crate) struct DatabaseCheckpointSource {
@@ -403,8 +421,34 @@ pub(crate) struct PreparedDatabaseCheckpoint {
 }
 
 impl DatabaseCheckpointSource {
-    pub(crate) fn prepare(self) -> Result<Option<PreparedDatabaseCheckpoint>> {
-        let prepared = self.store.prepare_checkpoint(&self.catalog)?;
+    /// Prepares this captured source under `explicit`. An admitted call
+    /// first re-estimates the working ceiling on this source and raises the
+    /// admitted owner's ceiling if the source grew during the admission wait
+    /// (#2070); no second admission is made.
+    pub(crate) fn prepare_with(
+        self,
+        explicit: &mut database_maintenance::ExplicitCheckpointWork<'_>,
+    ) -> Result<Option<PreparedDatabaseCheckpoint>> {
+        let prepared = match explicit {
+            database_maintenance::ExplicitCheckpointWork::Unadmitted => {
+                self.store.prepare_checkpoint(&self.catalog)?
+            }
+            database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
+                .store
+                .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
+            database_maintenance::ExplicitCheckpointWork::CallerPermit(work) => self
+                .store
+                .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+            database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
+                let admission = admission.get_mut();
+                self.store.refresh_explicit_checkpoint_ceiling(admission)?;
+                self.store.prepare_explicit_checkpoint(
+                    &self.catalog,
+                    &admission.work(),
+                    "explicit checkpoint",
+                )?
+            }
+        };
         if prepared.is_some()
             && self.discard_cached_source
             && let Some(suspension) = &self.suspension
@@ -454,7 +498,7 @@ pub(crate) fn system_runtime_snapshot(
     )
 }
 
-pub use hawdb_executor::QueryOutput;
+pub use hawdb_executor::{QueryCounters, QueryOutput};
 
 /// Deterministic outcome for one relational INSERT, UPDATE, or DELETE statement.
 ///
@@ -864,6 +908,7 @@ impl Default for Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         }
@@ -1139,7 +1184,7 @@ fn schema_maintenance_actions_output(actions: Vec<SchemaMaintenanceAction>) -> Q
             ])
         })
         .collect();
-    QueryOutput { rows }
+    QueryOutput::from_query_rows(rows)
 }
 
 fn property_index_projection_rebuild_output(
@@ -1166,7 +1211,7 @@ fn property_index_projection_rebuild_output(
             ])
         })
         .collect();
-    QueryOutput { rows }
+    QueryOutput::from_query_rows(rows)
 }
 
 fn optional_u64_value(value: Option<u64>) -> Value {
