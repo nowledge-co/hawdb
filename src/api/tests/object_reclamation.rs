@@ -209,6 +209,7 @@ fn parent_checkpoints_keep_child_from_older_root_and_pinned_reader() {
 // unlinked from the project root once the selector is durable, and main's
 // bootstrap root stops being a reclamation root once main's head moved on.
 
+#[cfg(unix)]
 const LEGACY_NODES: usize = 400;
 
 /// Writes `nodes` memories through the legacy root layout and checkpoints,
@@ -291,6 +292,7 @@ fn restore_legacy_file(path: &Path, digest: &str, name: &str) {
 }
 
 /// Every object of a sealed root's closure (root included), by kind/name.
+#[cfg(unix)]
 fn closure_objects(path: &Path, digest: &str) -> BTreeSet<(String, String)> {
     let kind = object_kind_directory;
     let root = decode_root(path, digest);
@@ -308,6 +310,7 @@ fn closure_objects(path: &Path, digest: &str) -> BTreeSet<(String, String)> {
 }
 
 /// Every object in the project immutable namespace (staging excluded).
+#[cfg(unix)]
 fn object_inventory(path: &Path) -> BTreeMap<(String, String), u64> {
     let mut inventory = BTreeMap::new();
     for kind in std::fs::read_dir(path.join("branches/objects/objects")).unwrap() {
