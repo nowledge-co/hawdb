@@ -176,6 +176,20 @@ impl RuntimeGovernorInner {
         irreducible_bytes: u64,
         progress_floor: bool,
     ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
+        let result = self.admit_retained_memory(priority, bytes, irreducible_bytes, progress_floor);
+        if result.is_err() {
+            self.note_memory_refusal();
+        }
+        result
+    }
+
+    fn admit_retained_memory(
+        self: &Arc<Self>,
+        priority: RuntimeWorkPriority,
+        bytes: u64,
+        irreducible_bytes: u64,
+        progress_floor: bool,
+    ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
         let mut state = mutex_lock(&self.state);
         let capacity = state.process_memory_policy.as_ref().map_or(
             state.limits.memory_capacity_bytes,

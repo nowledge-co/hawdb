@@ -114,6 +114,7 @@ pub use graph_fold::{
 mod artifact_jobs;
 mod automatic_checkpoint;
 pub use automatic_checkpoint::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
 };
 pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;

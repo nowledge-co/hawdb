@@ -300,6 +300,10 @@ impl RuntimeMemoryController for AttributedController {
         self.inner.reserve_ahead(bytes)
     }
 
+    fn pooled_admission(&self) -> Option<u64> {
+        self.inner.pooled_admission()
+    }
+
     fn reserve(
         &self,
         bytes: u64,
@@ -329,6 +333,20 @@ struct AttributedPermit {
 impl RuntimeMemoryPermit for AttributedPermit {
     fn bytes(&self) -> u64 {
         self.inner.as_ref().map_or(0, |inner| inner.bytes())
+    }
+
+    fn shrink_to(&mut self, bytes: u64) -> bool {
+        let Some(inner) = self.inner.as_mut() else {
+            return false;
+        };
+        let before = inner.bytes();
+        if !inner.shrink_to(bytes) {
+            return false;
+        }
+        let released = (before - bytes).min(self.attributed);
+        self.ledger.release(self.source, released);
+        self.attributed -= released;
+        true
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

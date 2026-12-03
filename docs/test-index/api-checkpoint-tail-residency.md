@@ -18,6 +18,8 @@ refusal; `delta_limit_refusal` forces consecutive refusals on the automatic
 path and checks the stall, the typed code and recovery. The served-charges
 unit test refuses any reservation outside the `CatchUp` stage in debug
 builds, so round or base-building memory cannot be released at adoption.
+Since #2163 small catch-up allocations draw on one pooled lease; see
+[the catch-up pool entry](api-checkpoint-catch-up-pool-and-capacity-progress.md).
 
 `tail_residency` is measurement evidence, not a regression gate. It pauses
 one automatic round before catch-up, writes a tail, holds the published round

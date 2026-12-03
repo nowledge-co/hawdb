@@ -35,6 +35,8 @@ pub(super) struct GovernorMemoryController {
     /// charges do not and may take the incremental progress floor.
     priority: RuntimeWorkPriority,
     state: Mutex<WorkingMemoryState>,
+    /// Mirrors `!state.active` for the lock-free pooled-admission check.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -103,6 +105,7 @@ impl GovernorMemoryController {
             ceiling: AtomicU64::new(request.memory_bytes),
             incremental: false,
             priority: request.priority,
+            closed: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(WorkingMemoryState {
                 active: true,
                 charged_bytes: 0,
@@ -177,6 +180,7 @@ impl GovernorMemoryController {
         let reservation = {
             let mut state = mutex_lock(&self.state);
             state.active = false;
+            self.closed.store(true, Ordering::Release);
             if state.charged_bytes == 0 && !self.incremental {
                 state.reservation.take()
             } else {
@@ -190,6 +194,18 @@ impl GovernorMemoryController {
 }
 
 impl RuntimeMemoryController for GovernorMemoryBinding {
+    /// `None` once the owner closed, and under `Critical` pressure for the
+    /// charges it refuses: every reserved-mode charge and Background
+    /// incremental charges beyond the floor. Two atomic loads.
+    fn pooled_admission(&self) -> Option<u64> {
+        if self.0.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let (critical, epoch) = self.0.governor.memory_admission();
+        let shed = !self.0.incremental || self.0.priority == RuntimeWorkPriority::Background;
+        (!(critical && shed)).then_some(epoch)
+    }
+
     /// Incremental owners grow their up-front floor by what `bytes` needs
     /// beyond its free part; the admission is refused, not retryable, when
     /// the owner, its floor and the extension exceed the memory capacity, and
@@ -252,6 +268,7 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
         if mutex_lock(&self.0.governor.state).resources.memory.pressure
             == RuntimeMemoryPressure::Critical
         {
+            self.0.governor.note_memory_refusal();
             return Err(RuntimeMemoryError::Pressure);
         }
         let mut state = mutex_lock(&self.0.state);
@@ -265,14 +282,18 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
             .saturating_sub(state.charged_bytes);
         // The lease itself owns one allocation. Include its concrete payload
         // before allocating it; allocator metadata is a platform assumption.
-        let charged = bytes
+        let Some(charged) = bytes
             .checked_add(std::mem::size_of::<GovernorMemoryPermit>() as u64)
             .filter(|charged| *charged <= available)
-            .ok_or(RuntimeMemoryError::ReservationExceeded {
+        else {
+            drop(state);
+            self.0.governor.note_memory_refusal();
+            return Err(RuntimeMemoryError::ReservationExceeded {
                 requested_bytes: bytes
                     .saturating_add(std::mem::size_of::<GovernorMemoryPermit>() as u64),
                 available_bytes: available,
-            })?;
+            });
+        };
         state.charged_bytes += charged;
         state.peak_charged_bytes = state.peak_charged_bytes.max(state.charged_bytes);
         drop(state);
@@ -287,6 +308,16 @@ impl RuntimeMemoryController for GovernorMemoryBinding {
 impl RuntimeMemoryPermit for GovernorMemoryPermit {
     fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    fn shrink_to(&mut self, bytes: u64) -> bool {
+        let Some(released) = self.bytes.checked_sub(bytes) else {
+            return false;
+        };
+        mutex_lock(&self.controller.state).charged_bytes -= released;
+        self.bytes = bytes;
+        self.charged_bytes -= released;
+        true
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

@@ -151,12 +151,22 @@ const PREPARATION_BACKOFF_LIMIT: Duration = Duration::from_millis(10);
 // Near exhaustion, a caller cannot safely keep growing the serving WAL while
 // preparation is parked. Bound that wait and return a retryable busy result;
 // never bypass the publication fence or start a partially admitted mutation.
-// A caller's own shorter wait deadline shortens it (#1933).
+// A caller's own shorter wait deadline shortens it (#1933). The limit counts
+// from the drain's latest progress, not from the start of the wait (#2163).
 const PREPARATION_CAPACITY_WAIT_LIMIT: Duration = Duration::from_secs(5);
 /// How long a commit that needs live-overlay headroom keeps asking the owner
 /// for a drain when its caller set no wait deadline (#1933). A caller's
 /// deadline replaces it, longer or shorter.
 pub(super) const HEADROOM_DRAIN_WAIT_LIMIT: Duration = PREPARATION_CAPACITY_WAIT_LIMIT;
+/// How often a writer fenced for capacity looks at the drain's progress,
+/// which renews its wait limit (#2163). Progress itself does not notify.
+const CAPACITY_PROGRESS_POLL: Duration = Duration::from_millis(50);
+/// The total bound of one capacity wait however much progress renews its
+/// limit (#2163): a drain that keeps progressing too slowly to free capacity
+/// still returns the retryable busy result after this long. A caller's own
+/// earlier wait deadline ([`RuntimeTaskContext::wait_deadline`], e.g. a
+/// handle admission wait) ends it sooner.
+const CAPACITY_WAIT_TOTAL_LIMIT: Duration = Duration::from_secs(30);
 /// The resource a commit reports busy when the owner cannot make room in time.
 pub(super) const AUTOMATIC_CHECKPOINT_CAPACITY: &str = "automatic checkpoint capacity";
 /// The planning traversal's admission; it keeps only scalar totals.
@@ -232,6 +242,110 @@ pub struct AutomaticCheckpointReport {
     /// The latest such record: its kind and id, size, the memory it needs,
     /// and the governor's refusal if its admission was refused.
     pub last_oversized_record: Option<hawdb_storage::background::CheckpointOversizedRecord>,
+    /// The checkpoint debt at the frontend's latest commit or handoff, each
+    /// figure beside the limit it is measured against (#2163). `None` before
+    /// the first one.
+    pub backlog: Option<AutomaticCheckpointBacklog>,
+    /// Writer waits that the capacity fence began while a drain was
+    /// preparing or catching up (#2163). Each counts once, however long it
+    /// waited.
+    pub capacity_fence_waits: u64,
+    /// Times a fenced writer's wait limit was renewed because the owner's
+    /// drain made progress since the wait began or was last renewed (#2163).
+    pub capacity_fence_renewals: u64,
+    /// Fenced writers that returned the retryable `automatic checkpoint
+    /// capacity` busy result because the drain made no progress for the whole
+    /// limit, or because the wait reached its 30 s total bound however much
+    /// progress renewed it (#2163). A caller's own earlier deadline is not
+    /// counted.
+    pub capacity_fence_refusals: u64,
+    /// The limit that began the latest capacity fence, with the debt and the
+    /// limit at that moment (#2163).
+    pub last_capacity_fence: Option<AutomaticCheckpointCapacityFence>,
+    /// Commits that prepared candidates replayed while catching up with the
+    /// writers, over all rounds, published or not (#2163).
+    pub catch_up_commits: u64,
+    /// Wall time those catch-up passes took; `catch_up_commits` over it is
+    /// the catch-up throughput to compare with the writers' commit rate.
+    pub catch_up_time: Duration,
+}
+
+/// Checkpoint debt beside the limits that schedule a drain and fence writers
+/// (#2163).
+///
+/// The owner starts a drain when any figure reaches 70% of its limit
+/// (`STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION`). While it prepares or catches
+/// up, writers wait once a figure reaches 80% (`STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION`
+/// less a tenth of the limit), so it never reaches the limit that refuses a
+/// commit. A `None` limit is unbounded. The relational row figures include the
+/// recovery delta of the previous drain, which the next capture folds too.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutomaticCheckpointBacklog {
+    /// Commits since the published checkpoint.
+    pub commits: u64,
+    pub wal_bytes: u64,
+    pub max_wal_bytes: Option<u64>,
+    /// Resident out-of-core delta bytes (`max_out_of_core_delta_bytes`).
+    pub delta_bytes: u64,
+    pub max_delta_bytes: Option<u64>,
+    pub relational_row_entries: u64,
+    pub max_relational_row_entries: Option<u64>,
+    pub relational_row_bytes: u64,
+    pub max_relational_row_bytes: Option<u64>,
+    pub relational_index_entries: u64,
+    pub max_relational_index_entries: Option<u64>,
+    pub relational_index_bytes: u64,
+    pub max_relational_index_bytes: Option<u64>,
+}
+
+impl AutomaticCheckpointBacklog {
+    fn from_debt(debt: &CheckpointDebtSnapshot) -> Self {
+        let [rows, row_bytes, indexes, index_bytes] = debt.relational_live.admission_pairs();
+        Self {
+            commits: debt
+                .commit_epoch
+                .saturating_sub(debt.checkpoint_commit_epoch),
+            wal_bytes: debt.wal_bytes,
+            max_wal_bytes: debt.max_wal_bytes,
+            delta_bytes: debt.delta_bytes,
+            max_delta_bytes: debt.max_delta_bytes,
+            relational_row_entries: rows.0,
+            max_relational_row_entries: rows.1,
+            relational_row_bytes: row_bytes.0,
+            max_relational_row_bytes: row_bytes.1,
+            relational_index_entries: indexes.0,
+            max_relational_index_entries: indexes.1,
+            relational_index_bytes: index_bytes.0,
+            max_relational_index_bytes: index_bytes.1,
+        }
+    }
+}
+
+/// The checkpoint limit behind a capacity fence (#2163).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomaticCheckpointLimit {
+    WalBytes,
+    OutOfCoreDeltaBytes,
+    RelationalRowEntries,
+    RelationalRowBytes,
+    RelationalIndexEntries,
+    RelationalIndexBytes,
+    /// A waiting writer's declared commit does not fit beside the retained
+    /// relational live overlay; `used` and `limit` are that overlay's
+    /// retained size plus the commit, and its limit.
+    HeadroomDemand,
+}
+
+/// What began a capacity fence (#2163): the first limit, in
+/// [`AutomaticCheckpointLimit`] order, whose debt reached the fence.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutomaticCheckpointCapacityFence {
+    pub limit: AutomaticCheckpointLimit,
+    pub used: u64,
+    pub max: u64,
 }
 
 /// Memory-stall state of the automatic checkpoint owner (#2081).
@@ -688,6 +802,9 @@ pub(super) struct State {
     /// can still produce them on small governors (`Some(0)`: no floor).
     #[cfg(test)]
     floor_for_test: Option<u64>,
+    /// Replaces `CAPACITY_WAIT_TOTAL_LIMIT` (#2163).
+    #[cfg(test)]
+    capacity_wait_total_for_test: Option<Duration>,
     /// The owner admission's memory report at the latest completion.
     #[cfg(test)]
     completed_memory_report: Option<hawdb_qos::RuntimeMaintenanceMemoryReport>,
@@ -1178,6 +1295,12 @@ impl Control {
         let mut notified_owner = false;
         let mut preparation_deadline = None;
         let mut capacity_deadline = None;
+        // The owner's work progress when the capacity wait began or was last
+        // renewed (#2163).
+        let mut capacity_progress = None;
+        // When the capacity wait began on the policy clock: it ends at
+        // `CAPACITY_WAIT_TOTAL_LIMIT` after that, renewed or not (#2163).
+        let mut capacity_total_deadline = None;
         // Real time, unlike the policy clock: when the bounded capacity wait
         // began, for the `waited` of its busy result.
         let mut capacity_started = None;
@@ -1228,18 +1351,45 @@ impl Control {
                 && (preparation_needs_capacity(&state)
                     || (state.operation_rearm_at.is_some() && needs_headroom(&state)));
             let capacity_remaining = if waits_for_capacity {
-                // This is a total frontend wait bound, not a liveness timer.
-                // A large preparation can advance its progress counter for
-                // minutes without freeing any serving capacity. Renewing the
-                // deadline on that progress would fence the caller for the
-                // whole preparation (#1637). Publication that actually frees
-                // capacity changes the predicate and lets the loop continue.
+                // A liveness bound, not a total one (#2163): the writer waits
+                // while the drain makes progress, and the limit restarts at
+                // every progress the owner reports (preparation or catch-up
+                // units). The fence itself never admits a commit, so the
+                // debt stays below the limits however long the drain takes;
+                // a drain that stops making progress still returns the
+                // retryable busy result after the limit. Publication that
+                // frees capacity changes the predicate and lets the loop
+                // continue. (Before #2163 this was a total 5 s bound, so a
+                // drain slower than the writers refused them part way, #1637.)
+                // `CAPACITY_WAIT_TOTAL_LIMIT` still bounds the whole wait.
+                let now = self.frontend_now();
+                let progress = self.work_progress.load(Ordering::Acquire);
+                let total = *capacity_total_deadline
+                    .get_or_insert_with(|| now + capacity_wait_total_limit(&state));
+                match capacity_progress {
+                    None => {
+                        state.report.capacity_fence_waits =
+                            state.report.capacity_fence_waits.saturating_add(1);
+                        state.report.last_capacity_fence =
+                            capacity_fence_limit(&state).or_else(|| headroom_limit(&state));
+                    }
+                    Some(observed) if observed != progress => {
+                        capacity_deadline =
+                            Some((now + PREPARATION_CAPACITY_WAIT_LIMIT).min(total));
+                        state.report.capacity_fence_renewals =
+                            state.report.capacity_fence_renewals.saturating_add(1);
+                    }
+                    Some(_) => {}
+                }
+                capacity_progress = Some(progress);
                 let deadline = capacity_deadline
-                    .get_or_insert_with(|| self.frontend_now() + PREPARATION_CAPACITY_WAIT_LIMIT);
+                    .get_or_insert_with(|| (now + PREPARATION_CAPACITY_WAIT_LIMIT).min(total));
                 let started = *capacity_started.get_or_insert_with(hawdb_core::time::Instant::now);
-                let remaining = deadline.saturating_duration_since(self.frontend_now());
+                let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
                     self.ensure_healthy()?;
+                    state.report.capacity_fence_refusals =
+                        state.report.capacity_fence_refusals.saturating_add(1);
                     return Err(HawDBError::branch_busy_after(
                         AUTOMATIC_CHECKPOINT_CAPACITY,
                         Some(started.elapsed()),
@@ -1249,7 +1399,8 @@ impl Control {
                     self.ensure_healthy()?;
                     return Err(error);
                 }
-                Some(remaining)
+                // Progress does not notify; look at it again soon.
+                Some(remaining.min(CAPACITY_PROGRESS_POLL))
             } else {
                 None
             };
@@ -1701,7 +1852,12 @@ impl Control {
             if !state.enabled {
                 return Ok(None);
             }
-            state.report.clone()
+            let mut report = state.report.clone();
+            report.backlog = state
+                .debt
+                .as_ref()
+                .map(AutomaticCheckpointBacklog::from_debt);
+            report
         };
         (report.oversized_records, report.last_oversized_record) =
             self.oversized_records.snapshot();
@@ -2531,7 +2687,18 @@ fn run(
                 .with_served_charges(candidate.served_charges())
                 .with_scheduler(scheduler.clone())
                 .with_progress_counter(control.work_progress.clone());
-                candidate.catch_up_with_work_context(&source.store, &work)?;
+                let caught_up_from = candidate.commit_epoch();
+                let catch_up_started = Instant::now();
+                let caught_up = candidate.catch_up_with_work_context(&source.store, &work);
+                {
+                    let elapsed = catch_up_started.elapsed();
+                    let replayed = candidate.commit_epoch().saturating_sub(caught_up_from);
+                    let mut state = control.lock()?;
+                    state.report.catch_up_commits =
+                        state.report.catch_up_commits.saturating_add(replayed);
+                    state.report.catch_up_time = state.report.catch_up_time.saturating_add(elapsed);
+                }
+                caught_up?;
                 candidate.finish_catch_up_with_work_context(&work)?;
                 #[cfg(all(
                     test,
@@ -2851,9 +3018,11 @@ fn run(
                 // All builders and physical publication waves have returned.
                 // Retain the private candidate's memory while yielding CPU
                 // and the background task slot before waiting for recovery.
-                // A parked candidate holds no unused floor.
+                // A parked candidate holds no unused floor, nor pooled
+                // catch-up slack (#2163).
                 admission.runtime.pause();
                 admission.runtime.release_unused_floor();
+                candidate.served_charges().reclaim_slack();
                 let mut state = control
                     .state
                     .lock()
@@ -2926,44 +3095,78 @@ fn run(
     }
 }
 
-fn needs_headroom(state: &State) -> bool {
-    if headroom_demand_short(state) {
-        return true;
+/// [`CAPACITY_WAIT_TOTAL_LIMIT`], or a test's shorter override.
+fn capacity_wait_total_limit(state: &State) -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = state.capacity_wait_total_for_test {
+        return limit;
     }
-    let Some(debt) = state.debt else {
-        return false;
-    };
+    let _ = state;
+    CAPACITY_WAIT_TOTAL_LIMIT
+}
+
+fn needs_headroom(state: &State) -> bool {
+    headroom_limit(state).is_some()
+}
+
+/// The first limit [`needs_headroom`] finds reached.
+fn headroom_limit(state: &State) -> Option<AutomaticCheckpointCapacityFence> {
+    if let Some(fence) = headroom_demand_fence(state) {
+        return Some(fence);
+    }
+    let debt = state.debt?;
     let reserve = debt
         .max_wal_record_bytes
         .and_then(|bytes| u64::try_from(bytes).ok());
-    [
-        (debt.wal_bytes, debt.max_wal_bytes),
-        (debt.delta_bytes, debt.max_delta_bytes),
-    ]
-    .into_iter()
-    .any(|(bytes, limit)| {
-        limit.is_some_and(|limit| near_limit(bytes, limit, reserve.unwrap_or(limit)))
-    }) || live_overlay_needs_capacity(debt.relational_live.pairs())
+    debt_limit(&debt, |limit| reserve.unwrap_or(limit))
+        .or_else(|| live_overlay_limit(debt.relational_live.pairs()))
 }
 
 fn preparation_needs_capacity(state: &State) -> bool {
-    if headroom_demand_short(state) {
-        return true;
+    capacity_fence_limit(state).is_some()
+}
+
+/// The first limit [`preparation_needs_capacity`] finds reached: what a
+/// capacity fence reports as its cause (#2163).
+fn capacity_fence_limit(state: &State) -> Option<AutomaticCheckpointCapacityFence> {
+    if let Some(fence) = headroom_demand_fence(state) {
+        return Some(fence);
     }
-    let Some(debt) = state.debt else {
-        return false;
-    };
+    let debt = state.debt?;
+    // Timed backoff applies while the ordinary mutation path has room.
+    // Keep a tenth of the configured capacity before its existing defer
+    // threshold; near exhaustion, generation progress must free capacity.
+    debt_limit(&debt, |limit| limit / 10)
+        .or_else(|| live_overlay_limit(debt.relational_live.admission_pairs()))
+}
+
+/// The WAL or out-of-core delta limit whose debt is within `reserve` of the
+/// defer threshold.
+fn debt_limit(
+    debt: &CheckpointDebtSnapshot,
+    reserve: impl Fn(u64) -> u64,
+) -> Option<AutomaticCheckpointCapacityFence> {
     [
-        (debt.wal_bytes, debt.max_wal_bytes),
-        (debt.delta_bytes, debt.max_delta_bytes),
+        (
+            AutomaticCheckpointLimit::WalBytes,
+            debt.wal_bytes,
+            debt.max_wal_bytes,
+        ),
+        (
+            AutomaticCheckpointLimit::OutOfCoreDeltaBytes,
+            debt.delta_bytes,
+            debt.max_delta_bytes,
+        ),
     ]
     .into_iter()
-    .any(|(bytes, limit)| {
-        // Timed backoff applies while the ordinary mutation path has room.
-        // Keep a tenth of the configured capacity before its existing defer
-        // threshold; near exhaustion, generation progress must free capacity.
-        limit.is_some_and(|limit| near_limit(bytes, limit, limit / 10))
-    }) || live_overlay_needs_capacity(debt.relational_live.admission_pairs())
+    .find_map(|(limit, used, max)| {
+        let max = max?;
+        near_limit(used, max, reserve(max)).then_some(AutomaticCheckpointCapacityFence {
+            limit,
+            used,
+            max,
+        })
+    })
 }
 
 /// Relational live row/index overlays grow by whole commit captures, and only a
@@ -2979,10 +3182,28 @@ fn preparation_needs_capacity(state: &State) -> bool {
 /// be abandoned (an explicit checkpoint, backup or compaction suspends the
 /// owner), and its retry must capture the delta and every commit made
 /// meanwhile in one bounded capture (#2065).
+fn live_overlay_limit(pairs: [(u64, Option<u64>); 4]) -> Option<AutomaticCheckpointCapacityFence> {
+    [
+        AutomaticCheckpointLimit::RelationalRowEntries,
+        AutomaticCheckpointLimit::RelationalRowBytes,
+        AutomaticCheckpointLimit::RelationalIndexEntries,
+        AutomaticCheckpointLimit::RelationalIndexBytes,
+    ]
+    .into_iter()
+    .zip(pairs)
+    .find_map(|(limit, (used, max))| {
+        let max = max?;
+        near_limit(used, max, max / 10).then_some(AutomaticCheckpointCapacityFence {
+            limit,
+            used,
+            max,
+        })
+    })
+}
+
+#[cfg(test)]
 fn live_overlay_needs_capacity(pairs: [(u64, Option<u64>); 4]) -> bool {
-    pairs
-        .into_iter()
-        .any(|(retained, limit)| limit.is_some_and(|limit| near_limit(retained, limit, limit / 10)))
+    live_overlay_limit(pairs).is_some()
 }
 
 /// The waiting writer's declared commit does not fit beside what the serving
@@ -2990,8 +3211,12 @@ fn live_overlay_needs_capacity(pairs: [(u64, Option<u64>); 4]) -> bool {
 /// checkpoint pressure regardless of the soft ratio. An adopted drain makes
 /// it false again; a commit that can never fit is never declared.
 fn headroom_demand_short(state: &State) -> bool {
+    headroom_demand_fence(state).is_some()
+}
+
+fn headroom_demand_fence(state: &State) -> Option<AutomaticCheckpointCapacityFence> {
     let (Some(debt), Some(demand)) = (state.debt, state.headroom_demand) else {
-        return false;
+        return None;
     };
     let live = debt.relational_live;
     let [row_entries, row_bytes, index_entries, index_bytes] = live.admission_pairs();
@@ -3000,11 +3225,16 @@ fn headroom_demand_short(state: &State) -> bool {
         RelationalLiveOverlayKind::Index => (index_entries, index_bytes),
     };
     let exceeds = |(retained, limit): (u64, Option<u64>), commit: usize| {
-        limit.is_some_and(|limit| {
-            retained.saturating_add(u64::try_from(commit).unwrap_or(u64::MAX)) > limit
-        })
+        let used = retained.saturating_add(u64::try_from(commit).unwrap_or(u64::MAX));
+        limit
+            .filter(|limit| used > *limit)
+            .map(|max| AutomaticCheckpointCapacityFence {
+                limit: AutomaticCheckpointLimit::HeadroomDemand,
+                used,
+                max,
+            })
     };
-    exceeds(entries, demand.commit_entries) || exceeds(bytes, demand.commit_bytes)
+    exceeds(entries, demand.commit_entries).or_else(|| exceeds(bytes, demand.commit_bytes))
 }
 
 fn near_limit(bytes: u64, limit: u64, reserve: u64) -> bool {

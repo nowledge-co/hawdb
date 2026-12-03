@@ -49,6 +49,8 @@ impl GovernorMemoryController {
                 retryable: false,
             })?;
         if charged > available {
+            drop(state);
+            self.governor.note_memory_refusal();
             return Err(RuntimeMemoryError::AdmissionDenied {
                 requested_bytes: charged,
                 available_bytes: available,
@@ -104,6 +106,30 @@ impl GovernorMemoryController {
 impl RuntimeMemoryPermit for IncrementalMemoryPermit {
     fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Returns the governor charge first, then the floor share.
+    fn shrink_to(&mut self, bytes: u64) -> bool {
+        let Some(released) = self.bytes.checked_sub(bytes) else {
+            return false;
+        };
+        let governed = self.memory.as_ref().map_or(0, RuntimeRetainedMemory::bytes);
+        let from_memory = released.min(governed);
+        let from_floor = released - from_memory;
+        {
+            let mut state = mutex_lock(&self.controller.state);
+            state.charged_bytes -= released;
+            self.floor -= from_floor;
+            state.return_floor(from_floor);
+        }
+        // Outside the ledger lock: the governor wakes admission waiters.
+        if from_memory > 0
+            && let Some(memory) = &mut self.memory
+        {
+            memory.shrink_to(governed - from_memory);
+        }
+        self.bytes = bytes;
+        true
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
