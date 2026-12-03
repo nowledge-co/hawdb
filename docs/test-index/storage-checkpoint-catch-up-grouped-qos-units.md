@@ -1,6 +1,6 @@
 # Checkpoint catch-up charges its builder units to local QoS in groups (#2163)
 
-Owner: `background::checkpoint::batch_tests` (the `grouped_*`, `failed_classification_ends_its_group_abandoned_without_progress`, `competing_background_work_takes_the_operation_at_a_group_boundary` and `dropping_a_grouped_context_ends_its_open_group`, `a_group_past_its_time_cap_ends_at_the_next_builder_unit`, `group_stats_record_how_long_each_group_held_the_slot`, `a_blocked_io_wave_does_not_hold_the_groups_qos_slot`, `grouped_deadline_is_checked_at_every_group` tests); `store::graph_checkpoint_candidate::unit_qos_tests::catch_up_parked_in_an_io_wave_releases_the_local_qos_slot`; `thread_admission_tests` (hawdb-qos); `store::graph_checkpoint_candidate::unit_qos_tests::grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes`; `api::automatic_checkpoint::tests::qos_units` (including `commit_wait_counters_count_the_barrier_and_no_local_qos_admission`)
+Owner: `background::checkpoint::batch_tests` (the `grouped_*`, `failed_classification_ends_its_group_abandoned_without_progress`, `competing_background_work_takes_the_operation_at_a_group_boundary` and `dropping_a_grouped_context_ends_its_open_group`, `a_group_past_its_time_cap_ends_at_the_next_builder_unit`, `group_stats_record_how_long_each_group_held_the_slot`, `a_blocked_io_wave_does_not_hold_the_groups_qos_slot`, `a_live_outer_unit_keeps_the_group_accounted_across_group_boundaries`, `an_abandoned_builder_unit_fails_its_group_and_is_not_progress`, `an_io_wave_does_not_end_a_group_with_a_live_unit`, `grouped_deadline_is_checked_at_every_group` tests); `store::graph_checkpoint_candidate::unit_qos_tests::catch_up_parked_in_an_io_wave_releases_the_local_qos_slot`; `thread_admission_tests` (hawdb-qos); `store::graph_checkpoint_candidate::unit_qos_tests::grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes`; `api::automatic_checkpoint::tests::qos_units` (including `commit_wait_counters_count_the_barrier_and_no_local_qos_admission`)
 Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//crates/qos:hawdb_qos_tests` (existing qos unit lane); `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`)
 Replay: `cargo test --locked -p hawdb-storage --lib background::checkpoint::batch_tests`; `cargo test --locked -p hawdb-qos --lib thread_admission`; `cargo test --locked -p hawdb-storage --lib unit_qos_tests`; `cargo test --locked -p hawdb --lib api::automatic_checkpoint::tests::qos_units`; `cargo run --locked --release --example checkpoint_catchup_bench -- <new-root> seconds=120 out=<dir>`
 
@@ -59,3 +59,16 @@ What the tests pin:
 
 Not grouped: preparation and every other builder, whose units keep one
 accounted unit each (`builder_units == units` there).
+
+Custody (review of #2182): a grouped builder unit is live until it finishes
+or is dropped, and its group's accounted unit (with the batch's slot) is held
+while any unit is live. `a_live_outer_unit_keeps_the_group_accounted_across_group_boundaries`
+keeps one outer unit alive across three full groups and an owner release:
+the slot stays charged, only finished inner units are published, and the
+group ends when the outer unit finishes. `an_abandoned_builder_unit_fails_its_group_and_is_not_progress`
+drops one unit: its group ends abandoned with no progress, and a failed
+operation's group with a live unit ends only when that unit ends.
+`an_io_wave_does_not_end_a_group_with_a_live_unit` acquires a blocking wave
+while a unit is live: the slot stays held through the wave, as for an
+ungrouped live unit. Making a group end regardless of live units fails all
+three.

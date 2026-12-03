@@ -34,7 +34,7 @@
 //!   dropped. The builder work between the units of a group is therefore
 //!   accounted as running work, and an idle batch is never charged for more
 //!   than one unfinished group.
-//! - A group ends before every I/O wave its context acquires
+//! - A group without live units ends before every I/O wave its context acquires
 //!   ([`GroupEndingIoWaves`] wraps the task's I/O wave controller): a wave
 //!   may wait for an I/O slot and the I/O it covers may block, and neither
 //!   happens while a group holds the local QoS slot. Catch-up's other work
@@ -46,17 +46,24 @@
 //!   whose units are slow does not keep the slot for 16 of them. The check reads the coarse monotonic clock
 //!   (Linux `CLOCK_MONOTONIC_COARSE`, one tick of resolution, about 3 ns),
 //!   so a group ends between the cap and the cap plus one tick.
-//! - A builder unit of a group holds nothing and its end touches nothing:
-//!   starting one is a cancellation check, a coarse clock read and one
-//!   atomic compare-exchange.
+//! - A builder unit of a group is live until it finishes or is dropped:
+//!   starting one is a cancellation check, a coarse clock read, one atomic
+//!   compare-exchange and one reference to the context's accounting; ending
+//!   one is one atomic subtraction (plus one addition when it counts).
+//! - Custody: a group's accounted unit, and so the batch's slot, is held
+//!   while any builder unit is live, as an ungrouped live unit holds its
+//!   running batch. A full or expired group with live units hands them to
+//!   the next group, whose accounted unit starts before the old one ends; a
+//!   group ended with live units (a release, an I/O wave, a failed
+//!   operation) closes and its last live unit ends it.
 //! - `background::unstable::checkpoint_unit_group_stats` reports how long
 //!   groups held the slot (a process-wide diagnostic histogram).
-//! - Progress counts the builder units of groups that end successfully,
-//!   published when the group ends (so at most one group late), without
-//!   the classification unit of `classify`. A group ended by a failed
-//!   `classify` (or catch-up) ends abandoned and counts no progress, which
-//!   also fails its batch; an unfinished builder unit dropped inside a group
-//!   does not end the group early.
+//! - Progress counts the builder units that finished, published when their
+//!   group ends (so at most one group late), without the classification unit
+//!   of `classify`. A group with a dropped builder unit, or ended by a failed
+//!   `classify` (or catch-up), ends abandoned and counts no progress, which
+//!   also fails its batch; a dropped builder unit does not end the group
+//!   early.
 //!
 //! The scheduler admission is consulted per
 //! [`super::CHECKPOINT_UNITS_PER_ADMISSION`] accounted units (groups), and a
@@ -70,7 +77,7 @@ use hawdb_core::{
 };
 use hawdb_qos::{QosTelemetrySink, QosUnitEvent, QosUnitPhase, WorkClass};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Weak;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -194,8 +201,10 @@ pub fn checkpoint_unit_group_stats() -> CheckpointUnitGroupStats {
 const FIELD_BITS: u32 = 24;
 const FIELD_MASK: u64 = (1 << FIELD_BITS) - 1;
 const STARTED_ONE: u64 = 1;
-const UNCOUNTED_SHIFT: u32 = FIELD_BITS;
-const UNCOUNTED_ONE: u64 = 1 << UNCOUNTED_SHIFT;
+const ACTIVE_SHIFT: u32 = FIELD_BITS;
+const ACTIVE_ONE: u64 = 1 << ACTIVE_SHIFT;
+/// The open group ends when its last live builder unit ends.
+const CLOSING: u64 = 1 << 61;
 /// An accounted unit is held for this group.
 const OPEN: u64 = 1 << 62;
 
@@ -205,11 +214,18 @@ const fn started(state: u64) -> u64 {
 }
 
 #[inline]
-const fn uncounted(state: u64) -> u64 {
-    (state >> UNCOUNTED_SHIFT) & FIELD_MASK
+const fn active(state: u64) -> u64 {
+    (state >> ACTIVE_SHIFT) & FIELD_MASK
 }
 
 /// The shared group of a grouped context and its clones.
+///
+/// Custody: a group's accounted unit is held while any builder unit of the
+/// context is live (started and not yet finished or dropped), as an
+/// ungrouped running batch is. A group that should end while units are live
+/// either hands them to the next group, whose accounted unit starts before
+/// the old one ends (a full or expired group), or closes and is ended by
+/// its last live unit (a release, an I/O wave, a failed operation).
 #[derive(Debug)]
 pub(super) struct UnitGroup {
     /// Builder units per accounted unit, `1..=FIELD_MASK`.
@@ -220,9 +236,16 @@ pub(super) struct UnitGroup {
     opened_at: AtomicU64,
     #[cfg(test)]
     clock: Option<Arc<dyn GroupClock>>,
-    /// Packed `started | uncounted << 24 | OPEN`. Builder units join with
-    /// one compare-exchange; the group opens and ends under `held`.
+    /// Packed `started | active << 24 | CLOSING | OPEN`: builder units
+    /// started in the open group, and live builder units (carried from
+    /// group to group). Builder units join with one compare-exchange; the
+    /// group opens and ends under `held`.
     state: AtomicU64,
+    /// Counted builder units finished since the open group started.
+    finished: AtomicU64,
+    /// A builder unit was dropped unfinished, or the operation failed: the
+    /// open group ends abandoned and counts no progress.
+    failed: AtomicBool,
     held: Mutex<HeldUnit>,
 }
 
@@ -246,7 +269,13 @@ pub(super) enum SlowStart<'a> {
     /// Joined a group opened meanwhile.
     Joined,
     /// Start an accounted unit and [`UnitGroup::open`] a group with it.
-    Open(MutexGuard<'a, HeldUnit>),
+    /// `handover`: the previous group is still open with live builder
+    /// units; [`UnitGroup::open`] ends it once the new accounted unit holds
+    /// the batch.
+    Open {
+        held: MutexGuard<'a, HeldUnit>,
+        handover: bool,
+    },
 }
 
 impl UnitGroup {
@@ -260,6 +289,8 @@ impl UnitGroup {
             #[cfg(test)]
             clock: None,
             state: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
             held: Mutex::new(HeldUnit::default()),
         }
     }
@@ -283,6 +314,8 @@ impl UnitGroup {
             #[cfg(test)]
             clock: self.clock.clone(),
             state: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
             held: Mutex::new(HeldUnit::default()),
         }
     }
@@ -319,28 +352,19 @@ impl UnitGroup {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Join the open group as a live builder unit without touching the
+    /// batch. Fails when no group is open, or the open one is closing, full
+    /// or has reached the time cap.
     #[inline]
-    const fn increment(counted: bool) -> u64 {
-        if counted {
-            STARTED_ONE
-        } else {
-            STARTED_ONE + UNCOUNTED_ONE
-        }
-    }
-
-    /// Join the open group without touching the batch. Fails when no group
-    /// is open, or the open one is full or has reached the time cap.
-    /// `counted` units count as progress.
-    #[inline]
-    pub(super) fn try_join(&self, counted: bool) -> bool {
+    pub(super) fn try_join(&self) -> bool {
         let mut state = self.state.load(Ordering::Acquire);
-        if state & OPEN == 0 || self.expired() {
+        if state & (OPEN | CLOSING) != OPEN || self.expired() {
             return false;
         }
-        while state & OPEN != 0 && started(state) < self.limit {
+        while state & (OPEN | CLOSING) == OPEN && started(state) < self.limit {
             match self.state.compare_exchange_weak(
                 state,
-                state + Self::increment(counted),
+                state + STARTED_ONE + ACTIVE_ONE,
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
@@ -352,43 +376,101 @@ impl UnitGroup {
     }
 
     /// The slow path of a builder unit that could not join: under the group
-    /// lock, join a group opened meanwhile, or end the full group and report
-    /// that a new one may be opened (keeping the lock until [`Self::open`]).
+    /// lock, join a group opened meanwhile, or end the open group (handing
+    /// its live units over when there are any) and report that a new one
+    /// may be opened (keeping the lock until [`Self::open`]).
     pub(super) fn slow_start(
         &self,
         progress: Option<&AtomicU64>,
         batch: &UnitBatch,
-        counted: bool,
     ) -> SlowStart<'_> {
         let mut held = self.lock();
-        if self.try_join(counted) {
+        if self.try_join() {
             return SlowStart::Joined;
         }
         let state = self.state.load(Ordering::Acquire);
-        if state & OPEN != 0 && started(state) < self.limit {
+        if state & (OPEN | CLOSING) == OPEN && started(state) < self.limit {
             GROUP_HISTOGRAM.capped.fetch_add(1, Ordering::Relaxed);
         }
-        self.end_locked(&mut held, progress, batch, true);
-        SlowStart::Open(held)
+        if state & OPEN != 0 && active(state) > 0 {
+            return SlowStart::Open {
+                held,
+                handover: true,
+            };
+        }
+        self.end_locked(&mut held, progress, batch, false);
+        SlowStart::Open {
+            held,
+            handover: false,
+        }
     }
 
     /// Open a group with its first builder unit, whose accounted unit was
     /// just started on the batch under the lock from [`Self::slow_start`].
+    /// With `handover`, the previous group's live units move to the new
+    /// group and the previous accounted unit ends now: the batch always has
+    /// an accounted unit while a builder unit is live.
     pub(super) fn open(
         &self,
         mut held: MutexGuard<'_, HeldUnit>,
         observer: Option<(Arc<dyn QosTelemetrySink>, usize)>,
-        counted: bool,
+        handover: bool,
+        progress: Option<&AtomicU64>,
+        batch: &UnitBatch,
     ) {
+        let opened = OPEN | STARTED_ONE | ACTIVE_ONE;
+        if handover {
+            let mut state = self.state.load(Ordering::Acquire);
+            loop {
+                let next = opened + active(state) * ACTIVE_ONE;
+                match self.state.compare_exchange_weak(
+                    state,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => state = current,
+                }
+            }
+            if state & OPEN != 0 {
+                self.record_hold();
+                self.end_accounted(held.observer.take(), started(state), progress, batch);
+            }
+        } else {
+            self.state.store(opened, Ordering::Release);
+        }
         held.observer = observer;
         self.opened_at
             .store(self.precise_nanos(), Ordering::Relaxed);
-        self.state
-            .store(OPEN | Self::increment(counted), Ordering::Release);
+    }
+
+    /// A builder unit of this group ended. A dropped (`!success`) unit fails
+    /// the group; a finished `counted` unit is progress once the group ends.
+    /// The last live unit of a closing group ends it.
+    #[inline]
+    pub(super) fn unit_ended(
+        &self,
+        success: bool,
+        counted: bool,
+        progress: Option<&AtomicU64>,
+        batch: &UnitBatch,
+    ) {
+        if !success {
+            self.failed.store(true, Ordering::Relaxed);
+        } else if counted {
+            self.finished.fetch_add(1, Ordering::Relaxed);
+        }
+        let state = self.state.fetch_sub(ACTIVE_ONE, Ordering::AcqRel);
+        if active(state) == 1 && state & CLOSING != 0 {
+            self.end(progress, batch, false);
+        }
     }
 
     /// End the open group, if any. A failed group ends its accounted unit
-    /// abandoned and counts no progress. Returns whether a group was open.
+    /// abandoned and counts no progress. A group with live builder units
+    /// closes instead: its last live unit ends it. Returns whether a group
+    /// ended now.
     pub(super) fn end(
         &self,
         progress: Option<&AtomicU64>,
@@ -396,7 +478,7 @@ impl UnitGroup {
         failed: bool,
     ) -> bool {
         let mut held = self.lock();
-        self.end_locked(&mut held, progress, batch, !failed)
+        self.end_locked(&mut held, progress, batch, failed)
     }
 
     fn end_locked(
@@ -404,22 +486,43 @@ impl UnitGroup {
         held: &mut HeldUnit,
         progress: Option<&AtomicU64>,
         batch: &UnitBatch,
-        success: bool,
+        failed: bool,
     ) -> bool {
-        let state = self.state.swap(0, Ordering::AcqRel);
-        if state & OPEN != 0 {
-            self.record_hold();
-            Self::end_accounted(held.observer.take(), state, progress, batch, success);
+        if failed {
+            self.failed.store(true, Ordering::Relaxed);
         }
-        state & OPEN != 0
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & OPEN == 0 {
+                return false;
+            }
+            let (next, ends) = if active(state) == 0 {
+                (0, true)
+            } else {
+                (state | CLOSING, false)
+            };
+            match self
+                .state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) if ends => break,
+                Ok(_) => return false,
+                Err(current) => state = current,
+            }
+        }
+        self.record_hold();
+        self.end_accounted(held.observer.take(), started(state), progress, batch);
+        true
     }
 
-    /// The accounting is being dropped: end a group left open.
+    /// The accounting is being dropped: no builder unit is live (each holds
+    /// the accounting), so a group left open ends now.
     pub(super) fn end_on_drop(&mut self, progress: Option<&AtomicU64>, batch: &UnitBatch) {
         let state = std::mem::take(self.state.get_mut());
         if state & OPEN == 0 {
             return;
         }
+        debug_assert_eq!(active(state), 0);
         self.record_hold();
         let observer = self
             .held
@@ -427,7 +530,7 @@ impl UnitGroup {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .observer
             .take();
-        Self::end_accounted(observer, state, progress, batch, true);
+        self.end_accounted(observer, started(state), progress, batch);
     }
 
     fn record_hold(&self) {
@@ -437,21 +540,25 @@ impl UnitGroup {
         );
     }
 
+    /// End the accounted unit of a group that started `started` builder
+    /// units, publishing the counted units finished meanwhile unless a unit
+    /// was dropped or the operation failed.
     fn end_accounted(
+        &self,
         observer: Option<(Arc<dyn QosTelemetrySink>, usize)>,
-        state: u64,
+        started: u64,
         progress: Option<&AtomicU64>,
         batch: &UnitBatch,
-        success: bool,
     ) {
-        let counted = started(state) - uncounted(state);
+        let success = !self.failed.swap(false, Ordering::Relaxed);
+        let finished = self.finished.swap(0, Ordering::Relaxed);
         if success
-            && counted > 0
+            && finished > 0
             && let Some(progress) = progress
         {
-            progress.fetch_add(counted, Ordering::Relaxed);
+            progress.fetch_add(finished, Ordering::Relaxed);
         }
-        batch.end(success, started(state));
+        batch.end(success, started);
         if let Some((observer, unit_in_batch)) = observer {
             observer.record_qos_unit(QosUnitEvent {
                 phase: if success {

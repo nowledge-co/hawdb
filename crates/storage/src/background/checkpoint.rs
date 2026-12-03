@@ -533,9 +533,7 @@ impl CheckpointWorkContext {
         &self,
         operation: impl FnOnce(&Self) -> Result<T, E>,
     ) -> Result<T, CheckpointOperationError<E>> {
-        let unit = self
-            .start_unit_counted(false)
-            .map_err(CheckpointOperationError::Work)?;
+        let unit = self.start_unit().map_err(CheckpointOperationError::Work)?;
         let recorded = Arc::new(Mutex::new(None));
         let mut scoped = self.clone();
         scoped.recorded_failure = Some(recorded.clone());
@@ -573,18 +571,11 @@ impl CheckpointWorkContext {
     /// counter, one reference count (#1651).
     #[inline]
     pub(crate) fn start_unit(&self) -> Result<CheckpointWorkUnit, CheckpointWorkError> {
-        self.start_unit_counted(true)
-    }
-
-    /// `counted`: a grouped unit counts as progress (only the
-    /// classification unit does not).
-    #[inline]
-    fn start_unit_counted(&self, counted: bool) -> Result<CheckpointWorkUnit, CheckpointWorkError> {
         if let Some(units) = &self.shared.units
             && let Some(batch) = &units.batch
         {
             return match &units.group {
-                Some(group) => self.start_grouped_unit(units, group, batch, counted),
+                Some(group) => self.start_grouped_unit(units, group, batch),
                 None => self.start_batched_unit(batch),
             };
         }
@@ -593,19 +584,20 @@ impl CheckpointWorkContext {
             // Only a progress counter needs the unit to hold anything.
             accounting: self.shared.units.clone(),
             observer: None,
+            grouped: false,
         })
     }
 
-    /// A builder unit of a grouped context: a cancellation check and one
-    /// compare-exchange while its group is open and not full (#2163). The
-    /// unit holds nothing; its group's accounted unit is ended by the group.
+    /// A builder unit of a grouped context: a cancellation check, one
+    /// compare-exchange while its group is open and not full, and one
+    /// reference to the accounting (#2163). The unit is live in its group
+    /// until it ends; the group's accounted unit is ended by the group.
     #[inline]
     fn start_grouped_unit(
         &self,
         units: &UnitAccounting,
         group: &group::UnitGroup,
         batch: &Arc<UnitBatch>,
-        counted: bool,
     ) -> Result<CheckpointWorkUnit, CheckpointWorkError> {
         if let Err(reason) = self.shared.task.check_cancellation() {
             // Do not keep the group's accounted unit or an idle permit for a
@@ -614,28 +606,30 @@ impl CheckpointWorkContext {
             batch.close(false);
             return Err(self.record_failure(CheckpointWorkError::Stopped(reason)));
         }
-        if !group.try_join(counted) {
-            self.start_group(units, group, batch, counted)?;
+        if !group.try_join() {
+            self.start_group(units, group, batch)?;
         }
         Ok(CheckpointWorkUnit {
-            accounting: None,
+            accounting: self.shared.units.clone(),
             observer: None,
+            grouped: true,
         })
     }
 
     /// End the full group, if any, and open the next one with this builder
-    /// unit, starting its accounted unit on the batch.
+    /// unit, starting its accounted unit on the batch. Live units of the
+    /// previous group move to the new one, whose accounted unit starts
+    /// before the previous one ends.
     #[inline(never)]
     fn start_group(
         &self,
         units: &UnitAccounting,
         group: &group::UnitGroup,
         batch: &Arc<UnitBatch>,
-        counted: bool,
     ) -> Result<(), CheckpointWorkError> {
-        let held = match group.slow_start(units.progress.as_deref(), batch, counted) {
+        let (held, handover) = match group.slow_start(units.progress.as_deref(), batch) {
             group::SlowStart::Joined => return Ok(()),
-            group::SlowStart::Open(held) => held,
+            group::SlowStart::Open { held, handover } => (held, handover),
         };
         // The deadline is observed at every group, not only at every batch
         // of groups: one clock read per group, and only for a task that has
@@ -651,7 +645,13 @@ impl CheckpointWorkContext {
         let mut accounted = self.start_batched_unit(batch)?;
         // The group now holds the accounted unit and ends it.
         accounted.accounting = None;
-        group.open(held, accounted.observer.take(), counted);
+        group.open(
+            held,
+            accounted.observer.take(),
+            handover,
+            units.progress.as_deref(),
+            batch,
+        );
         Ok(())
     }
 
@@ -678,6 +678,7 @@ impl CheckpointWorkContext {
         let unit = CheckpointWorkUnit {
             accounting: self.shared.units.clone(),
             observer: observer.map(|observer| (observer, unit_in_batch)),
+            grouped: false,
         };
         if let Some((observer, unit_in_batch)) = &unit.observer {
             observer.record_qos_unit(QosUnitEvent {
@@ -850,16 +851,23 @@ impl WorkShared {
 /// unfinished marks its admission batch failed and releases that batch as
 /// soon as no other unit is active. It holds one reference to its context's
 /// unit accounting, or nothing when there is neither batch nor progress.
-/// A builder unit of a grouped context holds nothing: its group's accounted
-/// unit ends with the group (#2163).
+/// A builder unit of a grouped context is live in its group until it ends:
+/// its group's accounted unit is held while it runs and ends with the group;
+/// its progress is published, and its abandonment fails the group, when the
+/// group ends (#2163).
 pub(crate) struct CheckpointWorkUnit {
     accounting: Option<Arc<UnitAccounting>>,
     observer: Option<(Arc<dyn QosTelemetrySink>, usize)>,
+    grouped: bool,
 }
 
 impl CheckpointWorkUnit {
     #[inline]
     pub(crate) fn finish(mut self) {
+        if self.grouped {
+            self.end_grouped(true, true);
+            return;
+        }
         if let Some(progress) = self
             .accounting
             .as_ref()
@@ -871,14 +879,29 @@ impl CheckpointWorkUnit {
     }
 
     fn finish_without_progress(mut self) {
+        if self.grouped {
+            self.end_grouped(true, false);
+            return;
+        }
         self.end(true);
     }
 
     /// Inlined, so ending or dropping a unit that holds nothing is one test.
     #[inline]
     fn end(&mut self, success: bool) {
-        if let Some(accounting) = self.accounting.take() {
+        if self.grouped {
+            self.end_grouped(success, false);
+        } else if let Some(accounting) = self.accounting.take() {
             self.end_accounted(accounting, success);
+        }
+    }
+
+    #[inline]
+    fn end_grouped(&mut self, success: bool, counted: bool) {
+        if let Some(accounting) = self.accounting.take()
+            && let (Some(group), Some(batch)) = (&accounting.group, &accounting.batch)
+        {
+            group.unit_ended(success, counted, accounting.progress.as_deref(), batch);
         }
     }
 
