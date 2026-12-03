@@ -31,6 +31,7 @@ pub use checkpoint::{
     CheckpointOperationError, CheckpointOversizedRecord, CheckpointOversizedRecordLog,
     CheckpointServedCharges, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
     CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+    CHECKPOINT_UNITS_PER_GROUP,
 };
 pub(crate) use checkpoint::{
     checkpoint_decode_allocation, CheckpointBytes, CheckpointDecodeContext, CheckpointVectorPush,

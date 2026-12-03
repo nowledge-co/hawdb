@@ -438,3 +438,213 @@ fn unscheduled_units_count_progress_and_observe_cancellation_at_every_unit() {
     assert!(unit.accounting.is_none());
     unit.finish();
 }
+
+// Grouped units (#2163): `G` builder units share one accounted unit.
+
+const G: usize = CHECKPOINT_UNITS_PER_GROUP;
+
+fn grouped(
+    probe: &Arc<CheckpointWorkProbe>,
+    scheduler: &LocalQosScheduler,
+) -> CheckpointWorkContext {
+    probe.context(scheduler.clone()).with_grouped_units(G)
+}
+
+#[test]
+fn grouped_units_charge_one_accounted_unit_per_group_and_count_every_builder_unit() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let units = 1_000;
+    for index in 0..units {
+        work.start_unit().unwrap().finish();
+        // The open group's accounted unit stays charged between its builder
+        // units: the work between them is running work.
+        assert_eq!(scheduler.state().running_background_operations, 1);
+        // Progress is published per ended group, at most one group late.
+        let published = progress.load(Ordering::Relaxed);
+        assert_eq!(published, (index / G * G) as u64, "index={index}");
+    }
+    let groups = units.div_ceil(G);
+    let stats = work.unit_batch_stats();
+    assert_eq!(stats.units, groups as u64);
+    assert_eq!(stats.builder_units, ((groups - 1) * G) as u64);
+    assert_eq!(probe.started.load(Ordering::SeqCst), groups);
+    assert_eq!(probe.completed.load(Ordering::SeqCst), groups - 1);
+    assert_eq!(stats.admissions, batches(groups));
+    assert_eq!(stats.clock_reads, batches(groups));
+    work.release_unit_batch();
+    let stats = work.unit_batch_stats();
+    assert_eq!(progress.load(Ordering::Relaxed), units as u64);
+    assert_eq!(stats.builder_units, units as u64);
+    assert_eq!(stats.finished_units, groups as u64);
+    assert_eq!(stats.abandoned_units, 0);
+    assert_eq!(probe.active_units.load(Ordering::SeqCst), 0);
+    probe.assert_released(&scheduler);
+
+    // The classification unit is not progress; the work inside is.
+    let before = progress.load(Ordering::Relaxed);
+    work.classify(|work| {
+        for _ in 0..(G + 3) {
+            work.start_unit().unwrap().finish();
+        }
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(progress.load(Ordering::Relaxed) - before, (G + 3) as u64);
+    assert_eq!(
+        work.unit_batch_stats().builder_units,
+        (units + G + 4) as u64
+    );
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn grouped_units_observe_cancellation_at_every_builder_unit() {
+    let scheduler = one_operation();
+    for cut in 1..=(3 * G + 2) {
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        let progress = Arc::new(AtomicU64::new(0));
+        let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+        let mut started = 0;
+        let error = loop {
+            match work.start_unit() {
+                Ok(unit) => {
+                    started += 1;
+                    unit.finish();
+                    if started == cut {
+                        probe.cancellation.cancel();
+                    }
+                }
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error,
+            CheckpointWorkError::Stopped(RuntimeCancellationReason::Cancelled),
+            "cut={cut}"
+        );
+        // Not one builder unit starts after the cancellation, wherever it
+        // falls in a group, and the stopped start ends the group and batch.
+        assert_eq!(started, cut);
+        let stats = work.unit_batch_stats();
+        assert_eq!(stats.builder_units, cut as u64, "cut={cut}");
+        assert_eq!(stats.units, cut.div_ceil(G) as u64, "cut={cut}");
+        assert_eq!(progress.load(Ordering::Relaxed), cut as u64, "cut={cut}");
+        assert_eq!(probe.active_units.load(Ordering::SeqCst), 0, "cut={cut}");
+        probe.assert_released(&scheduler);
+    }
+}
+
+#[test]
+fn failed_classification_ends_its_group_abandoned_without_progress() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let result = work.classify(|work| {
+        for _ in 0..(G + 5) {
+            work.start_unit().unwrap().finish();
+        }
+        // Dropped unfinished: the group is not ended early.
+        drop(work.start_unit().unwrap());
+        assert_eq!(scheduler.state().running_background_operations, 1);
+        Err::<(), _>("operation failed")
+    });
+    assert!(matches!(
+        result,
+        Err(CheckpointOperationError::Operation("operation failed"))
+    ));
+    let stats = work.unit_batch_stats();
+    // The first group (classification unit + G - 1) ended at the next
+    // start; the second ended abandoned with the operation.
+    assert_eq!(
+        (stats.units, stats.finished_units, stats.abandoned_units),
+        (2, 1, 1)
+    );
+    assert_eq!(stats.builder_units, (G + 7) as u64);
+    assert_eq!(progress.load(Ordering::Relaxed), (G - 1) as u64);
+    assert_eq!(probe.active_units.load(Ordering::SeqCst), 0);
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn competing_background_work_takes_the_operation_at_a_group_boundary() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let work = grouped(&probe, &scheduler);
+    for _ in 0..3 {
+        work.start_unit().unwrap().finish();
+    }
+    // Inside a group the operation stays charged.
+    assert!(scheduler
+        .try_start(WorkRequest::background(WorkClass::Projection, 1))
+        .is_err());
+    // An owner releases before it waits: the group ends and the batch
+    // is free for competing work, which defers the next group.
+    work.release_unit_batch();
+    let competitor = scheduler
+        .try_start(WorkRequest::background(WorkClass::Projection, 1))
+        .unwrap();
+    assert!(matches!(
+        work.start_unit(),
+        Err(CheckpointWorkError::Admission(QosAdmission::Defer { .. }))
+    ));
+    competitor.finish();
+    work.start_unit().unwrap().finish();
+    work.release_unit_batch();
+    let stats = work.unit_batch_stats();
+    assert_eq!((stats.units, stats.admissions, stats.refusals), (2, 3, 1));
+    assert_eq!(stats.builder_units, 4);
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn grouped_deadline_is_checked_at_every_batch_of_groups() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    probe.context(scheduler.clone());
+    let short = RuntimeTaskContext::new(
+        probe.cancellation.clone(),
+        Some(Instant::now() + Duration::from_millis(50)),
+    );
+    let work = CheckpointWorkContext::new(short)
+        .with_scheduler(scheduler.clone())
+        .with_grouped_units(G);
+    work.start_unit().unwrap().finish();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // At most the rest of this batch of `N` groups runs before the next
+    // batch boundary observes the deadline.
+    for _ in 1..(N * G) {
+        work.start_unit().unwrap().finish();
+    }
+    assert!(matches!(
+        work.start_unit(),
+        Err(CheckpointWorkError::Stopped(
+            RuntimeCancellationReason::DeadlineExceeded
+        ))
+    ));
+    let stats = work.unit_batch_stats();
+    assert_eq!(stats.builder_units, (N * G) as u64);
+    assert_eq!(stats.units, N as u64);
+    assert_eq!(scheduler.state().running_background_operations, 0);
+}
+
+#[test]
+fn dropping_a_grouped_context_ends_its_open_group() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let clone = work.clone();
+    for _ in 0..5 {
+        clone.start_unit().unwrap().finish();
+    }
+    drop(clone);
+    assert_eq!(scheduler.state().running_background_operations, 1);
+    drop(work);
+    assert_eq!(progress.load(Ordering::Relaxed), 5);
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+    probe.assert_released(&scheduler);
+}

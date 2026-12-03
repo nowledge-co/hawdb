@@ -2686,7 +2686,10 @@ fn run(
                 )
                 .with_served_charges(candidate.served_charges())
                 .with_scheduler(scheduler.clone())
-                .with_progress_counter(control.work_progress.clone());
+                .with_progress_counter(control.work_progress.clone())
+                // Catch-up units are one value, key or posting each: charge
+                // them to local QoS in groups (#2163).
+                .with_grouped_units(hawdb_storage::background::CHECKPOINT_UNITS_PER_GROUP);
                 let caught_up_from = candidate.commit_epoch();
                 let catch_up_started = Instant::now();
                 let caught_up = candidate.catch_up_with_work_context(&source.store, &work);
