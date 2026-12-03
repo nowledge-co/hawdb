@@ -325,7 +325,14 @@ borrowing the mutable runtime. Notifications, failed admission and classificatio
 alone cannot extend that stall deadline. The rejected call performs no mutation;
 the application may retry after resource recovery or invoke the synchronous
 manual checkpoint API. Progress observation uses an atomic counter without
-calling a host callback from builder units.
+calling a host callback from builder units; a fenced writer reads it every
+50 ms (#2163). `AutomaticCheckpointReport` counts capacity-fence waits,
+renewals and refusals, names the limit that began the latest fence
+(`last_capacity_fence`), reports the backlog beside each limit (`backlog`) and
+the catch-up throughput (`catch_up_commits` over `catch_up_time`), so a fence
+is observable rather than inferred. Catch-up charges its small allocations to
+one pooled governor lease per candidate (256 KiB chunks, less than two chunks
+of slack), not one lease per allocation (#2163).
 
 Publication requests, group draining, final publication and active reclamation
 keep their required fences. The preparation stall bound is not a timeout on

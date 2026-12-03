@@ -26,7 +26,8 @@
 //! While a candidate is private its decoded tail duplicates records the
 //! serving store holds: it is the checkpoint owner's working memory and the
 //! governor charges it. Every permit reserved through a task wrapped by
-//! [`CheckpointServedCharges::attribute`] is recorded here. The step that
+//! [`CheckpointServedCharges::attribute`] is recorded here, small ones as
+//! draws on one pooled lease (#2163). The step that
 //! makes a store serve the candidate's data (frontend adoption, or the direct
 //! publication into the caller's store) calls [`CheckpointServedCharges::release`],
 //! which drops the governor permit of every recorded lease that is still
@@ -60,7 +61,29 @@ use std::sync::{Arc, Mutex, Weak};
 
 type Lease = Mutex<Option<Box<dyn RuntimeMemoryPermit>>>;
 
+/// Governor granularity of the catch-up lease pool (#2163): the pool takes
+/// governor memory in chunks of this size and hands it out to the replayed
+/// allocations without another governor round trip.
+const POOL_CHUNK_BYTES: u64 = 256 * 1024;
+/// Allocations above this size take their own recorded lease, so one chunk
+/// always covers several draws.
+const POOL_MAX_DRAW_BYTES: u64 = POOL_CHUNK_BYTES / 4;
+/// The heap payload of one draw, charged with it.
+const DRAW_PAYLOAD_BYTES: u64 = std::mem::size_of::<PooledPermit>() as u64;
+
 /// The catch-up leases of one checkpoint candidate.
+///
+/// Catch-up replays commits through many small allocations (decoded values,
+/// copied map pages, inventory cells). Charging each of them to the governor
+/// cost most of the replay's CPU (#2163). They are drawn instead from one
+/// pooled lease: the pool reserves [`POOL_CHUNK_BYTES`] chunks from the
+/// governor, a draw only moves a counter, and a dropped draw returns its
+/// bytes to the pool. The governor therefore still charges every live draw
+/// (the pool never hands out more than it reserved), plus less than two
+/// chunks of slack: chunks the live draws no longer need are returned as
+/// soon as the slack reaches two chunks. A chunk the governor refuses falls
+/// back to the exact per-allocation lease, so pooling never refuses what an
+/// exact reservation would admit.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct CheckpointServedCharges {
@@ -73,6 +96,47 @@ struct LeaseList {
     /// Pruning threshold: dead entries are dropped when the list reaches it,
     /// so the list stays proportional to the live leases.
     prune_at: usize,
+    pool: Pool,
+}
+
+#[derive(Debug, Default)]
+struct Pool {
+    /// Bumped by every release: draws of an earlier generation no longer
+    /// hold a charge, so dropping them returns nothing.
+    generation: u64,
+    chunks: Vec<Box<dyn RuntimeMemoryPermit>>,
+    /// The bytes the chunks cover.
+    reserved: u64,
+    /// The bytes live draws of this generation hold, at most `reserved`.
+    drawn: u64,
+}
+
+impl Pool {
+    /// Draws `charged` bytes when the chunks cover them.
+    fn draw(&mut self, charged: u64) -> Option<u64> {
+        (self.reserved - self.drawn >= charged).then(|| {
+            self.drawn += charged;
+            self.generation
+        })
+    }
+
+    /// Returns a draw and detaches the chunks no longer needed, to be
+    /// dropped outside the lock.
+    fn give_back(&mut self, generation: u64, charged: u64) -> Vec<Box<dyn RuntimeMemoryPermit>> {
+        if generation != self.generation {
+            return Vec::new();
+        }
+        self.drawn -= charged;
+        let mut surplus = Vec::new();
+        while self.reserved - self.drawn >= 2 * POOL_CHUNK_BYTES {
+            let Some(chunk) = self.chunks.pop() else {
+                break;
+            };
+            self.reserved -= chunk.bytes();
+            surplus.push(chunk);
+        }
+        surplus
+    }
 }
 
 impl CheckpointServedCharges {
@@ -94,10 +158,19 @@ impl CheckpointServedCharges {
 
     /// Releases the governor charge of every recorded lease still alive and
     /// forgets them. Leases reserved afterwards are recorded again. Returns
-    /// the bytes released.
+    /// the bytes released: the pooled chunks and the separate leases.
     pub fn release(&self) -> u64 {
-        let leases = std::mem::take(&mut *self.lock()).leases;
-        let mut released = 0u64;
+        let (leases, chunks) = {
+            let mut list = self.lock();
+            let pool = &mut list.pool;
+            pool.generation = pool.generation.wrapping_add(1);
+            pool.reserved = 0;
+            pool.drawn = 0;
+            let chunks = std::mem::take(&mut pool.chunks);
+            (std::mem::take(&mut list.leases), chunks)
+        };
+        let mut released = chunks.iter().map(|chunk| chunk.bytes()).sum::<u64>();
+        drop(chunks);
         for lease in leases {
             let Some(lease) = lease.upgrade() else {
                 continue;
@@ -112,6 +185,13 @@ impl CheckpointServedCharges {
             }
         }
         released
+    }
+
+    /// The governor bytes the pool holds and the bytes its live draws hold.
+    #[cfg(test)]
+    fn pool_bytes(&self) -> (u64, u64) {
+        let list = self.lock();
+        (list.pool.reserved, list.pool.drawn)
     }
 
     fn record(&self, lease: &Arc<Lease>) {
@@ -136,6 +216,30 @@ struct ServedController {
     charges: Arc<CheckpointServedCharges>,
 }
 
+impl ServedController {
+    /// Draws a small allocation from the pool, growing it by one chunk when
+    /// needed. `None` when the governor refuses the chunk: the caller then
+    /// reserves the allocation exactly.
+    fn draw(&self, bytes: u64, ceiling: u64) -> Option<Box<dyn RuntimeMemoryPermit>> {
+        let charged = bytes + DRAW_PAYLOAD_BYTES;
+        loop {
+            if let Some(generation) = self.charges.lock().pool.draw(charged) {
+                return Some(Box::new(PooledPermit {
+                    charges: self.charges.clone(),
+                    generation,
+                    bytes,
+                    charged,
+                }));
+            }
+            // Reserve outside the pool's lock: the governor may wake waiters.
+            let chunk = self.inner.reserve(POOL_CHUNK_BYTES, ceiling).ok()?;
+            let mut list = self.charges.lock();
+            list.pool.reserved += chunk.bytes();
+            list.pool.chunks.push(chunk);
+        }
+    }
+}
+
 impl RuntimeMemoryController for ServedController {
     fn reserve_ahead(&self, bytes: u64) -> Result<u64, RuntimeMemoryError> {
         self.inner.reserve_ahead(bytes)
@@ -155,10 +259,78 @@ impl RuntimeMemoryController for ServedController {
             CheckpointChargeSource::CatchUp,
             "only checkpoint catch-up may reserve through served charges"
         );
+        if bytes <= POOL_MAX_DRAW_BYTES
+            && let Some(permit) = self.draw(bytes, ceiling)
+        {
+            return Ok(permit);
+        }
         let permit = self.inner.reserve(bytes, ceiling)?;
         let lease = Arc::new(Mutex::new(Some(permit)));
         self.charges.record(&lease);
         Ok(Box::new(ServedPermit { bytes, lease }))
+    }
+}
+
+/// A draw on the pool of one candidate's catch-up leases.
+#[derive(Debug)]
+struct PooledPermit {
+    charges: Arc<CheckpointServedCharges>,
+    generation: u64,
+    bytes: u64,
+    /// `bytes` and this draw's own payload.
+    charged: u64,
+}
+
+impl RuntimeMemoryPermit for PooledPermit {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    /// Merges two draws of the same pool generation; the merged draw keeps
+    /// both charges.
+    fn merge(
+        &mut self,
+        mut incoming: Box<dyn RuntimeMemoryPermit>,
+    ) -> Result<(), Box<dyn RuntimeMemoryPermit>> {
+        let Some(source) = incoming
+            .as_any_mut()
+            .and_then(|value| value.downcast_mut::<Self>())
+        else {
+            return Err(incoming);
+        };
+        if !Arc::ptr_eq(&self.charges, &source.charges) || self.generation != source.generation {
+            return Err(incoming);
+        }
+        let (Some(bytes), Some(charged)) = (
+            self.bytes.checked_add(source.bytes),
+            self.charged.checked_add(source.charged),
+        ) else {
+            return Err(incoming);
+        };
+        self.bytes = bytes;
+        self.charged = charged;
+        source.bytes = 0;
+        source.charged = 0;
+        Ok(())
+    }
+}
+
+impl Drop for PooledPermit {
+    fn drop(&mut self) {
+        if self.charged == 0 {
+            return;
+        }
+        let surplus = self
+            .charges
+            .lock()
+            .pool
+            .give_back(self.generation, self.charged);
+        // Dropped outside the pool's lock: it may wake governor waiters.
+        drop(surplus);
     }
 }
 
@@ -229,30 +401,112 @@ mod tests {
     use crate::background::checkpoint::charge_tests::BudgetController;
     use std::sync::atomic::Ordering;
 
-    #[test]
-    fn release_drops_live_permits_once_and_records_new_ones_again() {
-        let controller = BudgetController::new(1 << 20);
+    fn catch_up_task(
+        budget: u64,
+    ) -> (
+        Arc<BudgetController>,
+        Arc<CheckpointServedCharges>,
+        RuntimeTaskContext,
+    ) {
+        let controller = BudgetController::new(budget);
         let charges = CheckpointServedCharges::new();
         let task = charges
             .attribute(RuntimeTaskContext::default().with_memory_controller(controller.clone()));
-        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
-        let kept = task.reserve_working_memory(100).unwrap().unwrap();
-        let other = task.reserve_working_memory(50).unwrap().unwrap();
-        drop(task.reserve_working_memory(7).unwrap());
-        assert_eq!(controller.live.load(Ordering::SeqCst), 150);
+        (controller, charges, task)
+    }
 
-        assert_eq!(charges.release(), 150);
+    /// Allocations above the pool's draw size keep their own recorded lease.
+    #[test]
+    fn release_drops_live_permits_once_and_records_new_ones_again() {
+        let (controller, charges, task) = catch_up_task(1 << 20);
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let large = POOL_MAX_DRAW_BYTES + 1;
+        let kept = task.reserve_working_memory(large).unwrap().unwrap();
+        let other = task.reserve_working_memory(large + 50).unwrap().unwrap();
+        drop(task.reserve_working_memory(large + 7).unwrap());
+        assert_eq!(controller.live.load(Ordering::SeqCst), 2 * large + 50);
+
+        assert_eq!(charges.release(), 2 * large + 50);
         assert_eq!(controller.live.load(Ordering::SeqCst), 0);
         // The holders keep their leases; dropping them releases nothing twice.
-        assert_eq!(kept.bytes(), 100);
+        assert_eq!(kept.bytes(), large);
         drop((kept, other));
         assert_eq!(controller.live.load(Ordering::SeqCst), 0);
         assert_eq!(charges.release(), 0);
 
-        let later = task.reserve_working_memory(5).unwrap().unwrap();
-        assert_eq!(controller.live.load(Ordering::SeqCst), 5);
-        assert_eq!(charges.release(), 5);
+        let later = task.reserve_working_memory(large + 5).unwrap().unwrap();
+        assert_eq!(controller.live.load(Ordering::SeqCst), large + 5);
+        assert_eq!(charges.release(), large + 5);
         drop(later);
+        assert_eq!(controller.live.load(Ordering::SeqCst), 0);
+    }
+
+    /// Small catch-up allocations draw on one pooled lease (#2163): the
+    /// governor sees one chunk reservation, not one per allocation, yet
+    /// always covers every live draw, keeps less than two chunks of slack,
+    /// and the release ends the whole pool's charge once.
+    #[test]
+    fn small_allocations_draw_on_one_pooled_lease_within_two_chunks_of_slack() {
+        let (controller, charges, task) = catch_up_task(64 << 20);
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let live = || controller.live.load(Ordering::SeqCst);
+        let mut held = (0..1_000)
+            .map(|_| task.reserve_working_memory(100).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        // 1,000 draws of 100 bytes and their payload fit one chunk.
+        assert_eq!(live(), POOL_CHUNK_BYTES);
+        assert_eq!(charges.pool_bytes().1, 1_000 * (100 + DRAW_PAYLOAD_BYTES));
+        // Growing past the pool takes further chunks only as needed.
+        held.extend((0..100).map(|_| {
+            task.reserve_working_memory(POOL_MAX_DRAW_BYTES)
+                .unwrap()
+                .unwrap()
+        }));
+        let (reserved, drawn) = charges.pool_bytes();
+        assert_eq!(live(), reserved);
+        assert!(drawn <= reserved && reserved < drawn + POOL_CHUNK_BYTES);
+        // Dropping draws returns surplus chunks: slack stays below two chunks.
+        while held.len() > 10 {
+            drop(held.pop());
+            let (reserved, drawn) = charges.pool_bytes();
+            assert_eq!(live(), reserved);
+            assert!(drawn <= reserved && reserved - drawn < 2 * POOL_CHUNK_BYTES);
+        }
+        // Two draws of one generation merge; the merged draw keeps both.
+        let mut merged = held.pop().unwrap();
+        let bytes = merged.bytes() + held.last().unwrap().bytes();
+        merged.merge(held.pop().unwrap()).unwrap();
+        assert_eq!(merged.bytes(), bytes);
+        let reserved = charges.pool_bytes().0;
+        assert_eq!(charges.release(), reserved);
+        assert_eq!(live(), 0);
+        // Released draws hold no charge and cannot merge with new ones.
+        let fresh = task.reserve_working_memory(10).unwrap().unwrap();
+        let fresh = merged.merge(fresh).unwrap_err();
+        drop((merged, held));
+        assert_eq!(
+            charges.pool_bytes(),
+            (POOL_CHUNK_BYTES, 10 + DRAW_PAYLOAD_BYTES)
+        );
+        drop(fresh);
+        assert_eq!(live(), POOL_CHUNK_BYTES);
+        assert_eq!(charges.release(), POOL_CHUNK_BYTES);
+        assert_eq!(live(), 0);
+    }
+
+    /// Near the budget a refused chunk falls back to the exact lease: the
+    /// pool refuses nothing an exact reservation admits, and records no
+    /// refusal for the chunk.
+    #[test]
+    fn refused_chunk_falls_back_to_the_exact_lease() {
+        let (controller, charges, task) = catch_up_task(1_000);
+        let _catch_up = super::super::CheckpointChargeScope::enter(CheckpointChargeSource::CatchUp);
+        let permit = task.reserve_working_memory(100).unwrap().unwrap();
+        assert_eq!(controller.live.load(Ordering::SeqCst), 100);
+        assert_eq!(charges.pool_bytes(), (0, 0));
+        assert!(task.reserve_working_memory(901).is_err());
+        assert_eq!(charges.release(), 100);
+        drop(permit);
         assert_eq!(controller.live.load(Ordering::SeqCst), 0);
     }
 

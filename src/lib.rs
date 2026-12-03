@@ -235,6 +235,9 @@ pub use api::{
     RetainedQueryProfile, RetainedQueryStatus,
 };
 pub use api::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
+};
+pub use api::{
     OptimizerQualificationAttemptLimits, OptimizerQualificationCandidateKind,
     OptimizerQualificationCandidateOutput, OptimizerQualificationCandidateRequest,
     OptimizerQualificationCandidateSetOutput, OptimizerQualificationResultError,
