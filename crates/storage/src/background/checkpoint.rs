@@ -110,6 +110,9 @@ struct WorkShared {
     /// Records the catch-up leases whose charge ends when a store serves
     /// them (#2124); `task` reserves through it.
     served: Option<Arc<CheckpointServedCharges>>,
+    /// The task's own I/O wave controller while `task` carries the
+    /// group-ending wrapper of a grouped context (#2163).
+    unwrapped_io: Option<Arc<dyn hawdb_core::RuntimeIoWaveController>>,
 }
 
 /// What a started unit needs when it ends. Kept apart from the task so a
@@ -331,6 +334,7 @@ impl CheckpointWorkContext {
                 units: None,
                 oversized: None,
                 served: None,
+                unwrapped_io: None,
             }),
             recorded_failure: None,
         }
@@ -633,6 +637,17 @@ impl CheckpointWorkContext {
             group::SlowStart::Joined => return Ok(()),
             group::SlowStart::Open(held) => held,
         };
+        // The deadline is observed at every group, not only at every batch
+        // of groups: one clock read per group, and only for a task that has
+        // a deadline (#2163).
+        let task = &self.shared.task;
+        if task.deadline().is_some()
+            && let Err(reason) = task.check_deadline_at(Instant::now())
+        {
+            drop(held);
+            batch.close(false);
+            return Err(self.record_failure(CheckpointWorkError::Stopped(reason)));
+        }
         let mut accounted = self.start_batched_unit(batch)?;
         // The group now holds the accounted unit and ends it.
         accounted.accounting = None;
@@ -796,6 +811,38 @@ impl WorkShared {
         edit(&mut units);
         self.units = (units.batch.is_some() || units.progress.is_some() || units.group.is_some())
             .then(|| Arc::new(units));
+        self.wrap_io_waves();
+    }
+
+    /// A grouped context ends its open unit group before every I/O wave
+    /// (#2163): the wave may wait for an I/O slot, and the I/O it covers may
+    /// block, so no group keeps the local QoS slot through either. Rebuilt
+    /// whenever the accounting is replaced, around the task's own controller.
+    fn wrap_io_waves(&mut self) {
+        let grouped = self
+            .units
+            .as_ref()
+            .filter(|units| units.group.is_some() && units.batch.is_some());
+        let inner = self
+            .unwrapped_io
+            .clone()
+            .or_else(|| self.task.io_wave_controller().cloned());
+        let Some(inner) = inner else {
+            return;
+        };
+        match grouped {
+            Some(units) => {
+                self.task = self.task.clone().with_io_wave_controller(Arc::new(
+                    group::GroupEndingIoWaves::new(inner.clone(), Arc::downgrade(units)),
+                ));
+                self.unwrapped_io = Some(inner);
+            }
+            None => {
+                if let Some(inner) = self.unwrapped_io.take() {
+                    self.task = self.task.clone().with_io_wave_controller(inner);
+                }
+            }
+        }
     }
 }
 

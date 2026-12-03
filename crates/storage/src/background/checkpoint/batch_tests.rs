@@ -18,7 +18,9 @@ use super::tests::CheckpointWorkProbe;
 use super::*;
 use hawdb_core::time::Duration;
 use hawdb_core::RuntimeCancellationToken;
+use hawdb_core::{RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit};
 use hawdb_qos::LocalQosPolicy;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const N: usize = CHECKPOINT_UNITS_PER_ADMISSION;
@@ -607,7 +609,7 @@ fn competing_background_work_takes_the_operation_at_a_group_boundary() {
 }
 
 #[test]
-fn grouped_deadline_is_checked_at_every_batch_of_groups() {
+fn grouped_deadline_is_checked_at_every_group() {
     let scheduler = one_operation();
     let probe = Arc::new(CheckpointWorkProbe::default());
     probe.context(scheduler.clone());
@@ -626,9 +628,10 @@ fn grouped_deadline_is_checked_at_every_batch_of_groups() {
         );
     work.start_unit().unwrap().finish();
     std::thread::sleep(std::time::Duration::from_millis(60));
-    // At most the rest of this batch of `N` groups runs before the next
-    // batch boundary observes the deadline.
-    for _ in 1..(N * G) {
+    // The deadline passed inside the first group: at most the rest of that
+    // group runs, and the next group's start observes it (not only the
+    // next batch of `N` groups).
+    for _ in 1..G {
         work.start_unit().unwrap().finish();
     }
     assert!(matches!(
@@ -638,8 +641,8 @@ fn grouped_deadline_is_checked_at_every_batch_of_groups() {
         ))
     ));
     let stats = work.unit_batch_stats();
-    assert_eq!(stats.builder_units, (N * G) as u64);
-    assert_eq!(stats.units, N as u64);
+    assert_eq!(stats.builder_units, G as u64);
+    assert_eq!((stats.units, stats.admissions), (1, 1));
     assert_eq!(scheduler.state().running_background_operations, 0);
 }
 
@@ -745,4 +748,109 @@ fn group_stats_record_how_long_each_group_held_the_slot() {
     assert!(after.hold_buckets[38] > before.hold_buckets[38]);
     assert!(after.max_hold_nanos >= 1 << 38);
     probe.assert_released(&scheduler);
+}
+
+/// An I/O wave controller whose `acquire` reports entry and then blocks
+/// until released, like a wave waiting for a governor I/O slot.
+#[derive(Debug, Default)]
+struct BlockingIoWaves {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[derive(Debug)]
+struct NoWave;
+
+impl RuntimeIoWaveController for BlockingIoWaves {
+    fn try_acquire(
+        &self,
+        _: NonZeroUsize,
+        _: &RuntimeTaskContext,
+    ) -> Result<Option<Box<dyn RuntimeIoWavePermit>>, RuntimeIoWaveError> {
+        Ok(Some(Box::new(NoWave)))
+    }
+
+    fn acquire(
+        &self,
+        _: NonZeroUsize,
+        _: &RuntimeTaskContext,
+    ) -> Result<Box<dyn RuntimeIoWavePermit>, RuntimeIoWaveError> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            let release = self.release.lock().unwrap().take().unwrap();
+            release.recv().unwrap();
+        }
+        Ok(Box::new(NoWave))
+    }
+}
+
+/// #2163: a grouped context ends its open group before an I/O wave, so a
+/// wave that blocks (or the I/O after it) never holds the local QoS slot:
+/// competing background work gets the slot while the builder is blocked.
+#[test]
+fn a_blocked_io_wave_does_not_hold_the_groups_qos_slot() {
+    for direct in [false, true] {
+        let scheduler = one_operation();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let waves = Arc::new(BlockingIoWaves {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let progress = Arc::new(AtomicU64::new(0));
+        let work = CheckpointWorkContext::new(
+            RuntimeTaskContext::default().with_io_wave_controller(waves),
+        )
+        .with_scheduler(scheduler.clone())
+        .with_progress_counter(progress.clone())
+        .with_grouped_units_clocked(
+            G,
+            CHECKPOINT_UNIT_GROUP_TIME_CAP,
+            Arc::new(ManualClock::default()),
+        );
+        for _ in 0..3 {
+            work.start_unit().unwrap().finish();
+        }
+        // The open group holds the slot between its units.
+        assert!(scheduler
+            .try_start(WorkRequest::background(WorkClass::Projection, 1))
+            .is_err());
+        let blocked = std::thread::spawn({
+            let work = work.clone();
+            move || {
+                // Builder code waits for a wave between two units, through
+                // the context or its task directly.
+                let wave = if direct {
+                    work.task_context()
+                        .acquire_io_wave(NonZeroUsize::MIN)
+                        .unwrap()
+                } else {
+                    work.io_wave().unwrap()
+                };
+                drop(wave);
+                work.start_unit().unwrap().finish();
+                work.release_unit_batch();
+            }
+        });
+        entered.recv().unwrap();
+        // Blocked mid-catch-up: the group ended before the wave, its units
+        // are published as progress, and the slot is free for other work.
+        let published = progress.load(Ordering::Relaxed);
+        let competitor = scheduler.try_start(WorkRequest::background(WorkClass::Projection, 1));
+        let freed = competitor.is_ok();
+        if let Ok(competitor) = competitor {
+            competitor.finish();
+        }
+        release.send(()).unwrap();
+        blocked.join().unwrap();
+        assert!(
+            freed,
+            "the slot is free while the builder waits (direct={direct})"
+        );
+        assert_eq!(published, 3, "direct={direct}");
+        let stats = work.unit_batch_stats();
+        assert_eq!((stats.units, stats.builder_units), (2, 4));
+        assert_eq!(progress.load(Ordering::Relaxed), 4);
+        assert_eq!(scheduler.state().running_background_operations, 0);
+    }
 }

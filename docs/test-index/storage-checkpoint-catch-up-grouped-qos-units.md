@@ -1,6 +1,6 @@
 # Checkpoint catch-up charges its builder units to local QoS in groups (#2163)
 
-Owner: `background::checkpoint::batch_tests` (the `grouped_*`, `failed_classification_ends_its_group_abandoned_without_progress`, `competing_background_work_takes_the_operation_at_a_group_boundary` and `dropping_a_grouped_context_ends_its_open_group`, `a_group_past_its_time_cap_ends_at_the_next_builder_unit`, `group_stats_record_how_long_each_group_held_the_slot` tests); `thread_admission_tests` (hawdb-qos); `store::graph_checkpoint_candidate::unit_qos_tests::grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes`; `api::automatic_checkpoint::tests::qos_units` (including `commit_wait_counters_count_the_barrier_and_no_local_qos_admission`)
+Owner: `background::checkpoint::batch_tests` (the `grouped_*`, `failed_classification_ends_its_group_abandoned_without_progress`, `competing_background_work_takes_the_operation_at_a_group_boundary` and `dropping_a_grouped_context_ends_its_open_group`, `a_group_past_its_time_cap_ends_at_the_next_builder_unit`, `group_stats_record_how_long_each_group_held_the_slot`, `a_blocked_io_wave_does_not_hold_the_groups_qos_slot`, `grouped_deadline_is_checked_at_every_group` tests); `store::graph_checkpoint_candidate::unit_qos_tests::catch_up_parked_in_an_io_wave_releases_the_local_qos_slot`; `thread_admission_tests` (hawdb-qos); `store::graph_checkpoint_candidate::unit_qos_tests::grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes`; `api::automatic_checkpoint::tests::qos_units` (including `commit_wait_counters_count_the_barrier_and_no_local_qos_admission`)
 Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//crates/qos:hawdb_qos_tests` (existing qos unit lane); `//:hawdb_unit_checkpoint_lifecycle_tests` (existing lane of `api::automatic_checkpoint::tests::*`)
 Replay: `cargo test --locked -p hawdb-storage --lib background::checkpoint::batch_tests`; `cargo test --locked -p hawdb-qos --lib thread_admission`; `cargo test --locked -p hawdb-storage --lib unit_qos_tests`; `cargo test --locked -p hawdb --lib api::automatic_checkpoint::tests::qos_units`; `cargo run --locked --release --example checkpoint_catchup_bench -- <new-root> seconds=120 out=<dir>`
 
@@ -28,8 +28,15 @@ What the tests pin:
   cancelling when the fifth group starts stops the catch-up at that builder
   unit (at most 4 groups of 16 ran), the candidate keeps its prefix and the
   resumed catch-up replays all 200 commits and publishes.
-- Deadline and admission: checked at batch boundaries, now every 64 groups
-  (at most 1,024 builder units) instead of every 64 builder units.
+- Deadline and admission: admission at batch boundaries, now every 64
+  groups; a task deadline at the start of every group, so a deadline is
+  overrun by at most the rest of one group.
+- Blocking: a grouped context ends its group before every I/O wave (a
+  wrapper around the task's wave controller). With a wave controller that
+  parks, the one-operation local QoS slot is free for competing background
+  work while the builder (or a real catch-up, parked in its third wave)
+  waits; the units before the wave are already published as progress.
+  Removing the group end before waves fails both tests.
 - The group's accounted unit stays charged between its builder units, so
   competing background work takes the operation only at a group boundary or
   after `release_unit_batch` (owners call it before they wait).

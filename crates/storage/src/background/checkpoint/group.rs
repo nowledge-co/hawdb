@@ -34,17 +34,23 @@
 //!   dropped. The builder work between the units of a group is therefore
 //!   accounted as running work, and an idle batch is never charged for more
 //!   than one unfinished group.
+//! - A group ends before every I/O wave its context acquires
+//!   ([`GroupEndingIoWaves`] wraps the task's I/O wave controller): a wave
+//!   may wait for an I/O slot and the I/O it covers may block, and neither
+//!   happens while a group holds the local QoS slot. Catch-up's other work
+//!   between units does not wait: memory reservations are non-blocking
+//!   (refused, never parked), and the owner's own waits happen outside its
+//!   classified operations, after `release_unit_batch`.
 //! - A group also ends at the first builder unit that starts after it has
 //!   held the slot for [`CHECKPOINT_UNIT_GROUP_TIME_CAP`] (2 ms): a group
-//!   whose units are slow, or that spans a wait between units, does not keep
-//!   the slot for 16 of them. The check reads the coarse monotonic clock
+//!   whose units are slow does not keep the slot for 16 of them. The check reads the coarse monotonic clock
 //!   (Linux `CLOCK_MONOTONIC_COARSE`, one tick of resolution, about 3 ns),
 //!   so a group ends between the cap and the cap plus one tick.
 //! - A builder unit of a group holds nothing and its end touches nothing:
 //!   starting one is a cancellation check, a coarse clock read and one
 //!   atomic compare-exchange.
-//! - `background::unstable::checkpoint_unit_group_stats` reports how long groups held the slot
-//!   (a process-wide diagnostic histogram).
+//! - `background::unstable::checkpoint_unit_group_stats` reports how long
+//!   groups held the slot (a process-wide diagnostic histogram).
 //! - Progress counts the builder units of groups that end successfully,
 //!   published when the group ends (so at most one group late), without
 //!   the classification unit of `classify`. A group ended by a failed
@@ -52,14 +58,20 @@
 //!   also fails its batch; an unfinished builder unit dropped inside a group
 //!   does not end the group early.
 //!
-//! The scheduler admission, the deadline and the clock are consulted per
-//! [`super::CHECKPOINT_UNITS_PER_ADMISSION`] accounted units, that is per at
-//! most `CHECKPOINT_UNITS_PER_ADMISSION * CHECKPOINT_UNITS_PER_GROUP` builder
-//! units of a grouped context.
+//! The scheduler admission is consulted per
+//! [`super::CHECKPOINT_UNITS_PER_ADMISSION`] accounted units (groups), and a
+//! task deadline at the start of every group (one clock read per group, only
+//! for a task with a deadline): a deadline is overrun by at most the rest of
+//! one group.
 
-use super::UnitBatch;
+use super::{UnitAccounting, UnitBatch};
+use hawdb_core::{
+    RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeTaskContext,
+};
 use hawdb_qos::{QosTelemetrySink, QosUnitEvent, QosUnitPhase, WorkClass};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Weak;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -129,6 +141,8 @@ fn system_coarse_nanos() -> u64 {
 pub struct CheckpointUnitGroupStats {
     pub groups: u64,
     pub capped_groups: u64,
+    /// Groups ended because their context acquired an I/O wave.
+    pub wave_ended_groups: u64,
     pub hold_buckets: [u64; CHECKPOINT_GROUP_HOLD_BUCKETS],
     pub max_hold_nanos: u64,
 }
@@ -140,6 +154,7 @@ pub const CHECKPOINT_GROUP_HOLD_BUCKETS: usize = 40;
 struct GroupHistogram {
     groups: AtomicU64,
     capped: AtomicU64,
+    wave_ended: AtomicU64,
     buckets: [AtomicU64; CHECKPOINT_GROUP_HOLD_BUCKETS],
     max: AtomicU64,
 }
@@ -147,6 +162,7 @@ struct GroupHistogram {
 static GROUP_HISTOGRAM: GroupHistogram = GroupHistogram {
     groups: AtomicU64::new(0),
     capped: AtomicU64::new(0),
+    wave_ended: AtomicU64::new(0),
     buckets: [const { AtomicU64::new(0) }; CHECKPOINT_GROUP_HOLD_BUCKETS],
     max: AtomicU64::new(0),
 };
@@ -169,6 +185,7 @@ pub fn checkpoint_unit_group_stats() -> CheckpointUnitGroupStats {
     CheckpointUnitGroupStats {
         groups: histogram.groups.load(Ordering::Relaxed),
         capped_groups: histogram.capped.load(Ordering::Relaxed),
+        wave_ended_groups: histogram.wave_ended.load(Ordering::Relaxed),
         hold_buckets: std::array::from_fn(|index| histogram.buckets[index].load(Ordering::Relaxed)),
         max_hold_nanos: histogram.max.load(Ordering::Relaxed),
     }
@@ -371,10 +388,15 @@ impl UnitGroup {
     }
 
     /// End the open group, if any. A failed group ends its accounted unit
-    /// abandoned and counts no progress.
-    pub(super) fn end(&self, progress: Option<&AtomicU64>, batch: &UnitBatch, failed: bool) {
+    /// abandoned and counts no progress. Returns whether a group was open.
+    pub(super) fn end(
+        &self,
+        progress: Option<&AtomicU64>,
+        batch: &UnitBatch,
+        failed: bool,
+    ) -> bool {
         let mut held = self.lock();
-        self.end_locked(&mut held, progress, batch, !failed);
+        self.end_locked(&mut held, progress, batch, !failed)
     }
 
     fn end_locked(
@@ -383,12 +405,13 @@ impl UnitGroup {
         progress: Option<&AtomicU64>,
         batch: &UnitBatch,
         success: bool,
-    ) {
+    ) -> bool {
         let state = self.state.swap(0, Ordering::AcqRel);
         if state & OPEN != 0 {
             self.record_hold();
             Self::end_accounted(held.observer.take(), state, progress, batch, success);
         }
+        state & OPEN != 0
     }
 
     /// The accounting is being dropped: end a group left open.
@@ -440,5 +463,56 @@ impl UnitGroup {
                 unit_in_batch,
             });
         }
+    }
+}
+
+/// The I/O wave controller of a grouped context's task (#2163): it ends the
+/// context's open unit group, releasing its local QoS slot, before every
+/// wave. A wave may wait for an I/O slot and the I/O it covers may block;
+/// neither happens while a group holds the slot. Ending a group costs one
+/// accounted unit per wave, small beside the I/O.
+#[derive(Debug)]
+pub(super) struct GroupEndingIoWaves {
+    inner: Arc<dyn RuntimeIoWaveController>,
+    units: Weak<UnitAccounting>,
+}
+
+impl GroupEndingIoWaves {
+    pub(super) fn new(
+        inner: Arc<dyn RuntimeIoWaveController>,
+        units: Weak<UnitAccounting>,
+    ) -> Self {
+        Self { inner, units }
+    }
+
+    fn end_group(&self) {
+        let Some(units) = self.units.upgrade() else {
+            return;
+        };
+        if let (Some(group), Some(batch)) = (&units.group, &units.batch)
+            && group.end(units.progress.as_deref(), batch, false)
+        {
+            GROUP_HISTOGRAM.wave_ended.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl RuntimeIoWaveController for GroupEndingIoWaves {
+    fn try_acquire(
+        &self,
+        slots: NonZeroUsize,
+        context: &RuntimeTaskContext,
+    ) -> Result<Option<Box<dyn RuntimeIoWavePermit>>, RuntimeIoWaveError> {
+        self.end_group();
+        self.inner.try_acquire(slots, context)
+    }
+
+    fn acquire(
+        &self,
+        slots: NonZeroUsize,
+        context: &RuntimeTaskContext,
+    ) -> Result<Box<dyn RuntimeIoWavePermit>, RuntimeIoWaveError> {
+        self.end_group();
+        self.inner.acquire(slots, context)
     }
 }
