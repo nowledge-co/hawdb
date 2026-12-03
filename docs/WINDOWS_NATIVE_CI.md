@@ -44,6 +44,11 @@ commands preserve their status and partial evidence. Test results are never
 reused. The two-hour Rust/job ceiling and ten-minute Go ceiling are retained;
 these ceilings are not run durations.
 
+If retained FFI or retained-node output lacks a complete Rust summary, the
+bindings shard remains failed and captures bounded direct-process diagnostics
+for the same selector in parallel and serial modes. These records expose exit
+status and output; a successful diagnostic does not turn the shard green.
+
 `windows_native_features.bzl` maps Cargo selections onto the same shared Bazel
 libraries. It changes feature cfgs, never optimization or assertion settings.
 The default `bazel` profile preserves existing targets. The optional telemetry

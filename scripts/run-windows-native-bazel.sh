@@ -87,12 +87,19 @@ rust_case() {
       echo "ERROR: $name: Bazel returned success without a complete positive Rust test summary" >&2
       # Preserve the failed gate even if a direct replay succeeds. Capture the
       # native child status outside Bazel's Windows test launcher.
-      if [[ "$name" == retained-ffi ]]; then
-        local binary_root
+      if [[ "$name" == retained-ffi || "$name" == retained-node ]]; then
+        local binary_root diagnostic_binary selector
+        if [[ "$name" == retained-ffi ]]; then
+          diagnostic_binary="bindings/ffi/hawdb_ffi_tests.exe"
+          selector="retained::"
+        else
+          diagnostic_binary="hawdb_unit_test_binary.exe"
+          selector="api::retained_query::node::tests"
+        fi
         if binary_root="$("$BAZEL" info "--//:windows_native_profile=$profile" bazel-bin 2>>"$results/testlogs-location-error.txt")"; then
           python3 "$(native_path "$script_dir/diagnose-retained-ffi.py")" \
-            "$(native_path "$binary_root/bindings/ffi/hawdb_ffi_tests.exe")" \
-            "$(native_path "$results/retained-ffi-diagnostic")" || true
+            "$(native_path "$binary_root/$diagnostic_binary")" \
+            "$(native_path "$results/$name-diagnostic")" --selector "$selector" || true
         fi
       fi
     else
