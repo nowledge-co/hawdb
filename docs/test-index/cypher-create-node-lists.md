@@ -22,3 +22,12 @@ published nodes after refusal. The executor staged-mutation owner checks that
 a large property copy refused by the memory ledger leaves no vector allocation
 or retained charge. Replay: `cargo test --locked -p hawdb-executor --lib
 create_node_copy_refusal`.
+
+Bare-output payload boundaries use the public schema-once accounting: two
+node-id rows occupy 23 bytes and three occupy 31 bytes. Across Database,
+explicit transactions, concurrent autocommit and optimistic/pessimistic
+transactions, exact-fit requests succeed with matching `QueryRows::payload_bytes()`;
+one-byte-under requests fail before publication and leave the node count
+unchanged. Committing transactions preserves the accepted batches only.
+Replay: `cargo test --locked -p hawdb --lib --all-features
+create_node_lists_bare_output_payload_boundaries`.

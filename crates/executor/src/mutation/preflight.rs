@@ -388,11 +388,15 @@ pub fn commit_staged_mutations_counted(
     if matches!(plan, PhysicalPlan::CreateNodes { .. }) {
         // Bare CREATE exposes one fixed-width node-id summary per command.
         // Check even zero limits before entering the storage transaction.
-        let summary_row = BTreeMap::from([("node_id".to_owned(), Value::Int(0))]);
-        output_limits.validate(
-            staged.len(),
-            map_payload_bytes(&summary_row).saturating_mul(staged.len()),
-        )?;
+        // QueryRows charges column names once, then each row's values.
+        let payload_bytes = if staged.is_empty() {
+            0
+        } else {
+            "node_id"
+                .len()
+                .saturating_add(value_payload_bytes(&Value::Int(0)).saturating_mul(staged.len()))
+        };
+        output_limits.validate(staged.len(), payload_bytes)?;
         runtime_checkpoint(task_context)?;
         let (mutations, _charge) = staged.into_parts();
         let (rows, counters) = store.commit_mutations_with_output(
@@ -400,9 +404,17 @@ pub fn commit_staged_mutations_counted(
             mutations,
             limits,
             &mut |_, _, summary| {
-                let bytes = summary.rows.iter().fold(0usize, |bytes, row| {
-                    bytes.saturating_add(map_payload_bytes(row))
+                let names = summary.rows.first().map_or(0, |row| {
+                    row.keys()
+                        .fold(0usize, |bytes, name| bytes.saturating_add(name.len()))
                 });
+                let bytes = summary
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.values())
+                    .fold(names, |bytes, value| {
+                        bytes.saturating_add(value_payload_bytes(value))
+                    });
                 output_limits.validate(summary.rows.len(), bytes)?;
                 runtime_checkpoint(task_context)?;
                 Ok(summary.rows.clone())

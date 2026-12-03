@@ -266,3 +266,75 @@ fn create_node_lists_bare_output_refusals_do_not_publish() {
         Value::Int(0)
     );
 }
+
+#[test]
+fn create_node_lists_bare_output_payload_boundaries_match_public_rows() {
+    fn check(
+        name: &str,
+        mut execute: impl for<'a> FnMut(QueryRequest<'a>) -> crate::Result<QueryOutput>,
+    ) {
+        for (query, count, payload) in [
+            ("CREATE (:Probe), (:Probe)", 2, 23),
+            ("CREATE (:Probe), (:Probe), (:Probe)", 3, 31),
+        ] {
+            let before = execute(QueryRequest::new(PROBE_COUNT)).unwrap().rows[0]["total"].clone();
+            let result = execute(
+                QueryRequest::new(query).with_output_limits(QueryStreamOptions {
+                    max_payload_bytes: Some(payload - 1),
+                    ..Default::default()
+                }),
+            );
+            assert!(
+                matches!(result, Err(HawDBError::ReadBudgetExceeded(_))),
+                "{name}: {result:?}"
+            );
+            assert_eq!(
+                execute(QueryRequest::new(PROBE_COUNT)).unwrap().rows[0]["total"],
+                before,
+                "{name}: refused statement published nodes"
+            );
+            let output = execute(
+                QueryRequest::new(query).with_output_limits(QueryStreamOptions {
+                    max_payload_bytes: Some(payload),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_or_else(|error| {
+                panic!("{name}: exact {payload}-byte boundary refused: {error}")
+            });
+            assert_eq!(output.rows.len(), count);
+            assert_eq!(output.rows.payload_bytes(), payload);
+            let Value::Int(before) = before else {
+                panic!("expected count")
+            };
+            assert_eq!(
+                execute(QueryRequest::new(PROBE_COUNT)).unwrap().rows[0]["total"],
+                Value::Int(before + count as i64)
+            );
+        }
+    }
+    let mut db = Database::new();
+    check("database", |request| db.query_request(request));
+    let mut db = Database::new();
+    let mut tx = db.begin_transaction().unwrap();
+    check("transaction", |request| tx.query_request(request));
+    tx.commit().unwrap();
+    assert_eq!(count(&mut db, PROBE_COUNT), 5);
+    let db = ConcurrentDatabase::new(Database::new());
+    check("concurrent", |request| db.query_request(request));
+    for options in [
+        ConcurrentTransactionOptions::optimistic(),
+        ConcurrentTransactionOptions::default(),
+    ] {
+        let db = ConcurrentDatabase::new(Database::new());
+        let mut tx = db.begin_transaction(options).unwrap();
+        check("concurrent transaction", |request| {
+            tx.query_request(request)
+        });
+        tx.commit().unwrap();
+        assert_eq!(
+            db.query(PROBE_COUNT).unwrap().rows[0]["total"],
+            Value::Int(5)
+        );
+    }
+}
