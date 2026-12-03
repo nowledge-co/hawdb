@@ -132,6 +132,33 @@ impl StagedMutations {
         Ok(())
     }
 
+    /// Admit the owned property copy and vector growth before cloning input.
+    pub(crate) fn push_create_node(
+        &mut self,
+        label: &str,
+        properties: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let spare = if self.mutations.len() == self.mutations.capacity() {
+            self.mutations
+                .capacity()
+                .max(4)
+                .saturating_mul(size_of::<GraphMutation>())
+        } else {
+            0
+        };
+        self.charge.grow(
+            label
+                .len()
+                .saturating_add(map_memory_bytes(properties))
+                .saturating_add(spare),
+        )?;
+        self.mutations.push(GraphMutation::CreateNode {
+            label: label.to_owned(),
+            properties: properties.clone(),
+        });
+        Ok(())
+    }
+
     pub fn mutations(&self) -> &[GraphMutation] {
         &self.mutations
     }

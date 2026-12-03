@@ -245,7 +245,7 @@ pub enum WalCursorEvent<E = WalEntry> {
 
 /// Outcome of opening a WAL file and validating its generation header.
 pub enum WalOpenOutcome {
-    Cursor(WalRecordCursor),
+    Cursor(Box<WalRecordCursor>),
     /// The file has no header at all (it is empty).
     MissingHeader,
     /// The header itself is incomplete at end of file.
@@ -310,11 +310,11 @@ impl WalRecordCursor {
                 });
             }
         };
-        Ok(WalOpenOutcome::Cursor(WalRecordCursor {
+        Ok(WalOpenOutcome::Cursor(Box::new(WalRecordCursor {
             generation,
             start_lsn,
             reader: frame::BinaryWalReader::new(reader, generation, max_record_bytes),
-        }))
+        })))
     }
 
     pub(crate) fn into_file(self) -> File {
@@ -351,7 +351,7 @@ impl WalRecordCursor {
         to_offset: u64,
     ) -> Result<Self> {
         let cursor = match Self::open(path, max_record_bytes)? {
-            WalOpenOutcome::Cursor(cursor) => cursor,
+            WalOpenOutcome::Cursor(cursor) => *cursor,
             _ => {
                 return Err(HawDBError::StorageIntegrity(
                     "captured WAL has an invalid header".into(),
@@ -568,6 +568,16 @@ pub enum WalOp {
 }
 
 impl WalOp {
+    /// Whether adjacency must be rebuilt after committing this operation.
+    /// Relationship properties count because adjacency entries may inline them.
+    pub fn changes_adjacency(&self) -> bool {
+        match self {
+            Self::Batch(operations) => operations.iter().any(Self::changes_adjacency),
+            Self::SetNodeProperty { .. } => false,
+            _ => self.changes_graph(),
+        }
+    }
+
     /// Whether committing this operation changes graph data or graph schema.
     ///
     /// Node and relationship writes, graph DDL (labels, relationship types,

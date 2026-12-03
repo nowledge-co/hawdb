@@ -45,7 +45,7 @@ use super::{
     commit_prepared_database_transaction_state, execute_database_transaction_prepared_sql,
     Database, DatabaseConfig, DatabaseReadTransaction, DatabaseTransactionRuntime,
     DatabaseTransactionSqlOptions, DatabaseTransactionState, PreparedGraphTransactionRequest,
-    QueryOutput, StatementExecutionContext, TransactionCommitResult,
+    QueryOutput, StatementExecutionContext, TransactionCommitAttempt, TransactionCommitResult,
 };
 use crate::error::{HawDBError, Result};
 use crate::sql::{
@@ -378,6 +378,11 @@ impl ConcurrentDatabase {
         self.inner.commits.lock()?.automatic_checkpoint_report()
     }
 
+    /// [`super::Database::automatic_checkpoint_stall`] through the shared handle.
+    pub fn automatic_checkpoint_stall(&self) -> Result<Option<super::AutomaticCheckpointStall>> {
+        self.inner.commits.lock()?.automatic_checkpoint_stall()
+    }
+
     /// Pins the last completed publication while a writer or group sync is active.
     pub fn begin_read_transaction(&self) -> Result<DatabaseReadTransaction> {
         let view = self.inner.commits.read_view()?;
@@ -393,27 +398,207 @@ impl ConcurrentDatabase {
     /// callers and coordinates with the automatic owner, preserving read pins.
     /// Concurrent source changes and storage/resource errors remain errors; a
     /// failed attempt does not undo already committed writes.
+    ///
+    /// The checkpoint is admission-controlled like [`Database::checkpoint`]
+    /// (#2070): when the runtime is busy it waits up to 5 s, then returns the
+    /// retryable `RuntimeAdmissionRefused`. Use [`Self::checkpoint_context`]
+    /// for a custom admission wait.
     pub fn checkpoint(&self) -> Result<()> {
+        self.checkpoint_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::checkpoint`] under the caller's admission wait,
+    /// cancellation and deadline; see [`Database::checkpoint_context`]. The
+    /// admission waits with the writer coordinator released and before the
+    /// automatic owner is suspended (#2070); writers may commit meanwhile, so
+    /// the source is captured once admitted and the admitted ceiling raised
+    /// if it grew, without a second admission.
+    ///
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        task.checkpoint()?;
         let _checkpoint_serial = self
             .inner
             .checkpoint_serial
             .lock()
             .map_err(|_| checkpoint_coordinator_poisoned_error())?;
+        self.checkpoint_serialized(task)
+    }
+
+    /// The runtime governor memory capacity that [`Self::checkpoint_context`]
+    /// and [`Self::settle_pending_schema_checkpoints_context`] need; see
+    /// [`Database::explicit_checkpoint_capacity_required_bytes`] (#2070).
+    pub fn explicit_checkpoint_capacity_required_bytes(&self) -> u64 {
+        super::database_maintenance::explicit_checkpoint_capacity_required_bytes()
+    }
+
+    /// Publishes a pending relational schema checkpoint now and returns
+    /// whether a checkpoint ran; see
+    /// [`Database::settle_pending_schema_checkpoints`].
+    ///
+    /// Returns `Ok(false)` when nothing is pending. Otherwise it runs one
+    /// [`Self::checkpoint`] (serialized with manual checkpoints, captured and
+    /// prepared outside the writer coordinator) and returns `Ok(true)`. A
+    /// writer that commits further DDL while this checkpoint runs can leave a
+    /// new schema checkpoint pending; that is not an error. If no writer
+    /// committed and the checkpoint stays pending, it is a storage integrity
+    /// error.
+    pub fn settle_pending_schema_checkpoints(&self) -> Result<bool> {
+        self.settle_pending_schema_checkpoints_context(&hawdb_core::RuntimeTaskContext::default())
+    }
+
+    /// Runs [`Self::settle_pending_schema_checkpoints`] under the caller's
+    /// admission wait, cancellation and deadline, admitted and ordered
+    /// exactly like [`Self::checkpoint_context`].
+    ///
+    /// Working-memory floor (#2081, #2070): the call needs a runtime
+    /// governor memory capacity of at least
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`], which is
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`], the same requirement
+    /// as an automatic checkpoint round on every handle type. The admission
+    /// reserves the fixed 64 KiB owner charge plus the rest of that floor up
+    /// front and returns the unused part once the checkpoint is published;
+    /// memory beyond the floor is admitted incrementally as it is allocated.
+    /// Below that capacity the call is refused at once, before planning and
+    /// without waiting, with a non-retryable
+    /// [`HawDBError::RuntimeAdmissionRefused`] (`memory_saturated`), holding
+    /// nothing; hosts must not run in that state (see
+    /// `AutomaticCheckpointStall::capacity_below_checkpoint_floor`). A
+    /// refusal because other work holds the memory is retryable. While an
+    /// automatic checkpoint is running, an explicit checkpoint needs a second
+    /// floor of free governor memory to run concurrently, otherwise it is
+    /// refused retryably;
+    /// [`Self::explicit_checkpoint_capacity_required_bytes`] remains the
+    /// minimum capacity at which it can succeed.
+    ///
+    /// Invariant: while the call waits for admission it holds no runtime
+    /// guard or store lock, and the automatic checkpoint is not suspended.
+    /// Anyone changing the admission order must keep that (#2070; pinned by
+    /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub fn settle_pending_schema_checkpoints_context(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<bool> {
+        task.checkpoint()?;
+        let _checkpoint_serial = self
+            .inner
+            .checkpoint_serial
+            .lock()
+            .map_err(|_| checkpoint_coordinator_poisoned_error())?;
+        let pending_epoch = {
+            let database = self.inner.commits.lock()?;
+            if !database.relational_row_schema_checkpoint_required()? {
+                return Ok(false);
+            }
+            database.runtime.get()?.store.commit_epoch()
+        };
+        self.checkpoint_serialized(task)?;
+        let database = self.inner.commits.lock()?;
+        if database.runtime.get()?.store.commit_epoch() == pending_epoch {
+            database.ensure_schema_checkpoint_settled()?;
+        }
+        Ok(true)
+    }
+
+    fn checkpoint_serialized(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
+        // Admit first (#2070), planning on a snapshot taken without
+        // suspending the automatic owner and releasing the writer
+        // coordinator: a waiting caller neither blocks the writer whose
+        // permit it may wait for nor keeps background checkpoints suspended.
+        let (snapshot, governor) = {
+            let database = self.inner.commits.lock()?;
+            database.ensure_writable()?;
+            (
+                database.explicit_checkpoint_plan_source()?,
+                database.explicit_maintenance_governor(),
+            )
+        };
+        // Invariant (#2070): no runtime guard, commits lock or suspension is held while queued.
+        let mut explicit = match governor {
+            Some(governor) => super::database_maintenance::ExplicitCheckpointWork::Admitted(
+                super::database_maintenance::ExplicitAdmissionRef::Owned(Box::new(
+                    super::database_maintenance::admit_explicit_checkpoint(
+                        &snapshot,
+                        &governor,
+                        task,
+                        hawdb_storage::background::EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES,
+                        false,
+                        true,
+                    )?,
+                )),
+            ),
+            None => super::database_maintenance::ExplicitCheckpointWork::Unadmitted,
+        };
+        drop(snapshot);
+        // Suspend the owner and capture the real source; writers may have
+        // committed during the wait, so its ceiling is re-estimated.
         let source = self.inner.commits.lock()?.checkpoint_source()?;
-        let prepared = source.prepare()?;
+        let prepared = source.prepare_with(&mut explicit)?;
+        let reclamation_work = explicit.reclamation_work_context();
+        let admission = match &mut explicit {
+            super::database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
+                Some(&*admission.get_mut())
+            }
+            _ => None,
+        };
         let Some(prepared) = prepared else {
+            if let Some(admission) = admission {
+                admission.release_unused_floor();
+            }
             let mut database = self.inner.commits.lock()?;
+            database.record_explicit_maintenance(admission)?;
             let mut runtime = database.runtime.get_mut()?;
             runtime.store.reclaim_version_history();
             // Nothing new to publish: still retry object debt left by an
             // earlier post-publication sweep (#1736).
-            runtime.store.retry_pending_object_reclamation();
+            runtime
+                .store
+                .retry_pending_object_reclamation_with_work_context(&reclamation_work);
             return Ok(());
         };
-        self.inner
+        let mut database = self.inner.commits.lock()?;
+        let result = database.publish_prepared_checkpoint(prepared);
+        // Published: return the unused part of the up-front floor (#2081).
+        if let Some(admission) = admission {
+            admission.release_unused_floor();
+        }
+        database.record_explicit_maintenance(admission)?;
+        result
+    }
+
+    /// Checkpoint working-memory evidence of this handle; see
+    /// [`Database::synchronous_schema_checkpoint_memory_report`].
+    pub fn synchronous_schema_checkpoint_memory_report(
+        &self,
+    ) -> Result<super::SynchronousSchemaCheckpointMemoryReport> {
+        Ok(self
+            .inner
             .commits
             .lock()?
-            .publish_prepared_checkpoint(prepared)
+            .synchronous_schema_checkpoint_memory_report())
     }
 
     /// Runs project reclamation through the writer coordinator. Active readers,
@@ -525,6 +710,16 @@ impl ConcurrentDatabase {
         self.query_request(super::QueryRequest::new(cypher_text).with_params(parameters))
     }
 
+    /// Executes a Cypher request through the shared handle.
+    ///
+    /// Cypher `CHECKPOINT` under a governed `task_context` (one carrying the
+    /// runtime governor's resource controllers, i.e. an already admitted
+    /// query) runs under that permit with no nested admission (#2070), so
+    /// the permit's memory reservation must be at least
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`]. A smaller one is
+    /// refused before any checkpoint work starts with a non-retryable
+    /// `HawDBError::ResourceBudgetExceeded`; see
+    /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&self, request: super::QueryRequest<'_>) -> Result<QueryOutput> {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let cypher_text = request.cypher;
@@ -671,9 +866,7 @@ impl ConcurrentDatabase {
                 *result_slot.lock().map_err(|_| {
                     HawDBError::Execution("concurrent append result slot is poisoned".to_string())
                 })? = Some(result);
-                Ok(QueryOutput {
-                    rows: Vec::new().into(),
-                })
+                Ok(QueryOutput::from_query_rows(Vec::new().into()))
             })
             .map(|_| ())?;
         committed_result
@@ -698,6 +891,27 @@ impl ConcurrentDatabase {
             .commits
             .lock()
             .and_then(|mut database| execute(&mut database))
+    }
+
+    /// Like [`Self::exclusive_database_lease`], but the wait also stops when
+    /// `task` is cancelled or passes its deadline, with
+    /// `HawDBError::RuntimeTaskStopped`.
+    pub(crate) fn exclusive_database_lease_with_task(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<ExclusiveDatabaseLease> {
+        let transaction_id = self.inner.transaction_ids.allocate()?;
+        self.inner.locks.acquire_with_task(
+            transaction_id,
+            &[LockRequest::database(LockMode::Exclusive)],
+            Instant::now(),
+            DEFAULT_PESSIMISTIC_LOCK_TIMEOUT,
+            Some(task),
+        )?;
+        Ok(ExclusiveDatabaseLease {
+            inner: Arc::clone(&self.inner),
+            transaction_id,
+        })
     }
 
     pub(crate) fn exclusive_database_lease(&self) -> Result<ExclusiveDatabaseLease> {
@@ -766,8 +980,10 @@ impl ConcurrentDatabaseTransaction {
     /// commit conditional on it, for compare-and-publish. If a commit that
     /// changed graph data or schema is published after the base snapshot, this
     /// transaction's commit fails with the retryable
-    /// `HawDBError::TransactionConflict` (key `graph_change_commit_epoch`) and
-    /// writes nothing. Relational-only commits never cause that refusal. The
+    /// `HawDBError::TransactionConflict` whose key is
+    /// [`crate::GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY`] (matched by
+    /// `HawDBError::is_graph_change_conflict`) and writes nothing.
+    /// Relational-only commits never cause that refusal. The
     /// transaction's own graph writes do not count. Refused with the storage
     /// error if the database is poisoned, for example after a failed group
     /// commit durability barrier.
@@ -987,6 +1203,33 @@ impl ConcurrentDatabaseTransaction {
         result
     }
 
+    /// Commits the transaction.
+    ///
+    /// A commit that fits the relational live overlay when empty but not
+    /// beside what it retains is rejected before WAL append, waits for the
+    /// automatic checkpoint owner to drain the overlay, and is committed again
+    /// unchanged (#1479). While it waits it holds no runtime, publication
+    /// barrier or commit sequencer, so other writers keep committing; it
+    /// keeps only its own transaction locks and host admission. A drain
+    /// attempt that completes no checkpoint does not fail it: it asks again
+    /// once the owner's backoff has passed. The wait is bounded by the task's wait deadline
+    /// (`RuntimeTaskContext::wait_deadline`: its deadline, or an explicit
+    /// admission-wait instant) or, when the task sets neither, by **5 s**; it
+    /// then returns the retryable `HawDBError::BranchBusy { resource:
+    /// "automatic checkpoint capacity", waited }` with nothing applied. An
+    /// explicit `RuntimeAdmissionWait::Refuse` requests one drain and returns
+    /// that `BranchBusy` as soon as it completes no checkpoint. An explicit
+    /// `RuntimeAdmissionWait::Unbounded` without a task deadline waits with
+    /// no cap until the commit fits; if the owner reports a memory stall
+    /// (`automatic_checkpoint_stall().stalled`) it returns the owner's last
+    /// admission denial as the retryable `RuntimeAdmissionRefused` (or
+    /// `BranchBusy`) with `waited`. For the whole of that wait the commit
+    /// keeps its transaction locks and its host admission permit, so an
+    /// unbounded wait occupies one share of admission capacity indefinitely:
+    /// use `Unbounded` only when the caller really needs to wait. A task
+    /// cancelled or past its deadline gets
+    /// `RuntimeTaskStopped` instead, at once. A commit larger than the whole envelope fails at once with the
+    /// non-retryable `LiveOverlayLimitExceeded` (#1933).
     pub fn commit(self) -> Result<QueryOutput> {
         self.commit_with_result().map(|result| result.output)
     }
@@ -1041,12 +1284,22 @@ impl ConcurrentDatabaseTransaction {
         prepared.encode_graph_wal(graph_only)?;
         super::query_runtime::query_runtime_checkpoint(self.task_context.as_ref())?;
         let committed_result = Arc::new(Mutex::new(None));
-        let result_slot = Arc::clone(&committed_result);
-        let task_context = self.task_context.clone();
-        let result =
-            inner
-                .commits
-                .execute_grouped_with_admission(self.admission.clone(), move |database| {
+        let mut drain =
+            super::automatic_checkpoint::HeadroomDrainWait::new(self.task_context.as_ref());
+        let mut pending = Some((state, prepared));
+        let result = loop {
+            let Some((mut state, prepared)) = pending.take() else {
+                break Err(HawDBError::StorageIntegrity(
+                    "concurrent commit lost its yielded transaction".into(),
+                ));
+            };
+            let result_slot = Arc::clone(&committed_result);
+            let yielded = Arc::new(Mutex::new(None));
+            let yield_slot = Arc::clone(&yielded);
+            let task_context = self.task_context.clone();
+            let result = inner.commits.execute_grouped_with_admission(
+                self.admission.clone(),
+                move |database| {
                     // Cancellation before the commit boundary rejects without WAL.
                     // Never turn a durable success into cancellation afterward.
                     super::query_runtime::query_runtime_checkpoint(task_context.as_ref())?;
@@ -1056,13 +1309,31 @@ impl ConcurrentDatabaseTransaction {
                             hook();
                         }
                     });
-                    let result = commit_prepared_database_transaction_state(
+                    let result = match commit_prepared_database_transaction_state(
                         database,
                         &mut state,
                         prepared,
                         allow_stale_rebase,
                         task_context.as_ref(),
-                    )?;
+                    )? {
+                        TransactionCommitAttempt::Committed(result) => result,
+                        TransactionCommitAttempt::NeedsDrain {
+                            prepared,
+                            shortfall,
+                        } => {
+                            // Nothing was applied. Hand the transaction back
+                            // so it waits for the drain without holding the
+                            // sequencer other writers need (#1933).
+                            *yield_slot.lock().map_err(|_| {
+                                HawDBError::Execution(
+                                    "concurrent transaction yield slot is poisoned".to_string(),
+                                )
+                            })? = Some((state, *prepared, shortfall));
+                            return Err(HawDBError::branch_busy(
+                                super::automatic_checkpoint::AUTOMATIC_CHECKPOINT_CAPACITY,
+                            ));
+                        }
+                    };
                     let output = result.output.clone();
                     *result_slot.lock().map_err(|_| {
                         HawDBError::Execution(
@@ -1070,7 +1341,30 @@ impl ConcurrentDatabaseTransaction {
                         )
                     })? = Some(result);
                     Ok(output)
-                });
+                },
+            );
+            let yielded = yielded
+                .lock()
+                .map_err(|_| {
+                    HawDBError::Execution(
+                        "concurrent transaction yield slot is poisoned".to_string(),
+                    )
+                })?
+                .take();
+            let Some((state, prepared, shortfall)) = yielded else {
+                break result;
+            };
+            // Wait with no sequencer, runtime or publication barrier held;
+            // this transaction keeps only its own locks and admission.
+            if let Err(error) = inner
+                .commits
+                .checkpoint_control()
+                .wait_for_headroom(&mut drain, shortfall)
+            {
+                break Err(error);
+            }
+            pending = Some((state, prepared));
+        };
         self.inner.locks.release(self.transaction_id);
         self.finished = true;
         result?;

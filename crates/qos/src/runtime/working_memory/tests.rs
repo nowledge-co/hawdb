@@ -336,3 +336,42 @@ fn merging_after_task_closure_preserves_owner_until_combined_backing_closes() {
     drop(first);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+/// #2163: a reserved-mode lease shrinks its charge for a memory pool, and
+/// the lock-free pooled-admission signal follows refusals, `Critical`
+/// pressure and the owner's closure.
+#[test]
+fn shrunk_leases_refund_and_pooled_admission_tracks_refusal_pressure_and_closure() {
+    let governor = governor(None);
+    let permit = governor.try_admit(request()).unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let controller = task.memory_controller().unwrap().clone();
+    let mut first = task.reserve_working_memory(40).unwrap().unwrap();
+    let epoch = controller.pooled_admission().unwrap();
+    assert!(task.reserve_working_memory(40).is_err());
+    let refused = controller.pooled_admission().unwrap();
+    assert!(refused > epoch);
+    assert!(!first.shrink_to(41));
+    assert!(first.shrink_to(0));
+    assert_eq!(first.bytes(), 0);
+    let second = task.reserve_working_memory(40).unwrap().unwrap();
+    assert_eq!(controller.pooled_admission(), Some(refused));
+
+    let host = |available| {
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(available), None, None, None),
+        )
+    };
+    governor.update_resources(host(64 << 20));
+    assert_eq!(controller.pooled_admission(), None);
+    governor.update_resources(host(1 << 30));
+    let normal = controller.pooled_admission().unwrap();
+    assert!(normal > refused);
+
+    drop((first, second));
+    drop(permit);
+    assert_eq!(controller.pooled_admission(), None);
+    drop((task, controller));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

@@ -52,6 +52,47 @@ pub use definition::{
     DefinedProjectionStagingSession, SearchProjectionDefinition, SearchProjectionInitializer,
 };
 
+/// How long a Consumer publication queues for its background admission when
+/// the caller's task sets no admission wait. Background maintenance, such as
+/// the automatic checkpoint, holds the background slot only briefly, so a
+/// publication waits for it instead of refusing at once; on expiry it returns
+/// the retryable `RuntimeAdmissionRefused` (`background_task_saturated`).
+const CONSUMER_PUBLICATION_ADMISSION_WAIT: std::time::Duration =
+    hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT;
+
+/// The admission wait policy for a Consumer publication under `task`: the
+/// task's own policy when the caller set one (an explicit
+/// [`RuntimeAdmissionWait::Refuse`] refuses at once), otherwise a wait of
+/// [`CONSUMER_PUBLICATION_ADMISSION_WAIT`]. The task's cancellation and
+/// deadline still stop a wait.
+///
+/// [`RuntimeAdmissionWait::Refuse`]: hawdb_core::RuntimeAdmissionWait::Refuse
+fn consumer_publication_wait(task: &RuntimeTaskContext) -> hawdb_core::RuntimeAdmissionWait {
+    task.admission_wait_or_default(CONSUMER_PUBLICATION_ADMISSION_WAIT)
+}
+
+/// Admits `request` for a Consumer publication under `task`, waiting in the
+/// governor's queue as [`consumer_publication_wait`] decides.
+fn admit_consumer_publication(
+    governor: &hawdb_qos::RuntimeGovernor,
+    request: hawdb_qos::RuntimeWorkRequest,
+    task: &RuntimeTaskContext,
+) -> std::result::Result<hawdb_qos::RuntimePermit, hawdb_qos::RuntimeAdmissionWaitError> {
+    let wait_until = match consumer_publication_wait(task) {
+        hawdb_core::RuntimeAdmissionWait::Refuse => {
+            return governor.try_admit(request).map_err(|error| {
+                hawdb_qos::RuntimeAdmissionWaitError::Refused {
+                    error,
+                    waited: None,
+                }
+            });
+        }
+        hawdb_core::RuntimeAdmissionWait::Until(deadline) => Some(deadline),
+        hawdb_core::RuntimeAdmissionWait::Unbounded => None,
+    };
+    governor.admit_waiting(request, task, wait_until)
+}
+
 impl Database {
     /// Reclaim unreferenced immutable generations using the Consumer's original
     /// captured parent. Old read pins, the initial logical lease, all durable
@@ -246,6 +287,10 @@ impl Database {
     /// Unavailable publication returns `HawDBError::CapabilityUnavailable`
     /// with `RuntimeCapability::SearchProjectionPublication`
     /// before initialization, checkpoint, directory creation, or registration.
+    /// A registry update that finds the branch catalog metadata lock held
+    /// (for example by the automatic checkpoint owner publishing a
+    /// checkpoint) waits up to 5 s for it, then returns the retryable
+    /// `BranchBusy { resource: "branch catalog metadata", waited }` (#2072).
     pub fn create_search_projection_consumer<F>(
         &mut self,
         id: SearchProjectionConsumerId,
@@ -284,7 +329,41 @@ impl Database {
         )
     }
 
+    /// Creates and registers a Consumer. A registry update that finds the
+    /// branch catalog metadata lock held (for example by the automatic
+    /// checkpoint owner) waits for it until `task`'s wait deadline, or 5 s
+    /// when it sets none, before returning the retryable `BranchBusy`
+    /// (#2072).
     pub(super) fn create_consumer_with_initializer<const CAPACITY: usize, F>(
+        &mut self,
+        id: SearchProjectionConsumerId,
+        destination: &Path,
+        options: SearchProjectionConsumerOptions,
+        task: RuntimeTaskContext,
+        projector: hawdb_search::consumer::RegisteredConsumerProjector,
+        initialize: F,
+    ) -> SearchProjectionConsumerResult<SearchProjectionConsumer>
+    where
+        F: FnOnce(
+            &mut DatabaseReadTransaction,
+            &mut SearchIndex,
+            &hawdb_qos::RuntimePermit,
+        ) -> Result<()>,
+    {
+        let scope = task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.create_consumer_with_initializer_in_scope::<CAPACITY, F>(
+                id,
+                destination,
+                options,
+                task,
+                projector,
+                initialize,
+            )
+        })
+    }
+
+    fn create_consumer_with_initializer_in_scope<const CAPACITY: usize, F>(
         &mut self,
         id: SearchProjectionConsumerId,
         destination: &Path,
@@ -597,10 +676,26 @@ impl Database {
     /// The task must be unbound. Its memory reservation is admitted against the
     /// host governor; an absent reservation retains the 64 MiB default.
     /// Generation and resident compatibility limits remain unchanged.
+    ///
+    /// A registry update that finds the branch catalog metadata lock held
+    /// waits for it until the task's wait deadline, or 5 s when it sets
+    /// none, before returning the retryable `BranchBusy` (#2072).
     pub fn open_search_projection_consumer_with_task(
         &mut self,
         id: &SearchProjectionConsumerId,
         projection_directory: impl AsRef<Path>,
+        task: RuntimeTaskContext,
+    ) -> SearchProjectionConsumerResult<SearchProjectionConsumer> {
+        let scope = task.clone();
+        hawdb_storage::branch_project::with_catalog_lock_wait(Some(&scope), || {
+            self.open_search_projection_consumer_in_scope(id, projection_directory.as_ref(), task)
+        })
+    }
+
+    fn open_search_projection_consumer_in_scope(
+        &mut self,
+        id: &SearchProjectionConsumerId,
+        projection_directory: &Path,
         task: RuntimeTaskContext,
     ) -> SearchProjectionConsumerResult<SearchProjectionConsumer> {
         if task.has_resource_controllers() {
@@ -622,7 +717,7 @@ impl Database {
             .recovery
             .contains_key(id.as_str())
         {
-            let destination = normalize_consumer_target(projection_directory.as_ref())?;
+            let destination = normalize_consumer_target(projection_directory)?;
             let permit = self.consumer_publication_permit_with_limits(working_bytes, 0)?;
             let recovery = self
                 .runtime
@@ -659,7 +754,7 @@ impl Database {
                 return Err(Error::RebuildRequired(reason));
             }
         }
-        let destination = normalize_consumer_target(projection_directory.as_ref())?;
+        let destination = normalize_consumer_target(projection_directory)?;
         if self
             .runtime
             .get()?
@@ -1261,7 +1356,7 @@ impl Database {
     ) -> Result<hawdb_qos::RuntimePermit> {
         self.consumer_governor()?
             .try_admit(request)
-            .map_err(HawDBError::from_execution_error)
+            .map_err(HawDBError::from)
     }
 
     fn consumer_governor(&mut self) -> Result<hawdb_qos::RuntimeGovernor> {
@@ -1305,13 +1400,19 @@ impl Database {
         let working_bytes = task.memory_reservation().map_or(64 << 20, |reservation| {
             reservation.memory_bytes().max(64 << 20)
         });
-        self.consumer_governor()?
-            .try_admit(
-                hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
-                    .with_io_wave_slots(1),
-            )
+        let request = hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
+            .with_label("search_consumer")
+            .with_io_wave_slots(1);
+        admit_consumer_publication(&self.consumer_governor()?, request, task)
             .map(Arc::new)
-            .map_err(crate::VectorIndexBuildError::Admission)
+            .map_err(|error| match error {
+                hawdb_qos::RuntimeAdmissionWaitError::Refused { error, .. } => {
+                    crate::VectorIndexBuildError::Admission(error)
+                }
+                hawdb_qos::RuntimeAdmissionWaitError::Stopped(reason) => {
+                    crate::VectorIndexBuildError::Query(HawDBError::RuntimeTaskStopped(reason))
+                }
+            })
     }
 
     fn consumer_publication_permit_with_limits(
@@ -1319,14 +1420,36 @@ impl Database {
         working_bytes: u64,
         result_bytes: u64,
     ) -> Result<Arc<hawdb_qos::RuntimePermit>> {
-        self.consumer_governor()?
-            .try_admit(
-                hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
-                    .with_result_bytes(result_bytes)
-                    .with_io_wave_slots(1),
-            )
+        self.consumer_publication_permit_for_task(
+            working_bytes,
+            result_bytes,
+            &RuntimeTaskContext::default(),
+        )
+    }
+
+    /// Admits a Consumer publication as background maintenance, queueing for
+    /// the background slot up to [`consumer_publication_wait_until`]. Callers
+    /// hold no store guard here.
+    fn consumer_publication_permit_for_task(
+        &mut self,
+        working_bytes: u64,
+        result_bytes: u64,
+        task: &RuntimeTaskContext,
+    ) -> Result<Arc<hawdb_qos::RuntimePermit>> {
+        let request = hawdb_qos::RuntimeWorkRequest::background_maintenance(working_bytes)
+            .with_label("search_consumer")
+            .with_result_bytes(result_bytes)
+            .with_io_wave_slots(1);
+        admit_consumer_publication(&self.consumer_governor()?, request, task)
             .map(Arc::new)
-            .map_err(HawDBError::from_execution_error)
+            .map_err(|error| match error {
+                hawdb_qos::RuntimeAdmissionWaitError::Refused { error, waited } => {
+                    HawDBError::RuntimeAdmissionRefused(error.refusal().with_waited(waited))
+                }
+                hawdb_qos::RuntimeAdmissionWaitError::Stopped(reason) => {
+                    HawDBError::RuntimeTaskStopped(reason)
+                }
+            })
     }
 
     fn reload_consumer_registry_if_unavailable(&mut self) -> SearchProjectionConsumerResult<()> {

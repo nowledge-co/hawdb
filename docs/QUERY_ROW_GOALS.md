@@ -20,7 +20,7 @@ scan estimate. Unknown operators take this conservative blocking rule.
 
 The profile is computed in the existing single postorder costing traversal.
 It adds no metadata traversal or per-operator allocation. A bounded ordered
-composite alternative is compared with the cheaper of Sort and TopN over the
+scalar range or composite alternative is compared with the cheaper of Sort and TopN over the
 same projection-fused competing producer. A prefix discount can select an
 ordered alternative only if its residual is absent or consists solely of exact
 equality-prefix constraints, true constants, or the exact strict keyset cursor
@@ -28,6 +28,14 @@ already enforced by the native seek. Cursor bounds, ordered suffix and direction
 must match; additional rejecting residuals still require full work. Otherwise
 that alternative retains full work for selection: NDV cannot prove that rejecting matches are evenly
 distributed in index order. `LIMIT 0` is safe regardless of distribution.
+For a scalar ascending range, the advertised ordered capability and exact
+property projection must survive local access selection until this comparison.
+Only residual comparisons exactly enforced by the chosen scalar bounds qualify
+for a prefix discount. A timestamp, Space or lifecycle residual on another
+property still receives full work. Fused scalar outputs remap a property sort
+key only through an exact property projection with unique output names;
+duplicate aliases, missing properties and unsupported order directions retain
+their existing explicit-sort requirements.
 The same projection-fused comparison also applies to unbounded ORDER BY. A
 prefix-only ordered path then consumes its full estimated output, reports
 `row_goal=None` and receives no limit discount.

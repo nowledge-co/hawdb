@@ -440,9 +440,9 @@ fn catch_up(
                 )
             }
             VectorIndexBuildError::Consumer(SearchProjectionConsumerError::Database(
-                HawDBError::BranchBusy { resource },
+                HawDBError::BranchBusy { resource, .. },
             ))
-            | VectorIndexBuildError::Query(HawDBError::BranchBusy { resource }) => {
+            | VectorIndexBuildError::Query(HawDBError::BranchBusy { resource, .. }) => {
                 ("branch_busy", Some(resource), None, None)
             }
             _ => return Err(error.into()),

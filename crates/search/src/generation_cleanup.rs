@@ -206,6 +206,10 @@ pub(super) struct SearchProjectionGenerations {
     /// immutable artifacts retained by a multi-segment manifest.
     pub retained_lexical: BTreeSet<u64>,
     pub retained_out_of_core: BTreeSet<u64>,
+    /// Mutation-run generations the active manifest references. A run is
+    /// retained only by this set, never by a content segment that happens to
+    /// share its generation.
+    pub retained_mutation_runs: BTreeSet<u64>,
     pub retained_rabitq: BTreeSet<u64>,
     pub rabitq_remove_all: bool,
     pub out_of_core_discovery_failed: bool,
@@ -450,6 +454,7 @@ impl SearchProjectionCleanupState {
 enum CleanupArtifactKind {
     Lexical,
     OutOfCore,
+    MutationRun,
     RaBitQ,
 }
 
@@ -480,7 +485,8 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
         };
         let key = ArtifactKey::from_file_name(artifact_name)?;
         let kind = match key {
-            ArtifactKey::Content(_) | ArtifactKey::MutationRun(_) => CleanupArtifactKind::OutOfCore,
+            ArtifactKey::Content(_) => CleanupArtifactKind::OutOfCore,
+            ArtifactKey::MutationRun(_) => CleanupArtifactKind::MutationRun,
             ArtifactKey::Lexical(_) => CleanupArtifactKind::Lexical,
             ArtifactKey::RaBitQ(_) => CleanupArtifactKind::RaBitQ,
         };
@@ -516,6 +522,15 @@ impl<S: AsRef<str>> CleanupCandidate<S> {
                 self.generation,
                 generations.out_of_core,
                 &generations.retained_out_of_core,
+            ),
+            // Judged against the same active generation as content, so the
+            // current and previous generations (including a run being
+            // published) are never candidates; publication pins and captured
+            // readers still protect a referenced run through `protects`.
+            CleanupArtifactKind::MutationRun => obsolete_generation(
+                self.generation,
+                generations.out_of_core,
+                &generations.retained_mutation_runs,
             ),
             CleanupArtifactKind::RaBitQ
                 if generations.retained_rabitq.contains(&self.generation) =>

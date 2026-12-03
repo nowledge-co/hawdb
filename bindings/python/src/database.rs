@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use hawdb::{
     DatabaseConfig, DatabaseReadTransaction, DurabilityPolicy, EmbeddedDeploymentProfile,
-    HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryOutput, QueryRowRef, QueryRows,
-    RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
+    HawDBEmbedded, HawDBEmbeddedOpenOptions, QueryCounters as EngineQueryCounters, QueryOutput,
+    QueryRowRef, QueryRows, RuntimeGovernorConfig, SqlQueryRequest, SqlStatementResult, Value,
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -41,6 +41,13 @@ use crate::value::{
 ///
 /// `Database()` opens an empty in-memory database; `Database(path)` opens
 /// a durable project directory.
+///
+/// Calls that can wait on the engine release the GIL while they wait:
+/// opening, statements, `transaction()`, `commit`, `rollback`,
+/// `read_transaction()`, checkpoints and `close`. Other Python threads keep
+/// running while one thread waits, for example at an automatic checkpoint's
+/// capacity fence (#2163). A handle stays bound to the thread that opened it;
+/// other threads are refused as before.
 #[pyclass(module = "hawdb", name = "Database", unsendable)]
 pub struct Database {
     inner: Option<HawDBEmbedded>,
@@ -49,6 +56,7 @@ pub struct Database {
 
 impl Database {
     fn open_impl(
+        py: Python<'_>,
         path: Option<PathBuf>,
         read_only: bool,
         max_read_result_rows: Option<usize>,
@@ -77,21 +85,23 @@ impl Database {
             let config = with_open_options(DatabaseConfig::default());
             let governor = runtime_governor_config(&config);
             return Ok(Self {
-                inner: Some(HawDBEmbedded::open_in_memory_with_runtime_governor_config(
-                    config,
-                    Some(governor),
-                )),
+                inner: Some(py.detach(|| {
+                    HawDBEmbedded::open_in_memory_with_runtime_governor_config(
+                        config,
+                        Some(governor),
+                    )
+                })),
                 path: None,
             });
         };
         let path = prepare_database_path(&path, read_only)?;
-        let inner = if read_only {
+        let options = if read_only {
             let config = with_open_options(DatabaseConfig {
                 read_only: true,
                 recovery_mode: hawdb::RecoveryMode::Strict,
                 ..Default::default()
             });
-            HawDBEmbedded::open_with_options(HawDBEmbeddedOpenOptions {
+            HawDBEmbeddedOpenOptions {
                 path: path.clone(),
                 durability: DurabilityPolicy::default(),
                 deployment_profile: EmbeddedDeploymentProfile::SharedHost,
@@ -100,16 +110,20 @@ impl Database {
                 resource_snapshot: None,
                 runtime_governor_config: Some(runtime_governor_config(&config)),
                 config,
-            })
+            }
         } else {
             let options = HawDBEmbeddedOpenOptions::new(path.clone());
             let config = with_open_options(options.config);
-            HawDBEmbedded::open_with_options(HawDBEmbeddedOpenOptions {
+            HawDBEmbeddedOpenOptions {
                 runtime_governor_config: Some(runtime_governor_config(&config)),
                 config,
                 ..options
-            })
+            }
         };
+        // Opening takes the project's file locks, reads its metadata and
+        // finishes pending branch creations; branch recovery itself is
+        // deferred to the first statement or transaction.
+        let inner = py.detach(move || HawDBEmbedded::open_with_options(options));
         match inner {
             Ok(inner) => Ok(Self {
                 inner: Some(inner),
@@ -230,6 +244,7 @@ impl Database {
     #[new]
     #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
     fn new(
+        py: Python<'_>,
         path: Option<PathBuf>,
         read_only: bool,
         max_read_result_rows: Option<usize>,
@@ -237,6 +252,7 @@ impl Database {
         namespace_durability_anchor: Option<PathBuf>,
     ) -> PyResult<Self> {
         Self::open_impl(
+            py,
             path,
             read_only,
             max_read_result_rows,
@@ -472,9 +488,8 @@ impl Database {
     fn transaction(slf: Py<Self>, py: Python<'_>) -> PyResult<Transaction> {
         {
             let mut database = slf.borrow_mut(py);
-            database
-                .required()?
-                .begin_transaction()
+            let embedded = database.required()?;
+            py.detach(|| embedded.begin_transaction())
                 .map_err(|error| format_hawdb_error(&error))?;
         }
         Ok(Transaction {
@@ -488,17 +503,55 @@ impl Database {
     /// `with db.read_transaction() as tx:` runs `tx.execute`/`tx.execute_sql`
     /// against one snapshot; write statements raise the engine's
     /// read-transaction error.
-    fn read_transaction(&mut self) -> PyResult<ReadTransaction> {
-        let inner = self
-            .required()?
-            .begin_read_transaction()
+    fn read_transaction(&mut self, py: Python<'_>) -> PyResult<ReadTransaction> {
+        let database = self.required()?;
+        let inner = py
+            .detach(move || database.begin_read_transaction())
             .map_err(|error| format_hawdb_error(&error))?;
         Ok(ReadTransaction { inner: Some(inner) })
     }
 
+    /// Publishes a checkpoint of the committed state and blocks until it is
+    /// durable. An in-memory database has nothing to publish.
+    ///
+    /// Fails while a transaction is open on this database, and on a read-only
+    /// database. Like the engine call, it passes no query admission.
+    fn checkpoint(&mut self, py: Python<'_>) -> PyResult<()> {
+        let database = self.required()?;
+        if database.transaction_active() {
+            return Err(PyRuntimeError::new_err(
+                "a transaction is open on this database",
+            ));
+        }
+        py.detach(move || database.database_mut().checkpoint())
+            .map_err(|error| format_hawdb_error(&error))
+    }
+
+    /// Publishes a pending relational schema checkpoint now and returns
+    /// whether one ran. DDL that only changes empty tables (such as `CREATE
+    /// TABLE`) leaves it pending; otherwise the first commit that writes a
+    /// row to such a table runs it. Returns `False` when nothing is pending.
+    ///
+    /// Fails like `checkpoint` while a transaction is open and on a read-only
+    /// database with a pending schema checkpoint.
+    fn settle_pending_schema_checkpoints(&mut self, py: Python<'_>) -> PyResult<bool> {
+        let database = self.required()?;
+        if database.transaction_active() {
+            return Err(PyRuntimeError::new_err(
+                "a transaction is open on this database",
+            ));
+        }
+        py.detach(move || database.database_mut().settle_pending_schema_checkpoints())
+            .map_err(|error| format_hawdb_error(&error))
+    }
+
     /// Closes the database handle. Safe to call more than once.
-    fn close(&mut self) {
-        self.inner = None;
+    fn close(&mut self, py: Python<'_>) {
+        // Closing stops the background checkpoint owner, which can wait for
+        // its current unit of work.
+        if let Some(inner) = self.inner.take() {
+            py.detach(move || drop(inner));
+        }
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -507,11 +560,12 @@ impl Database {
 
     fn __exit__(
         &mut self,
+        py: Python<'_>,
         _exc_type: &Bound<'_, pyo3::types::PyAny>,
         _exc_value: &Bound<'_, pyo3::types::PyAny>,
         _traceback: &Bound<'_, pyo3::types::PyAny>,
     ) -> bool {
-        self.close();
+        self.close(py);
         false
     }
 
@@ -544,6 +598,7 @@ pub struct QueryResult {
     rows: QueryRows,
     cursor: usize,
     affected_rows: Option<usize>,
+    counters: EngineQueryCounters,
 }
 
 impl QueryResult {
@@ -552,6 +607,7 @@ impl QueryResult {
             rows: output.rows,
             cursor: 0,
             affected_rows: None,
+            counters: output.counters,
         }
     }
 
@@ -647,6 +703,16 @@ impl QueryResult {
     #[getter]
     fn affected_rows(&self) -> Option<usize> {
         self.affected_rows
+    }
+
+    /// The write operations this statement executed, as `QueryCounters`.
+    ///
+    /// All zero for a read-only statement, a statement whose pattern matched
+    /// nothing, any SQL statement (see `affected_rows`), and the result of a
+    /// transaction's `commit()`.
+    #[getter]
+    fn counters(&self) -> QueryCounters {
+        QueryCounters(self.counters)
     }
 
     /// Returns the next row as a new dict, or None when exhausted.
@@ -779,6 +845,123 @@ impl QueryResult {
     }
 }
 
+/// How many write operations one Cypher statement executed, in the spirit of
+/// Neo4j's `SummaryCounters`; read from `QueryResult.counters`.
+///
+/// The counters count write operations executed, not how much stored data
+/// changed: `SET n.p = v` counts 1 in `properties_set` even when `n.p`
+/// already equals `v`, and each property written by a `CREATE` counts too.
+/// A statement whose pattern matches nothing and every read-only statement
+/// report all zeros. `properties_set == 0` does not imply that the statement
+/// matched no node; use the returned rows to learn what it matched. Inside a
+/// transaction each statement reports only its own counters, and `commit()`
+/// reports none.
+///
+/// The Cypher dialect does not parse `REMOVE`, `SET n:Label`, `DROP INDEX`
+/// or `DROP CONSTRAINT` yet, so `labels_removed`, `indexes_removed` and
+/// `constraints_removed` are always 0 for now.
+#[pyclass(module = "hawdb", name = "QueryCounters", frozen, eq, hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryCounters(EngineQueryCounters);
+
+#[pymethods]
+impl QueryCounters {
+    /// Nodes created.
+    #[getter]
+    fn nodes_created(&self) -> u64 {
+        self.0.nodes_created
+    }
+
+    /// Nodes deleted.
+    #[getter]
+    fn nodes_deleted(&self) -> u64 {
+        self.0.nodes_deleted
+    }
+
+    /// Relationships created.
+    #[getter]
+    fn relationships_created(&self) -> u64 {
+        self.0.relationships_created
+    }
+
+    /// Relationships deleted, including those removed by `DETACH DELETE`.
+    #[getter]
+    fn relationships_deleted(&self) -> u64 {
+        self.0.relationships_deleted
+    }
+
+    /// Property writes executed, whether or not the value changed.
+    #[getter]
+    fn properties_set(&self) -> u64 {
+        self.0.properties_set
+    }
+
+    /// Labels actually added to a node.
+    #[getter]
+    fn labels_added(&self) -> u64 {
+        self.0.labels_added
+    }
+
+    /// Labels actually removed from a node.
+    #[getter]
+    fn labels_removed(&self) -> u64 {
+        self.0.labels_removed
+    }
+
+    /// Indexes created; an index that already exists counts 0.
+    #[getter]
+    fn indexes_added(&self) -> u64 {
+        self.0.indexes_added
+    }
+
+    /// Indexes dropped.
+    #[getter]
+    fn indexes_removed(&self) -> u64 {
+        self.0.indexes_removed
+    }
+
+    /// Constraints created; a constraint that already exists counts 0.
+    #[getter]
+    fn constraints_added(&self) -> u64 {
+        self.0.constraints_added
+    }
+
+    /// Constraints dropped.
+    #[getter]
+    fn constraints_removed(&self) -> u64 {
+        self.0.constraints_removed
+    }
+
+    /// Whether the statement executed any write counted here.
+    fn contains_updates(&self) -> bool {
+        self.0.contains_updates()
+    }
+
+    fn __repr__(&self) -> String {
+        let EngineQueryCounters {
+            nodes_created,
+            nodes_deleted,
+            relationships_created,
+            relationships_deleted,
+            properties_set,
+            labels_added,
+            labels_removed,
+            indexes_added,
+            indexes_removed,
+            constraints_added,
+            constraints_removed,
+        } = self.0;
+        format!(
+            "hawdb.QueryCounters(nodes_created={nodes_created}, nodes_deleted={nodes_deleted}, \
+             relationships_created={relationships_created}, \
+             relationships_deleted={relationships_deleted}, properties_set={properties_set}, \
+             labels_added={labels_added}, labels_removed={labels_removed}, \
+             indexes_added={indexes_added}, indexes_removed={indexes_removed}, \
+             constraints_added={constraints_added}, constraints_removed={constraints_removed})"
+        )
+    }
+}
+
 /// An open multi-statement transaction on a [`Database`].
 ///
 /// Obtained from `db.transaction()`. Statements run inside the engine's
@@ -810,10 +993,10 @@ impl Transaction {
             return Ok(());
         }
         self.active = false;
-        self.db
-            .borrow_mut(py)
-            .required()?
-            .rollback_transaction()
+        let mut db = self.db.borrow_mut(py);
+        let embedded = db.required()?;
+        // Dropping a large staged write set is not free.
+        py.detach(|| embedded.rollback_transaction())
             .map_err(|error| format_hawdb_error(&error))
     }
 
@@ -1111,6 +1294,7 @@ impl ReadTransaction {
 #[pyfunction]
 #[pyo3(signature = (path = None, read_only = false, *, max_read_result_rows = None, max_read_result_payload_bytes = None, namespace_durability_anchor = None))]
 pub fn open(
+    py: Python<'_>,
     path: Option<PathBuf>,
     read_only: bool,
     max_read_result_rows: Option<usize>,
@@ -1118,6 +1302,7 @@ pub fn open(
     namespace_durability_anchor: Option<PathBuf>,
 ) -> PyResult<Database> {
     Database::open_impl(
+        py,
         path,
         read_only,
         max_read_result_rows,
@@ -1167,7 +1352,7 @@ mod tests {
     fn open(py: Python<'_>) -> Py<Database> {
         let db = Py::new(
             py,
-            Database::open_impl(None, false, None, None, None).unwrap(),
+            Database::open_impl(py, None, false, None, None, None).unwrap(),
         )
         .unwrap();
         execute_sql(py, &db, CREATE).unwrap();

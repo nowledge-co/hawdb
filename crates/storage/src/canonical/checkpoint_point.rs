@@ -42,8 +42,8 @@ impl CanonicalSegmentReader {
             checkpoint_decode::node(
                 id,
                 payload,
-                self.property_spills.as_ref(),
-                self.property_keys(),
+                self.record_property_spills(),
+                self.record_property_keys(),
                 work,
             )
         })
@@ -63,7 +63,7 @@ impl CanonicalSegmentReader {
                     id,
                     payload,
                     self.property_spills.as_ref(),
-                    self.property_keys(),
+                    self.record_property_keys(),
                     work,
                 )
             },
@@ -96,13 +96,18 @@ impl CanonicalSegmentReader {
             .with_content_digest(descriptor.content_digest);
             // Reuse the captured-handle reader. Its admitted input and scratch
             // survive the framing walk and bypass the serving segment cache.
-            let bytes = self
-                .range_reader
-                .checkpoint_range_with_work_context(&range, work)
-                .map_err(|error| match error {
-                    CheckpointRangeReadError::Read(error) => CanonicalSegmentError::Read(error),
-                    CheckpointRangeReadError::Work(error) => CanonicalSegmentError::Work(error),
-                })?;
+            let bytes: Vec<u8> = if self.blocks.is_some() {
+                work.checkpoint()?;
+                self.checkpoint_segment_bytes(&descriptor)?.to_vec()
+            } else {
+                self.range_reader
+                    .checkpoint_range_with_work_context(&range, work)
+                    .map_err(|error| match error {
+                        CheckpointRangeReadError::Read(error) => CanonicalSegmentError::Read(error),
+                        CheckpointRangeReadError::Work(error) => CanonicalSegmentError::Work(error),
+                    })?
+                    .to_vec()
+            };
             let mut found = None;
             decode_segment_records_control(
                 &bytes,

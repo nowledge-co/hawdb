@@ -153,9 +153,37 @@ impl RelationalOverflowRootReader {
         self.find_descriptor_inner(reference, None)
     }
 
+    /// Finds the descriptor of one content digest without checking caller
+    /// reference metadata. The descriptor carries the authoritative metadata.
+    pub fn find_descriptor_by_digest(
+        &self,
+        digest: &Sha256Digest,
+    ) -> Result<Option<RelationalOverflowExtentDescriptor>, RelationalOverflowPublicationError>
+    {
+        self.find_digest_descriptor(digest, None)
+    }
+
     fn find_descriptor_inner(
         &self,
         reference: &RelationalOverflowRef,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Result<Option<RelationalOverflowExtentDescriptor>, RelationalOverflowPublicationError>
+    {
+        let Some(descriptor) = self.find_digest_descriptor(&reference.digest, work)? else {
+            return Ok(None);
+        };
+        if descriptor.reference != *reference {
+            return Err(RelationalOverflowPublicationError::Corrupt(format!(
+                "overflow descriptor {} metadata differs from its content identity",
+                reference.digest
+            )));
+        }
+        Ok(Some(descriptor))
+    }
+
+    fn find_digest_descriptor(
+        &self,
+        digest: &Sha256Digest,
         work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Result<Option<RelationalOverflowExtentDescriptor>, RelationalOverflowPublicationError>
     {
@@ -170,7 +198,7 @@ impl RelationalOverflowRootReader {
             let middle = lower + (upper - lower) / 2;
             let descriptor = io(work, || self.read_descriptor_from(&mut descriptors, middle))?;
             cpu(work, || {
-                if descriptor.reference.digest < reference.digest {
+                if descriptor.reference.digest < *digest {
                     lower = middle.checked_add(1).ok_or_else(|| {
                         RelationalOverflowPublicationError::Corrupt(
                             "overflow descriptor search overflow".to_string(),
@@ -186,14 +214,8 @@ impl RelationalOverflowRootReader {
             return Ok(None);
         }
         let descriptor = io(work, || self.read_descriptor_from(&mut descriptors, lower))?;
-        if descriptor.reference.digest != reference.digest {
+        if descriptor.reference.digest != *digest {
             return Ok(None);
-        }
-        if descriptor.reference != *reference {
-            return Err(RelationalOverflowPublicationError::Corrupt(format!(
-                "overflow descriptor {} metadata differs from its content identity",
-                reference.digest
-            )));
         }
         check(work)?;
         Ok(Some(descriptor))
@@ -418,6 +440,47 @@ impl RelationalOverflowRootReader {
         Ok(())
     }
 
+    /// One authenticated descriptor per scheduling unit, preserving the
+    /// ordering witness and native descriptor handle across resumes.
+    pub(crate) fn retention_generations(
+        &self,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<u64, RelationalOverflowPublicationError>> + Send>,
+        RelationalOverflowPublicationError,
+    > {
+        let reader = self.clone();
+        let mut descriptors = Some(
+            File::open(self.descriptor_path())
+                .map_err(durability("open overflow retention descriptors"))?,
+        );
+        let mut previous_digest = None;
+        let mut ordinal = 0;
+        let mut failed = false;
+        Ok(Box::new(std::iter::from_fn(move || {
+            if failed || ordinal == reader.manifest.extent_count {
+                descriptors.take();
+                return None;
+            }
+            let result = reader
+                .read_descriptor_from(
+                    descriptors.as_mut().expect("retention descriptors"),
+                    ordinal,
+                )
+                .and_then(|descriptor| {
+                    if previous_digest.is_some_and(|digest| digest >= descriptor.reference.digest) {
+                        return Err(RelationalOverflowPublicationError::Corrupt(
+                            "overflow descriptors are not strictly ordered".into(),
+                        ));
+                    }
+                    previous_digest = Some(descriptor.reference.digest);
+                    Ok(descriptor.physical_generation)
+                });
+            ordinal += 1;
+            failed = result.is_err();
+            Some(result)
+        })))
+    }
+
     pub(super) fn read_descriptor_from(
         &self,
         descriptors: &mut File,
@@ -462,7 +525,7 @@ fn publication_error(error: RelationalError) -> RelationalOverflowPublicationErr
             RelationalOverflowPublicationError::FileDescriptors(error)
         }
         RelationalError::Stopped(reason) => RelationalOverflowPublicationError::Stopped(reason),
-        RelationalError::Admission(message) => {
+        RelationalError::Admission(message) | RelationalError::LiveOverlayLimit { message, .. } => {
             RelationalOverflowPublicationError::Admission(message)
         }
         RelationalError::Durability(message) => {

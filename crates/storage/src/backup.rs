@@ -320,12 +320,40 @@ pub fn validate_backup_file_name(name: &str) -> Result<()> {
         || parse_relational_overflow_generation_file(name).is_some()
         || parse_append_segment_generation_file(name).is_some()
         || parse_append_manifest_generation_file(name).is_some();
-    if !allowed || Path::new(name).file_name().and_then(|value| value.to_str()) != Some(name) {
-        return Err(HawDBError::Storage(format!(
-            "backup contains unsupported file name: {name}"
-        )));
+    let single_component =
+        Path::new(name).file_name().and_then(|value| value.to_str()) == Some(name);
+    if (allowed && single_component) || immutable_object_backup_name(name) {
+        return Ok(());
     }
-    Ok(())
+    Err(HawDBError::Storage(format!(
+        "backup contains unsupported file name: {name}"
+    )))
+}
+
+/// Backup names for immutable block-generation objects. The layout is
+/// `objects/<kind-directory>/<64 lowercase hex>`, with no nested or empty
+/// components, so restore can never escape the destination root.
+fn immutable_object_backup_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("objects/") else {
+        return false;
+    };
+    let Some((kind, digest)) = rest.split_once('/') else {
+        return false;
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return false;
+    }
+    matches!(
+        kind,
+        "checkpoint-block"
+            | "checkpoint-block-table"
+            | "checkpoint-block-manifest"
+            | "checkpoint-block-descriptor"
+    )
 }
 
 fn parse_u64(raw: &str, field: &str) -> Result<u64> {

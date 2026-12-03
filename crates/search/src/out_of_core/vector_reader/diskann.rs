@@ -115,6 +115,7 @@ impl<R> GraphProjection<R> {
         top_k: usize,
         options: ProjectionSearchOptions<'_>,
         navigation_beam: usize,
+        result_bound: Option<f64>,
     ) -> hawdb_vector_projection::Result<ProjectionSearchOutput> {
         // Validate explicit ISA requests, but report the shared Float64 distance
         // kernel actually used by graph traversal rather than a RaBitQ scanner.
@@ -146,6 +147,7 @@ impl<R> GraphProjection<R> {
                 beam_width: top_k.max(navigation_beam),
                 max_working_bytes,
                 task: options.task_context,
+                result_bound,
                 ..Default::default()
             },
         )?;
@@ -169,10 +171,7 @@ impl<R> GraphProjection<R> {
                 .into_iter()
                 .map(|hit| ProjectionHit {
                     id: hit.id,
-                    score: match self.metric() {
-                        hawdb_core::VectorDistance::Cosine => 1.0 - hit.distance,
-                        hawdb_core::VectorDistance::Euclidean => -hit.distance * hit.distance,
-                    },
+                    score: projection_score(self.metric(), hit.distance),
                 })
                 .collect(),
             report: ProjectionSearchReport {

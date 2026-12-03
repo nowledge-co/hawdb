@@ -27,6 +27,7 @@ use std::sync::Arc;
 pub use std::fs::{FileType, Metadata, Permissions, TryLockError};
 
 mod source_directory;
+pub(crate) use source_directory::lock_requires_read_only_open;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use source_directory::native_component_within_input_bound;
 #[cfg(any(test, feature = "test-support"))]
@@ -41,6 +42,9 @@ pub(crate) mod captured_immutable;
 
 mod read;
 mod wal_rollback;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod write_probe;
 #[doc(hidden)]
 pub use read::{AdmittedFileRead, ReadAdmissionControl};
 
@@ -97,6 +101,10 @@ struct NativeFile {
     permit: DescriptorPermit,
     #[cfg(any(test, feature = "test-support"))]
     trace: Option<Box<crate::power_loss::NativeTrace>>,
+    /// Whether this thread's [`write_probe::NativeWriteProbe`] selected the
+    /// file when it was opened.
+    #[cfg(any(test, feature = "test-support"))]
+    probed: bool,
 }
 
 impl NativeFile {
@@ -194,6 +202,8 @@ impl File {
                     permit,
                     #[cfg(any(test, feature = "test-support"))]
                     trace: file.trace.clone(),
+                    #[cfg(any(test, feature = "test-support"))]
+                    probed: file.probed,
                 })
             }
         };
@@ -410,6 +420,10 @@ impl File {
                     }
                 };
                 #[cfg(any(test, feature = "test-support"))]
+                if file.probed {
+                    write_probe::sync();
+                }
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(trace) = &file.trace {
                     return trace.sync(sync);
                 }
@@ -428,6 +442,16 @@ impl File {
     fn write_sequential(&self, buffer: &[u8]) -> io::Result<usize> {
         #[cfg(any(test, feature = "test-support"))]
         if let FileBacking::Native(file) = &self.backing
+            && file.probed
+        {
+            return write_probe::write(buffer.len(), || self.write_sequential_unprobed(buffer));
+        }
+        self.write_sequential_unprobed(buffer)
+    }
+
+    fn write_sequential_unprobed(&self, buffer: &[u8]) -> io::Result<usize> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let FileBacking::Native(file) = &self.backing
             && let Some(trace) = &file.trace
         {
             return trace.write(&file.inner, buffer);
@@ -436,6 +460,19 @@ impl File {
     }
 
     fn write_sequential_vectored(&self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let FileBacking::Native(file) = &self.backing
+            && file.probed
+        {
+            let requested = buffers.iter().map(|buffer| buffer.len()).sum();
+            return write_probe::write(requested, || {
+                self.write_sequential_vectored_unprobed(buffers)
+            });
+        }
+        self.write_sequential_vectored_unprobed(buffers)
+    }
+
+    fn write_sequential_vectored_unprobed(&self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
         #[cfg(any(test, feature = "test-support"))]
         if let FileBacking::Native(file) = &self.backing
             && let Some(trace) = &file.trace
@@ -568,6 +605,7 @@ impl OpenOptions {
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let path = path.as_ref();
         self.open_with_context(path, &context_for_path(path)?)
+            .map_err(|error| hawdb_core::error::with_permission_denied_path(error, path))
     }
 
     pub(crate) fn open_with_context(
@@ -654,6 +692,8 @@ impl OpenOptions {
                 permit,
                 #[cfg(any(test, feature = "test-support"))]
                 trace,
+                #[cfg(any(test, feature = "test-support"))]
+                probed: write_probe::selects(path),
             }),
         })
     }
@@ -786,7 +826,25 @@ fn two_paths<T>(
 }
 
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-    temporary(path.as_ref(), || std::fs::metadata(path.as_ref()))
+    let path = path.as_ref();
+    match temporary(path, || std::fs::metadata(path)) {
+        // A read-only admission binds checkpoint artifacts in memory without
+        // installing aliases; such a path describes its immutable object (#2029).
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match bound_immutable_object_path(path)? {
+                Some(object) => std::fs::metadata(object),
+                None => Err(error),
+            }
+        }
+        result => result,
+    }
+}
+
+fn bound_immutable_object_path(path: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(handles) = context_for_path(path)?.state.existing_immutable_handles() else {
+        return Ok(None);
+    };
+    Ok(handles.binding(path)?.map(|binding| binding.object_path))
 }
 pub fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {
     match metadata(path) {
@@ -814,6 +872,19 @@ enum NamespaceOperation {
 /// Dispatch native namespace mutation and its fault-model observation together.
 /// Descriptor admission remains with the caller and precedes both paths.
 fn namespace_io<T>(
+    operation: NamespaceOperation,
+    path: &Path,
+    destination: Option<&Path>,
+    native: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    // A refused namespace change names the entry it addressed: the
+    // destination of a two-path operation, else the path (#2054).
+    namespace_io_unlabelled(operation, path, destination, native).map_err(|error| {
+        hawdb_core::error::with_permission_denied_path(error, destination.unwrap_or(path))
+    })
+}
+
+fn namespace_io_unlabelled<T>(
     operation: NamespaceOperation,
     path: &Path,
     destination: Option<&Path>,
@@ -1115,5 +1186,57 @@ pub fn remove_dir_all_with_batch_size(
             }
         }
     }
+    Ok(())
+}
+
+/// Refuse up front when the process may not create, rename or remove entries
+/// in `directory`: the directory, or its nearest existing ancestor when it is
+/// absent and would be created. Checks permission only (`faccessat` with the
+/// effective IDs); creates nothing. A refusal is `PermissionDenied` carrying
+/// the checked path (#2054). Other platforms report success and leave the
+/// refusal to the first write.
+pub fn ensure_directory_writable(directory: &Path) -> io::Result<()> {
+    let mut probe = directory;
+    loop {
+        match std::fs::metadata(probe) {
+            // A path that is not a directory is left to the open itself.
+            Ok(metadata) if !metadata.is_dir() => return Ok(()),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => return Ok(()),
+            },
+            Err(error) => {
+                return Err(hawdb_core::error::with_permission_denied_path(error, probe));
+            }
+        }
+    }
+    directory_access(probe)
+        .map_err(|error| hawdb_core::error::with_permission_denied_path(error, probe))
+}
+
+#[cfg(unix)]
+fn directory_access(directory: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let status = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn directory_access(_directory: &Path) -> io::Result<()> {
     Ok(())
 }

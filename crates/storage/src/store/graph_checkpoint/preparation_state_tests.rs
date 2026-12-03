@@ -264,7 +264,7 @@ fn cancelled_bootstrap_keeps_completed_base_and_recovers_with_a_fresh_context() 
         .catch_up_with_work_context(&store, &fresh)
         .unwrap();
     catalog = store
-        .publish_checkpoint_candidate(&mut candidate, None, &BTreeSet::new())
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
         .unwrap();
     resumed.assert_released(&local);
     assert!(
@@ -555,7 +555,7 @@ fn append_bootstrap_resumes_the_same_base_and_keeps_leases_through_the_last_snap
     );
     assert!(admission.memory_report().live_accounted_bytes >= 512 * 1024);
     let mut catalog = store
-        .publish_checkpoint_candidate(&mut candidate, None, &BTreeSet::new())
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
         .unwrap();
     let bytes = admission.memory_report().live_accounted_bytes;
     let observer = crate::test_allocator::AllocationObservation::start();
@@ -784,4 +784,214 @@ fn safe_io_denial_keeps_staging_identity_until_preparation_finishes() {
 #[test]
 fn abandoning_denied_preparation_cleans_its_owned_staging_and_preserves_source() {
     retained_stage_survives_denial_then_finishes_or_is_abandoned(false);
+}
+
+#[test]
+fn private_bootstrap_integrity_failure_preserves_verified_source_readers() {
+    let fixture = crate::store::immutable_root::tests::BranchFixture::new();
+    let (mut store, mut catalog) = fixture
+        .admit(fixture.main, DurabilityPolicy::default())
+        .into_parts();
+    store.checkpoint(&catalog).unwrap();
+    let reader = store.snapshot_for_read();
+    store
+        .create_node(&mut catalog, "Later", BTreeMap::new())
+        .unwrap();
+    let mut frame = store
+        .begin_checkpoint_preparation(&catalog)
+        .unwrap()
+        .unwrap();
+    let work = crate::background::CheckpointWorkContext::default();
+    let prepared = frame.prepare_with_work_context(&work).unwrap().unwrap();
+    let artifact = store
+        .durable_root_path()
+        .unwrap()
+        .join(canonical_manifest_generation_file(prepared.generation));
+    let mut bytes = fs::read(&artifact).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&artifact, bytes).unwrap();
+    frame.bootstrap = Some(frame.source.checkpoint_candidate_from_prepared(
+        &frame.catalog,
+        prepared,
+        &work,
+    ));
+    let error = frame
+        .prepare_candidate_with_work_context(&work)
+        .unwrap_err();
+    assert!(matches!(error, HawDBError::StorageIntegrity(_)), "{error}");
+    assert!(!store.storage_handle_poisoned());
+    assert!(!reader.storage_handle_poisoned());
+    assert_eq!(reader.scan_nodes(None).count(), 2);
+
+    // The same known candidate failure with an interrupted source diagnostic
+    // cannot certify the selected source healthy. This must fail closed.
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let stopped = probe.context(scheduler());
+    probe.cancellation.cancel();
+    frame.check_source_after_bootstrap_failure(&error, &stopped);
+    assert!(store.storage_handle_poisoned());
+    assert!(reader.storage_handle_poisoned());
+}
+
+#[test]
+fn candidate_block_metadata_verification_resumes_before_root_pin_and_reopens() {
+    for durability in [
+        DurabilityPolicy::SyncOnEveryWrite,
+        DurabilityPolicy::SyncOnCheckpoint,
+    ] {
+        let fixture = crate::store::immutable_root::tests::BranchFixture::new();
+        let (mut store, mut catalog) = fixture.admit(fixture.main, durability).into_parts();
+        store.checkpoint_block_mode = crate::config::CheckpointBlockMode::Block;
+        store
+            .create_node(
+                &mut catalog,
+                "Seed",
+                BTreeMap::from([(
+                    "body".into(),
+                    Value::String("owned metadata verification".repeat(4096)),
+                )]),
+            )
+            .unwrap();
+        let expected: BTreeMap<_, _> = store
+            .node_records_owned()
+            .map(|node| {
+                let node = node.unwrap();
+                (node.id, node)
+            })
+            .collect();
+        let old_head = *store.admitted_branch_head().unwrap();
+        let head_path = store
+            .durable
+            .as_ref()
+            .unwrap()
+            .branch_runtime
+            .as_ref()
+            .unwrap()
+            .head_path()
+            .to_path_buf();
+        let source_epoch = store.commit_epoch();
+        let mut frame = store
+            .begin_checkpoint_preparation(&catalog)
+            .unwrap()
+            .unwrap();
+        let unrestricted = crate::background::CheckpointWorkContext::default();
+        let prepared = frame
+            .prepare_with_work_context(&unrestricted)
+            .unwrap()
+            .unwrap();
+        frame.bootstrap = Some(frame.source.checkpoint_candidate_from_prepared(
+            &frame.catalog,
+            prepared,
+            &unrestricted,
+        ));
+        let mut verification_started = false;
+        let mut stopped_inside_table = false;
+        for attempt in 1..128 {
+            let probe = Arc::new(CheckpointWorkProbe::default());
+            // Reach the existing mount boundary, then admit exactly one I/O
+            // wave per fresh attempt through the new retained verifier.
+            probe.cancel_on_io_wave.store(
+                if verification_started { 2 } else { attempt },
+                Ordering::SeqCst,
+            );
+            let scheduler = scheduler();
+            let work = probe.context(scheduler.clone());
+            let result = work.classify(|work| frame.prepare_candidate_with_work_context(work));
+            probe.assert_released(&scheduler);
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::background::CheckpointOperationError::Work(_))
+                ),
+                "must stop before completing the candidate: {result:?}"
+            );
+            if let Some(entries) = frame
+                .bootstrap
+                .as_ref()
+                .and_then(CheckpointCandidate::block_verification_state_for_test)
+            {
+                verification_started = true;
+                if entries > 0 {
+                    stopped_inside_table = true;
+                    assert!(frame
+                        .bootstrap
+                        .as_ref()
+                        .unwrap()
+                        .prepared_branch_root_for_test()
+                        .is_none());
+                    break;
+                }
+            }
+        }
+        assert!(
+            stopped_inside_table,
+            "did not observe a retained decoded table before root pin"
+        );
+        assert_eq!(
+            crate::branch_head::read_branch_head(&head_path).unwrap(),
+            old_head
+        );
+        let metadata = crate::branch_catalog::CatalogMetadataLease::acquire(
+            head_path.parent().unwrap().parent().unwrap(),
+        )
+        .unwrap();
+        let refused = unrestricted.classify(|work| frame.prepare_candidate_with_work_context(work));
+        assert!(matches!(
+            refused,
+            Err(crate::background::CheckpointOperationError::Work(
+                crate::background::CheckpointWorkError::Contended("candidate root publication")
+            ))
+        ));
+        assert!(frame
+            .bootstrap
+            .as_ref()
+            .unwrap()
+            .block_generation_verified_for_test());
+        assert!(frame
+            .bootstrap
+            .as_ref()
+            .unwrap()
+            .prepared_branch_root_for_test()
+            .is_none());
+        assert_eq!(
+            crate::branch_head::read_branch_head(&head_path).unwrap(),
+            old_head
+        );
+        drop(metadata);
+        let mut candidate = frame
+            .prepare_candidate_with_work_context(&unrestricted)
+            .unwrap()
+            .unwrap();
+        drop(frame);
+        let pins =
+            crate::read_view::PhysicalGenerationPins::from_views([store.published_read_view()]);
+        catalog = store
+            .publish_checkpoint_candidate(&mut candidate, Some(source_epoch), &pins)
+            .unwrap();
+        assert!(store
+            .durable
+            .as_ref()
+            .unwrap()
+            .checkpoint_block_manifest
+            .is_some());
+        assert_ne!(
+            crate::branch_head::read_branch_head(&head_path)
+                .unwrap()
+                .sealed_root,
+            old_head.sealed_root
+        );
+        drop(candidate);
+        drop(store);
+        drop(catalog);
+        let reopened = fixture.admit(fixture.main, durability);
+        let actual: BTreeMap<_, _> = reopened
+            .store()
+            .node_records_owned()
+            .map(|node| {
+                let node = node.unwrap();
+                (node.id, node)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }

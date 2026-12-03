@@ -76,6 +76,69 @@ fn suffix_byte_bound_tracks_replay_and_rejects_other_or_regressed_sources() {
     fixture.publish_and_reopen();
 }
 
+/// Selecting a candidate whose replayed WAL suffix covers the source's
+/// commits keeps those commits known-durable: the suffix is synced into the
+/// candidate's own active WAL, the file its manifest names and recovery
+/// replays (#2066).
+#[test]
+fn selected_candidate_keeps_the_synced_suffix_known_durable() {
+    let mut fixture = Fixture::new();
+    let commit_epoch = fixture.store.commit_epoch();
+    // Make every source commit, including the two after the candidate's
+    // checkpoint, known-durable in the source's WAL.
+    assert_eq!(
+        fixture.store.synchronize_source_prefix().unwrap(),
+        commit_epoch
+    );
+    assert_eq!(
+        fixture.store.known_source_durable_epoch(),
+        Some(commit_epoch)
+    );
+    let checkpoint_epoch = fixture.pinned.commit_epoch();
+    assert!(checkpoint_epoch < commit_epoch);
+    fixture.candidate.catch_up(&fixture.store).unwrap();
+    fixture.candidate.finish_catch_up().unwrap();
+    let synced_wal = fixture.private_wal_path();
+    assert_eq!(
+        fixture
+            .candidate
+            .store
+            .as_ref()
+            .unwrap()
+            .known_source_durable_epoch(),
+        Some(commit_epoch)
+    );
+    let regressions = GraphStore::known_durable_epoch_regressions();
+    fixture
+        .store
+        .publish_checkpoint_candidate(&mut fixture.candidate, None, &Default::default())
+        .unwrap();
+    assert_eq!(GraphStore::known_durable_epoch_regressions(), regressions);
+    assert_eq!(
+        fixture.store.known_source_durable_epoch(),
+        Some(commit_epoch)
+    );
+    assert_eq!(fixture.store.durable.as_ref().unwrap().wal_path, synced_wal);
+    let Fixture {
+        root,
+        mut catalog,
+        store,
+        pinned,
+        candidate,
+        ..
+    } = fixture;
+    drop(candidate);
+    drop(pinned);
+    drop(store);
+    // Recovery replays exactly that synced WAL, and every commit is back.
+    let reopened = GraphStore::open(&root, &mut catalog).unwrap();
+    assert_eq!(reopened.durable.as_ref().unwrap().wal_path, synced_wal);
+    assert_eq!(reopened.commit_epoch(), commit_epoch);
+    assert_eq!(reopened.scan_nodes(None).count(), 3);
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
@@ -202,7 +265,7 @@ impl Fixture {
             expected
         );
         self.store
-            .publish_checkpoint_candidate(&mut self.candidate, None, &BTreeSet::new())
+            .publish_checkpoint_candidate(&mut self.candidate, None, &Default::default())
             .unwrap();
         drop(self.candidate);
         drop(self.pinned);

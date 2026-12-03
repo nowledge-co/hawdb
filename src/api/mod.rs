@@ -22,7 +22,7 @@ use crate::optimizer::{
 };
 use crate::qos::{
     BackgroundWorkHint, BackgroundWorkPlan, LocalQosPolicy, LocalQosScheduler, LocalQosState,
-    QosAdmission, WorkClass, WorkRequest,
+    WorkClass, WorkRequest,
 };
 #[cfg(test)]
 use crate::schema::GraphStatistics;
@@ -104,12 +104,24 @@ pub(crate) use transactions::{
     execute_recorded_database_transaction_sql_request,
 };
 mod graph_adapter;
+mod graph_fold;
 mod logical_dump_access;
 mod read;
+pub use graph_fold::{
+    GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
 
 mod artifact_jobs;
 mod automatic_checkpoint;
-pub use automatic_checkpoint::AutomaticCheckpointReport;
+pub use automatic_checkpoint::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
+    AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+};
+pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
+pub(crate) use database_maintenance::{
+    admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, CheckpointAdmission,
+};
+pub use hawdb_storage::background::CheckpointOversizedRecord;
 mod branch_lifecycle;
 mod canonical_snapshot;
 mod concurrent;
@@ -184,7 +196,9 @@ pub use query_preparation_metrics::{query_preparation_metrics, QueryPreparationM
 mod sql_runtime;
 #[cfg(feature = "tokio-runtime")]
 pub(crate) use sql_runtime::PreparedRuntimeSql;
+pub(crate) use sql_runtime::RuntimeSqlPlanningSnapshot;
 mod retained_query;
+pub(crate) use retained_query::EmbeddedRuntimeBinding;
 pub use retained_query::{
     ArrowArray, ArrowArrayStream, ArrowSchema, RetainedArrowCodeOwner, RetainedArrowExport,
     RetainedArrowSchema, RetainedArrowStream, RetainedColumnRole, RetainedColumnSchema,
@@ -230,8 +244,6 @@ pub use query_request::{
     OwnedSqlQueryRequest, QueryRequest, ReadSnapshotBudget, ReadSnapshotUsage, ScoringRequest,
     SqlQueryRequest,
 };
-#[cfg(feature = "tokio-runtime")]
-pub(crate) use query_runtime::RuntimePlanningSnapshot;
 pub(crate) use query_runtime::{runtime_result_memory_budget, PreparedRuntimeQuery};
 pub use types::*;
 
@@ -320,7 +332,15 @@ pub use source_candidates::{
     KnowledgeSourceCandidateRow, KnowledgeSourceCandidateScanOrigin,
     KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
 };
-pub use system_schema::{SystemSchemaMigration, SystemSchemaRegistry, SystemSchemaUpgradeReport};
+#[cfg(any(test, feature = "test-support", debug_assertions))]
+#[doc(hidden)]
+pub use system_schema::FailSystemSchemaCheckpoint;
+pub use system_schema::{
+    engine_system_schema_expected_version, SchemaMigration, SchemaMigrationApplyReport,
+    SchemaMigrationRegistry, SchemaMigrationReport, SchemaMigrationStatus, SystemSchemaMigration,
+    SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport,
+};
+pub(crate) use system_schema::{validate_system_schema_registries, PostSchemaCheckpoint};
 pub use system_variables::QuerySystemVariables;
 
 fn hawdb_lightning_initial_import_source_fingerprint_key(
@@ -384,12 +404,15 @@ pub struct Database {
     telemetry: Option<Arc<dyn TelemetrySink>>,
     runtime_governor: Option<hawdb_qos::RuntimeGovernor>,
     retained_runtime: Arc<retained_query::RetainedRuntime>,
+    synchronous_schema_checkpoint_memory:
+        database_maintenance::SynchronousSchemaCheckpointMemoryLedger,
 }
 
 pub(crate) struct DatabaseCheckpointSource {
     catalog: Catalog,
     store: GraphStore,
     suspension: Option<automatic_checkpoint::Suspension>,
+    discard_cached_source: bool,
 }
 
 pub(crate) struct PreparedDatabaseCheckpoint {
@@ -398,14 +421,48 @@ pub(crate) struct PreparedDatabaseCheckpoint {
 }
 
 impl DatabaseCheckpointSource {
-    pub(crate) fn prepare(self) -> Result<Option<PreparedDatabaseCheckpoint>> {
-        Ok(self
-            .store
-            .prepare_checkpoint(&self.catalog)?
-            .map(|checkpoint| PreparedDatabaseCheckpoint {
-                checkpoint,
-                _suspension: self.suspension,
-            }))
+    /// Prepares this captured source under `explicit`. An admitted call
+    /// first re-estimates the working ceiling on this source and raises the
+    /// admitted owner's ceiling if the source grew during the admission wait
+    /// (#2070); no second admission is made.
+    pub(crate) fn prepare_with(
+        self,
+        explicit: &mut database_maintenance::ExplicitCheckpointWork<'_>,
+    ) -> Result<Option<PreparedDatabaseCheckpoint>> {
+        let prepared = match explicit {
+            database_maintenance::ExplicitCheckpointWork::Unadmitted => {
+                self.store.prepare_checkpoint(&self.catalog)?
+            }
+            database_maintenance::ExplicitCheckpointWork::Measured(memory) => self
+                .store
+                .prepare_checkpoint_with_work_context(&self.catalog, &memory.work_context())?,
+            database_maintenance::ExplicitCheckpointWork::CallerPermit(work) => self
+                .store
+                .prepare_explicit_checkpoint(&self.catalog, work, "explicit checkpoint")?,
+            database_maintenance::ExplicitCheckpointWork::Admitted(admission) => {
+                let admission = admission.get_mut();
+                self.store.refresh_explicit_checkpoint_ceiling(admission)?;
+                self.store.prepare_explicit_checkpoint(
+                    &self.catalog,
+                    &admission.work(),
+                    "explicit checkpoint",
+                )?
+            }
+        };
+        if prepared.is_some()
+            && self.discard_cached_source
+            && let Some(suspension) = &self.suspension
+        {
+            // Current-only retention has no rollback use for the superseded
+            // immutable root. Drop the automatic owner's parked source clone
+            // before publishing so its root pin cannot keep that closure
+            // reachable through the post-publication sweep.
+            suspension.discard_cached_source()?;
+        }
+        Ok(prepared.map(|checkpoint| PreparedDatabaseCheckpoint {
+            checkpoint,
+            _suspension: self.suspension,
+        }))
     }
 }
 
@@ -441,7 +498,7 @@ pub(crate) fn system_runtime_snapshot(
     )
 }
 
-pub use hawdb_executor::QueryOutput;
+pub use hawdb_executor::{QueryCounters, QueryOutput};
 
 /// Deterministic outcome for one relational INSERT, UPDATE, or DELETE statement.
 ///
@@ -709,7 +766,11 @@ impl DatabaseReadSnapshot {
         &self,
         task_context: Option<hawdb_core::RuntimeTaskContext>,
     ) -> Result<DatabaseReadTransaction> {
-        self.0.fork_at_same_snapshot(task_context)
+        let mut transaction = self.0.fork_at_same_snapshot(task_context)?;
+        // A publication pins data, not the start time of future transactions.
+        // Forks within an existing transaction still inherit its clock.
+        transaction.sql_clock = hawdb_core::temporal::statement_now();
+        Ok(transaction)
     }
 }
 
@@ -795,6 +856,7 @@ fn configure_relational_fast_paths(store: &mut GraphStore, config: &DatabaseConf
     store.set_relational_monotonic_append_fast_path_enabled(
         config.relational_monotonic_append_fast_path,
     );
+    store.set_legacy_relational_checkpoint_file_enabled(config.legacy_relational_checkpoint_file);
 }
 
 impl Default for Database {
@@ -846,6 +908,7 @@ impl Default for Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         }
@@ -895,9 +958,12 @@ fn require_search_projection_source_epoch(expected: Option<u64>, actual: u64) ->
                 "search projection graph delta complete-through epoch {expected} is ahead of graph commit epoch {actual}"
             )));
         }
-        return Err(HawDBError::Execution(format!(
-            "search projection complete-through epoch {expected} differs from source snapshot epoch {actual}; prepare the complete source interval before publishing its watermark"
-        )));
+        // A prefix behind the pinned source is a typed, non-poisoning refusal
+        // (#1924): hosts must cover the whole interval or re-prepare.
+        return Err(HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch: expected,
+            source_commit_epoch: actual,
+        });
     }
     Ok(())
 }
@@ -914,9 +980,12 @@ fn search_projection_graph_delta_for(
     if let Some(limit) = request.max_operations
         && operation_count > limit
     {
-        return Err(HawDBError::Storage(format!(
-                "search projection graph delta operation count {operation_count} exceeded configured limit {limit}"
-            )));
+        return Err(HawDBError::SearchProjectionBatchBudgetExceeded {
+            budget: hawdb_core::SearchProjectionBatchBudget::GraphDelta,
+            commit_epoch: None,
+            required_operations: operation_count,
+            limit,
+        });
     }
     // A changefeed prefix describes IDs, not a historical read view.
     // Hydrating it from a newer head would publish future data under an old watermark.
@@ -976,12 +1045,10 @@ impl ReaderPins {
             .min()
     }
 
-    fn pinned_physical_generations(&self) -> BTreeSet<u64> {
-        self.active_views
-            .values()
-            .filter_map(|view| view.physical_generation())
-            .map(|generation| generation.0)
-            .collect()
+    fn pinned_physical_generations(&self) -> hawdb_storage::read_view::PhysicalGenerationPins {
+        hawdb_storage::read_view::PhysicalGenerationPins::from_views(
+            self.active_views.values().copied(),
+        )
     }
 }
 
@@ -1117,7 +1184,7 @@ fn schema_maintenance_actions_output(actions: Vec<SchemaMaintenanceAction>) -> Q
             ])
         })
         .collect();
-    QueryOutput { rows }
+    QueryOutput::from_query_rows(rows)
 }
 
 fn property_index_projection_rebuild_output(
@@ -1144,7 +1211,7 @@ fn property_index_projection_rebuild_output(
             ])
         })
         .collect();
-    QueryOutput { rows }
+    QueryOutput::from_query_rows(rows)
 }
 
 fn optional_u64_value(value: Option<u64>) -> Value {

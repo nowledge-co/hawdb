@@ -411,6 +411,8 @@ mod tests {
             database
                 .query_sql("CREATE TABLE documents (id BIGINT PRIMARY KEY, content TEXT)")
                 .unwrap();
+            // DDL on an empty table no longer checkpoints in its commit (#1942).
+            database.checkpoint().unwrap();
             let child_head = database.branch_head_path(child).unwrap();
             let before_write = std::fs::read(&child_head).unwrap();
             database
@@ -1119,6 +1121,8 @@ mod tests {
         writer
             .query_sql("CREATE TABLE readonly_probe (id BIGINT PRIMARY KEY)")
             .unwrap();
+        // DDL on an empty table no longer checkpoints in its commit (#1942).
+        writer.checkpoint().unwrap();
         writer
             .query_sql("INSERT INTO readonly_probe (id) VALUES (1)")
             .unwrap();
@@ -1234,7 +1238,8 @@ mod tests {
         assert!(matches!(
             child_context.query_sql("USE BRANCH main"),
             Err(HawDBError::BranchBusy {
-                resource: "unfinished background work"
+                resource: "unfinished background work",
+                ..
             })
         ));
         assert_eq!(child_context.derived_artifact_jobs(), vec![job]);
@@ -2684,7 +2689,7 @@ impl From<BranchLifecycleError> for HawDBError {
             return error;
         }
         if let BranchLifecycleError::SourceBusy(resource) = error {
-            return HawDBError::BranchBusy { resource };
+            return HawDBError::branch_busy(resource);
         }
         if matches!(
             error,
@@ -2695,9 +2700,7 @@ impl From<BranchLifecycleError> for HawDBError {
                     )
                 )
         ) {
-            return HawDBError::BranchBusy {
-                resource: "target runtime or project metadata",
-            };
+            return HawDBError::branch_busy("target runtime or project metadata");
         }
         if let BranchLifecycleError::Admission(
             hawdb_storage::store::BranchAdmissionError::Recovery(error),

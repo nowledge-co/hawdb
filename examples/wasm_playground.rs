@@ -83,6 +83,12 @@ impl QueryBridge {
                     HawDBError::Parse(_) => "parse",
                     HawDBError::Semantic(_) => "semantic",
                     HawDBError::Storage(_) => "storage",
+                    HawDBError::StoragePermissionDenied { .. } => "storage_permission_denied",
+                    HawDBError::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
+                    HawDBError::OutOfCoreDeltaLimitExceeded { .. } => {
+                        "out_of_core_delta_limit_exceeded"
+                    }
+                    HawDBError::WalLimitExceeded { .. } => "wal_limit_exceeded",
                     HawDBError::Constraint { .. } => "constraint",
                     HawDBError::Schema { .. } => "schema",
                     HawDBError::ProjectionBusy => "projection_busy",
@@ -106,6 +112,9 @@ impl QueryBridge {
                     HawDBError::SearchProjectionRebuildRefused { .. } => {
                         "search_projection_rebuild_refused"
                     }
+                    HawDBError::SearchProjectionRebuildRequired { .. } => {
+                        "search_projection_rebuild_required"
+                    }
                     HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. } => {
                         "search_projection_ownership_marker_corrupt"
                     }
@@ -115,6 +124,19 @@ impl QueryBridge {
                     HawDBError::SearchProjectionEpochAdvanceRefused { .. } => {
                         "search_projection_epoch_advance_refused"
                     }
+                    HawDBError::SearchProjectionPrefixBehindSource { .. } => {
+                        "search_projection_prefix_behind_source"
+                    }
+                    HawDBError::SearchProjectionBatchBudgetExceeded { .. } => {
+                        "search_projection_batch_budget_exceeded"
+                    }
+                    HawDBError::SearchProductionQualificationGraphEpochMismatch { .. } => {
+                        "search_production_qualification_graph_epoch_mismatch"
+                    }
+                    HawDBError::SearchProductionQualificationRefused { .. } => {
+                        "search_production_qualification_refused"
+                    }
+                    HawDBError::SchemaMigrationRequired { .. } => "system_schema_upgrade_required",
                     HawDBError::BranchBusy { .. } => "branch_busy",
                     HawDBError::BranchReclamationBlocked { .. } => "branch_reclamation_blocked",
                     HawDBError::BranchEvidenceBudgetExceeded { .. } => {
@@ -124,6 +146,8 @@ impl QueryBridge {
                     | HawDBError::TransactionRetryRequired(_) => "transaction_conflict",
                     HawDBError::AppendSequenceExhausted { .. } => "append_sequence_exhausted",
                     HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+                    // A variant added later reports its stable code.
+                    other => other.code(),
                 };
                 error_response(kind, &error.to_string())
             }

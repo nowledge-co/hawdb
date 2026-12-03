@@ -280,6 +280,7 @@ impl SearchOutOfCoreReader {
                             encoded.len(),
                             self.config.max_candidate_block_bytes
                         ),
+                        retryable: false,
                     }
                     .into());
                 }
@@ -300,6 +301,7 @@ impl SearchOutOfCoreReader {
                             "search candidate spill requires {next_spill_bytes} bytes, exceeding {}",
                             self.config.max_candidate_spill_bytes
                         ),
+                        retryable: false,
                     }
                     .into());
                 }

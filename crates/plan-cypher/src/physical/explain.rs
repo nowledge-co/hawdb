@@ -179,6 +179,7 @@ impl PhysicalPlan {
                 resource_profile.max_working_memory_bytes,
                 vector_plan.explain_summary()
             ),
+            PhysicalPlan::CreateNodes { nodes } => format!("{pad}CreateNodes nodes={}", nodes.len()),
             PhysicalPlan::CreateNode { label, .. } => {
                 format!("{pad}CreateNode label={label}")
             }

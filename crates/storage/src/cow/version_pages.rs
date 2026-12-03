@@ -88,7 +88,7 @@ impl CowSegmentedMap<VersionKey, VersionStamp> {
         plan: &[VersionPageRetention],
         keep: &impl Fn(&VersionStamp) -> bool,
     ) {
-        debug_assert_eq!(self.delta_pressure_bytes, 0);
+        debug_assert_eq!(self.weights, MaintainedWeights::default());
         let pages = &mut *self.segments;
         let mut index = 0;
         pages.retain_mut(|page| {

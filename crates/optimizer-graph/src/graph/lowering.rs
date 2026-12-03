@@ -408,12 +408,27 @@ fn ordered_alternative(
             unordered_cost = top_n_cost;
         }
     }
+    decisions.push(format!(
+        "ordered access alternative: satisfies_ordering={} ordered_cost={} unordered_cost={} row_goal={ordered_goal:?}",
+        satisfies_ordering(&candidate, items, catalog), ordered_cost.cost, unordered_cost.cost
+    ));
     if satisfies_ordering(&candidate, items, catalog)
         && ranking_cost(&candidate, ordered_cost.cost, context)
             <= ranking_cost(&unordered, unordered_cost.cost, context)
     {
+        let kind = if matches!(
+            &candidate,
+            PhysicalPlan::NodeProjectionScanExec {
+                access: NodeProjectionAccess::CompositeOrdered { .. },
+                ..
+            }
+        ) {
+            "composite ordered seek"
+        } else {
+            "scalar ordered range"
+        };
         decisions.push(format!(
-            "choose composite ordered seek: ordered_cost={} unordered_cost={} row_goal={ordered_goal:?}",
+            "choose {kind}: ordered_cost={} unordered_cost={} row_goal={ordered_goal:?}",
             ordered_cost.cost, unordered_cost.cost
         ));
         candidate
@@ -576,6 +591,7 @@ impl GroupExpr {
             | LogicalPlan::TextSeed { .. }
             | LogicalPlan::GraphSeed { .. }
             | LogicalPlan::CreateNode { .. }
+            | LogicalPlan::CreateNodes { .. }
             | LogicalPlan::Unwind { .. }
             | LogicalPlan::UnwindMutation { .. }
             | LogicalPlan::LoadCsvMutation { .. }
@@ -900,6 +916,7 @@ fn logical_group_count(logical: &LogicalPlan) -> usize {
         | LogicalPlan::TextSeed { .. }
         | LogicalPlan::GraphSeed { .. }
         | LogicalPlan::CreateNode { .. }
+        | LogicalPlan::CreateNodes { .. }
         | LogicalPlan::Unwind { .. }
         | LogicalPlan::UnwindMutation { .. }
         | LogicalPlan::LoadCsvMutation { .. }
@@ -1695,7 +1712,7 @@ fn select_node_projection_scan(
         PhysicalPlan::FilterExec { predicate, input } => (input.as_ref(), Some(predicate)),
         source => (source, None),
     };
-    let (variable, label, access) = node_projection_access(source)?;
+    let (variable, label, access) = node_projection_access(source, predicate)?;
     let mut required_properties = BTreeSet::new();
     if !items.iter().all(|item| {
         collect_projection_properties(&item.expression, variable, &mut required_properties)
@@ -1734,7 +1751,7 @@ fn select_node_aggregate_required_scan(
         PhysicalPlan::FilterExec { predicate, input } => (input.as_ref(), Some(predicate)),
         source => (source, None),
     };
-    let (variable, label, access) = node_projection_access(source)?;
+    let (variable, label, access) = node_projection_access(source, predicate)?;
     let mut required_properties = BTreeSet::new();
     if !group_keys.iter().all(|item| {
         collect_projection_properties(&item.expression, variable, &mut required_properties)
@@ -1796,10 +1813,20 @@ fn collect_aggregate_properties(
     }
 }
 
-fn node_projection_access(plan: &PhysicalPlan) -> Option<(&String, &String, NodeProjectionAccess)> {
+fn node_projection_access<'a>(
+    plan: &'a PhysicalPlan,
+    predicate: Option<&Predicate>,
+) -> Option<(&'a String, &'a String, NodeProjectionAccess)> {
     match plan {
         PhysicalPlan::SeqNodeScan { variable, label } => {
-            Some((variable, label, NodeProjectionAccess::LabelScan))
+            let access = if predicate
+                .is_some_and(|predicate| predicate.required_identity_equality(variable).is_some())
+            {
+                NodeProjectionAccess::IdSeek
+            } else {
+                NodeProjectionAccess::LabelScan
+            };
+            Some((variable, label, access))
         }
         PhysicalPlan::IndexNodeSeek {
             variable,
@@ -1892,7 +1919,7 @@ fn node_projection_access(plan: &PhysicalPlan) -> Option<(&String, &String, Node
 
 fn collect_access_properties(access: &NodeProjectionAccess, required: &mut BTreeSet<String>) {
     match access {
-        NodeProjectionAccess::LabelScan => {}
+        NodeProjectionAccess::LabelScan | NodeProjectionAccess::IdSeek => {}
         NodeProjectionAccess::PropertyValues { property, .. }
         | NodeProjectionAccess::PropertyRange { property, .. }
         | NodeProjectionAccess::FullText { property, .. } => {

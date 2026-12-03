@@ -15,10 +15,13 @@
 use super::*;
 mod active_cleanup;
 mod admitted_transaction;
+mod begin_wait;
 mod capacity_wait;
 mod foreground;
 mod notifications;
 mod preparation_backoff;
+mod queued_callers;
+mod stalled_drain;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 fn pause() -> (Arc<OwnerPauseProbe>, Receiver<()>, Sender<()>) {
@@ -32,6 +35,36 @@ fn pause() -> (Arc<OwnerPauseProbe>, Receiver<()>, Sender<()>) {
         observation,
         resume,
     )
+}
+
+/// The newest checkpoint file of the main branch's data root, which a
+/// concurrent retirement must leave intact. The project root's legacy
+/// `checkpoint.1.hawdb` is not a runtime file; the first open retires it
+/// (#2162).
+fn selected_branch_checkpoint(project: &std::path::Path) -> std::path::PathBuf {
+    let hawdb_storage::branch_project::ProjectManifest::Branch(selector) =
+        hawdb_storage::branch_project::inspect_project_manifest(project).unwrap()
+    else {
+        panic!("expected a branch project")
+    };
+    let data = project
+        .join("branches")
+        .join(selector.main_branch_id().as_uuid().to_string())
+        .join("data");
+    std::fs::read_dir(&data)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().ok()?;
+            let generation = name
+                .strip_prefix("checkpoint.")?
+                .strip_suffix(".hawdb")?
+                .parse::<u64>()
+                .ok()?;
+            Some((generation, data.join(name)))
+        })
+        .max()
+        .expect("main has a checkpoint")
+        .1
 }
 
 fn create(db: &mut Database, id: i64) -> Result<()> {
@@ -280,8 +313,13 @@ fn pending_idle_admission_denial_releases_the_frontend_without_a_host_retry() {
     resume.send(()).unwrap();
     let mut produced = producer.join().unwrap().unwrap();
     assert_eq!(observed.unwrap(), Phase::Idle);
+    // The writer is released by either the owner's refused attempt or, when
+    // the owner's own source refresh woke it during that attempt, by the
+    // 10 ms preparation backoff (`preparation_backoff_expirations`); on a
+    // busy shared preparation pool the attempt can outlast that backoff.
+    // Either way the refused attempt is counted; wait for it, bounded.
+    wait_for(&produced, |report| report.deferred_attempts >= 1);
     let report = produced.automatic_checkpoint_report().unwrap().unwrap();
-    assert!(report.deferred_attempts >= 1, "{report:?}");
     assert_eq!(report.completed_checkpoints, 0);
     assert_eq!(
         produced

@@ -45,7 +45,29 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 pub const PRODUCTION_CONTENT_STORE_OVERFLOW_COMPACTION_QUALIFICATION_PROTOCOL: &str =
-    "hawdb-production-content-store-overflow-compaction-qualification-v1";
+    "hawdb-production-content-store-overflow-compaction-qualification-v2";
+
+/// Runtime governor admissions of one qualification run, by source. v2
+/// (#2070) pins the explicit maintenance admissions; anyone adding an
+/// admission to the run must add its term here.
+/// The cold, compacted (warm) and WAL-recovery verification passes each admit
+/// every read contract once.
+pub const OVERFLOW_COMPACTION_READ_PASSES_PER_CONTRACT: u64 = 3;
+/// `compact_relational_overflow`: its planning scan, then its explicit
+/// Foreground maintenance owner (#2070; v1 had one Background permit).
+pub const OVERFLOW_COMPACTION_ADMISSIONS: u64 = 2;
+/// The cleanup `Database::checkpoint`: planning, then the explicit
+/// maintenance owner (#2070; unadmitted in v1).
+pub const OVERFLOW_COMPACTION_CLEANUP_CHECKPOINT_ADMISSIONS: u64 = 2;
+
+/// The exact admission (and completion) count of a run with `contracts`
+/// read contracts.
+pub fn overflow_compaction_expected_admissions(contracts: u64) -> u64 {
+    contracts
+        .saturating_mul(OVERFLOW_COMPACTION_READ_PASSES_PER_CONTRACT)
+        .saturating_add(OVERFLOW_COMPACTION_ADMISSIONS)
+        .saturating_add(OVERFLOW_COMPACTION_CLEANUP_CHECKPOINT_ADMISSIONS)
+}
 
 const CLEANUP_MARKER_QUERY: &str =
     "CREATE (:HawDBQualificationMarker {id: $id, purpose: $purpose})";
@@ -279,6 +301,17 @@ impl ProductionContentStoreOverflowCompactionQualificationReport {
             "read_contracts": self.read_contracts,
             "runtime_memory": self.runtime_memory,
             "runtime_governor": self.runtime_governor,
+            // Documents the exact admissions_delta; validators recompute it.
+            "runtime_governor_admission_sources": {
+                "read_passes_per_contract": OVERFLOW_COMPACTION_READ_PASSES_PER_CONTRACT,
+                "read_contracts": self.read_contracts.len(),
+                "overflow_compaction_planning_and_owner": OVERFLOW_COMPACTION_ADMISSIONS,
+                "cleanup_checkpoint_planning_and_owner":
+                    OVERFLOW_COMPACTION_CLEANUP_CHECKPOINT_ADMISSIONS,
+                "expected_admissions": overflow_compaction_expected_admissions(
+                    u64::try_from(self.read_contracts.len()).unwrap_or(u64::MAX)
+                ),
+            },
             "compaction_elapsed_micros": self.compaction_elapsed_micros,
             "cleanup_elapsed_micros": self.cleanup_elapsed_micros,
             "compaction_process": self.compaction_process,

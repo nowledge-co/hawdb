@@ -261,6 +261,19 @@ impl AdjacencyPostingList {
         self.mini_delta_len() >= ADJACENCY_DELTA_CONSOLIDATION_ENTRIES
     }
 
+    /// Entries a consolidation would rewrite (pivot plus mini-delta), or zero
+    /// when this posting does not need one. Constant time: a mini-delta holds
+    /// at most `ADJACENCY_DELTA_HARD_MAX_ENTRIES / ADJACENCY_MINI_DELTA_MAX_ENTRIES`
+    /// sealed blocks. Consolidation planning and the maintained storage
+    /// pressure count both use this one definition (#2112).
+    pub fn consolidation_estimated_entries(&self) -> usize {
+        if self.needs_consolidation() {
+            self.pivot_len().saturating_add(self.mini_delta_len())
+        } else {
+            0
+        }
+    }
+
     pub fn consolidate(&mut self) -> bool {
         if !matches!(self.state.as_ref(), AdjacencyPostingState::Delta { .. }) {
             return false;

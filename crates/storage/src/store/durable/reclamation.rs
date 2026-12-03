@@ -21,6 +21,10 @@
 //! one of them. Both are swept by the same post-publication pass and report
 //! failures through the same retryable debt receipt.
 
+#[path = "reclamation/cooperative.rs"]
+mod cooperative;
+pub(in crate::store) use cooperative::GenerationReclamationCursor;
+
 use super::{DurableStore, GenerationReclamationDebt, ObjectReclamationDebt};
 use crate::artifact_files::parse_generation_file;
 use crate::error::{HawDBError, Result};
@@ -80,7 +84,21 @@ impl DurableStore {
         if oldest_reader_commit_epoch.is_none() {
             return 0;
         }
-        let retain_from = self.checkpoint_epoch.saturating_sub(1);
+        let retain_from = if self.checkpoint_generation_retention.retains_previous() {
+            self.checkpoint_epoch.saturating_sub(1)
+        } else {
+            self.checkpoint_epoch
+        };
+        let previous_graph = self
+            .checkpoint_generation_retention
+            .retains_previous()
+            .then_some(self.previous_graph_generation)
+            .flatten();
+        let previous_adjacency = self
+            .checkpoint_generation_retention
+            .retains_previous()
+            .then_some(self.previous_adjacency_generation)
+            .flatten();
         fs::read_dir(&self.root_path)
             .into_iter()
             .flatten()
@@ -89,7 +107,17 @@ impl DurableStore {
                 let name = entry.file_name();
                 let name = name.to_str()?;
                 let generation = storage_generation_for_file(name)?;
-                (generation < retain_from)
+                let retained_graph = if let Some(adjacency) =
+                    crate::artifact_files::parse_adjacency_generation_file(name)
+                {
+                    adjacency == self.adjacency_generation()
+                        || Some(adjacency) == previous_adjacency
+                } else {
+                    crate::artifact_files::parse_graph_generation_file(name).is_some_and(|graph| {
+                        graph == self.graph_generation() || Some(graph) == previous_graph
+                    })
+                };
+                (generation < retain_from && !retained_graph)
                     .then(|| entry.metadata().ok().map(|metadata| metadata.len()))
                     .flatten()
             })
@@ -103,8 +131,9 @@ impl DurableStore {
         &mut self,
         current_generation: u64,
         previous_checkpoint_generation: u64,
-        pinned_reader_generations: Option<&BTreeSet<u64>>,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
         owner: Option<&DatabaseDirectoryLease>,
+        work: Option<&crate::background::CheckpointWorkContext>,
     ) {
         let mut debt = self.try_reclaim_old_generations(
             current_generation,
@@ -112,7 +141,7 @@ impl DurableStore {
             pinned_reader_generations,
         );
         debt.objects = match owner {
-            Some(owner) => self.try_reclaim_unreachable_objects(owner),
+            Some(owner) => self.try_reclaim_unreachable_objects_timed(owner, work).0,
             None => self.generation_reclamation_debt().objects,
         };
         // Filesystem work stays outside this lock. Publish the complete debt
@@ -123,13 +152,112 @@ impl DurableStore {
             .unwrap_or_else(|error| error.into_inner()) = debt;
     }
 
+    pub(in crate::store) fn finish_generation_reclamation_for_job(
+        &self,
+        mut debt: GenerationReclamationDebt,
+    ) {
+        debt.objects = self.generation_reclamation_debt().objects;
+        *self
+            .generation_reclamation_debt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = debt;
+    }
+
+    pub(in crate::store) fn claim_reclamation_job(&self, id: u64) -> Result<bool> {
+        let Some(branch) = &self.branch_runtime else {
+            return Ok(true);
+        };
+        let _operation = self
+            .file_descriptor_context()
+            .internal_operation()
+            .map_err(HawDBError::from_storage_error)?;
+        let directory = branch.catalog_path().parent().ok_or_else(|| {
+            HawDBError::StorageIntegrity("reclamation catalog has no project directory".into())
+        })?;
+        branch
+            .block_mark_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim_job(directory, id)
+            .map_err(HawDBError::from_storage_error)
+    }
+
+    pub(in crate::store) fn reclaim_object_job_step(
+        &self,
+        job_id: u64,
+        owner: &DatabaseDirectoryLease,
+        work: &crate::background::CheckpointWorkContext,
+        should_yield: &dyn Fn() -> bool,
+        yield_on_contention: bool,
+    ) -> Result<crate::branch_reclamation::ReclamationStep<()>> {
+        use crate::branch_reclamation::ReclamationStep;
+        work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        if self.read_only {
+            return Ok(ReclamationStep::Complete(()));
+        }
+        let Some(branch) = &self.branch_runtime else {
+            return Ok(ReclamationStep::Complete(()));
+        };
+        let _descriptor_operation = self
+            .file_descriptor_context()
+            .internal_operation()
+            .map_err(HawDBError::from_storage_error)?;
+        match crate::branch_reclamation::reclaim_owned_project_step(
+            branch.catalog_path(),
+            branch.immutable_store_root(),
+            owner,
+            &branch.head,
+            crate::branch_reclamation::BranchReclamationLimits::automatic(),
+            crate::branch_reclamation::BlockReclamationWork::new(
+                &branch.block_mark_progress,
+                Some(work),
+            )
+            .cooperative(job_id, should_yield, yield_on_contention),
+        ) {
+            Ok(ReclamationStep::Yield) => Ok(ReclamationStep::Yield),
+            Ok(ReclamationStep::Complete(report)) => {
+                self.record_object_reclamation(&report);
+                Ok(ReclamationStep::Complete(()))
+            }
+            Err(error) => {
+                self.generation_reclamation_debt
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .objects
+                    .retry_required = true;
+                work.checkpoint().map_err(HawDBError::from_storage_error)?;
+                let _ = error;
+                Ok(ReclamationStep::Complete(()))
+            }
+        }
+    }
+
+    /// Runs the immutable-object sweep unconditionally and records its debt,
+    /// after an unpublished candidate was discarded (#2081).
+    pub(in crate::store) fn reclaim_unreachable_objects_now(
+        &self,
+        owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> Option<u64> {
+        let (objects, lock_micros) = self.try_reclaim_unreachable_objects_timed(owner, work);
+        self.generation_reclamation_debt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .objects = objects;
+        lock_micros
+    }
+
     /// Retries only the immutable-object sweep, for a checkpoint request that
     /// found nothing new to publish while object debt remains.
-    pub(in crate::store) fn retry_object_reclamation(&self, owner: &DatabaseDirectoryLease) {
+    pub(in crate::store) fn retry_object_reclamation(
+        &self,
+        owner: &DatabaseDirectoryLease,
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) {
         if !self.generation_reclamation_debt().objects.retry_required {
             return;
         }
-        let objects = self.try_reclaim_unreachable_objects(owner);
+        let objects = self.try_reclaim_unreachable_objects_timed(owner, work).0;
         self.generation_reclamation_debt
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -163,23 +291,26 @@ impl DurableStore {
     /// head and the catalog are synchronized before the first removal. Any
     /// deferral or failure keeps all objects and is recorded as retryable
     /// debt for the next checkpoint or reclamation call.
-    fn try_reclaim_unreachable_objects(
+    /// The automatic pass, and how long it held the catalog metadata lock
+    /// (`None` if it did not run under the lock).
+    fn try_reclaim_unreachable_objects_timed(
         &self,
         owner: &DatabaseDirectoryLease,
-    ) -> ObjectReclamationDebt {
+        work: Option<&crate::background::CheckpointWorkContext>,
+    ) -> (ObjectReclamationDebt, Option<u64>) {
         let previous = self.generation_reclamation_debt().objects;
         if self.read_only {
-            return previous;
+            return (previous, None);
         }
         let Some(branch) = &self.branch_runtime else {
-            return previous;
+            return (previous, None);
         };
         let retry = ObjectReclamationDebt {
             retry_required: true,
             ..previous
         };
         let Ok(_descriptor_operation) = self.file_descriptor_context().internal_operation() else {
-            return retry;
+            return (retry, None);
         };
         match crate::branch_reclamation::reclaim_owned_project(
             branch.catalog_path(),
@@ -188,9 +319,13 @@ impl DurableStore {
             &branch.head,
             crate::branch_reclamation::BranchReclamationLimits::automatic(),
             crate::branch_reclamation::ReclamationTrigger::Automatic,
+            crate::branch_reclamation::BlockReclamationWork::new(&branch.block_mark_progress, work),
         ) {
-            Ok(report) => object_debt_from_report(&report, previous),
-            Err(_) => retry,
+            Ok(report) => (
+                object_debt_from_report(&report, previous),
+                (!report.deferred_for_active_leases).then_some(report.metadata_lock_micros),
+            ),
+            Err(_) => (retry, None),
         }
     }
 
@@ -198,7 +333,7 @@ impl DurableStore {
         &self,
         current_generation: u64,
         previous_checkpoint_generation: u64,
-        pinned_reader_generations: Option<&BTreeSet<u64>>,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
     ) -> GenerationReclamationDebt {
         let mut debt = GenerationReclamationDebt::default();
         let Ok(_descriptor_operation) = self.file_descriptor_context().internal_operation() else {
@@ -213,12 +348,26 @@ impl DurableStore {
             return debt;
         }
 
-        let mut retained_generations = pinned_reader_generations.cloned().unwrap_or_default();
+        let mut retained_generations = pinned_reader_generations
+            .map(|pins| pins.checkpoint_generations().clone())
+            .unwrap_or_default();
+        let mut retained_graph_generations = pinned_reader_generations
+            .map(|pins| pins.graph_generations().clone())
+            .unwrap_or_default();
+        retained_graph_generations.insert(self.graph_generation());
+        let mut retained_adjacencies = pinned_reader_generations
+            .map(|pins| pins.adjacency_generations().clone())
+            .unwrap_or_default();
+        retained_adjacencies.insert(self.adjacency_generation());
         retained_generations.insert(current_generation);
-        // WAL rotations share the namespace and may leave gaps between
-        // checkpoints. Preserve the actual preceding recovery generation.
-        if previous_checkpoint_generation > 0 {
-            retained_generations.insert(previous_checkpoint_generation);
+        if self.checkpoint_generation_retention.retains_previous() {
+            retained_graph_generations.extend(self.previous_graph_generation);
+            retained_adjacencies.extend(self.previous_adjacency_generation);
+            // WAL rotations share the namespace and may leave gaps between
+            // checkpoints. Preserve the actual preceding recovery generation.
+            if previous_checkpoint_generation > 0 {
+                retained_generations.insert(previous_checkpoint_generation);
+            }
         }
         let (retained_row_page_generations, retained_overflow_extent_generations) =
             match self.retained_relational_physical_generations(&retained_generations) {
@@ -256,6 +405,15 @@ impl DurableStore {
                 continue;
             };
             let generation = storage_generation_for_file(name);
+            if let Some(adjacency) = crate::artifact_files::parse_adjacency_generation_file(name) {
+                if retained_adjacencies.contains(&adjacency) {
+                    continue;
+                }
+            } else if crate::artifact_files::parse_graph_generation_file(name)
+                .is_some_and(|graph| retained_graph_generations.contains(&graph))
+            {
+                continue;
+            }
             if generation.is_some_and(|generation| {
                 generation < current_generation && !retained_generations.contains(&generation)
             }) {
@@ -302,8 +460,9 @@ impl DurableStore {
     /// after a crash may still have an unsynchronized rename; it is made
     /// durable here before anything it superseded is removed. Generations at
     /// or above the selected one (prepared successors, in-flight checkpoint
-    /// candidates, interrupted-publication evidence) and reader-pinned
-    /// generations are never removed. An interrupted-publication name below
+    /// candidates, interrupted-publication evidence), checkpoint-number pins
+    /// and explicit branch-WAL retention declarations are never removed. API
+    /// read snapshots do not open branch-private WALs. A publication name below
     /// the selected generation can no longer be selected (head generations
     /// and their WAL generations only advance), so it is reclaimed like a
     /// data-root generation below the selected checkpoint. A failure leaves
@@ -317,7 +476,7 @@ impl DurableStore {
     /// so a pin that matches a branch WAL number only delays its removal.
     fn reclaim_superseded_branch_wals(
         &self,
-        pinned_reader_generations: Option<&BTreeSet<u64>>,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
         debt: &mut GenerationReclamationDebt,
     ) {
         if self.read_only {
@@ -355,7 +514,7 @@ impl DurableStore {
                 continue;
             };
             if generation >= selected_generation
-                || pinned_reader_generations.is_some_and(|pins| pins.contains(&generation))
+                || pinned_reader_generations.is_some_and(|pins| pins.retains_branch_wal(generation))
             {
                 continue;
             }

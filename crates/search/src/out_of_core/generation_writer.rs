@@ -84,10 +84,11 @@ pub use mutations::SearchOutOfCoreMutationWriter;
 #[cfg(test)]
 mod tests;
 
+pub(super) use compaction::segment_counts;
 pub use compaction::{
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
-    SearchOutOfCoreSegmentCompactionStopReason,
+    SearchOutOfCoreSegmentCompactionStopReason, SearchProjectionSegmentCounts,
 };
 pub use delta::{SearchOutOfCoreGenerationUpdate, SearchOutOfCorePreparedUpdate};
 pub use governed::{
@@ -144,6 +145,9 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub lexical_max_document_tokens: NonZeroUsize,
     pub rabitq_segment_rows: NonZeroUsize,
     /// Shared candidate construction bound, including DiskANN graph builds.
+    /// Default 128 MiB. Charged to the build's memory ledger, which is capped
+    /// by the task's memory reservation; segment compaction selects only
+    /// merges whose DiskANN build fits this bound (#2098).
     pub rabitq_build_memory_bytes: NonZeroUsize,
     pub rabitq_transform_seed: u64,
     /// Default raw-vector graph for unbound projections. `None` explicitly
@@ -163,6 +167,16 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub cleanup_options: SearchProjectionCleanupOptions,
 }
 
+/// Default `rabitq_build_memory_bytes`: the vector index build budget. At
+/// d = 1024 a DiskANN build needs about 4.36 KB per vector, so 128 MiB fits
+/// 30,775 vectors: a merge of two full 8,192-document segments and more
+/// (#2098). It is a cap, charged only as needed, inside the build's memory
+/// reservation (`working_memory_bytes`, 256 MiB by default for incremental
+/// maintenance).
+const DEFAULT_RABITQ_BUILD_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Default `lexical_build_memory_bytes`.
+const DEFAULT_LEXICAL_BUILD_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
 impl Default for SearchOutOfCoreGenerationBuildOptions {
     fn default() -> Self {
         Self {
@@ -180,14 +194,16 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             max_descriptor_working_bytes: NonZeroU64::new(256 * 1024 * 1024).unwrap(),
             max_metadata_fields: NonZeroUsize::new(256).unwrap(),
             max_metadata_field_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
-            lexical_build_memory_bytes: NonZeroU64::new(32 * 1024 * 1024).unwrap(),
+            lexical_build_memory_bytes: NonZeroU64::new(DEFAULT_LEXICAL_BUILD_MEMORY_BYTES as u64)
+                .unwrap(),
             lexical_max_spill_bytes: NonZeroU64::new(4 * 1024 * 1024 * 1024 * 1024).unwrap(),
             lexical_max_spill_runs: NonZeroUsize::new(4_096).unwrap(),
             lexical_max_merge_fan_in: NonZeroUsize::new(32).unwrap(),
             lexical_max_document_source_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
             lexical_max_document_tokens: NonZeroUsize::new(1_000_000).unwrap(),
             rabitq_segment_rows: NonZeroUsize::new(1_024).unwrap(),
-            rabitq_build_memory_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            rabitq_build_memory_bytes: NonZeroUsize::new(DEFAULT_RABITQ_BUILD_MEMORY_BYTES)
+                .unwrap(),
             rabitq_transform_seed: 0x534b_4549_4e56_5134,
             vector_backend: Some(Default::default()),
             #[cfg(feature = "vector-search")]
@@ -677,7 +693,10 @@ impl SearchOutOfCoreGenerationWriter {
 
     /// Compacts one bounded run of adjacent immutable segments at the same level.
     ///
-    /// The policy selects at most its configured input-byte budget. The staged
+    /// The policy selects at most its configured input-byte budget, and only
+    /// a run whose vectors fit the vector index build bound of `options` (see
+    /// [`SearchOutOfCoreSegmentCompactionPolicy`]); `None` means no run is
+    /// eligible. The staged
     /// replacement is published only if the reader generation remains active;
     /// cancellation or a stale generation leaves the active manifest unchanged.
     pub fn compact_segments(
@@ -688,17 +707,50 @@ impl SearchOutOfCoreGenerationWriter {
         Self::compact_segments_with_context(reader, policy, options, RuntimeTaskContext::default())
     }
 
-    /// Returns the QoS work plan for the next bounded segment compaction.
+    /// Returns the QoS work plan for the next bounded segment compaction
+    /// under default build options.
     ///
     /// The plan performs only manifest selection; it does not read or stage
-    /// source artifacts. If the manifest has no eligible same-level run within
-    /// the policy budget, this returns `None`.
+    /// source artifacts. If the manifest has no eligible run within the policy
+    /// budget and the vector build bound (see
+    /// [`SearchOutOfCoreSegmentCompactionPolicy`]), this returns `None`. Use
+    /// [`Self::segment_compaction_work_plan_with_options`] when the
+    /// compaction will run with other build options.
+    ///
+    /// The plan estimates the whole merge: one operation per source
+    /// document. The scheduled form admits it in slices no larger than the
+    /// scheduler's per-work, class and total limits (#2155), so a host that
+    /// admits this plan itself, rather than through
+    /// [`Self::compact_scheduled_background_segments`], may see it exceed a
+    /// per-work limit that the scheduled form would satisfy.
     pub fn segment_compaction_work_plan(
         reader: &super::SearchOutOfCoreReader,
         policy: SearchOutOfCoreSegmentCompactionPolicy,
         hint: hawdb_qos::BackgroundWorkHint,
     ) -> Result<Option<hawdb_qos::BackgroundWorkPlan>> {
-        compaction::segment_background_work_plan(reader, policy, hint)
+        compaction::segment_background_work_plan(
+            reader,
+            policy,
+            compaction::VectorBuildInputs::default_options(),
+            hint,
+        )
+    }
+
+    /// Returns the QoS work plan for the compaction that `options` would run.
+    /// The vector build bound comes from `options` bound to the active
+    /// generation, exactly as the compaction itself selects.
+    pub fn segment_compaction_work_plan_with_options(
+        reader: &super::SearchOutOfCoreReader,
+        policy: SearchOutOfCoreSegmentCompactionPolicy,
+        options: &SearchOutOfCoreGenerationBuildOptions,
+        hint: hawdb_qos::BackgroundWorkHint,
+    ) -> Result<Option<hawdb_qos::BackgroundWorkPlan>> {
+        compaction::segment_background_work_plan(
+            reader,
+            policy,
+            compaction::VectorBuildInputs::of(options),
+            hint,
+        )
     }
 
     /// Compacts segments under the caller's cancellation and resource context.
@@ -708,13 +760,42 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompactionReport>> {
-        compaction::compact(reader, policy, options, task)
+        compaction::compact(reader, policy, options, task, None, None)
     }
 
     /// Schedules one bounded segment compaction through a host-owned QoS scheduler.
     ///
     /// This method does not create a task or thread. The caller owns execution and
     /// may use the context-taking form to provide cancellation and resource limits.
+    ///
+    /// The merge is admitted in slices (#2155): each permit covers at most the
+    /// smallest of the scheduler's per-work, projection class and total
+    /// background limits (the last slice only the documents that remain), and
+    /// the merge exchanges it for the next slice's permit as it copies
+    /// documents. If the next slice is deferred, the merge retries with a
+    /// short backoff (1 ms doubling to 50 ms) for at most 5 seconds per slice.
+    /// A cancellation or deadline meanwhile fails it with
+    /// `RuntimeTaskStopped`; when the 5 seconds run out it fails with the
+    /// scheduler's retryable `RuntimeAdmissionRefused` (code
+    /// `background_task_saturated`), drops its stage and releases every
+    /// permit, so contention never holds the merge's runtime admission
+    /// indefinitely. Either failure halves the input of the next round's
+    /// selection, as a deadline stop always has; the failed merge's progress
+    /// is not carried over, but each failure halves the next input, so the
+    /// redone work totals at most twice the first attempt's, down to the
+    /// smallest adjacent pair, which selection always admits.
+    ///
+    /// `BackgroundWorkHint::tenant_budget_remaining_operations` is checked
+    /// against the whole merge's estimated operations (one per source
+    /// document), not per slice: a merge larger than the tenant's remaining
+    /// budget is `Deferred(TenantBudgetExceeded)`.
+    ///
+    /// Every round that does not complete a merge (deferred, rejected,
+    /// failed, or with no eligible merge because the vector build budget
+    /// blocks one) advances
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`];
+    /// read it after a failed round with
+    /// [`Self::consecutive_unfinished_compaction_rounds`].
     pub fn compact_scheduled_background_segments(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -735,7 +816,13 @@ impl SearchOutOfCoreGenerationWriter {
     /// Schedules one bounded segment compaction with caller-owned cancellation and resources.
     ///
     /// The scheduler permit is released for every execution result. A defer or
-    /// rejection is returned as a structured stop reason without staging artifacts.
+    /// rejection of the first slice is returned as a structured stop reason
+    /// without staging artifacts. A later slice that is rejected, or deferred
+    /// for longer than the 5 second per-slice wait bound, fails the merge with
+    /// the scheduler's typed `RuntimeAdmissionRefused` (retryable for a
+    /// deferral), and a stop while waiting for one fails it with
+    /// `RuntimeTaskStopped`; either drops the stage. The tenant budget in
+    /// `hint` is checked against the whole merge.
     pub fn compact_scheduled_background_segments_with_context(
         reader: &super::SearchOutOfCoreReader,
         scheduler: &hawdb_qos::LocalQosScheduler,
@@ -744,7 +831,19 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<ScheduledSearchOutOfCoreSegmentCompactionReport> {
-        compaction::scheduled(reader, scheduler, policy, hint, options, task)
+        compaction::scheduled(reader, scheduler, policy, hint, options, task, None)
+    }
+
+    /// Consecutive scheduled compaction rounds over `root` that did not
+    /// complete a merge, as
+    /// [`ScheduledSearchOutOfCoreSegmentCompactionReport::consecutive_unfinished_rounds`]
+    /// reports it; zero if the last round completed a merge or found nothing
+    /// to merge (no eligible merge and none blocked by the vector build
+    /// budget), or none ran in this process. `root` is the path the reader
+    /// was opened with. A failed round returns no report, so a host reads the
+    /// count here.
+    pub fn consecutive_unfinished_compaction_rounds(root: &std::path::Path) -> u64 {
+        compaction::consecutive_unfinished_rounds(root)
     }
 
     /// Stages one bounded segment compaction without publishing it.
@@ -771,7 +870,7 @@ impl SearchOutOfCoreGenerationWriter {
         options: SearchOutOfCoreGenerationBuildOptions,
         task: RuntimeTaskContext,
     ) -> Result<Option<SearchOutOfCoreSegmentCompaction>> {
-        compaction::prepare(reader, policy, options, task)
+        compaction::prepare(reader, policy, options, task, None, None)
     }
 
     /// Builds and publishes one generation. For preparation outside an outer
@@ -1001,6 +1100,7 @@ impl SearchOutOfCoreGenerationWriter {
                 vector_scoring: self.options.vector_scoring,
                 embedding_dimension: self.embedding_dimension,
                 layout: &segment_output.layout,
+                descriptor_version: segment_output.descriptor_version,
                 lexical_artifact_name: &lexical_artifact_name,
                 rabitq: rabitq.as_ref(),
                 payload_bytes: segment_output.document_payload_bytes,
@@ -1072,9 +1172,11 @@ impl SearchOutOfCoreGenerationWriter {
             vector_payload_bytes: content_bytes(segment_output.vector_payload_bytes),
             lexical_artifact_bytes: content_bytes(lexical_artifact_bytes),
             lexical_manifest_bytes: content_bytes(lexical_manifest_bytes),
-            rabitq_artifact_bytes: rabitq
-                .as_ref()
-                .map_or(0, |artifact| artifact.artifact_bytes),
+            rabitq_artifact_bytes: content_bytes(
+                rabitq
+                    .as_ref()
+                    .map_or(0, |artifact| artifact.artifact_bytes),
+            ),
             rabitq_source_digest: rabitq.as_ref().map(|artifact| artifact.source_digest),
             rabitq_peak_build_working_bytes: rabitq
                 .as_ref()

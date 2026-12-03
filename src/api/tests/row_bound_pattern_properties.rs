@@ -558,7 +558,13 @@ fn unwind_read_source_enforces_payload_and_result_budgets() {
         )
         .unwrap_err();
     assert!(
-        matches!(error, HawDBError::Execution(ref message) if message.contains("batch_payload_bytes")),
+        matches!(error, HawDBError::ResourceBudgetExceeded(ref cause)
+            if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes
+                && cause.scope == hawdb_core::ResourceBudgetScope::Operator
+                && cause.memory_class == Some("pipeline_batch")
+                && cause.budget_option == "ExecutionMemoryConfig.batch_payload_bytes"
+                && cause.budget == 1024 && cause.requested > cause.budget
+                && cause.message.contains("batch_payload_bytes")),
         "{error}"
     );
     let mut snapshot = db.begin_read_transaction().unwrap();

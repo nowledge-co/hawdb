@@ -85,11 +85,9 @@ impl SearchProjectionPublishLease {
             task,
         )?;
         let _native = memory.spool.reserve(native_path::bytes(&lock_path)?)?;
-        let lease =
-            Self::acquire_captured(directory, memory, task).map_err(|error| match error {
-                HawDBError::ProjectionBusy => active_publication(),
-                error => error,
-            })?;
+        // A held lease surfaces as the typed, retryable `ProjectionBusy`;
+        // callers must never mistake a concurrent publisher for corruption.
+        let lease = Self::acquire_captured(directory, memory, task)?;
         #[cfg(test)]
         tests::after_lock(root);
         // Legacy path entry additionally checks its original label. Native
@@ -354,10 +352,6 @@ impl SearchProjectionPublishLease {
     }
 }
 
-fn active_publication() -> HawDBError {
-    HawDBError::Storage("another search projection publication is active".into())
-}
-
 impl Drop for SearchProjectionPublishLease {
     fn drop(&mut self) {
         let _ = File::unlock(&self.lock_file);
@@ -588,10 +582,16 @@ mod tests {
         let root = test_dir();
         fs::create_dir_all(&root).unwrap();
         let first = SearchProjectionPublishLease::acquire(&root).unwrap();
-        assert!(SearchProjectionPublishLease::acquire(&root)
-            .unwrap_err()
-            .to_string()
-            .contains("another search projection publication is active"));
+        let busy = SearchProjectionPublishLease::acquire(&root).unwrap_err();
+        assert!(matches!(busy, HawDBError::ProjectionBusy), "{busy:?}");
+        assert!(busy.is_retryable());
+        for busy in [
+            SearchProjectionPublishLease::acquire_for_consumer(&root).unwrap_err(),
+            SearchProjectionPublishLease::acquire_for_cleanup(&root).unwrap_err(),
+        ] {
+            assert!(matches!(busy, HawDBError::ProjectionBusy), "{busy:?}");
+            assert!(busy.is_retryable());
+        }
         drop(first);
         SearchProjectionPublishLease::acquire(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -638,12 +638,10 @@ mod tests {
             }
             assert_eq!(memory.ledger.snapshot().used_bytes, 0);
             let owner = SearchProjectionPublishLease::acquire_for_consumer(&root).unwrap();
-            assert!(
-                SearchProjectionPublishLease::acquire_with_context(&root, &memory, &task)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("another search projection publication is active")
-            );
+            let busy = SearchProjectionPublishLease::acquire_with_context(&root, &memory, &task)
+                .unwrap_err();
+            assert!(matches!(busy, HawDBError::ProjectionBusy), "{busy:?}");
+            assert!(busy.is_retryable());
             assert_eq!(memory.ledger.snapshot().used_bytes, 0);
             drop(owner);
         }

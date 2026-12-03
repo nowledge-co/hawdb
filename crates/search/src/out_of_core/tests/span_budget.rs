@@ -84,6 +84,7 @@ fn matched_span_byte_refusal_preserves_query_usage_and_cleans_spill() {
             "search matched-span hydration requires {last_bytes} bytes, exceeding {}",
             limit - first_bytes
         ),
+        retryable: false,
     });
     for _ in 0..2 {
         assert_eq!(

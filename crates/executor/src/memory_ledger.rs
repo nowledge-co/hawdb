@@ -170,6 +170,7 @@ impl QueryMemoryAccountState {
             budget: budget as u64,
             budget_option,
             message,
+            retryable: false,
         })
     }
 

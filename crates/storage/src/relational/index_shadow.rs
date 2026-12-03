@@ -742,10 +742,11 @@ impl RelationalIndexShadowState {
         Some(
             view.advance(next_epoch, capture, self.live_limits)
                 .map(std::sync::Arc::new)
-                .map_err(|reason| RelationalIndexLiveUnavailable {
+                .map_err(|refusal| RelationalIndexLiveUnavailable {
                     identity: view.identity(),
                     failed_commit_epoch: next_epoch,
-                    reason,
+                    reason: refusal.reason,
+                    limit: refusal.limit,
                     shortfall,
                 }),
         )
@@ -757,6 +758,9 @@ pub struct RelationalIndexLiveUnavailable {
     pub identity: crate::relational_index_view::RelationalIndexReadViewIdentity,
     pub failed_commit_epoch: u64,
     pub reason: String,
+    /// Set when the live overlay or capture limits refused the commit
+    /// (#2057).
+    pub limit: Option<Box<hawdb_core::error::LiveOverlayLimitError>>,
     /// Set when only the remaining headroom, not the envelope, rejected the
     /// commit: a drain can make room for it (#1479).
     pub shortfall: Option<super::RelationalLiveOverlayShortfall>,
@@ -1733,7 +1737,7 @@ impl RelationalIndexShadowReader {
                 content_digest: content_digest(&slot),
                 representation: cache_identity.representation,
             };
-            match cache.insert_page_verified(key, slot) {
+            match cache.insert_page_verified_prehashed(key, slot) {
                 Ok(_) => {}
                 Err(error)
                     if matches!(

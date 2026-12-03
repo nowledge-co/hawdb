@@ -24,6 +24,30 @@ fn checkpoint(branch: &mut AdmittedBranchStore) -> Result<()> {
     store.checkpoint(catalog)
 }
 
+#[test]
+#[cfg(unix)]
+fn checkpoint_producer_artifacts_share_immutable_object_inodes() {
+    let fixture = BranchFixture::new();
+    let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnCheckpoint);
+    write_schema_and_graph(&mut main);
+    write_row(&mut main, &"overflow-body".repeat(4096));
+    checkpoint(&mut main).unwrap();
+    let durable = main.store().durable.as_ref().unwrap();
+    let runtime = durable.branch_runtime.as_ref().unwrap();
+    let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
+    assert!(!runtime.root.checkpoint_bindings.is_empty());
+    for binding in &runtime.root.checkpoint_bindings {
+        let alias = durable.root_path.join(&binding.relative_path);
+        let object = objects.object_path(binding.reference);
+        assert_eq!(
+            crate::native_file_identity::of_metadata(&std::fs::metadata(&alias).unwrap()),
+            crate::native_file_identity::of_metadata(&std::fs::metadata(&object).unwrap()),
+            "{} must share its immutable object",
+            alias.display()
+        );
+    }
+}
+
 fn message_rows(store: &GraphStore) -> usize {
     store.relational_state().row_count("messages")
 }
@@ -59,6 +83,10 @@ fn kind_directory(kind: ObjectKind) -> &'static str {
         ObjectKind::SealedRoot => "sealed-root",
         ObjectKind::CheckpointArtifact => "checkpoint-artifact",
         ObjectKind::DurableManifest => "durable-manifest",
+        ObjectKind::CheckpointBlock => "checkpoint-block",
+        ObjectKind::CheckpointBlockTable => "checkpoint-block-table",
+        ObjectKind::CheckpointBlockManifest => "checkpoint-block-manifest",
+        ObjectKind::CheckpointBlockDescriptor => "checkpoint-block-descriptor",
     }
 }
 
@@ -109,6 +137,28 @@ fn base_root(fixture: &BranchFixture, id: branch_catalog::BranchId) -> ObjectRef
         .sealed_root_by_digest(hawdb_integrity::Sha256Digest::from_bytes(digest))
         .unwrap()
         .unwrap()
+}
+
+/// Main's bootstrap root is its own creation baseline only until its head
+/// moves on; with no legacy root files left it is then reclaimed (#2162).
+fn assert_main_base_released(fixture: &BranchFixture, context: &str) {
+    let catalog = branch_catalog::read_catalog(&fixture.catalog_path).unwrap();
+    let main = catalog
+        .branches
+        .iter()
+        .find(|record| record.id == fixture.main)
+        .unwrap();
+    let digest = main
+        .base_root_digest
+        .expect("main keeps its catalog binding");
+    let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
+    assert_eq!(
+        objects
+            .sealed_root_by_digest(hawdb_integrity::Sha256Digest::from_bytes(digest))
+            .unwrap(),
+        None,
+        "{context}"
+    );
 }
 
 fn object_debt(store: &GraphStore) -> (bool, u64, u64) {
@@ -177,10 +227,11 @@ fn parent_sweeps_keep_child_base_root_and_pinned_reader_closures() {
         // Parent heads that nothing else references were reclaimed, so the
         // namespace holds only the live closures.
         let mut live = closure(&fixture, main.head().sealed_root);
-        for root in [old_root, child_head, base_root(&fixture, fixture.main)] {
+        for root in [old_root, child_head] {
             live.extend(closure(&fixture, root));
         }
         assert_eq!(object_names(&fixture), live, "{durability:?}");
+        assert_main_base_released(&fixture, &format!("{durability:?}"));
         for root in &superseded[1..] {
             assert!(!object_names(&fixture)
                 .contains(&("sealed-root".to_string(), root.sha256.to_string())));
@@ -377,9 +428,11 @@ fn explicit_reclamation_makes_bounded_progress_above_its_limits() {
     }
     assert!(passes > 1);
     assert_no_object_debt(main.store(), "drained");
-    let mut live = closure(&fixture, main.head().sealed_root);
-    live.extend(closure(&fixture, base_root(&fixture, fixture.main)));
-    assert_eq!(object_names(&fixture), live);
+    assert_eq!(
+        object_names(&fixture),
+        closure(&fixture, main.head().sealed_root)
+    );
+    assert_main_base_released(&fixture, "drained");
     drop(main);
     let main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
     assert_eq!(message_rows(main.store()), 5);
@@ -518,7 +571,6 @@ fn concurrent_owner_publications_and_sweeps_never_lose_a_live_closure() {
         ("main head", main.head().sealed_root),
         ("child head", child.head().sealed_root),
         ("child base", base_root(&fixture, branch_id(2))),
-        ("main base", base_root(&fixture, fixture.main)),
     ] {
         assert_closure_present(&fixture, root, context);
     }
@@ -530,14 +582,11 @@ fn concurrent_owner_publications_and_sweeps_never_lose_a_live_closure() {
         .reclaim_branch_storage(BranchReclamationLimits::default())
         .unwrap();
     let mut live = closure(&fixture, main.head().sealed_root);
-    for root in [
-        child.head().sealed_root,
-        base_root(&fixture, branch_id(2)),
-        base_root(&fixture, fixture.main),
-    ] {
+    for root in [child.head().sealed_root, base_root(&fixture, branch_id(2))] {
         live.extend(closure(&fixture, root));
     }
     assert_eq!(object_names(&fixture), live);
+    assert_main_base_released(&fixture, "quiet");
     drop(main);
     drop(child);
     let main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
@@ -555,7 +604,11 @@ fn damaged_live_object_is_reported_as_integrity_not_backlog() {
     let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
     write_schema_and_graph(&mut main);
     checkpoint(&mut main).unwrap();
-    let base = base_root(&fixture, fixture.main);
+    // A child's creation baseline stays live after the parent moves on.
+    fixture.fork(&main, branch_id(2), "child");
+    let base = base_root(&fixture, branch_id(2));
+    write_row(&mut main, "after-fork");
+    checkpoint(&mut main).unwrap();
     assert_ne!(base, main.head().sealed_root);
     let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
     let base_path = objects.object_path(base);
@@ -588,7 +641,7 @@ fn damaged_live_object_is_reported_as_integrity_not_backlog() {
         .is_none());
     assert!(!object_names(&fixture)
         .contains(&("sealed-root".to_string(), superseded.sha256.to_string())));
-    assert_eq!(message_rows(main.store()), 3);
+    assert_eq!(message_rows(main.store()), 4);
 }
 
 /// Garbage this process just published is removed without re-hashing, so a
@@ -626,7 +679,9 @@ fn same_process_garbage_is_not_rehashed_against_the_byte_budget() {
     main.store_mut()
         .reclaim_branch_storage(BranchReclamationLimits::default())
         .unwrap();
-    let mut live = closure(&fixture, main.head().sealed_root);
-    live.extend(closure(&fixture, base_root(&fixture, fixture.main)));
-    assert_eq!(object_names(&fixture), live);
+    assert_eq!(
+        object_names(&fixture),
+        closure(&fixture, main.head().sealed_root)
+    );
+    assert_main_base_released(&fixture, "same process");
 }

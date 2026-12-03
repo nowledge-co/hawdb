@@ -154,6 +154,29 @@ original values and commit epoch. Checkpoints MUST refresh the physical view eve
 when the logical epoch is unchanged. Replacing the current view releases only
 its own pin reference; the last fork releases the old generation for reclamation.
 
+`with_read_transaction_context` carries the caller's cancellation, deadline,
+admission priority and resource reservation through admission and the entire
+pinned read transaction. Queries inherit that context, and a stopped callback
+cannot return a successful result. The existing context-free entrypoint retains
+its default context. These read transactions preserve per-statement configured
+row/payload ceilings; they do not use the cumulative result allowance of
+`EmbeddedReadSnapshot`. A host using multiple bounded pages must enforce its
+own cumulative scan rows/bytes, prove stable complete pagination and discard its
+partial aggregate on any error. This API alone does not qualify a host scan or
+change result ceilings, streaming delivery, storage format or activation.
+
+An advertised ascending range MUST retain its order under admitted reads with
+a work limit. It MUST NOT substitute an unordered label scan after a planner
+has removed the sort. Live keys/postings and persistent descriptors, blocks and
+decoded entries checkpoint and charge before their corresponding work,
+including rejected entries. Caller refusal remains typed and MUST NOT poison
+the persistent index as physical corruption. Exclusive String cursors may
+seek past prior COW index pages; mixed numeric comparisons retain their existing
+cross-domain range semantics.
+Bounded resident visits seek within the selected label/property prefix and
+stop at its end. An inclusive initial String bound retains empty IDs; comparison
+bounds can skip the prefix's NULL key, while unbounded public visits retain it.
+
 Each bounded view MUST expose the process-local `DatabaseInstanceIdentity` of
 the native database that supplied that exact snapshot. Canonical publication
 MUST capture the identity with the snapshot; projection-pinned reads MUST obtain

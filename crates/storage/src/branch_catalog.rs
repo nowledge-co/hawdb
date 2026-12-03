@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 const MAGIC: &[u8; 8] = b"HBCATV2\0";
 const VERSION: u16 = 2;
@@ -762,21 +762,18 @@ pub(crate) fn write_catalog_locked(path: &Path, catalog: &Catalog) -> io::Result
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| invalid_data("branch catalog destination has no parent"))?;
-    let sequence = CANDIDATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let candidate = parent.join(format!(
-        ".{}.candidate-{}-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("catalog"),
-        std::process::id(),
-        sequence
-    ));
+    let (candidate, file) = durability::create_candidate_file(&CANDIDATE_SEQUENCE, |sequence| {
+        parent.join(format!(
+            ".{}.candidate-{}-{sequence}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("catalog"),
+            std::process::id(),
+        ))
+    })?;
     let result = (|| {
         {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&candidate)?;
+            let mut file = file;
             file.write_all(&encoded)?;
             file.sync_all()?;
         }
@@ -1814,13 +1811,7 @@ pub struct CatalogMetadataLease {
 
 impl CatalogMetadataLease {
     pub fn acquire(project_directory: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(project_directory.join(METADATA_LOCK_FILE))?;
-        Self::try_lock_file(file)
+        Self::try_lock_file(open_metadata_lock_file(project_directory)?)
     }
 
     pub(crate) fn acquire_captured(
@@ -1841,15 +1832,51 @@ impl CatalogMetadataLease {
     }
 
     pub fn acquire_blocking(project_directory: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(project_directory.join(METADATA_LOCK_FILE))?;
+        let file = open_metadata_lock_file(project_directory)?;
         file.lock()?;
         Ok(Self { file })
     }
+}
+
+/// One project-wide reclamation job, retained across cooperative dispatches.
+/// Root publication uses its separate metadata lock and remains available.
+#[derive(Debug)]
+pub(crate) struct ReclamationLease {
+    _lease: CatalogMetadataLease,
+}
+
+impl ReclamationLease {
+    pub(crate) fn try_acquire(directory: &Path) -> io::Result<Self> {
+        Ok(Self {
+            _lease: CatalogMetadataLease::try_lock_file(open_named_lock_file(
+                directory,
+                "reclamation.lock",
+            )?)?,
+        })
+    }
+}
+
+/// Opens the metadata lock read-write, or an existing one read-only on
+/// read-only media: locking never needs write access (#2029).
+fn open_metadata_lock_file(project_directory: &Path) -> io::Result<File> {
+    open_named_lock_file(project_directory, METADATA_LOCK_FILE)
+}
+
+fn open_named_lock_file(project_directory: &Path, name: &str) -> io::Result<File> {
+    let path = project_directory.join(name);
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .or_else(|error| {
+            if crate::file_io::lock_requires_read_only_open(&error) {
+                OpenOptions::new().read(true).open(&path)
+            } else {
+                Err(error)
+            }
+        })
 }
 
 impl Drop for CatalogMetadataLease {
@@ -2195,7 +2222,7 @@ mod tests {
     use super::*;
     use crate::immutable_object::ObjectKind;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DIRECTORY_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -3079,6 +3106,25 @@ mod tests {
     }
 
     #[test]
+    fn reclamation_job_excludes_other_collectors_without_holding_publication() {
+        let (directory, _) = temporary_catalog_path();
+        let job = ReclamationLease::try_acquire(&directory).unwrap();
+        assert_eq!(
+            ReclamationLease::try_acquire(&directory)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Urgent head/catalog publication has its own lock and can proceed
+        // between collector dispatches, while the logical job remains owned.
+        let publication = CatalogMetadataLease::acquire(&directory).unwrap();
+        drop(publication);
+        drop(job);
+        drop(ReclamationLease::try_acquire(&directory).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn metadata_lock_is_stable_and_serializes_catalog_writers() {
         let (directory, _path) = temporary_catalog_path();
         let first = CatalogMetadataLease::acquire(&directory).unwrap();
@@ -3156,10 +3202,13 @@ mod tests {
         let mut objects = ImmutableObjectStore::open(&object_root).unwrap();
         let checkpoint = ObjectReference::for_bytes(ObjectKind::Checkpoint, 1, b"checkpoint");
         let wal = ObjectReference::for_bytes(ObjectKind::SealedWal, 1, b"wal");
-        let manifest = ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, b"manifest");
+        let manifest_bytes = crate::durable_manifest::DurableManifest::initial_generation()
+            .encode()
+            .into_bytes();
+        let manifest = ObjectReference::for_bytes(ObjectKind::DurableManifest, 1, &manifest_bytes);
         objects.publish(checkpoint, b"checkpoint").unwrap();
         objects.publish(wal, b"wal").unwrap();
-        objects.publish(manifest, b"manifest").unwrap();
+        objects.publish(manifest, &manifest_bytes).unwrap();
         let sealed_root = crate::sealed_root::SealedRoot {
             checkpoint_epoch: 1,
             commit_epoch: 1,

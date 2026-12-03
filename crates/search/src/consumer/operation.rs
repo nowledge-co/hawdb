@@ -380,11 +380,8 @@ mod tests {
         ));
         drop(owner);
         let error = ConsumerProjection::open(&root).unwrap_err();
-        assert!(
-            matches!(error, HawDBError::Storage(ref message)
-            if message == "another search projection publication is active"),
-            "{error:?}"
-        );
+        assert!(matches!(error, HawDBError::ProjectionBusy), "{error:?}");
+        assert!(error.is_retryable());
         let deferred = SearchIndex {
             path: Some(root.clone()),
             ..SearchIndex::default()

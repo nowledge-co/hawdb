@@ -20,6 +20,7 @@ use hawdb_core::{IndexId, IndexStatisticsSample, LabelId, RelTypeId, Value};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
 mod page;
@@ -207,6 +208,105 @@ pub trait CowPageWeight {
     fn delta_pressure_bytes(&self) -> u64 {
         0
     }
+
+    /// Entries a consolidation of this value would rewrite, zero when it needs
+    /// none. Maps maintain the sum on every mutation, so storage pressure reads
+    /// it without walking values (#2112). Same contract as
+    /// [`Self::delta_pressure_bytes`]: constant time, no panics, changes only
+    /// through an exclusive mutable borrow.
+    fn consolidation_debt_entries(&self) -> u64 {
+        0
+    }
+}
+
+/// Exact sums of the per-value weights a [`CowSegmentedMap`] maintains on
+/// every mutation. Kept as `u128` so removing a large value can recover from a
+/// saturated public estimate without undercounting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MaintainedWeights {
+    delta_pressure_bytes: u128,
+    consolidation_debt_entries: u128,
+}
+
+impl MaintainedWeights {
+    fn of<V: CowPageWeight + ?Sized>(value: &V) -> Self {
+        Self {
+            delta_pressure_bytes: u128::from(value.delta_pressure_bytes()),
+            consolidation_debt_entries: u128::from(value.consolidation_debt_entries()),
+        }
+    }
+
+    fn sum<'a, V: CowPageWeight + 'a>(values: impl IntoIterator<Item = &'a V>) -> Self {
+        values
+            .into_iter()
+            .fold(Self::default(), |sum, value| sum + Self::of(value))
+    }
+}
+
+impl std::ops::Add for MaintainedWeights {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            delta_pressure_bytes: self.delta_pressure_bytes + other.delta_pressure_bytes,
+            consolidation_debt_entries: self.consolidation_debt_entries
+                + other.consolidation_debt_entries,
+        }
+    }
+}
+
+impl MaintainedWeights {
+    /// `self - other`, exact while maintenance is correct. A total that
+    /// drifted below the true value would underflow here: debug builds
+    /// assert, release builds saturate at zero instead of wrapping to a huge
+    /// total. A saturated consolidation debt total is counted in
+    /// `debt_saturations`, and the next consolidation planning walk corrects
+    /// it (#2112). `delta_pressure_bytes` saturates the same way but is not
+    /// counted: no walk reconciles it, and the debug assertion covers it.
+    fn minus(self, other: Self, debt_saturations: &AtomicU64) -> Self {
+        let delta_pressure_bytes = self
+            .delta_pressure_bytes
+            .checked_sub(other.delta_pressure_bytes);
+        let consolidation_debt_entries = self
+            .consolidation_debt_entries
+            .checked_sub(other.consolidation_debt_entries);
+        debug_assert!(
+            (delta_pressure_bytes.is_some() && consolidation_debt_entries.is_some())
+                || maintained_weight_drift_expected(),
+            "maintained map weights {self:?} drifted below {other:?}"
+        );
+        if consolidation_debt_entries.is_none() {
+            debt_saturations.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Self {
+            delta_pressure_bytes: delta_pressure_bytes.unwrap_or(0),
+            consolidation_debt_entries: consolidation_debt_entries.unwrap_or(0),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static MAINTAINED_WEIGHT_DRIFT_EXPECTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: lets a test that corrupts maintained map weights exercise the
+/// release-mode saturation and correction paths without tripping their
+/// debug assertions. Thread-local, so it affects only the calling test.
+#[cfg(test)]
+pub(crate) fn expect_maintained_weight_drift_for_test(expected: bool) {
+    MAINTAINED_WEIGHT_DRIFT_EXPECTED.with(|flag| flag.set(expected));
+}
+
+#[cfg(test)]
+pub(crate) fn maintained_weight_drift_expected() -> bool {
+    MAINTAINED_WEIGHT_DRIFT_EXPECTED.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+pub(crate) fn maintained_weight_drift_expected() -> bool {
+    false
 }
 
 impl CowPageWeight for NodeId {
@@ -332,6 +432,10 @@ impl CowPageWeight for AdjacencyPostingList {
     fn delta_pressure_bytes(&self) -> u64 {
         48u64.saturating_add((self.len() as u64).saturating_mul(24))
     }
+
+    fn consolidation_debt_entries(&self) -> u64 {
+        u64::try_from(self.consolidation_estimated_entries()).unwrap_or(u64::MAX)
+    }
 }
 
 impl<T: CowPageWeight> CowPageWeight for CowSegment<T> {
@@ -341,6 +445,10 @@ impl<T: CowPageWeight> CowPageWeight for CowSegment<T> {
 
     fn delta_pressure_bytes(&self) -> u64 {
         self.0.value.delta_pressure_bytes()
+    }
+
+    fn consolidation_debt_entries(&self) -> u64 {
+        self.0.value.consolidation_debt_entries()
     }
 }
 
@@ -398,9 +506,18 @@ impl<K, V> DerefMut for CowPageDirectory<K, V> {
 pub struct CowSegmentedMap<K, V> {
     segments: CowSegment<CowPageDirectory<K, V>>,
     len: usize,
-    // Keep the exact sum before narrowing, so removing a large value can
-    // recover from a saturated public estimate without undercounting.
-    delta_pressure_bytes: u128,
+    weights: MaintainedWeights,
+    /// Signed correction a consolidation walk applied to the maintained
+    /// consolidation debt after finding it differed from the walked value
+    /// (#2112). Zero unless maintenance drifted. A replaced map starts from
+    /// zero with exact totals; a clone keeps its source's correction.
+    consolidation_debt_correction: AtomicI64,
+    /// Mutations that found the consolidation debt total below the value
+    /// they removed and saturated it at zero (#2112). Zero unless maintenance
+    /// drifted. Shared by every clone (snapshots, checkpoint candidates,
+    /// branches) and kept by [`Self::emptied`], so emptying, refilling or
+    /// replacing the map never lowers it.
+    consolidation_debt_saturations: Arc<AtomicU64>,
 }
 
 impl<K, V> Clone for CowSegmentedMap<K, V> {
@@ -408,7 +525,12 @@ impl<K, V> Clone for CowSegmentedMap<K, V> {
         Self {
             segments: self.segments.clone(),
             len: self.len,
-            delta_pressure_bytes: self.delta_pressure_bytes,
+            weights: self.weights,
+            consolidation_debt_correction: AtomicI64::new(
+                self.consolidation_debt_correction
+                    .load(AtomicOrdering::Relaxed),
+            ),
+            consolidation_debt_saturations: Arc::clone(&self.consolidation_debt_saturations),
         }
     }
 }
@@ -418,7 +540,9 @@ impl<K, V> Default for CowSegmentedMap<K, V> {
         Self {
             segments: CowSegment::from(CowPageDirectory::new(Vec::new())),
             len: 0,
-            delta_pressure_bytes: 0,
+            weights: MaintainedWeights::default(),
+            consolidation_debt_correction: AtomicI64::new(0),
+            consolidation_debt_saturations: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -429,10 +553,10 @@ impl<K: Ord + CowPageWeight, V: CowPageWeight> CowSegmentedMap<K, V> {
         let mut segments = Vec::new();
         let mut segment = BTreeMap::new();
         let mut segment_bytes = 0usize;
-        let mut delta_pressure_bytes = 0u128;
+        let mut weights = MaintainedWeights::default();
         for (key, value) in values {
             len += 1;
-            delta_pressure_bytes += u128::from(value.delta_pressure_bytes());
+            weights = weights + MaintainedWeights::of(&value);
             let entry_bytes = cow_map_entry_bytes(&key, &value);
             if !segment.is_empty()
                 && (segment.len() >= COW_MAP_MAX_SEGMENT_ENTRIES
@@ -452,7 +576,9 @@ impl<K: Ord + CowPageWeight, V: CowPageWeight> CowSegmentedMap<K, V> {
         Self {
             segments: CowSegment::from(CowPageDirectory::new(segments)),
             len,
-            delta_pressure_bytes,
+            weights,
+            consolidation_debt_correction: AtomicI64::new(0),
+            consolidation_debt_saturations: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -466,7 +592,85 @@ impl<K: Ord + CowPageWeight, V: CowPageWeight> From<BTreeMap<K, V>> for CowSegme
 impl<K: Ord, V> CowSegmentedMap<K, V> {
     /// Constant-time copy of the maintained graph-delta pressure estimate.
     pub fn delta_pressure_bytes(&self) -> u64 {
-        u64::try_from(self.delta_pressure_bytes).unwrap_or(u64::MAX)
+        u64::try_from(self.weights.delta_pressure_bytes).unwrap_or(u64::MAX)
+    }
+
+    /// Constant-time copy of the maintained sum of
+    /// [`CowPageWeight::consolidation_debt_entries`] over every value (#2112).
+    /// Times a mutation found this map's consolidation debt total below the
+    /// value it removed and saturated it at zero instead of wrapping (#2112).
+    pub fn consolidation_debt_saturations(&self) -> u64 {
+        self.consolidation_debt_saturations
+            .load(AtomicOrdering::Relaxed)
+    }
+
+    /// An empty map that keeps this map's saturation counter, for replacing
+    /// a map's contents without losing what it counted (#2112).
+    pub(crate) fn emptied(&self) -> Self {
+        Self {
+            segments: CowSegment::from(CowPageDirectory::new(Vec::new())),
+            len: 0,
+            weights: MaintainedWeights::default(),
+            consolidation_debt_correction: AtomicI64::new(0),
+            consolidation_debt_saturations: Arc::clone(&self.consolidation_debt_saturations),
+        }
+    }
+
+    /// Includes any correction a consolidation walk applied (see
+    /// [`Self::reconcile_consolidation_debt_entries`]).
+    pub fn consolidation_debt_entries(&self) -> u64 {
+        let maintained = i128::try_from(self.weights.consolidation_debt_entries)
+            .unwrap_or(i128::MAX)
+            .saturating_add(i128::from(
+                self.consolidation_debt_correction
+                    .load(AtomicOrdering::Relaxed),
+            ));
+        u64::try_from(maintained.max(0)).unwrap_or(u64::MAX)
+    }
+
+    /// Compares the maintained consolidation debt with `walked`, the value a
+    /// full walk over this map just computed, and corrects the maintained
+    /// value to it when they differ. Returns the maintained value before the
+    /// correction when one was needed. A shared borrow cannot rewrite the
+    /// total, so the correction is held as a pending offset that reads
+    /// include and the next mutation folds into the total before applying
+    /// its own exact update (#2112).
+    pub(crate) fn reconcile_consolidation_debt_entries(&self, walked: u64) -> Option<u64> {
+        let maintained = self.consolidation_debt_entries();
+        if maintained == walked {
+            return None;
+        }
+        let raw = i128::try_from(self.weights.consolidation_debt_entries).unwrap_or(i128::MAX);
+        let correction = (i128::from(walked) - raw).clamp(i64::MIN.into(), i64::MAX.into());
+        self.consolidation_debt_correction.store(
+            i64::try_from(correction).expect("clamped to i64"),
+            AtomicOrdering::Relaxed,
+        );
+        Some(maintained)
+    }
+
+    /// Folds a pending walk correction into the maintained total, so the
+    /// next exact update subtracts from the corrected value.
+    #[inline]
+    fn settle_consolidation_debt_correction(&mut self) {
+        let correction = std::mem::take(self.consolidation_debt_correction.get_mut());
+        if correction != 0 {
+            let raw = i128::try_from(self.weights.consolidation_debt_entries).unwrap_or(i128::MAX);
+            self.weights.consolidation_debt_entries =
+                u128::try_from(raw.saturating_add(i128::from(correction)).max(0)).unwrap_or(0);
+        }
+    }
+
+    /// Test hook: shifts the maintained consolidation debt by `delta` without
+    /// touching any value, as a maintenance bug would.
+    #[cfg(test)]
+    pub(crate) fn corrupt_consolidation_debt_entries_for_test(&mut self, delta: i64) {
+        self.settle_consolidation_debt_correction();
+        let shifted = i128::try_from(self.weights.consolidation_debt_entries)
+            .expect("test debt fits i128")
+            + i128::from(delta);
+        self.weights.consolidation_debt_entries =
+            u128::try_from(shifted).expect("test corruption keeps the raw sum non-negative");
     }
 
     pub fn len(&self) -> usize {
@@ -589,13 +793,14 @@ mod retained_scan_tests;
 
 impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K, V> {
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let pressure = u128::from(value.delta_pressure_bytes());
+        self.settle_consolidation_debt_correction();
+        let weights = MaintainedWeights::of(&value);
         if self.segments.is_empty() {
             self.segments = CowSegment::from(CowPageDirectory::new(vec![CowSegment::from(
                 CowMapPage::from(BTreeMap::from([(key, value)])),
             )]));
             self.len = 1;
-            self.delta_pressure_bytes = pressure;
+            self.weights = weights;
             return None;
         }
         let index = self
@@ -604,11 +809,12 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         let segments = &mut *self.segments;
         let segment = &mut *segments[index];
         let previous = segment.insert(key, value);
-        self.delta_pressure_bytes = self.delta_pressure_bytes
-            - previous
+        self.weights = self.weights.minus(
+            previous
                 .as_ref()
-                .map_or(0, |value| u128::from(value.delta_pressure_bytes()))
-            + pressure;
+                .map_or_else(MaintainedWeights::default, MaintainedWeights::of),
+            &self.consolidation_debt_saturations,
+        ) + weights;
         if previous.is_none() {
             self.len = self.len.saturating_add(1);
         }
@@ -674,6 +880,7 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<CowMapValueMut<'_, V>> {
+        self.settle_consolidation_debt_correction();
         let index = self.segment_index(key)?;
         if !self.segments[index].contains_key(key) {
             return None;
@@ -688,10 +895,11 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         let previous_entry_bytes =
             entry_base_bytes as u128 + previous_value.cow_page_bytes() as u128;
         let value = page.entries.get_mut(key)?;
-        let previous = value.delta_pressure_bytes();
+        let previous = MaintainedWeights::of(&*value);
         Some(CowMapValueMut {
             value,
-            pressure: &mut self.delta_pressure_bytes,
+            weights: &mut self.weights,
+            debt_saturations: &self.consolidation_debt_saturations,
             previous,
             page_bytes: &mut page.bytes,
             previous_page_bytes: page_bytes,
@@ -715,6 +923,7 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
     where
         K: Borrow<Q>,
     {
+        self.settle_consolidation_debt_correction();
         let index = self.segment_index(key)?;
         if !self.segments[index].contains_key(key) {
             return None;
@@ -724,9 +933,12 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
         if removed.is_some() {
             self.len = self.len.saturating_sub(1);
         }
-        self.delta_pressure_bytes -= removed
-            .as_ref()
-            .map_or(0, |value| u128::from(value.delta_pressure_bytes()));
+        self.weights = self.weights.minus(
+            removed
+                .as_ref()
+                .map_or_else(MaintainedWeights::default, MaintainedWeights::of),
+            &self.consolidation_debt_saturations,
+        );
         if segments[index].is_empty() {
             segments.remove(index);
         }
@@ -734,21 +946,20 @@ impl<K: Ord + Clone + CowPageWeight, V: Clone + CowPageWeight> CowSegmentedMap<K
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.settle_consolidation_debt_correction();
         let segments = &mut *self.segments;
         let directory = RetainDirectory(segments);
         for segment in directory.0.iter_mut() {
             let segment = &mut **segment;
             let before_len = segment.len();
-            let before_pressure = segment
-                .values()
-                .map(|value| u128::from(value.delta_pressure_bytes()))
-                .sum();
+            let before_weights = MaintainedWeights::sum(segment.values());
             let guard = RetainPressure {
                 segment,
                 len: &mut self.len,
-                pressure: &mut self.delta_pressure_bytes,
+                weights: &mut self.weights,
+                debt_saturations: &self.consolidation_debt_saturations,
                 before_len,
-                before_pressure,
+                before_weights,
             };
             guard.segment.retain(|key, value| keep(key, value));
         }
@@ -805,8 +1016,9 @@ impl<K, V> CowSegmentedMap<K, V> {
 #[derive(Debug)]
 pub struct CowMapValueMut<'a, V: CowPageWeight> {
     value: &'a mut V,
-    pressure: &'a mut u128,
-    previous: u64,
+    weights: &'a mut MaintainedWeights,
+    debt_saturations: &'a AtomicU64,
+    previous: MaintainedWeights,
     page_bytes: &'a mut OnceLock<u128>,
     previous_page_bytes: u128,
     entry_base_bytes: usize,
@@ -829,8 +1041,8 @@ impl<V: CowPageWeight> DerefMut for CowMapValueMut<'_, V> {
 
 impl<V: CowPageWeight> Drop for CowMapValueMut<'_, V> {
     fn drop(&mut self) {
-        *self.pressure = *self.pressure - u128::from(self.previous)
-            + u128::from(self.value.delta_pressure_bytes());
+        *self.weights = self.weights.minus(self.previous, self.debt_saturations)
+            + MaintainedWeights::of(&*self.value);
         *self.page_bytes = OnceLock::from(
             self.previous_page_bytes - self.previous_entry_bytes
                 + self.entry_base_bytes as u128
@@ -842,9 +1054,10 @@ impl<V: CowPageWeight> Drop for CowMapValueMut<'_, V> {
 struct RetainPressure<'a, K, V: CowPageWeight> {
     segment: &'a mut BTreeMap<K, V>,
     len: &'a mut usize,
-    pressure: &'a mut u128,
+    weights: &'a mut MaintainedWeights,
+    debt_saturations: &'a AtomicU64,
     before_len: usize,
-    before_pressure: u128,
+    before_weights: MaintainedWeights,
 }
 
 struct RetainDirectory<'a, K, V>(&'a mut Vec<CowSegment<CowMapPage<K, V>>>);
@@ -858,12 +1071,10 @@ impl<K, V> Drop for RetainDirectory<'_, K, V> {
 impl<K, V: CowPageWeight> Drop for RetainPressure<'_, K, V> {
     fn drop(&mut self) {
         *self.len = *self.len - self.before_len + self.segment.len();
-        *self.pressure = *self.pressure - self.before_pressure
-            + self
-                .segment
-                .values()
-                .map(|value| u128::from(value.delta_pressure_bytes()))
-                .sum::<u128>();
+        *self.weights = self
+            .weights
+            .minus(self.before_weights, self.debt_saturations)
+            + MaintainedWeights::sum(self.segment.values());
     }
 }
 

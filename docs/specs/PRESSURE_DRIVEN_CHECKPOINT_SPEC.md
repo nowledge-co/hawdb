@@ -40,25 +40,50 @@ size exceeds the envelope, the owner treats it as checkpoint pressure, even belo
 the soft ratio, and the writer waits under the existing bounded live-overlay
 capacity waits: a fence until an idle owner starts the drain, then the
 capacity wait while it prepares (renewed by builder progress or publication,
-`BranchBusy` after 5 s without progress). It then adopts the drained generation
-and commits the same inputs, which stage again against the new base. The wait
+`BranchBusy` after 5 s, or at the caller's earlier wait deadline). The wait
 happens before the writer holds the runtime or the barrier, so the drain can
-capture, publish and hand off; on a concurrent handle it holds only the commit
-sequencer, which the owner never takes, so later writers queue behind it in
-order and readers keep their published views. The task context is checked
-before the wait and again after it, once the drained generation is adopted and
-immediately before the retried commit: a task cancelled or past its deadline
-while waiting fails with nothing applied (no WAL append, no new epoch), and its
-runtime, barrier, sequencer and host admission are released. A further retry
-needs a newly completed checkpoint: when the wait completes none while the
-owner can still drain (its attempt was deferred, for example by memory
-pressure, or failed below the retry limit), the commit returns the retryable
-`HawDBError::BranchBusy { resource: "automatic checkpoint capacity" }` with
-nothing applied ([#1637](https://github.com/nowledge-co/hawdb/issues/1637)).
+capture, publish and hand off; the writer then adopts the drained generation
+and commits the same inputs, which stage again against the new base. On a
+concurrent handle the commit first releases the commit sequencer: it waits
+holding only its own transaction locks and host admission, so other writers
+keep committing and readers keep their published views
+([#1933](https://github.com/nowledge-co/hawdb/issues/1933)).
+
+A drain request that completes no checkpoint (the owner's attempt was
+deferred, for example by a memory denial, or failed below the retry limit)
+does not fail the commit. The writer waits on the owner's notifications until
+the owner has acted on that request and any memory backoff it entered has
+expired, then asks again; it never busy-waits and never shortens the owner's
+backoff ([#2091](https://github.com/nowledge-co/hawdb/issues/2091)). It keeps
+asking until the caller's wait deadline (`RuntimeTaskContext::wait_deadline`:
+the task deadline, or an explicit admission-wait instant, whichever is
+earlier) or, when the caller set none, 5 s after the first wait. An explicit
+`RuntimeAdmissionWait::Refuse` requests one drain only: when it completes no
+checkpoint the commit returns `BranchBusy` at once, `waited` being that one
+wait. An explicit `RuntimeAdmissionWait::Unbounded` without a task deadline
+waits with no cap: cancellation still stops it at once, it re-checks at least
+every 30 s, and an owner that reports a memory stall
+([#2085](https://github.com/nowledge-co/hawdb/issues/2085),
+`automatic_checkpoint_stall().stalled`) ends it with the owner's last
+admission denial as the retryable `RuntimeAdmissionRefused` (context
+`automatic checkpoint drain stalled`, `waited` set), or `BranchBusy` with
+`waited` when no denial was recorded. Then (for the bounded cases) the
+commit returns the retryable
+`HawDBError::BranchBusy { resource: "automatic checkpoint capacity", waited }`
+with nothing applied, `waited` being the time spent waiting
+([#1637](https://github.com/nowledge-co/hawdb/issues/1637)). A host that
+retries `BranchBusy` with its own bounded backoff therefore waits at most its
+own retry budget plus 5 s per attempt without a deadline, or exactly until its
+deadline with one. A task cancelled or past its deadline while waiting always
+gets its own `RuntimeTaskStopped`, never `BranchBusy`: cancellation wakes the
+wait at once, the deadline bounds it, and the task is checked again
+immediately before the retried commit, so it applies nothing (no WAL append,
+no new epoch) and its runtime, barrier, sequencer and host admission are
+released.
 An owner whose operation circuit is exhausted still counts as able to drain,
 because a writer that needs headroom re-arms it after a bounded backoff (below,
 [#1618](https://github.com/nowledge-co/hawdb/issues/1618)); its commit gets the
-same retryable `BranchBusy` until that attempt completes a checkpoint.
+same treatment until that attempt completes a checkpoint.
 A suspended or stopped owner, an owner that failed on integrity, or a build or
 handle without background maintenance, fails closed with the same pre-WAL
 rejection, which states the commit size and that a checkpoint must drain the
@@ -293,13 +318,36 @@ notifications do not reset it. A typed report counts exhausted preparation
 backoffs. At the last tenth of capacity before the existing storage defer
 threshold, callers wait for preparation or generation progress. If a critical
 `Preparing` wait observes no completed builder unit or published checkpoint for
-five seconds, mutation admission returns
-`HawDBError::BranchBusy { resource: "automatic checkpoint capacity" }` before
+five seconds (or by the caller's earlier wait deadline), mutation admission
+returns `HawDBError::BranchBusy { resource: "automatic checkpoint capacity",
+waited }` before
 borrowing the mutable runtime. Notifications, failed admission and classification
 alone cannot extend that stall deadline. The rejected call performs no mutation;
 the application may retry after resource recovery or invoke the synchronous
 manual checkpoint API. Progress observation uses an atomic counter without
-calling a host callback from builder units.
+calling a host callback from builder units; a fenced writer reads it every
+50 ms (#2163). However much progress renews it, one capacity wait ends with
+the same busy result after 30 s in total (`CAPACITY_WAIT_TOTAL_LIMIT`), or at
+the caller's earlier wait deadline. The caller's task bounds this wait on every
+path that carries one, not only at commit (#2177): beginning a transaction
+(`Database::begin_transaction_with_context`,
+`begin_transaction_with_isolation_and_context`, SQL sessions and the SQL
+autocommit transaction under a task) and autocommit Cypher and SQL writes
+under a request task take the publication barrier with that task, so its
+cancellation or deadline stops the wait with `RuntimeTaskStopped` and its wait
+deadline (`RuntimeTaskContext::wait_deadline`, e.g. `with_admission_wait`)
+returns the same retryable busy result. A begin refused this way leaves no
+transaction open and holds nothing. Calls without a task (`begin_transaction`,
+`DatabaseSession`, the FFI, Node, MoonBit and Python bindings, which carry no
+admission wait) remain bounded only by the 30 s total. `ConcurrentDatabase`
+and `EmbeddedStoreHandle` begins do not take the barrier; their commits do,
+under the transaction's task. `AutomaticCheckpointReport` counts capacity-fence waits,
+renewals and refusals, names the limit that began the latest fence
+(`last_capacity_fence`), reports the backlog beside each limit (`backlog`) and
+the catch-up throughput (`catch_up_commits` over `catch_up_time`), so a fence
+is observable rather than inferred. Catch-up charges its small allocations to
+one pooled governor lease per candidate (256 KiB chunks, less than two chunks
+of slack), not one lease per allocation (#2163).
 
 Publication requests, group draining, final publication and active reclamation
 keep their required fences. The preparation stall bound is not a timeout on
@@ -1638,6 +1686,36 @@ opens remain accounted in the shared FD domain. Internal checkpoint admission
 always uses a non-strict descriptor policy; foreground reads retain the host's
 configured policy. This does not relax memory or physical-I/O admission. See
 [descriptor capacity](../FILE_DESCRIPTOR_CAPACITY.md).
+
+Ordinary reads never take the validation guard. Retirement is decided for one
+object at a time, so the project-wide guard refused reads of unrelated objects
+([#1959](https://github.com/nowledge-co/hawdb/issues/1959)); root pins already
+keep a reader's own objects out of a sweep. A warm read leases its native
+handle under the handle-map lock and waits for nothing. A cold open and
+retirement exclude each other through the opening gate. One holder keeps it for
+one retirement, which itself waits for nothing once it holds the gate, or for
+one other cold open, but the gate is not FIFO: a waiter may be passed by any
+number of later retirements and cold opens, so a cold open has no hard latency
+bound. A read admitted with a control observes its cancellation and deadline
+while waiting, which is the only bound on its wait; a plain positioned read
+waits without one and reports them at its next checkpoint. Retirement sees
+every cached handle of its object idle and unmaps it under one handle-map lock,
+so a lease taken first makes it return `WouldBlock`; the sweep keeps that
+object as retryable debt and goes on. Lock order, outermost first:
+
+| Lock | Taken by | Acquisition | May be held while taking |
+| --- | --- | --- | --- |
+| opening gate | cold open, retirement; checkpoint open (try only) | wait (cancellable with a control) or try | all below |
+| validation guard | checkpoint open (shared), retirement (exclusive) | try only | handle map, records |
+| handle map | every lease, insertion, eviction, retirement | short wait, no I/O | nothing |
+| mount records, bindings | mount, cold open, retirement | short wait, no I/O | nothing |
+| descriptor counts | permit acquire/release, eviction counters | short wait, no I/O | nothing |
+
+A checkpoint open keeps the shared validation guard after it releases the gate
+and only tries the gate afterwards, so it never closes a wait cycle. Native
+handles close outside the handle map. The exhaustive step model in
+`immutable_files::retirement_tests::protocol_model` covers two readers of two
+cache keys of one object beside its retirement.
 
 Paused real I/O tests prove foreground progress, retirement deferral, verified
 same-object handle reuse and actual object-sweep source retention followed by

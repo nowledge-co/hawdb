@@ -14,7 +14,15 @@
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DurabilityPolicy {
+    /// Flush complete transaction WAL records to the operating system before
+    /// acknowledging writes, without synchronizing each commit to storage.
+    /// Power loss may discard recent acknowledged transactions. Successful
+    /// checkpoint/seal boundaries synchronize covered writes; branch namespace
+    /// and head publication retain their required durability barriers.
+    /// Starting a new relaxed WAL interval may synchronize recovery metadata.
     SyncOnCheckpoint,
+    /// Synchronize transaction recovery dependencies before acknowledging a
+    /// commit. Grouped commits wait for their shared durability barrier.
     #[default]
     SyncOnEveryWrite,
 }
@@ -37,6 +45,28 @@ pub enum DurableCompression {
     Zstd,
 }
 
+/// Physical checkpoint generations retained after a successful publication.
+///
+/// The default keeps one previous generation as a rollback and damage-recovery
+/// fallback. Space-constrained hosts may select [`Self::CurrentOnly`]; the
+/// post-publication sweep then reclaims every unpinned generation below the
+/// selected one, including the superseded WAL and graph bundles. Reader pins
+/// always win over this policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CheckpointGenerationRetention {
+    /// Keep the selected generation and its immediate predecessor.
+    #[default]
+    CurrentAndPrevious,
+    /// Keep only the selected generation when no reader pins an older one.
+    CurrentOnly,
+}
+
+impl CheckpointGenerationRetention {
+    pub const fn retains_previous(self) -> bool {
+        matches!(self, Self::CurrentAndPrevious)
+    }
+}
+
 pub const DEFAULT_MAX_WAL_REPLAY_ENTRIES: usize = 1_000_000;
 pub const DEFAULT_MAX_WAL_REPLAY_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_BRANCH_SEALED_WAL_INTERVALS: usize = 256;
@@ -54,6 +84,17 @@ pub const DEFAULT_SEGMENT_CACHE_CAPACITY_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_GRAPH_MANIFEST_OPEN_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Canonical checkpoint representation selected for new generations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CheckpointBlockMode {
+    /// One monolithic canonical segment artifact per generation.
+    #[default]
+    Monolithic,
+    /// One immutable block per stable canonical segment; unchanged blocks can
+    /// be shared across generations.
+    Block,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StorageResidencyMode {
@@ -132,6 +173,12 @@ pub struct WalReplayConfig {
     pub graph_columnar_shadow_checkpoint: bool,
     /// Persistent relational-index publication and read activation mode.
     pub relational_index_mode: RelationalIndexMode,
+    /// Checkpoint generations retained after publication. Reader pins still
+    /// protect every generation a live snapshot can reference.
+    pub checkpoint_generation_retention: CheckpointGenerationRetention,
+    /// Canonical checkpoint representation for new generations. A generation
+    /// already bound to a block manifest keeps the block layout on reopen.
+    pub checkpoint_block_mode: CheckpointBlockMode,
 }
 
 impl Default for WalReplayConfig {
@@ -155,6 +202,8 @@ impl Default for WalReplayConfig {
             max_out_of_core_delta_bytes: Some(DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES),
             graph_columnar_shadow_checkpoint: false,
             relational_index_mode: RelationalIndexMode::default(),
+            checkpoint_generation_retention: CheckpointGenerationRetention::default(),
+            checkpoint_block_mode: CheckpointBlockMode::default(),
         }
     }
 }
@@ -185,6 +234,12 @@ mod tests {
         assert!(RelationalIndexMode::Authoritative.publishes_persistent_indexes());
         assert!(RelationalIndexMode::Authoritative.serves_demand_paged_reads());
         assert!(RelationalIndexMode::Authoritative.requires_authoritative_indexes());
+        assert_eq!(
+            CheckpointGenerationRetention::default(),
+            CheckpointGenerationRetention::CurrentAndPrevious
+        );
+        assert!(CheckpointGenerationRetention::CurrentAndPrevious.retains_previous());
+        assert!(!CheckpointGenerationRetention::CurrentOnly.retains_previous());
         let replay = WalReplayConfig::default();
         assert_eq!(replay.max_entries, Some(DEFAULT_MAX_WAL_REPLAY_ENTRIES));
         assert_eq!(replay.max_bytes, Some(DEFAULT_MAX_WAL_REPLAY_BYTES));

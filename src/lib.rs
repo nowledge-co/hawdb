@@ -30,6 +30,7 @@ pub mod compat;
 mod compatibility_facades;
 mod compiled_capabilities;
 pub mod embedded;
+pub mod embedded_concurrent;
 pub mod embedded_store;
 #[cfg(feature = "tokio-runtime")]
 pub mod embedded_tokio;
@@ -54,6 +55,8 @@ pub use sql_session::{SqlSession, SqlSessionTransaction};
 
 #[cfg(test)]
 mod store_facade_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_heap;
 
 pub mod telemetry;
 pub mod workload_fixtures;
@@ -86,9 +89,12 @@ pub use analytics::{
     PageRankOptions, PageRankProcedureOptions, PageRankScore, ProjectedGraph, ProjectionLayout,
     ProjectionMemoryAdmissionError, ProjectionMemoryBudget, ProjectionMemoryEstimate,
 };
+pub use api::AutomaticCheckpointStall;
+pub use api::CheckpointOversizedRecord;
 pub use api::SearchProjectionEpochAdvanceVerification;
+pub use api::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 pub use api::{
-    hawdb_lightning_initial_import_advance_checkpoint,
+    engine_system_schema_expected_version, hawdb_lightning_initial_import_advance_checkpoint,
     hawdb_lightning_initial_import_advance_durable_state_streaming,
     hawdb_lightning_initial_import_advance_durable_state_with_search_projection_batch,
     hawdb_lightning_initial_import_checkpoint_readiness,
@@ -177,16 +183,18 @@ pub use api::{
     ProjectionPreparedConsumerUpdate, ProjectionPreparedFullRebuild, ProjectionPublicationError,
     ProjectionRelationalReadBinding, ProjectionSourceDurability, ProjectionSourceScope,
     ProjectionStagedInputs, ProjectionStagingSession, ProjectionStagingSessionConfig,
-    ProjectionStagingSessionStep, QueryAccessControlContext, QueryOutput, QueryRequest,
-    QueryStreamOptions, QueryStreamReport, QuerySystemVariables, RankedBackgroundMaintenance,
-    ReadDependencyValidationFailures, ReadSnapshotBudget, ReadSnapshotUsage,
-    RelationalJoinPlanningAttempt, RelationalJoinPlanningBudget, RelationalJoinPlanningCost,
-    RelationalJoinPlanningDirective, RelationalJoinPlanningFallbackClass,
-    RelationalJoinPlanningOutcome, RelationalJoinPlanningReason, RelationalJoinPlanningStatus,
-    RelationalJoinPlanningStrategy, RelationalMutationResult, RelationalOperatorCardinalityProfile,
-    RelationalOperatorId, RelationalOperatorKind, RelationalSqlIndexReadProfile,
-    RelationalSqlReadProfile, RelationalSqlRowReadProfile, RelationalSqlStageTimings,
-    ScheduledSearchProjectionCatchUpReport, ScoreFeature, ScoringCombination, ScoringEvaluation,
+    ProjectionStagingSessionStep, QueryAccessControlContext, QueryCounters, QueryOutput,
+    QueryRequest, QueryStreamOptions, QueryStreamReport, QuerySystemVariables,
+    RankedBackgroundMaintenance, ReadDependencyValidationFailures, ReadSnapshotBudget,
+    ReadSnapshotUsage, RelationalJoinPlanningAttempt, RelationalJoinPlanningBudget,
+    RelationalJoinPlanningCost, RelationalJoinPlanningDirective,
+    RelationalJoinPlanningFallbackClass, RelationalJoinPlanningOutcome,
+    RelationalJoinPlanningReason, RelationalJoinPlanningStatus, RelationalJoinPlanningStrategy,
+    RelationalMutationResult, RelationalOperatorCardinalityProfile, RelationalOperatorId,
+    RelationalOperatorKind, RelationalSqlIndexReadProfile, RelationalSqlReadProfile,
+    RelationalSqlRowReadProfile, RelationalSqlStageTimings, ScheduledSearchProjectionCatchUpReport,
+    SchemaMigration, SchemaMigrationApplyReport, SchemaMigrationRegistry, SchemaMigrationReport,
+    SchemaMigrationStatus, ScoreFeature, ScoringCombination, ScoringEvaluation,
     ScoringFeatureSource, ScoringProgram, ScoringProgramError, ScoringProgramShape, ScoringRequest,
     ScoringSpec, ScoringSpecError, ScoringTerm, SearchIndexScanEvidence,
     SearchProjectionCatchUpReport, SearchProjectionCatchUpStopReason, SearchProjectionChangeBatch,
@@ -197,17 +205,18 @@ pub use api::{
     SearchProjectionDefinition, SearchProjectionGraphDeltaRequest, SearchProjectionInitializer,
     SearchProjectionRelationalDelta, SessionConfig, SlowQueryLogExportOptions,
     SlowQueryLogRecordSummary, SqlQueryRequest, SqlStatementResult, StorageResourceProfileLimits,
-    StorageResourceProfileReport, SystemSchemaMigration, SystemSchemaRegistry,
-    SystemSchemaUpgradeReport, TransactionCommitResult, TransactionIsolation,
-    TransactionReadDependencyLimits, TransactionReadDependencyUsage, WalGroupCommitActivation,
-    WalGroupCommitAdaptiveColdStartEvidence, WalGroupCommitAdaptivePolicyEvidence,
-    WalGroupCommitAdaptiveSteadyStateEvidence, WalGroupCommitConfig, WalGroupCommitDelayPolicy,
-    WalGroupCommitEvidence, WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence,
-    WalGroupCommitWaitDecision, DEFAULT_MAX_READ_INTERMEDIATE_ROWS,
-    DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES, DEFAULT_MAX_READ_RESULT_ROWS,
-    DEFAULT_PESSIMISTIC_LOCK_TIMEOUT, DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES,
-    DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY, DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES,
-    HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION, HAWDB_LIGHTNING_GRAPH_STREAM_FORMAT_VERSION,
+    StorageResourceProfileReport, SynchronousSchemaCheckpointMemoryReport, SystemSchemaMigration,
+    SystemSchemaRegistry, SystemSchemaStatus, SystemSchemaUpgradeReport, TransactionCommitResult,
+    TransactionIsolation, TransactionReadDependencyLimits, TransactionReadDependencyUsage,
+    WalGroupCommitActivation, WalGroupCommitAdaptiveColdStartEvidence,
+    WalGroupCommitAdaptivePolicyEvidence, WalGroupCommitAdaptiveSteadyStateEvidence,
+    WalGroupCommitConfig, WalGroupCommitDelayPolicy, WalGroupCommitEvidence,
+    WalGroupCommitSnapshot, WalGroupCommitTailLatencyEvidence, WalGroupCommitWaitDecision,
+    DEFAULT_MAX_READ_INTERMEDIATE_ROWS, DEFAULT_MAX_READ_RESULT_PAYLOAD_BYTES,
+    DEFAULT_MAX_READ_RESULT_ROWS, DEFAULT_PESSIMISTIC_LOCK_TIMEOUT,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_BYTES, DEFAULT_WAL_GROUP_COMMIT_MAX_DELAY,
+    DEFAULT_WAL_GROUP_COMMIT_MAX_ENTRIES, HAWDB_LIGHTNING_BOOTSTRAP_PROTOCOL_VERSION,
+    HAWDB_LIGHTNING_GRAPH_STREAM_FORMAT_VERSION,
     HAWDB_LIGHTNING_INITIAL_IMPORT_DURABLE_STATE_PROTOCOL,
     HAWDB_LIGHTNING_RELATIONAL_STREAM_FORMAT_VERSION, SLOW_QUERY_LOG_EVENT_PROTOCOL,
     STORAGE_RESOURCE_PROFILE_PROTOCOL,
@@ -225,6 +234,10 @@ pub use api::{
     RetainedQueryBatch, RetainedQueryCursor, RetainedQueryError, RetainedQueryOptions,
     RetainedQueryProfile, RetainedQueryStatus,
 };
+pub use api::{
+    AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
+};
+pub use api::{GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState};
 pub use api::{
     OptimizerQualificationAttemptLimits, OptimizerQualificationCandidateKind,
     OptimizerQualificationCandidateOutput, OptimizerQualificationCandidateRequest,
@@ -286,15 +299,16 @@ pub use embedded::{
     EmbeddedDeploymentProfile, EmbeddedQueryError, EmbeddedRuntimeResources, HawDBEmbedded,
     HawDBEmbeddedOpenOptions,
 };
+pub use embedded_concurrent::HawDBConcurrentEmbedded;
 pub use embedded_store::{
     bounded_read_evidence_json, bounded_read_evidence_json_with_route_readiness,
     bounded_read_evidence_json_with_routes, graph_config, graph_config_with_search_mode,
     graph_read_route_catalog_digest, graph_read_route_spec, graph_read_route_spec_json,
     graph_read_route_specs_json, required_query_families_for_route,
-    search_candidate_shadow_evidence_json, source_mutation_dual_write_evidence_all_ready,
-    source_mutation_dual_write_readiness, source_mutation_family_requirements,
-    BackgroundMaintenanceReport, BoundedSearchCandidateOutput, CutoverControls,
-    CutoverControlsReport, DefinedSearchProjectionConsumer, EmbeddedGraph,
+    search_candidate_shadow_evidence_json, search_projection_delta_bytes,
+    source_mutation_dual_write_evidence_all_ready, source_mutation_dual_write_readiness,
+    source_mutation_family_requirements, BackgroundMaintenanceReport, BoundedSearchCandidateOutput,
+    CutoverControls, CutoverControlsReport, DefinedSearchProjectionConsumer, EmbeddedGraph,
     EmbeddedOptimizerCardinalityEstimate, EmbeddedOptimizerCardinalityEstimateScope,
     EmbeddedProductionStatus, EmbeddedQueryExecutionPath, EmbeddedQueryOutput, EmbeddedQueryReport,
     EmbeddedQueryReportOptions, EmbeddedReadOptions, EmbeddedReadOutput, EmbeddedReadReport,
@@ -314,41 +328,46 @@ pub use embedded_store::{
     SearchCandidateFieldSummary, SearchCandidateFilterPushdownEvidence, SearchCandidateOutput,
     SearchCandidateReadinessOptions, SearchCandidateReadinessReport, SearchCandidateReport,
     SearchCandidateRequest, SearchCandidateShadowAccumulator, SearchCandidateShadowEvidence,
-    SearchHydrationOutput, SearchProjection, SearchProjectionDocumentLookup,
-    SearchProjectionOpenMode, SearchProjectionRebuildOptions, SearchProjectionRebuildPhase,
-    SearchProjectionRebuildProgress, SearchProjectionRebuildReport, SearchProjectionRebuildSource,
-    SearchProjectionRebuildVerification, SearchProjectionRole, SlowQueryReport,
-    SlowQueryReportRecord, SourceMutationDualWriteEvidence, SourceMutationDualWriteReadinessReport,
-    SourceMutationFamilyRequirement, StorageLifecycleActionKind, StorageLifecycleDecision,
-    WorkControl, BOUNDED_READ_EVIDENCE_PROTOCOL, CUTOVER_CONTROLS_PROTOCOL,
-    GRAPH_READ_ROUTE_CATALOG_VERSION, LIBRARY_READINESS_PROTOCOL,
-    MAX_SEARCH_PROJECTION_MARKER_REASON_BYTES, NOWLEDGE_QUERY_RUNTIME_PREFLIGHT_PROTOCOL,
-    OPEN_REPORT_PROTOCOL, OPERATIONS_READINESS_PROTOCOL, PRODUCTION_STATUS_PROTOCOL,
-    QUERY_REPORT_PROTOCOL, READINESS_DASHBOARD_PROTOCOL, READ_REPORT_PROTOCOL,
-    READ_SNAPSHOT_REPORT_PROTOCOL, REQUIRED_BOUNDED_READ_ROUTES, REQUIRED_SOURCE_MUTATION_FAMILIES,
-    RETRIEVAL_REPORT_PROTOCOL, RUNTIME_STATUS_PROTOCOL, SEARCH_CANDIDATE_EVIDENCE_ROUTE,
-    SEARCH_CANDIDATE_EVIDENCE_SOURCE, SEARCH_CANDIDATE_PRIMARY_ENGINE,
-    SEARCH_CANDIDATE_READINESS_PROTOCOL, SEARCH_CANDIDATE_REPORT_PROTOCOL,
-    SEARCH_CANDIDATE_SHADOW_ENGINE, SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL,
-    SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE, SEARCH_CANDIDATE_TRACE_PRIMARY_ENGINE,
-    SEARCH_CANDIDATE_TRACE_SHADOW_ENGINE, SEARCH_ROUTE, SERVING_PATH_READINESS_PROTOCOL,
-    SLOW_QUERY_REPORT_PROTOCOL, SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL,
-    SOURCE_MUTATION_FAMILY_CONTENT_REFRESH_REPARSE, SOURCE_MUTATION_FAMILY_GRAPH_DELETE,
-    SOURCE_MUTATION_FAMILY_INDEXED_TRANSITION, SOURCE_MUTATION_FAMILY_INGEST_CREATE,
-    SOURCE_MUTATION_FAMILY_LIFECYCLE, SOURCE_MUTATION_FAMILY_PATCH_DELETE,
-    SOURCE_MUTATION_FAMILY_REVISION_EDGES, SOURCE_MUTATION_FAMILY_SEARCH_PROJECTION_EFFECTS,
-    STORAGE_LIFECYCLE_DECISION_PROTOCOL,
+    SearchHydrationOutput, SearchMaintenanceAdmission, SearchProjection,
+    SearchProjectionChangeBatchProbe, SearchProjectionDocumentLookup, SearchProjectionOpenMode,
+    SearchProjectionRebuildOptions, SearchProjectionRebuildPhase, SearchProjectionRebuildProgress,
+    SearchProjectionRebuildReport, SearchProjectionRebuildSource,
+    SearchProjectionRebuildVerification, SearchProjectionRefreshFailure, SearchProjectionRole,
+    SlowQueryReport, SlowQueryReportRecord, SourceMutationDualWriteEvidence,
+    SourceMutationDualWriteReadinessReport, SourceMutationFamilyRequirement,
+    StorageLifecycleActionKind, StorageLifecycleDecision, WorkControl,
+    BOUNDED_READ_EVIDENCE_PROTOCOL, CUTOVER_CONTROLS_PROTOCOL, GRAPH_READ_ROUTE_CATALOG_VERSION,
+    LIBRARY_READINESS_PROTOCOL, MAX_SEARCH_PROJECTION_MARKER_REASON_BYTES,
+    NOWLEDGE_QUERY_RUNTIME_PREFLIGHT_PROTOCOL, OPEN_REPORT_PROTOCOL, OPERATIONS_READINESS_PROTOCOL,
+    PRODUCTION_STATUS_PROTOCOL, QUERY_REPORT_PROTOCOL, READINESS_DASHBOARD_PROTOCOL,
+    READ_REPORT_PROTOCOL, READ_SNAPSHOT_REPORT_PROTOCOL, REQUIRED_BOUNDED_READ_ROUTES,
+    REQUIRED_SOURCE_MUTATION_FAMILIES, RETRIEVAL_REPORT_PROTOCOL, RUNTIME_STATUS_PROTOCOL,
+    SEARCH_CANDIDATE_EVIDENCE_ROUTE, SEARCH_CANDIDATE_EVIDENCE_SOURCE,
+    SEARCH_CANDIDATE_PRIMARY_ENGINE, SEARCH_CANDIDATE_READINESS_PROTOCOL,
+    SEARCH_CANDIDATE_REPORT_PROTOCOL, SEARCH_CANDIDATE_SHADOW_ENGINE,
+    SEARCH_CANDIDATE_SHADOW_EVIDENCE_PROTOCOL, SEARCH_CANDIDATE_TRACE_EVIDENCE_SOURCE,
+    SEARCH_CANDIDATE_TRACE_PRIMARY_ENGINE, SEARCH_CANDIDATE_TRACE_SHADOW_ENGINE, SEARCH_ROUTE,
+    SERVING_PATH_READINESS_PROTOCOL, SLOW_QUERY_REPORT_PROTOCOL,
+    SOURCE_MUTATION_DUAL_WRITE_READINESS_PROTOCOL, SOURCE_MUTATION_FAMILY_CONTENT_REFRESH_REPARSE,
+    SOURCE_MUTATION_FAMILY_GRAPH_DELETE, SOURCE_MUTATION_FAMILY_INDEXED_TRANSITION,
+    SOURCE_MUTATION_FAMILY_INGEST_CREATE, SOURCE_MUTATION_FAMILY_LIFECYCLE,
+    SOURCE_MUTATION_FAMILY_PATCH_DELETE, SOURCE_MUTATION_FAMILY_REVISION_EDGES,
+    SOURCE_MUTATION_FAMILY_SEARCH_PROJECTION_EFFECTS, STORAGE_LIFECYCLE_DECISION_PROTOCOL,
 };
 #[cfg(feature = "tokio-runtime")]
 pub use embedded_tokio::{
     HawDBTokioEmbedded, HawDBTokioEmbeddedError, TokioQueryBatchStream, TokioQueryStreamOptions,
 };
 pub use error::{
-    FileDescriptorError, HawDBError, ReadBudgetError, ReadBudgetResource, RelationalErrorKind,
-    RelationalErrorSurface, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result,
-    RuntimeAdmissionRefusal, SearchProjectionEpochAdvanceRefusal, SearchProjectionRebuildRefusal,
-    StorageFormatError, TransactionRetryError, TransactionRetryReason, WalRecordLimit,
-    WalRecordLimitError, APPEND_WAL_FORMAT, LOGICAL_DUMP_FORMAT,
+    CheckpointCaptureLimit, CheckpointCaptureLimitError, FileDescriptorError, HawDBError,
+    LiveOverlayKind, LiveOverlayLimitError, OutOfCoreDeltaLimitCause, OutOfCoreDeltaLimitError,
+    ReadBudgetError, ReadBudgetResource, RelationalErrorKind, RelationalErrorSurface,
+    ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
+    SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
+    SearchProjectionRebuildReason, SearchProjectionRebuildRefusal, StorageFormatError,
+    StoragePermissionReason, TransactionRetryError, TransactionRetryReason, WalLimitCause,
+    WalLimitError, WalRecordLimit, WalRecordLimitError, APPEND_WAL_FORMAT,
+    GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY, LOGICAL_DUMP_FORMAT,
     RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
     RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
     STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,
@@ -398,13 +417,14 @@ pub use hawdb_core::{
     GraphRagQueryParameterRequirement, GraphRagQueryPattern, GraphRagQueryPredicate,
     GraphRagQueryPredicateOperator, GraphRagQueryProjection, GraphRagRelationshipTypeSummary,
     GraphRagRouteSummary, GraphRagSchemaContext, GraphRagSchemaContextOptions,
-    GraphRagSchemaContextTruncation, RuntimeCancellationReason, RuntimeCancellationToken,
-    RuntimeCapabilities, RuntimeCapability, RuntimeIoWaveController, RuntimeIoWaveError,
-    RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeMemoryController, RuntimeMemoryError,
-    RuntimeMemoryPermit, RuntimeMemoryReservation, RuntimeMemoryTarget, RuntimeTaskContext,
-    DEFAULT_GRAPH_RAG_MAX_COMMON_PATHS, DEFAULT_GRAPH_RAG_MAX_LABELS,
-    DEFAULT_GRAPH_RAG_MAX_PROPERTIES_PER_SUBJECT, DEFAULT_GRAPH_RAG_MAX_RELATIONSHIP_TYPES,
-    DEFAULT_GRAPH_RAG_MAX_ROUTES, GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL, MAX_GRAPH_RAG_QUERY_LIMIT,
+    GraphRagSchemaContextTruncation, RuntimeAdmissionTrace, RuntimeAdmissionWait,
+    RuntimeCancellationReason, RuntimeCancellationToken, RuntimeCapabilities, RuntimeCapability,
+    RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire,
+    RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryReservation,
+    RuntimeMemoryTarget, RuntimeTaskContext, DEFAULT_GRAPH_RAG_MAX_COMMON_PATHS,
+    DEFAULT_GRAPH_RAG_MAX_LABELS, DEFAULT_GRAPH_RAG_MAX_PROPERTIES_PER_SUBJECT,
+    DEFAULT_GRAPH_RAG_MAX_RELATIONSHIP_TYPES, DEFAULT_GRAPH_RAG_MAX_ROUTES,
+    GRAPH_RAG_SCHEMA_CONTEXT_PROTOCOL, MAX_GRAPH_RAG_QUERY_LIMIT,
 };
 pub use hawdb_core::{
     VectorIndexBackend, VectorIndexDescriptor, VectorIndexLsg, VectorIndexTarget,
@@ -429,12 +449,13 @@ pub use hawdb_optimizer::{
 };
 pub use hawdb_plan_cypher::GraphExpansionBudget;
 pub use hawdb_qos::{
-    IoConcurrencyBudget, ProcessMemoryCapabilities, ProcessMemoryPolicy, ProcessMemoryPolicyConfig,
-    ProcessMemoryPolicySnapshot, ProcessMemoryProfile, ProcessMemorySnapshot, RuntimeAdmissionCode,
-    RuntimeAdmissionError, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorLimits,
-    RuntimeGovernorSnapshot, RuntimeIoReservationScope, RuntimeMaintenanceMemoryReport,
-    RuntimeMaintenanceWork, RuntimeMemoryPressure, RuntimeMemorySnapshot, RuntimePermit,
-    RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeRetainedMemory, RuntimeRetainedResult,
+    ActiveBackgroundTask, IoConcurrencyBudget, ProcessMemoryCapabilities, ProcessMemoryPolicy,
+    ProcessMemoryPolicyConfig, ProcessMemoryPolicySnapshot, ProcessMemoryProfile,
+    ProcessMemorySnapshot, RuntimeAdmissionCode, RuntimeAdmissionError, RuntimeAdmissionWaitError,
+    RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorLimits, RuntimeGovernorSnapshot,
+    RuntimeIoReservationScope, RuntimeMaintenanceMemoryReport, RuntimeMaintenanceWork,
+    RuntimeMemoryPressure, RuntimeMemorySnapshot, RuntimePermit, RuntimeResourceBudget,
+    RuntimeResourceSnapshot, RuntimeRetainedMemory, RuntimeRetainedResult,
     RuntimeRetainedResultError, RuntimeRetainedResultResource, RuntimeRetainedResultSnapshot,
     RuntimeTelemetryEvent, RuntimeTelemetryEventKind, RuntimeTelemetrySink, RuntimeWorkKind,
     RuntimeWorkPriority, RuntimeWorkRequest, StorageDeviceDiscoverySource, StorageDeviceProfile,
@@ -446,8 +467,9 @@ pub use hawdb_readiness::embedded_query_path::{
 pub use hawdb_readiness::query_runtime_preflight::parse_query_runtime_preflight_probes;
 #[cfg(feature = "tokio-runtime")]
 pub use hawdb_runtime_tokio::{
-    TokioRuntimeAdapter, TokioRuntimeConfig, TokioRuntimeError, TokioRuntimeOwnership,
-    TokioSegmentReadExecutionError, TokioSegmentReadExecutor, TokioTaskError,
+    QuerySchedulingSnapshot, TokioRuntimeAdapter, TokioRuntimeConfig, TokioRuntimeError,
+    TokioRuntimeOwnership, TokioSegmentReadExecutionError, TokioSegmentReadExecutor,
+    TokioTaskError,
 };
 pub use hawdb_search::{SearchQueryError, SearchQueryResult, SearchRetainedOutput};
 pub use hawdb_storage::file_descriptors::FileDescriptorMetrics;
@@ -460,6 +482,14 @@ pub use hawdb_storage::projection_generation::{
     ProjectionGenerationReadLimits, ProjectionGenerationReadReport, ProjectionGenerationReader,
     ProjectionGenerationSeal, ProjectionGenerationState, ProjectionGenerationStatus,
     ProjectionGenerationStore, ProjectionGenerationWriter, SealedProjectionGeneration,
+};
+/// Default admission envelopes of the relational live overlays: a commit
+/// whose row or index changes would exceed them must wait for a checkpoint
+/// to drain the overlay. Hosts that page large writes size their pages from
+/// these (#11616 in nowledge-co/mem).
+pub use hawdb_storage::relational::{
+    DEFAULT_MAX_RELATIONAL_INDEX_CHANGES, DEFAULT_MAX_RELATIONAL_INDEX_CHANGE_BYTES,
+    DEFAULT_MAX_RELATIONAL_ROW_CHANGES, DEFAULT_MAX_RELATIONAL_ROW_CHANGE_BYTES,
 };
 pub use hawdb_storage::scan::ScanPredicate;
 #[cfg(feature = "vector-search")]
@@ -593,12 +623,12 @@ pub use search::{
     SearchProjectionDelta, SearchProjectionDeltaReport, SearchProjectionEpochAdvanceReport,
     SearchProjectionFreshness, SearchProjectionKind, SearchProjectionProbeOptions,
     SearchProjectionQualificationIdentity, SearchProjectionRow, SearchProjectionScanBudget,
-    SearchProjectionScanReport, SearchQueryOptions, SearchRangeReadConfig, SearchRebuildOptions,
-    SearchRebuildSummary, SearchResultSet, SearchRetrieverCandidateSetReport,
-    SearchScoredCandidate, SearchStagingCleanupReport, SearchTextSeedOutput, SearchTextSeedReport,
-    SearchTopKScoreParity, SearchTruncationReasonCode, SearchUnorderedMutationLimits,
-    SearchUnorderedMutationReport, SearchVectorScoring, SearchVerifiedBody,
-    VectorProjectionQualificationIdentity, VectorProjectionResourceEvidence,
+    SearchProjectionScanReport, SearchProjectionSegmentCounts, SearchQueryOptions,
+    SearchRangeReadConfig, SearchRebuildOptions, SearchRebuildSummary, SearchResultSet,
+    SearchRetrieverCandidateSetReport, SearchScoredCandidate, SearchStagingCleanupReport,
+    SearchTextSeedOutput, SearchTextSeedReport, SearchTopKScoreParity, SearchTruncationReasonCode,
+    SearchUnorderedMutationLimits, SearchUnorderedMutationReport, SearchVectorScoring,
+    SearchVerifiedBody, VectorProjectionQualificationIdentity, VectorProjectionResourceEvidence,
     VectorRecallProductionQualificationReport, VectorRecallValidationBlocker,
     VectorRecallValidationOptions, VectorRecallValidationReport, VectorSearchExecutionOptions,
     VectorSearchKernelPreference, DEFAULT_VECTOR_SEARCH_WORKING_BYTES,
@@ -634,44 +664,46 @@ pub use search_route_ownership::{
 };
 pub use storage_recovery_evidence::nowledge_storage_recovery_evidence_json;
 pub use store::{
-    restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
-    AdjacencyConsolidationReport, AdjacencyDirection, AdjacencyGroupConsistencyMismatch,
-    AdjacencyGroupKey, AdjacencyGroupStats, AdjacencyLayout, AppendGeneratedRow,
-    AppendMutationOutcome, AppendOrderMode, AppendSegmentReadOutput, AppendStorageResidencyReport,
-    AppendTableRow, AppendTableSchema, AppendTransaction, AppendWrite,
-    BasicStatisticsConsistencyReport, ColumnarShadowCheckpointReport,
-    ColumnarShadowCheckpointStatus, ColumnarShadowRecoveryStatus, DatabaseDoctor,
-    DegreeStatisticsConsistencyReport, DegreeStatisticsEntry, DegreeStatisticsKey,
+    restore_storage_backup, storage_pressure_defer_bytes, AdjacencyConsistencyReport,
+    AdjacencyConsolidationPlan, AdjacencyConsolidationReport, AdjacencyDirection,
+    AdjacencyGroupConsistencyMismatch, AdjacencyGroupKey, AdjacencyGroupStats, AdjacencyLayout,
+    AppendGeneratedRow, AppendMutationOutcome, AppendOrderMode, AppendSegmentReadOutput,
+    AppendStorageResidencyReport, AppendTableRow, AppendTableSchema, AppendTransaction,
+    AppendWrite, BasicStatisticsConsistencyReport, CheckpointGenerationRetention,
+    ColumnarShadowCheckpointReport, ColumnarShadowCheckpointStatus, ColumnarShadowRecoveryStatus,
+    DatabaseDoctor, DegreeStatisticsConsistencyReport, DegreeStatisticsEntry, DegreeStatisticsKey,
     DerivedArtifactBranchSource, DerivedArtifactHealth, DerivedArtifactHealthReport,
     DerivedArtifactHealthState, DerivedArtifactKind, DerivedArtifactRebuildOptions,
     DerivedArtifactRepairPlan, DerivedArtifactRepairReport,
     DistinctValueStatisticsConsistencyReport, DurabilityPolicy, FileSegmentRangeReader,
-    GraphIndexReadMetricsSnapshot, KernelWriteBatch, MutationSummary,
-    OptimizerStatisticsRefreshOptions, OptimizerStatisticsRefreshReport, OrderedAdjacencyEntry,
-    PersistentGraphIndexClass, PropertyIndexConsistencyReport, PublishedReadView, RecoveryMode,
-    RelationalColumnSchema, RelationalConstraintQualificationProbeReport,
-    RelationalConstraintQualificationReport, RelationalConstraintQualificationUse,
-    RelationalIndexArtifactMetadata, RelationalIndexGenerationArtifacts, RelationalIndexMode,
-    RelationalIndexQualificationProbeKind, RelationalIndexQualificationProbeReport,
-    RelationalIndexReadLimits, RelationalIndexReadReport, RelationalIndexReadViewBackendReport,
-    RelationalIndexReadViewReport, RelationalIndexRecoveryReadReport,
-    RelationalIndexStorageResidencyReport, RelationalIndexViewQualificationOptions,
-    RelationalIndexViewQualificationReport, RelationalKey, RelationalOverflowCompactionConfig,
-    RelationalOverflowCompactionReport, RelationalRow, RelationalRowPageCompactionConfig,
-    RelationalRowPageCompactionReport, RelationalRowPageRecoveryStatus,
-    RelationalRowStorageResidencyReport, RelationalScalarType, RelationalValue,
-    SearchProjectionChangefeedReadiness, SearchProjectionChangefeedStatus,
+    GraphIndexReadMetricsSnapshot, KernelWriteBatch, LiveOverlayReport, MutationSummary,
+    OptimizerStatisticsMaintenanceReport, OptimizerStatisticsPath,
+    OptimizerStatisticsRecomputeCounts, OptimizerStatisticsRefreshOptions,
+    OptimizerStatisticsRefreshReport, OrderedAdjacencyEntry, PersistentGraphIndexClass,
+    PropertyIndexConsistencyReport, PublishedReadView, RecoveryMode, RelationalColumnSchema,
+    RelationalConstraintQualificationProbeReport, RelationalConstraintQualificationReport,
+    RelationalConstraintQualificationUse, RelationalIndexArtifactMetadata,
+    RelationalIndexGenerationArtifacts, RelationalIndexMode, RelationalIndexQualificationProbeKind,
+    RelationalIndexQualificationProbeReport, RelationalIndexReadLimits, RelationalIndexReadReport,
+    RelationalIndexReadViewBackendReport, RelationalIndexReadViewReport,
+    RelationalIndexRecoveryReadReport, RelationalIndexStorageResidencyReport,
+    RelationalIndexViewQualificationOptions, RelationalIndexViewQualificationReport, RelationalKey,
+    RelationalOverflowCompactionConfig, RelationalOverflowCompactionReport, RelationalRow,
+    RelationalRowPageCompactionConfig, RelationalRowPageCompactionReport,
+    RelationalRowPageRecoveryStatus, RelationalRowStorageResidencyReport, RelationalScalarType,
+    RelationalValue, SearchProjectionChangefeedReadiness, SearchProjectionChangefeedStatus,
     SearchProjectionMutationId, SegmentBytes, SegmentCacheSnapshot, SegmentRangeReader,
     SegmentReadError, SegmentReadExecutionError, SegmentReadExecutionReport, SegmentReadExecutor,
     SegmentReadPayload, SegmentReadRange, SegmentReadSchedule, SegmentReadScheduler,
     SegmentReadWave, StorageBackupReport, StorageDebtController, StorageOpenTimings,
     StoragePressureReasonCode, StoragePressureSignals, StoragePressureSnapshot,
     StoragePressureState, StorageReclamationWatermark, StorageRecoveryReport, StorageResidencyMode,
-    StorageResidencyReport, StorageRestoreReport, StorageScrubReport, WalDoctorOptions,
-    WalRepairAcknowledgement, WalReplayConfig, WalTailRepairPlan, WalTailRepairReason,
-    WalTailRepairReport, DENSE_ADJACENCY_DEGREE_THRESHOLD, DERIVED_ARTIFACT_REPAIR_PROTOCOL,
-    RELATIONAL_CONSTRAINT_QUALIFICATION_PROTOCOL, RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL,
-    STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION, STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION,
+    StorageResidencyReport, StorageRestoreReport, StorageScrubReport, UnservedGraphPropertyIndex,
+    WalDoctorOptions, WalRepairAcknowledgement, WalReplayConfig, WalTailRepairPlan,
+    WalTailRepairReason, WalTailRepairReport, DENSE_ADJACENCY_DEGREE_THRESHOLD,
+    DERIVED_ARTIFACT_REPAIR_PROTOCOL, RELATIONAL_CONSTRAINT_QUALIFICATION_PROTOCOL,
+    RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL, STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION,
+    STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION, SYNC_STATISTICS_MAX_RECORDS,
     WAL_DOCTOR_REPAIR_PROTOCOL,
 };
 #[cfg(feature = "opentelemetry")]

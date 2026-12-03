@@ -44,6 +44,7 @@ fn account_refusal_preserves_text_origin_and_all_counters() {
             budget: 8,
             budget_option: "ExecutionMemoryConfig.blocking_operator_bytes",
             message: message.into(),
+            retryable: false,
         }
     );
     assert_eq!(ledger.snapshot(), before);

@@ -74,6 +74,8 @@ impl SealedBranchSource {
 /// The selected mutable branch binding, separate from its immutable lineage.
 #[derive(Debug, Clone)]
 pub(super) struct BranchRuntimeBinding {
+    pub(super) block_mark_progress:
+        Arc<std::sync::Mutex<crate::immutable_object::BlockMarkProgress>>,
     catalog_path: PathBuf,
     immutable_store_root: PathBuf,
     head_path: PathBuf,
@@ -105,6 +107,28 @@ impl BranchRuntimeBinding {
     pub(super) fn metadata_revision(&self) -> u64 {
         self.metadata_revision
     }
+
+    /// The durable manifest the branch head on disk publishes: head, then
+    /// its sealed root, then that root's manifest object. Branch-root stores
+    /// have no local `manifest.hawdb`; this is their published state (#2081).
+    pub(super) fn published_manifest(&self) -> Result<DurableManifest> {
+        let head = branch_head::read_branch_head(&self.head_path)
+            .map_err(HawDBError::from_storage_error)?;
+        let objects = ImmutableObjectStore::open(&self.immutable_store_root)
+            .map_err(HawDBError::from_storage_error)?;
+        let root = SealedRoot::decode(
+            &objects
+                .read(head.sealed_root)
+                .map_err(HawDBError::from_storage_error)?,
+        )
+        .map_err(HawDBError::from_storage_error)?;
+        let bytes = objects
+            .read(root.durable_manifest)
+            .map_err(HawDBError::from_storage_error)?;
+        DurableManifest::decode(
+            std::str::from_utf8(&bytes).map_err(HawDBError::from_storage_error)?,
+        )
+    }
 }
 
 /// A prepared immutable-root handoff. The successor WAL exists and is durable,
@@ -114,6 +138,9 @@ pub struct PreparedImmutableRootHandoff {
     pub root: SealedRoot,
     pub rotation: PreparedWalRotation,
     pub immutable_store_root: PathBuf,
+    // Preserve completed namespace barriers through this single handoff.
+    // Object validation and final publication barriers still run at completion.
+    objects: ImmutableObjectStore,
     // A prepared candidate can outlive the exclusive borrow of its writer.
     // Keep maintenance from treating that writer as the only reachability pin.
     _source_lease: Option<Arc<DatabaseDirectoryLease>>,
@@ -258,9 +285,10 @@ impl GraphStore {
     pub(super) fn prepare_checkpoint_branch_root(
         &self,
         manifest: DurableManifest,
-        work: Option<&crate::background::CheckpointWorkContext>,
+        verified_block: Option<&crate::checkpoint_block_publication::VerifiedGeneration>,
+        task: &crate::background::CheckpointWorkContext,
     ) -> Result<Option<PreparedCheckpointBranchRoot>> {
-        let work = crate::immutable_object::BlockWork(work);
+        let work = crate::immutable_object::BlockWork(Some(task));
         let durable = self.durable.as_ref().ok_or_else(|| {
             HawDBError::StorageIntegrity("checkpoint root has no durable store".into())
         })?;
@@ -277,7 +305,23 @@ impl GraphStore {
                 })?
                 .registry(),
         );
-        let publication = registry.publication()?;
+        let publication = work.block(HawDBError::from_storage_error, || {
+            registry.try_publication().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    HawDBError::from_storage_error(task.record_failure(
+                        crate::background::CheckpointWorkError::Contended(
+                            "candidate root publication",
+                        ),
+                    ))
+                } else if let Some(resource) = hawdb_core::error::file_descriptor_error(&error) {
+                    HawDBError::from_storage_error(task.record_failure(
+                        crate::background::CheckpointWorkError::FileDescriptors(resource),
+                    ))
+                } else {
+                    HawDBError::from_storage_error(error)
+                }
+            })
+        })?;
         publication.check_capacity()?;
         let mut objects = ImmutableObjectStore::open(&branch.immutable_store_root)
             .map_err(HawDBError::from_storage_error)?;
@@ -291,17 +335,33 @@ impl GraphStore {
         objects
             .publish(durable_manifest, &manifest_bytes)
             .map_err(HawDBError::from_storage_error)?;
+        let block_manifest = manifest.checkpoint_block_manifest_reference();
         let plan = durable.checkpoint_closure_plan_with_work(manifest, work)?;
         let checkpoint_bindings = checkpoint_artifact_bindings(&durable.root_path, plan.inputs())?;
         let closure = plan
-            .publish_with_work(&mut objects, work)
+            .publish_sealed_with_work(&mut objects, work)
             .map_err(HawDBError::from_storage_error)?;
+        let checkpoint_references = closure.references;
+        if let Some(block_manifest) = block_manifest {
+            verified_block
+                .ok_or_else(|| {
+                    HawDBError::StorageIntegrity(
+                        "candidate block generation has no complete verification receipt".into(),
+                    )
+                })?
+                .require_target(&objects, block_manifest, task)
+                .map_err(crate::checkpoint_block_publication::CheckpointBlockPublicationError::into_checkpoint_read_error)?;
+            // The durable manifest is the block-generation root. Its dynamic
+            // closure is expanded by reclamation and backup; flattening every
+            // block/page into this legacy artifact list both violates its kind
+            // contract and exhausts its 4096-reference limit on large stores.
+        }
         let root = SealedRoot {
             checkpoint_epoch: manifest.checkpoint_commit_epoch,
             commit_epoch: manifest.checkpoint_commit_epoch,
             wal_replay_start_lsn: manifest.wal_replay_start_lsn,
             durable_manifest,
-            checkpoint_references: closure.references,
+            checkpoint_references,
             checkpoint_bindings,
             sealed_wals: Vec::new(),
         };
@@ -435,6 +495,7 @@ impl GraphStore {
             &branch.head,
             limits,
             crate::branch_reclamation::ReclamationTrigger::Explicit,
+            crate::branch_reclamation::BlockReclamationWork::new(&branch.block_mark_progress, None),
         )?;
         durable.record_object_reclamation(&report);
         Ok(report)
@@ -445,13 +506,64 @@ impl GraphStore {
     /// Like every automatic pass, a failure is recorded, never returned.
     #[doc(hidden)]
     pub fn retry_pending_object_reclamation(&self) {
+        self.retry_pending_object_reclamation_with_work_context(
+            &crate::background::CheckpointWorkContext::default(),
+        );
+    }
+
+    /// Retry object debt with caller cancellation; GC is concurrency-controlled.
+    #[doc(hidden)]
+    pub fn retry_pending_object_reclamation_with_work_context(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+    ) {
         if self.ensure_usable().is_err() {
             return;
         }
         if let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
         {
-            durable.retry_object_reclamation(owner);
+            durable.retry_object_reclamation(owner, Some(work));
         }
+    }
+
+    /// Runs the automatic immutable-object pass (#1736/#1743) now, for an
+    /// owner that just discarded an unpublished checkpoint candidate (#2081).
+    /// The candidate's root registration must already be dropped. The pass
+    /// marks every live root under the catalog metadata lock and removes only
+    /// unmarked objects, so content another head, reader, candidate or handoff
+    /// still references is kept; an active branch owner without a root
+    /// registry defers the whole pass.
+    ///
+    /// It never waits for a lock: the catalog metadata lock and every branch
+    /// directory lease are only try-acquired (the in-process lease registry
+    /// is a short, I/O-free critical section). A busy lock defers the pass as
+    /// retryable object debt, which a later discard, publication or
+    /// checkpoint request retries. Failures are recorded, never returned.
+    /// Returns how long the pass held the catalog metadata lock, if it ran.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_checkpoint_objects(&self) -> Option<std::time::Duration> {
+        self.reclaim_discarded_checkpoint_objects_with_work_context(
+            &crate::background::CheckpointWorkContext::default(),
+        )
+    }
+
+    /// Direct discard cleanup with caller cancellation. Automatic marking has
+    /// no byte or memory ceiling; it shares the native project GC lease.
+    #[doc(hidden)]
+    pub fn reclaim_discarded_checkpoint_objects_with_work_context(
+        &self,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Option<std::time::Duration> {
+        if self.ensure_usable().is_err() {
+            return None;
+        }
+        let (Some(durable), Some(owner)) = (self.durable.as_ref(), self.branch_lease.as_deref())
+        else {
+            return None;
+        };
+        durable
+            .reclaim_unreachable_objects_now(owner, Some(work))
+            .map(std::time::Duration::from_micros)
     }
 
     #[doc(hidden)]
@@ -1241,9 +1353,9 @@ impl GraphStore {
             )));
         }
         if read_only && request.replay_config.recovery_mode == RecoveryMode::AutoRepairTornTail {
-            return Err(BranchAdmissionError::Recovery(HawDBError::Storage(
-                "automatic WAL tail repair requires a writable database open".into(),
-            )));
+            return Err(BranchAdmissionError::Recovery(HawDBError::ReadOnly {
+                operation: "automatic WAL tail repair (open read-only with RecoveryMode::Strict)",
+            }));
         }
         let before = ready_branch_record_from_project(
             project,
@@ -1294,10 +1406,18 @@ impl GraphStore {
             super::derived_repair::reject_pending_derived_artifact_repair(branch_directory)
                 .map_err(BranchAdmissionError::Recovery)?;
         }
-        let objects =
+        // A read-only admission only reads published objects; it never
+        // creates the object or staging directories (#2029).
+        let objects = if read_only && !derived_repair {
+            ImmutableObjectStore::open_existing(
+                request.immutable_store_root.to_path_buf(),
+                crate::immutable_object::DEFAULT_MAX_OBJECT_BYTES,
+            )
+        } else {
             ImmutableObjectStore::open(request.immutable_store_root).map_err(|error| {
                 BranchAdmissionError::Recovery(HawDBError::from_storage_error(error))
-            })?;
+            })?
+        };
         let root_bytes = objects.read(head.sealed_root).map_err(|error| {
             BranchAdmissionError::Recovery(HawDBError::from_storage_error(error))
         })?;
@@ -1396,24 +1516,46 @@ impl GraphStore {
         }
         let result = (|| {
             format_result.map_err(BranchAdmissionError::Recovery)?;
-            mount_branch_runtime(
-                &objects,
-                &root,
-                &runtime_directory,
-                &artifact_directory,
-                derived_repair,
-            )
-            .map_err(BranchAdmissionError::Recovery)?;
             let mut catalog = crate::schema::Catalog::default();
             let manifest_open_started = std::time::Instant::now();
-            let durable = super::durable::DurableStore::open_branch_runtime(
-                &runtime_directory,
-                &artifact_directory,
-                request.durability,
-                request.replay_config,
-                read_only,
-                !derived_repair,
-            )
+            // A read-only admission never touches the disposable runtime
+            // directory: it reads the sealed manifest in memory and treats the
+            // empty WAL anchor as virtual (#2029).
+            let durable = if read_only && !derived_repair {
+                let manifest =
+                    read_only_branch_runtime_manifest(&objects, &root, &artifact_directory)
+                        .map_err(BranchAdmissionError::Recovery)?;
+                super::durable::DurableStore::open_branch_runtime_read_only(
+                    &runtime_directory,
+                    &artifact_directory,
+                    request.immutable_store_root,
+                    request.durability,
+                    request.replay_config,
+                    true,
+                    super::durable::ReadOnlyBranchMount {
+                        manifest,
+                        branch_lease: Arc::clone(&branch_lease),
+                    },
+                )
+            } else {
+                mount_branch_runtime(
+                    &objects,
+                    &root,
+                    &runtime_directory,
+                    &artifact_directory,
+                    derived_repair,
+                )
+                .map_err(BranchAdmissionError::Recovery)?;
+                super::durable::DurableStore::open_branch_runtime(
+                    &runtime_directory,
+                    &artifact_directory,
+                    request.immutable_store_root,
+                    request.durability,
+                    request.replay_config,
+                    read_only,
+                    !derived_repair,
+                )
+            }
             .map_err(BranchAdmissionError::Recovery)?;
             let (mut store, _) = GraphStore::finish_open_with_replay(
                 durable,
@@ -1429,8 +1571,11 @@ impl GraphStore {
                         durable.wal_generation,
                         durable.wal_replay_start_lsn,
                     );
-                    store.storage_recovery_report =
-                        store.replay_wal_interval(catalog, replay_config, &mut source)?;
+                    store.storage_recovery_report = if read_only && !derived_repair {
+                        store.replay_virtual_empty_wal_anchor(replay_config)?
+                    } else {
+                        store.replay_wal_interval(catalog, replay_config, &mut source)?
+                    };
                     store.replay_sealed_wals(
                         catalog,
                         &root,
@@ -1488,7 +1633,12 @@ impl GraphStore {
             if let Some(project) = project {
                 validate_captured_admission_namespace(project, &branch_lease, branch_directory)?;
             }
-            store.branch_root_pin =
+            // A read-only handle holds the branch lease for its lifetime, so
+            // its head and sealed root cannot move or be reclaimed; it
+            // publishes no root pin and never checkpoints (#2029).
+            store.branch_root_pin = if read_only && !derived_repair {
+                None
+            } else {
                 Some(
                     RootRegistry::open(
                         request.catalog_path.parent().ok_or(
@@ -1501,7 +1651,8 @@ impl GraphStore {
                         head.sealed_root,
                     )
                     .map_err(|error| BranchAdmissionError::Recovery(error.into()))?,
-                );
+                )
+            };
             store.storage_recovery_report.open_timings.total_open_micros =
                 super::elapsed_micros(total_open_started);
             Ok((store, catalog))
@@ -1527,6 +1678,7 @@ impl GraphStore {
                 durable.allocation_project = project.cloned();
                 let runtime_owner = durable.retain_admitted_runtime();
                 durable.branch_runtime = Some(BranchRuntimeBinding {
+                    block_mark_progress: Arc::default(),
                     catalog_path: request.catalog_path.to_path_buf(),
                     immutable_store_root: request.immutable_store_root.to_path_buf(),
                     head_path: request.head_path.to_path_buf(),
@@ -1547,10 +1699,16 @@ impl GraphStore {
                 if !matches!(
                     error,
                     BranchAdmissionError::Recovery(HawDBError::UnsupportedStorageFormat(_))
-                ) && project.is_none_or(|project| {
-                    validate_captured_admission_namespace(project, &branch_lease, branch_directory)
+                ) && !(read_only && !derived_repair)
+                    && project.is_none_or(|project| {
+                        validate_captured_admission_namespace(
+                            project,
+                            &branch_lease,
+                            branch_directory,
+                        )
                         .is_ok()
-                }) {
+                    })
+                {
                     cleanup(&runtime_directory);
                 }
                 Err(error)
@@ -1743,6 +1901,7 @@ impl GraphStore {
             root,
             rotation,
             immutable_store_root,
+            objects,
             _source_lease: self.branch_lease.clone(),
             _root_pin: root_pin,
         })
@@ -1829,8 +1988,15 @@ impl GraphStore {
             };
             publication.record_target_head(&target)?;
         }
-        let mut objects = ImmutableObjectStore::open(&prepared.immutable_store_root)
-            .map_err(HawDBError::from_storage_error)?;
+        let mut objects = if prepared.objects.root_path() == prepared.immutable_store_root.as_path()
+        {
+            prepared.objects
+        } else {
+            // The public path can be retargeted by a low-level caller. Never
+            // transfer completed namespace barriers to a different store.
+            ImmutableObjectStore::open(&prepared.immutable_store_root)
+                .map_err(HawDBError::from_storage_error)?
+        };
         let head = branch_head::publish_prepared_wal_rotation_with_root(
             head_path,
             branch_head::PreparedWalRootPublicationRequest {
@@ -2050,19 +2216,41 @@ impl GraphStore {
                     "sealed WAL header differs from its declared interval".to_string(),
                 ));
             }
-            let path = runtime_directory.join("replay.hawdb");
-            fs::write(&path, bytes)?;
-            self.replay_branch_wal_interval(
-                catalog,
-                BranchWalReplayInput {
-                    path: &path,
-                    generation,
-                    start_lsn,
-                    captured_file: None,
-                },
-                replay_config,
-                source,
-            )?;
+            if self
+                .durable
+                .as_ref()
+                .is_some_and(|durable| durable.read_only)
+            {
+                // Replay the verified immutable object in place: a read-only
+                // admission never stages a copy under the runtime (#2029).
+                let path = objects.object_path(interval.object);
+                let mut file = Some(fs::File::open(&path)?);
+                self.replay_branch_wal_interval(
+                    catalog,
+                    BranchWalReplayInput {
+                        path: &path,
+                        generation,
+                        start_lsn,
+                        captured_file: Some(&mut file),
+                    },
+                    replay_config,
+                    source,
+                )?;
+            } else {
+                let path = runtime_directory.join("replay.hawdb");
+                fs::write(&path, bytes)?;
+                self.replay_branch_wal_interval(
+                    catalog,
+                    BranchWalReplayInput {
+                        path: &path,
+                        generation,
+                        start_lsn,
+                        captured_file: None,
+                    },
+                    replay_config,
+                    source,
+                )?;
+            }
             if self.durable.as_ref().map(|durable| durable.next_lsn) != Some(interval.end_lsn) {
                 return Err(HawDBError::Storage(
                     "sealed WAL replay does not reach the declared interval boundary".to_string(),
@@ -2329,7 +2517,7 @@ fn validate_source_wal(
     )
     .map_err(HawDBError::from_storage_error)?;
     let mut cursor = match crate::wal::WalRecordCursor::open(path, config.max_record_bytes)? {
-        crate::wal::WalOpenOutcome::Cursor(cursor) => cursor,
+        crate::wal::WalOpenOutcome::Cursor(cursor) => *cursor,
         _ => {
             return Err(HawDBError::StorageIntegrity(
                 "source private WAL has an invalid header".into(),
@@ -2545,7 +2733,7 @@ fn publish_sealed_root(
         let plan = durable.checkpoint_closure_plan(manifest)?;
         let bindings = checkpoint_artifact_bindings(&durable.root_path, plan.inputs())?;
         let closure = plan
-            .publish(objects)
+            .publish_sealed_with_work(objects, crate::immutable_object::BlockWork::default())
             .map_err(HawDBError::from_storage_error)?;
         // A new manifest includes its checkpoint replay boundary. Previously
         // sealed intervals are covered and must not be replayed a second time.
@@ -2586,24 +2774,31 @@ fn publish_sealed_root(
     Ok(root)
 }
 
+pub(in crate::store) fn checkpoint_artifact_relative_path<'path>(
+    database_root: &Path,
+    artifact: &'path Path,
+) -> Result<&'path str> {
+    let relative_path = artifact.strip_prefix(database_root).map_err(|_| {
+        HawDBError::Storage(format!(
+            "checkpoint closure artifact {} is outside the database directory",
+            artifact.display()
+        ))
+    })?;
+    relative_path.to_str().ok_or_else(|| {
+        HawDBError::Storage(format!(
+            "checkpoint closure artifact {} has a non-UTF-8 path",
+            artifact.display()
+        ))
+    })
+}
+
 fn checkpoint_artifact_bindings(
     database_root: &Path,
     inputs: &[CheckpointArtifactInput],
 ) -> Result<Vec<CheckpointArtifactBinding>> {
     let mut bindings = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let relative_path = input.path.strip_prefix(database_root).map_err(|_| {
-            HawDBError::Storage(format!(
-                "checkpoint closure artifact {} is outside the database directory",
-                input.path.display()
-            ))
-        })?;
-        let relative_path = relative_path.to_str().ok_or_else(|| {
-            HawDBError::Storage(format!(
-                "checkpoint closure artifact {} has a non-UTF-8 path",
-                input.path.display()
-            ))
-        })?;
+        let relative_path = checkpoint_artifact_relative_path(database_root, &input.path)?;
         bindings.push(CheckpointArtifactBinding {
             relative_path: relative_path.to_string(),
             reference: input.reference,
@@ -2695,7 +2890,7 @@ fn ready_branch_record_from_project(
     match project {
         Some(project) => {
             let catalog = project.locked_catalog().map_err(|error| match error {
-                HawDBError::BranchBusy { resource } => BranchAdmissionError::Busy(resource),
+                HawDBError::BranchBusy { resource, .. } => BranchAdmissionError::Busy(resource),
                 error => BranchAdmissionError::Recovery(error),
             })?;
             ready_branch_record_from_catalog(catalog, branch_id, expected_metadata_revision)
@@ -2818,6 +3013,38 @@ pub(super) fn validate_admission_binding(
     Ok(())
 }
 
+/// The sealed manifest of a read-only branch admission, validated exactly as
+/// [`mount_branch_runtime`] validates it, with checkpoint artifacts mounted as
+/// in-memory immutable-handle aliases. Nothing is written (#2029).
+fn read_only_branch_runtime_manifest(
+    objects: &ImmutableObjectStore,
+    root: &SealedRoot,
+    artifact_directory: &Path,
+) -> Result<DurableManifest> {
+    root.validate().map_err(HawDBError::from_storage_error)?;
+    let bytes = objects
+        .read(root.durable_manifest)
+        .map_err(HawDBError::from_storage_error)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| HawDBError::StorageIntegrity("sealed durable manifest is not UTF-8".into()))?;
+    let manifest = DurableManifest::decode(text)?;
+    if manifest.checkpoint_commit_epoch != root.checkpoint_epoch
+        || manifest.wal_replay_start_lsn != root.wal_replay_start_lsn
+    {
+        return Err(HawDBError::Storage(
+            "sealed root differs from its checkpoint manifest recovery boundary".to_string(),
+        ));
+    }
+    mount_checkpoint_bindings_with_directories(
+        objects,
+        artifact_directory,
+        &root.checkpoint_bindings,
+        None,
+        false,
+    )?;
+    Ok(manifest)
+}
+
 fn mount_branch_runtime(
     objects: &ImmutableObjectStore,
     root: &SealedRoot,
@@ -2851,7 +3078,7 @@ fn mount_branch_runtime(
         objects,
         artifact_directory,
         &root.checkpoint_bindings,
-        derived_repair.then_some(manifest.checkpoint_epoch),
+        derived_repair.then_some(manifest),
     )?;
     // The manifest names the checkpoint's original WAL generation. A seal
     // can omit that empty generation and begin at a newer private generation.
@@ -2872,27 +3099,65 @@ fn mount_checkpoint_bindings(
     objects: &ImmutableObjectStore,
     destination: &Path,
     bindings: &[CheckpointArtifactBinding],
-    derived_repair_generation: Option<u64>,
+    derived_repair_generation: Option<DurableManifest>,
+) -> Result<()> {
+    mount_checkpoint_bindings_with_directories(
+        objects,
+        destination,
+        bindings,
+        derived_repair_generation,
+        true,
+    )
+}
+
+/// Mounts checkpoint artifacts as immutable-handle aliases. Only a writable
+/// mount creates missing parent directories (#2029).
+fn mount_checkpoint_bindings_with_directories(
+    objects: &ImmutableObjectStore,
+    destination: &Path,
+    bindings: &[CheckpointArtifactBinding],
+    derived_repair_generation: Option<DurableManifest>,
+    writable: bool,
 ) -> Result<()> {
     let project = crate::file_descriptors::ProjectFileDescriptors::registered(destination)?;
     let context = crate::file_descriptors::context_for_path(destination)?;
     for binding in bindings {
         let path = destination.join(&binding.relative_path);
-        if let Some(parent) = path.parent() {
+        if writable && let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mounted = project.immutable_handles.mount(
-            &path,
-            crate::immutable_files::ImmutableFileBinding {
-                reference: binding.reference,
-                object_path: objects.object_path(binding.reference),
-            },
-            &context,
-        );
+        let file_binding = crate::immutable_files::ImmutableFileBinding {
+            reference: binding.reference,
+            object_path: objects.object_path(binding.reference),
+        };
+        let mounted = if writable {
+            project
+                .immutable_handles
+                .mount(&path, file_binding, &context)
+        } else {
+            project
+                .immutable_handles
+                .mount_read_only(&path, file_binding, &context)
+        };
         if let Err(error) = mounted {
-            let rebuildable = derived_repair_generation.is_some_and(|generation| {
-                super::derived_repair::rebuildable_artifact_kind(&binding.relative_path, generation)
-                    .is_some()
+            let rebuildable = derived_repair_generation.is_some_and(|manifest| {
+                let graph = manifest
+                    .graph_generation()
+                    .expect("checkpoint has graph identity");
+                super::derived_repair::rebuildable_artifact_kind(&binding.relative_path, graph)
+                    == Some(
+                        super::derived_repair::DerivedArtifactKind::PersistentPropertyProjection,
+                    )
+                    || manifest
+                        .canonical_adjacency_generation_artifacts
+                        .is_some_and(|adjacency| {
+                            super::derived_repair::rebuildable_artifact_kind(
+                                &binding.relative_path,
+                                adjacency.generation,
+                            ) == Some(
+                                super::derived_repair::DerivedArtifactKind::CanonicalAdjacency,
+                            )
+                        })
             });
             // Never reinterpret descriptor exhaustion or another I/O failure
             // as corrupt data. Ordinary admission bypasses no closure member.
@@ -3016,7 +3281,7 @@ fn copy_recovery_container(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::checkpoint_closure::{build_sealed_root, CheckpointClosurePlan};
     use crate::relational::{
@@ -3118,15 +3383,15 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    struct BranchFixture {
+    pub(in crate::store) struct BranchFixture {
         project: PathBuf,
         objects: PathBuf,
         catalog_path: PathBuf,
-        main: branch_catalog::BranchId,
+        pub(in crate::store) main: branch_catalog::BranchId,
     }
 
     impl BranchFixture {
-        fn new() -> Self {
+        pub(in crate::store) fn new() -> Self {
             Self::new_with_index_mode(crate::config::RelationalIndexMode::Materialized)
         }
 
@@ -3217,7 +3482,7 @@ mod tests {
                 .join("branch.head")
         }
 
-        fn admit(
+        pub(in crate::store) fn admit(
             &self,
             id: branch_catalog::BranchId,
             durability: DurabilityPolicy,
@@ -4115,6 +4380,7 @@ mod tests {
 
     mod branch_wal_reclamation;
     mod object_reclamation;
+    mod unpublished_block_publication;
 
     fn write_row(branch: &mut AdmittedBranchStore, body: &str) {
         let (store, catalog) = branch.store_and_catalog_mut();
@@ -4460,6 +4726,186 @@ mod tests {
         }
     }
 
+    /// Branch-root stores publish through their head's sealed root and keep
+    /// no local manifest; discarding the published generation is refused
+    /// there too (#2081).
+    #[test]
+    fn branch_root_discard_refuses_the_published_generation() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        let durable = main.store().durable.as_ref().unwrap();
+        assert!(!durable.root_path.join(MANIFEST_FILE).exists());
+        let published = durable
+            .branch_runtime
+            .as_ref()
+            .unwrap()
+            .published_manifest()
+            .unwrap();
+        let generation = published.checkpoint_generation.unwrap();
+        let checkpoint = durable
+            .root_path
+            .join(crate::artifact_files::checkpoint_generation_file(
+                generation,
+            ));
+        assert!(checkpoint.exists());
+        let error = durable
+            .discard_prepared_checkpoint(generation, &durable.root_path.join("absent-staging"))
+            .unwrap_err();
+        assert!(
+            matches!(error, HawDBError::StorageIntegrity(_)),
+            "{error:?}"
+        );
+        assert!(checkpoint.exists());
+        let nodes = main.store().node_count_for_label(None);
+        drop(main);
+        let main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(main.store().node_count_for_label(None), nodes);
+    }
+
+    fn sealed_roots(fixture: &BranchFixture) -> std::collections::BTreeSet<String> {
+        fs::read_dir(fixture.objects.join("objects/sealed-root"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// The single sealed root added since `before`, and its object closure.
+    fn new_root_closure(
+        fixture: &BranchFixture,
+        before: &std::collections::BTreeSet<String>,
+    ) -> (String, Vec<ObjectReference>) {
+        let after = sealed_roots(fixture);
+        let added: Vec<_> = after.difference(before).cloned().collect();
+        assert_eq!(added.len(), 1, "{added:?}");
+        let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
+        let bytes = fs::read(fixture.objects.join("objects/sealed-root").join(&added[0])).unwrap();
+        let root = SealedRoot::decode(&bytes).unwrap();
+        let mut closure = vec![root.durable_manifest];
+        closure.extend(root.checkpoint_references.iter().copied());
+        closure.extend(root.sealed_wals.iter().map(|wal| wal.object));
+        for reference in &closure {
+            objects.verify_stored(*reference).unwrap();
+        }
+        (added[0].clone(), closure)
+    }
+
+    fn prepare(branch: &AdmittedBranchStore) -> crate::store::CheckpointCandidate {
+        branch
+            .store()
+            .checkpoint_source()
+            .prepare_checkpoint_candidate(branch.catalog())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A discard's object pass (#2081) marks every registered in-progress
+    /// root: candidate B, prepared on another admitted branch, keeps its
+    /// whole closure while candidate A's discard sweeps, and B then
+    /// publishes and reopens normally.
+    #[test]
+    fn discard_sweep_keeps_another_branch_candidate_in_progress() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        fixture.fork(&main, branch_id(2), "child");
+        let mut child = fixture.admit(branch_id(2), DurabilityPolicy::SyncOnEveryWrite);
+        write_row(&mut child, "child-before");
+        let roots = sealed_roots(&fixture);
+        let mut b = prepare(&child);
+        let (b_root, b_closure) = new_root_closure(&fixture, &roots);
+        write_row(&mut child, "child-during");
+        write_row(&mut main, "main-discarded");
+        let roots = sealed_roots(&fixture);
+        let a = prepare(&main);
+        let (a_root, _) = new_root_closure(&fixture, &roots);
+        drop(a);
+        let held = main.store().reclaim_discarded_checkpoint_objects();
+        assert!(held.is_some(), "the pass ran under the metadata lock");
+        let remaining = sealed_roots(&fixture);
+        assert!(
+            !remaining.contains(&a_root),
+            "A's unpublished root was swept"
+        );
+        assert!(remaining.contains(&b_root));
+        let objects = ImmutableObjectStore::open(&fixture.objects).unwrap();
+        for reference in &b_closure {
+            objects
+                .verify_stored(*reference)
+                .unwrap_or_else(|error| panic!("B lost {reference:?}: {error}"));
+        }
+        {
+            let (store, catalog) = child.store_and_catalog_mut();
+            b.catch_up(store).unwrap();
+            b.finish_catch_up().unwrap();
+            *catalog = store
+                .publish_checkpoint_candidate(&mut b, None, &Default::default())
+                .unwrap();
+        }
+        drop(b);
+        let rows = child.store().relational_state().row_count("messages");
+        drop(child);
+        let child = fixture.admit(branch_id(2), DurabilityPolicy::SyncOnEveryWrite);
+        assert_eq!(child.store().relational_state().row_count("messages"), rows);
+        assert_eq!(rows, 3);
+        assert_eq!(main.store().relational_state().row_count("messages"), 2);
+    }
+
+    /// An active branch owner without a root registry cannot describe its
+    /// in-progress roots, so a discard's pass defers entirely (retryable
+    /// debt) and sweeps only once that owner is gone.
+    #[test]
+    fn discard_sweep_defers_for_an_unregistered_active_owner() {
+        let fixture = BranchFixture::new();
+        let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
+        write_schema_and_graph(&mut main);
+        {
+            let (store, catalog) = main.store_and_catalog_mut();
+            store.checkpoint(catalog).unwrap();
+        }
+        fixture.fork(&main, branch_id(2), "child");
+        // A lease on the child branch directory with no root registry.
+        let unregistered =
+            DatabaseDirectoryLease::acquire(fixture.head_path(branch_id(2)).parent().unwrap())
+                .unwrap();
+        write_row(&mut main, "main-discarded");
+        let roots = sealed_roots(&fixture);
+        let a = prepare(&main);
+        let (a_root, _) = new_root_closure(&fixture, &roots);
+        drop(a);
+        assert!(main
+            .store()
+            .reclaim_discarded_checkpoint_objects()
+            .is_none());
+        assert!(sealed_roots(&fixture).contains(&a_root));
+        let durable = main.store().durable.as_ref().unwrap();
+        assert!(durable.generation_reclamation_debt().objects.retry_required);
+        drop(unregistered);
+        assert!(main
+            .store()
+            .reclaim_discarded_checkpoint_objects()
+            .is_some());
+        assert!(!sealed_roots(&fixture).contains(&a_root));
+        assert!(
+            !main
+                .store()
+                .durable
+                .as_ref()
+                .unwrap()
+                .generation_reclamation_debt()
+                .objects
+                .retry_required
+        );
+    }
+
     fn write_checkpoint_candidate_schema(branch: &mut AdmittedBranchStore) {
         let table = RelationalTableSchema {
             materialized_view: None,
@@ -4559,7 +5005,9 @@ mod tests {
             write_row(&mut source, "checkpoint-candidate");
             let source_epoch = source.store().commit_epoch();
             let old_head = *source.head();
-            let pinned_generation = source.store().durable.as_ref().unwrap().checkpoint_epoch;
+            let pinned_generations = crate::read_view::PhysicalGenerationPins::from_views([source
+                .store()
+                .published_read_view()]);
             let captured = source.store().checkpoint_source();
             let mut candidate = captured
                 .prepare_checkpoint_candidate(source.catalog())
@@ -4594,7 +5042,7 @@ mod tests {
                 .publish_checkpoint_candidate(
                     &mut candidate,
                     Some(source_epoch),
-                    &BTreeSet::from([pinned_generation]),
+                    &pinned_generations,
                 )
                 .unwrap();
             assert_eq!(source.head().sealed_root, candidate_root);
@@ -4655,6 +5103,10 @@ mod tests {
                 let original_wal =
                     fs::read(&branch.store().durable.as_ref().unwrap().wal_path).unwrap();
                 let pinned_generation = branch.store().durable.as_ref().unwrap().checkpoint_epoch;
+                let pinned_generations =
+                    crate::read_view::PhysicalGenerationPins::from_views([branch
+                        .store()
+                        .published_read_view()]);
                 let orphan_generation =
                     pinned_generation.max(branch.head().active_wal.generation) + 1;
                 let orphan_path = fixture.head_path(fixture.main).parent().unwrap().join(
@@ -4712,7 +5164,7 @@ mod tests {
                         .publish_checkpoint_candidate(
                             &mut candidate,
                             Some(source_epoch),
-                            &std::collections::BTreeSet::from([pinned_generation]),
+                            &pinned_generations,
                         )
                         .unwrap();
                 }
@@ -5268,6 +5720,78 @@ mod tests {
     }
 
     #[test]
+    fn handoff_retains_only_completed_namespace_barriers_for_its_object_store() {
+        for mode in ["reuse", "object-barrier", "retarget", "corrupt"] {
+            let fixture = BranchFixture::new();
+            let mut branch = fixture.admit(fixture.main, DurabilityPolicy::default());
+            write_schema_and_graph(&mut branch);
+            let expected_epoch = branch.store().commit_epoch();
+            let expected_nodes = branch.store().node_count_for_label(None);
+            let old_head = *branch.head();
+            let head_path = fixture.head_path(fixture.main);
+            let old_bytes = fs::read(&head_path).unwrap();
+            let mut prepared = branch
+                .store_mut()
+                .prepare_immutable_root_handoff(&fixture.objects)
+                .unwrap();
+            if mode == "retarget" {
+                prepared.immutable_store_root = fixture.project.join("retargeted-objects");
+            }
+            if mode == "corrupt" {
+                let path = prepared
+                    .objects
+                    .object_path(prepared.root.object_reference().unwrap());
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(&path, bytes).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+            }
+            let blocked = prepared
+                .immutable_store_root
+                .join(if mode == "object-barrier" {
+                    "objects/sealed-root"
+                } else {
+                    "objects/.staging"
+                });
+            let failure = crate::durability::fail_sync_directory_for(&blocked);
+            let result = branch.store_mut().complete_immutable_root_handoff(
+                prepared,
+                &head_path,
+                old_head.project_id,
+                old_head.branch_id,
+                old_head.physical_generation,
+            );
+            drop(failure);
+            if mode == "reuse" {
+                result.unwrap();
+                assert_ne!(fs::read(&head_path).unwrap(), old_bytes);
+            } else {
+                let error = result.unwrap_err();
+                if mode != "corrupt" {
+                    assert!(error
+                        .to_string()
+                        .contains("injected directory sync failure"));
+                }
+                assert_eq!(fs::read(&head_path).unwrap(), old_bytes);
+            }
+            drop(branch);
+            let recovered = fixture.admit(fixture.main, DurabilityPolicy::default());
+            assert_eq!(recovered.store().commit_epoch(), expected_epoch, "{mode}");
+            assert_eq!(
+                recovered.store().node_count_for_label(None),
+                expected_nodes,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
     fn catalog_sweep_defers_for_publication_candidates_and_reader_leases() {
         let fixture = BranchFixture::new();
         let mut branch = fixture.admit(fixture.main, DurabilityPolicy::default());
@@ -5466,6 +5990,20 @@ mod tests {
         let prepared = store
             .prepare_immutable_root_handoff(&objects)
             .expect("prepare immutable root");
+        #[cfg(unix)]
+        {
+            let immutable = ImmutableObjectStore::open(&objects).unwrap();
+            for binding in &prepared.root.checkpoint_bindings {
+                let source = database.join(&binding.relative_path);
+                let object = immutable.object_path(binding.reference);
+                assert_eq!(
+                    crate::native_file_identity::of_metadata(&std::fs::metadata(&source).unwrap()),
+                    crate::native_file_identity::of_metadata(&std::fs::metadata(&object).unwrap()),
+                    "initial handoff must share {}",
+                    source.display(),
+                );
+            }
+        }
         prepared.root.validate().expect("valid root");
         assert!(!prepared.root.checkpoint_references.is_empty());
         assert!(

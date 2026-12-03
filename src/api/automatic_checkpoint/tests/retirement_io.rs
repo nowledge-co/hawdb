@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 #[test]
-fn occupied_physical_wave_parks_cleanup_and_release_finishes_without_a_host_call() {
+fn occupied_physical_wave_does_not_block_concurrency_only_automatic_cleanup() {
     let fixture = Fixture::new();
     let mut catalog = Catalog::default();
     let mut store = GraphStore::open(&fixture.0, &mut catalog).unwrap();
@@ -71,31 +71,13 @@ fn occupied_physical_wave_parks_cleanup_and_release_finishes_without_a_host_call
         .unwrap();
     // Leave only a real in-flight I/O charge, not a competing CPU/task slot.
     drop(permit);
-    let previous_deferrals = {
+    {
         let mut state = control.lock_frontend().unwrap();
         control.adopt(&mut state, &mut store).unwrap();
-        state.retirement_deferrals
-    };
-    let parked = loop {
-        let state = control.lock().unwrap();
-        if state.retired.is_some() && state.retirement_deferrals != previous_deferrals {
-            // Sample while the owner is parked, before it can retry admission.
-            assert!(
-                store
-                    .storage_pressure_snapshot(None)
-                    .generation_reclamation_retry_required
-            );
-            break governor.snapshot();
-        }
-        assert!(Instant::now() < deadline, "cleanup did not yield for I/O");
-        drop(state);
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(parked.active_cpu_slots, 0);
-    assert_eq!(parked.active_background_tasks, 0);
-    assert_eq!(parked.active_background_io_slots, 1);
-    assert_eq!(parked.admitted_memory_bytes, memory);
-    drop(wave);
+    }
+    // The new automatic GC policy limits concurrent jobs, not memory or I/O
+    // bytes/waves. A host's unrelated occupied I/O admission must not prevent
+    // this single logical job from completing or retain its CPU/task slot.
     loop {
         let state = control.lock().unwrap();
         if state.phase == Phase::Idle && state.retired.is_none() {
@@ -103,11 +85,17 @@ fn occupied_physical_wave_parks_cleanup_and_release_finishes_without_a_host_call
         }
         assert!(
             Instant::now() < deadline,
-            "I/O recovery did not finish cleanup"
+            "occupied I/O admission blocked GC"
         );
         drop(state);
         std::thread::sleep(Duration::from_millis(5));
     }
+    let completed = governor.snapshot();
+    assert_eq!(completed.active_cpu_slots, 0);
+    assert_eq!(completed.active_background_tasks, 0);
+    assert_eq!(completed.active_background_io_slots, 1);
+    assert!(completed.admitted_memory_bytes <= memory);
+    drop(wave);
     owner.stop();
     assert!(
         !store

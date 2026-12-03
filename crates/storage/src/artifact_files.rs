@@ -70,6 +70,22 @@ pub fn parse_generation_file(name: &str, prefix: &str) -> Option<u64> {
         .ok()
 }
 
+/// Only the four families in a carried graph bundle; row/WAL generations have
+/// independent liveness even when they originally shared the same generation.
+pub fn parse_graph_generation_file(name: &str) -> Option<u64> {
+    parse_generation_file(name, "canonical.")
+        .or_else(|| parse_canonical_manifest_generation_file(name))
+        .or_else(|| parse_canonical_segment_descriptor_generation_file(name))
+        .or_else(|| parse_generation_file(name, "adjacency."))
+        .or_else(|| parse_canonical_adjacency_descriptor_generation_file(name))
+        .or_else(|| parse_generation_file(name, "properties."))
+        .or_else(|| parse_property_spill_manifest_generation_file(name))
+        .or_else(|| parse_property_spill_descriptor_generation_file(name))
+        .or_else(|| parse_generation_file(name, "property-index."))
+        .or_else(|| parse_property_projection_manifest_generation_file(name))
+        .or_else(|| parse_property_projection_descriptor_generation_file(name))
+}
+
 pub fn parse_canonical_manifest_generation_file(name: &str) -> Option<u64> {
     name.strip_prefix("canonical.")?
         .strip_suffix(".manifest.hawdb")?
@@ -82,6 +98,11 @@ pub fn parse_canonical_segment_descriptor_generation_file(name: &str) -> Option<
         .or_else(|| {
             parse_hyphenated_generation_file(name, "canonical-segment-descriptors-", ".root.hawdb")
         })
+}
+
+pub fn parse_adjacency_generation_file(name: &str) -> Option<u64> {
+    parse_generation_file(name, "adjacency.")
+        .or_else(|| parse_canonical_adjacency_descriptor_generation_file(name))
 }
 
 pub fn parse_canonical_adjacency_descriptor_generation_file(name: &str) -> Option<u64> {
@@ -211,6 +232,10 @@ fn parse_checkpoint_staging_generation(name: &str) -> Option<u64> {
         .ok()
 }
 
+/// Reclaims abandoned candidates during writable admission, while the caller
+/// holds exclusive directory ownership and no live preparation can exist.
+/// Generation-bound temporary files are never selected by a manifest, even
+/// when their generation is older than or equal to the published generation.
 pub fn cleanup_abandoned_checkpoint_preparations(
     root: &Path,
     published_generation: u64,
@@ -222,7 +247,22 @@ pub fn cleanup_abandoned_checkpoint_preparations(
         let Some(name) = name.to_str() else {
             continue;
         };
-        if entry.file_type()?.is_dir()
+        let file_type = entry.file_type()?;
+        let known_temporary = name
+            .strip_suffix(".tmp")
+            .filter(|name| name.ends_with(".hawdb"))
+            .and_then(storage_generation_for_file)
+            .is_some();
+        // A process crash bypasses writer-owned RAII cleanup. Reclaim only
+        // recognized regular scratch files here, never by truncating an
+        // existing path in a live writer. Unknown files, links and directories
+        // remain evidence rather than being adopted as our temporary files.
+        if known_temporary && file_type.is_file() {
+            fs::remove_file(entry.path())?;
+            changed = true;
+            continue;
+        }
+        if file_type.is_dir()
             && parse_checkpoint_staging_generation(name)
                 .is_some_and(|generation| generation > published_generation)
         {
@@ -257,7 +297,19 @@ pub fn has_storage_artifacts(root: &Path) -> Result<bool> {
 }
 
 pub fn store_id_for_path(root: &Path) -> Result<StoreId> {
-    let canonical = fs::canonicalize(root)?;
+    let canonical = match fs::canonicalize(root) {
+        Ok(canonical) => canonical,
+        // A read-only admission does not create a branch's missing artifact
+        // directory; its identity is the canonical parent plus its name, as
+        // it would be once created (#2029).
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match (root.parent(), root.file_name()) {
+                (Some(parent), Some(name)) => fs::canonicalize(parent)?.join(name),
+                _ => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
     let path = canonical.to_string_lossy();
     let lower = checksum_u64(path.as_bytes());
     let mut salted = Vec::with_capacity(path.len().saturating_add(16));
@@ -311,3 +363,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "artifact_files/checkpoint_cleanup_tests.rs"]
+mod checkpoint_cleanup_tests;

@@ -20,15 +20,18 @@ use hawdb_storage::file_io::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-struct Consumer<'a> {
+struct Consumer<'a, 'g> {
     file: File,
     writer: &'a mut SearchOutOfCoreGenerationWriter,
     reader: &'a SearchOutOfCoreReader,
+    task: &'a RuntimeTaskContext,
+    /// The scheduled merge's QoS slices, admitted once per copied document.
+    gate: Option<&'a mut SliceGate<'g>>,
     content_segment_id: u64,
     documents: usize,
     bytes: u64,
 }
-impl selected_body::Consumer for Consumer<'_> {
+impl selected_body::Consumer for Consumer<'_, '_> {
     fn start(&mut self, id: &str) -> Result<bool> {
         let selected = self
             .reader
@@ -45,6 +48,11 @@ impl selected_body::Consumer for Consumer<'_> {
         Ok(())
     }
     fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+        #[cfg(test)]
+        stop_after::copied();
+        if let Some(gate) = self.gate.as_deref_mut() {
+            gate.admit(self.task)?;
+        }
         self.writer.push_reader(
             receipt.header.header,
             RangeReader {
@@ -75,6 +83,7 @@ pub(super) fn copy(
     writer: &mut SearchOutOfCoreGenerationWriter,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
+    gate: Option<&mut SliceGate<'_>>,
 ) -> Result<SearchOutOfCoreMetrics> {
     let mut previous = None;
     let ordered = reader.segments[selection.start..selection.end]
@@ -86,7 +95,7 @@ pub(super) fn copy(
             ordered
         });
     if !ordered {
-        return merge::copy(reader, selection, writer, memory, task);
+        return merge::copy(reader, selection, writer, memory, task, gate);
     }
     let path = crate::build_memory::path::OwnedPath::join(
         &writer.stage.path,
@@ -103,6 +112,8 @@ pub(super) fn copy(
         file,
         writer,
         reader,
+        task,
+        gate,
         content_segment_id: 0,
         documents: 0,
         bytes: 0,
@@ -165,3 +176,35 @@ pub(super) fn copy(
 }
 
 mod merge;
+
+/// Test hook: cancels an armed token once more than the armed number of
+/// documents have been copied, so the copy's next checkpoint stops the merge
+/// exactly as the task deadline would.
+#[cfg(test)]
+pub(in crate::out_of_core::generation_writer) mod stop_after {
+    use hawdb_core::RuntimeCancellationToken;
+    use std::cell::RefCell;
+    thread_local! {
+        static ARMED: RefCell<Option<(usize, RuntimeCancellationToken)>> = const { RefCell::new(None) };
+    }
+    pub(in crate::out_of_core::generation_writer) fn arm(
+        documents: usize,
+        token: RuntimeCancellationToken,
+    ) {
+        ARMED.with(|armed| *armed.borrow_mut() = Some((documents, token)));
+    }
+    pub(in crate::out_of_core::generation_writer) fn disarm() {
+        ARMED.with(|armed| *armed.borrow_mut() = None);
+    }
+    pub(super) fn copied() {
+        ARMED.with(|armed| {
+            if let Some((remaining, token)) = armed.borrow_mut().as_mut() {
+                if *remaining == 0 {
+                    token.cancel();
+                } else {
+                    *remaining -= 1;
+                }
+            }
+        });
+    }
+}

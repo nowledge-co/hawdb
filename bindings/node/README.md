@@ -32,7 +32,14 @@ do not pass native objects between workers or open a writable path independently
 in multiple app processes. Serialize requests to that owner.
 
 `query` takes a named parameter object; `querySQL` takes positional parameters.
-Results have `columns`, positional `rows` and `dicts()`. Signed int64 values
+Results have `columns`, positional `rows`, `dicts()` and `counters`, a frozen
+`QueryCounters` with the write operations a Cypher statement executed
+(`nodesCreated`, `nodesDeleted`, `relationshipsCreated`,
+`relationshipsDeleted`, `propertiesSet`, `labelsAdded`, `labelsRemoved`,
+`indexesAdded`, `indexesRemoved`, `constraintsAdded`, `constraintsRemoved`) and
+`containsUpdates()`. They count writes executed, not data changed; reads,
+patterns that match nothing and SQL report all zeros (see the
+[C ABI result envelope](../ffi/README.md#value-encoding)). Signed int64 values
 outside the safe JavaScript integer range are `bigint`; use `bigint` parameters
 for those values. Binary values use `Uint8Array`. Decimal, UUID, temporal and
 vector values retain the [C ABI tagged forms](../ffi/README.md#value-encoding).
@@ -112,6 +119,7 @@ npm ci
 npm run build -- --native target/debug/libhawdb_node.dylib
 npm run typecheck
 npm test
+node node_modules/electron/install.js
 npm run test:electron
 ```
 
@@ -120,6 +128,11 @@ on Windows. On a headless Linux runner, use `xvfb-run -a npm run test:electron`.
 The fixture's Linux `--no-sandbox` flag is restricted to this CI test; it is not
 an application configuration recommendation. Tests create independent temporary
 database paths. Failures of Electron qualification preserve their artifacts.
+CI installs the lockfile-pinned Electron runtime in a separate step with up to
+three attempts, waiting 5 and 10 seconds between failures, and a 10-minute step
+ceiling. The upstream installer retains its checksum verification and download
+cache. Exhausted installation attempts fail the job; the actual and packaged
+Electron tests run once after installation succeeds.
 
 Lint this independent workspace explicitly:
 

@@ -17,6 +17,11 @@ from typing import Any
 class Error(Exception):
     """Base error raised by HawDB."""
 
+    # Engine errors carry the stable `HawDBError::code()` and whether retrying
+    # the whole call or transaction unchanged can succeed (nothing applied).
+    code: str
+    retryable: bool
+
 class ParseError(Error):
     """Statement failed to parse."""
 

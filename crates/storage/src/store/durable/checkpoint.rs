@@ -90,6 +90,31 @@ impl DurableStore {
         )
     }
 
+    /// Removes a legacy full-row relational file left at `generation` by an
+    /// abandoned preparation. Checkpoints whose relational rows are carried by
+    /// the canonical row-page and overflow roots do not write one (#1737).
+    pub(in crate::store) fn remove_relational_checkpoint(
+        &self,
+        generation: u64,
+        work: &crate::background::CheckpointWorkContext,
+    ) -> Result<()> {
+        let path = self
+            .root_path
+            .join(relational_checkpoint_generation_file(generation));
+        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+        let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
+        match fs::remove_file(&path) {
+            Ok(()) => sync_parent_dir(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        unit.finish();
+        work.checkpoint().map_err(HawDBError::from_storage_error)
+    }
+
+    /// Writes the legacy full-row relational file, which releases before
+    /// persistent format 6 require outside OutOfCore residency with
+    /// Authoritative relational indexes. Checkpoints write it only on request.
     pub(in crate::store) fn write_relational_checkpoint(
         &self,
         state: &RelationalState,
@@ -107,15 +132,7 @@ impl DurableStore {
         // hydration or produce an incomplete artifact whose retained overflow
         // segments appear unreachable.
         if state.is_empty() || state.canonical_row_metadata_only() {
-            let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
-            let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-            match fs::remove_file(&path) {
-                Ok(()) => sync_parent_dir(&path)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            unit.finish();
-            work.checkpoint().map_err(HawDBError::from_storage_error)?;
+            self.remove_relational_checkpoint(generation, work)?;
             return Ok(None);
         }
         let max_bytes = RelationalDecodeLimits::checkpoint().max_record_bytes;
@@ -244,11 +261,40 @@ impl DurableStore {
         }
     }
 
+    /// Refuses to discard a generation published state references (#2081).
+    /// `self` is the candidate's private mount, so on-disk state is the
+    /// authority: the branch head's sealed-root manifest for a branch-root
+    /// store (which has no local manifest), else the local `manifest.hawdb`.
+    /// A prepared generation is always newer than the published one; a crash
+    /// before or during the removal leaves only unreferenced files, which the
+    /// next preparation of that generation replaces.
+    fn ensure_prepared_generation_unpublished(&self, generation: u64) -> Result<()> {
+        let manifest = match &self.branch_runtime {
+            Some(branch) => Some(branch.published_manifest()?),
+            None if self.manifest_path.try_exists()? => {
+                Some(DurableManifest::load(&self.manifest_path)?)
+            }
+            None => None,
+        };
+        if manifest.is_some_and(|manifest| {
+            manifest.checkpoint_generation == Some(generation)
+                || manifest.graph_artifact_generation == Some(generation)
+                || manifest.wal_generation == generation
+        }) {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "refusing to discard checkpoint generation {generation}: published state \
+                 references it"
+            )));
+        }
+        Ok(())
+    }
+
     pub(in crate::store) fn discard_prepared_checkpoint(
         &self,
         generation: u64,
         staging_path: &Path,
     ) -> Result<()> {
+        self.ensure_prepared_generation_unpublished(generation)?;
         let _descriptor_operation = self.file_descriptor_context().internal_operation()?;
         for file in [
             checkpoint_generation_file(generation),
@@ -324,9 +370,12 @@ impl DurableStore {
         let source_scan_descriptor_checksum =
             source_scan_publication.map(|value| value.descriptor_checksum());
         let CheckpointManifestArtifacts {
+            graph_generation,
+            graph_source_commit_epoch,
             checkpoint,
             relational_checkpoint: _,
             canonical_manifest,
+            checkpoint_block_manifest,
             canonical_adjacency,
             property_spill_manifest,
             property_projection_manifest,
@@ -336,6 +385,8 @@ impl DurableStore {
             append,
         } = artifacts;
         let manifest = DurableManifest {
+            graph_artifact_generation: Some(graph_generation),
+            graph_artifact_source_commit_epoch: Some(graph_source_commit_epoch),
             checkpoint_generation: Some(generation),
             checkpoint_encoded_len: Some(checkpoint.encoded_len),
             checkpoint_encoded_checksum: Some(checkpoint.encoded_checksum),
@@ -343,6 +394,12 @@ impl DurableStore {
             canonical_manifest_encoded_len: Some(canonical_manifest.encoded_len),
             canonical_manifest_encoded_checksum: Some(canonical_manifest.encoded_checksum),
             canonical_manifest_encoded_sha256: Some(canonical_manifest.encoded_sha256),
+            checkpoint_block_manifest_format_version: checkpoint_block_manifest
+                .map(|reference| reference.format_version),
+            checkpoint_block_manifest_encoded_len: checkpoint_block_manifest
+                .map(|reference| reference.byte_length),
+            checkpoint_block_manifest_encoded_sha256: checkpoint_block_manifest
+                .map(|reference| reference.sha256),
             canonical_adjacency_generation_artifacts: Some(canonical_adjacency.generation),
             property_spill_manifest_encoded_len: Some(property_spill_manifest.encoded_len),
             property_spill_manifest_encoded_checksum: Some(
@@ -428,6 +485,10 @@ impl DurableStore {
         wal_commit_epoch: u64,
     ) -> Result<()> {
         let generation = manifest.checkpoint_epoch;
+        self.previous_graph_generation = Some(self.graph_generation());
+        self.previous_adjacency_generation = Some(self.adjacency_generation());
+        self.graph_artifact_generation = manifest.graph_generation().unwrap_or(generation);
+        self.graph_artifact_source_commit_epoch = manifest.graph_source_commit_epoch();
         self.wal_append_file = None;
         self.wal_append_owner = None;
         self.checkpoint_path = manifest.checkpoint_path(&self.root_path);
@@ -444,6 +505,7 @@ impl DurableStore {
         self.canonical_manifest_encoded_len = manifest.canonical_manifest_encoded_len;
         self.canonical_manifest_encoded_checksum = manifest.canonical_manifest_encoded_checksum;
         self.canonical_manifest_encoded_sha256 = manifest.canonical_manifest_encoded_sha256;
+        self.checkpoint_block_manifest = manifest.checkpoint_block_manifest_reference();
         self.canonical_adjacency_generation_artifacts =
             manifest.canonical_adjacency_generation_artifacts;
         self.property_spill_manifest_encoded_len = manifest.property_spill_manifest_encoded_len;
@@ -484,6 +546,9 @@ impl DurableStore {
             GraphManifestOpenBudget::new(self.max_graph_manifest_open_bytes);
         self.canonical_segments = load_published_canonical_segments(
             &self.root_path,
+            self.branch_runtime
+                .as_ref()
+                .map(|branch| branch.immutable_store_root()),
             manifest,
             Arc::clone(&self.segment_cache),
             self.store_id,

@@ -95,7 +95,9 @@ fn head_root_digest(graph: &std::path::Path) -> String {
         .to_string()
 }
 
-/// Creation baselines recorded in the catalog; reclamation retains them.
+/// Creation baselines recorded in the catalog that are still stored.
+/// Reclamation retains children's baselines; main's bootstrap root is
+/// released once main's head moved past it (#2162).
 fn base_root_digests(graph: &std::path::Path) -> Vec<String> {
     hawdb_storage::branch_catalog::read_catalog(&hawdb_storage::branch_project::catalog_path(graph))
         .unwrap()
@@ -103,6 +105,13 @@ fn base_root_digests(graph: &std::path::Path) -> Vec<String> {
         .iter()
         .filter_map(|record| record.base_root_digest)
         .map(|digest| hawdb_integrity::Sha256Digest::from_bytes(digest).to_string())
+        .filter(|digest| {
+            objects_root(graph)
+                .join("objects")
+                .join("sealed-root")
+                .join(digest)
+                .exists()
+        })
         .collect()
 }
 
@@ -173,6 +182,8 @@ fn assert_checkpoint_artifacts_bounded(background_maintenance: bool) {
             Ok(())
         })
         .unwrap();
+    // DDL on an empty table no longer checkpoints in its commit (#1942).
+    handle.checkpoint().unwrap();
     let mut history = Vec::new();
     let mut previous_head = head_root_digest(&graph);
     for round in 0..ROUNDS {

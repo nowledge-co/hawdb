@@ -48,7 +48,23 @@ pub mod cache;
 pub mod canonical;
 pub mod canonical_adjacency;
 #[doc(hidden)]
+pub mod canonical_block;
+#[doc(hidden)]
 pub mod checkpoint;
+#[doc(hidden)]
+pub mod checkpoint_block;
+#[doc(hidden)]
+pub mod checkpoint_block_descriptor;
+#[doc(hidden)]
+pub mod checkpoint_block_manifest;
+#[doc(hidden)]
+pub mod checkpoint_block_payload;
+#[doc(hidden)]
+pub mod checkpoint_block_plan;
+#[doc(hidden)]
+pub mod checkpoint_block_publication;
+#[doc(hidden)]
+pub mod checkpoint_block_table;
 #[doc(hidden)]
 pub mod checkpoint_closure;
 pub mod column_group;
@@ -85,11 +101,16 @@ pub mod graph_overlay;
 pub use hawdb_core::ids;
 pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 mod immutable_files;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use immutable_files::{RetirementPause, RetirementPauseArm};
 #[doc(hidden)]
 pub mod immutable_object;
 pub mod index_page;
 #[doc(hidden)]
 pub mod io;
+#[doc(hidden)]
+pub mod legacy_bootstrap;
 pub mod mutation;
 mod native_file_identity;
 #[doc(hidden)]

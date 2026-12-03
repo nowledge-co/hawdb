@@ -458,6 +458,37 @@ mod tests {
     }
 
     #[test]
+    fn create_node_lists_parse_without_return() {
+        for query in [
+            "CREATE (:Probe {id:'one'}), (:Probe {id:'two'})",
+            "CREATE (a:A {text: 'x,y', x: 1, y: 2}), (b:B {id: $id}), (:C);",
+            "CREATE \n (a:A), \n (b:B)",
+            "EXPLAIN CREATE (:A), (:B)",
+            "CYPHER SYSTEM.work_priority='background' CREATE (:A), (:B)",
+        ] {
+            assert!(parse(query).is_ok(), "{query}: {:?}", parse(query));
+        }
+        let Statement::Pipeline(pipeline) = parse("CREATE (a:A), (:B), (c:C)").unwrap() else {
+            panic!("expected CREATE pipeline")
+        };
+        let ClauseKind::Create(patterns) = &pipeline.clauses[0].kind else {
+            panic!("expected CREATE clause")
+        };
+        assert_eq!(patterns.len(), 3);
+        assert_eq!(patterns[0].first.variable, "a");
+        assert!(patterns[1].first.anonymous);
+        assert_eq!(patterns[2].first.variable, "c");
+        for query in [
+            "CREATE (:A),",
+            "CREATE (:A), broken",
+            "CREATE (:A), (:B",
+            "CREATE (:A),, (:B)",
+        ] {
+            assert!(parse(query).is_err(), "{query}");
+        }
+    }
+
+    #[test]
     fn create_followed_by_return_parses_as_a_pipeline() {
         for (query, clauses) in [
             ("CREATE (o:Completion {id: $id}) RETURN o.id", 2),
@@ -480,7 +511,7 @@ mod tests {
             panic!("expected EXPLAIN");
         };
         assert!(matches!(explain.statement, Statement::Pipeline(_)));
-        // Without RETURN, the CREATE statement forms are unchanged.
+        // Single-pattern CREATE and schema CREATE keep their statement forms.
         assert!(matches!(
             parse("CREATE (n:Item {id: 1})").unwrap(),
             Statement::CreateNode(_)

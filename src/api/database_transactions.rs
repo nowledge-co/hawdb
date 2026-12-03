@@ -8,17 +8,48 @@ use super::*;
 impl Database {
     /// Begins a transaction after recovering the selected branch. Admission
     /// failure leaves the project handle available for retry or SQL selection.
+    ///
+    /// Beginning takes the automatic checkpoint's publication barrier. A
+    /// writer fenced there while a checkpoint drains waits as long as the
+    /// drain makes progress, up to 30 s in total, and then returns the
+    /// retryable `BranchBusy { resource: "automatic checkpoint capacity",
+    /// .. }` with no transaction open. To bound that wait by the caller's
+    /// own deadline, use [`Self::begin_transaction_with_context`].
     pub fn begin_transaction(&mut self) -> Result<DatabaseTransaction<'_>> {
         self.begin_transaction_inner(None)
     }
 
-    /// Begins a transaction with explicit isolation and retained-evidence limits.
+    /// Begins a transaction with explicit isolation and retained-evidence
+    /// limits. The begin-time wait is bounded as for
+    /// [`Self::begin_transaction`].
     pub fn begin_transaction_with_isolation(
         &mut self,
         isolation: TransactionIsolation,
         limits: TransactionReadDependencyLimits,
     ) -> Result<DatabaseTransaction<'_>> {
-        self.runtime.get_mut()?;
+        self.begin_transaction_with_isolation_inner(isolation, limits, None)
+    }
+
+    /// Begins an explicitly isolated transaction with cooperative host
+    /// cancellation. The task bounds the begin-time wait as described on
+    /// [`Self::begin_transaction_with_context`].
+    pub fn begin_transaction_with_isolation_and_context(
+        &mut self,
+        isolation: TransactionIsolation,
+        limits: TransactionReadDependencyLimits,
+        task_context: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<DatabaseTransaction<'_>> {
+        self.begin_transaction_with_isolation_inner(isolation, limits, Some(task_context))
+    }
+
+    fn begin_transaction_with_isolation_inner(
+        &mut self,
+        isolation: TransactionIsolation,
+        limits: TransactionReadDependencyLimits,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<DatabaseTransaction<'_>> {
+        query_runtime::query_runtime_checkpoint(task_context)?;
+        self.runtime.get_mut_for_task(task_context)?;
         let state =
             DatabaseTransactionState::from_database_with_isolation(self, isolation, limits)?;
         let runtime = DatabaseTransactionRuntime::from_database(self)?;
@@ -26,23 +57,24 @@ impl Database {
             db: self,
             runtime,
             state,
-            task_context: None,
+            task_context: task_context.cloned(),
         })
     }
 
-    /// Begins an explicitly isolated transaction with cooperative host cancellation.
-    pub fn begin_transaction_with_isolation_and_context(
-        &mut self,
-        isolation: TransactionIsolation,
-        limits: TransactionReadDependencyLimits,
-        task_context: &hawdb_core::RuntimeTaskContext,
-    ) -> Result<DatabaseTransaction<'_>> {
-        query_runtime::query_runtime_checkpoint(Some(task_context))?;
-        let mut transaction = self.begin_transaction_with_isolation(isolation, limits)?;
-        transaction.task_context = Some(task_context.clone());
-        Ok(transaction)
-    }
-
+    /// Begins a transaction whose statements and commit observe the task's
+    /// cancellation, deadline and admission wait.
+    ///
+    /// A task already cancelled or past its deadline fails with
+    /// `RuntimeTaskStopped` before anything is taken. The task also bounds
+    /// the begin-time wait at the automatic checkpoint's publication barrier
+    /// exactly like the commit-time wait (#2177): cancellation or the task
+    /// deadline stops it with `RuntimeTaskStopped`, and the task's wait
+    /// deadline ([`hawdb_core::RuntimeTaskContext::wait_deadline`], e.g. from
+    /// [`hawdb_core::RuntimeTaskContext::with_admission_wait`]) ends a
+    /// checkpoint-capacity wait with the retryable `BranchBusy { resource:
+    /// "automatic checkpoint capacity", .. }` once it passes, instead of only
+    /// at the 30 s total bound. Either way no transaction is open and nothing
+    /// is held: the handle can begin again once the checkpoint has drained.
     pub fn begin_transaction_with_context(
         &mut self,
         task_context: &hawdb_core::RuntimeTaskContext,
@@ -54,7 +86,8 @@ impl Database {
         &mut self,
         task_context: Option<hawdb_core::RuntimeTaskContext>,
     ) -> Result<DatabaseTransaction<'_>> {
-        let (runtime, state) = self.transaction_parts()?;
+        query_runtime::query_runtime_checkpoint(task_context.as_ref())?;
+        let (runtime, state) = self.transaction_parts(task_context.as_ref())?;
         Ok(DatabaseTransaction {
             db: self,
             runtime,
@@ -66,11 +99,13 @@ impl Database {
     /// Builds the owned runtime and statement state for one transaction.
     /// Embedded hosts that must own the transaction object (rather than
     /// borrow `Database`) assemble the same parts and commit through
-    /// [`commit_database_transaction_state`].
+    /// [`commit_database_transaction_state`]. `task` bounds the wait at the
+    /// publication barrier (see [`Self::begin_transaction_with_context`]).
     pub(crate) fn transaction_parts(
         &mut self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<(DatabaseTransactionRuntime, DatabaseTransactionState)> {
-        self.runtime.get_mut()?;
+        self.runtime.get_mut_for_task(task)?;
         Ok((
             DatabaseTransactionRuntime::from_database(self)?,
             DatabaseTransactionState::from_database(self)?,

@@ -98,19 +98,20 @@ pub(super) fn install(
     let update = update::prepare(writer, envelope.body, decode)?;
     let manifest = update.manifest();
     manifest.validate_names()?;
-    // This head is serialized without `stamp_reader_version`; the initial
-    // body never carries a field above the base version (#1763).
+    // This head is serialized without `stamp_reader_version`; `update::prepare`
+    // stamped the joined closure (#1763, #1746).
     debug_assert_eq!(
         manifest.min_reader_version,
         manifest.required_reader_version()
     );
-    let final_head = json::encode_with_context(
+    let final_head = json::prepare(
         manifest,
-        MAX_OUT_OF_CORE_MANIFEST_BYTES,
-        memory,
-        task,
+        u64::MAX,
+        Some(task),
         "partitioned search manifest",
     )?;
+    crate::out_of_core::manifest_limit::admit_publication(&writer.root, final_head.len() as u64)?;
+    let final_head = final_head.encode(memory, task)?;
     let mutation_bytes = update
         .mutation
         .as_ref()

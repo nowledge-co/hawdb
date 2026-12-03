@@ -724,7 +724,7 @@ fn typed_snapshot_candidates_use_the_snapshot_task_context_and_require_a_project
         )
         .unwrap_err();
     assert!(
-        matches!(missing_error, crate::HawDBError::Storage(ref message)
+        matches!(missing_error, crate::HawDBError::Semantic(ref message)
         if message == "nowledge mem search projection is not configured")
     );
 }
@@ -917,7 +917,7 @@ fn graph_only_snapshot_refuses_text_seeds_without_a_pinned_projection() {
                         1,
                     )
                     .unwrap_err();
-                assert!(matches!(error, crate::HawDBError::Storage(ref message)
+                assert!(matches!(error, crate::HawDBError::Semantic(ref message)
                     if message == "nowledge mem search projection is not configured"));
                 Ok(())
             },
@@ -1341,7 +1341,7 @@ fn user_cannot_read_an_unpinned_projection_from_a_graph_snapshot() {
     handle
         .with_bounded_graph_read_snapshot(budget, |snapshot| {
             let error = snapshot.query_cypher(query, &parameters, 1).unwrap_err();
-            assert!(matches!(error, crate::HawDBError::Storage(ref message)
+            assert!(matches!(error, crate::HawDBError::Semantic(ref message)
             if message == "nowledge mem search projection is not configured"));
             assert_eq!(
                 snapshot
@@ -1415,6 +1415,154 @@ fn user_read_transaction_allows_a_writer_to_commit_before_it_finishes() {
     drop(start_tx);
     writer.join().unwrap();
     result.unwrap();
+}
+
+#[test]
+fn user_read_transaction_context_stops_before_the_callback_and_releases_admission() {
+    let handle = app_read_handle();
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph()
+        .runtime_governor()
+        .clone();
+    let cancellation = RuntimeCancellationToken::new();
+    assert!(cancellation.cancel());
+    for (context, expected) in [
+        (
+            RuntimeTaskContext::without_deadline(cancellation),
+            crate::RuntimeCancellationReason::Cancelled,
+        ),
+        (
+            RuntimeTaskContext::with_timeout(std::time::Duration::ZERO),
+            crate::RuntimeCancellationReason::DeadlineExceeded,
+        ),
+    ] {
+        let mut called = false;
+        let result = handle.with_read_transaction_context(4096, &context, |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(crate::HawDBError::RuntimeTaskStopped(reason)) if reason == expected)
+        );
+        assert!(!called, "stopped admission entered the host callback");
+        let resources = governor.snapshot();
+        assert_eq!(resources.active_foreground_tasks, 0);
+        assert_eq!(resources.active_cpu_slots, 0);
+        assert_eq!(resources.active_blocking_tasks, 0);
+        assert_eq!(resources.admitted_memory_bytes, 0);
+    }
+    handle.with_read_transaction(4096, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn user_read_transaction_context_is_inherited_by_later_page_queries() {
+    let handle = app_read_handle();
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let governor = handle
+        .read_store()
+        .unwrap()
+        .graph()
+        .runtime_governor()
+        .clone();
+    let before = governor.snapshot();
+    let result = handle.with_read_transaction_context(4096, &context, |read| {
+        let query = "MATCH (m:Memory) RETURN m.id AS id LIMIT 1";
+        assert_eq!(read.query(query)?.rows.len(), 1);
+        assert!(cancellation.cancel());
+        // The caller need not remember to attach the context to each page.
+        let error = read.query(query).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::HawDBError::RuntimeTaskStopped(crate::RuntimeCancellationReason::Cancelled)
+        ));
+        Err::<(), _>(error)
+    });
+    assert!(result.is_err(), "a cancelled continuation must not succeed");
+    let after = governor.snapshot();
+    assert_eq!(after.admissions, before.admissions + 1);
+    assert_eq!(after.completions, before.completions + 1);
+    assert_eq!(after.active_foreground_tasks, 0);
+    assert_eq!(after.admitted_memory_bytes, 0);
+}
+
+#[test]
+fn user_read_transaction_context_pages_share_one_view_and_keep_statement_limits() {
+    let mut database = Database::new_with_config(DatabaseConfig {
+        max_read_result_rows: Some(1),
+        max_read_result_payload_bytes: Some(4096),
+        ..DatabaseConfig::default()
+    });
+    for id in 1..=3 {
+        database
+            .query(&format!("CREATE (:Event {{id: {id}}})"))
+            .unwrap();
+    }
+    database.query("CREATE RANGE INDEX ON :Event(id)").unwrap();
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(
+        EmbeddedGraph::from_database_with_runtime_governor(
+            database,
+            GraphMode::WritableCutover,
+            snapshot_governor(),
+        ),
+        None,
+    ))
+    .unwrap();
+    let context = RuntimeTaskContext::with_timeout(std::time::Duration::from_secs(30));
+    let ids = handle
+        .with_read_transaction_context(4096, &context, |read| {
+            let mut ids = Vec::new();
+            for after in 0..=3 {
+                let result = read.query_with_params(
+                    "MATCH (e:Event) WHERE e.id > $after RETURN e.id AS id ORDER BY e.id LIMIT 1",
+                    &BTreeMap::from([("after".into(), Value::Int(after))]),
+                )?;
+                if after == 0 {
+                    handle.with_transaction(|write| {
+                        write.query("CREATE (:Event {id: 4})")?;
+                        Ok(())
+                    })?;
+                }
+                ids.extend(result.rows.iter().map(|row| row["id"].clone()));
+            }
+            // A two-row result still violates the one-row per-statement limit.
+            assert!(read
+                .query("MATCH (e:Event) RETURN e.id AS id LIMIT 2")
+                .is_err());
+            Ok(ids)
+        })
+        .unwrap();
+    assert_eq!(ids, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+    let latest = handle
+        .with_read_transaction(4096, |read| {
+            read.query("MATCH (e:Event) WHERE e.id = 4 RETURN e.id AS id")
+        })
+        .unwrap();
+    assert_eq!(latest.rows[0]["id"], Value::Int(4));
+}
+
+#[test]
+fn user_read_transaction_context_cannot_publish_a_stopped_host_result() {
+    let handle = app_read_handle();
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let result = handle.with_read_transaction_context(4096, &context, |_| {
+        assert!(cancellation.cancel());
+        Ok(42)
+    });
+    assert!(result.is_err());
+    // A terminal caller error remains the cause even if cancellation also lands.
+    let cancellation = RuntimeCancellationToken::new();
+    let context = RuntimeTaskContext::without_deadline(cancellation.clone());
+    let result: crate::Result<()> = handle.with_read_transaction_context(4096, &context, |_| {
+        assert!(cancellation.cancel());
+        Err(crate::HawDBError::Execution("host decode failed".into()))
+    });
+    assert!(
+        matches!(result, Err(crate::HawDBError::Execution(message)) if message == "host decode failed")
+    );
 }
 
 fn read_canonical_pair(
@@ -1873,7 +2021,8 @@ fn user_keeps_shared_snapshot_pins_across_same_epoch_checkpoints_until_last_fork
     let (permit_a, mut first) = handle.canonical_read_transaction(4096, None).unwrap();
     let (permit_b, mut second) = handle.canonical_read_transaction(4096, None).unwrap();
     let old_view = first.published_read_view();
-    let old_generation = old_view.physical_generation().unwrap().0;
+    let old_generation = old_view.graph_generation().unwrap().0;
+    let old_checkpoint = old_view.physical_generation().unwrap().0;
     let hawdb_storage::branch_project::ProjectManifest::Branch(selector) =
         hawdb_storage::branch_project::inspect_project_manifest(&root.0).unwrap()
     else {
@@ -1891,6 +2040,8 @@ fn user_keeps_shared_snapshot_pins_across_same_epoch_checkpoints_until_last_fork
         .with_read_transaction(4096, |tx| Ok(tx.published_read_view()))
         .unwrap();
     let first_new_generation = new_view.physical_generation().unwrap().0;
+    assert_eq!(new_view.graph_generation(), old_view.graph_generation());
+    assert_ne!(first_new_generation, old_generation);
     assert_eq!(
         new_view.visible_commit_epoch(),
         old_view.visible_commit_epoch()
@@ -1899,6 +2050,16 @@ fn user_keeps_shared_snapshot_pins_across_same_epoch_checkpoints_until_last_fork
         new_view.physical_generation(),
         old_view.physical_generation()
     );
+    // Same-epoch checkpoints carry G while advancing C. A later graph write
+    // supersedes G so only the shared reader pin keeps that bundle alive.
+    {
+        let mut store = handle.write_store().unwrap();
+        store
+            .graph_mut()
+            .database_mut()
+            .query("CREATE (:Record {id: 'later'})")
+            .unwrap();
+    }
     for _ in 0..3 {
         handle.checkpoint().unwrap();
     }
@@ -1906,7 +2067,7 @@ fn user_keeps_shared_snapshot_pins_across_same_epoch_checkpoints_until_last_fork
         .join(format!("canonical.{old_generation}.hawdb"))
         .exists());
     assert!(!data
-        .join(format!("canonical.{first_new_generation}.hawdb"))
+        .join(format!("checkpoint.{first_new_generation}.hawdb"))
         .exists());
     assert_eq!(
         first
@@ -1938,7 +2099,7 @@ fn user_keeps_shared_snapshot_pins_across_same_epoch_checkpoints_until_last_fork
         .join(format!("canonical.{old_generation}.hawdb"))
         .exists());
     assert!(!data
-        .join(format!("checkpoint.{old_generation}.hawdb"))
+        .join(format!("checkpoint.{old_checkpoint}.hawdb"))
         .exists());
 }
 

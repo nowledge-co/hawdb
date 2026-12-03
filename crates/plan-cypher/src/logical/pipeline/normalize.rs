@@ -453,11 +453,14 @@ fn disjoint_node_input(input: &LogicalPlan, variables: &BTreeSet<&str>) -> bool 
 }
 
 fn node_product(program: GraphMatchProgram, mut input: Option<LogicalPlan>) -> LogicalPlan {
+    let (mut side_predicates, residual) = split_product_predicate(&program);
     for step in program.steps {
         let GraphMatchStep::Node(node) = step else {
             unreachable!()
         };
-        let predicate = combine_predicates(node_predicates(&node));
+        let mut predicates = node_predicates(&node);
+        predicates.extend(side_predicates.remove(&node.variable).unwrap_or_default());
+        let predicate = combine_predicates(predicates);
         let mut right = LogicalPlan::NodeScan {
             variable: node.variable,
             label: node.label,
@@ -477,13 +480,97 @@ fn node_product(program: GraphMatchProgram, mut input: Option<LogicalPlan>) -> L
         });
     }
     let mut input = input.expect("at least one independent node pattern");
-    if let Some(predicate) = program.predicate {
+    if let Some(predicate) = residual {
         input = LogicalPlan::Filter {
             predicate,
             input: Box::new(input),
         };
     }
     input
+}
+
+/// Splits a product's WHERE into the conjuncts each new node scan can apply
+/// on its own and the residual the product must apply to joined rows (#2125).
+///
+/// WHERE keeps a row only when its predicate is TRUE, and a conjunction is
+/// TRUE exactly when every conjunct is. A conjunct that reads one node
+/// variable has the same value on every product row carrying that node, so
+/// filtering that node's scan keeps exactly the product rows the conjunct
+/// keeps, NULL included. Cross-variable conjuncts (and hash-join keys among
+/// them), constant conjuncts and conjuncts over names bound by an earlier
+/// clause stay above the product in their original order.
+///
+/// The predicate IR has no nondeterministic or side-effecting constructs
+/// (see `predicate_variables`), so placement only changes which rows a
+/// conjunct is evaluated on and in which order. That is unobservable only
+/// when nothing can fail: a moved conjunct runs even when the other side is
+/// empty, and a row it drops never reaches a residual conjunct that might
+/// have raised an error. Pushdown therefore requires every conjunct to be
+/// infallible; otherwise the predicate stays whole above the product.
+fn split_product_predicate(
+    program: &GraphMatchProgram,
+) -> (BTreeMap<String, Vec<Predicate>>, Option<Predicate>) {
+    let Some(predicate) = &program.predicate else {
+        return (BTreeMap::new(), None);
+    };
+    let mut conjuncts = Vec::new();
+    flatten_conjuncts(predicate, &mut conjuncts);
+    if !conjuncts
+        .iter()
+        .all(|conjunct| product_conjunct_cannot_fail(conjunct))
+    {
+        return (BTreeMap::new(), Some(predicate.clone()));
+    }
+    let nodes = program
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            GraphMatchStep::Node(node) => Some(node.variable.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let mut sides = BTreeMap::<String, Vec<Predicate>>::new();
+    let mut residual = Vec::new();
+    for conjunct in conjuncts {
+        let variables = predicate_variables(conjunct);
+        match variables.iter().next() {
+            Some(variable) if variables.len() == 1 && nodes.contains(variable.as_str()) => {
+                sides
+                    .entry(variable.clone())
+                    .or_default()
+                    .push(conjunct.clone());
+            }
+            _ => residual.push(conjunct.clone()),
+        }
+    }
+    (sides, combine_predicates(residual))
+}
+
+/// `predicate_cannot_fail` plus equality between stored properties and
+/// constants (as `infallible_expression` admits for one node), so a
+/// cross-side hash-join key such as `a.key = b.key` does not block pushing
+/// the per-side conjuncts beside it, and single-variable relationship
+/// existence, which only reads adjacency.
+fn product_conjunct_cannot_fail(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::And(children) | Predicate::Or(children) => {
+            children.iter().all(product_conjunct_cannot_fail)
+        }
+        Predicate::Not(child) => product_conjunct_cannot_fail(child),
+        Predicate::RelationshipExists { .. } => true,
+        Predicate::ExpressionEq { expression, value }
+        | Predicate::ExpressionNotEq { expression, value } => {
+            stored_value(expression) && stored_value(value)
+        }
+        predicate => predicate_cannot_fail(predicate),
+    }
+}
+
+fn stored_value(expression: &ProjectionExpression) -> bool {
+    matches!(
+        expression,
+        ProjectionExpression::Property { .. } | ProjectionExpression::Literal(_)
+    )
 }
 
 /// Lowers a later one-hop MATCH whose source is already bound by an earlier

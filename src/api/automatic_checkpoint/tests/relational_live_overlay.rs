@@ -21,6 +21,7 @@ use hawdb_storage::relational::{
 };
 
 mod large_commit;
+mod overlapping_drain;
 
 const ROWS: i64 = 512;
 const BODY_BYTES: usize = 1024;
@@ -92,20 +93,40 @@ fn steady_relational_updates_on_one_handle_never_exhaust_the_live_overlay() {
     // Each round rewrites every row. Without a drain, main rejects round 97
     // with the #1438 live-overlay admission error.
     let rounds = 400;
-    for round in 0..rounds {
-        update_round(&mut db, round).unwrap_or_else(|error| {
-            panic!(
-                "round {round} failed after {admitted_entries} admitted entries: {error}; {:?}",
+    let mut round = 0;
+    let mut busy_retries = 0;
+    while round < rounds {
+        match update_round(&mut db, round) {
+            Ok(()) => {}
+            // The total capacity wait is bounded even while the owner makes
+            // progress. This pre-WAL refusal applies no update; retry exactly
+            // the same round without counting it as an admitted commit.
+            Err(HawDBError::BranchBusy {
+                resource: "automatic checkpoint capacity",
+                ..
+            }) if busy_retries < 32 => {
+                busy_retries += 1;
+                eprintln!(
+                    "steady relational update round={round}, capacity_retry={busy_retries}; {:?}",
+                    db.automatic_checkpoint_report()
+                );
+                continue;
+            }
+            Err(error) => panic!(
+                "round {round} failed after {admitted_entries} admitted entries and \
+                 {busy_retries} capacity retries: {error}; {:?}",
                 db.automatic_checkpoint_report()
-            )
-        });
+            ),
+        }
         admitted_entries += ROWS as usize;
         let live = live_rows(&db);
         peak = (peak.0.max(live.0), peak.1.max(live.1));
         // Adopting a published drain empties the serving overlay.
         drains += usize::from(live.0 < previous_entries);
         previous_entries = live.0;
+        round += 1;
     }
+    eprintln!("steady relational updates: rounds={round}, capacity_retries={busy_retries}");
     // Payload bytes alone, before per-row allocation overhead, exceed the
     // default resident-byte envelope three times over.
     assert!(
@@ -128,6 +149,66 @@ fn steady_relational_updates_on_one_handle_never_exhaust_the_live_overlay() {
     drop(db);
     let mut reopened = Database::open(&fixture.0).unwrap();
     assert_round(reopened.query_sql(query).unwrap().rows, rounds - 1);
+}
+
+#[test]
+fn relational_update_capacity_refusal_preserves_rows_and_can_retry() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+    load(&mut db);
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
+    let control = db.runtime.checkpoint_control_for_test();
+    let mut round = 0;
+    while !preparation_needs_capacity(&control.lock().unwrap()) {
+        assert!(round < 100, "fixture must reach capacity pressure");
+        update_round(&mut db, round).unwrap();
+        round += 1;
+    }
+    let (sealed, observed) = std::sync::mpsc::channel();
+    let (resume, continuation) = std::sync::mpsc::channel();
+    control.lock().unwrap().prefix_seal_probe = Some(Arc::new(PrefixSealProbe {
+        sealed,
+        resume: Mutex::new(continuation),
+    }));
+    drop(suspension);
+    observed.recv_timeout(Duration::from_secs(15)).unwrap();
+    let before = db
+        .runtime
+        .peek()
+        .unwrap()
+        .store
+        .checkpoint_source_identity();
+    let live_before = live_rows(&db);
+    // The real owner is parked, so the production capacity deadline must refuse
+    // this update independently of how quickly the host normally checkpoints.
+    let result = update_round(&mut db, round);
+    let after = db
+        .runtime
+        .peek()
+        .unwrap()
+        .store
+        .checkpoint_source_identity();
+    let live_after = live_rows(&db);
+    // Release the owner before assertions or cleanup can wait on it.
+    control.lock().unwrap().prefix_seal_probe = None;
+    resume.send(()).unwrap();
+    assert!(matches!(
+        result,
+        Err(HawDBError::BranchBusy {
+            resource: "automatic checkpoint capacity",
+            ..
+        })
+    ));
+    assert_eq!(before, after, "refusal must not append WAL or publish data");
+    assert_eq!(live_before, live_after, "refusal must not grow the overlay");
+    db.checkpoint().unwrap();
+    let query = "SELECT id, round, body FROM hot ORDER BY id";
+    assert_round(db.query_sql(query).unwrap().rows, round - 1);
+    update_round(&mut db, round).unwrap();
+    assert_round(db.query_sql(query).unwrap().rows, round);
+    drop(db);
+    let mut reopened = Database::open(&fixture.0).unwrap();
+    assert_round(reopened.query_sql(query).unwrap().rows, round);
 }
 
 fn debt(db: &Database) -> CheckpointDebtSnapshot {
@@ -249,11 +330,18 @@ fn live_overlay_pressure_uses_the_shared_soft_and_capacity_boundaries() {
         };
         assert!(!soft_pressure(split(soft - soft / 2 - 1).debt.unwrap()));
         assert!(soft_pressure(split(soft - soft / 2).debt.unwrap()));
-        // Writers fence for an idle owner to start that drain. A running drain
-        // already captured the delta, so its capacity wait counts live rows.
+        // Writers fence for an idle owner to start that drain, and wait for
+        // a running one at the same boundary: live admission charges the
+        // delta too, because an abandoned drain's retry must capture it with
+        // every commit made meanwhile (#2065).
         let at = split(capacity - soft / 2);
         assert!(
-            needs_headroom(&at) && !preparation_needs_capacity(&at),
+            needs_headroom(&at) && preparation_needs_capacity(&at),
+            "pair {pair}"
+        );
+        let below = split(capacity - soft / 2 - 1);
+        assert!(
+            !needs_headroom(&below) && !preparation_needs_capacity(&below),
             "pair {pair}"
         );
     }
@@ -376,7 +464,7 @@ fn crash_during_pressure_triggered_drain_recovers_whole_acknowledged_rounds() {
                 match update_round(&mut reopened, round) {
                     Ok(()) => break,
                     Err(HawDBError::BranchBusy {
-                        resource: "automatic checkpoint capacity",
+                        resource: "automatic checkpoint capacity", ..
                     }) if busy_retries < 32 => busy_retries += 1,
                     Err(error) => panic!(
                         "post-recovery round {round} failed after {busy_retries} capacity retries at {point}: {error}; {:?}",
@@ -408,6 +496,9 @@ fn create_order_line(db: &mut Database) {
     .unwrap();
     db.query_sql("CREATE INDEX idx_order_line_order ON order_line (ol_w_id, ol_d_id, ol_o_id)")
         .unwrap();
+    // DDL on an empty table no longer checkpoints in its commit (#1942).
+    // Publish it here so the overlay these tests measure starts empty.
+    db.checkpoint().unwrap();
 }
 
 /// TPC-C ORDER_LINE-shaped row `line` (about 120 encoded bytes): ten lines
@@ -550,6 +641,7 @@ fn steady_inserts_into_a_growing_table_keep_draining_the_live_overlay() {
             // the writer retries it. A live-overlay admission error never is.
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 100 => busy_retries += 1,
             Err(error) => panic!(
                 "commit {commits} failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
@@ -675,6 +767,7 @@ fn steady_inserts_outlast_a_transient_checkpoint_fault_and_keep_draining() {
             // admission error, which no retry can clear, never appears.
             Err(HawDBError::BranchBusy {
                 resource: "automatic checkpoint capacity",
+                ..
             }) if busy_retries < 200 => busy_retries += 1,
             Err(error) => panic!(
                 "commit {commits} failed after {busy_retries} busy retries: {error}; {:?}; {:?}",
@@ -729,4 +822,205 @@ fn steady_inserts_outlast_a_transient_checkpoint_fault_and_keep_draining() {
     assert_order_lines(&mut reopened, lines);
     reopened.checkpoint().unwrap();
     assert_order_line_totals(&mut reopened, lines);
+}
+
+fn schema_checkpoint_pending(db: &Database) -> (bool, bool) {
+    let runtime = db.runtime.get().unwrap();
+    (
+        runtime.store.relational_row_schema_checkpoint_required(),
+        runtime.store.relational_row_schema_checkpoint_can_wait(),
+    )
+}
+
+fn checkpoint_epoch(db: &Database) -> Option<u64> {
+    db.storage_reclamation_watermark().unwrap().checkpoint_epoch
+}
+
+/// Creates an empty table and an index on it. Neither commit checkpoints
+/// (#1942), so the schema checkpoint waits while `hot` takes live updates.
+fn defer_schema_checkpoint(db: &mut Database) {
+    let checkpoint = checkpoint_epoch(db);
+    db.query_sql("CREATE TABLE pending (id BIGINT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    db.query_sql("CREATE INDEX pending_body ON pending (body)")
+        .unwrap();
+    assert_eq!(schema_checkpoint_pending(db), (true, true));
+    assert_eq!(
+        checkpoint_epoch(db),
+        checkpoint,
+        "empty-table DDL checkpointed"
+    );
+}
+
+fn fill_pending(db: &mut Database) {
+    db.query_sql("INSERT INTO pending (id, body) VALUES (1, 'one'), (2, 'two')")
+        .unwrap();
+    assert!(!schema_checkpoint_pending(db).0);
+}
+
+fn assert_pending(db: &mut Database) {
+    let rows = db
+        .query_sql("SELECT id FROM pending WHERE body = 'two'")
+        .unwrap()
+        .rows
+        .into_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("id"), Some(&Value::Int(2)));
+    let rows = db
+        .query_sql("SELECT count(*) AS n FROM pending")
+        .unwrap()
+        .rows
+        .into_rows();
+    assert_eq!(rows[0].get("n"), Some(&Value::Int(2)));
+}
+
+/// Live-overlay pressure on another table while a schema checkpoint is
+/// deferred: the owner publishes the deferred schema (it settles a pending
+/// one as soon as it may run, #2063) while drains publish the overlay,
+/// writers retry a bounded capacity refusal, and the schema, the rows and a
+/// reopen stay correct (#1942).
+#[test]
+fn live_overlay_drains_publish_a_deferred_schema_checkpoint() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+    load(&mut db);
+    // The owner would settle it before `defer_schema_checkpoint` observes it.
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
+    defer_schema_checkpoint(&mut db);
+    drop(suspension);
+    let initial = db
+        .automatic_checkpoint_report()
+        .unwrap()
+        .unwrap()
+        .completed_checkpoints;
+    let mut previous_entries = 0usize;
+    let mut drains = 0usize;
+    let mut round = 0;
+    let mut busy_retries = 0;
+    let mut published_at = None;
+    while drains < 2 {
+        assert!(round < 400, "live-overlay pressure must drain twice");
+        match update_round(&mut db, round) {
+            Ok(()) => {}
+            Err(HawDBError::BranchBusy {
+                resource: "automatic checkpoint capacity",
+                ..
+            }) if busy_retries < 32 => {
+                busy_retries += 1;
+                // Let the running drain make progress before retrying.
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(error) => panic!(
+                "round {round} failed after {busy_retries} capacity retries: {error}; {:?}",
+                db.automatic_checkpoint_report()
+            ),
+        }
+        let live = live_rows(&db);
+        drains += usize::from(live.0 < previous_entries);
+        previous_entries = live.0;
+        if published_at.is_none() && !schema_checkpoint_pending(&db).0 {
+            published_at = Some(round);
+        }
+        round += 1;
+    }
+    let report = db.automatic_checkpoint_report().unwrap().unwrap();
+    eprintln!(
+        "deferred schema under overlay pressure: rounds={round}, \
+         capacity_retries={busy_retries}, published_at={published_at:?}"
+    );
+    assert!(report.completed_checkpoints > initial, "{report:?}");
+    assert!(
+        published_at.is_some(),
+        "an overlay drain must publish the deferred schema: {report:?}"
+    );
+    let query = "SELECT id, round, body FROM hot ORDER BY id";
+    assert_round(db.query_sql(query).unwrap().rows, round - 1);
+    fill_pending(&mut db);
+    assert_pending(&mut db);
+    drop(db);
+    let mut reopened = Database::open(&fixture.0).unwrap();
+    assert!(!schema_checkpoint_pending(&reopened).0);
+    assert_round(reopened.query_sql(query).unwrap().rows, round - 1);
+    assert_pending(&mut reopened);
+}
+
+/// A capacity refusal while the schema checkpoint is deferred is pre-WAL:
+/// it appends nothing, grows no overlay and keeps the schema waiting. The
+/// released automatic drain then publishes the schema without a host call,
+/// and the same update succeeds (#1942).
+#[test]
+fn capacity_refusal_with_a_deferred_schema_checkpoint_retries_after_the_drain() {
+    let fixture = Fixture::new();
+    let mut db = Database::open_with_config(&fixture.0, config()).unwrap();
+    load(&mut db);
+    let suspension = db.runtime.suspend_automatic_checkpoint().unwrap().unwrap();
+    defer_schema_checkpoint(&mut db);
+    let control = db.runtime.checkpoint_control_for_test();
+    let mut round = 0;
+    while !preparation_needs_capacity(&control.lock().unwrap()) {
+        assert!(round < 100, "fixture must reach capacity pressure");
+        update_round(&mut db, round).unwrap();
+        round += 1;
+    }
+    assert_eq!(
+        schema_checkpoint_pending(&db),
+        (true, true),
+        "updates to another table must keep the schema checkpoint waiting"
+    );
+    let (sealed, observed) = std::sync::mpsc::channel();
+    let (resume, continuation) = std::sync::mpsc::channel();
+    control.lock().unwrap().prefix_seal_probe = Some(Arc::new(PrefixSealProbe {
+        sealed,
+        resume: Mutex::new(continuation),
+    }));
+    drop(suspension);
+    observed.recv_timeout(Duration::from_secs(15)).unwrap();
+    let store = |db: &Database| {
+        db.runtime
+            .peek()
+            .unwrap()
+            .store
+            .checkpoint_source_identity()
+    };
+    let before = store(&db);
+    let live_before = live_rows(&db);
+    let result = update_round(&mut db, round);
+    let after = store(&db);
+    let live_after = live_rows(&db);
+    control.lock().unwrap().prefix_seal_probe = None;
+    resume.send(()).unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(HawDBError::BranchBusy {
+                resource: "automatic checkpoint capacity",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(before, after, "refusal must not append WAL or publish data");
+    assert_eq!(live_before, live_after, "refusal must not grow the overlay");
+    // The released owner finishes its drain without a host call; that
+    // automatic checkpoint publishes the deferred schema.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while schema_checkpoint_pending(&db).0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the automatic drain must publish the deferred schema: {:?}",
+            db.automatic_checkpoint_report()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let query = "SELECT id, round, body FROM hot ORDER BY id";
+    assert_round(db.query_sql(query).unwrap().rows, round - 1);
+    update_round(&mut db, round).unwrap();
+    assert_round(db.query_sql(query).unwrap().rows, round);
+    fill_pending(&mut db);
+    assert_pending(&mut db);
+    drop(db);
+    let mut reopened = Database::open(&fixture.0).unwrap();
+    assert_round(reopened.query_sql(query).unwrap().rows, round);
+    assert_pending(&mut reopened);
 }

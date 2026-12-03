@@ -65,6 +65,140 @@ fn assert_ids(database: &mut Database, ids: &[&str], context: &str) {
     }
 }
 
+/// The first sealed-producer installation cut. Windows stages a producer link
+/// under `.staging` before installing it; Unix links the verified producer
+/// directly into `checkpoint-artifact` (#1961), so no staging link exists.
+#[cfg(not(unix))]
+const FIRST_INSTALL_CUT: &str = "stage";
+#[cfg(unix)]
+const FIRST_INSTALL_CUT: &str = "direct";
+
+/// Bound on direct producer links swept per boundary; this fixture publishes
+/// four checkpoint artifacts.
+#[cfg(unix)]
+const DIRECT_LINK_CUTS: usize = 16;
+
+#[test]
+fn shared_checkpoint_publication_cuts_preserve_atomicity_and_child() {
+    for event in [FIRST_INSTALL_CUT, "object", "head", "acknowledged"] {
+        for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
+            if event == "acknowledged" && boundary == ObservationBoundary::Before {
+                continue;
+            }
+            if event == "direct" {
+                #[cfg(unix)]
+                {
+                    let mut reached = 0;
+                    while reached < DIRECT_LINK_CUTS
+                        && publication_cut_preserves_atomicity_and_child(event, boundary, reached)
+                    {
+                        reached += 1;
+                    }
+                    assert!(reached > 0, "checkpoint publication cut must be reached");
+                }
+                continue;
+            }
+            assert!(
+                publication_cut_preserves_atomicity_and_child(event, boundary, 0),
+                "checkpoint publication cut must be reached"
+            );
+        }
+    }
+}
+
+/// Returns false only when the requested cut was not reached.
+fn publication_cut_preserves_atomicity_and_child(
+    event: &str,
+    boundary: ObservationBoundary,
+    skip_matches: usize,
+) -> bool {
+    let durability = DurabilityPolicy::SyncOnCheckpoint;
+    let mut fixture = Fixture::new();
+    let mut database = open(&fixture.root, durability);
+    let main = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    database.query("CREATE (:Memory {id: 'baseline'})").unwrap();
+    database.checkpoint().unwrap();
+    let child = fork(&mut database, main, "child");
+    commit_mixed(&mut database);
+    if event != "acknowledged" {
+        let (io_event, path, descendants) = match event {
+            "stage" => (
+                IoEvent::HardLink,
+                PathBuf::from("branches/objects/objects/.staging"),
+                true,
+            ),
+            // Every direct link of a sealed producer into the object store.
+            "direct" | "object" => (
+                IoEvent::HardLink,
+                PathBuf::from("branches/objects/objects/checkpoint-artifact"),
+                true,
+            ),
+            _ => (
+                IoEvent::Rename,
+                PathBuf::from("branches")
+                    .join(main.to_string())
+                    .join("branch.head"),
+                false,
+            ),
+        };
+        fixture
+            .model
+            .observe(ObservationPoint {
+                event: io_event,
+                relative_path: path,
+                boundary,
+                skip_matches,
+                include_descendants: descendants,
+                keep_last: false,
+            })
+            .unwrap();
+    }
+    database.checkpoint().unwrap();
+    let completed = fixture.model.capture().unwrap();
+    let snapshot = if event == "acknowledged" {
+        completed
+    } else {
+        match fixture.model.take_observation().unwrap() {
+            Some(snapshot) => snapshot,
+            None => return false,
+        }
+    };
+    drop(database);
+    for plan in publication_fault_plans(&snapshot) {
+        let root = fixture.image(&snapshot, &plan);
+        let context = format!("{event} {boundary:?} #{skip_matches} {plan:?}");
+        let mut recovered = open(&root, durability);
+        assert_ids(&mut recovered, &["baseline"], &context);
+        let survived = assert_atomic(&mut recovered, main);
+        if event == "acknowledged" {
+            assert!(survived, "{context}");
+        }
+        recovered
+            .query_sql_with_params("USE BRANCH ID $1", &[Value::Uuid(child)])
+            .unwrap();
+        assert_ids(&mut recovered, &["baseline"], &context);
+        assert!(
+            recovered
+                .query("MATCH (m:Memory {id: 'atomic-tail'}) RETURN m.id")
+                .unwrap()
+                .rows
+                .is_empty(),
+            "{context}: child changed"
+        );
+        drop(recovered);
+        let mut reopened = open(&root, durability);
+        assert_eq!(
+            assert_atomic(&mut reopened, main),
+            survived,
+            "{context}: reopen"
+        );
+    }
+    true
+}
+
 /// Cut immediately before and after the first object unlink of a checkpoint
 /// sweep, with a child created from an older parent root.
 #[test]

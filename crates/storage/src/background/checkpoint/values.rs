@@ -128,3 +128,46 @@ impl<T> CheckpointValues<T> {
         Ok(output)
     }
 }
+
+/// Admit simultaneous old/new backing allocations before moving a retained
+/// vector. A stop after installation keeps both the data and its new lease.
+pub(crate) fn reserve_checkpoint_vector<T>(
+    values: &mut Vec<T>,
+    required: usize,
+    memory: &mut Option<Box<dyn RuntimeMemoryPermit>>,
+    work: &CheckpointWorkContext,
+) -> Result<(), CheckpointWorkError> {
+    if required <= values.capacity() {
+        return Ok(());
+    }
+    let capacity = required.max(values.capacity().saturating_mul(2)).max(4);
+    let bytes = capacity
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| {
+            work.record_failure(CheckpointWorkError::Allocation {
+                bytes: u64::MAX,
+                reason: "checkpoint vector capacity overflows usize".into(),
+            })
+        })?;
+    let unit = work.start_unit()?;
+    let next_memory = work.reserve_memory(bytes)?;
+    let mut replacement = Vec::new();
+    replacement.try_reserve_exact(capacity).map_err(|error| {
+        work.record_failure(CheckpointWorkError::Allocation {
+            bytes: bytes as u64,
+            reason: error.to_string(),
+        })
+    })?;
+    if std::mem::size_of::<T>() != 0 && replacement.capacity() != capacity {
+        return Err(work.record_failure(CheckpointWorkError::Allocation {
+            bytes: bytes as u64,
+            reason: "checkpoint vector exceeds its admitted capacity".into(),
+        }));
+    }
+    replacement.append(values);
+    let old = std::mem::replace(values, replacement);
+    drop(old);
+    *memory = next_memory;
+    unit.finish();
+    work.checkpoint()
+}

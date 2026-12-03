@@ -30,12 +30,12 @@
 use crate::branch_catalog::{self, BranchId, BranchRecord, BranchState, CatalogMetadataLease};
 use crate::durability;
 use crate::file_descriptors::ProjectFileDescriptors;
-use crate::file_io::{self as fs, File, OpenOptions, SourceDirectory};
+use crate::file_io::{self as fs, File, SourceDirectory};
 use hawdb_core::{HawDBError, Result};
 use hawdb_integrity::crc32c;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 pub const PROJECT_HEADER: &str = "HAWDB_BRANCH_PROJECT_V2";
@@ -219,6 +219,11 @@ impl CapturedProject {
             .create_owned_control_candidate(&self.files.io_context(), name)
     }
 
+    /// Runs `operation` on the ready catalog under the project's catalog
+    /// metadata lock. The lock is held only briefly by other writers, such as
+    /// the automatic checkpoint owner publishing a checkpoint, so this waits
+    /// for it within a bound instead of refusing at once (#2072); see
+    /// [`with_catalog_lock_wait`].
     pub(crate) fn with_locked_catalog<T>(
         &self,
         operation: impl FnOnce(
@@ -230,15 +235,7 @@ impl CapturedProject {
         let _descriptor_operation = self.files.io_context().internal_operation()?;
         let context = self.files.io_context();
         let branches = self.root.open_directory(&context, BRANCH_DIRECTORY)?;
-        let _lease = CatalogMetadataLease::acquire_captured(&branches).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                HawDBError::BranchBusy {
-                    resource: "branch catalog metadata",
-                }
-            } else {
-                error.into()
-            }
-        })?;
+        let _lease = acquire_catalog_metadata_waiting(&branches)?;
         if read_captured_selector(&self.root, &context)? != self.selector {
             return Err(integrity("published project identity changed"));
         }
@@ -328,6 +325,16 @@ impl ProjectMetadata {
 
     pub fn file_descriptors(&self) -> &ProjectFileDescriptors {
         &self.files
+    }
+
+    /// Unlinks the legacy root-layout generation that the bootstrap adopted
+    /// into `main`'s initial sealed root, once this published selector is
+    /// durable (#2162). Idempotent; returns the number of removed links.
+    /// A failed or interrupted pass is retried by the next writable open, and
+    /// reclamation keeps the bootstrap root until no such file remains.
+    pub fn retire_legacy_bootstrap_artifacts(&self) -> Result<usize> {
+        let _descriptor_operation = self.files.io_context().internal_operation()?;
+        crate::legacy_bootstrap::retire_legacy_bootstrap_artifacts(self.files.root(), &self.catalog)
     }
 
     /// Read a new atomic catalog image through the original captured project.
@@ -520,24 +527,13 @@ fn publish_identity_file(path: &Path, selector: ProjectSelector, header: &str) -
         .file_name()
         .ok_or_else(|| integrity("identity has no filename"))?
         .to_string_lossy();
-    let (candidate, mut file) = loop {
-        let sequence = CANDIDATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_file_name(format!(
-            ".{name}.candidate-{}-{sequence}",
-            std::process::id(),
-        ));
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            // A previous process can leave a candidate and later reuse its
-            // PID. Preserve the old evidence and choose another private name.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
+    let (candidate, mut file) =
+        crate::durability::create_candidate_file(&CANDIDATE_SEQUENCE, |sequence| {
+            path.with_file_name(format!(
+                ".{name}.candidate-{}-{sequence}",
+                std::process::id(),
+            ))
+        })?;
     {
         file.write_all(&selector.encode_with_header(header))?;
         file.sync_all()?;
@@ -551,6 +547,85 @@ fn publish_identity_file(path: &Path, selector: ProjectSelector, header: &str) -
 
 fn integrity(message: impl Into<String>) -> HawDBError {
     HawDBError::StorageIntegrity(message.into())
+}
+
+/// How long a registry operation waits for the branch catalog metadata lock
+/// when its caller set no wait deadline: the same 5 s as a Consumer
+/// publication's admission wait (#2072).
+pub const CATALOG_METADATA_LOCK_WAIT: std::time::Duration =
+    hawdb_core::DEFAULT_MAINTENANCE_ADMISSION_WAIT;
+
+/// The longest pause between two attempts to take the catalog metadata lock.
+/// The lock is an OS file lock, which signals no release, so a waiter polls
+/// it, backing off from 1 ms up to this interval.
+const CATALOG_METADATA_LOCK_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(20);
+
+thread_local! {
+    static CATALOG_LOCK_TASK: std::cell::RefCell<Option<hawdb_core::RuntimeTaskContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `operation` with `task` bounding every wait for the branch catalog
+/// metadata lock on this thread (#2072).
+///
+/// A registry operation that finds the lock held waits for it until the
+/// task's wait deadline ([`hawdb_core::RuntimeTaskContext::wait_deadline`]),
+/// or [`CATALOG_METADATA_LOCK_WAIT`] when the caller set none, and then
+/// returns the retryable `BranchBusy { resource: "branch catalog metadata",
+/// waited }`. A task cancelled or past its deadline while waiting gets its
+/// own `RuntimeTaskStopped`. Outside such a scope the default bound applies.
+pub fn with_catalog_lock_wait<T>(
+    task: Option<&hawdb_core::RuntimeTaskContext>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<hawdb_core::RuntimeTaskContext>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CATALOG_LOCK_TASK.with(|task| *task.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(CATALOG_LOCK_TASK.with(|scoped| scoped.replace(task.cloned())));
+    operation()
+}
+
+/// Takes the catalog metadata lock, waiting for a holder within the bound
+/// described by [`with_catalog_lock_wait`]. No other lock is taken here.
+fn acquire_catalog_metadata_waiting(branches: &SourceDirectory) -> Result<CatalogMetadataLease> {
+    let task = CATALOG_LOCK_TASK.with(|task| task.borrow().clone());
+    let stopped = |task: &Option<hawdb_core::RuntimeTaskContext>| {
+        task.as_ref().map_or(Ok(()), |task| {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)
+        })
+    };
+    stopped(&task)?;
+    let mut bound = None;
+    let mut pause = std::time::Duration::from_millis(1);
+    loop {
+        match CatalogMetadataLease::acquire_captured(branches) {
+            Ok(lease) => return Ok(lease),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error.into()),
+        }
+        let now = hawdb_core::time::Instant::now();
+        let (started, deadline) = *bound.get_or_insert_with(|| {
+            let deadline = task
+                .as_ref()
+                .and_then(hawdb_core::RuntimeTaskContext::wait_deadline)
+                .unwrap_or_else(|| now.checked_add(CATALOG_METADATA_LOCK_WAIT).unwrap_or(now));
+            (now, deadline)
+        });
+        stopped(&task)?;
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(HawDBError::branch_busy_after(
+                "branch catalog metadata",
+                Some(now.saturating_duration_since(started)),
+            ));
+        }
+        std::thread::sleep(pause.min(remaining));
+        pause = pause.saturating_mul(2).min(CATALOG_METADATA_LOCK_POLL_MAX);
+    }
 }
 
 #[cfg(test)]

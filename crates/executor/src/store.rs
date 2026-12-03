@@ -14,7 +14,7 @@
 
 //! Storage-neutral graph read contract used by execution operators.
 
-use hawdb_core::{Catalog, LabelId, RelTypeId, Result};
+use hawdb_core::{Catalog, LabelId, QueryCounters, RelTypeId, Result};
 use hawdb_plan_cypher::{CompositeRangeSeek, NodeProjectionAccess};
 use hawdb_storage::{
     adjacency::{AdjacencyDirection, OrderedAdjacencyEntry},
@@ -285,11 +285,12 @@ pub trait GraphExecutionRead {
         Ok(read)
     }
 
-    /// Selected-column point read. Implementations must call admission before
-    /// allocating the owned result, and propagate rejection without decoding.
+    /// Selected-column point read with an optional union of labels. Check
+    /// visibility and labels before admitting or decoding projected properties.
     fn projected_node_owned_admitted(
         &self,
         _id: NodeId,
+        _label_ids: Option<&[LabelId]>,
         _required_properties: &BTreeSet<String>,
         _admit: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<ProjectedNodeRecord>> {
@@ -803,32 +804,47 @@ pub trait GraphExecutionWrite: GraphExecutionRead {
         limits: MutationLimits,
     ) -> Result<MutationSummary>;
 
+    /// Sets `assignments` on every node in `ids` and returns the counters of
+    /// the writes executed.
     fn set_node_properties_by_ids_with_limits(
         &mut self,
         catalog: &mut Catalog,
         ids: &[NodeId],
         assignments: &[NodeSetAssignment],
         limits: MutationLimits,
-    ) -> Result<Vec<NodeId>>;
+    ) -> Result<QueryCounters>;
 
+    /// Deletes every node in `ids` and returns the counters of the writes
+    /// executed, including relationships a detach deletes.
     fn delete_node_ids_with_limits(
         &mut self,
         catalog: &mut Catalog,
         ids: &[NodeId],
         detach: bool,
         limits: MutationLimits,
-    ) -> Result<Vec<NodeId>>;
+    ) -> Result<QueryCounters>;
+
+    /// Applies one atomic batch to a private working copy. Publication waits
+    /// for output projection and validation, exactly as for a single mutation.
+    fn commit_mutations_with_output(
+        &mut self,
+        catalog: &mut Catalog,
+        mutations: Vec<GraphMutation>,
+        limits: MutationLimits,
+        project: &mut crate::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<crate::Row>, QueryCounters)>;
 
     /// Applies `mutation` to a private working copy and passes the working
     /// catalog, the unchanged and working stores and the storage summary to
     /// `project`. The mutation is
     /// published only when `project` succeeds, so a statement and its
-    /// `RETURN` rows commit or fail together.
+    /// `RETURN` rows commit or fail together. Returns the projected rows and
+    /// the counters of the writes the mutation executed.
     fn commit_mutation_with_output(
         &mut self,
         catalog: &mut Catalog,
         mutation: GraphMutation,
         limits: MutationLimits,
         project: &mut crate::store::MutationOutputProjector<'_>,
-    ) -> Result<Vec<crate::Row>>;
+    ) -> Result<(Vec<crate::Row>, QueryCounters)>;
 }

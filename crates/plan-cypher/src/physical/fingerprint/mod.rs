@@ -360,6 +360,16 @@ impl PhysicalPlan {
                 }
                 output.push(')');
             }
+            PhysicalPlan::CreateNodes { nodes } => {
+                output.push_str("CreateNodes(");
+                for node in nodes {
+                    write_identifier(output, &node.label);
+                    output.push(',');
+                    write_properties(output, &node.properties);
+                    output.push(';');
+                }
+                output.push(')');
+            }
             PhysicalPlan::CreateNode { label, properties } => {
                 output.push_str("CreateNode(");
                 write_identifier(output, label);
@@ -1751,6 +1761,7 @@ fn write_load_csv_source(output: &mut String, source: &crate::LoadCsvSource) {
 fn write_node_projection_access(output: &mut String, access: &NodeProjectionAccess) {
     match access {
         NodeProjectionAccess::LabelScan => output.push_str("label_scan"),
+        NodeProjectionAccess::IdSeek => output.push_str("id_seek"),
         NodeProjectionAccess::PropertyValues { property, values } => {
             output.push_str("property_values(");
             write_identifier(output, property);

@@ -11,26 +11,30 @@ homepage.workspace = true
 [dependencies]
 bitpacking = { version = "=0.9.3", default-features = false, features = ["bitpacker4x"] }
 fst = "=0.4.7"
-# Opaque analyzer capacity bounds are qualified against this dependency set.
-jieba-rs = { version = "=0.11.0", default-features = false }
 regex = { version = "=1.13.1", default-features = false }
-regex-automata = { version = "=0.4.18", default-features = false }
-regex-syntax = { version = "=0.8.11", default-features = false }
+regex-automata = { version = "=0.4.19", default-features = false }
+regex-syntax = { version = "=0.8.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zstd = "0.14.3"
-hawdb-core = { path = "../core", version = "0.37.0" }
-hawdb-evidence = { path = "../evidence", version = "0.37.0" }
-hawdb-executor = { path = "../executor", version = "0.37.0" }
-hawdb-integrity = { path = "../integrity", version = "0.37.0" }
-hawdb-cascades = { path = "../cascades", version = "0.37.0" }
-hawdb-optimizer-predicate = { path = "../optimizer-predicate", version = "0.37.0" }
-hawdb-optimizer-vector = { path = "../optimizer-vector", version = "0.37.0" }
-hawdb-plan-core = { path = "../plan-core", version = "0.37.0" }
-hawdb-qos = { path = "../qos", version = "0.37.0" }
-hawdb-storage = { path = "../storage", version = "0.37.0" }
-hawdb-telemetry = { path = "../telemetry", version = "0.37.0" }
-hawdb-vector-projection = { path = "../vector-projection", version = "0.37.0", optional = true }
+hawdb-core = { path = "../core", version = "0.42.0" }
+hawdb-evidence = { path = "../evidence", version = "0.42.0" }
+hawdb-executor = { path = "../executor", version = "0.42.0" }
+hawdb-integrity = { path = "../integrity", version = "0.42.0" }
+hawdb-cascades = { path = "../cascades", version = "0.42.0" }
+hawdb-optimizer-predicate = { path = "../optimizer-predicate", version = "0.42.0" }
+hawdb-vector-planning = { path = "../vector-planning", version = "0.42.0" }
+hawdb-qos = { path = "../qos", version = "0.42.0" }
+hawdb-storage = { path = "../storage", version = "0.42.0" }
+hawdb-telemetry = { path = "../telemetry", version = "0.42.0" }
+hawdb-vector-projection = { path = "../vector-projection", version = "0.42.0", optional = true }
+
+# Jieba is native-only. Browser WASM builds keep the cheap Han n-gram
+# fallback but omit the dependency and its 2.1 MB dictionary. This keeps
+# every native feature set, including Mem's default-features = false build,
+# byte-for-byte unchanged.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+jieba-rs = { version = "=0.11.0", default-features = false }
 
 [features]
 default = [
@@ -44,7 +48,9 @@ background-maintenance = []
 full-text-search = []
 graph-analytics = []
 qualification = []
+# Test hooks for dependents' tests (#2117); never enable in release builds.
+test-support = []
 vector-search = ["dep:hawdb-vector-projection", "hawdb-vector-projection/storage-io"]
 
 [dev-dependencies]
-hawdb-vector-projection = { path = "../vector-projection", version = "0.37.0" }
+hawdb-vector-projection = { path = "../vector-projection", version = "0.42.0" }

@@ -18,6 +18,132 @@ use crate::DatabaseReadTransaction;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn read_transaction_retains_carried_graph_base_until_release() {
+    let path = unique_test_dir("read_transaction_carried_graph");
+    let mut db = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            storage_residency_mode: StorageResidencyMode::OutOfCore,
+            ..DatabaseConfig::default()
+        },
+    )
+    .unwrap();
+    let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    let mut transaction = db.begin_transaction().unwrap();
+    transaction
+        .query("CREATE (:Carried {id: 1, title: 'old'})")
+        .unwrap();
+    transaction
+        .query_sql("CREATE TABLE carried_rows (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    transaction
+        .query_sql("INSERT INTO carried_rows VALUES (0)")
+        .unwrap();
+    transaction.commit().unwrap();
+    // The schema transaction already checkpoints. Dirty both families before
+    // the explicit baseline so C=G and its row descriptor is still needed.
+    db.query("MATCH (n:Carried) SET n.marker = 1").unwrap();
+    db.query_sql("INSERT INTO carried_rows VALUES (-1)")
+        .unwrap();
+    db.checkpoint().unwrap();
+    let initial_graph = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .canonical_segment_manifest()
+        .unwrap()
+        .generation
+        .0;
+    assert_eq!(
+        db.published_read_view()
+            .unwrap()
+            .physical_generation()
+            .unwrap()
+            .0,
+        initial_graph,
+        "the baseline must publish graph and row families together"
+    );
+    let initial_root = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .durable_root_path()
+        .unwrap()
+        .to_path_buf();
+    let initial_row_checkpoint = initial_root
+        .join(hawdb_storage::relational::relational_row_page_root_descriptor_file(initial_graph));
+    assert!(
+        initial_row_checkpoint.exists(),
+        "the row-G reclamation oracle needs a real source file"
+    );
+    db.query_sql("INSERT INTO carried_rows VALUES (100)")
+        .unwrap();
+    db.checkpoint().unwrap();
+    let mut reader = db.begin_read_transaction().unwrap();
+    let view = reader.published_read_view();
+    let physical = view.physical_generations().collect::<Vec<_>>();
+    assert_eq!(physical.len(), 3);
+    assert_ne!(
+        physical[0], physical[1],
+        "reader must own C and an older graph G"
+    );
+    assert_eq!(physical[2], view.adjacency_generation().unwrap());
+    assert!(
+        physical[2] < physical[1],
+        "node properties retain an older adjacency A"
+    );
+    let graph_generation = physical[1].0;
+    let root = db
+        .runtime
+        .get()
+        .unwrap()
+        .store
+        .durable_root_path()
+        .unwrap()
+        .to_path_buf();
+    let canonical = root
+        .join(hawdb_storage::artifact_files::canonical_artifact_generation_file(graph_generation));
+    let obsolete_row_checkpoint = root.join(
+        hawdb_storage::relational::relational_row_page_root_descriptor_file(graph_generation),
+    );
+    assert!(canonical.exists());
+    assert!(
+        obsolete_row_checkpoint.exists(),
+        "row G must still exist when the C/G reader is registered"
+    );
+    db.query("MATCH (n:Carried) SET n.title = 'new'").unwrap();
+    for id in 1..=4 {
+        db.query_sql(&format!("INSERT INTO carried_rows VALUES ({id})"))
+            .unwrap();
+        db.checkpoint().unwrap();
+        assert!(canonical.exists(), "a live C/G reader must retain G");
+        let rows = reader
+            .query("MATCH (n:Carried) RETURN n.title AS title")
+            .unwrap()
+            .rows;
+        assert_eq!(rows[0]["title"], Value::String("old".into()));
+    }
+    assert!(
+        !obsolete_row_checkpoint.exists(),
+        "retaining G must not retain unrelated old row checkpoint G"
+    );
+    drop(reader);
+    db.query_sql("INSERT INTO carried_rows VALUES (5)").unwrap();
+    db.checkpoint().unwrap();
+    assert!(!canonical.exists(), "released G must become reclaimable");
+    let rows = db
+        .query("MATCH (n:Carried) RETURN n.title AS title")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["title"], Value::String("new".into()));
+    drop(automatic_suspension);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn read_transaction_keeps_snapshot_before_later_commit() {
     let mut db = Database::new();
     db.query("CREATE (:Memory {id: 1, title: 'Before snapshot'})")
@@ -532,7 +658,13 @@ fn out_of_core_reader_pin_retains_its_canonical_generation_until_drop() {
     assert_eq!(pinned_view.checkpoint_commit_epoch(), Some(2));
     let pinned_generation = pinned_view.physical_generation().unwrap().0;
     let data = active_storage_root(&path);
-    let mut generations = vec![pinned_generation];
+    let mut generations = vec![(
+        pinned_generation,
+        db.storage_residency_report()
+            .unwrap()
+            .canonical_generation
+            .unwrap(),
+    )];
     for id in 2..=5 {
         db.query_with_params(
             "CREATE (:Memory {id: $id, title: 'Newer'})",
@@ -540,17 +672,22 @@ fn out_of_core_reader_pin_retains_its_canonical_generation_until_drop() {
         )
         .unwrap();
         db.checkpoint().unwrap();
-        generations.push(
+        generations.push((
             db.published_read_view()
                 .unwrap()
                 .physical_generation()
                 .unwrap()
                 .0,
-        );
+            db.storage_residency_report()
+                .unwrap()
+                .canonical_generation
+                .unwrap(),
+        ));
     }
 
-    for prefix in ["canonical", "checkpoint"] {
-        for (index, generation) in generations.iter().enumerate() {
+    for (prefix, graph) in [("canonical", true), ("checkpoint", false)] {
+        for (index, &(checkpoint, canonical)) in generations.iter().enumerate() {
+            let generation = if graph { canonical } else { checkpoint };
             let expected = index == 0 || index >= generations.len() - 2;
             assert_eq!(
                 data.join(format!("{prefix}.{generation}.hawdb")).exists(),
@@ -573,12 +710,125 @@ fn out_of_core_reader_pin_retains_its_canonical_generation_until_drop() {
         .physical_generation()
         .unwrap()
         .0;
-    for generation in &generations[..generations.len() - 1] {
+    for &(_, generation) in &generations[..generations.len() - 1] {
         assert!(!data.join(format!("canonical.{generation}.hawdb")).exists());
     }
-    for generation in [*generations.last().unwrap(), current_generation] {
-        assert!(data.join(format!("canonical.{generation}.hawdb")).exists());
+    let current_graph = db
+        .storage_residency_report()
+        .unwrap()
+        .canonical_generation
+        .unwrap();
+    assert_eq!(current_graph, generations.last().unwrap().1);
+    assert!(data
+        .join(format!("canonical.{current_graph}.hawdb"))
+        .exists());
+    assert_ne!(current_generation, current_graph);
+    for generation in [generations.last().unwrap().0, current_generation] {
+        assert!(data.join(format!("checkpoint.{generation}.hawdb")).exists());
     }
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn current_only_reader_pin_retains_pinned_generation_and_reclaims_previous() {
+    let path = unique_test_dir("current_only_reader_generation_pin");
+    let config = DatabaseConfig {
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        checkpoint_generation_retention: crate::CheckpointGenerationRetention::CurrentOnly,
+        ..DatabaseConfig::default()
+    };
+    let mut db = Database::open_with_config(&path, config).unwrap();
+    db.query("CREATE (:Memory {id: 1, title: 'Pinned snapshot'})")
+        .unwrap();
+    db.checkpoint().unwrap();
+
+    let mut reader = db.begin_read_transaction().unwrap();
+    let pinned_view = reader.published_read_view();
+    let pinned_generation = pinned_view.physical_generation().unwrap().0;
+    let data = active_storage_root(&path);
+    let mut generations = vec![(
+        pinned_generation,
+        db.storage_residency_report()
+            .unwrap()
+            .canonical_generation
+            .unwrap(),
+    )];
+    for id in 2..=5 {
+        db.query_with_params(
+            "CREATE (:Memory {id: $id, title: 'Newer'})",
+            &BTreeMap::from([("id".to_string(), Value::Int(id))]),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        generations.push((
+            db.published_read_view()
+                .unwrap()
+                .physical_generation()
+                .unwrap()
+                .0,
+            db.storage_residency_report()
+                .unwrap()
+                .canonical_generation
+                .unwrap(),
+        ));
+    }
+
+    // The reader pins its exact generation. `CurrentOnly` retains that
+    // generation and the selected generation, but not the superseded
+    // intermediate or immediately previous generations.
+    for (index, &(checkpoint, canonical)) in generations.iter().enumerate() {
+        let expected = index == 0 || index == generations.len() - 1;
+        for (prefix, generation) in [("canonical", canonical), ("checkpoint", checkpoint)] {
+            assert_eq!(
+                data.join(format!("{prefix}.{generation}.hawdb")).exists(),
+                expected,
+                "{prefix}.{generation}.hawdb at generation index {index}"
+            );
+        }
+    }
+    let pinned = reader
+        .query("MATCH (m:Memory) RETURN m.id AS id ORDER BY id")
+        .unwrap();
+    assert_eq!(pinned.rows.len(), 1);
+    assert_eq!(pinned.rows[0].get("id"), Some(&Value::Int(1)));
+    assert_eq!(reader.published_read_view(), pinned_view);
+
+    drop(reader);
+    db.checkpoint().unwrap();
+    let current_checkpoint = db
+        .published_read_view()
+        .unwrap()
+        .physical_generation()
+        .unwrap()
+        .0;
+    let current_graph = db
+        .storage_residency_report()
+        .unwrap()
+        .canonical_generation
+        .unwrap();
+    assert!(!data
+        .join(format!("canonical.{}.hawdb", generations[0].1))
+        .exists());
+    assert!(!data
+        .join(format!("checkpoint.{}.hawdb", generations[0].0))
+        .exists());
+    for &(checkpoint, canonical) in &generations {
+        assert_eq!(
+            data.join(format!("canonical.{canonical}.hawdb")).exists(),
+            canonical == current_graph
+        );
+        assert_eq!(
+            data.join(format!("checkpoint.{checkpoint}.hawdb")).exists(),
+            checkpoint == current_checkpoint
+        );
+    }
+    assert!(data
+        .join(format!("checkpoint.{current_checkpoint}.hawdb"))
+        .exists());
+    assert!(data
+        .join(format!("canonical.{current_graph}.hawdb"))
+        .exists());
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -695,4 +945,60 @@ fn read_transaction_rejects_checkpoint_control() {
     assert!(error
         .to_string()
         .contains("CHECKPOINT is not allowed inside a read transaction"));
+}
+
+#[test]
+fn read_transaction_retains_independent_adjacency_origin_until_release() {
+    let path = unique_test_dir("read_transaction_independent_adjacency");
+    let mut db = Database::open_with_config(
+        &path,
+        DatabaseConfig {
+            storage_residency_mode: StorageResidencyMode::OutOfCore,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    db.query("CREATE (:PinnedNote {id: 1, value: 0})-[:LINK {weight: 0}]->(:PinnedTarget {id: 2})")
+        .unwrap();
+    db.checkpoint().unwrap();
+    db.query("MATCH (n:PinnedNote) SET n.value = 1").unwrap();
+    db.checkpoint().unwrap();
+    let mut reader = db.begin_read_transaction().unwrap();
+    let view = reader.published_read_view();
+    let adjacency = view.adjacency_generation().unwrap().0;
+    assert!(adjacency < view.graph_generation().unwrap().0);
+    let root = active_storage_root(&path);
+    let old_adjacency = root.join(
+        hawdb_storage::artifact_files::canonical_adjacency_artifact_generation_file(adjacency),
+    );
+    let query = "MATCH (n:PinnedNote)-[r:LINK]->() RETURN n.value AS value, r.weight AS weight";
+    let expected = reader.query(query).unwrap().rows;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0]["value"], Value::Int(1));
+    assert_eq!(expected[0]["weight"], Value::Int(0));
+    for weight in 1..5 {
+        db.query_with_params(
+            "MATCH ()-[r:LINK]->() SET r.weight = $weight",
+            &BTreeMap::from([("weight".into(), Value::Int(weight))]),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        assert!(old_adjacency.exists());
+        assert_eq!(reader.query(query).unwrap().rows, expected);
+        assert_eq!(
+            db.query(query).unwrap().rows[0]["weight"],
+            Value::Int(weight)
+        );
+    }
+    assert!(!root
+        .join(hawdb_storage::artifact_files::canonical_artifact_generation_file(adjacency))
+        .exists());
+    drop(reader);
+    db.checkpoint().unwrap();
+    assert!(!old_adjacency.exists());
+    db.scrub_storage().unwrap();
+    drop(automatic_suspension);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
 }

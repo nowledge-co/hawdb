@@ -69,6 +69,7 @@ impl Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         }
@@ -240,6 +241,7 @@ impl Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
         };
@@ -306,7 +308,8 @@ impl Database {
             .store
             .publish_branch_project_selector(selector)?;
         // Release the old directory/WAL owner before admitting any data runtime.
-        // Its immutable closure and old files remain durable recovery evidence.
+        // The adopted legacy generation files are retired by the branch-project
+        // open below, after the selector is durable (#2162).
         let config = database.config.clone();
         drop(database);
         let metadata = hawdb_storage::branch_project::ProjectMetadata::from_files(files)?;
@@ -321,6 +324,10 @@ impl Database {
         let branch_create_recovery = if config.read_only {
             None
         } else {
+            // Best effort: the legacy root files are unreachable once the
+            // selector is published. A failure leaves them for the next open
+            // and reclamation keeps the bootstrap root meanwhile (#2162).
+            let _ = metadata.retire_legacy_bootstrap_artifacts();
             Some(metadata.recover_pending_creates(config.branch_create_recovery_limits)?)
         };
         let files = metadata.file_descriptors().clone();
@@ -353,6 +360,7 @@ impl Database {
             derived_artifact_root_pins: BTreeMap::new(),
             telemetry: None,
             runtime_governor: None,
+            synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery,
         })
@@ -508,7 +516,30 @@ impl Database {
     }
 
     pub fn storage_residency_report(&self) -> Result<crate::store::StorageResidencyReport> {
-        Ok(self.runtime.get()?.store.storage_residency_report())
+        let runtime = self.runtime.get()?;
+        let mut report = runtime.store.storage_residency_report();
+        report.unserved_graph_property_indexes = runtime
+            .store
+            .graph_indexes_not_served_by_persistent_projection(&runtime.catalog);
+        Ok(report)
+    }
+
+    pub(crate) fn bind_embedded_runtime(&mut self, binding: &EmbeddedRuntimeBinding) {
+        // An embedded owner keeps one governor even when adopting a database
+        // that has already bound retained work elsewhere. Existing cursors keep
+        // their original custody; newly published reads use the owner's budget.
+        // Reusing this binding also keeps active retained usage observable
+        // across callbacks that do not replace the database.
+        self.retained_runtime = Arc::clone(&binding.retained);
+        self.set_runtime_governor(binding.governor().clone());
+    }
+
+    pub(crate) fn adopt_runtime_governor(&mut self, governor: hawdb_qos::RuntimeGovernor) {
+        // Ownership transfer changes the budget for future reads only. Existing
+        // snapshots and cursors retain their captured binding and refund owner.
+        // Ordinary governor configuration must not reset a bound allowance.
+        self.retained_runtime = Arc::new(retained_query::RetainedRuntime::default());
+        self.set_runtime_governor(governor);
     }
 
     /// Threads the engine's runtime governor into the storage layer so
@@ -566,6 +597,14 @@ impl Database {
             .store
             .relational_index_recovery_report()
             .cloned())
+    }
+
+    /// Occupancy and limits of the in-memory write overlays a commit is
+    /// admitted into (relational row and index overlays, out-of-core graph
+    /// delta, WAL). Hosts that page large writes size pages and schedule
+    /// checkpoints from it instead of hardcoding the defaults.
+    pub fn live_overlay_report(&self) -> Result<crate::store::LiveOverlayReport> {
+        Ok(self.runtime.get()?.store.live_overlay_report())
     }
 
     pub fn storage_pressure_snapshot(&self) -> Result<StoragePressureSnapshot> {

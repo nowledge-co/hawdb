@@ -96,6 +96,7 @@ pub(crate) mod tests {
                 budget: 8,
                 budget_option: "reader budget",
                 message: "reader refused".into(),
+                retryable: false,
             }),
             Box::new(RuntimeCancellationReason::Cancelled),
             Box::new(RuntimeCancellationReason::DeadlineExceeded),

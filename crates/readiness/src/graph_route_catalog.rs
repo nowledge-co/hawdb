@@ -645,6 +645,11 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::Parse(_) => "parse",
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)
+        | HawDBError::StoragePermissionDenied { .. }
+        | HawDBError::LiveOverlayLimitExceeded { .. }
+        | HawDBError::CheckpointCaptureLimitExceeded { .. }
+        | HawDBError::OutOfCoreDeltaLimitExceeded { .. }
+        | HawDBError::WalLimitExceeded { .. }
         | HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             ..
@@ -686,10 +691,18 @@ fn error_class(error: &HawDBError) -> &'static str {
         | HawDBError::TransactionReadDependencyRefused { .. }
         | HawDBError::BranchCommandUnsupported { .. }
         | HawDBError::SearchProjectionRebuildRefused { .. }
+        | HawDBError::SearchProjectionRebuildRequired { .. }
         | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
         | HawDBError::SearchProjectionOwnershipMismatch { .. }
-        | HawDBError::SearchProjectionEpochAdvanceRefused { .. } => "execution",
+        | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
+        | HawDBError::SearchProjectionPrefixBehindSource { .. }
+        | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
+        | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
+        | HawDBError::SchemaMigrationRequired { .. }
+        | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
+        // A variant added later is classified as storage until it is listed.
+        _ => "storage",
     }
 }
 

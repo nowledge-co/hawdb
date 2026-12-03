@@ -18,7 +18,7 @@
 
 use super::staged::StagedMutations;
 use super::{mutation_command, node_set_assignment, node_set_value};
-use crate::binding::{map_payload_bytes, value_payload_bytes, Binding};
+use crate::binding::{map_payload_bytes, value_payload_bytes, Binding, GraphSlots};
 use crate::expression::{evaluate_predicate_with_context, project_value};
 use crate::load_csv::{open_load_csv, CsvImportPolicy, CsvRows};
 use crate::memory::DEFAULT_EXECUTION_BATCH_ROWS;
@@ -30,7 +30,7 @@ use crate::result_delivery::OutputLimits;
 use crate::store::{GraphExecutionRead, GraphExecutionWrite, ScanControl};
 use crate::Row;
 use crate::{ExecutionMemoryConfig, QueryMemoryLedger};
-use hawdb_core::{Catalog, HawDBError, Result, RuntimeTaskContext, Value};
+use hawdb_core::{Catalog, HawDBError, QueryCounters, Result, RuntimeTaskContext, Value};
 use hawdb_plan_cypher::{
     BatchMutationOperation, BatchMutationValue, PhysicalPlan, Predicate,
     SetNodePropertiesReturnMode,
@@ -65,6 +65,23 @@ pub fn execute_mutation_with_store(
     )
 }
 
+/// The rows of one committed mutation statement and the counters of the
+/// writes it executed (see [`QueryCounters`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MutationExecution {
+    pub rows: Vec<Row>,
+    pub counters: QueryCounters,
+}
+
+impl MutationExecution {
+    fn from_summary(summary: hawdb_storage::mutation::MutationSummary) -> Self {
+        Self {
+            rows: summary.rows,
+            counters: summary.counters,
+        }
+    }
+}
+
 /// Applies query output limits to explicit RETURN rows before committing.
 /// Storage mutation summaries remain governed by `MutationLimits`. A staged
 /// `UNWIND` batch charges its endpoint resolution to a statement ledger built
@@ -78,7 +95,46 @@ pub fn execute_mutation_with_store_output_limits(
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<Vec<Row>> {
+    execute_mutation_counted(
+        plan,
+        catalog,
+        store,
+        limits,
+        output_limits,
+        memory,
+        task_context,
+    )
+    .map(|execution| execution.rows)
+}
+
+/// [`execute_mutation_with_store_output_limits`], also returning the
+/// counters of the writes the statement executed.
+pub fn execute_mutation_counted(
+    plan: &PhysicalPlan,
+    catalog: &mut Catalog,
+    store: &mut dyn GraphExecutionWrite,
+    limits: MutationLimits,
+    output_limits: OutputLimits,
+    memory: &ExecutionMemoryConfig,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<MutationExecution> {
     runtime_checkpoint(task_context)?;
+    if matches!(plan, PhysicalPlan::CreateNodes { .. })
+        || matches!(plan, PhysicalPlan::MutationReturn { mutation, .. } if matches!(mutation.as_ref(), PhysicalPlan::CreateNodes { .. }))
+    {
+        let staged =
+            stage_row_mutations(plan, &BTreeMap::new(), None, limits, memory, task_context)?
+                .expect("CREATE batch is staged");
+        return commit_staged_mutations_counted(
+            plan,
+            staged,
+            catalog,
+            store,
+            limits,
+            output_limits,
+            task_context,
+        );
+    }
     if let PhysicalPlan::UnwindMutation {
         rows,
         variable,
@@ -91,7 +147,7 @@ pub fn execute_mutation_with_store_output_limits(
         let mut staged =
             stage_unwind_mutations(rows, variable, operation, limits, &ledger, task_context)?;
         staged.resolve_endpoints(catalog, &*store, limits, memory, task_context)?;
-        return commit_staged_mutations_with_output(
+        return commit_staged_mutations_counted(
             plan,
             staged,
             catalog,
@@ -118,7 +174,7 @@ pub fn execute_mutation_with_store_output_limits(
             task_context,
         )?;
         runtime_checkpoint(task_context)?;
-        return store.commit_mutation_with_output(
+        let (rows, counters) = store.commit_mutation_with_output(
             catalog,
             command,
             super::mutation_return_staging_limits(limits),
@@ -133,7 +189,8 @@ pub fn execute_mutation_with_store_output_limits(
                     task_context,
                 )
             },
-        );
+        )?;
+        return Ok(MutationExecution { rows, counters });
     }
     if let PhysicalPlan::SetNodePropertiesReturn {
         variable,
@@ -160,12 +217,12 @@ pub fn execute_mutation_with_store_output_limits(
     match mutation_command(plan) {
         Ok(Some(mutation)) => store
             .commit_mutation_with_limits(catalog, mutation, limits)
-            .map(|summary| summary.rows),
+            .map(MutationExecution::from_summary),
         Ok(None) => Err(HawDBError::Execution(
             "physical plan is not an executable mutation".to_string(),
         )),
         Err(error) => {
-            if let Some(rows) = execute_node_mutation_with_limits(
+            if let Some(execution) = execute_node_mutation_with_limits(
                 plan,
                 catalog,
                 store,
@@ -173,7 +230,7 @@ pub fn execute_mutation_with_store_output_limits(
                 memory,
                 task_context,
             )? {
-                Ok(rows)
+                Ok(execution)
             } else {
                 Err(error)
             }
@@ -195,6 +252,32 @@ pub fn stage_row_mutations(
 ) -> Result<Option<StagedMutations>> {
     let ledger = || QueryMemoryLedger::for_query(memory, task_context);
     match plan {
+        PhysicalPlan::MutationReturn { mutation, .. }
+            if matches!(mutation.as_ref(), PhysicalPlan::CreateNodes { .. }) =>
+        {
+            stage_row_mutations(
+                mutation,
+                parameters,
+                csv_import,
+                limits,
+                memory,
+                task_context,
+            )
+        }
+        PhysicalPlan::CreateNodes { nodes } => {
+            if nodes.len() > limits.max_operations.get() {
+                return Err(HawDBError::Execution(format!(
+                    "CREATE batch would exceed max_mutation_operations {}",
+                    limits.max_operations
+                )));
+            }
+            let mut staged = StagedMutations::charged(&ledger()?)?;
+            for node in nodes {
+                runtime_checkpoint(task_context)?;
+                staged.push_create_node(&node.label, &node.properties)?;
+            }
+            Ok(Some(staged))
+        }
         PhysicalPlan::LoadCsvMutation { source, operation } => {
             let mut rows = open_load_csv(csv_import, source, parameters)?;
             materialize_load_csv_mutations(
@@ -226,13 +309,22 @@ pub fn commit_staged_mutations(
     store: &mut dyn GraphExecutionWrite,
     limits: MutationLimits,
 ) -> Result<Vec<Row>> {
+    commit_staged_mutation_batch(staged, catalog, store, limits).map(|execution| execution.rows)
+}
+
+fn commit_staged_mutation_batch(
+    staged: StagedMutations,
+    catalog: &mut Catalog,
+    store: &mut dyn GraphExecutionWrite,
+    limits: MutationLimits,
+) -> Result<MutationExecution> {
     if staged.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MutationExecution::default());
     }
     let (mutations, _charge) = staged.into_parts();
     store
         .commit_mutations_with_limits(catalog, mutations, limits)
-        .map(|summary| summary.rows)
+        .map(MutationExecution::from_summary)
 }
 
 /// [`commit_staged_mutations`] for a host that also applies query output
@@ -247,6 +339,89 @@ pub fn commit_staged_mutations_with_output(
     output_limits: OutputLimits,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<Vec<Row>> {
+    commit_staged_mutations_counted(
+        plan,
+        staged,
+        catalog,
+        store,
+        limits,
+        output_limits,
+        task_context,
+    )
+    .map(|execution| execution.rows)
+}
+
+/// [`commit_staged_mutations_with_output`], also returning the counters of
+/// the writes the batch executed.
+pub fn commit_staged_mutations_counted(
+    plan: &PhysicalPlan,
+    staged: StagedMutations,
+    catalog: &mut Catalog,
+    store: &mut dyn GraphExecutionWrite,
+    limits: MutationLimits,
+    output_limits: OutputLimits,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<MutationExecution> {
+    if let PhysicalPlan::MutationReturn { mutation, .. } = plan
+        && matches!(mutation.as_ref(), PhysicalPlan::CreateNodes { .. })
+    {
+        runtime_checkpoint(task_context)?;
+        let (mutations, _charge) = staged.into_parts();
+        let (rows, counters) = store.commit_mutations_with_output(
+            catalog,
+            mutations,
+            super::mutation_return_staging_limits(limits),
+            &mut |catalog, stores, summary| {
+                super::project_mutation_plan_return_rows(
+                    plan,
+                    catalog,
+                    stores,
+                    &summary.rows,
+                    limits,
+                    output_limits,
+                    task_context,
+                )
+            },
+        )?;
+        return Ok(MutationExecution { rows, counters });
+    }
+    if matches!(plan, PhysicalPlan::CreateNodes { .. }) {
+        // Bare CREATE exposes one fixed-width node-id summary per command.
+        // Check even zero limits before entering the storage transaction.
+        // QueryRows charges column names once, then each row's values.
+        let payload_bytes = if staged.is_empty() {
+            0
+        } else {
+            "node_id"
+                .len()
+                .saturating_add(value_payload_bytes(&Value::Int(0)).saturating_mul(staged.len()))
+        };
+        output_limits.validate(staged.len(), payload_bytes)?;
+        runtime_checkpoint(task_context)?;
+        let (mutations, _charge) = staged.into_parts();
+        let (rows, counters) = store.commit_mutations_with_output(
+            catalog,
+            mutations,
+            limits,
+            &mut |_, _, summary| {
+                let names = summary.rows.first().map_or(0, |row| {
+                    row.keys()
+                        .fold(0usize, |bytes, name| bytes.saturating_add(name.len()))
+                });
+                let bytes = summary
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.values())
+                    .fold(names, |bytes, value| {
+                        bytes.saturating_add(value_payload_bytes(value))
+                    });
+                output_limits.validate(summary.rows.len(), bytes)?;
+                runtime_checkpoint(task_context)?;
+                Ok(summary.rows.clone())
+            },
+        )?;
+        return Ok(MutationExecution { rows, counters });
+    }
     let output = match plan {
         PhysicalPlan::UnwindMutation {
             operation: BatchMutationOperation::MergeRelationship(merge),
@@ -263,8 +438,11 @@ pub fn commit_staged_mutations_with_output(
         _ => None,
     };
     runtime_checkpoint(task_context)?;
-    let rows = commit_staged_mutations(staged, catalog, store, limits)?;
-    Ok(output.unwrap_or(rows))
+    let committed = commit_staged_mutation_batch(staged, catalog, store, limits)?;
+    Ok(MutationExecution {
+        rows: output.unwrap_or(committed.rows),
+        counters: committed.counters,
+    })
 }
 
 /// Resolves every bounded `UNWIND` row before any graph state is changed.
@@ -654,8 +832,8 @@ pub fn project_staged_mutation_return_rows(
                 })?;
                 let binding = Binding {
                     values: BTreeMap::new(),
-                    nodes: BTreeMap::from([(variable.clone(), node)]).into(),
-                    relationships: BTreeMap::new().into(),
+                    nodes: GraphSlots::singleton(variable, node),
+                    relationships: GraphSlots::new(),
                 };
                 let projected = returns
                     .iter()
@@ -709,7 +887,7 @@ fn execute_node_mutation_with_limits(
     limits: MutationLimits,
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
-) -> Result<Option<Vec<Row>>> {
+) -> Result<Option<MutationExecution>> {
     let Some((ids, action)) =
         node_mutation_targets(plan, catalog, store, limits, memory, task_context)?
     else {
@@ -728,15 +906,18 @@ fn execute_node_mutation_with_limits(
             limits.max_result_payload_bytes
         )));
     }
-    match action {
+    let counters = match action {
         NodeMutationPreflightAction::Set(assignments) => {
-            store.set_node_properties_by_ids_with_limits(catalog, &ids, &assignments, limits)?;
+            store.set_node_properties_by_ids_with_limits(catalog, &ids, &assignments, limits)?
         }
         NodeMutationPreflightAction::Delete { detach } => {
-            store.delete_node_ids_with_limits(catalog, &ids, detach, limits)?;
+            store.delete_node_ids_with_limits(catalog, &ids, detach, limits)?
         }
-    }
-    Ok(Some(output))
+    };
+    Ok(Some(MutationExecution {
+        rows: output,
+        counters,
+    }))
 }
 
 /// Resolve node predicates before staging, preserving the ordinary executor's
@@ -841,8 +1022,8 @@ fn node_mutation_targets(
         }
         let binding = Binding {
             values: BTreeMap::new(),
-            nodes: BTreeMap::from([(variable.to_string(), node)]).into(),
-            relationships: BTreeMap::new().into(),
+            nodes: GraphSlots::singleton(variable, node),
+            relationships: GraphSlots::new(),
         };
         if let Some(predicate) = predicate
             && !predicate_memory.holds(predicate, catalog, store, &binding, task_context)?
@@ -930,7 +1111,7 @@ fn execute_set_node_properties_return_with_limits(
     output_limits: OutputLimits,
     memory: &ExecutionMemoryConfig,
     task_context: Option<&RuntimeTaskContext>,
-) -> Result<Vec<Row>> {
+) -> Result<MutationExecution> {
     let assignments = assignments
         .iter()
         .map(node_set_assignment)
@@ -1041,8 +1222,12 @@ fn execute_set_node_properties_return_with_limits(
         )));
     }
     runtime_checkpoint(task_context)?;
-    store.set_node_properties_by_ids_with_limits(catalog, &ids, &assignments, limits)?;
-    Ok(output)
+    let counters =
+        store.set_node_properties_by_ids_with_limits(catalog, &ids, &assignments, limits)?;
+    Ok(MutationExecution {
+        rows: output,
+        counters,
+    })
 }
 
 #[cfg(test)]

@@ -48,8 +48,8 @@ impl CheckpointCanonicalRecord for NodeRecord {
         checkpoint_decode::node(
             id,
             payload,
-            reader.property_spills.as_ref(),
-            reader.property_keys(),
+            reader.record_property_spills(),
+            reader.record_property_keys(),
             work,
         )
     }
@@ -66,8 +66,8 @@ impl CheckpointCanonicalRecord for RelRecord {
         checkpoint_decode::relationship(
             id,
             payload,
-            reader.property_spills.as_ref(),
-            reader.property_keys(),
+            reader.record_property_spills(),
+            reader.record_property_keys(),
             work,
         )
     }
@@ -374,22 +374,36 @@ impl<T: CheckpointCanonicalRecord> SegmentLoad<T> {
             });
         context.work.rebind(work);
         if self.bytes.is_none() {
-            let range = SegmentReadRange::new(
-                reader.manifest.artifact_id,
-                descriptor.segment_id,
-                descriptor.offset,
-                descriptor.length,
-            )
-            .with_content_digest(descriptor.content_digest);
-            self.bytes = Some(
-                reader
-                    .range_reader
-                    .checkpoint_range_with_preparation(&range, &mut self.range_read, context)
-                    .map_err(|error| match error {
-                        CheckpointRangeReadError::Read(error) => CanonicalSegmentError::Read(error),
-                        CheckpointRangeReadError::Work(error) => CanonicalSegmentError::Work(error),
-                    })?,
-            );
+            if reader.blocks.is_some() {
+                let read = reader.checkpoint_segment_bytes(descriptor)?;
+                let mut bytes = CheckpointBytes::new(read.len(), &context.work)
+                    .map_err(CanonicalSegmentError::Work)?;
+                bytes
+                    .append(&read, &context.work)
+                    .map_err(CanonicalSegmentError::Work)?;
+                self.bytes = Some(bytes);
+            } else {
+                let range = SegmentReadRange::new(
+                    reader.manifest.artifact_id,
+                    descriptor.segment_id,
+                    descriptor.offset,
+                    descriptor.length,
+                )
+                .with_content_digest(descriptor.content_digest);
+                self.bytes = Some(
+                    reader
+                        .range_reader
+                        .checkpoint_range_with_preparation(&range, &mut self.range_read, context)
+                        .map_err(|error| match error {
+                            CheckpointRangeReadError::Read(error) => {
+                                CanonicalSegmentError::Read(error)
+                            }
+                            CheckpointRangeReadError::Work(error) => {
+                                CanonicalSegmentError::Work(error)
+                            }
+                        })?,
+                );
+            }
         }
         let bytes = self.bytes.as_ref().expect("verified segment bytes");
         if self.framing.is_none() {

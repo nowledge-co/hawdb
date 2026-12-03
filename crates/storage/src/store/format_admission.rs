@@ -182,7 +182,7 @@ pub(super) fn validate_wal_formats_from_file(
     allow_torn_tail: bool,
 ) -> Result<(u64, File)> {
     let mut cursor = match WalRecordCursor::from_file(file, remaining.max_record_bytes)? {
-        WalOpenOutcome::Cursor(cursor) => cursor,
+        WalOpenOutcome::Cursor(cursor) => *cursor,
         _ => {
             return Err(HawDBError::StorageIntegrity(
                 "WAL format admission rejected its header".into(),

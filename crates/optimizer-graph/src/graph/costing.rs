@@ -107,6 +107,7 @@ fn projected_access_cost(
             let rows = catalog.label_count(label).max(1);
             node_full_scan_work(rows)
         }
+        NodeProjectionAccess::IdSeek => node_index_seek_work(1, 1),
         NodeProjectionAccess::PropertyValues { property, values } => {
             let rows = if values.len() == 1 {
                 catalog.estimate_property_index_value_rows(label, property, &values[0])
@@ -834,6 +835,9 @@ fn estimate_local_operator_cost(
                 .estimated_rows
                 .saturating_add(retained_rows.saturating_mul(heap_depth));
             input_cost.with_cpu(retained_rows, evaluation_cost, 0)
+        }
+        PhysicalPlan::CreateNodes { nodes } => {
+            PlanCostBreakdown::new(nodes.len() as u64, nodes.len() as u64, 0, 0, 0)
         }
         PhysicalPlan::CreateNodeLabel { .. }
         | PhysicalPlan::CreateRelationshipType { .. }

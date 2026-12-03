@@ -170,6 +170,7 @@ impl OpenedRoot {
                 budget,
                 budget_option: "RuntimePermit.request.memory_bytes",
                 message: "search query metadata exceeds working admission".into(),
+                retryable: false,
             }
             .into());
         }
@@ -404,10 +405,14 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
     // validation and artifact hydration need not retain our publication lease.
     drop(owned_publication);
     let bytes = match admission {
-        Some(admission) => admission.read_unbound_file(
-            head.as_ref().expect("admitted capture opened its head"),
-            MAX_OUT_OF_CORE_MANIFEST_BYTES.min(max_artifact_read_bytes),
-        )?,
+        Some(admission) => {
+            let head = head.as_ref().expect("admitted capture opened its head");
+            super::manifest_limit::admit_read_at(Some(root.as_path()), head.metadata()?.len())?;
+            admission.read_unbound_file(
+                head,
+                MAX_OUT_OF_CORE_MANIFEST_BYTES.min(max_artifact_read_bytes),
+            )?
+        }
         None => ReadBytes::unaccounted(read_bounded_file(
             &root.join(OUT_OF_CORE_MANIFEST_FILE),
             MAX_OUT_OF_CORE_MANIFEST_BYTES,
@@ -451,6 +456,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
         manifest,
     )?;
     drop(capture);
+    let content_cache_bytes = config.content_cache_bytes;
     Ok(OpenedRoot {
         stationary_immutable: stationary.is_some(),
         _native_custody: native_custody,
@@ -466,6 +472,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_source_policy,
             lexical_term_policy,
             runtime_capabilities: crate::compiled_runtime_capabilities(),
+            content_cache: super::content_blocks::ContentCache::new(content_cache_bytes),
         },
         _root_memory: root_memory,
         _manifest_memory: manifest_memory,

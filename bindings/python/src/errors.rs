@@ -108,13 +108,107 @@ create_exception!(
     "Release held views and retry; the source has not advanced."
 );
 
-/// Maps a [`HawDBError`] onto the matching Python exception.
+/// Maps a [`HawDBError`] onto the matching Python exception and attaches
+/// the engine's stable `code` (`HawDBError::code()`) and `retryable`
+/// (`HawDBError::is_retryable()`) where the arm did not already set them.
+/// Arms that already set `code` keep it: a runtime admission refusal reports
+/// its reason (for example `memory_saturated`) there. `retryable` means
+/// nothing was applied; transaction conflicts must rerun the whole
+/// transaction, busy errors may repeat the same call.
 pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
+    let exception = format_hawdb_error_typed(error);
+    Python::attach(|py| {
+        let value = exception.value(py);
+        let attributes = (|| -> PyResult<()> {
+            if !value.hasattr("code")? {
+                value.setattr("code", error.code())?;
+            }
+            if !value.hasattr("retryable")? {
+                value.setattr("retryable", error.is_retryable())?;
+            }
+            Ok(())
+        })();
+        attributes.err().unwrap_or(exception)
+    })
+}
+
+fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
     let message = error.to_string();
     match error {
         HawDBError::Parse(_) => ParseError::new_err(message),
         HawDBError::Semantic(_) => SemanticError::new_err(message),
         HawDBError::Storage(_) => StorageError::new_err(message),
+        HawDBError::StoragePermissionDenied { reason, path, .. } => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "storage_permission_denied")?;
+                value.setattr("reason", reason.as_str())?;
+                value.setattr("path", path.as_ref().map(|path| path.display().to_string()))
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::LiveOverlayLimitExceeded { limit, .. } => Python::attach(|py| {
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "live_overlay_limit_exceeded")?;
+                value.setattr("overlay", limit.overlay.as_str())?;
+                value.setattr("single_commit", limit.single_commit)?;
+                value.setattr("commit_entries", limit.commit_entries)?;
+                value.setattr("commit_bytes", limit.commit_bytes)?;
+                value.setattr("commit_is_lower_bound", limit.commit_is_lower_bound)?;
+                value.setattr("retained_entries", limit.retained_entries)?;
+                value.setattr("retained_bytes", limit.retained_bytes)?;
+                value.setattr("max_entries", limit.max_entries)?;
+                value.setattr("max_bytes", limit.max_bytes)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::CheckpointCaptureLimitExceeded { limit, .. } => Python::attach(|py| {
+            // A refused checkpoint, not storage damage: nothing was published
+            // and every acknowledged commit is intact (#2065).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "checkpoint_capture_limit_exceeded")?;
+                value.setattr("limit", limit.limit.as_str())?;
+                value.setattr("requested", limit.requested)?;
+                value.setattr("maximum", limit.maximum)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::OutOfCoreDeltaLimitExceeded { limit, .. } => Python::attach(|py| {
+            // Nothing was written and the store is not poisoned (#2093).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "out_of_core_delta_limit_exceeded")?;
+                value.setattr("cause", limit.cause.as_str())?;
+                value.setattr("current_bytes", limit.current_bytes)?;
+                value.setattr("mutation_bytes", limit.mutation_bytes)?;
+                value.setattr("projected_bytes", limit.projected_bytes)?;
+                value.setattr("limit_bytes", limit.limit_bytes)?;
+                value.setattr("retryable", limit.is_retryable())
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::WalLimitExceeded { limit, .. } => Python::attach(|py| {
+            // Nothing was appended and the store is not poisoned (#2093).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "wal_limit_exceeded")?;
+                value.setattr("cause", limit.cause.as_str())?;
+                value.setattr("current_bytes", limit.current_bytes)?;
+                value.setattr("append_bytes", limit.append_bytes)?;
+                value.setattr("projected_bytes", limit.projected_bytes)?;
+                value.setattr("limit_bytes", limit.limit_bytes)?;
+                value.setattr("retryable", limit.is_retryable())
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::Constraint { surface, .. } => {
             relational_error(message, RelationalErrorKind::Constraint, *surface)
         }
@@ -134,7 +228,10 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
                 value.setattr("operation", *operation)?;
                 value.setattr("io_kind", format!("{kind:?}"))?;
                 value.setattr("os_code", *os_code)?;
-                value.setattr("retryable", true)
+                // Not retryable as-is, as in the engine and the C ABI: the
+                // same call fails again. Reopen to resume the WAL audit;
+                // callers recognize this by `code == "wal_recovery_io"`.
+                value.setattr("retryable", false)
             })();
             attributes.err().unwrap_or(exception)
         }),
@@ -226,6 +323,34 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
                 attributes.err().unwrap_or(exception)
             })
         }
+        HawDBError::SearchProjectionRebuildRequired {
+            reason, projection, ..
+        } => Python::attach(|py| {
+            // Not storage corruption and not poisoning: the projection's files
+            // are intact, but it must be rebuilt from the graph (#2117).
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "search_projection_rebuild_required")?;
+                value.setattr("reason", reason.as_str())?;
+                if let hawdb::SearchProjectionRebuildReason::ManifestLimitExceeded {
+                    manifest_bytes,
+                    limit_bytes,
+                } = reason
+                {
+                    value.setattr("manifest_bytes", manifest_bytes)?;
+                    value.setattr("limit_bytes", limit_bytes)?;
+                }
+                value.setattr(
+                    "projection",
+                    projection
+                        .as_ref()
+                        .map(|projection| projection.display().to_string()),
+                )?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
         HawDBError::SearchProjectionOwnershipMarkerCorrupt {
             projection, marker, ..
         } => Python::attach(|py| {
@@ -271,6 +396,99 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
                 value.setattr("reason", reason.as_str())?;
                 value.setattr("source_graph_commit_epoch", *source_graph_commit_epoch)?;
                 value.setattr("target_graph_commit_epoch", *target_graph_commit_epoch)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::SearchProjectionPrefixBehindSource {
+            complete_through_commit_epoch,
+            source_commit_epoch,
+        } => Python::attach(|py| {
+            // Nothing was published. Retrying the same budgets refuses again:
+            // cover the whole pending interval or re-prepare (#1924).
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "search_projection_prefix_behind_source")?;
+                value.setattr(
+                    "complete_through_commit_epoch",
+                    *complete_through_commit_epoch,
+                )?;
+                value.setattr("source_commit_epoch", *source_commit_epoch)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::SearchProjectionBatchBudgetExceeded {
+            budget,
+            commit_epoch,
+            required_operations,
+            limit,
+        } => Python::attach(|py| {
+            // A budget refusal, not storage damage: nothing was published
+            // and the handle stays usable (#1924).
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "search_projection_batch_budget_exceeded")?;
+                value.setattr("budget", budget.as_str())?;
+                value.setattr("commit_epoch", *commit_epoch)?;
+                value.setattr("required_operations", *required_operations)?;
+                value.setattr("limit", *limit)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::SearchProductionQualificationGraphEpochMismatch {
+            expected_canonical_graph_commit_epoch,
+            opened_graph_commit_epoch,
+        } => Python::attach(|py| {
+            // A stale qualification, not storage damage: the graph moved
+            // after qualification. Qualify again and reopen (#1932).
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr(
+                    "kind",
+                    "search_production_qualification_graph_epoch_mismatch",
+                )?;
+                value.setattr(
+                    "expected_canonical_graph_commit_epoch",
+                    *expected_canonical_graph_commit_epoch,
+                )?;
+                value.setattr("opened_graph_commit_epoch", *opened_graph_commit_epoch)?;
+                value.setattr("retryable", false)
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::SearchProductionQualificationRefused { blocker_codes } => {
+            Python::attach(|py| {
+                // The report does not qualify this projection for this
+                // release; nothing is damaged. Qualify again (#1932).
+                let exception = ExecutionError::new_err(message);
+                let value = exception.value(py);
+                let attributes = (|| -> PyResult<()> {
+                    value.setattr("kind", "search_production_qualification_refused")?;
+                    value.setattr("blocker_codes", blocker_codes.clone())?;
+                    value.setattr("retryable", false)
+                })();
+                attributes.err().unwrap_or(exception)
+            })
+        }
+        HawDBError::SchemaMigrationRequired {
+            owner,
+            installed_version,
+            expected_version,
+        } => Python::attach(|py| {
+            // Nothing is damaged and nothing was written: a writable open
+            // applies the pending migrations (#1950).
+            let exception = ExecutionError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "system_schema_upgrade_required")?;
+                value.setattr("owner", owner)?;
+                value.setattr("installed_version", *installed_version)?;
+                value.setattr("expected_version", *expected_version)?;
                 value.setattr("retryable", false)
             })();
             attributes.err().unwrap_or(exception)
@@ -322,7 +540,10 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
                 value.setattr("kind", "runtime_admission_refused")?;
-                value.setattr("code", refusal.code)?;
+                // `code` is the engine's stable code, as in every binding;
+                // the refused resource's reason code is `reason` (#2056).
+                value.setattr("code", "runtime_admission_refused")?;
+                value.setattr("reason", refusal.code)?;
                 value.setattr("requested", refusal.requested)?;
                 value.setattr("available", refusal.available)?;
                 value.setattr("retryable", refusal.retryable)
@@ -362,6 +583,9 @@ pub fn format_hawdb_error(error: &HawDBError) -> PyErr {
         HawDBError::BranchCommandUnsupported { .. }
         | HawDBError::BranchBusy { .. }
         | HawDBError::BranchReclamationBlocked { .. } => BranchError::new_err(message),
+        // A variant added later surfaces as the base error until it is mapped;
+        // `code` still carries its stable kind.
+        _ => Error::new_err(message),
     }
 }
 
@@ -429,6 +653,115 @@ mod tests {
     use super::*;
     use hawdb::{ResourceBudgetKind, ResourceBudgetScope};
 
+    /// Every engine error variant (#2056) reaches Python as a mapped subclass,
+    /// never the base `Error` fallback, with `code` equal to the engine's
+    /// stable `code()`, `retryable` equal to `is_retryable()`, and a `kind`
+    /// attribute, where one is set, equal to `code()`, with no exceptions.
+    #[test]
+    fn every_engine_error_variant_reports_its_stable_code_in_python() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut mismatches = Vec::new();
+            for error in hawdb::error::every_variant_sample() {
+                let exception = format_hawdb_error(&error);
+                let value = exception.value(py);
+                if exception.get_type(py).is(py.get_type::<Error>()) {
+                    mismatches.push(format!("{}: raised as the base Error", error.code()));
+                }
+                let code = value.getattr("code").unwrap().extract::<String>().unwrap();
+                if code != error.code() {
+                    mismatches.push(format!("{}: code {code}", error.code()));
+                }
+                if value.hasattr("kind").unwrap() {
+                    let kind = value.getattr("kind").unwrap().extract::<String>().unwrap();
+                    if kind != error.code() {
+                        mismatches.push(format!("{}: kind {kind}", error.code()));
+                    }
+                }
+                let retryable = value
+                    .getattr("retryable")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap();
+                if retryable != error.is_retryable() {
+                    mismatches.push(format!("{}: retryable {retryable}", error.code()));
+                }
+            }
+            assert!(mismatches.is_empty(), "{mismatches:#?}");
+        });
+    }
+
+    /// Delta and WAL limit refusals (#2093) keep the storage text and expose
+    /// their sizes, cause and retryability.
+    #[test]
+    fn delta_and_wal_limit_refusals_expose_their_sizes() {
+        Python::initialize();
+        Python::attach(|py| {
+            let delta =
+                HawDBError::out_of_core_delta_limit_exceeded(hawdb::OutOfCoreDeltaLimitError::new(
+                    hawdb::OutOfCoreDeltaLimitCause::OverLimit,
+                    90,
+                    30,
+                    100,
+                    true,
+                ));
+            let wal = HawDBError::WalLimitExceeded {
+                limit: Box::new(hawdb::WalLimitError::new(
+                    hawdb::WalLimitCause::OverLimit,
+                    0,
+                    1001,
+                    1000,
+                    false,
+                )),
+                message: "WAL append rejected by storage pressure: x".into(),
+            };
+            for (error, kind, increment, values, retryable) in [
+                (
+                    &delta,
+                    "out_of_core_delta_limit_exceeded",
+                    "mutation_bytes",
+                    [90, 30, 120, 100],
+                    true,
+                ),
+                (
+                    &wal,
+                    "wal_limit_exceeded",
+                    "append_bytes",
+                    [0, 1001, 1001, 1000],
+                    false,
+                ),
+            ] {
+                let exception = format_hawdb_error(error);
+                assert!(exception.is_instance_of::<StorageError>(py));
+                let value = exception.value(py);
+                assert_eq!(value.str().unwrap().to_str().unwrap(), error.to_string());
+                let text = |field: &str| value.getattr(field).unwrap().extract::<String>().unwrap();
+                assert_eq!(text("kind"), kind);
+                assert_eq!(text("code"), kind);
+                assert_eq!(text("cause"), "over_limit");
+                for (field, expected) in
+                    ["current_bytes", increment, "projected_bytes", "limit_bytes"]
+                        .into_iter()
+                        .zip(values)
+                {
+                    assert_eq!(
+                        value.getattr(field).unwrap().extract::<u64>().unwrap(),
+                        expected,
+                        "{field}"
+                    );
+                }
+                assert_eq!(
+                    value
+                        .getattr("retryable")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap(),
+                    retryable
+                );
+            }
+        });
+    }
+
     #[test]
     fn unsupported_storage_format_is_not_a_python_integrity_error() {
         Python::initialize();
@@ -491,6 +824,7 @@ mod tests {
                     budget: u64::MAX,
                     budget_option: "test grant",
                     message: "reservation refused".into(),
+                    retryable: false,
                 });
                 let exception = format_embedded_error(&EmbeddedQueryError::Database(source));
                 assert!(exception.is_instance_of::<ResourceBudgetError>(py));
@@ -783,6 +1117,147 @@ mod tests {
     }
 
     #[test]
+    fn search_projection_prefix_behind_source_is_a_typed_execution_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = HawDBError::SearchProjectionPrefixBehindSource {
+                complete_through_commit_epoch: 3,
+                source_commit_epoch: 7,
+            };
+            let exception = format_hawdb_error(&error);
+            assert!(exception.is_instance_of::<ExecutionError>(py));
+            assert!(!exception.is_instance_of::<StorageError>(py));
+            let value = exception.value(py);
+            assert_eq!(
+                value.str().unwrap().to_str().unwrap(),
+                "execution error: search projection complete-through epoch 3 differs from source snapshot epoch 7; prepare the complete source interval before publishing its watermark"
+            );
+            let text = |name: &str| value.getattr(name).unwrap().extract::<String>().unwrap();
+            let number = |name: &str| value.getattr(name).unwrap().extract::<u64>().unwrap();
+            assert_eq!(text("kind"), "search_projection_prefix_behind_source");
+            assert_eq!(number("complete_through_commit_epoch"), 3);
+            assert_eq!(number("source_commit_epoch"), 7);
+            assert!(!value
+                .getattr("retryable")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+        });
+    }
+
+    #[test]
+    fn search_projection_batch_budget_refusal_is_an_execution_error_not_storage() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (budget, commit_epoch, text) in [
+                (
+                    hawdb::SearchProjectionBatchBudget::ChangeBatch,
+                    Some(5),
+                    "storage error: search projection change at commit epoch 5 requires 9 operations, exceeding configured per-batch limit 4",
+                ),
+                (
+                    hawdb::SearchProjectionBatchBudget::GraphDelta,
+                    None,
+                    "storage error: search projection graph delta operation count 9 exceeded configured limit 4",
+                ),
+                (
+                    hawdb::SearchProjectionBatchBudget::ProjectionDelta,
+                    None,
+                    "storage error: incremental projection update operation count 9 exceeded configured limit 4",
+                ),
+            ] {
+                let error = HawDBError::SearchProjectionBatchBudgetExceeded {
+                    budget,
+                    commit_epoch,
+                    required_operations: 9,
+                    limit: 4,
+                };
+                let exception = format_hawdb_error(&error);
+                assert!(exception.is_instance_of::<ExecutionError>(py));
+                assert!(!exception.is_instance_of::<StorageError>(py));
+                let value = exception.value(py);
+                assert_eq!(value.str().unwrap().to_str().unwrap(), text);
+                let field = |name: &str| value.getattr(name).unwrap();
+                assert_eq!(
+                    field("kind").extract::<String>().unwrap(),
+                    "search_projection_batch_budget_exceeded"
+                );
+                assert_eq!(
+                    field("budget").extract::<String>().unwrap(),
+                    budget.as_str()
+                );
+                assert_eq!(
+                    field("commit_epoch").extract::<Option<u64>>().unwrap(),
+                    commit_epoch
+                );
+                assert_eq!(field("required_operations").extract::<usize>().unwrap(), 9);
+                assert_eq!(field("limit").extract::<usize>().unwrap(), 4);
+                assert!(!field("retryable").extract::<bool>().unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn stale_search_production_qualification_is_an_execution_error_not_storage() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = HawDBError::SearchProductionQualificationGraphEpochMismatch {
+                expected_canonical_graph_commit_epoch: 3,
+                opened_graph_commit_epoch: 4,
+            };
+            let exception = format_hawdb_error(&error);
+            assert!(exception.is_instance_of::<ExecutionError>(py));
+            assert!(!exception.is_instance_of::<StorageError>(py));
+            let value = exception.value(py);
+            assert_eq!(
+                value.str().unwrap().to_str().unwrap(),
+                "storage error: qualified out-of-core search expected canonical graph commit epoch 3, opened graph is at 4"
+            );
+            let field = |name: &str| value.getattr(name).unwrap();
+            assert_eq!(
+                field("kind").extract::<String>().unwrap(),
+                "search_production_qualification_graph_epoch_mismatch"
+            );
+            assert_eq!(
+                field("expected_canonical_graph_commit_epoch")
+                    .extract::<u64>()
+                    .unwrap(),
+                3
+            );
+            assert_eq!(
+                field("opened_graph_commit_epoch").extract::<u64>().unwrap(),
+                4
+            );
+            assert!(!field("retryable").extract::<bool>().unwrap());
+
+            let error = HawDBError::SearchProductionQualificationRefused {
+                blocker_codes: vec![
+                    "dataset_too_small".to_owned(),
+                    "projection_identity_mismatch".to_owned(),
+                ],
+            };
+            let exception = format_hawdb_error(&error);
+            assert!(exception.is_instance_of::<ExecutionError>(py));
+            assert!(!exception.is_instance_of::<StorageError>(py));
+            let value = exception.value(py);
+            assert_eq!(
+                value.str().unwrap().to_str().unwrap(),
+                "storage error: segmented lexical projection is not qualified for the current production release: dataset_too_small,projection_identity_mismatch"
+            );
+            let field = |name: &str| value.getattr(name).unwrap();
+            assert_eq!(
+                field("kind").extract::<String>().unwrap(),
+                "search_production_qualification_refused"
+            );
+            assert_eq!(
+                field("blocker_codes").extract::<Vec<String>>().unwrap(),
+                ["dataset_too_small", "projection_identity_mismatch"]
+            );
+            assert!(!field("retryable").extract::<bool>().unwrap());
+        });
+    }
+
+    #[test]
     fn search_projection_ownership_mismatch_is_an_execution_error_with_both_sets() {
         Python::initialize();
         Python::attach(|py| {
@@ -807,6 +1282,38 @@ mod tests {
             assert_eq!(text("projection"), "/data/search");
             assert_eq!(list("recorded"), ["memory", "entity"]);
             assert_eq!(list("requested"), ["memory"]);
+            assert!(!value
+                .getattr("retryable")
+                .unwrap()
+                .extract::<bool>()
+                .unwrap());
+        });
+    }
+
+    #[test]
+    fn search_projection_rebuild_required_is_a_non_poisoning_execution_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = HawDBError::SearchProjectionRebuildRequired {
+                reason: hawdb::SearchProjectionRebuildReason::ManifestLimitExceeded {
+                    manifest_bytes: 1_100_000,
+                    limit_bytes: 1_048_576,
+                },
+                projection: Some("/data/search".into()),
+                message: "rebuild it".into(),
+            };
+            let exception = format_hawdb_error(&error);
+            assert!(exception.is_instance_of::<ExecutionError>(py));
+            assert!(!exception.is_instance_of::<StorageError>(py));
+            assert!(!exception.is_instance_of::<IntegrityError>(py));
+            let value = exception.value(py);
+            let text = |name: &str| value.getattr(name).unwrap().extract::<String>().unwrap();
+            let number = |name: &str| value.getattr(name).unwrap().extract::<u64>().unwrap();
+            assert_eq!(text("kind"), "search_projection_rebuild_required");
+            assert_eq!(text("reason"), "manifest_limit_exceeded");
+            assert_eq!(text("projection"), "/data/search");
+            assert_eq!(number("manifest_bytes"), 1_100_000);
+            assert_eq!(number("limit_bytes"), 1_048_576);
             assert!(!value
                 .getattr("retryable")
                 .unwrap()
@@ -880,15 +1387,15 @@ mod tests {
     }
 
     #[test]
-    fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_code() {
+    fn runtime_admission_refusal_is_a_retryable_execution_error_with_its_reason() {
         Python::initialize();
         Python::attach(|py| {
-            let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal {
-                code: "memory_saturated",
-                requested: 4096,
-                available: 0,
-                retryable: true,
-            });
+            let error = HawDBError::RuntimeAdmissionRefused(hawdb::RuntimeAdmissionRefusal::new(
+                "memory_saturated",
+                4096,
+                0,
+                true,
+            ));
             let exception = format_hawdb_error(&error);
             assert!(exception.is_instance_of::<ExecutionError>(py));
             assert!(!exception.is_instance_of::<StorageError>(py));
@@ -896,13 +1403,73 @@ mod tests {
             let text = |name: &str| value.getattr(name).unwrap().extract::<String>().unwrap();
             let number = |name: &str| value.getattr(name).unwrap().extract::<u64>().unwrap();
             assert_eq!(text("kind"), "runtime_admission_refused");
-            assert_eq!(text("code"), "memory_saturated");
+            assert_eq!(text("code"), "runtime_admission_refused");
+            assert_eq!(text("reason"), "memory_saturated");
             assert_eq!((number("requested"), number("available")), (4096, 0));
             assert!(value
                 .getattr("retryable")
                 .unwrap()
                 .extract::<bool>()
                 .unwrap());
+        });
+    }
+
+    /// A nested refusal's outer context reaches Python only in the message
+    /// (#2088): `code`, `reason` and the other attributes are unchanged.
+    #[test]
+    fn nested_runtime_admission_refusal_adds_context_only_to_the_message() {
+        Python::initialize();
+        Python::attach(|py| {
+            let direct =
+                hawdb::RuntimeAdmissionRefusal::new("background_task_saturated", 1, 0, true);
+            let nested = direct.clone().with_context("consumer publication permit");
+            let attributes = |refusal: hawdb::RuntimeAdmissionRefusal| {
+                let exception = format_hawdb_error(&HawDBError::RuntimeAdmissionRefused(refusal));
+                assert!(exception.is_instance_of::<ExecutionError>(py));
+                let value = exception.value(py);
+                let names = value
+                    .dir()
+                    .unwrap()
+                    .iter()
+                    .map(|name| name.extract::<String>().unwrap())
+                    .collect::<Vec<_>>();
+                let fields = [
+                    "kind",
+                    "code",
+                    "reason",
+                    "requested",
+                    "available",
+                    "retryable",
+                ]
+                .map(|name| value.getattr(name).unwrap().repr().unwrap().to_string());
+                (names, fields, value.str().unwrap().to_string())
+            };
+            let (direct_names, direct_fields, direct_message) = attributes(direct);
+            let (nested_names, nested_fields, nested_message) = attributes(nested);
+            assert_eq!(nested_names, direct_names);
+            assert_eq!(nested_fields, direct_fields);
+            assert_eq!(
+                direct_fields,
+                [
+                    "'runtime_admission_refused'",
+                    "'runtime_admission_refused'",
+                    "'background_task_saturated'",
+                    "1",
+                    "0",
+                    "True"
+                ]
+                .map(String::from)
+            );
+            assert_eq!(
+                direct_message,
+                "execution error: runtime admission background_task_saturated: requested 1, \
+                 available 0"
+            );
+            assert_eq!(
+                nested_message,
+                "execution error: runtime admission background_task_saturated: requested 1, \
+                 available 0 (in consumer publication permit)"
+            );
         });
     }
 
@@ -930,6 +1497,38 @@ mod tests {
                 .unwrap()
                 .extract::<bool>()
                 .unwrap());
+        });
+    }
+
+    #[test]
+    fn system_schema_upgrade_required_is_a_non_retryable_execution_error_with_its_versions() {
+        Python::initialize();
+        Python::attach(|py| {
+            let error = HawDBError::SchemaMigrationRequired {
+                owner: "host.documents".to_owned(),
+                installed_version: 1,
+                expected_version: 2,
+            };
+            let exception = format_hawdb_error(&error);
+            assert!(exception.is_instance_of::<ExecutionError>(py));
+            assert!(!exception.is_instance_of::<StorageError>(py));
+            let value = exception.value(py);
+            assert_eq!(
+                value.str().unwrap().to_str().unwrap(),
+                "execution error: system schema host.documents requires upgrade from version 1 to 2 but the database is read-only"
+            );
+            let field = |name: &str| value.getattr(name).unwrap();
+            assert_eq!(
+                field("kind").extract::<String>().unwrap(),
+                "system_schema_upgrade_required"
+            );
+            assert_eq!(
+                field("owner").extract::<String>().unwrap(),
+                "host.documents"
+            );
+            assert_eq!(field("installed_version").extract::<u64>().unwrap(), 1);
+            assert_eq!(field("expected_version").extract::<u64>().unwrap(), 2);
+            assert!(!field("retryable").extract::<bool>().unwrap());
         });
     }
 

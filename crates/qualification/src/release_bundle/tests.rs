@@ -1288,10 +1288,11 @@ fn content_store_overflow_compaction(
             "result_budget_bytes": 8_388_608,
             "effective_cpu_slots": 4,
             "foreground_io_depth": 2,
-            "admissions_delta": 4,
+            // One read contract: 3 * 1 + 2 + 2 (#2070).
+            "admissions_delta": 7,
             "admission_waits_delta": 0,
             "admission_rejections_delta": 0,
-            "completions_delta": 4,
+            "completions_delta": 7,
             "final_active_foreground_tasks": 0,
             "final_active_background_tasks": 0,
             "final_active_blocking_tasks": 0,

@@ -9,6 +9,85 @@ transitions, optional Local Scaling Graph (LSG) construction, and existing
 canonical MVCC snapshots. A standalone in-memory graph does not satisfy this
 contract.
 
+Ordinary out-of-core Search queries use a navigation beam of 256 unless explicitly
+configured otherwise. Out-of-core readers can set
+`SearchOutOfCoreConfig::default_navigation_beam`; a query's
+`VectorSearchExecutionOptions::with_navigation_beam` overrides that reader
+setting. Resident Search retains its 1024 default and per-query override.
+Canonical `vector_index_search` retains its separate 1024 single-graph recall
+budget and does not inherit the ordinary reader setting. Python bindings do
+not currently expose this Rust Search execution option.
+An explicit 1024-wide ordinary Search remains available. A smaller beam trades
+recall for less graph work; the candidate/result floors, memory admission and
+explicit exact-search semantics remain unchanged. Qualify beam choices against
+ground truth for the host's data and filters rather than assuming equal recall.
+
+A graph search can finish by evaluating its complete eligible domain (#1970).
+The domain must be at most a third of the effective beam times the graph's
+maximum degree: with degree 32, 2,730 vectors per graph at beam 256 and 10,922
+at beam 1024. Traversal starts as usual. After `beam / 16` eligible expansions, if it
+has discovered at least 1/14 of the domain (excluding vectors that filter
+seeding already evaluated), it evaluates the remaining eligible vectors instead
+of expanding further. Scored vectors are reused, and the completed result equals
+exhaustive evaluation bit for bit, including ties.
+
+These constants are empirical heuristics, not a recall guarantee. A false
+positive costs at most one evaluation of the capped domain. A false negative
+leaves ordinary traversal with its ordinary recall. Each graph of a segmented
+generation decides independently and deterministically for a given graph, query,
+filter and options. Filtered domains need sorted IDs; a domain within the beam
+is still evaluated from its seeds. `adaptive_exact_scan` reports the switch.
+Memory admission is the traversal's, cancellation and work are charged per
+vector, and traversal continues when the worst case of the rest of the scan
+exceeds the remaining work limit. Larger graphs always use traversal. The
+candidate window is a floor for the beam.
+
+The graphs of a segmented generation are searched in layer order and share a
+result bound (#1918). Once earlier graphs returned as many hits as the query
+keeps (its rank window or page window, `offset + limit`), the raw distance of
+the worst of them bounds each later unfiltered graph. That graph may end its
+traversal when all of these hold:
+the nearest quarter of its beam, at least 64 candidates, is expanded; the
+nearest unexpanded candidate is more than 1.2 times as far as the bound (chord
+length for cosine); the nearest candidate found is within that reach, so the
+traversal has arrived in the region of the query; and the candidate window can
+be filled from the beam. The first graph, a single-graph generation, filtered
+traversal and every spread-probe decision are unchanged. Work is charged per
+vector as before, and admission still covers the full beam. Only visible
+results bound later graphs: each layer's allowlist excludes superseded and
+deleted versions, and a hidden hit is refused before its distance is kept.
+A graph with any superseded or deleted version keeps a partial allowlist and
+is searched through the filtered path, so its own traversal is not shortened
+by the bound; only a graph whose every ordinal is visible is bounded.
+Reported scores stay exact.
+
+Results are deterministic for one generation, but they depend on layer order.
+A rebuild, delta or compaction that splits, merges or reorders the same data
+into different layers can change the approximate results for the same query,
+as a different graph construction can.
+
+These constants are also empirical heuristics, not a recall guarantee. A closer
+vertex that only a worse frontier reaches is missed, as behind a full beam.
+Candidates beyond the kept results only fill the window and can be less
+accurate than with an unshortened traversal.
+
+Evidence (#1918, Linux x86-64). The factor, minimum rank and reach condition
+were chosen on tuning sets (SIFT and GloVe at 100,000 vectors in 13 graphs, 200
+and 30 clusters, uniform 64-d, SciFact and NFCorpus in one graph and in
+segments), then frozen. One held-out run followed on 19 other sets with other
+rows, queries and seeds: SIFT and GloVe slices in 13 graphs, 3,000-vector graphs
+and mixed sizes; rows sorted along a random direction so that each graph holds a
+different region; 50, 300 and 1,000 clusters (128 to 1024-d); uniform 64, 128
+and 1024-d; SciFact and NFCorpus in L2 and with permuted rows, in one graph and
+in 3,000- and 900-vector graphs. With beams 128, 256 and 1024, filters of 100,
+50, 10 and 1%, k=10, k=100 and k=1024 (374 cells over both groups, real kernel,
+with and without the bound), every query kept exactly the same top k; no held-out
+cell failed and nothing was retuned. Unfiltered k=10 at beam 256 scored 0.56 to
+0.77 times the vectors on held-out SIFT and clustered sets, 0.89 to 0.96 on GloVe
+and 1.00 on uniform data; filtered cells and single graphs were unchanged. End
+to end, SIFT-100k at window 10 went from 171.5 to 279.8 QPS and GloVe-100k from
+130.2 to 141.9, both at unchanged recall@10 (1.0 and 0.994).
+
 ## Architecture decision
 
 Implement Vamana construction and multi-hop filtered search in the existing
@@ -215,8 +294,9 @@ positive-only cosine relevance and stable-ID ties.
 `with_exact_search`; explicit adaptive/compressed entry points keep their prior
 RaBitQ selection policy. Default ANN pagination admits at least `offset + limit` candidates and keeps
 a 128-candidate minimum window for hybrid fusion. Resident and mapped serving
-independently retain at least 1,024 navigation candidates, or the requested
-output window when larger, bounded by graph size. Navigation does not increase
+retain the configured navigation beam, or the requested output window when
+larger, bounded by graph size. Resident and canonical index serving default to
+1,024; ordinary out-of-core Search defaults to 256. Navigation does not increase
 the raw reranking window. Its full workspace is preflighted against the existing
 query memory/work limits; insufficient admission fails rather than shrinking
 the beam or returning partial results. Cache construction has a 64 MiB ceiling and query admission includes

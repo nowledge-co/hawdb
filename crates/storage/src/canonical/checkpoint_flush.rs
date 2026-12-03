@@ -93,6 +93,69 @@ pub(super) fn flush(
     )
 }
 
+/// Encodes one canonical segment without a backing artifact file. The bytes
+/// are exactly the header and record frames the file writer produces, so a
+/// block publication can later reconstruct the same synthetic artifact.
+pub(super) fn flush_to_bytes(
+    source: &SegmentAccumulator,
+    work: Option<&CheckpointWorkContext>,
+) -> Result<(Vec<u8>, CanonicalSegmentDescriptor), CanonicalSegmentError> {
+    let mut header = [0u8; segment_header_len()];
+    header[..8].copy_from_slice(SEGMENT_HEADER);
+    header[8] = source.kind.tag();
+    header[9..17].copy_from_slice(&source.generation.0.to_le_bytes());
+    header[17..25].copy_from_slice(&source.segment_id.to_le_bytes());
+    header[25..29].copy_from_slice(&source.record_count.to_le_bytes());
+    let length = NonZeroU64::new(header.len().saturating_add(source.records.len()) as u64)
+        .expect("segment bytes are non-zero");
+    let hard_max = source.config.target_segment_bytes.get().max(
+        source
+            .config
+            .max_record_bytes
+            .get()
+            .saturating_add(header.len() as u64),
+    );
+    if length.get() > hard_max {
+        return Err(CanonicalSegmentError::SegmentTooLarge {
+            segment_bytes: length.get(),
+            max_bytes: hard_max,
+        });
+    }
+    let keys = [
+        &source.source_endpoint_keys[..],
+        &source.target_endpoint_keys[..],
+        &source.node_property_keys[..],
+        &source.node_label_keys[..],
+    ];
+    let source_endpoint_bloom = bloom(keys[0], work)?;
+    let target_endpoint_bloom = bloom(keys[1], work)?;
+    let node_property_bloom = bloom(keys[2], work)?;
+    let node_label_bloom = bloom(keys[3], work)?;
+    let mut hasher = Crc32cHasher::new();
+    hasher.update(&header);
+    hasher.update(&source.records);
+    let mut bytes = Vec::with_capacity(length.get() as usize);
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&source.records);
+    Ok((
+        bytes,
+        CanonicalSegmentDescriptor {
+            segment_id: source.segment_id,
+            kind: source.kind,
+            offset: 0,
+            length,
+            content_digest: ContentDigest(hasher.finish()),
+            min_record_id: source.min_record_id.expect("flushed segment is non-empty"),
+            max_record_id: source.max_record_id,
+            record_count: source.record_count,
+            source_endpoint_bloom,
+            target_endpoint_bloom,
+            node_property_bloom,
+            node_label_bloom,
+        },
+    ))
+}
+
 pub(super) fn flush_admitted(
     source: &SegmentAccumulator,
     file: &mut File,
@@ -272,11 +335,7 @@ fn bloom(
         return Ok(CanonicalEndpointBloom::from_keys(keys));
     };
     let unit = work.start_unit()?;
-    let word_count = keys
-        .len()
-        .saturating_mul(BLOOM_BITS_PER_ITEM)
-        .div_ceil(u64::BITS as usize)
-        .clamp(BLOOM_MIN_WORDS, BLOOM_MAX_WORDS);
+    let word_count = CanonicalEndpointBloom::word_count_for_keys(keys.len());
     let mut bloom = CanonicalEndpointBloom {
         words: vec![0; word_count].into_boxed_slice(),
         hash_count: BLOOM_HASHES,

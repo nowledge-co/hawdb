@@ -11,11 +11,29 @@ use hawdb_plan_cypher::{ComparisonOp, CompositeOrderedSeek, SortDirection};
 pub(super) fn prefix_consumption_is_proven(plan: &PhysicalPlan) -> bool {
     let PhysicalPlan::NodeProjectionScanExec {
         variable,
-        access: NodeProjectionAccess::CompositeOrdered { seek },
+        access,
         predicate,
         ..
     } = plan
     else {
+        return false;
+    };
+    if matches!(access, NodeProjectionAccess::PropertyRange { .. }) {
+        let Some(bounds) = access_predicates(access, variable) else {
+            return false;
+        };
+        fn implied_range(predicate: &Predicate, bounds: &[Predicate]) -> bool {
+            match predicate {
+                Predicate::ConstantBool(true) => true,
+                Predicate::And(parts) => parts.iter().all(|part| implied_range(part, bounds)),
+                predicate => bounds.contains(predicate),
+            }
+        }
+        return predicate
+            .as_ref()
+            .is_none_or(|predicate| implied_range(predicate, &bounds));
+    }
+    let NodeProjectionAccess::CompositeOrdered { seek } = access else {
         return false;
     };
     fn implied(predicate: &Predicate, variable: &str, seek: &CompositeOrderedSeek) -> bool {
@@ -230,10 +248,7 @@ pub(super) fn candidate(
     order: &[SortItem],
     catalog: &OptimizerCatalog,
 ) -> Option<PhysicalPlan> {
-    if catalog.ordered_composite_indexes.is_empty()
-        || order.len() != 2
-        || order[0].direction != order[1].direction
-    {
+    if order.is_empty() || order.len() > 2 {
         return None;
     }
     let fused;
@@ -255,7 +270,6 @@ pub(super) fn candidate(
         return None;
     };
     let first = property(&order[0].key, items, variable)?;
-    let second = property(&order[1].key, items, variable)?;
     let mut predicates = access_predicates(access, variable)?;
     if let Some(predicate) = predicate {
         // An access constraint can also remain in the residual filter. Keep
@@ -270,6 +284,57 @@ pub(super) fn candidate(
     let predicate = Predicate::And(predicates);
     let mut parts = Vec::new();
     conjuncts(&predicate, &mut parts);
+    // Access-path costing cannot discard an order-serving range before its
+    // parent's Sort/LIMIT is known. There is exactly one advertised scalar
+    // range representation for the single requested property; ordinary
+    // unordered access selection remains unchanged.
+    if order.len() == 1 {
+        if order[0].direction != SortDirection::Asc
+            || !catalog
+                .ordered_range_indexes
+                .contains(&(label.clone(), first.to_owned()))
+        {
+            return None;
+        }
+        let (mut lower, mut upper) = (None, None);
+        for part in &parts {
+            if let Predicate::PropertyCompare {
+                variable: source,
+                property,
+                op,
+                value,
+            } = part
+                && source == variable
+                && property == first
+            {
+                let (next_lower, next_upper) =
+                    super::super::value_range::range_bounds_for_comparison(*op, value.clone());
+                super::super::value_range::merge_lower_bound(&mut lower, next_lower);
+                super::super::value_range::merge_upper_bound(&mut upper, next_upper);
+            }
+        }
+        if lower.is_none() && upper.is_none() {
+            return None;
+        }
+        let mut required = required_properties.iter().cloned().collect::<BTreeSet<_>>();
+        required.insert(first.to_owned());
+        return Some(PhysicalPlan::NodeProjectionScanExec {
+            variable: variable.clone(),
+            label: label.clone(),
+            access: NodeProjectionAccess::PropertyRange {
+                property: first.to_owned(),
+                lower,
+                upper,
+            },
+            required_properties: required.into_iter().collect(),
+            predicate: Some(predicate),
+            items: items.clone(),
+        });
+    }
+    if catalog.ordered_composite_indexes.is_empty() || order[0].direction != order[1].direction {
+        return None;
+    }
+    let second = property(&order[1].key, items, variable)?;
     for ((index_label, properties), types) in &catalog.ordered_composite_indexes {
         if index_label != label
             || properties.len() < 3

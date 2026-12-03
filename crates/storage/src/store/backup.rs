@@ -180,28 +180,67 @@ pub(super) fn validate_backup_files(
         }
         None => {}
     }
+    let graph_generation = manifest
+        .graph_generation()
+        .expect("checkpoint has graph identity");
     let property_spills =
-        validate_backup_property_spills(root, files, &names, manifest, generation)?;
+        validate_backup_property_spills(root, files, &names, manifest, graph_generation)?;
     if let (Some(expected_len), Some(expected_checksum)) = (
         manifest.canonical_manifest_encoded_len,
         manifest.canonical_manifest_encoded_checksum,
     ) {
-        let canonical_manifest_name = canonical_manifest_generation_file(generation);
-        let canonical_artifact_name = canonical_artifact_generation_file(generation);
+        let canonical_manifest_name = canonical_manifest_generation_file(graph_generation);
+        let canonical_artifact_name = canonical_artifact_generation_file(graph_generation);
+        let block_manifest = manifest.checkpoint_block_manifest_reference();
         let descriptor_page_name =
-            hawdb_storage::canonical::canonical_segment_descriptor_page_file(generation);
+            hawdb_storage::canonical::canonical_segment_descriptor_page_file(graph_generation);
         let descriptor_root_name =
-            hawdb_storage::canonical::canonical_segment_descriptor_root_file(generation);
-        for required in [
+            hawdb_storage::canonical::canonical_segment_descriptor_root_file(graph_generation);
+        let mut required = vec![
             canonical_manifest_name.as_str(),
-            canonical_artifact_name.as_str(),
             descriptor_page_name.as_str(),
             descriptor_root_name.as_str(),
-        ] {
+        ];
+        if block_manifest.is_none() {
+            required.push(canonical_artifact_name.as_str());
+        }
+        for required in required {
             if !names.contains(required) {
                 return Err(HawDBError::Storage(format!(
                     "backup is missing required canonical file: {required}"
                 )));
+            }
+        }
+        if let Some(block_manifest) = block_manifest {
+            let objects = crate::immutable_object::ImmutableObjectStore::open(root)
+                .map_err(HawDBError::from_storage_error)?;
+            let references =
+                crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                    &objects,
+                    block_manifest,
+                )
+                .map_err(HawDBError::from_storage_error)?;
+            let mut required_objects =
+                vec![block_manifest, references.table(), references.manifest()];
+            required_objects.extend(references.descriptors().iter().map(|d| d.reference()));
+            required_objects.extend(references.descriptor_pages().iter().copied());
+            required_objects.extend(references.blocks().iter().copied());
+            for reference in required_objects {
+                let path = objects.object_path(reference);
+                let name = path
+                    .strip_prefix(root)
+                    .map_err(|_| {
+                        HawDBError::Storage(
+                            "backup checkpoint block object is outside its root".into(),
+                        )
+                    })?
+                    .to_string_lossy()
+                    .into_owned();
+                if !names.contains(name.as_str()) {
+                    return Err(HawDBError::Storage(format!(
+                        "backup is missing required checkpoint block object: {name}"
+                    )));
+                }
             }
         }
         let encoded_manifest = files
@@ -220,24 +259,26 @@ pub(super) fn validate_backup_files(
         let canonical_manifest_text = fs::read_to_string(root.join(&canonical_manifest_name))?;
         let canonical_manifest = CanonicalSegmentManifest::decode(&canonical_manifest_text)
             .map_err(HawDBError::from_storage_error)?;
-        if canonical_manifest.generation != ManifestGeneration(generation)
-            || canonical_manifest.source_commit_epoch != manifest.checkpoint_commit_epoch
+        if canonical_manifest.generation != ManifestGeneration(graph_generation)
+            || canonical_manifest.source_commit_epoch != manifest.graph_source_commit_epoch()
         {
             return Err(HawDBError::Storage(
                 "backup canonical descriptor identity does not match its checkpoint".to_string(),
             ));
         }
-        let canonical_artifact = files
-            .iter()
-            .find(|file| file.name == canonical_artifact_name)
-            .expect("required canonical artifact must exist");
-        if canonical_manifest.artifact_len != canonical_artifact.encoded_len
-            || canonical_manifest.artifact_digest.0 != canonical_artifact.encoded_checksum
-            || canonical_manifest.artifact_sha256 != canonical_artifact.sha256
-        {
-            return Err(HawDBError::Storage(
-                "backup canonical artifact metadata does not match its manifest".to_string(),
-            ));
+        if block_manifest.is_none() {
+            let canonical_artifact = files
+                .iter()
+                .find(|file| file.name == canonical_artifact_name)
+                .expect("required canonical artifact must exist");
+            if canonical_manifest.artifact_len != canonical_artifact.encoded_len
+                || canonical_manifest.artifact_digest.0 != canonical_artifact.encoded_checksum
+                || canonical_manifest.artifact_sha256 != canonical_artifact.sha256
+            {
+                return Err(HawDBError::Storage(
+                    "backup canonical artifact metadata does not match its manifest".to_string(),
+                ));
+            }
         }
         let descriptor_root = files
             .iter()
@@ -290,36 +331,61 @@ pub(super) fn validate_backup_files(
         .expect("canonical segment maximum is non-zero");
         let cache = Arc::new(SegmentCache::new(0));
         let store_id = store_id_for_path(root)?;
-        let reader = match property_spills.clone() {
-            Some(property_spills) => CanonicalSegmentReader::open_with_property_spills(
+        let reader = if let Some(block_manifest) = block_manifest {
+            let objects = crate::immutable_object::ImmutableObjectStore::open(root)
+                .map_err(HawDBError::from_storage_error)?;
+            let references =
+                crate::checkpoint_block_publication::checkpoint_block_generation_references(
+                    &objects,
+                    block_manifest,
+                )
+                .map_err(HawDBError::from_storage_error)?;
+            CanonicalSegmentReader::open_blocks(
                 root.join(&canonical_artifact_name),
                 canonical_manifest,
+                objects,
+                references.table_data(),
                 cache,
                 store_id,
                 max_segment_bytes,
-                property_spills,
-            ),
-            None => CanonicalSegmentReader::open(
-                root.join(&canonical_artifact_name),
-                canonical_manifest,
-                cache,
-                store_id,
-                max_segment_bytes,
-            ),
+            )
+            .map_err(HawDBError::from_storage_error)?
+        } else {
+            match property_spills.clone() {
+                Some(property_spills) => CanonicalSegmentReader::open_with_property_spills(
+                    root.join(&canonical_artifact_name),
+                    canonical_manifest,
+                    cache,
+                    store_id,
+                    max_segment_bytes,
+                    property_spills,
+                )
+                .map_err(HawDBError::from_storage_error)?,
+                None => CanonicalSegmentReader::open(
+                    root.join(&canonical_artifact_name),
+                    canonical_manifest,
+                    cache,
+                    store_id,
+                    max_segment_bytes,
+                )
+                .map_err(HawDBError::from_storage_error)?,
+            }
         };
         reader
-            .and_then(|reader| reader.deep_scrub())
+            .deep_scrub()
             .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
     }
     if let Some(binding) = manifest.canonical_adjacency_generation_artifacts {
-        let adjacency_artifact_name = canonical_adjacency_artifact_generation_file(generation);
+        let graph_generation = binding.generation;
+        let adjacency_artifact_name =
+            canonical_adjacency_artifact_generation_file(graph_generation);
         let descriptor_page_name =
             hawdb_storage::canonical_adjacency::canonical_adjacency_descriptor_page_file(
-                generation,
+                graph_generation,
             );
         let descriptor_root_name =
             hawdb_storage::canonical_adjacency::canonical_adjacency_descriptor_root_file(
-                generation,
+                graph_generation,
             );
         for required in [
             adjacency_artifact_name.as_str(),
@@ -411,15 +477,17 @@ pub(super) fn validate_backup_files(
         manifest.property_projection_manifest_encoded_len,
         manifest.property_projection_manifest_encoded_checksum,
     ) {
-        let projection_manifest_name = property_projection_manifest_generation_file(generation);
-        let projection_artifact_name = property_projection_artifact_generation_file(generation);
+        let projection_manifest_name =
+            property_projection_manifest_generation_file(graph_generation);
+        let projection_artifact_name =
+            property_projection_artifact_generation_file(graph_generation);
         let descriptor_page_name =
             hawdb_storage::property_projection::property_projection_descriptor_page_file(
-                generation,
+                graph_generation,
             );
         let descriptor_root_name =
             hawdb_storage::property_projection::property_projection_descriptor_root_file(
-                generation,
+                graph_generation,
             );
         for required in [
             projection_manifest_name.as_str(),
@@ -460,8 +528,8 @@ pub(super) fn validate_backup_files(
             .iter()
             .find(|file| file.name == projection_artifact_name)
             .expect("required property projection artifact must exist");
-        if projection_manifest.generation != ManifestGeneration(generation)
-            || projection_manifest.source_commit_epoch != manifest.checkpoint_commit_epoch
+        if projection_manifest.generation != ManifestGeneration(graph_generation)
+            || projection_manifest.source_commit_epoch != manifest.graph_source_commit_epoch()
             || projection_manifest.artifact_len != projection_artifact.encoded_len
             || projection_manifest.artifact_digest.0 != projection_artifact.encoded_checksum
             || projection_manifest.artifact_sha256 != projection_artifact.sha256
@@ -482,8 +550,8 @@ pub(super) fn validate_backup_files(
         )
         .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
         if descriptor_root.root().kind != GraphDescriptorKind::PropertyProjection
-            || descriptor_root.root().generation != generation
-            || descriptor_root.root().source_commit_epoch != manifest.checkpoint_commit_epoch
+            || descriptor_root.root().generation != graph_generation
+            || descriptor_root.root().source_commit_epoch != manifest.graph_source_commit_epoch()
             || descriptor_root.root().descriptor_count != projection_manifest.block_count
         {
             return Err(HawDBError::Storage(
@@ -686,7 +754,7 @@ fn validate_backup_property_spills(
     let property_manifest = PropertySpillManifest::decode(&property_manifest_text)
         .map_err(HawDBError::from_storage_error)?;
     if property_manifest.generation != ManifestGeneration(generation)
-        || property_manifest.source_commit_epoch != manifest.checkpoint_commit_epoch
+        || property_manifest.source_commit_epoch != manifest.graph_source_commit_epoch()
     {
         return Err(HawDBError::Storage(
             "backup property spill identity does not match its checkpoint".to_string(),
@@ -1074,8 +1142,12 @@ pub fn restore_storage_backup(
             .iter()
             .filter(|entry| entry.name != MANIFEST_FILE)
         {
+            let target = destination.join(&entry.name);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
             let (encoded_len, encoded_checksum, sha256) =
-                copy_file_with_checksum(&backup.join(&entry.name), &destination.join(&entry.name))?;
+                copy_file_with_checksum(&backup.join(&entry.name), &target)?;
             if encoded_len != entry.encoded_len
                 || encoded_checksum != entry.encoded_checksum
                 || sha256 != entry.sha256

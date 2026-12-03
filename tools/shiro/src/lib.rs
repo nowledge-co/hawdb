@@ -52,7 +52,7 @@ pub use hawdb_fuzz_contracts::{
     NOWLEDGE_QUERY_FUZZ_HARNESS_PROTOCOL,
 };
 pub use optimizer_qualification::{
-    qualify_generated_optimizer_case, qualify_optimizer_read,
+    qualify_bounded_order_case, qualify_generated_optimizer_case, qualify_optimizer_read,
     GeneratedOptimizerQualificationReport, OptimizerQualificationComparison,
     OptimizerQualificationReport, OptimizerQualificationVariant, PlanAgreement,
 };
@@ -66,6 +66,7 @@ pub use parser_oracle::{
     run_parser_fuzz_case, ParserFuzzCase, ParserFuzzObservation, PARSER_FUZZ_PROTOCOL,
 };
 pub use row_page_oracle::{run_row_page_compaction_case, ROW_PAGE_COMPACTION_PROTOCOL};
+pub use sql_oracle::plan_guidance::query_plan_guidance_cli;
 pub use sql_oracle::{
     SqlCaseReport, SqlExecutionObservation, SqlFailureReport, SqlJoinGeneratorProfile,
     SqlJoinRewriteCase, SqlJoinRewriteEvidence, SqlJoinRewriteFailureReport, SqlMutation,
@@ -2185,9 +2186,15 @@ fn error_class(error: &HawDBError) -> &'static str {
         | HawDBError::TransactionReadDependencyRefused { .. }
         | HawDBError::BranchCommandUnsupported { .. }
         | HawDBError::SearchProjectionRebuildRefused { .. }
+        | HawDBError::SearchProjectionRebuildRequired { .. }
         | HawDBError::SearchProjectionOwnershipMarkerCorrupt { .. }
         | HawDBError::SearchProjectionOwnershipMismatch { .. }
-        | HawDBError::SearchProjectionEpochAdvanceRefused { .. } => "execution",
+        | HawDBError::SearchProjectionEpochAdvanceRefused { .. }
+        | HawDBError::SearchProjectionPrefixBehindSource { .. }
+        | HawDBError::SearchProjectionBatchBudgetExceeded { .. }
+        | HawDBError::SearchProductionQualificationGraphEpochMismatch { .. }
+        | HawDBError::SchemaMigrationRequired { .. }
+        | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::Storage(_)
         | HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
@@ -2208,6 +2215,9 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::BranchEvidenceBudgetExceeded { .. } => "execution",
         HawDBError::CapabilityUnavailable { .. } => "capability_unavailable",
         HawDBError::UnsupportedStorageFormat(_) => "unsupported_storage_format",
+        // HawDBError is non-exhaustive. Keep an unclassified typed cause
+        // distinct instead of guessing its class from display text.
+        _ => error.code(),
     }
 }
 
@@ -2313,6 +2323,21 @@ impl Error for FuzzError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_class_preserves_unclassified_typed_causes_without_reading_prose() {
+        let error = HawDBError::StoragePermissionDenied {
+            reason: hawdb::StoragePermissionReason::PermissionDenied,
+            path: None,
+            message: "synthetic execution error".into(),
+        };
+        assert_eq!(error_class(&error), "storage_permission_denied");
+        assert_eq!(error_class(&error), error.code());
+        assert_ne!(
+            error_class(&error),
+            error_class(&HawDBError::Execution("synthetic execution error".into(),))
+        );
+    }
 
     fn row(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Row {
         entries

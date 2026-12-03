@@ -24,6 +24,8 @@ fn digest(value: u8) -> Sha256Digest {
 
 fn published() -> DurableManifest {
     DurableManifest {
+        graph_artifact_generation: None,
+        graph_artifact_source_commit_epoch: None,
         checkpoint_generation: Some(7),
         checkpoint_encoded_len: Some(101),
         checkpoint_encoded_checksum: Some(102),
@@ -31,6 +33,9 @@ fn published() -> DurableManifest {
         canonical_manifest_encoded_len: Some(201),
         canonical_manifest_encoded_checksum: Some(202),
         canonical_manifest_encoded_sha256: Some(digest(2)),
+        checkpoint_block_manifest_format_version: None,
+        checkpoint_block_manifest_encoded_len: None,
+        checkpoint_block_manifest_encoded_sha256: None,
         canonical_adjacency_generation_artifacts: Some(CanonicalAdjacencyGenerationArtifacts {
             generation: 7,
             source_commit_epoch: 42,
@@ -157,6 +162,15 @@ fn rejected(text: &str) -> String {
     error.to_string()
 }
 
+// Preserve the frozen v1 field oracle while the current writer upgrades the
+// outer manifest. Payload fields must remain byte-for-byte identical.
+fn legacy_fields(text: &str) -> Vec<(String, String)> {
+    let mut entries = fields(text);
+    entries.retain(|(key, _)| !key.starts_with("graph_artifact_"));
+    replace(&mut entries, "version", STORAGE_VERSION);
+    entries
+}
+
 #[test]
 fn frozen_v1_bytes_preserve_all_binding_fields_and_paths() {
     for (expected, bytes) in [
@@ -164,11 +178,11 @@ fn frozen_v1_bytes_preserve_all_binding_fields_and_paths() {
         (published(), PUBLISHED),
     ] {
         expected.validate().unwrap();
-        assert_eq!(expected.encode(), bytes);
+        assert_eq!(legacy_fields(&expected.encode()), fields(bytes));
         let decoded = DurableManifest::decode(bytes).unwrap();
         // Retain the original model's trait surface while comparing every field.
         assert_eq!(format!("{decoded:?}"), format!("{expected:?}"));
-        assert_eq!(decoded.encode(), bytes);
+        assert_eq!(legacy_fields(&decoded.encode()), fields(bytes));
     }
     assert_eq!(
         published().checkpoint_path(Path::new("root")),
@@ -178,6 +192,98 @@ fn frozen_v1_bytes_preserve_all_binding_fields_and_paths() {
         published().wal_path(Path::new("root")),
         Path::new("root").join("wal.7.hawdb")
     );
+}
+
+#[test]
+fn published_v2_requires_explicit_graph_values_even_without_carry() {
+    let encoded = published().encode();
+    let decoded = DurableManifest::decode(&encoded).unwrap();
+    assert_eq!(decoded.graph_artifact_generation, Some(7));
+    assert_eq!(decoded.graph_artifact_source_commit_epoch, Some(42));
+    let mut missing = fields(&encoded);
+    for field in [
+        "graph_artifact_generation",
+        "graph_artifact_source_commit_epoch",
+    ] {
+        replace(&mut missing, field, "none");
+    }
+    assert!(rejected(&frame(&missing)).contains("explicit graph bundle"));
+
+    let initial = DurableManifest::decode(&DurableManifest::default().encode()).unwrap();
+    assert_eq!(initial.checkpoint_generation, None);
+    assert_eq!(initial.graph_artifact_generation, None);
+    assert_eq!(initial.graph_artifact_source_commit_epoch, None);
+    let legacy = DurableManifest::decode(PUBLISHED).unwrap();
+    assert_eq!(legacy.graph_artifact_generation, None);
+    assert_eq!(legacy.graph_generation(), Some(7));
+    assert_eq!(legacy.graph_source_commit_epoch(), 42);
+}
+
+#[test]
+fn versioned_graph_binding_round_trip_and_old_reader_refusal() {
+    let mut carried = published();
+    carried.graph_artifact_generation = Some(3);
+    carried.graph_artifact_source_commit_epoch = Some(20);
+    let adjacency = carried
+        .canonical_adjacency_generation_artifacts
+        .as_mut()
+        .unwrap();
+    adjacency.generation = 3;
+    adjacency.source_commit_epoch = 20;
+    carried.validate().unwrap();
+    let encoded = carried.encode();
+    assert_eq!(encoded.lines().nth(1), Some("version\thawdb-storage-v3"));
+    // The old v1 validator rejects this version before any v2-only field.
+    assert!(matches!(
+        validate_storage_version(MANIFEST_STORAGE_VERSION),
+        Err(HawDBError::UnsupportedStorageFormat(_))
+    ));
+    let decoded = DurableManifest::decode(&encoded).unwrap();
+    assert_eq!(format!("{decoded:?}"), format!("{carried:?}"));
+    assert_eq!(decoded.graph_generation(), Some(3));
+    assert_eq!(decoded.graph_source_commit_epoch(), 20);
+    assert_eq!(
+        decoded.checkpoint_path(Path::new("root")),
+        Path::new("root/checkpoint.7.hawdb")
+    );
+
+    for field in [
+        "graph_artifact_generation",
+        "graph_artifact_source_commit_epoch",
+    ] {
+        let mut missing = fields(&encoded);
+        missing.retain(|(key, _)| key != field);
+        rejected(&frame(&missing));
+        let mut partial = fields(&encoded);
+        replace(&mut partial, field, "none");
+        rejected(&frame(&partial));
+    }
+    for (field, value) in [
+        ("graph_artifact_generation", "0"),
+        ("graph_artifact_generation", "8"),
+        ("graph_artifact_source_commit_epoch", "43"),
+        ("canonical_adjacency_generation", "7"),
+        ("canonical_adjacency_source_commit_epoch", "42"),
+    ] {
+        let mut invalid = fields(&encoded);
+        replace(&mut invalid, field, value);
+        rejected(&frame(&invalid));
+    }
+    let mut legacy_with_new_fields = fields(&encoded);
+    replace(&mut legacy_with_new_fields, "version", STORAGE_VERSION);
+    rejected(&frame(&legacy_with_new_fields));
+    let mut future = fields(&encoded);
+    replace(&mut future, "version", "hawdb-storage-v4");
+    assert!(matches!(
+        DurableManifest::decode(&frame(&future)),
+        Err(HawDBError::UnsupportedStorageFormat(
+            hawdb_core::StorageFormatError::UnsupportedVersion {
+                found: 4,
+                supported: 3,
+                ..
+            }
+        ))
+    ));
 }
 
 #[test]
@@ -304,8 +410,8 @@ fn generation_lsn_and_artifact_ranges_preserve_validation() {
         let mut changed = fields(PUBLISHED);
         replace(&mut changed, key, u64::MAX);
         assert_eq!(
-            DurableManifest::decode(&frame(&changed)).unwrap().encode(),
-            frame(&changed)
+            legacy_fields(&DurableManifest::decode(&frame(&changed)).unwrap().encode()),
+            fields(&frame(&changed))
         );
     }
 }
@@ -358,7 +464,7 @@ fn compatibility_defaults_and_checksum_guards_remain_exact() {
         HawDBError::UnsupportedStorageFormat(hawdb_core::StorageFormatError::UnsupportedVersion {
             format: "storage manifest",
             found: 0,
-            supported: 1,
+            supported: 3,
         })
     );
     let mut malformed = fields(PUBLISHED);
@@ -415,7 +521,7 @@ fn campaign(seeds: u64, cases_per_seed: usize) -> usize {
         }
         let decoded = DurableManifest::decode(&frame(&valid)).unwrap();
         assert_eq!(
-            fields(&decoded.encode())
+            legacy_fields(&decoded.encode())
                 .into_iter()
                 .collect::<BTreeMap<_, _>>(),
             expected
@@ -449,15 +555,21 @@ fn file_round_trip_and_failed_publication_preserve_selected_bytes() {
     let directory = TestDirectory::new();
     let path = directory.0.join("manifest.hawdb");
     DurableManifest::default().write(&path).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), INITIAL);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        DurableManifest::default().encode()
+    );
     published().write(&path).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), PUBLISHED);
-    assert_eq!(DurableManifest::load(&path).unwrap().encode(), PUBLISHED);
+    assert_eq!(fs::read_to_string(&path).unwrap(), published().encode());
+    assert_eq!(
+        DurableManifest::load(&path).unwrap().encode(),
+        published().encode()
+    );
     let tmp = path.with_extension("hawdb.tmp");
     assert!(!tmp.exists());
     fs::create_dir(&tmp).unwrap();
     assert!(DurableManifest::default().write(&path).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), PUBLISHED);
+    assert_eq!(fs::read_to_string(&path).unwrap(), published().encode());
     fs::remove_dir(&tmp).unwrap();
     fs::write(&path, [0xff, 0xfe]).unwrap();
     assert!(DurableManifest::load(&path).is_err());
@@ -497,4 +609,94 @@ impl Generator {
         self.0 ^= self.0 << 17;
         self.0 % bound
     }
+}
+
+#[test]
+fn independent_adjacency_origin_keeps_checkpoint_replay_boundary() {
+    let mut manifest = published();
+    manifest.graph_artifact_generation = Some(7);
+    manifest.graph_artifact_source_commit_epoch = Some(42);
+    let adjacency = manifest
+        .canonical_adjacency_generation_artifacts
+        .as_mut()
+        .unwrap();
+    adjacency.generation = 3;
+    adjacency.source_commit_epoch = 20;
+    let decoded = DurableManifest::decode(&manifest.encode()).unwrap();
+    assert_eq!(
+        decoded.canonical_adjacency_generation_artifacts,
+        manifest.canonical_adjacency_generation_artifacts
+    );
+    assert_eq!(decoded.checkpoint_commit_epoch, 42);
+    assert_eq!(decoded.wal_replay_start_lsn, manifest.wal_replay_start_lsn);
+    for version in [STORAGE_VERSION, "hawdb-storage-v2"] {
+        let mut legacy = fields(&manifest.encode());
+        replace(&mut legacy, "version", version);
+        rejected(&frame(&legacy));
+    }
+    // An older uniform v2 bundle remains readable; it cannot express mixed origins.
+    let uniform = published()
+        .encode()
+        .replace(MANIFEST_STORAGE_VERSION, "hawdb-storage-v2");
+    let body = uniform.rsplit_once("checksum\t").unwrap().0;
+    let uniform = format!("{body}checksum\t{}\n", checksum_bytes(body.as_bytes()));
+    DurableManifest::decode(&uniform).unwrap();
+}
+
+#[test]
+fn round_trips_optional_checkpoint_block_manifest_binding() {
+    let mut manifest = published();
+    manifest.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    manifest.checkpoint_block_manifest_encoded_len =
+        Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
+    manifest.checkpoint_block_manifest_encoded_sha256 = Some(digest(9));
+    let encoded = manifest.encode();
+    assert!(encoded.contains("checkpoint_block_manifest_format_version"));
+    let decoded = DurableManifest::decode(&encoded).unwrap();
+    assert_eq!(
+        decoded.checkpoint_block_manifest_format_version,
+        Some(BLOCK_MANIFEST_FORMAT_VERSION)
+    );
+    assert_eq!(
+        decoded.checkpoint_block_manifest_encoded_len,
+        manifest.checkpoint_block_manifest_encoded_len
+    );
+    assert_eq!(
+        decoded.checkpoint_block_manifest_encoded_sha256,
+        Some(digest(9))
+    );
+
+    let legacy = published().encode();
+    let decoded = DurableManifest::decode(&legacy).unwrap();
+    assert_eq!(decoded.checkpoint_block_manifest_format_version, None);
+    assert_eq!(decoded.checkpoint_block_manifest_encoded_len, None);
+    assert_eq!(decoded.checkpoint_block_manifest_encoded_sha256, None);
+}
+
+#[test]
+fn rejects_incomplete_or_invalid_block_manifest_bindings() {
+    let mut partial = published();
+    partial.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    assert!(partial.validate().is_err());
+
+    let mut wrong_version = published();
+    wrong_version.checkpoint_block_manifest_format_version =
+        Some(BLOCK_MANIFEST_FORMAT_VERSION + 1);
+    wrong_version.checkpoint_block_manifest_encoded_len =
+        Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
+    wrong_version.checkpoint_block_manifest_encoded_sha256 = Some(digest(9));
+    assert!(wrong_version.validate().is_err());
+
+    let mut short = published();
+    short.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    short.checkpoint_block_manifest_encoded_len = Some(BLOCK_MANIFEST_HEADER_BYTES as u64);
+    short.checkpoint_block_manifest_encoded_sha256 = Some(digest(9));
+    assert!(short.validate().is_err());
+
+    let mut zero_digest = published();
+    zero_digest.checkpoint_block_manifest_format_version = Some(BLOCK_MANIFEST_FORMAT_VERSION);
+    zero_digest.checkpoint_block_manifest_encoded_len =
+        Some((BLOCK_MANIFEST_HEADER_BYTES + BLOCK_MANIFEST_DIGEST_BYTES) as u64);
+    zero_digest.checkpoint_block_manifest_encoded_sha256 = Some(digest(0));
+    assert!(zero_digest.validate().is_err());
 }

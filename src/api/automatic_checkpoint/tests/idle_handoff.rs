@@ -185,7 +185,7 @@ fn projected_artifact_rebuild_invalidates_paused_checkpoint_source() {
 fn idle_handle_adopts_and_retires_two_generations_without_frontend_access() {
     let fixture = Fixture::new();
     let mut db = database(&fixture.0);
-    let resources = governor(16 * 1024 * 1024);
+    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024);
     db.set_runtime_governor(resources.clone());
     db.commit_epoch().unwrap();
     let control = db.runtime.checkpoint_control_for_test();
@@ -308,7 +308,7 @@ fn metadata_snapshots_outlive_background_adoption_and_the_handle() {
         },
     )
     .unwrap();
-    let resources = governor(16 * 1024 * 1024);
+    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024);
     db.set_runtime_governor(resources.clone());
     let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
     db.append_transaction(AppendTransaction {
@@ -438,7 +438,7 @@ fn read_guard_release_before_park_keeps_the_handoff_notification() {
 fn stopping_a_parked_handoff_does_not_wait_for_the_runtime_read_guard() {
     let fixture = Fixture::new();
     let mut db = database(&fixture.0);
-    let resources = governor(16 * 1024 * 1024);
+    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024);
     db.set_runtime_governor(resources.clone());
     let suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
     db.query("CREATE (:AutomaticIdle {id: 1})").unwrap();

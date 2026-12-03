@@ -599,14 +599,10 @@ impl GraphStore {
         let mut admission_error = None;
         let mut stopped = false;
         let result = reader.with_node_input(id, |input| {
-            if let Some(labels) = label_ids {
-                let mut matches = false;
-                for &label in labels {
-                    matches |= input.has_label(label)?;
-                }
-                if !matches {
-                    return Ok(None);
-                }
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
             }
             input
                 .decode_selection(None, |bytes| {
@@ -660,11 +656,27 @@ impl GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<ProjectedNodeRecord>> {
+        self.projected_node_for_labels_owned_admitted(id, None, required_properties, admit)
+    }
+
+    /// Admit selected properties only when the visible node matches the label pattern.
+    pub fn projected_node_for_labels_owned_admitted(
+        &self,
+        id: NodeId,
+        label_ids: Option<&[LabelId]>,
+        required_properties: &BTreeSet<String>,
+        admit: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<Option<ProjectedNodeRecord>> {
         record_read(|reads| reads.projected_nodes += 1);
         if self.node_tombstones.contains(&id) {
             return Ok(None);
         }
         if let Some(node) = self.nodes.get(&id) {
+            if label_ids
+                .is_some_and(|labels| !labels.iter().any(|label| node.labels.contains(label)))
+            {
+                return Ok(None);
+            }
             admit(projected_node_allocation_bytes(node, required_properties))?;
             return Ok(Some(project_node_record_ref(node, required_properties)));
         }
@@ -673,6 +685,11 @@ impl GraphStore {
         };
         let mut admission_error = None;
         let result = reader.with_node_input(id, |input| {
+            if let Some(labels) = label_ids
+                && !input.matches_any_label(labels)?
+            {
+                return Ok(None);
+            }
             input
                 .decode_selected(required_properties, |bytes| {
                     admit(bytes).map_err(|error| {
@@ -680,12 +697,12 @@ impl GraphStore {
                         CanonicalSegmentError::Source("graph read admission refused".into())
                     })
                 })
-                .map(|(node, ())| node)
+                .map(|(node, ())| Some(node))
         });
         if let Some(error) = admission_error {
             return Err(error);
         }
-        result.map_err(canonical_segment_error)
+        result.map_err(canonical_segment_error).map(Option::flatten)
     }
 
     pub fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
@@ -872,6 +889,9 @@ impl GraphStore {
                     admission,
                     consumer,
                 ),
+            hawdb_core::access::NodeProjectionAccess::IdSeek => Err(HawDBError::Execution(
+                "identity projection access requires an admitted node point read".into(),
+            )),
             hawdb_core::access::NodeProjectionAccess::PropertyUnion { .. } => Err(HawDBError::Execution(
                 "property-union projection access requires executor-owned deduplication admission"
                     .to_string(),
@@ -1227,20 +1247,15 @@ impl GraphStore {
         }
     }
 
+    /// Planner statistics. A small resident graph (at most
+    /// [`SYNC_STATISTICS_MAX_RECORDS`] committed records) recomputes exact
+    /// statistics on every call. Any other store returns the last refreshed
+    /// value distributions with the counts maintained at commit and never
+    /// scans the graph; commits, background statistics work and checkpoints
+    /// refresh those distributions (#2017).
     pub fn statistics(&self, catalog: &Catalog) -> GraphStatistics {
-        if !self.canonical_base_out_of_core {
-            let mut statistics = compute_statistics_with_basic(
-                &self.nodes,
-                &self.relationships,
-                Some(catalog),
-                self.basic_statistics(),
-            );
-            statistics.index_samples = compute_index_statistics_samples(
-                catalog,
-                &self.property_index,
-                &self.composite_property_index,
-            );
-            return statistics;
+        if self.optimizer_statistics_path() == OptimizerStatisticsPath::SynchronousSmallGraph {
+            return self.compute_resident_statistics(catalog, StatisticsRecomputeSite::Planning);
         }
         let mut statistics = self.checkpoint_statistics.materialize();
         retain_supported_property_statistics(&mut statistics, Some(catalog));
@@ -1250,6 +1265,44 @@ impl GraphStore {
         statistics.relationship_count = basic.relationship_count;
         statistics.label_counts = basic.label_counts;
         statistics.rel_type_counts = basic.rel_type_counts;
+        statistics
+    }
+
+    /// Committed nodes plus relationships, from the counts maintained at commit.
+    pub(super) fn committed_statistics_records(&self) -> u64 {
+        self.basic_statistics
+            .node_count
+            .saturating_add(self.basic_statistics.relationship_count)
+    }
+
+    pub(super) fn optimizer_statistics_path(&self) -> OptimizerStatisticsPath {
+        if !self.canonical_base_out_of_core
+            && self.committed_statistics_records() <= SYNC_STATISTICS_MAX_RECORDS
+        {
+            OptimizerStatisticsPath::SynchronousSmallGraph
+        } else {
+            OptimizerStatisticsPath::Cached
+        }
+    }
+
+    /// Full statistics of a resident graph, counted under `site`.
+    pub(super) fn compute_resident_statistics(
+        &self,
+        catalog: &Catalog,
+        site: StatisticsRecomputeSite,
+    ) -> GraphStatistics {
+        self.statistics_recomputes.record(site);
+        let mut statistics = compute_statistics_with_basic(
+            &self.nodes,
+            &self.relationships,
+            Some(catalog),
+            self.basic_statistics(),
+        );
+        statistics.index_samples = compute_index_statistics_samples(
+            catalog,
+            &self.property_index,
+            &self.composite_property_index,
+        );
         statistics
     }
 
@@ -1276,6 +1329,8 @@ impl GraphStore {
             )
             .map_err(HawDBError::from_storage_error);
         }
+        self.statistics_recomputes
+            .record(StatisticsRecomputeSite::Checkpoint);
         let mut statistics =
             compute_with_work_context(&self.nodes, &self.relationships, Some(catalog), basic, work)
                 .map_err(HawDBError::from_storage_error)?;
@@ -2572,8 +2627,13 @@ impl GraphStore {
         upper: Option<&(Value, bool)>,
         mut consumer: impl FnMut(NodeRecord) -> GraphScanControl,
     ) -> Result<GraphScanControl> {
-        if let Some(control) =
-            self.try_visit_ordered_range(label_id, property, lower, upper, |value, source| {
+        if let Some(control) = self.try_visit_ordered_range(
+            label_id,
+            property,
+            lower,
+            upper,
+            None,
+            |value, source| {
                 let node = match source {
                     RangeRecord::Live(node) => node.clone(),
                     RangeRecord::Canonical(reader, id) => {
@@ -2593,8 +2653,8 @@ impl GraphStore {
                     )));
                 }
                 Ok(consumer(node))
-            })?
-        {
+            },
+        )? {
             return Ok(control);
         }
         self.visit_nodes_owned(Some(label_id), |node| {
@@ -2624,33 +2684,36 @@ impl GraphStore {
         if let Some(properties) = &mut decode_properties {
             properties.insert(property.to_string());
         }
-        if !admission.has_work_limit()
-            && let Some(control) =
-                self.try_visit_ordered_range(label_id, property, lower, upper, |value, source| {
-                    let node = match source {
-                        RangeRecord::Live(node) => {
-                            admission.live_selection(node, decode_properties.as_ref())?
-                        }
-                        RangeRecord::Canonical(reader, id) => admission
-                            .canonical_selection(reader, id, decode_properties.as_ref())?
-                            .ok_or_else(|| {
-                                PersistentPropertyProjectionError::Corrupt(format!(
-                                    "range projection references missing canonical node {}",
-                                    id.0
-                                ))
-                            })?,
-                    };
-                    if !node.labels.contains(&label_id)
-                        || node.properties.get(property) != Some(value)
-                    {
-                        return Err(PersistentPropertyProjectionError::Corrupt(format!(
-                            "range index key disagrees with projected node {}",
-                            node.id.0
-                        )));
+        if let Some(control) = self.try_visit_ordered_range(
+            label_id,
+            property,
+            lower,
+            upper,
+            Some(admission),
+            |value, source| {
+                let node = match source {
+                    RangeRecord::Live(node) => {
+                        admission.live_selection(node, decode_properties.as_ref())?
                     }
-                    Ok(consumer(node))
-                })?
-        {
+                    RangeRecord::Canonical(reader, id) => admission
+                        .canonical_selection(reader, id, decode_properties.as_ref())?
+                        .ok_or_else(|| {
+                            PersistentPropertyProjectionError::Corrupt(format!(
+                                "range projection references missing canonical node {}",
+                                id.0
+                            ))
+                        })?,
+                };
+                if !node.labels.contains(&label_id) || node.properties.get(property) != Some(value)
+                {
+                    return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                        "range index key disagrees with projected node {}",
+                        node.id.0
+                    )));
+                }
+                Ok(consumer(node))
+            },
+        )? {
             return Ok(control);
         }
         self.visit_projected_nodes_filtered_with_admission(
@@ -2672,6 +2735,7 @@ impl GraphStore {
         property: &str,
         lower: Option<&(Value, bool)>,
         upper: Option<&(Value, bool)>,
+        admission: Option<&ProjectionAdmission<'_>>,
         mut consumer: impl FnMut(
             &Value,
             RangeRecord<'_>,
@@ -2698,21 +2762,80 @@ impl GraphStore {
         if self.canonical_base.is_none()
             && !self
                 .property_index
-                .keys()
-                .any(|(label, key, _)| *label == label_id && key == property)
+                .iter_after(Some((label_id, property.to_owned(), Value::Null)))
+                .next()
+                .is_some_and(|((label, key, _), _)| *label == label_id && key == property)
         {
             return Ok(None);
         }
-        let mut live = self
-            .property_index
-            .iter()
-            .filter(|((label, key, value), _)| {
-                *label == label_id && key == property && range_bounds_match(value, lower, upper)
+        let checkpoint = || {
+            admission.map_or(Ok(()), |admission| {
+                admission
+                    .checkpoint()
+                    .and_then(|()| admission.charge_work(1))
+                    .map_err(|error| PersistentPropertyProjectionError::Source(error.to_string()))
             })
-            .flat_map(|((_, _, value), ids)| ids.iter().map(move |id| (value, id)))
-            .filter(|(_, id)| !self.node_tombstones.contains(id))
-            .filter_map(|(value, id)| self.nodes.get(id).map(|node| (value, node)))
-            .peekable();
+        };
+        // Charge before every key/posting, including rejected or deleted entries.
+        // String predicates share Value's total order. A strict string cursor
+        // can seek past preceding COW index pages. Numeric predicates may mix
+        // Int/Float/Decimal domains, so inspect their whole property prefix.
+        // A comparison bound cannot match NULL. Starting after the prefix's
+        // NULL key skips other indexes without excluding an empty String or
+        // any cross-domain numeric match. An entirely unbounded public visit
+        // retains NULL keys too.
+        let prefix_floor = Value::Null;
+        let cursor = match lower {
+            Some((value @ Value::String(_), false)) => Some(value),
+            _ if lower.is_some() || upper.is_some() => Some(&prefix_floor),
+            _ => None,
+        };
+        let _cursor_memory = if let (Some(admission), Some(value)) = (admission, cursor) {
+            Some(
+                admission
+                    .scratch(
+                        std::mem::size_of::<(LabelId, String, Value)>()
+                            .saturating_add(property.len())
+                            .saturating_add(hawdb_core::ids::projected_value_allocation_bytes(
+                                value,
+                            )),
+                    )
+                    .map_err(canonical_segment_error)?,
+            )
+        } else {
+            None
+        };
+        let mut keys = self
+            .property_index
+            .iter_after(cursor.map(|value| (label_id, property.to_owned(), value.clone())));
+        let mut postings: Option<(&Value, std::collections::btree_set::Iter<'_, NodeId>)> = None;
+        let mut live = std::iter::from_fn(|| loop {
+            if let Some((value, ids)) = &mut postings {
+                if let Err(error) = checkpoint() {
+                    return Some(Err(error));
+                }
+                if let Some(id) = ids.next() {
+                    if !self.node_tombstones.contains(id)
+                        && let Some(node) = self.nodes.get(id)
+                    {
+                        return Some(Ok((*value, node)));
+                    }
+                    continue;
+                }
+            }
+            if let Err(error) = checkpoint() {
+                return Some(Err(error));
+            }
+            let ((label, key, value), ids) = keys.next()?;
+            if (*label, key.as_str()) > (label_id, property) {
+                return None;
+            }
+            postings =
+                (*label == label_id && key == property && range_bounds_match(value, lower, upper))
+                    .then(|| (value, ids.iter()));
+        })
+        .fuse()
+        .peekable();
         let integrity_error = |error: PersistentPropertyProjectionError| {
             HawDBError::StorageIntegrity(error.to_string())
         };
@@ -2721,29 +2844,40 @@ impl GraphStore {
             // comparator. Keep only the projection's bounded block and one
             // borrowed delta entry; never materialize or sort result nodes.
             let (report, control) = projection
-                .scan_range_entries(label_id, property, lower, upper, |value, id| {
-                    if self.node_tombstones.contains(&id) || self.nodes.contains_key(&id) {
-                        return Ok(CanonicalScanControl::Continue);
-                    }
-                    while live
-                        .peek()
-                        .is_some_and(|(key, node)| (*key, node.id) <= (value, id))
-                    {
-                        let (key, node) = live.next().expect("peeked live range entry");
-                        if consumer(key, RangeRecord::Live(node))? == GraphScanControl::Stop {
-                            return Ok(CanonicalScanControl::Stop);
+                .scan_range_entries_controlled(
+                    label_id,
+                    property,
+                    lower,
+                    upper,
+                    &mut || checkpoint(),
+                    &mut |value, id| {
+                        if self.node_tombstones.contains(&id) || self.nodes.contains_key(&id) {
+                            return Ok(CanonicalScanControl::Continue);
                         }
-                    }
-                    Ok(
-                        if consumer(value, RangeRecord::Canonical(reader, id))?
-                            == GraphScanControl::Stop
-                        {
-                            CanonicalScanControl::Stop
-                        } else {
-                            CanonicalScanControl::Continue
-                        },
-                    )
-                })
+                        while live.peek().is_some_and(|entry| {
+                            entry
+                                .as_ref()
+                                .is_ok_and(|(key, node)| (*key, node.id) <= (value, id))
+                        }) {
+                            let (key, node) = live.next().expect("peeked live range entry")?;
+                            if consumer(key, RangeRecord::Live(node))? == GraphScanControl::Stop {
+                                return Ok(CanonicalScanControl::Stop);
+                            }
+                        }
+                        if live.peek().is_some_and(|entry| entry.is_err()) {
+                            return Err(live.next().expect("peeked error").unwrap_err());
+                        }
+                        Ok(
+                            if consumer(value, RangeRecord::Canonical(reader, id))?
+                                == GraphScanControl::Stop
+                            {
+                                CanonicalScanControl::Stop
+                            } else {
+                                CanonicalScanControl::Continue
+                            },
+                        )
+                    },
+                )
                 .map_err(integrity_error)?;
             self.graph_index_read_metrics
                 .record_property(PersistentGraphIndexClass::NodeRange, report);
@@ -2751,7 +2885,8 @@ impl GraphStore {
                 return Ok(Some(GraphScanControl::Stop));
             }
         }
-        for (value, node) in live {
+        for entry in live {
+            let (value, node) = entry.map_err(integrity_error)?;
             if consumer(value, RangeRecord::Live(node)).map_err(integrity_error)?
                 == GraphScanControl::Stop
             {

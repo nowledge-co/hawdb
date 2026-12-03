@@ -104,6 +104,7 @@ impl OperatorMemoryTracker {
             budget: budget as u64,
             budget_option: self.budget_option,
             message,
+            retryable: false,
         })
     }
 
@@ -453,6 +454,7 @@ impl SpillBudgetTracker {
                         "{} exceeded max_spill_runs {}",
                         self.operator, self.max_runs
                     ),
+                    retryable: false,
                 }));
             }
             match self.run_count.compare_exchange_weak(
@@ -496,6 +498,7 @@ impl SpillBudgetTracker {
                     budget: self.max_bytes,
                     budget_option: "ExecutionMemoryConfig.max_spill_bytes",
                     message,
+                    retryable: false,
                 })
             };
             let next = current.checked_add(bytes).ok_or_else(|| {

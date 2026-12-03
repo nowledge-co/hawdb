@@ -1045,6 +1045,7 @@ fn map_schema_encode_error(
             RelationalRowPagePublicationError::Stopped(reason)
         }
         crate::relational::RelationalError::Admission(message)
+        | crate::relational::RelationalError::LiveOverlayLimit { message, .. }
         | crate::relational::RelationalError::Schema(message)
         | crate::relational::RelationalError::Constraint(message) => {
             RelationalRowPagePublicationError::Admission(message)
@@ -1071,7 +1072,8 @@ fn map_schema_decode_error(
         crate::relational::RelationalError::Stopped(reason) => {
             RelationalRowPagePublicationError::Stopped(reason)
         }
-        crate::relational::RelationalError::Admission(message) => {
+        crate::relational::RelationalError::Admission(message)
+        | crate::relational::RelationalError::LiveOverlayLimit { message, .. } => {
             RelationalRowPagePublicationError::Admission(message)
         }
         crate::relational::RelationalError::Durability(message) => {

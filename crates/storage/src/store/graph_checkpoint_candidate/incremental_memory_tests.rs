@@ -238,7 +238,7 @@ fn allocation_admitted_candidate_finishes_beyond_whole_estimate_with_a_fixed_sma
     candidate.finish_catch_up().unwrap();
     assert!(admission.memory_report().live_accounted_bytes > 0);
     catalog = store
-        .publish_checkpoint_candidate(&mut candidate, None, &BTreeSet::new())
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
         .unwrap();
     assert_eq!(fs::read(&base).unwrap(), base_bytes);
     assert_eq!(old.node_count_for_label(None), ROWS as usize);
@@ -260,7 +260,9 @@ fn allocation_admitted_candidate_finishes_beyond_whole_estimate_with_a_fixed_sma
     drop(admission);
     assert_eq!(governor.snapshot().active_cpu_slots, 0);
     assert_eq!(governor.snapshot().active_background_io_slots, 0);
-    assert!(governor.snapshot().admitted_memory_bytes > 0);
+    // The published store serves the caught-up row as resident delta, which
+    // the delta limit bounds: publication released its charge (#2124).
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
     drop(store);
     drop(source);
     drop(old);

@@ -21,6 +21,10 @@ fn setup_consumer_with_governor(
         .unwrap();
     db.query_sql("CREATE TABLE unrelated (id TEXT PRIMARY KEY)")
         .unwrap();
+    // The automatic owner may settle the empty table's schema checkpoint
+    // (#2063) while `create_search_projection_consumer` below takes the
+    // branch catalog lock; the creation waits for the lock instead of
+    // refusing with `BranchBusy` (#2072).
     if cold {
         db.checkpoint().unwrap();
         drop(db);

@@ -150,6 +150,9 @@ struct OwnedNodeBatch<'plan, 'context, 'consumer> {
     emit: &'consumer mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     batch: AccountedBindingBatch,
     allocations: AdmittedVec<Box<dyn GraphReadAllocation>>,
+    // Source permits of rows not yet released by a flush. They duplicate the
+    // batch's own row charge, so both share one batch payload allowance.
+    held_permit_bytes: usize,
     emitted: usize,
     stopped: bool,
 }
@@ -160,6 +163,7 @@ impl OwnedNodeBatch<'_, '_, '_> {
         // The consumer has finished using this batch's nodes. Capacity of the
         // permit vector remains owned and admitted after clearing its entries.
         self.allocations.clear();
+        self.held_permit_bytes = 0;
         self.stopped |= result? == BatchControl::Stop;
         Ok(())
     }
@@ -177,7 +181,9 @@ impl OwnedNodeBatch<'_, '_, '_> {
         let bytes = node_bytes.saturating_add(binding_overhead(self.spec.variable));
         if !self.stopped
             && (!self.context.memory_account.can_reserve(bytes)
-                || self.batch.would_exceed_payload(bytes))
+                || self
+                    .batch
+                    .would_exceed_payload(bytes.saturating_add(self.held_permit_bytes)))
         {
             self.flush()?;
         }
@@ -206,7 +212,9 @@ impl OwnedNodeBatch<'_, '_, '_> {
             return Ok(ScanControl::Continue);
         }
         self.batch.check_row_size(binding_memory_bytes(&binding))?;
+        let permit_bytes = allocation.bytes();
         self.allocations.try_push(allocation)?;
+        self.held_permit_bytes = self.held_permit_bytes.saturating_add(permit_bytes);
         if self.batch.push(binding, self.emit)? == BatchControl::Stop {
             self.stopped = true;
             return Ok(ScanControl::Stop);
@@ -243,6 +251,7 @@ pub(super) fn stream(
         emit,
         batch: context.output_batch("NodeScanExec"),
         allocations: allocation_vector(context)?,
+        held_permit_bytes: 0,
         emitted: 0,
         stopped: false,
     });
@@ -342,6 +351,7 @@ pub(super) fn stream_visited(
         emit,
         batch: context.output_batch("IndexNodeScanExec"),
         allocations: allocation_vector(context)?,
+        held_permit_bytes: 0,
         emitted: 0,
         stopped: false,
     });

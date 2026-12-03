@@ -350,8 +350,21 @@ print(result.columns)      # ['s.code']
 print(result.fetchall())   # [{'s.code': '603122'}]
 
 db.execute_sql("SELECT 1")
+db.checkpoint()  # e.g. before a backup or shutdown
 db.close()
 ```
+
+`db.checkpoint()` publishes the committed state of a persistent database and
+returns once that checkpoint is durable. It blocks the calling thread, passes no
+query admission, and is refused while a transaction is open, on a read-only
+database and after `close()`. An in-memory database has nothing to publish.
+
+`db.settle_pending_schema_checkpoints()` publishes a pending relational schema
+checkpoint and returns whether one ran (`False` when nothing is pending). DDL
+that only changes empty tables, such as `CREATE TABLE`, leaves that checkpoint
+pending; background maintenance normally publishes it soon, and otherwise the
+first commit writing a row to such a table pays for it. Call it after opening
+and applying the schema to keep that cost out of the first write.
 
 `db.transaction()` opens the engine's single user transaction: statements
 inside the `with` block see their own writes, a clean exit publishes them as
@@ -377,6 +390,22 @@ from the same cursor.
 For a SQL INSERT, UPDATE or DELETE, `QueryResult.affected_rows` is the number
 of rows it changed (inside a transaction, the rows staged for commit); it is
 `None` for queries, DDL, Cypher and writes to strict append tables.
+
+For Cypher, `QueryResult.counters` is a frozen `hawdb.QueryCounters` with the
+write operations the statement executed: `nodes_created`, `nodes_deleted`,
+`relationships_created`, `relationships_deleted`, `properties_set`,
+`labels_added`, `labels_removed`, `indexes_added`, `indexes_removed`,
+`constraints_added`, `constraints_removed`, and `contains_updates()`. They
+count writes executed, not data changed: `SET n.p = v` counts 1 even when
+`n.p` already equals `v`. A read, a pattern that matches nothing, any SQL
+statement and `commit()` report all zeros; `properties_set == 0` does not mean
+nothing matched. `labels_removed`, `indexes_removed` and `constraints_removed`
+stay 0 until the dialect parses `REMOVE` and `DROP`.
+
+```python
+counters = db.execute("CREATE (:Stock {code: '603122'})").counters
+assert (counters.nodes_created, counters.properties_set) == (1, 1)
+```
 
 `db.read_transaction()` pins the committed state for a stable read scope;
 write statements on it raise the engine's read-transaction error.
@@ -533,6 +562,65 @@ path it took: `StorageError` from an autocommit statement and
 `ExecutionError` from a statement inside a transaction. Test `kind` rather
 than the message.
 
+An engine-level runtime admission refusal (one not raised as
+`AdmissionError`) raises `ExecutionError` with
+`kind == code == "runtime_admission_refused"`, the refused resource's reason
+code as `reason`, `requested`, `available` and `retryable`. (Before HawDB 0.42
+its `code` was the reason code.)
+
+A WAL recovery I/O failure while opening raises `StorageError` with
+`kind == "wal_recovery_io"`, `operation`, `io_kind`, `os_code` and
+`retryable == False`, like every other binding: the same call fails again.
+Retain the evidence and open the database again to resume the recovery audit;
+recognize this case by `code == "wal_recovery_io"`. (Before HawDB 0.42 the
+Python binding reported `retryable == True` here.)
+
+An OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
+`EROFS`), including a writable open whose graph root or search projection
+directory is not writable, raises `StorageError` with
+`kind == "storage_permission_denied"`, `reason` (`"permission_denied"` for
+`EACCES`/`EPERM`, `"read_only_filesystem"` for `EROFS`, which includes a
+kernel remount after disk errors), `path` (the refused file or directory, or
+`None`) and `retryable == False`. The same call succeeds once access is
+restored.
+
+A commit the bounded relational live overlay cannot hold raises
+`StorageError` with `kind == "live_overlay_limit_exceeded"` and
+`retryable == False`; nothing was written and the message is unchanged from
+the plain storage error it used to be. `overlay` is `"row"` or `"index"`.
+`single_commit == True` means the commit alone exceeds the limits: split it
+into smaller commits. `single_commit == False` means the overlay's retained
+entries left no room: a checkpoint that drains it makes room, then the same
+commit may succeed. `commit_entries` and `commit_bytes` are what the commit
+adds (`None` when unknown; lower bounds when `commit_is_lower_bound` is
+`True`, i.e. capture stopped at the limit),
+`retained_entries` and `retained_bytes` what the overlay already holds
+(`None` for a single commit), and `max_entries` and `max_bytes` the limits.
+Refusals the engine can drain itself raise a retryable busy error instead.
+
+A checkpoint whose relational row change capture exceeds its bounded
+envelope raises `StorageError` with
+`kind == "checkpoint_capture_limit_exceeded"` and `retryable == False`. The
+checkpoint published nothing: the previous checkpoint and the WAL stay
+authoritative and every acknowledged commit is intact, so it is not storage
+damage. The message is unchanged from the plain storage error it used to be.
+`limit` is `"entries"`, `"bytes"` or `"other"` (an accounting overflow), and
+`requested` and `maximum` are the refused size and the limit (`None` for
+`"other"`).
+
+An out-of-core graph mutation the bounded delta cannot admit raises
+`StorageError` with `kind == "out_of_core_delta_limit_exceeded"`, and a write
+refused because the WAL reached `max_wal_bytes` raises `StorageError` with
+`kind == "wal_limit_exceeded"`. Nothing was written, the database is not
+poisoned, and the message is unchanged from the plain storage error it used
+to be. Both carry `cause` (`"over_limit"` or `"storage_pressure"`),
+`current_bytes`, `projected_bytes` and `limit_bytes`, plus `mutation_bytes`
+(delta) or `append_bytes` (WAL). `retryable == True` exactly when the same
+write is admitted after a checkpoint (it stays below the storage-pressure
+deferral threshold, 90% of `limit_bytes`, on an empty delta or a fresh WAL):
+checkpoint the database, then retry it. Otherwise split the write or raise
+the limit.
+
 A resident search snapshot that disagrees with its published projection
 raises `StorageError` with `kind == "search_projection_mismatch"`,
 `projection` (the directory, or `None`) and `retryable == False`. Reopening
@@ -547,6 +635,15 @@ mismatch) raises `ExecutionError` with
 `retryable == False`. It is not a storage failure: the graph and the current
 projection directory are untouched; fix the reason and rebuild again.
 
+An out-of-core search projection that must be rebuilt from the graph raises
+`ExecutionError` with `kind == "search_projection_rebuild_required"`, `reason`
+(`"manifest_limit_exceeded"`: the active manifest, one entry per segment and
+mutation run, reached the manifest limit), `manifest_bytes`, `limit_bytes`,
+`projection` (the directory, or `None`) and `retryable == False`. It is not
+storage corruption: a refused publication published nothing and the current
+generation keeps serving. Rebuild the projection into a new directory and
+reopen on it (see `docs/SEARCH_PROJECTION_REBUILD.md`).
+
 A metadata-only search projection epoch advance that published nothing raises
 `ExecutionError` with `kind == "search_projection_epoch_advance_refused"`,
 `reason` (`"projection_changed"`, `"change_log_gap"`, `"range_unavailable"` or
@@ -554,6 +651,35 @@ A metadata-only search projection epoch advance that published nothing raises
 `target_graph_commit_epoch` and `retryable == False`. It is not a storage
 failure: the projection keeps its previous epoch; apply or catch up the range
 normally instead.
+
+Bounded search projection catch-up raises `ExecutionError` with
+`kind == "search_projection_prefix_behind_source"`,
+`complete_through_commit_epoch`, `source_commit_epoch` and
+`retryable == False` when the selected changefeed prefix ends before the
+source head; retrying the same budgets refuses again, so cover the whole
+pending interval or re-prepare. A batch larger than its per-batch limit raises
+`ExecutionError` with `kind == "search_projection_batch_budget_exceeded"`,
+`budget` (`"change_batch"`, `"graph_delta"` or `"projection_delta"`),
+`commit_epoch` (the oversized source commit, or `None`),
+`required_operations`, `limit` and `retryable == False`; it was a
+`StorageError` in 0.37 and earlier but is not a storage failure. Neither publishes
+anything, and both keep their message text.
+
+A qualified out-of-core search open whose production qualification is stale
+raises `ExecutionError` with
+`kind == "search_production_qualification_graph_epoch_mismatch"`,
+`expected_canonical_graph_commit_epoch`, `opened_graph_commit_epoch` and
+`retryable == False` when the graph was written after qualification, and
+`kind == "search_production_qualification_refused"` with the sorted
+`blocker_codes` when the qualification report does not qualify the projection
+for the release. Both were a `StorageError` in 0.37 and earlier but are not storage
+failures and keep their message text: qualify again and reopen.
+
+A read-only open of a database with pending system-schema migrations raises
+`ExecutionError` with `kind == "system_schema_upgrade_required"`, `owner`,
+`installed_version`, `expected_version` and `retryable == False`. The exception
+class and message text are unchanged; nothing was written and nothing is
+damaged. Open the database writable to upgrade it.
 
 Memory-ledger and spill-quota refusals, and the read ceilings described under
 [Read budgets](#read-budgets-and-query-plans), raise `exceptions.ResourceBudgetError`,
@@ -789,6 +915,13 @@ is a separate package with a LlamaIndex `PropertyGraphStore` over a
 is a separate package with a LangChain `GraphStore` over a `hawdb.Database`,
 for `LLMGraphTransformer` output and `GraphCypherQAChain`. Install it from
 that directory.
+
+## RAGFlow graph store
+
+[`integrations/ragflow-hawdb`](../../integrations/ragflow-hawdb/README.md) is
+a separate package that keeps the knowledge graph of each RAGFlow dataset's
+GraphRAG in its own HawDB database, with a patch for RAGFlow v0.27.3 that
+calls it. Install it from that directory.
 
 ## Dify plugin
 

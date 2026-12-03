@@ -1,5 +1,67 @@
 # Test ownership and known slow paths
 
+New or changed test-family entries live in one file per family under
+[`docs/test-index/`](test-index/README.md) so concurrent changes do not edit the
+same lines here; `scripts/check-test-index.py` (run by `prek`) checks their
+`Owner:`, `Lane:` and `Replay:` fields. This file keeps lanes, shared owners and
+slow-path evidence.
+
+Windows retained FFI missing-summary failures (#1404) retain the original
+failed gate and trigger two bounded direct-process diagnostic replays of the
+already built binary, with default and single-thread test execution. Each
+replay records raw stdout/stderr and a native decimal/hex exit code, timeout
+or launch error under `retained-ffi-diagnostic`; it never qualifies the shard.
+The existing Windows native Clippy job runs
+`scripts/run-windows-native-bazel.test.sh`, including an incomplete zero-exit
+negative control and `diagnose-retained-ffi.test.py` controls for Windows crash
+codes, timeouts and launch failures. Local replay uses the same shell command.
+These diagnostics do not establish the root cause or repair the intermittent
+termination; ordinary selection, concurrency and completion guards are unchanged.
+
+Rust test output completeness ([#2060](https://github.com/nowledge-co/hawdb/issues/2060))
+is checked in every GitHub workflow step that runs Rust tests, because a libtest
+process can stop printing and still exit 0 (Bazel then reports `PASSED`).
+`scripts/check-rust-test-summaries.py` requires every top-level
+`running N tests` block to end in `test result: ok.` with 0 failed and
+passed + ignored + measured = N, and fails a Rust log with no such block.
+Child blocks from tests that re-run their own binary (`--exact ... --nocapture`)
+may interleave, be garbled or never finish without failing the run.
+Cargo steps use `scripts/cargo-test-checked.sh` or, for selections that must
+execute a passing test, `scripts/cargo-test-required.sh`; GitHub Bazel steps
+use `scripts/run-bazel-test-checked.sh`, which checks the `test.log` of each
+`rust_test` result in the step's build event file plus the `sh_test`
+wrappers of Rust binaries listed in `scripts/rust-test-sh-wrappers.txt` (each
+shard separately; cached results are still checked, and a cached result
+without a local `test.log` fails). `scripts/check-rust-test-sh-wrappers.sh`
+keeps that list equal to `bazel query` in the Native Bindings Linux job. The Windows
+native shards check the preserved `test.log` with the same checker, keeping
+their positive and exact-count selections and the retained FFI diagnostics.
+`python3 scripts/check-rust-test-summaries.py dir <testlogs>` checks existing
+logs offline. Controls run in `//:rust_test_summaries_script_test`,
+`//:cargo_test_required_script_test` and the Windows native Clippy job. Prow
+lanes defined outside this repository are not covered by this change.
+
+Checkpoint crash temporaries ([#1974](https://github.com/nowledge-co/hawdb/issues/1974))
+are covered by `artifact_files::checkpoint_cleanup_tests` in the existing
+`//crates/storage:hawdb_storage_tests` crates presubmit. These cases preserve
+published bytes, read-only admission, unknown names, directories and Unix
+symlinks while reclaiming known temporary files from older, selected and future
+generations. A legacy store reopens, checkpoints and reads the recovered nodes.
+Replay with `cargo test --locked -p hawdb-storage --lib checkpoint_cleanup_tests`.
+The existing `api::tests::power_loss::checkpoint_temporaries` recorder family
+captures real create/write/file-sync boundaries for checkpoint, append,
+property and canonical manifests, before the first checkpoint and after an
+earlier checkpoint. Its 48 process-crash images are each reopened through the
+same producer API (`Database` or `EmbeddedStoreHandle`) with manual and automatic
+checkpointing (96 recovery cases with `background-maintenance`), then written,
+checkpointed, read and reopened again. It runs in the required
+`//:hawdb_unit_test_support_tests` lane (#1965) and in the weekly power-loss
+qualification lane (`remaining` on Windows). Replay with `cargo test --locked
+-p hawdb --features test-support --lib api::tests::power_loss::checkpoint_temporaries
+-- --test-threads=1`. Persist-all snapshots model process death with surviving
+page cache; they do not establish lost-write or device power-loss behavior. No
+test profile, timeout, or CI selection changes.
+
 PostgreSQL partial indexes ([#1872](https://github.com/nowledge-co/hawdb/issues/1872))
 use the existing SQL, relational, storage, row-page checkpoint, and index-shadow
 unit owners. SQL compatibility tests own `WHERE` preservation and explicit
@@ -29,7 +91,7 @@ acceptance without rewriting earlier frozen baselines. The checked-in
 proves a v2 row root with a named secondary index and bound index generation
 opens read-only and writable, checkpoints, and reopens. The historical partial-index fixture covers codec v4 and row-page v3.
 The covering-index fixture from main `ebc2c9c4a` covers codec v5 and row-page v4.
-New writers use relational codec v6, row-page v5, and persistent-format version 5.
+New writers use relational codec v6, row-page v5, and persistent-format version 6.
 The existing root checkpoint-layout tests own these reopen checks.
 
 `OCTET_LENGTH` scalar compatibility (https://github.com/nowledge-co/hawdb/issues/1835)
@@ -96,10 +158,25 @@ correlated and uncorrelated EXISTS/NOT EXISTS, scalar and row IN/NOT IN,
 empty and NULL truth tables, lexical alias shadowing, multi-level qualified
 correlation, arity/type errors even when the outer scan is empty, CTE liveness
 through a subquery, and fail-closed row, payload, blocking-memory, and candidate
-work budgets. Plain EXPLAIN reports `subquery_strategy=budgeted_nested_loop`
-without execution; EXPLAIN ANALYZE reports the executed
-`SubqueryPredicateExec`. Root `relational_sql::compound_queries` checkpoints,
-reopens, and re-runs parameterized derived/VALUES/subquery reads in
+work budgets. Focused cases pin parameterized EXISTS bounds, projection
+elision with bound target and ORDER BY columns, and cardinality-sensitive
+DISTINCT and set operations. CTE cases check wildcard width and qualified
+and unqualified column binding when local relations shadow catalog tables
+or outer columns, including later CTE definitions and nested membership.
+FROM-less global aggregates retain the group when their subquery predicate
+filters out the implicit input. Scalar IN tests pin the transition
+from cached scanning to hash membership under repeated costly probes, the
+tracked peak and fallback under a tighter memory limit, and NULL after
+promotion. Early hits stay on the scan and fit a candidate-work budget that
+eager hashing would exceed. The suite also checks mixed-type comparisons.
+Plain EXPLAIN describes the bounded subquery strategies. EXPLAIN ANALYZE reports the executed `SubqueryPredicateExec` and
+identifies hash membership when used. Root `relational_sql::compound_queries`
+checks name binding before empty outer scans and AND/OR short-circuiting,
+including correlated, nested and CTE references with lazy unused targets.
+Paired evaluated and short-circuited EXISTS cases cover comma JOIN visibility
+and outer column capture, recursively inferred seed columns, and WITH query
+ORDER BY resolution against output names.
+Its persistent cases checkpoint, reopen and re-run derived/VALUES/subquery reads in
 Materialized/Materialized and OutOfCore/DemandPaged modes. Derived tables and
 subquery results are statement-scoped only and never enter WAL, catalog, or
 checkpoint state. Replay with `cargo test --locked -p hawdb-sql-syntax --lib`,
@@ -212,10 +289,13 @@ with `cargo test --locked -p hawdb --lib exact_candidate_tests` or
 Embedded out-of-core candidate working memory (`nowledge-co/hawdb#1722`) lives
 in `embedded_store::out_of_core_working_memory_tests` (same
 `//:hawdb_unit_general_tests` owner), reusing the #1692 fixture. At the
-smallest admission serving text, exact vector-only and windowed exact hybrid
-snapshot reads (measured at 256 MiB), those reads and default vector-only
-succeed within the charge while an unwindowed exact hybrid read is refused with
-a typed `MemoryBytes` budget error; at 256 MiB every mode succeeds with a
+smallest admission serving text and windowed exact hybrid snapshot reads
+(measured at 256 MiB), those reads succeed within the charge while an
+unwindowed exact hybrid read is refused with a typed `MemoryBytes` budget
+error; exact and default vector-only reads, whose blocking vector state
+(~2.8 MiB here) exceeds both, succeed within the exact read's measured
+admission. (Before #1917 `stream1` hydration charged a ~2.5 MiB decoder window
+to every text and hybrid page, so one admission covered all three.) At 256 MiB every mode succeeds with a
 nonzero `query_memory_peak_bytes` within admission, through both snapshot and
 handle. `out_of_core::tests::admitted_working`
 (`//crates/search:hawdb_search_tests` and the FTS+vector profiles) asserts with
@@ -532,6 +612,112 @@ host itself is under critical memory pressure. No new lane, profile or timeout.
 Replay with `cargo test --locked -p hawdb-qos --lib host_refresh_tests` and
 `cargo test --locked -p hawdb --lib stale_memory_pressure_tests`.
 
+Synchronous admission waits ([#1947](https://github.com/nowledge-co/hawdb/issues/1947))
+use the existing `//crates/qos:hawdb_qos_tests`, core and root
+`//:hawdb_unit_general_tests` owners. QoS `runtime::blocking_admission_tests`
+drive `RuntimeGovernor::admit_waiting` on a one-CPU governor: a parked caller is
+admitted after a release; a later Foreground waiter precedes an unaged
+Background one (its enqueue time is pinned so slow hosts cannot age it); an
+aged Background waiter wakes itself without a release; same-priority waiters
+are FIFO and an immediate request yields `queued_ahead` to a queued waiter
+even with free capacity; an aged queued Background waiter makes an immediate
+Foreground request yield by default but not under strict Foreground precedence
+(`set_foreground_preempts_queued_background`), while an immediate Background
+request always yields; a
+short-deadline Foreground waiter takes the slot a running Background task
+releases ahead of a queued Background waiter and its trace records the queued
+time; the admission deadline returns the retryable refusal with `waited`; an
+unsatisfiable request is refused without queueing (`waited` absent); and
+cancellation or the task deadline while queued return the typed stop. Three or more aged Background
+waiters overtake one short-deadline Foreground waiter at most once (default
+and strict precedence), a later Foreground waiter may again be overtaken once,
+and an immediate request yields `queued_ahead` only when it competes with the
+selected waiter for a scarce resource (checkpoint-like maintenance passes a
+waiter short of Foreground I/O but not one short of the only CPU; on two
+CPUs it passes a waiter short only of I/O while a writer holds the other
+CPU); a waiter short of process resident memory is not overtaken by small
+memory-reserving requests; and a Background-ranked waiter in the Foreground
+pool is ordered behind users and ahead of Background-ranked immediates without
+taking the Background pool. Every case leaves the queue empty. The unit-test build raises the bounded re-check
+interval to 60 s, so the 20 s completion bounds prove signal wake-ups rather
+than polling. Core `cancellation::tests::admission_policy_*` pin the
+task-context defaults, scoping and shared admission trace. Root
+`embedded_store::admission_wait_tests` open a handle on a one-CPU governor
+(one Background task): the default context still refuses at once with no
+`waited`; Background reads and queries run in the Background pool; a waiting
+bounded read is admitted after release and traced; the wait deadline (with
+`waited`), cancellation and the task deadline return their typed errors;
+queued statement transactions and typed maintenance hold no store guard (a
+third thread takes the write guard within the bound); a reader queues behind an
+open transaction. Host-shaped loops: a waiting Foreground writer completes 300
+commits beside a greedy immediate Foreground reader; waiting reader and writer
+alternate FIFO; a waiting reader completes 100 reads beside two greedy readers
+saturating a one-slot I/O depth on seven CPUs; on a governor with strict
+Foreground precedence a user read is admitted while a Background replay is
+queued past aging (by default it yields `queued_ahead`) and a Background shadow
+read yields `queued_ahead`; a waiting Background replay completes 300 commits
+beside a greedy Background shadow reader; greedy user reads never see
+`queued_ahead` from a queued Background replay; a short-deadline Foreground mailbox read is
+admitted when a Background task releases the CPU; a Background shadow search
+(`search_candidates_with_report_context`) queues on a held Background pool while
+the Foreground search runs, then completes and is traced; and a Background shadow
+reader beside a Foreground writer paced 1 ms apart never refuses the writer
+while the reader progresses. `admission_wait_tests::recommended_tiering`
+(feature `background-maintenance`) runs the recommended host tiering on a
+durable four-CPU handle with the default one-task Background pool and 20 ms
+automatic checkpoints: a Background-ranked replay writer commits 100 times
+beside two Background-ranked shadow readers that hold each read open for 20 ms
+and a greedy user reader; checkpoints keep completing, users never see
+`queued_ahead`; the same holds for a writer given
+`with_admission_priority(Background)`. Parked writers are covered by
+`automatic_checkpoint::tests::headroom::queued_callers`: a real commit waits for
+the paused checkpoint owner near capacity, with the writer on four CPUs at the
+default Background limit, beside a long shadow read, and on two CPUs with a
+caller queued for I/O; the owner's first attempt must be admitted and the commit
+must succeed. Root
+`api::tests::checkpoint_beside_queued_waiters` (feature
+`background-maintenance`) open a durable database with a 20 ms automatic
+checkpoint age on a four-CPU governor with one Foreground I/O slot and write
+until automatic checkpoints complete: with a waiter queued for the held I/O
+slot, beside three callers that keep re-queuing for it, and on two CPUs while
+writer A holds one CPU and the I/O slot and B is queued; before the
+contention rule the checkpoint was refused `queued_ahead` indefinitely. Only
+that pacing and one 150 ms aging pause sleep; no new lane, profile or timeout.
+Replay with `cargo test --locked -p hawdb --all-features --lib
+checkpoint_beside_queued_waiters`,
+`cargo test --locked -p hawdb-qos --lib blocking_admission_tests`,
+`cargo test --locked -p hawdb-core --lib admission_policy` and
+`cargo test --locked -p hawdb --lib admission_wait_tests`.
+
+Idle-governor progress floor ([#2003](https://github.com/nowledge-co/hawdb/issues/2003))
+uses the existing `//crates/qos:hawdb_qos_tests` and root
+`//:hawdb_unit_general_tests` owners. QoS `runtime::progress_floor_tests` pin
+an 8 GiB host snapshot: with 1 GiB available (256 MiB dynamic budget, 2 GiB
+capacity) an idle governor admits one 256 MiB + 64 MiB Foreground typed-read
+request and refuses a second concurrent one retryably (`memory_saturated`)
+until the first releases; any active Foreground or Background permit disables
+the floor; Background requests (including Foreground requests lowered into the
+Background pool) keep the dynamic budget; an over-capacity request stays
+non-retryable while exactly capacity is admitted; retained memory counts
+toward capacity; the floor never admits more than sensed available memory
+(64 MiB and zero headroom); a queued `admit_waiting` caller takes the floor
+when the holder releases. `resource::tests::host_headroom_and_cgroup_limits_compose_at_admission`
+now expects the floor for idle Foreground requests that fit capacity and
+headroom; the zero-headroom and saturated-cgroup refusals are unchanged. Root
+`embedded_store::admission_sizing_tests` open a handle on a pinned governor
+sized like `default_embedded_runtime_governor` with Mem's 64 MiB result limit:
+a bounded read snapshot, graph read snapshot, plain read transaction and
+statement transaction are admitted with 1 GiB available (the reservation stays
+`query_memory_bytes` plus the result limit); a concurrent read or transaction
+inside the first read is refused retryably and succeeds once it ends;
+Background reads stay refused until availability allows them; and a
+floor-admitted sort exceeding a 16 KiB `query_memory_bytes` fails with the
+same `ResourceBudgetExceeded` as within the budget. `HawDBRuntimeAdmission.tla`
+models the floor and checks `BudgetOvercommitOnlyFromIdle`. No new lane,
+profile or timeout. Replay with
+`cargo test --locked -p hawdb-qos --lib progress_floor` and
+`cargo test --locked -p hawdb --all-features --lib admission_sizing_tests`.
+
 `embedded_store::tests::storage_pressure_tests` (`nowledge-co/hawdb#1725`)
 belongs to the existing root `//:hawdb_unit_general_tests` owner. It opens a
 durable handle with explicit checkpoints only and pins
@@ -728,7 +914,85 @@ byte-identical. Each refusal asserts `format() == SEARCH_PROJECTION_MANIFEST_FOR
 `hawdb-core` `storage_format` tests pin the exported format constants. `bindings/ffi/src/error_tests.rs` and `bindings/python/src/errors.rs`
 pin the binding kind. No lane, profile or timeout is added. Local replay:
 `cargo test --locked -p hawdb-search --lib manifest_version`. See
-[the policy](SEARCH_PROJECTION_MANIFEST_VERSION.md).
+[the policy](SEARCH_PROJECTION_MANIFEST_VERSION.md). These cases write
+pre-#1917 envelope content artifacts so that versions 1 and 2 stay pinned.
+
+Search-crate owner `out_of_core::content_blocks::tests` (`nowledge-co/hawdb#1917`),
+in the same `hawdb-search` unit lane, covers block-framed content segments
+([format](SEARCH_CONTENT_BLOCKS.md)). New generations write `blocks1` behind a
+version-3 selector that a version-2 reader refuses with the typed error; every
+document round-trips with one record per block and with several. Hydrating one
+id reads the index and exactly one block (inflated bytes counted by a test
+hook), three ids read three blocks, and text hits read at most one block each.
+A damaged block fails only requests that read it, deep verification
+(`verify_content_segments`) and whole-segment projection scans; a damaged index
+fails every request in its segment. Reserved header fields, codecs,
+dictionaries and newer layouts are typed refusals only behind a matching
+digest; the unreleased text-record layout 1 and truncated, garbled and
+non-tiling indexes are `Storage`. Binary records
+(`content_blocks::records::tests`) decode to exactly the documents their text
+lines decode to (tabs, newlines, `;`/`=` and non-ASCII in every string field,
+empty fields, no/empty vectors, signed zero, subnormal and extreme
+components), account `search_document_bytes` without decoding, and re-encode
+as the canonical text lines byte for byte across 1-, 3-, 7-byte and 8-KiB
+reads; the streaming record walk and in-place scan refuse wrong counts,
+bounds, order, oversized ids and every truncation, and accept exactly the same
+blocks for shuffled, duplicated, non-UTF-8 and prefix ids (the walk refuses
+ids above the admitted header bytes and charges the ids it holds). Checksum-
+valid blocks above 1 MiB holding several records with shuffled, duplicated or
+non-UTF-8 middle ids are `Storage` through deep verification, a whole-segment
+read that stops after its first line and hydration, while the intact block
+passes all three
+(`content_blocks::tests::streamed_blocks_validate_every_record_id_like_sparse_reads`).
+A record above the
+1-MiB buffered-block limit hydrates and deep-verifies through the streaming
+re-encoder. An index whose boundary between two frames is moved (spans still
+tiling the range, CRCs and inflated lengths recomputed) is refused by both a
+streamed run and every single-block read. Deep verification of a ~4 MiB
+document succeeds under a 3.5 MiB task reservation with a live-allocation peak
+below it (15 MiB before the block-wise verifier) and is a typed `MemoryBytes`
+refusal at 64 KiB. A task or query account that admits the streaming
+decoder's context but not a large block's frame window is the typed
+`MemoryBytes` refusal of that window, not `Storage`, through hit hydration, a
+whole-segment read and deep verification
+(`hydration::query::tests::a_refused_frame_window_after_an_admitted_decoder_stays_typed`).
+Text-only hits are charged the bytes they hold (no stored
+vector) through one count from selection to the cross-segment check and
+`hydrated_bytes`: two hits sharing a segment and two hits split over two
+segments are both refused between one and two hits' bytes and both served at
+two, through `search_with_options` and `search_with_options_admitted`
+(`hydration::tests::budgets::text_hit_budget_is_the_same_within_and_across_segments`).
+Envelope
+artifacts written as before #1917 still read and verify. The content cache
+serves repeated reads without I/O, releases its pins, refuses admission above
+its capacity without changing results, and never admits a damaged block.
+Existing hydration, delta and budget cases assert block reads instead of
+whole-segment reads. Power-loss and publication ordering are unchanged and stay
+owned by the existing search segment qualification. No lane, profile or timeout
+is added. Local replay:
+`cargo test --locked -p hawdb-search --all-features --lib content_blocks`.
+
+Search-crate owners `out_of_core::tests::value_summary_bounds`,
+`out_of_core::generation_writer::artifacts::descriptor::tests` and
+`document_encoding::descriptor::decode::tests` (`nowledge-co/hawdb#1746`), in
+the same `hawdb-search` unit lane, cover bounded segment value summaries. A
+body above the value or field bound omits the field's value set, at the exact
+bounds and with Unicode lowercase growth. An omitted set never skips a segment
+for `Eq`, `In` or `NotIn`, and filters on it return the same rows, while kept
+sets and ranges still skip segments. A V4 generation requires selector reader version
+4; readers of versions 1-3 refuse it with the typed error. The manifest-version
+owner also covers all four stream1/blocks1 and complete/omitted-summary
+combinations through epoch advance, short-field append and delete-only
+publication, plus legacy version-2 and version-3 selector reopen. `value_summary_bounds`
+covers the selector version of closures mixing `stream1` and `blocks1` segments,
+compaction with a carried segment, and partitioned initial and delta
+publication (`nowledge-co/hawdb#1958`). A V3 descriptor with
+full bodies reopens with bounded summaries, and reader-retained value bytes and
+admitted reader memory do not grow with the body length. No lane, profile or
+timeout is added. Local replay:
+`cargo test --locked -p hawdb-search --lib value_summar` and
+`cargo test --locked -p hawdb-search --lib descriptor`.
+See [the bounds](SEARCH_PROJECTION_MANIFEST_VERSION.md#segment-value-summaries).
 
 The experimental [Windows directory-custody first packet](../scripts/windows-directory-custody-probe.ps1)
 is owned by the narrowly path-filtered, same-repository
@@ -1235,6 +1499,20 @@ owner discovers all cases through `:hawdb_executor_tests`; replay with
 `cargo test --locked -p hawdb-executor --lib bounded_index_projection`.
 The existing `hawdb_projection_allocation_tests` owner retains before-copy
 payload-admission coverage. No test lane, timeout or feature scope changes.
+Constant-map list lookups (`constant_list_lookup`) are covered by the existing
+optimizer-graph unit owner and the root `simple_case_dispatch` family. They
+cover safe CASE lowering, first-duplicate ordering, idempotence, bounded and
+unsafe-shape refusal, eager-reference comparison, NULL/missing keys, repeated
+parameter rebinding, output budgets and trailing errors after a successful
+match. Value-sensitive guards also rebind index 0/1/-1 and string/NULL/numeric
+keys through the same read transaction, compared with an eager identity
+projection. Default/minimal root general CI and optimizer-graph CI retain ownership.
+Replay with `cargo test --locked -p hawdb-optimizer-graph constant_list_lookup`
+and `cargo test --locked -p hawdb --lib constant_list_lookup`.
+The manual `mem_query_resources` benchmark's `current-mem-ranking` workload
+replays the fixed-text candidate association query at 20/100/512 candidates,
+including score rebinding and complete ranking-field checks. See
+[the manual benchmark contract](MEM_QUERY_RESOURCES.md); it adds no CI job.
 Root `api::tests::query_execution::bounded_scalar_index_queries_rebind_in_and_union_parameters`
 also checks ordinary parameterized Cypher equality/IN/OR, fused projection plans,
 ordered output and parameter rebinding under a 64-unit task budget. Its existing
@@ -1526,7 +1804,10 @@ mutation-preflight owner independently proves output refusal precedes any storag
 write call.
 The production qualification fixture counts separate preparation/execution
 admissions. Its small mixed soak funds both phases and bounded stream buffers
-with 3 MiB, retains a raw dataset twice that size (768 nodes, 8 KiB payloads),
+with two checkpoint working-memory floors plus a 24 MiB margin for its own
+foreground and background work (the automatic owner and an explicit
+checkpoint can each hold a floor at once, #2070),
+retains a raw dataset twice that size (3,728 nodes, 32 KiB payloads),
 and preserves the 32 KiB blocking-operator/64 KiB segment-cache limits, complete
 query counts, checkpoint advancement and final zero-admission assertions.
 `api::query_request::host::tests` also covers host-scorer delivery through the
@@ -1616,6 +1897,47 @@ direct-host mutation exclusion, database replacement refusal, cancellation and
 complete admission refund. It uses the same concurrent kernel phase gates as the
 facade regressions. Root Tokio and the existing macOS/Windows Tokio-entrypoint
 lane own this family; these are correctness checks, not release benchmarks.
+The held-commit-owner regression additionally requires newly submitted SQL,
+Cypher and streaming reads to finish against the previous complete publication
+before the writer releases its owner, then observe the new value after release.
+`embedded_concurrent::tests` belongs to the existing root general partition and
+covers the synchronous admitted facade, publication replacement, cold persistent
+SQL template reuse, explicit transaction refusal, mutation result-budget atomicity
+and permit refunds. Deterministic clock regressions distinguish autocommit and
+new read-transaction start times over one unchanged publication from repeated
+statements and forks inside one transaction. Replacement tests saturate the
+owner governor, check both inner and outer ordinary admission and retained-node
+admission, and retain live old/replacement cursors to verify charge custody and
+full refunds. Both full-handle and database-only replacement are covered, with
+and without a prior retained read. The removed database is adopted by a separate
+`EmbeddedGraph` before the next facade cursor; its governor must receive no
+charges from that cursor, including when the shared binding is still cold.
+Both first-read orders are covered: new graph cursors charge only the graph,
+including node views that outlive their cursor; new facade cursors charge only
+the facade. A snapshot captured before transfer opens its first retained cursor
+after adoption and still charges and refunds the original governor.
+The unique-lookup fixture contains 128 rows so retained-node admission uses an
+index seek rather than the optimizer's tiny-label scan.
+Administrative callbacks and replacement must also preserve visibility of live
+retained charges through the database's retained-result snapshot.
+The existing Tokio family also checks SQL clocks on worker threads and governor
+consistency after full-handle replacement; the FFI temporal family checks fresh
+SQL autocommit clocks without intervening writes. No lane or timeout changes.
+`bindings/ffi/src/concurrency_tests.rs` belongs to the existing native FFI target;
+it exercises ordinary ABI reads while the database owner is held. Retained
+numeric/node cursor ownership continues in the existing FFI retained families.
+Retained FFI fixtures configure the embedded owner's governor through typed open
+configuration, including the shared handle quota and pinned resource limits.
+Their 256 MiB ordinary memory budget also funds schema setup and mutation
+reservations; retained byte and handle limits remain independently constrained.
+The inadequate-handle-limit case proves pre-binding refusal, then transfers the
+same database into a newly configured owner before any result has been issued;
+administrative database replacement does not replace a live facade's governor.
+The manual `embedded_mvcc_bench` example compares serialized and MVCC admitted
+entrypoints in the same process with alternating order, one/four workers,
+read-only/90:10 workloads, per-operation latency and exact final write counts.
+It is not a CI target or a persistent-durability throughput qualification. See
+[embedded MVCC concurrency](EMBEDDED_MVCC_CONCURRENCY.md) for commands and scope.
 Planning regressions now test compatibility across data/checkpoint changes,
 configuration refusal and durable execution/reopen rather than the retired
 whole-publication equality fence. Existing explicit transaction fences remain.
@@ -1715,13 +2037,15 @@ legacy document tombstones before reducing the complete pinned source interval.
 | Lane / entry point | Problems covered | Execution policy |
 | --- | --- | --- |
 | Prow root: `//:hawdb_unit_tests`, `//:hawdb_system_sql_loom_tests`, `//:hawdb_linux_ci_smoke_tests`, CLI/shadow and package-parity targets | Embedded facade behavior, concurrent publication, recovery, public consumers, compatibility protocols and benchmark evidence | Required PR and mainline regression coverage. The PR lane excludes the explicit checkpoint targets below; the mainline lane retains the aggregate coverage. Fuzz is excluded. |
+| Prow root, `test-support`: `//:hawdb_unit_test_support_tests` (member of `//:hawdb_unit_tests`) | Root unit cases that exist only with the `test-support` feature: reads beside immutable-object retirement (#1959), leftover checkpoint candidates (#1979), checkpoint crash temporaries (#1974), WAL-tail failures, stationary-Consumer refusals, carried-graph repair | Required in the existing Prow root context through its suite; see [root cases gated on test-support](#root-cases-gated-on-test-support-1965). |
 | Prow crates: `//:hawdb_presubmit_crate_tests` | Internal component contracts and exact Search feature profiles | Required checked-profile component coverage (the release-only observer target runs in the native lane). Each package owns `:presubmit_tests`; manual-only targets must not accidentally enter implicit suite discovery. |
+| Race test: `.github/workflows/race.yml`, `api::tests::race::concurrent_commits_reads_and_checkpoints_hold_snapshots` (also runs in the ordinary root lib suite) | Concurrent autocommit commits, pinned reads and checkpoint publication/reclamation under real threads. ThreadSanitizer reports Rust data races while the test asserts pinned snapshot stability, monotonic latest counts, the final count and reopen durability | PR path-scoped GitHub Actions lane (`src/**`, `crates/**`, Cargo, `rust-toolchain.toml` or the workflow itself), nightly `-Zsanitizer=thread -Zbuild-std` on `x86_64-unknown-linux-gnu`, 60-minute job ceiling and `CARGO_BUILD_JOBS=2`. Replay with `RUSTFLAGS=-Zsanitizer=thread TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 cargo +nightly test -p hawdb --features tokio-runtime -Zbuild-std --target x86_64-unknown-linux-gnu --lib api::tests::race::`. Not a fuzz or timing campaign. |
 | Prow checkpoint growing-table presubmit: `//:hawdb_unit_checkpoint_headroom_growing_table_tests` | Complete steady-insert growing-table headroom regression | Required PR context `ci/skein-bazel-test-checkpoint-growing-table`; exclusive local test execution over the shared checked root binary. |
 | Prow checkpoint large-commit presubmit: `//:hawdb_unit_checkpoint_large_commit_tests` | Uninterrupted whole-district and oversized-commit checkpoint controls | Required PR context `ci/skein-bazel-test-checkpoint-large-commit`; exclusive local test execution over the shared checked root binary. |
 | Prow checkpoint controls presubmit: `//:hawdb_unit_checkpoint_headroom_controls_tests`, `//:hawdb_unit_checkpoint_lifecycle_tests`, `//:hawdb_unit_checkpoint_large_commit_interrupted_tests` | Remaining headroom controls, lifecycle, cancellation, deadline and process-stop cases | Required PR context `ci/skein-bazel-test-checkpoint-controls`; exclusive local test execution over the shared checked root binary. |
 | Prow dense analytics: `//:hawdb_unit_analytics_rss_tests` | Persistent graph identity admission, edge streaming and bounded incremental RSS in a fresh process | Separate exclusive target; dense fixture construction is outside the measured child's RSS baseline. |
 | Prow storage crash recovery: `//:hawdb_storage_crash_recovery_tests` | Subprocess termination at persistence boundaries, complete transaction recovery, endpoint integrity and artifact generations | Dedicated job binds evidence to source/toolchain/features. Process termination does not alone establish power-loss safety. |
-| Node.js and Electron binding ([#1829](https://github.com/nowledge-co/hawdb/issues/1829)) | `bindings/node/tests/database.test.mjs` covers parameterized SQL/Cypher, lossless int64/binary/tagged values, worker-environment finalization, atomic callback transactions and expired scopes, persistent reopen, backup/restore, logical dumps, budget refusals and reentrant close. `package.test.mjs` packs and installs a root/platform pair into a fresh consumer. `tests/electron.mjs` uses that installed package in an actual Electron utility process, then repeats SQL/Cypher, transactions, bigint IPC and reopen in an ASAR-packaged app. It checks the native addon's unpacked archive metadata using a host-native member path and confirms the unpacked file exists. Owned by `.github/workflows/node-bindings.yml` on macOS arm64/x64, Linux glibc arm64/x64 and Windows x64; all use the repository profile, two Cargo build jobs and serial Node tests, with a 90-minute job ceiling (not an execution-time measurement). Each case uses its own temporary database paths. No fuzz or benchmark lane. Independent binding strict Clippy runs per host. Replay and explicit unsupported targets/publication setup: [Node binding](../bindings/node/README.md#build-and-validation). No Electron version is qualified until its runtime lane passes. |
+| Node.js and Electron binding ([#1829](https://github.com/nowledge-co/hawdb/issues/1829)) | `bindings/node/tests/database.test.mjs` covers parameterized SQL/Cypher, lossless int64/binary/tagged values, worker-environment finalization, atomic callback transactions and expired scopes, persistent reopen, backup/restore, logical dumps, budget refusals and reentrant close. `package.test.mjs` packs and installs a root/platform pair into a fresh consumer. `tests/electron.mjs` uses that installed package in an actual Electron utility process, then repeats SQL/Cypher, transactions, bigint IPC and reopen in an ASAR-packaged app. It checks the native addon's unpacked archive metadata using a host-native member path and confirms the unpacked file exists. Owned by `.github/workflows/node-bindings.yml` on macOS arm64/x64, Linux glibc arm64/x64 and Windows x64; all use the repository profile, two Cargo build jobs and serial Node tests, with a 90-minute job ceiling (not an execution-time measurement). Each case uses its own temporary database paths. No fuzz or benchmark lane. Independent binding strict Clippy runs per host. Replay and explicit unsupported targets/publication setup: [Node binding](../bindings/node/README.md#build-and-validation). The pinned Electron installer runs before runtime qualification, with at most three attempts, 5/10-second backoff and a 10-minute installation ceiling; exhaustion fails the job. Actual and ASAR-packaged runtime tests execute once, without retries. No Electron version is qualified until its runtime lane passes. |
 | Native bindings: `//bindings/ffi:hawdb_ffi_tests`, `//bindings/go:hawdb_go_tests`, `bindings/bun`, `//bindings/python/...` | C ABI retention, host ownership/errors, Go integration/race checks, Bun FFI ownership/lossless `i64` behavior, reentrant close and sparse-array refusal, and Python behavior | Binding-specific PR/mainline workflows; the Unix Native Bindings matrix runs Bun against the same Bazel-built C ABI as Go. Bun lifecycle regressions run an instrumented internal native bridge in isolated child processes (5s per child), covering parameter/option getters that close a database or library, deterministic pointer-address reuse, and healthy-call ownership; the real-engine suite remains in the parent process. Open options (#1656): C ABI `open_options_tests` and Bun `tests/open-options.test.ts` cover every `hawdb_open` key (durability observed through `SHOW CURRENT BRANCH`, row and payload budget refusal, the monotonic-append fast path with out-of-order/duplicate fallback and reopen), unknown-key and invalid-value rejection before the database path is created, and defaults restored on a reopen without options; replay with `bazel test //bindings/ffi:hawdb_ffi_tests --test_arg=open_options` and `bun test tests/open-options.test.ts` (needs `HAWDB_LIBRARY`). Backup, restore and scrub (#1658): C ABI `maintenance_tests` and Bun `tests/maintenance.test.ts` back up an open database, keep writing, restore into a fresh directory with an identical report and reopen it at the backed-up state; scrub the original, a read-only handle and the restored copy; flip a byte of the served canonical checkpoint in a restored copy and expect a CRC32C/SHA-256 scrub failure that poisons only that handle; and refuse a damaged backup, an existing destination, read-only/in-memory backups and NULL arguments without creating the destination. Bun lifecycle scenarios `backup-close`, `backup-reuse`, `restore-backup-library-close` and `restore-destination-library-close` pass boxed paths whose conversion closes the database, closes and reopens one at the same address, or unloads the library, and assert that nothing is dispatched; `maintenance-healthy` is the control. Replay with `bazel test //bindings/ffi:hawdb_ffi_tests --test_arg=maintenance_tests` and `bun test tests/maintenance.test.ts` (needs `HAWDB_LIBRARY`). Transactions (#1657): C ABI `transaction_tests` cover SQL and Cypher statements committing together across reopen, rollback, use after commit/rollback (`no_transaction`), nested begin and autocommit beside an open transaction (`transaction_open`), a failed statement followed by rollback, close-with-open-transaction rollback, and a read-only handle; Bun `tests/transaction.test.ts` covers commit-on-return, rollback-on-throw, misuse errors, and crash/reopen through `tests/fixtures/transaction-crash.ts`, a child that SIGKILLs itself inside the transaction body (before commit is called) or after commit returned (30s per child), after which the parent sees none or all of it respectively. A kill between durable publication and commit's return is not exercised; that lost-acknowledgment outcome is documented as unknown but never partial. Replay with `bazel test //bindings/ffi:hawdb_ffi_tests --test_arg=transaction_tests` and `bun test tests/transaction.test.ts` (needs `HAWDB_LIBRARY`). JSON tests cover top-level/nested sparse arrays and dense null/empty-list controls. Replay with `bun test tests/json.test.ts tests/lifecycle.test.ts` from `bindings/bun`; these targeted tests need no native library. Windows contracts and scheduled qualification are distinct receipts. See workflow definitions for current triggers. |
 | Swift: root `Package.swift`, `bindings/swift/Tests` | Owned C ABI results; exact signed/unsigned 64-bit codecs and native tags; unmodified map/parameter names; SQL/Cypher, empty/NULL results, error recovery, persistence/reopen, read-only and budget refusal; transaction commit/rollback, nesting and escaped-handle refusal; concurrent query/close and deinit cleanup; downstream SwiftPM product/module-map consumption | Existing Native Bindings Linux/macOS matrix, using its existing Bazel-built shared library. Ubuntu uses Swift 6.0.3; macOS uses the runner's Swift 6+ toolchain. `swift test -j 2 -Xswiftc -warnings-as-errors` runs the complete XCTest inventory, followed sequentially by `swift run --package-path bindings/swift/Tests/Consumer -j 2 -Xswiftc -warnings-as-errors`, both with explicit native library search and runtime paths. See [Swift replay commands](../bindings/swift/README.md#verification). No crash/power-loss or Apple mobile-platform qualification is implied. First build includes Swift module compilation plus the shared existing engine build; no new Rust build profile or benchmark lane. |
 | Swift iOS: `.github/workflows/swift-apple.yml`, `bindings/swift/build-apple.py`, `bindings/swift/test_build_apple.py` | Device arm64 plus simulator arm64/x86-64 archives; refusal of missing slices, stale headers, and unrepresented native link dependencies; generated SwiftPM binary consumption and all 21 Swift codec/query/lifecycle/transaction cases in an iPhone simulator | PR/mainline path-scoped macOS 15 lane. Builds default-feature static archives sequentially under the repository release profile, two Cargo jobs, then strict release-profile iOS C ABI Clippy for all three targets. Generic-device Swift compilation and the complete simulator XCTest suite follow sequentially, with parallel testing disabled. Uploads the source-bound package only on success, with independent logs/xcresult evidence. Portable packaging refusal controls run first. Physical-device runtime, App Store and power-loss acceptance are separate; see [Apple replay](../bindings/swift/README.md#ios-and-xcframework). First build includes three native release compilations, target-specific Clippy metadata and Swift/Xcode module builds; no speedup is claimed. |
@@ -1774,7 +2098,7 @@ owns the restricted-token descriptor case.
 | `//:hawdb_manual_checkpoint_tests`, `//:hawdb_manual_checkpoint_minimal_tests` | Explicit ordinary/concurrent/embedded checkpoints preserve durable publication independently of background support/admission. Embedded controls retain one same-governor background or foreground I/O permit, distinguish allowed foreground work from legitimate refusal, and check reopen and refunds. | Compatibility labels for the unpublished `hawdb-test-contracts` crate; default merges these five cases with six WAL recovery cases, and minimal retains those five plus all six WAL cases already available under Cargo without default features. Both required root carriers retain the original 300s deadline and use exclusive/single-thread execution. Replay `cargo test --locked -p hawdb-test-contracts --test checkpoint_contracts`, adding `--no-default-features` for minimal. The existing root automatic-checkpoint `publication_io` family also pauses the actual owner with its acquired wave, observes manual suspension, and checks durable completion/refunds under [#1219](https://github.com/nowledge-co/hawdb/issues/1219). |
 | `//:hawdb_unit_general_tests` | Embedded API, schema/query and general facade regressions | Shared unit executable; partition script assigns each discovered case an owner. |
 | Embedded query-report optimizer feedback | `embedded_store::tests::graph_query_with_report_can_capture_physical_plan_on_demand` keeps plan capture opt-in and correlates the selected fingerprint, optimizer estimates and executor actual rows through stable plan-local operator IDs. `graph_query_report_keeps_template_estimates_distinct_from_bound_observations` distinguishes reusable-template estimates on cache miss/hit from bound estimates on forced `memo` and `direct_fallback` bypasses, using 95/5 bindings and complete operator identity maps. The ordinary report path retains executor actuals while proving plan identity and optimizer estimates stay absent without capture. | Existing `//:hawdb_unit_general_tests` owner, profile and timeout; focused replay: `cargo test --locked -p hawdb --lib graph_query_with_report_`. Ref [#1596](https://github.com/nowledge-co/hawdb/issues/1596). |
-| Automatic checkpoint `read_handoff` | Read callbacks, concurrent and SQL reads adopt ready generations; invalid identities fail closed; typed EXPLAIN ANALYZE progresses without the owner mutex | Five existing cases in `//:hawdb_unit_checkpoint_lifecycle_tests`. The seal-pause fixture waits for the owner's handoff-pause acknowledgement before adoption or guard release; observing `Phase::Handoff` alone races probe entry. The invalid-identity case prepares its foreign persistent database before entering the bounded owner pause, keeping unrelated setup I/O outside the 15-second assertion window. Existing query, admission refund, snapshot and reopen assertions and deadlines remain. Replay: `bazel test //:hawdb_unit_checkpoint_lifecycle_tests --test_arg=api::automatic_checkpoint::tests::read_handoff`. Ref [#1116](https://github.com/nowledge-co/hawdb/issues/1116); this fixture race is distinct from other checkpoint/branch-open stalls. |
+| Automatic checkpoint `read_handoff` | Read callbacks, concurrent and SQL reads adopt ready generations; invalid identities fail closed; typed EXPLAIN ANALYZE progresses without the owner mutex | Six cases in `//:hawdb_unit_checkpoint_lifecycle_tests`, including shared embedded read-only handoff with an old snapshot pinned and no subsequent write. The seal-pause fixture waits for the owner's handoff-pause acknowledgement before adoption or guard release; observing `Phase::Handoff` alone races probe entry. The invalid-identity case prepares its foreign persistent database before entering the bounded owner pause, keeping unrelated setup I/O outside the 15-second assertion window. Existing query, admission refund, snapshot and reopen assertions and deadlines remain. Replay: `bazel test //:hawdb_unit_checkpoint_lifecycle_tests --test_arg=api::automatic_checkpoint::tests::read_handoff`. Ref [#1116](https://github.com/nowledge-co/hawdb/issues/1116); this fixture race is distinct from other checkpoint/branch-open stalls. |
 | `//:hawdb_unit_concurrent_tests` | Transaction locks, read observation, commit admission and concurrent publication races | Known long target: [#972](https://github.com/nowledge-co/hawdb/issues/972). Preserve barriers and observations; a deadline is not a substitute for a deterministic schedule. |
 | Covered pessimistic graph mutations (`covered_graph`) and concurrent metrics (`api::concurrent::metrics::tests`) | Retained staged results under existing locks, new-target/upgrade replay, stale-epoch refusal, lock timeout/retry, rollback, failed-statement atomicity, durable reopen, disabled-by-default instrumentation and explicit metrics inspection during writer ownership | Owned by `//:hawdb_unit_concurrent_tests`; local replay with `--test_arg=covered_graph` or `--test_arg=api::concurrent::metrics::tests`. Assertions use work counts and final rows rather than timing thresholds. |
 | Typed pessimistic retry errors | Core transaction-error tests cover typed-only classification and preserve optimistic conflict behavior. Root concurrent transaction tests verify SQL/Cypher stale snapshots, repeated query and commit calls, typed deadlock victims, lock release, unchanged rejected graph mutations and usable transactions after statement-level lock timeout. Owned by existing core and `//:hawdb_unit_concurrent_tests` CI; replay with `cargo test --locked -p hawdb --lib pessimistic_` and `cargo test --locked -p hawdb --lib deadlock_`. |
@@ -1805,8 +2129,11 @@ owns the restricted-token descriptor case.
 | Cross-crate FD refusal and owned cleanup (`spill::tests`, relational `descriptor_exhaustion`, vector `artifact::descriptor_tests`, Search descriptor/root-registry/stage-cleanup families, storage control-candidate and root derived-repair units) | Strict foreground rejection versus internal progress, native cleanup failure, lock custody and exact retry | Existing crate/root checked-profile CI owners and the complete Search feature matrix. Foreground refusal fixtures explicitly select strict mode, and repair metadata/database owners share that policy. Pressure loops stop at the configured target rather than running to OS exhaustion. Abandoned projection writers, private stages, stationary producers and publication locks must progress at occupied strict capacity while preserving pinned readers and peer exclusion. Captured publication leases use bounded directory duplicates, preserve foreign lock-path evidence on native failure, release failed registration, and retry under strict pressure; background-only/vector-only matrices must not use native process exhaustion as the fixture. Directory blockers or injected native unlink failures retain cleanup debt, bytes, host charges and retry dispositions; cancellation/memory refusal and root-alias/foreign-root registry isolation remain covered. Native Windows selects storage control-candidate, stationary Consumer and captured-publication lease families explicitly; the lease cases reuse the existing all-feature Search test binary and retain their own evidence file. No feature matrix, fixture, assertion budget or timeout is reduced. |
 | Resident search checkpoint atomicity (#1711) | `api::tests::power_loss::resident_search_checkpoint` (Unix `test-support` power-loss family) cuts the fourth full-residency `EmbeddedStore` checkpoint for the runtime `apply_search_projection_delta_and_checkpoint` path, `apply_initial_import_projection_delta_and_checkpoint` and the deferred `checkpoint_initial_import_projection`. The cuts are the first write (including torn writes), the generation snapshot and layout renames, before and after the selector, the snapshot and lexical aliases, and the first cleanup unlink. Every image reopens to the previous or the new checkpoint with identical documents, epochs and Text, Vector and Hybrid hit score bits. Pre-selector cuts must keep the previous checkpoint. `resident_checkpoint_atomicity_tests` in the existing `hawdb-search` unit owner abort at each step, including a crash on the Nth repeated delta, an old-layout upgrade, an old-layout mixed snapshot that still fails closed, damaged-generation refusal (both as the typed `HawDBError::SearchProjectionMismatch`, #1735) and a reopen sweep that removes only resident checkpoint scratch. `resident_alias_identity_distinguishes_hard_links_from_equal_copies` exercises native Unix/Windows file identity, while `resident_generation_snapshot_reference_rejects_installed_same_length_changes` checks the pre-selector snapshot verification. `pre_1711_crash_state_is_a_typed_search_projection_mismatch` opens the pre-#1711 crash state through `EmbeddedStoreHandle`, asserts the typed refusal with unchanged text, an intact unpoisoned graph-only reopen and a rebuild into the refused directory. Replay with `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::resident_search_checkpoint -- --test-threads=1` and `cargo test --locked -p hawdb-search --lib resident_checkpoint_atomicity`. | No new lane, profile or timeout. Recorder images do not qualify physical devices or Windows namespace semantics. Registered Consumer checkpoints are outside this family. See [resident checkpoint](SEARCH_SEGMENT_POWER_LOSS_QUALIFICATION.md#resident-checkpoint). |
 | Superseded branch-private WAL reclamation ([#1727](https://github.com/nowledge-co/hawdb/issues/1727)) | Root unit owner `embedded_store::tests::wal_generation_reclamation_tests`: graph-only, resident and incremental search projection with `background_maintenance` off and on, eight write+`checkpoint()` rounds; at most two `wal.*.hawdb` per WAL directory, no growth across checkpoints, zero `generation_reclamation_pending_*` debt, and every written node reads back after reopen. `api::automatic_checkpoint::tests::branch_wal_reclamation` drives six unattended automatic publications with adoption and off-gate retirement (no manual checkpoint) to the same per-directory bound and zero debt, then reopens all rows. Storage unit owner `store::immutable_root::tests::branch_wal_reclamation`: only the head-selected branch WAL survives repeated parent checkpoints while a forked child (and its own checkpoint) keeps reading from sealed objects; an injected removal failure is retryable debt, an injected failure of the head re-read or of the pre-removal directory synchronization removes nothing and is retryable debt, and the next checkpoint clears both; an open reader without a known pin set keeps every data-root generation while the superseded branch WAL is still reclaimed; failures before head publication keep the selected WAL and failures after it leave a leftover the next checkpoint reclaims; names above the selected generation and reader-pinned generations are kept. The existing `checkpoint_candidate_branch_tail_survives_reopen_and_later_seal` keeps an uncertain-publication name intact through allocation and catch-up and now expects it reclaimed once the newer head is durable. `concurrent_transaction_publishes_graph_relational_and_append_writes_in_one_wal_epoch` reads its superseded transaction WAL through a hard link taken before the schema checkpoint. Power-loss family `api::tests::power_loss::branch_wal_reclamation` cuts before/after the superseded-WAL unlink under both durability policies; every lost/reordered/isolated image recovers the full epoch and a later checkpoint reclaims the leftover with no debt. `unsynchronized_head_rename_survives_restart_sweep_and_power_loss` restarts on the visible state of a process crash after the head rename but before its directory barrier (`PowerLossModel::resume_after_process_crash` keeps that rename pending), lets the restarted runtime sweep the WAL the adopted head superseded, and requires every subsequent power-loss image to keep the new head and all data. Replay with `cargo test --locked -p hawdb --lib wal_generation_reclamation_tests`, `cargo test --locked -p hawdb-storage --lib branch_wal_reclamation` and `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::branch_wal_reclamation -- --test-threads=1`. | Existing owners and lanes; no new profile or timeout. Recorder images do not qualify physical devices or Windows namespace semantics. |
+| Configurable checkpoint-generation retention | Existing storage owner `store::tests::checkpoint_current_only_retention_reclaims_every_previous_generation` and root facade owner `api::tests::storage_recovery::current_only_checkpoint_retention_reclaims_previous_generation`. The storage fixture writes and checkpoints three generations under `CheckpointGenerationRetention::CurrentOnly`, then requires only checkpoint/WAL/canonical/adjacency/properties/property-index generation 3 in the branch data root and reads all rows after reopen. The facade fixture drives `DatabaseConfig::checkpoint_generation_retention` through three public `Database::checkpoint` calls, applies the same generation inventory check, and bounds unique-inode project bytes at 1.5x the first checkpoint so a retained superseded immutable closure fails. Reader pins remain authoritative: `api::tests::read_transactions::current_only_reader_pin_retains_pinned_generation_and_reclaims_previous` keeps an out-of-core old snapshot across five checkpoints, verifies old reads and exact generation inventory under `CurrentOnly`, then reclaims the pinned generation after drop; existing default-policy reclamation tests remain. Replay with `cargo test --locked -p hawdb-storage --lib checkpoint_current_only_retention_reclaims_every_previous_generation`, `cargo test --locked -p hawdb --lib api::tests::storage_recovery::current_only_checkpoint_retention_reclaims_previous_generation` and `cargo test --locked -p hawdb --lib api::tests::read_transactions::current_only_reader_pin_retains_pinned_generation_and_reclaims_previous`. | Existing owners and lanes; no new profile, fixture, timeout or feature matrix. |
+| Checkpoint block codec (block-level COW Phase 1A) | Existing storage unit owner `checkpoint_block::tests`: round-trip for canonical nodes, canonical relationships, adjacency and property-projection kinds with and without a spill namespace; object-reference identity separation by kind, bucket, part and spill namespace; inclusive bucket endpoints including singleton and `u64::MAX` IDs, maximum `part`/`record_count`; exact maximum encoded length and one-byte-over rejection; and rejection of inverted bucket/record/payload specs plus corrupt magic, version, kind, flags, payload checksum, trailing digest, truncation and trailing bytes. The codec is not connected to checkpoint publication or the generation manifest yet; the object kind is added to the immutable-object directory inventory for the later integration. Replay with `cargo test --locked -p hawdb-storage --lib checkpoint_block`. | Existing storage unit lane; no new profile, fixture, timeout or feature matrix. |
 | Search generation cleanup above the verification ceiling ([#1755](https://github.com/nowledge-co/hawdb/issues/1755)) | Existing `hawdb-search` unit owner `generation_cleanup::ceiling_tests` lowers `max_verification_bytes` to 64 KiB with every generation above 256 KiB: six resident checkpoints (content and epoch-only) each report a verified, non-retrying `projection_cleanup` and leave at most the current and previous generations; after forgetting this process's verification records a small-ceiling pass deletes nothing (`captured_closure_unverified`), successive passes converge and reclaim, a closure file changed after verification is re-hashed and blocks deletion, and an explicit pass with `max_verification_bytes = u64::MAX` stream-verifies a resident snapshot above the fixed decode bound (test hook) without decoding it (`verification_decoded_snapshot_bytes == 0`) while still reclaiming. Root unit owner `embedded_store::tests::search_cleanup_ceiling_tests` covers resident `apply_search_projection_delta_and_checkpoint` / `checkpoint_initial_import_projection` and incremental out-of-core publications through `EmbeddedStoreHandle`, including the explicit `retry_search_projection_cleanup` refusal and reclaim after a simulated restart. Replay with `cargo test --locked -p hawdb-search --lib ceiling_tests` and `cargo test --locked -p hawdb --lib search_cleanup_ceiling`. | Existing owners and lanes; no new profile or timeout. Small fixtures exercise the over-ceiling path; they do not measure 128 MiB generations. |
-| Superseded immutable-object reclamation ([#1736](https://github.com/nowledge-co/hawdb/issues/1736)) | Root unit owner `embedded_store::tests::object_reclamation_tests`: ten write+`EmbeddedStoreHandle::checkpoint()` rounds (relational table plus graph nodes) with `background_maintenance` off and on; after every checkpoint `checkpoint-artifact/` holds only objects of the selected head, the head it superseded and the catalog creation baseline; zero `object_reclamation_*` debt, `object_store_*` reported, the admitted `EmbeddedStoreHandle::reclaim_branch_storage` finds nothing pending, and all rows and nodes read back before and after reopen and a further checkpoint. `reader_pins_its_checkpoint_closure_until_released` keeps a held reader's closure across three checkpoints and reclaims it after release. `api::tests::object_reclamation` creates a child from an older parent root and holds a read transaction on it while the parent checkpoints five times; the old root, child head and parent head closures stay complete, the child then reads, writes and checkpoints (its own sweep), and both branches reopen with exact data. `api::automatic_checkpoint::tests::object_reclamation` drives eight unattended automatic publications with adoption and off-gate retirement; at most three sealed roots remain and debt is zero. Storage unit owner `store::immutable_root::tests::object_reclamation`: with both durability policies, a child created from an older root, its head, the main base root and a pinned reader survive parent sweeps while the namespace equals exactly the live closures; injected listing, pre-removal barrier, unlink and post-removal directory-sync faults keep the checkpoint successful, remove nothing before the barrier, record retryable debt and are cleared by the next checkpoint; a checkpoint with nothing to publish retries debt and an automatic pass never waits for a held catalog metadata lock; explicit reclamation above its limits removes one bounded batch per pass and drains the rest; a corrupt unreachable object is retained and named in the pressure snapshot while sweeps continue and explicit reclamation still refuses; another admitted owner's registered reader pin on its own superseded root survives foreign sweeps until released; two owners checkpointing concurrently (publications racing sweeps) never lose a live closure; a damaged object reachable from a retained root is reported as `object_reclamation_live_object_damaged` (nothing removed) until repaired; garbage this process published is removed without re-hashing under a 1-byte budget, while objects without a publication record drain one re-hashed batch per pass. `branch_abandonment::tests::automatic_evidence_verifies_each_archive_once_and_protects_unverifiable_sources` serves a verified archive from the per-process cache after its bytes change (explicit evidence refuses) and, over budget, protects the quarantined source instead of failing the sweep. Power-loss family `api::tests::power_loss::object_reclamation` (see [branch power-loss qualification](BRANCH_POWER_LOSS_QUALIFICATION.md)). Replay with `cargo test --locked -p hawdb --lib object_reclamation`, `cargo test --locked -p hawdb-storage --lib object_reclamation` and `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::object_reclamation -- --test-threads=1`. | Existing owners and lanes; no new profile or timeout. Recorder images do not qualify physical devices or Windows namespace semantics. |
+| Superseded immutable-object reclamation ([#1736](https://github.com/nowledge-co/hawdb/issues/1736)) | Root unit owner `embedded_store::tests::object_reclamation_tests`: ten write+`EmbeddedStoreHandle::checkpoint()` rounds (relational table plus graph nodes) with `background_maintenance` off and on; after every checkpoint `checkpoint-artifact/` holds only objects of the selected head, the head it superseded and any still-stored catalog creation baseline; zero `object_reclamation_*` debt, `object_store_*` reported, the admitted `EmbeddedStoreHandle::reclaim_branch_storage` finds nothing pending, and all rows and nodes read back before and after reopen and a further checkpoint. `reader_pins_its_checkpoint_closure_until_released` keeps a held reader's closure across three checkpoints and reclaims it after release. `api::tests::object_reclamation` creates a child from an older parent root and holds a read transaction on it while the parent checkpoints five times; the old root, child head and parent head closures stay complete, the child then reads, writes and checkpoints (its own sweep), and both branches reopen with exact data. `api::automatic_checkpoint::tests::object_reclamation` drives eight unattended automatic publications with adoption and off-gate retirement; at most three sealed roots remain and debt is zero. Storage unit owner `store::immutable_root::tests::object_reclamation`: with both durability policies, a child created from an older root, its head and a pinned reader survive parent sweeps while the namespace equals exactly the live closures and `main`'s bootstrap base root is released once `main` advanced ([legacy bootstrap reclamation](test-index/storage-legacy-bootstrap-reclamation.md)); injected listing, pre-removal barrier, unlink and post-removal directory-sync faults keep the checkpoint successful, remove nothing before the barrier, record retryable debt and are cleared by the next checkpoint; a checkpoint with nothing to publish retries debt and an automatic pass never waits for a held catalog metadata lock; explicit reclamation above its limits removes one bounded batch per pass and drains the rest; a corrupt unreachable object is retained and named in the pressure snapshot while sweeps continue and explicit reclamation still refuses; another admitted owner's registered reader pin on its own superseded root survives foreign sweeps until released; two owners checkpointing concurrently (publications racing sweeps) never lose a live closure; a damaged object reachable from a retained root is reported as `object_reclamation_live_object_damaged` (nothing removed) until repaired; garbage this process published is removed without re-hashing under a 1-byte budget, while objects without a publication record drain one re-hashed batch per pass. `branch_abandonment::tests::automatic_evidence_verifies_each_archive_once_and_protects_unverifiable_sources` serves a verified archive from the per-process cache after its bytes change (explicit evidence refuses) and, over budget, protects the quarantined source instead of failing the sweep. Power-loss family `api::tests::power_loss::object_reclamation` (see [branch power-loss qualification](BRANCH_POWER_LOSS_QUALIFICATION.md)). Replay with `cargo test --locked -p hawdb --lib object_reclamation`, `cargo test --locked -p hawdb-storage --lib object_reclamation` and `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::object_reclamation -- --test-threads=1`. | Existing owners and lanes; no new profile or timeout. Recorder images do not qualify physical devices or Windows namespace semantics. |
+| Cooperative automatic object GC and urgent bypass (#2113) | Private-generation retention, descriptor/append decoding, data-root traversal and WAL pruning also retain cursors over Yield. Added large-directory (4,096 files) High-checkpoint/cancellation regressions, retained-pin/corruption gates and WAL barrier/head-change retry cases in the existing lanes; codec fixture covers a 2,048-binding append manifest. Details and replay: [block activation](test-index/storage-checkpoint-block-activation.md), [scheduler feedback](test-index/scheduler-feedback.md). Existing storage owner `checkpoint_block_publication::tests::automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quotas`: 37,000-block shared table above the former 4 MiB quota, two retained roots, zero caller memory reservation, resumable decoding, cancellation before unlink, complete live closures, obsolete/orphan deletion, reopen between dispatches and same-length metadata corruption retention. Additional `automatic_sweep_` controls cover root publication and candidate replacement after Yield. Root owner `api::automatic_checkpoint::tests::retirement_io` now requires completion while an unrelated I/O wave remains occupied, while preserving data/reopen/resource checks. Root owner `api::automatic_checkpoint::tests::reclamation_scheduler`: real typed GC starts Low, retains its key over many yields, is promoted by real aging under competing dispatches, runs after higher-priority work, cancels while the only worker is blocked and permits direct synchronous maintenance before that worker is released. Automatic GC has no per-job byte/memory ceiling; a native project lease serializes jobs, and metadata publication locks are released at Yield. Existing scheduler owner covers feedback and aging. Handoff/manual tests now require GC progress under occupied governor execution/critical pressure and retain all snapshot/reopen assertions; the isolated headroom active-cleanup test retains its storage safety fence without expecting governor execution/I/O charges. Native catalog tests prove a job excludes a second collector while publication can acquire its independent lock. | Existing storage and root general checked lanes; no new lane, feature scope, optimization or timeout. Replay: `cargo test --locked -p hawdb-storage --lib automatic_metadata_mark` and `cargo test --locked -p hawdb --lib reclamation_scheduler`. Native calls remain non-preemptible; these tests establish cooperative boundaries, not a wall-clock latency bound or a formal liveness proof. |
 | Consumer physical reclamation (`cargo test --locked -p hawdb --all-features --lib consumer_reclamation`) | Old snapshot and initial-lease protection, durable branch and pending-operation roots, bounded retries, unknown-evidence retention, FD/memory release and ledger retirement before unlink | Seven lifecycle cases belong to the root unit lane, including cleanup and retry at occupied strict foreground FD capacity; two recorder cases belong to the power-loss family. The recorder fixture and database opens explicitly share the strict 32-descriptor configuration. The Windows native contract lane selects all nine through its existing family filter. Recorder cases explore lost/torn/reordered uncovered writes at the first retirement unlink and verify sealed-producer inode sharing before the target-directory barrier, durable linked data after scratch retirement, scratch-removal synchronization and Consumer reopen. Replay the latter pair with `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::consumer_reclamation`. Close/reopen fixtures do not qualify the complete platform power-loss matrix. See [cleanup ownership](SEARCH_CLEANUP_OWNERSHIP.md). |
 | Publication-owner admission (`api::publication::tests`) | A waiting admitted reader precedes later writers, an admitted writer precedes later readers, reader callbacks remain concurrent, and nonblocking writers honor the gate, retry after release and reject poisoned admission | Existing root unit lane, ordinary profile. Channel-controlled cases inspect only the private acquisition gate; they do not claim platform-wide FIFO fairness. Validation/publication exclusion and error/retry tests retain their existing ownership. No additional CI job. |
 | Registered covered-token reclamation (`registered_consumer_reclamation_preserves_continuously_invalidated_covered_base`) and manual `consumer_publication` benchmark | Actual post-E writer commits while preparation is paused, typed refusal and retained base during GC; outer publication-owner latency and watermark progress under 1/4/8 writers | Regression: default/minimal `mvcc_staging_session` and native Windows registered selection. Benchmark: manual only, repository bench profile, disabled/legacy/covered/scoped-blocking/detached controls and raw p95/p99 samples. The opt-in `--sustained true` detached workload continues publication until writers finish or its explicit attempt ceiling, with checkpoints every 16,384 foreground writes and retained checkpoint samples. Its finite-progress qualification is separate from latency controls and the original strict writer gate. Manual `python3 scripts/measure-consumer-publication.test.py` checks executable/profile matching and actual feature provenance; no default CI registration. The separate opt-in `--with-readers` driver cohort adds one pinned canonical reader per writer and phase-boundary Linux process RSS/high-water/CPU-tick/I/O observations. It checks every document identity/content and retains per-request owner wait and preparation-overlap intervals. Missing resources, zero reads or drain-only reads cannot qualify; process high-water marks do not prove phase heap ownership. Reader measurement remains manual and does not change the completed writer-only cohorts. Whole-Database post-E dependencies retain conservative refusals; Domains-scoped finite progress is qualified separately. The helper records intake/mapping call counts with a `2 * feed.items + 1` host bound for its Done-only/no-delta mapper, without changing feed/mapping resources. A 60,000-update manual regression exercises complete coverage and native publication past the old 100,000-call bound; no new CI job. Quiescent drains are not sustained progress. [Workload and qualification boundaries](CONSUMER_PUBLICATION_QUALIFICATION.md). |
@@ -1817,6 +2144,35 @@ The `_1043_` deleted-prefix fixture updates a surviving node in the same
 prefix transaction so its one-operation budget still truncates before the
 deletion after live-upsert filtering. Both residency modes retain prefix
 refusal, unchanged durable checkpoint and complete-retry/rebuild parity.
+The `api::tests::search_projection_catch_up_refusals` and
+`embedded_store::tests::search_catch_up_probe_tests` root unit families (#1924)
+require the typed `SearchProjectionPrefixBehindSource` and
+`SearchProjectionBatchBudgetExceeded` refusals, unchanged display text,
+unchanged watermarks and an unpoisoned handle from every bounded entry point,
+including `max_batches` retries without concurrent writes, host-derived rows
+over `max_projection_operations_per_batch` (resident and incremental), a write between a
+covering probe and catch-up, the incremental durable cursor and the read-only
+`search_projection_change_batch_probe`. A covering retry then completes. The
+probe and changefeed readiness report a missing, unmaintained or ambiguous
+projection as non-poisoning `Semantic`; after a failed incremental reattach
+they keep answering from the reader that still serves (#2117).
+Replay with `cargo test --locked -p hawdb --lib catch_up_refusals` and
+`cargo test --locked -p hawdb --lib search_catch_up_probe`; existing root lane.
+The `embedded_store::tests::qualified_search_epoch_tests` root unit family
+(#1932) qualifies a 100,000-document projection (the production minimum; rows
+carry no vectors, so each checkpoint takes seconds), writes to the graph and
+requires the qualified out-of-core open, through `EmbeddedStore` and
+`EmbeddedStoreHandle`, to refuse with the typed
+`SearchProductionQualificationGraphEpochMismatch` and unchanged display text.
+The graph then reopens writable and unpoisoned, and a caught-up, re-qualified
+open succeeds. A projection generation published after qualification is the
+typed `SearchProductionQualificationRefused` with its sorted blocker codes.
+`lexical_readiness::tests::stale_release_qualification_is_a_typed_refusal_not_storage`
+in the existing `hawdb-search` unit owner checks the same refusal for a stale
+projection and release identity. Replay with
+`cargo test --locked -p hawdb --lib qualified_search_epoch` and
+`cargo test --locked -p hawdb-search --lib stale_release_qualification`;
+existing lanes, no new profile or timeout.
 
 Brace notation describes several concrete labels; expand it before invoking
 Bazel. A family description does not imply every leaf belongs to every lane.
@@ -1873,7 +2229,15 @@ lane (`background-maintenance` required) and uses default storage limits and a o
 schedule work ([#1438](https://github.com/nowledge-co/hawdb/issues/1438)).
 Four hundred whole-table update rounds on one handle (512 rows of 1 KiB) exceed
 the 64 MiB live envelope several times; base `bb30c40` rejects round 97 before
-WAL append. Cases assert every commit, peak occupancy within the envelope, at
+WAL append. The 400-round writer retries only the pre-WAL
+`BranchBusy { resource: "automatic checkpoint capacity" }`, at most 32 times
+in the complete campaign, without advancing the round or admitted-entry count.
+A parked real checkpoint owner deterministically forces a relational update to
+hit that capacity deadline; its source identity and overlay remain unchanged,
+then the same round succeeds after checkpoint and survives reopen. These controls
+remain in `//:hawdb_unit_checkpoint_headroom_controls_tests`, with the existing
+exclusive/serial policy and timeout. Cases assert every commit, peak occupancy
+within the envelope, at
 least two pressure-triggered generations, values before and after reopen, exact
 debt/residency accounting folded by checkpoint, the shared 70%/80% boundaries
 for all four row/index pairs, a reader pinned across two drains, and a
@@ -1996,13 +2360,17 @@ workload does not change default or CI benchmark selection.
 | --- | --- |
 | Manual work-admission benchmark | `HAWDB_EXECUTOR_BENCH_MODE=work-admission bazel run //:hawdb_bench_executor_vectorization` compares complete one-hop property hydration at degrees 32/1,024 and an 8,192-row predicate scan, with a deadline and no work cap. Three warmups, 11 raw samples of eight iterations, checksum/row-count and final-zero ledger assertions. Explicit opt-in only; default `full` and CI coverage are unchanged. Compare identical harness/profile/source identities; local timings are not remote CI speedups. |
 | Core, expression, SQL/SQL-syntax, Cypher and DDL | Typed values, expression semantics, parsing/binding and schema constraints. |
+| Fused Cypher node identity projection | Existing root general unit lane covers a bounded-cache out-of-core checkpoint reopen, one-candidate pruning, parameter rebinding, residual filters, label rejection before wide-value admission, missing/invalid IDs, live deletion and pinned snapshot visibility. Replay: `cargo test --locked -p hawdb --lib projected_node_id_seek_respects_residency_labels_and_snapshot`. See [storage residency](STORAGE.md#out-of-core-residency). |
 | Ordinary relational projection admission | Existing `//crates/relational:hawdb_relational_tests` / Prow crates owner. Borrowed previews admit repeated projection values, locator sort keys and DISTINCT ordering keys before copying. Ordinary, ordered, borrowed and FROM-less paths retain their existing result contracts. A test-only, thread-local System allocation probe compares cumulative large-payload allocation traffic with the same-source narrow control; it does not measure peak RSS. Guards cover canonical memory and persisted row snapshots, expression aliases, refusal/refund/retry, empty and LIMIT 0 input, duplicate/NULL values and exact result-payload boundaries. Replay: `cargo test --locked -p hawdb-relational --all-features --lib projection_admission`. No feature, deadline, profile or lane change. See [projection admission](RELATIONAL_PROJECTION_ADMISSION.md). |
 | Cypher temporal types | Core `temporal::` tests cover ISO parsing/rendering, constructors, components, arithmetic, `duration.between`, truncation, comparable order versus `Value` order/hash and the shared binary payload (golden bytes, corruption). Storage tests pin WAL fields 11–15, canonical tags 11–15 and text `D/T/L/Z/P` encodings with golden bytes, unknown-tag/field fail-closed decoding and background-writer parity; executor spill tags 10–14 round-trip. Parser (`tests::temporal`) and planner (`logical::temporal_tests`) cover syntax, depth limits, constant folding to `PropertyCompare` and the pinned statement clock. Root `api::tests::temporal` covers the embedded API: constructors, components, CREATE/SET/MERGE, WAL replay, checkpoint reopen in materialized and out-of-core modes, range-index seeks, CASE-based ORDER BY keys containing temporal component arithmetic with changing parameters and warm cache hits, and the LDBC IC3/IC4, IC7 and IC10 shapes. FFI, Python and Go binding tests cover tagged JSON. The root and Python binding locks exercise minimum `time` 0.3.47 and preserve their shared dependency identities; the other independent Cargo binding locks retain compatible 0.3.55, preserving the temporal facade names in both configurations. Existing CI lanes apply. Replay: `cargo test --locked -p hawdb-core temporal`, `-p hawdb-storage temporal`, `-p hawdb --lib temporal`. See [contract](CYPHER_TEMPORAL.md). |
 | Kùzu `string(x)` cast ([#1682](https://github.com/nowledge-co/hawdb/issues/1682)) | Mem thread version stamps compare Kùzu `string(x)` text across migration, so the cast must reproduce Kùzu 0.11.3 bytes, not `toString`. Core `conversion_function::tests::kuzu_string_matches_kuzu_0_11_text` is a differential table of values measured with Kùzu 0.11.3 (timestamps with trimmed microseconds and zones dropped to the UTC instant, BC/five-digit years, `%f` floats including `inf`/`nan`/`-0`, `True`/`False`, lists/structs with empty NULL members, every interval part and sign, UUIDs, blob escapes, float vectors); `kuzu_string_alias_null_and_unsupported_types` covers the `to_string` alias, NULL in/NULL out, unchanged `toString` and the local-time/decimal errors. The text is measured by an exact non-allocating length pass and charged before it is rendered: core `charged_conversion_is_refused_before_rendering` (refusal before rendering, exact charges, exact lengths for every table case) and `unaccounted_conversion_refuses_oversized_text` (64 MiB cap for plan-time parameter binding and batch mutation rows); executor `expression::value::borrowed::conversion_tests` refuses `string()` of 1,000 `1e308` floats, a 4,096-dimension vector and nested integer lists through a 64 KiB query-memory account with the account's own error kind and unchanged available bytes, charges successful results at least their length and releases them, and bounds the account-less path. Root `api::tests::kuzu_string_cast` runs the issue table through Cypher and the two halves of the Mem stamp `COALESCE(string(t.updated_at), '') + '|' + COALESCE(string(t.message_count), '')` (joined on the host) over whole-second, sub-second, zoned, NULL and missing `updated_at` (also after SET and WAL replay), and pins that epoch-nanosecond `timestamp(...)` integers render as integers; `thread_version_stamp_expression_matches_kuzu` runs the full expression with string `+` concatenation (#1791). Existing CI lanes apply. Replay: `cargo test --locked -p hawdb-core --lib kuzu_string` and `cargo test --locked -p hawdb --lib kuzu_string`. See [conversion functions](CYPHER_LOAD_CSV.md#kùzu-stringx). |
 | Cypher JSON scalar selection ([#1605](https://github.com/nowledge-co/hawdb/issues/1605)) | `//:hawdb_in_memory_portable_tests` owns strict `json_value` selection and its explicit `NULL ON NONSCALAR` array/object-to-NULL mode. Literal and parameter paths cover projection, predicates, `CASE`, `COALESCE`, `WITH` and bounded aggregates; malformed/non-string/oversized documents, integer overflow, query-memory refusal and cancellation remain errors. The same target is the minimal browser WASM contract. Replay: `cargo test --locked -p hawdb --test in_memory_portable null_on_nonscalar` and the strict-Clippy command in `docs/WASM.md`. See [contract](CYPHER_JSON_VALUE.md). |
 | Cypher string-only JSON selection ([#1759](https://github.com/nowledge-co/hawdb/issues/1759)) | Existing `//:hawdb_in_memory_portable_tests` owns decoded exact string selection, escaped/nested keys, parameter-path rebinding, NULL and every non-string kind including signed/unsigned boundaries, predicate/CASE, nested scalar expressions over UNWIND/WITH aliases, and partial/buffered aggregate behavior. Strict malformed/non-string/oversized-document, invalid-path, deadline and configured/runtime memory refusals remain covered. The shared JSON expression-position admission matrix runs both selectors for string fields. Existing cypher and plan-cypher crate targets own syntax/arity/clause rejection and distinct plan fingerprints. The portable owner also runs in the minimal browser WASM lane. Replay: `cargo test --locked -p hawdb --test in_memory_portable json_string`; shared admission guard: `cargo test --locked -p hawdb --test in_memory_portable json_expression_positions`; no new lane, profile or timeout. See [contract](CYPHER_JSON_VALUE.md#string-only-selection). |
 | Selected-record hydration ([#1611](https://github.com/nowledge-co/hawdb/issues/1611)) | `//crates/search:hawdb_search_tests` (`out_of_core::hydration::tests::document_line_summary_matches_the_decoded_document`) and every existing hydration owner, whose debug builds assert each selected record's summarized bytes equal its decoded `search_document_bytes`. Document hydration decodes only the selected records of a segment; the summary of the others gives their id and exact byte count. |
-| Configured default DiskANN navigation beam ([#1614](https://github.com/nowledge-co/hawdb/issues/1614)) | `//crates/search:hawdb_search_tests` (`out_of_core::tests::vector_segments::configured_default_navigation_beam_applies_unless_a_query_sets_one`). `SearchOutOfCoreConfig::default_navigation_beam` (default 1024, unchanged behavior) applies to queries without a per-query beam exactly as an explicit beam would, and a per-query beam overrides it. |
+| Configured default DiskANN navigation beam ([#1614](https://github.com/nowledge-co/hawdb/issues/1614)) | `//crates/search:hawdb_search_tests` (`out_of_core::tests::vector_segments::configured_default_navigation_beam_applies_unless_a_query_sets_one` and `default_navigation_beam_bounds_graph_work_and_preserves_explicit_wide_search`). The ordinary out-of-core reader beam is 256; resident and canonical serving remain at 1024. Reader configuration applies when a query sets none, and a per-query setting wins. The fixed 4,400-document fixture, larger than the small-domain scan covers at beam 256, preserves its exact top ten while matching explicit-256 graph work and reading less than explicit 1024. The out-of-core admission/window fixture explicitly retains its graph-covering beam; resident admission keeps its original default contract. Replay `cargo test --locked -p hawdb-search --all-features --lib navigation_beam`. |
+| Spread-probed exact completion in DiskANN search ([#1970](https://github.com/nowledge-co/hawdb/issues/1970)) | Kernel: `//crates/vector-projection:hawdb_vector_projection_tests` (`diskann::tests::diskann_small_domain_scan_*` and `diskann_completed_scans_match_exhaustive_results_bit_for_bit`). A cosine fixture whose nearest vector has one in-link is missed by direct beam-256 traversal that scores over 80% of the graph, and is returned by the default search, filtered and unfiltered; a narrow beam is the negative control. Other cases cover exhaustive parity for both metrics, LSG, sparse/missing IDs and ties, determinism, the size cap and spread threshold boundaries, scoring each vector once, work limits that keep traversal, unchanged memory admission and mid-scan cancellation. Search: `//crates/search:hawdb_search_tests` (`out_of_core::tests::vector_segments::small_store_default_query_finds_a_hard_to_reach_cosine_neighbor`) compares the default query with brute force and the explicit exact path bit for bit. Core: `vector::tests::prepared_encoded_distance_matches_validated_vectors_and_refuses_malformed_input` and `cancellation::work::tests::remaining_work_is_the_tightest_enclosing_limit`. The feedback fixtures use domains of 65 or more so that they still exercise traversal. Replay `cargo test --locked -p hawdb-core -p hawdb-vector-projection -p hawdb-search --all-features --lib -- small_ completed_scans prepared_encoded remaining_work`. |
+| Result bound shared by segment graphs ([#1918](https://github.com/nowledge-co/hawdb/issues/1918)) | Kernel: `//crates/vector-projection:hawdb_vector_projection_tests` (`diskann::bound_tests`). Scripted graphs pin the expansion where traversal ends for both metrics, beams 64 to 1024, the minimum rank, the reach condition (a detour before the nearest vertices, with a control that stops), the candidate count, complete and partial filters, the precedence of the small-domain scan including the hard-to-reach #1970 fixture, refusal of invalid bounds, work limits, unchanged memory admission and cancellation. Real graphs (uniform, clustered and clustered per graph, both metrics; about 10 s) compare recall and scored vectors with and without the bound. Search: `//crates/search:hawdb_search_tests` (`out_of_core::tests::vector_segments::segmented_graphs_share_a_result_bound_without_losing_results`) compares a three-graph store with brute force and a result as wide as the candidate window, filtered and unfiltered, with repeat determinism. `out_of_core::tests::vector_segments::segmented_graphs_share_an_euclidean_result_bound_without_losing_results` repeats the comparison for Euclidean distances and records that the last layer receives a bound. `out_of_core::generation_writer::tests::diskann::graph_result_bound_ignores_superseded_and_deleted_versions` supersedes or deletes the ten nearest base vectors in a delta graph and checks the bound passed to that graph (recorded by a test-only hook) against visible base distances, and the results against the exact path. Replay `cargo test --locked -p hawdb-vector-projection -p hawdb-search --all-features --lib -- result_bound`. |
+| Batched four-vector distances | Core: `//crates/core` unit tests (`vector::tests::four_encoded_distances_match_single_bits_errors_and_work`) compare the batched encoded distance with four single ones bit for bit, over tiny, tail, block-boundary and multi-block dimensions, unaligned rows and extreme values, and check that non-finite, short and zero rows in each lane give the single-vector error and that every checkpoint can refuse. Kernel: `//crates/vector-projection:hawdb_vector_projection_tests` (`diskann::artifact::tests::diskann_batched_mapped_scores_match_single_scores_and_reports`) compares mapped (batched) with in-memory (single) searches: hits, distances and complete reports, filtered and unfiltered, with and without the exact completion. Non-AVX2 hosts run the single-vector path in both. Replay `cargo test --locked -p hawdb-core -p hawdb-vector-projection --all-features --lib -- four_encoded batched_mapped`. |
 | Candidate filters decode only their fields ([#1613](https://github.com/nowledge-co/hawdb/issues/1613)) | `//crates/search:hawdb_search_tests` (`document_decoding_tests::metadata_key_decode_keeps_only_the_requested_keys`) and every existing filtered-search owner, which now builds candidate sets through the key-restricted decode. Building a metadata-filtered candidate set decodes only the predicates' metadata keys, and segment pruning summarizes only those fields. |
 | Metadata value postings ([#1613](https://github.com/nowledge-co/hawdb/issues/1613)) | `//crates/search:hawdb_search_tests` (`out_of_core::postings::tests`). Layout V4 metadata artifacts hold per-segment value postings under one field-semantics registry: ordinary normalized scalars, canonical `kind` aliases and defaulted `space_id`; multi-valued and unsupported predicates remain residual. `postings_select_the_scanned_candidates_and_hits` and `query_admitted_postings_select_the_scanned_candidates` compare complete postings and postings-plus-residual prefilters with the forced metadata scan on the non-query and admitted query paths, across generation-writer and resident-checkpoint projections and a distinct-value cap that excludes a field. They cover candidate IDs and vector ordinals, hybrid hits, Eq/In/AND filters with mixed case and whitespace, missing/empty/default `space_id`, `kind` aliases, documents without embeddings, absent fields, and residual shapes (`labels`, `metadata.*`, NotIn, range, presence, unsatisfiable). `postingless_v2_layouts_search_through_the_metadata_scan` builds a real V2 projection without postings, compares it with V4, and checks that V2 with postings, unknown formats and misplaced postings ranges are refused. `payload_validation_refuses_inconsistent_postings` also verifies that legacy `HDPOST01` postings still serve ordinary fields but make V4 semantic fields fall back. `corrupt_postings_ranges_fail_closed` flips a postings byte. `postings_reads_fail_closed_under_a_tight_query_budget` sweeps query budgets, which either refuse with a budget error or return identical candidates with a refunded ledger. `candidate_evidence::boundaries::report_json_preserves_complete_field_set_and_provenance` pins all four postings counters in both candidate and readiness JSON. Encoder admission regressions use an 8 KiB account to verify byte-identical postings for ordinary scalars and `space_id` with large ASCII/Unicode whitespace padding, empty scalars and Unicode lowercase expansion, while unknown `kind` values retain exact spelling and raw-byte admission; both successful encoding and budget refusal refund the ledger. The remaining cases cover fields left unindexed by the distinct-value or 256-byte value cap, payload size limits, reader-budget fallback, structural corruption and overwritten/deleted/newer-layer documents. Test segments hold two documents, so the cap is set per thread in tests (production: 4,096). |
 | Ordinary squared-L2 projection scoring | Existing Search vector feature-matrix owners run `vector_metric_tests::ordinary_squared_l2`, `vector_metric_tests::out_of_core_squared_l2` and `vector_metric_tests::squared_l2_refuses`: nonunit norms, 1536-dimensional 0.80 boundaries, zero vectors, zero-score neighbor order, resident exact/default, checkpoint/reopen and retained generations, streamed exact/DiskANN, document/scores-only output, inherited incremental policy, cancellation/memory refusal, incompatible metadata and conflicting-option checkpoint refusal before snapshot replacement. Root general unit owners run `embedded_vector_seed_preserves_ordinary_squared_l2_score` for resident/out-of-core embedded Cypher output. Existing profiles, feature selections, timeouts and CI lanes remain unchanged. Replay: `bazel test //crates/search:hawdb_search_tests --test_arg=squared_l2` and `bazel test //:hawdb_unit_general_tests --test_arg=embedded_vector_seed_preserves_ordinary_squared_l2_score`. See [scoring contract](SEARCH_VECTOR_SCORING.md); ref [#1541](https://github.com/nowledge-co/hawdb/issues/1541). |
@@ -2043,11 +2411,14 @@ workload does not change default or CI benchmark selection.
 | Relationship-seeded node scans for single-hop expands ([#1548](https://github.com/nowledge-co/hawdb/issues/1548)) | Root `//:hawdb_unit_general_tests` (`api::tests::relationship_property_seeds`). A mandatory single-hop expand over a plain source label scan with relationship property equalities plans `RelationshipSeededNodeScan` when fewer relationships are estimated to match than the label has nodes. Results are compared, row for row and in order, with the same expand after `WITH` binds the source (asserted to keep `SeqNodeScan`). The inline cases cover outgoing, incoming and undirected, one or two properties, a shared property, a missing value, decoy labels and types, and LIMIT. Mem's parameterized `WHERE r.table = $t AND r.offset = $o` runs over six parameter sets on one handle (cached-plan rebinding). Uncommitted creates, deletes and updates are visible inside the writing transaction, and a snapshot pinned before them keeps its view. Further cases cover an undirected self-loop, a label union (scan kept), and tight query/batch budgets (equal results, or both refuse on the per-row ceiling). The scan records a node scan-pruning report (60 label nodes, two seeds), and a bound source records none. Out-of-core seeding has its own row (`relationship_property_seeds::out_of_core`). Replay: `cargo test --locked -p hawdb --lib relationship_property_seeds`. No new lane, profile or timeout. |
 | Relational scans over many uncheckpointed rows ([#1480](https://github.com/nowledge-co/hawdb/issues/1480)) | Root `//:hawdb_unit_general_tests` (`api::tests::relational_overlay_scans`). After a checkpoint, 20,000 rows are inserted in five uncheckpointed commits, above the former fixed 16,384-entry overlay limit. In materialized and out-of-core residency, `COUNT(*)`, `SUM`, `ORDER BY ... LIMIT` (both directions) and a filtered scan return exact results. Overlay replacements (5,000 updated rows) and deletions (1,000 rows) merge exactly, a transaction scans the same view, and the checkpointed result is equal. With `max_read_result_rows = 100` the full scan still stops at its row bound, and a point read succeeds. Replay: `cargo test --locked -p hawdb --lib relational_overlay_scans`. No new lane, profile or timeout. |
 | Relational intermediate-row ceiling separate from result rows ([#1679](https://github.com/nowledge-co/hawdb/issues/1679)) | Root `//:hawdb_unit_general_tests` (`api::tests::relational_intermediate_row_limit`, `api::dependency_read::tests::prepared_read_statement_rows_lower_both_row_ceilings`), `//crates/relational:hawdb_relational_tests` (`query::tests::aggregate_memory`) and the FFI crate tests (`open_options_tests`). Regression guard: with only `max_read_result_rows = 100`, `SELECT COUNT(*), SUM(OCTET_LENGTH(content))` over 3,000 rows (2,000 checkpointed, 1,000 in the overlay) is still refused at the inherited intermediate bound, in materialized and out-of-core/demand-paged modes, also from a session with no result ceiling. With `max_read_intermediate_rows = 10_000` the aggregate returns exact values through the database, a session limited to one row and a transaction, while streaming and ordered `SELECT id` over the table are refused at 100 rows and `LIMIT 100` succeeds. An intermediate ceiling of 500 refuses the aggregate without a result ceiling; `Some(0)` removes only the intermediate ceiling. Unset limits derive identical `RelationalQueryLimits` to the former coupled values for every result/request combination; explicit values drive candidate, index, hydration, overlay and row-page budgets, and request rows lower only output. `PreparedRead` keeps the minimum of each ceiling and `statement_rows`. Constant memory: in the relational crate, the query-memory-ledger peak for the columnar and row-at-a-time `COUNT/SUM` aggregates is the same at 10,000 and 200,000 rows (asserted within 1 KiB), with exact results and a refusal one row below the table size. Replay: `cargo test --locked -p hawdb --lib relational_intermediate_row_limit`, `cargo test --locked -p hawdb-relational --lib aggregate_memory`. No new lane, profile or timeout. |
+| Checkpoint producer inode sharing ([#1385](https://github.com/nowledge-co/hawdb/issues/1385)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner: `immutable_object::work_tests`, `power_loss::tests::sealed_publication_syncs_unsynced_source_without_staging_payload_writes`, `store::immutable_root::tests::object_reclamation::checkpoint_producer_artifacts_share_immutable_object_inodes`, and `store::immutable_root::tests::graph_store_prepares_root_and_private_successor_wal` cover normal/initial publication, public-copy isolation, native inode sharing, COW detachment under an owned project domain, competing-stage cleanup, classified link fallback, per-block cold validation and cancellation/retry. Existing Cargo facade recorder owner: `api::tests::power_loss::object_reclamation::shared_checkpoint_publication_cuts_preserve_atomicity_and_child` exercises staging (non-Unix) or direct producer (Unix) link, object link and branch-head cuts plus acknowledgement, mixed-transaction atomicity, child isolation and reopen under default/all/reversed/isolated persistence plans. Recorder facade evidence requires `--all-features`; ordinary Bazel facade discovery does not execute it. No new lane, timeout or feature. Manual footprint probe and evidence: `examples/checkpoint_inode_sharing.rs`, `docs/benchmarks/checkpoint_inode_sharing_2026_11_23/README.md`. |
 | Checkpoint publication work units ([#1527](https://github.com/nowledge-co/hawdb/issues/1527)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`immutable_object::work_tests`). With a checkpoint work context, `publish_file_with_work` takes exactly one work unit and one I/O wave per streamed 64 KiB block for the hashed staging copy (5 for a 3-block-plus payload; the synced staging inode is installed without a read-back, see the same-process publication row), and reuse of an existing object validates it with one unit per block. The progress counter advances by the same count, and at most one unit is active. Cancelling at every unit and at every I/O wave leaves no staged file and no installed object, keeps the source bytes, and a retry publishes. The closure digest takes one unit and wave per block, equals the uncontrolled digest, and cancels at each unit. Replay: `cargo test --locked -p hawdb-storage --lib immutable_object::work_tests`. No new lane, profile or timeout. |
 | Batched checkpoint unit admission ([#1616](https://github.com/nowledge-co/hawdb/issues/1616)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`background::checkpoint::batch_tests`), `//crates/qos:hawdb_qos_tests` (`batch_tests`) and root `//:hawdb_unit_checkpoint_lifecycle_tests` (`api::automatic_checkpoint::tests::qos_units`: the real owner prepares under a one-operation budget, every started unit ends, and admissions are fewer than units). Checkpoint builder units share one one-operation `LocalQosBatchPermit` per at most `CHECKPOINT_UNITS_PER_ADMISSION` (64) units. Storage cases: 1,000 units give exactly 16 admissions and 16 clock reads, and unit, finished, abandoned and progress counts add up, including `classify` and dropped units. Cancelling after every unit 1..131 (inside and across batches) starts no further unit and leaves no charge; cancellation from another thread is seen by the next unit. A dropped unit releases its batch at once with a failed outcome. A competitor takes the only operation between units and the next unit is deferred, while a running unit keeps it. Nested units join the running batch. An expired deadline is refused at admission, and one that passes mid-batch is observed after the batch's remaining units. `next_input` still takes one I/O wave per item, and two contexts sharing a one-operation budget alternate by reclaiming each other's idle batch. QoS cases: an idle batch is excluded from `state()`/snapshots and reclaimed only when its charge would refuse an admission, with one completion event; a reclaimed batch is not refunded twice; replacing the sink reclaims idle batches; a thread racing `resume`/`idle` against `try_start` never exceeds a one-operation budget. Existing per-unit cancellation sweeps and probes (`CheckpointWorkProbe`, `CancelAt`, `CancelPlanning`, `DenyNextUnit`, `CancelCheckpointAtFile`, `StopPreparedSource`) count units through `QosTelemetrySink::record_qos_unit`; their cut points and exact counts are unchanged. Replay: `cargo test --locked -p hawdb-storage --lib background::checkpoint`, `cargo test --locked -p hawdb-qos --lib batch_tests`, `cargo test --locked -p hawdb --lib qos_units`. No new lane, profile or timeout. Spec: [pressure-driven checkpoint](specs/PRESSURE_DRIVEN_CHECKPOINT_SPEC.md#batched-local-admission-of-builder-units). |
 | Checkpoint context bookkeeping per unit ([#1651](https://github.com/nowledge-co/hawdb/issues/1651)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`canonical::checkpoint_writer::state::rebind_tests`, `background::checkpoint::batch_tests`) and `//crates/core:hawdb_core_tests` (`cancellation::tests::reason_fast_path_and_ancestor_walk_select_the_same_first_cause`). A canonical writer encodes 300 nodes under one shared `CheckpointWorkContext` handle and again under a distinct handle per record (the former per-record clone). Started, completed and progress units, batch stats (units, finished, abandoned, admissions, refusals, clock reads) and records are identical. Cancelling after units 1, 2, 7, 63, 64, 65, 129 and 500 stops at the same unit in both modes, and no unit starts after the cut. The test-only `REBINDS` counter shows the shared handle replaces no builder context while a fresh handle per record replaces at least four per record. Batch cases: clones charge one batch and progress counter, and builders copy on write. `rebind` replaces only another context or a `classify` scope. Units without a scheduler count progress exactly and observe cancellation at every unit, and a unit with no progress counter holds nothing. The core case checks that a root token answers from its own state and that linked and child tokens keep their depth-first reason order. Replay: `cargo test --locked -p hawdb-storage --lib -- rebind_tests batch_tests`, `cargo test --locked -p hawdb-core --lib reason_fast_path`. No new lane, profile or timeout. Spec: [pressure-driven checkpoint](specs/PRESSURE_DRIVEN_CHECKPOINT_SPEC.md#per-unit-context-bookkeeping). |
 | Same-process published-object re-hash skip ([#1521](https://github.com/nowledge-co/hawdb/issues/1521), [#1440](https://github.com/nowledge-co/hawdb/issues/1440)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`immutable_object::published_tests`, `file_descriptors::tests::published_object_mount_and_cold_handle_skip_rehash_until_forgotten`) and root `//:hawdb_unit_general_tests` (`api::tests::published_object_verification`). A streamed `publish_file` records its synced, hashed staging inode (native identity, length, mtime) after the namespace barrier; the branch-selector dependency check (`verify_stored_trusting_publication`), branch mount and cold immutable-handle validation then skip the identity re-hash and charge no validation bytes for that exact unmodified inode. Buffered publication, reuse of an existing object, reclamation, recovery `verify_and_sync`, and `verify_stored` as used by doctor WAL repair and derived-artifact health (`diagnostic_verification_ignores_publication_records`) never consult the record. A forgotten record (as in a new process), a replaced inode or a later mtime re-hash and reject a flipped byte. End to end, a same-process reopen returns identical graph and SQL results with skips recorded; after forgetting every record, nothing is skipped and scrub passes. Every non-empty skipped object of the fixture (checkpoint image, manifests, descriptor roots and pages, canonical segments, adjacency, row pages, property projection and spill artifacts; at least 10 required), damaged in place with its mtime preserved, is either refused by a format checksum on open/read or reported by `scrub_storage`, and reads that succeed return the clean results; a cold open refuses the same damage at branch admission. Replay: `cargo test --locked -p hawdb-storage --lib published` and `cargo test --locked -p hawdb --lib published_object_verification`. No new lane, profile, fixture amplification or timeout. |
-| Mount verification reused by the next cold handle open ([#1440](https://github.com/nowledge-co/hawdb/issues/1440)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`file_descriptors::tests::mount_verification_is_reused_once_by_the_next_cold_open`, `file_descriptors::tests::a_write_racing_the_mount_hash_leaves_no_reusable_record`, `file_descriptors::tests::mount_verification_records_are_bounded_per_project`, `file_descriptors::tests::mount_verification_record_payload_is_bounded`) and root `//:hawdb_unit_general_tests` (`api::tests::published_object_verification::new_process_open_hashes_each_mounted_object_once`). An object found on disk (no publication record) is hashed in full by every mount; the next cold handle open of it charges no validation and hashes nothing (`FileDescriptorMetrics::identity_verified_bytes` unchanged, `mount_verification_reuses` + 1) and reads the exact bytes. The record is one-shot: after eviction a cold open hashes again and refuses an mtime-preserving flipped byte. A refused remount discards an earlier unconsumed record, so the following cold open still hashes and refuses. A later mtime or a replaced inode with equal bytes is hashed in full. The mount stamps the descriptor before its first payload read and records only a stamp unchanged after the hash, so a modification-time change that lands while the mount is hashing leaves no record and the next cold open hashes in full. Unconsumed records are capped per project: mounting one more object than the cap without opening any evicts exactly the oldest record (`mount_verification_evictions` = 1), whose cold open then hashes in full while the newest record is still reused, and remounting an object that still has a record replaces it without evicting another. End to end, a new-process open (every publication record forgotten) returns identical graph and SQL results, `identity_verified_bytes` equals the total size of the distinct mounted objects (the pre-fix behaviour hashed them twice), at least one mount verification is reused, and mtime-preserving damage to the largest mounted object is refused with `StorageIntegrity` at branch admission. `relational_index_view::tests::mounted_context_tests::mounted_base_validation_accounts_once_and_warm_reads_keep_complete_results` now pins that the first cold read after a mount charges only root and leaf, while a cold read after eviction still charges whole-object validation plus root and leaf exactly once; that fixture's damage helper advances the mtime explicitly so coarse timestamp clocks stay deterministic. Replay: `cargo test --locked -p hawdb-storage --lib mount_verification_is_reused`, `cargo test --locked -p hawdb-storage --lib a_write_racing_the_mount_hash`, `cargo test --locked -p hawdb-storage --lib mounted_context_tests` and `cargo test --locked -p hawdb --lib published_object_verification`. No new lane, profile, fixture amplification or timeout. |
+| Mount verification reused by the next cold handle open ([#1440](https://github.com/nowledge-co/hawdb/issues/1440)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`file_descriptors::tests::mount_verification_is_reused_once_by_the_next_cold_open`, `file_descriptors::tests::a_write_racing_the_mount_hash_leaves_no_reusable_record`, `file_descriptors::tests::mount_verification_records_are_bounded_per_project`, `file_descriptors::tests::mount_verification_record_payload_is_bounded`) and root `//:hawdb_unit_general_tests` (`api::tests::published_object_verification::new_process_open_hashes_each_mounted_object_once`). An object found on disk (no publication record) is hashed in full by every mount; the next cold handle open of it charges no validation and hashes nothing (`FileDescriptorMetrics::identity_verified_bytes` unchanged, `mount_verification_reuses` + 1) and reads the exact bytes. The record is one-shot: after eviction a cold open hashes again and refuses an mtime-preserving flipped byte. A refused remount discards an earlier unconsumed record, so the following cold open still hashes and refuses. A later mtime or a replaced inode with equal bytes is hashed in full. The mount stamps the descriptor before its first payload read and records only a stamp unchanged after the hash, so a modification-time change that lands while the mount is hashing leaves no record and the next cold open hashes in full. Unconsumed records are capped per project: mounting one more object than the cap without opening any evicts exactly the oldest record (`mount_verification_evictions` = 1), whose cold open then hashes in full while the newest record is still reused, and remounting an object that still has a record replaces it without evicting another. End to end, a new-process open (every publication record forgotten) returns identical graph and SQL results, `identity_verified_bytes` equals the total size of the distinct artifacts named in the active sealed root's checkpoint bindings. The expectation excludes retained producers from older generations. At least one mount verification is reused, and mtime-preserving damage to the largest mounted object is refused with `StorageIntegrity` at branch admission. `relational_index_view::tests::mounted_context_tests::mounted_base_validation_accounts_once_and_warm_reads_keep_complete_results` now pins that the first cold read after a mount charges only root and leaf, while a cold read after eviction still charges whole-object validation plus root and leaf exactly once; that fixture's damage helper advances the mtime explicitly so coarse timestamp clocks stay deterministic. Replay: `cargo test --locked -p hawdb-storage --lib mount_verification_is_reused`, `cargo test --locked -p hawdb-storage --lib a_write_racing_the_mount_hash`, `cargo test --locked -p hawdb-storage --lib mounted_context_tests` and `cargo test --locked -p hawdb --lib published_object_verification`. No new lane, profile, fixture amplification or timeout. |
+| Reads beside immutable-object retirement ([#1959](https://github.com/nowledge-co/hawdb/issues/1959)) | `//crates/storage:hawdb_storage_tests` / Prow crates owner: `immutable_files::retirement_tests` pauses one retirement inside its critical section (`RetirementPause`, `test-support` only): warm reads finish, cold reads wait, stop on cancellation/deadline, or report damage; leases, sweeps, name reuse, aliases and an exhaustive step model. Root unit owner: `api::tests::immutable_retirement_reads` (row pages, out-of-core graph, damage) and `api::search_projection_consumer::tests::stationary::search_artifact_reads_survive_a_paused_immutable_retirement`. Each root case takes a few seconds; the pause is bounded at 60 s. Replay: `cargo test --locked -p hawdb-storage --lib immutable_files::retirement`; `cargo test --locked -p hawdb --all-features --lib retirement`. The root cases need `test-support` and run in the required `//:hawdb_unit_test_support_tests` lane (#1965). |
+| Canonical segment corruption after checkpoint sharing | Root `//:hawdb_unit_recovery_tests` and `//:hawdb_unit_analytics_core_general_tests`. Fixture corruption flips a single payload byte in place while preserving the mounted inode, length and mtime. The segment digest detects the damage, and the query tests require the mismatch counter, handle poisoning, and invalidation of previously pinned snapshots. Graph algorithm tests first read all nodes successfully, then require a relationship digest failure with no result, unchanged commit epoch and unchanged publication frontier. Replay: `cargo test --locked -p hawdb --lib -- out_of_core_segment_is_corrupted user_invalidates_old_snapshots_when_checkpoint_or_projection_reads_corrupt_canonical_data projected_graph_relationship_corruption_fails_without_partial_results`. Existing lanes and timeouts apply. |
 | Relational checkpoint read-ahead on open ([#1440](https://github.com/nowledge-co/hawdb/issues/1440)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`relational::codec::read_ahead_tests`). The ordinary relational checkpoint decode and format-validation input reads and hashes the payload in 64 KiB blocks. Fields of mixed sizes, including fields straddling blocks and one larger than a block, reproduce a 3-block payload; the first one-byte field reads exactly one block and read-ahead never runs more than one block ahead. A request past the payload end fails before any read-ahead, with the unchanged message, logical position, underlying offset and an untouched destination. A flipped byte in the last block fails at `finish` with the unchanged checksum message, and `verify_remaining` hashes the unread tail. Replay: `cargo test --locked -p hawdb-storage --lib relational::codec::read_ahead_tests`. No new lane, profile or timeout. |
 | Out-of-core relationship property writes ([#1584](https://github.com/nowledge-co/hawdb/issues/1584)) | Root `//:hawdb_unit_general_tests` (`api::tests::out_of_core_relationship_set`). After a checkpoint, an out-of-core store copies a canonical relationship into the delta when a property is written; the copy must enter the delta adjacency and relationship property index because canonical reads skip delta-held relationships. A `SET` on one of two canonical relationships of a node is followed by unlabeled and typed outgoing expands, an incoming expand, a typed relationship scan and an expand on an untouched property of the rewritten relationship, all returning both relationships, inside the uncommitted transaction and after commit, and the property index consistency report is clean. A materialized store runs the same flow as a control. Replay: `cargo test --locked -p hawdb --lib out_of_core_relationship_set`. No new lane, profile or timeout. |
 | Relationship mutations with unlabeled endpoints ([#1552](https://github.com/nowledge-co/hawdb/issues/1552)) | Root `//:hawdb_unit_general_tests` (`api::tests::unlabeled_endpoint_mutations`). Relationship `DELETE`, `SET`, `DETACH DELETE` of relationship targets and retarget `MERGE` (to and from the matched target) with the source, the target or both left unlabeled change what the same pattern reads, in autocommit and in an explicit transaction. A label the catalog does not know, a node filter or a relationship property that matches nothing still writes nothing. Relationships created earlier in the same transaction are updated and deleted through unlabeled patterns. With `max_affected_rows = 2` over eight nodes, an unconstrained source does not collect every node, so a one-relationship `SET` and `DELETE` succeed. Replay: `cargo test --locked -p hawdb --lib unlabeled_endpoint_mutations`. No new lane, profile or timeout. |
@@ -2058,23 +2429,15 @@ workload does not change default or CI benchmark selection.
 | Group keys and `WITH DISTINCT` by entity identity ([#1615](https://github.com/nowledge-co/hawdb/issues/1615)) | Existing `//crates/executor:hawdb_executor_unit_tests`, `//crates/plan-cypher:hawdb_plan_cypher_tests` and root `//:hawdb_unit_general_tests`. `batch::tests::graph_match::identity_group_keys` runs 26 queries on ten random graphs (equal properties on different nodes, missing properties, a property name sorting before `_id`, self-loops, parallel edges) in memory and with forced spills, and compares the identity grouping with the map-keyed grouping and map-column planning it replaced (`with_legacy_map_keys`, `hawdb_plan_cypher::with_legacy_graph_group_keys`): node, relationship and NULL (OPTIONAL MATCH) keys, entities mixed with scalars, `WITH DISTINCT` over entities and over groupings, RETURN maps, later MATCH, UNWIND, WHERE, ORDER BY/LIMIT and pattern comprehensions over the carried variable; rows must match as multisets, or in order when the query orders totally (a spilled unordered `LIMIT` compares its size). It also requires every slotted shape to plan `graph_keys` slots and forced spills to reach node, relationship, NULL, partial, buffered and DISTINCT groupings. `blocking::aggregate::identity_tests` checks that a slot output shares the input record, COUNT state does not grow with rows sharing one record, the observed peak is an exact admission boundary with a zero ledger, rows of one entity with divergent records (a write between rows) form one group with the first record where map keys split them, and the spill key codec round-trips records and refuses misplaced slots. `ledger_accounting` adds slotted grouping, slotted DISTINCT and map-output grouping to its peak/one-byte-below/zero-settle and cancellation queries. `api::tests::identity_group_keys` compares slotted plans with map-column plans through the embedded API on resident and out-of-core stores, checks that carried records hold every property later clauses read without a re-import, and that no write can feed a grouping in the same statement. The migration corpus records the seven plans that now carry slots. Replay: `cargo test --locked -p hawdb-executor --lib -- identity_group_keys identity_tests ledger_accounting`, `cargo test --locked -p hawdb --lib -- api::tests::identity_group_keys`. No new lane, profile or timeout. |
 | Pattern-expression arguments and seeds by entity identity ([#1615](https://github.com/nowledge-co/hawdb/issues/1615)) | Existing `//crates/executor:hawdb_executor_unit_tests`, `//crates/plan-cypher:hawdb_plan_cypher_tests` and root `//:hawdb_unit_general_tests` (the ACL case also under `--features acl`). `batch::tests::graph_match::pattern_identity_imports` runs 18 queries on eight random graphs in memory and with forced spills and compares plans that pass import-only arguments and seeds by identity with plans that copy every value (`hawdb_plan_cypher::with_legacy_pattern_value_imports`): node and relationship arguments from graph slots, `collect()`ed lists, `WITH`/`UNWIND` map columns and OPTIONAL MATCH NULLs; seeds from slots, bound relationship endpoints, list elements, map columns, an enclosing pattern's match, and seeds that are relationships, NULL or scalars (#1607/#1610 shapes). Rows must match (as multisets unless totally ordered), both ledgers settle to zero and the identity peak never exceeds the copying peak; a row refused by the forced-spill payload limit must be refused alike. It also requires slot seeds to skip the `node_owned` existence read that value seeds keep, and wrong-kind, non-entity, missing-node, missing graph variable and missing argument column errors to be identical. `logical::pattern_expression_tests::import_only_columns_reach_the_match_by_identity` pins which columns plan as identities (row-column CASE reads keep their value). `api::tests::pattern_identity_imports` repeats the comparison through the embedded API with the optimizer on resident and out-of-core stores, compares import errors, pins that nodes written by CREATE/MERGE in the same statement cannot reach a pattern seed or import (`nodes_written_in_the_same_statement_behave_as_value_imports`: refused, with the same error as value imports), and (`acl`) checks that hidden nodes passed as list elements, map columns or seeds match nothing under a visibility scope, equal to copied values. Replay: `cargo test --locked -p hawdb-executor --lib -- pattern_identity_imports`, `cargo test --locked -p hawdb-plan-cypher --lib -- import_only_columns`, `cargo test --locked -p hawdb --lib --features acl -- pattern_identity_imports`. No new lane, profile or timeout. |
 | Resident relationship property pruning probes ([#1546](https://github.com/nowledge-co/hawdb/issues/1546)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`store::graph_read::resident_pruning::tests`). A `#[cfg(test)]` thread-local count of visited relationship-property index entries bounds Mem's occurrence lookup (`table = 7 AND offset = 42` with a shared table posting) at two probed keys with a one-relationship cap. A shared posting above the cap is rejected after one key, a range reads only its property's 300 keys, and `IsNotNull` reads its three keys, beside look-alike property names and a second relationship type. Pruned results equal plain adjacency for AND, Eq, In with duplicate and missing values, NotEq and Range. The existing filter-family case keeps rows, reports and stop. Replay: `cargo test --locked -p hawdb-storage --lib resident_pruning`. No new lane, profile or timeout. |
-| Per-query vector navigation beam and candidate window ([#1470](https://github.com/nowledge-co/hawdb/issues/1470)) | Existing `//crates/search` unit tests (`out_of_core::tests::vector_segments::graph_navigation_beam_and_candidate_window_are_per_query`, `resident_diskann::tests::resident_graph_navigation_beam_is_per_query`). `VectorSearchExecutionOptions::with_navigation_beam` and `with_candidate_window` set the DiskANN beam and candidate window per query. Passing the defaults explicitly (beam 1024, window 128) gives the same hits and graph payload bytes as not passing them. A narrow beam reads less of the graph and still returns the limit. A beam below the candidate count is raised to it, and the window sets the generated candidates but never goes below the limit or rank window. Out of core, a window covering the corpus matches brute force when the reader admits it, and a window above `max_vector_candidates` is refused with a message naming that option. Replay: `cargo test --locked -p hawdb-search --all-features navigation_beam`. No new lane, profile or timeout. |
+| Per-query vector navigation beam and candidate window ([#1470](https://github.com/nowledge-co/hawdb/issues/1470)) | Existing `//crates/search` unit tests (`out_of_core::tests::vector_segments::graph_navigation_beam_and_candidate_window_are_per_query`, `resident_diskann::tests::resident_graph_navigation_beam_is_per_query`). `VectorSearchExecutionOptions::with_navigation_beam` and `with_candidate_window` set the DiskANN beam and candidate window per query. Passing the defaults explicitly (beam 256, window 128) gives the same hits and graph payload bytes as not passing them. A narrow beam reads less of the graph and still returns the limit. A beam below the candidate count is raised to it, and the window sets the generated candidates but never goes below the limit or rank window. Out of core, a window covering the corpus matches brute force when the reader admits it, and a window above `max_vector_candidates` is refused with a message naming that option. Replay: `cargo test --locked -p hawdb-search --all-features navigation_beam`. No new lane, profile or timeout. |
 | Numeric functions, `reduce()` and `startNode()`/`endNode()` ([#1487](https://github.com/nowledge-co/hawdb/issues/1487)) | Root `//:hawdb_unit_general_tests` (`api::tests::scalar_math_reduce_endpoints`) and the core, cypher, plan-cypher and executor crate tests (`numeric_function::tests`, `tests::math_reduce_endpoints`, `logical::math_reduce_endpoint_tests`, `expression::value::borrowed::math_reduce_tests`). `abs`, `ceil`, `floor`, `round`, `sign` and `sqrt` parse in RETURN, WHERE, ORDER BY and nested scalars; every function maps NULL to NULL, `abs` keeps INTEGER, `sign` returns INTEGER and the others return FLOAT, `round` rounds ties toward positive infinity (`round(-1.5) = -1.0`, Neo4j's one-argument form), and non-numeric arguments or a wrong argument count fail. Conversion functions accept arithmetic arguments (`toFloat(a - b)`), which the LDBC IC7 latency expression needs; single-operand arguments keep their AST. `reduce(acc = init, x IN list \| expr)` folds left to right over literals, properties, `collect()`, `nodes(p)` and `relationships(p)`, nests and appears inside comprehensions and WHERE; a NULL list is NULL, a non-list fails, the initial value reads the enclosing row, and names that shadow a visible variable or each other are rejected. Accumulators stay charged to the working-memory account (an oversized fold fails and releases its charge) and each element is a list work unit. `startNode(r)`/`endNode(r)` return the stored source/target node value for outgoing, incoming and undirected matches (including anonymous endpoints), are NULL after an unmatched OPTIONAL MATCH, and fail for a node or a projected relationship value. Planning resolves them to the two node variables of the one-hop step that binds `r`, which GraphMatchExec reads whole; in cyclic GraphMatchExec patterns where another variable (`a`) binds the same node but reads only `name`, the endpoint is still the complete node, outgoing, incoming and undirected. IC7- and IC14-shaped fragments run on a small graph. No frozen parser baseline or corpus case changes outcome, so no transition table is recorded. Replay: `cargo test --locked -p hawdb --lib scalar_math_reduce_endpoints`, `cargo test --locked -p hawdb-cypher`, `cargo test --locked -p hawdb-plan-cypher`, `cargo test --locked -p hawdb-executor math_reduce`. No new lane, profile or timeout. |
 | Kùzu `label(x)` and openCypher `labels(n)` ([#1678](https://github.com/nowledge-co/hawdb/issues/1678)) | Root `//:hawdb_unit_general_tests` (`api::tests::entity_label_functions`, `api::tests::graph_match_reads::label_filters_and_returns_read_no_full_records`) and the cypher, plan-cypher and executor crate tests (`tests::entity_labels`, `parser::frontend::tests::frozen_main_1678_label_transitions_preserve_complete_ir`, `logical::entity_label_tests`, `expression::value::borrowed::label_tests`). `label(n)` returns a node's single label and `label(r)` the relationship type (equal to `type(r)` over every row of an undirected match and as an `IN $types` filter); `labels(n)` lists node labels. Resident and checkpointed out-of-core stores cover RETURN, WITH (column and carried node), WHERE `IN $param`, `IN` literal lists, empty/NULL/unmatched lists, comparisons, `NOT ... IN`, ORDER BY in RETURN and WITH, aggregation keys, nested scalars, NULL from OPTIONAL MATCH, a mix with `b.id IN $ids`, plan-cache parameter rebinding and the verbatim Mem identity-view statements (`graph_nodes`, outgoing/incoming `neighbor_rows`, `graph_edges` with and without a Space). Executor units cover the zero-label NULL, the multi-label error, `labels(r)` errors and memory charging; the read-demand case proves a label filter reads no full node or relationship. With `--features acl`, `entity_label_functions::access_control` checks that hidden nodes never contribute a label to filters, aggregates, neighbor reads or OPTIONAL MATCH. The frozen parser corpora change for 18 already-accepted `label(r)` cases (reviewed in `migration_main_1678_label_peg_baseline_v1.jsonl`, each the exact `RelationshipType` to `Label` substitution) and the `owner-0090` plan golden; no case changes between rejection and acceptance. Replay: `cargo test --locked -p hawdb --lib entity_label_functions`, `cargo test -p hawdb --lib --features acl entity_label_functions`, `cargo test --locked -p hawdb-cypher`, `cargo test --locked -p hawdb-plan-cypher`, `cargo test --locked -p hawdb-executor label_tests`. No new lane, profile or timeout. |
 | Relational resident row bytes per commit ([#1519](https://github.com/nowledge-co/hawdb/issues/1519)) | Existing `//crates/storage:hawdb_storage_tests` / Prow crates owner (`relational::tests::resident_row_bytes`, `store::relational_row_pages::tests::relational_row_bytes`). Each resident row map keeps the exact sum of its row-entry size estimates beside its row count, so durable commit admission and storage-pressure checkpoint sizing are O(tables). A `#[cfg(test)]` thread-local count of sized row entries bounds a single-row durable UPDATE commit at 1,000 and 8,000 resident rows (at most 576 entries, against at least 16,000 for the previous per-commit walk), with a positive control that a real walk is counted. Exactness against the full fold covers insert, replacement, primary-key change, upsert, delete, page splits and emptied pages, allocation-metered inserts and page copies, sparse hydration, both column-rewrite paths, COW clones and staged states, a rejected transaction, checkpoint encode/decode, row detachment, and durable WAL replay plus checkpoint-and-WAL reopen. Checked builds also compare the maintained total with the full fold on every read and on metered checkpoint decode. Replay: `cargo test --locked -p hawdb-storage --lib row_bytes`. No new lane, profile or timeout. |
 | SQL composite index intervals and row-constructor cursors ([#1866](https://github.com/nowledge-co/hawdb/issues/1866)) | Root `//:hawdb_unit_general_tests` (`api::tests::relational_range`), SQL parser, optimizer-relational, relational unit and storage unit / existing Prow crates lanes. Compare indexed SQL with an unindexed database across open/closed, one-sided, NULL/contradictory bounds, duplicates, aliases, parameters, residuals, uniform ASC/DESC, OFFSET/LIMIT and first-column ranges. Row-constructor cases cover all six comparison operators, PostgreSQL left-to-right NULL behavior, explicit `ROW`, parameters, JOIN/HAVING/UPDATE/DELETE predicates, arity errors, and arbitrary-length ASC/DESC composite keyset seeks after DemandPaged reopen. Explicit and shorthand constructors share the exact expression-nesting limit. Mutation predicates retain linear representation and lazy left-to-right field evaluation: an earlier decisive pair suppresses a later division error, a tied pair exposes it, and NULL remains unknown; successful UPDATE/DELETE recovery reopens the durable predicate codec. Literal- and parameter-left fields preserve comparison direction through a first-field tie, with SELECT, UPDATE and DELETE agreeing across WAL replay. Cover nullable unique suffixes, checkpoint/live/pinned/private/recovery views in Shadow/DemandPaged/Authoritative modes. A 5,000-row prefix must deliver a late LIMIT 3 under a four-row index budget with three observed index rows and early Stop. Tiny-page and scalar/encoded-bound differentials cover trailing-key ties and extrema. Replay: `cargo test --locked -p hawdb-sql --lib row_constructor_comparisons`, `cargo test --locked -p hawdb-optimizer-relational --lib keyset`, `cargo test --locked -p hawdb --lib api::tests::relational_range`, storage filters `encoded_partial_bounds` / `relational_index_shadow_range_seek`, and the relational index-runtime suite. See [contract](specs/POSTGRES_RELATIONAL_CONTENT_STORE_SPEC.md). No persisted-format, lane or profile change. |
 | SQL primary-key prefix intervals ([#1523](https://github.com/nowledge-co/hawdb/issues/1523)) | Root `//:hawdb_unit_general_tests` (`api::tests::relational_primary_key_range`), optimizer-relational unit (`relational::cost_tests`) and storage unit (`relational::primary_key_range`) / existing Prow crates lanes. Compare a `PRIMARY KEY (a, b, c)` table with the same randomized rows under a surrogate key (full-scan oracle) across one- and two-column equality prefixes, open/one-sided/two-sided/repeated/contradictory/NULL/extreme bounds, first-column bounds, residuals, aliases, ASC (sort-free) and DESC orders, OFFSET/LIMIT and COUNT, in memory, Materialized and OutOfCore/DemandPaged checkpoints, committed live overlay, reopen/recheckpoint and inside transactions with uncommitted inserts/updates/key moves/deletes plus rollback. The py-tpcc `getNewOrder` shape must plan `TableRangeScanExec` without a selection and visit one row (at most two inside a transaction), through `snapshot_rows` out of core; cached templates rebind NULL/empty intervals. Storage differentials cover middle-column successor bounds. Replay: `cargo test --locked -p hawdb --lib api::tests::relational_primary_key_range`, `cargo test --locked -p hawdb-storage --lib primary_key_range`, `cargo test --locked -p hawdb-optimizer-relational cost_tests`. See [contract](specs/POSTGRES_RELATIONAL_CONTENT_STORE_SPEC.md). No new grammar, persisted format, lane or profile. |
-| Executor and query/query-policy | Operator execution, result delivery, cancellation and budget/refusal behavior. Small borrowed-projection units in the existing executor unit / Prow crates lane compare 1–8 simple columns with the general path, preserve duplicate-alias and computed/wide fallback, exact wide-row refusal and workspace refunds, and release preparation before a byte-boundary Stop without repeated evaluation. Replay: `cargo test --locked -p hawdb-executor --lib expression::projection::tests`. No new lane, feature, fixture deadline or profile. Text-seed result-owner unit cases cover prepaid window storage and the internal capacity-growth path, including simultaneous replacement admission, exact row limits, sticky refusal and parent-allowance retention. Allocation probes use the repository profile; compare measurements only within the same profile. |
+| Vector planning | Shared vector IR and bounded vector optimizer tests are owned by `hawdb-vector-planning`; the former `hawdb-plan-core` and `hawdb-optimizer-vector` tests remain available through `cargo test --locked -p hawdb-vector-planning` and `//crates/vector-planning:hawdb_vector_planning_tests`. The existing empty crate presubmit suite remains unchanged. |
+| Executor, query and system-variable policy | Operator execution, result delivery, cancellation and budget/refusal behavior. System-variable policy unit tests are owned by `api::system_variables::policy::tests` in the root general unit lane, covering typed updates, invalid assignments and query hints. Small borrowed-projection units in the existing executor unit / Prow crates lane compare 1–8 simple columns with the general path, preserve duplicate-alias and computed/wide fallback, exact wide-row refusal and workspace refunds, and release preparation before a byte-boundary Stop without repeated evaluation. Replay: `cargo test --locked -p hawdb-executor --lib expression::projection::tests`. No new lane, feature, fixture deadline or profile. Text-seed result-owner unit cases cover prepaid window storage and the internal capacity-growth path, including simultaneous replacement admission, exact row limits, sticky refusal and parent-allowance retention. Allocation probes use the repository profile; compare measurements only within the same profile. |
 | Single-column sort-key preparation | Existing executor unit / Prow crates owner covers 64-bit inline integer keys, mixed Value ordering with current openCypher NULL placement, stable ties, exact tuple/payload admission and refunds, missing/NULL columns, cancellation, and the general multi-key fallback. Run-mode guards compare homogeneous integer/general and mixed output in both directions, preserve empty-key charges and the original row width, and exercise the same stable results with and without actual spill; staging and final-zero ownership are checked. Each mode sorts in place with ordinal tie-breaking, retaining the streaming-spill scratch contract. The existing compaction guards remain in this same owner. Only mixed in-memory runs dispatch on key representation during comparison. Minimal browser WASM keeps owned keys. Local replay: `cargo test --locked -p hawdb-executor --lib inline_integer_sort` and filter `sort_run_single_column`. The manual `concurrent_writers --sort-key-control` release mode compares integer, float, 256-byte string, NULL and mixed keys at 256/4096 rows against a bounded stable canonical reference. One labelled warmup and eight retained queries per case use one pinned snapshot; full typed output and physical Sort/Column shape must match. The [control protocol](benchmarks/SORT_KEY_PREPARATION_PROTOCOL.md) retains 40 process pairs and a warmup pair. It verifies both binaries against the writer build receipt and can collect independent controls after an incomplete writer matrix. Mixed-workload refusal retains overlap counts and phase bounds. These read-only controls do not replace the complete concurrent publication performance matrix. No scheduled/default lane is added. |
-
-The same sort run-mode guard also compares spill-run ordering-key allowances
-with ordinary reconstructed keys across inline/general/mixed and empty-key
-cases. Encoded compaction must retain these bounds after integration; omitting
-the metadata fails the guard. The manual `concurrent_writers --phase-diagnostic`
-mode and `scripts/diagnose-sort-writer-phases.py` retain direct begin/query/commit
-boundaries and overlapping coordinator totals for fixed non-durable 2W/0R and
-2W/2R controls. Their five-pair descriptive diagnosis is separate from the
-unchanged 40-pair acceptance gates; no default or scheduled lane is added.
 | Complete lexical and grouped evidence | Existing Cypher/Plan-Cypher, executor, Search, readiness and root general lanes cover opt-in complete providers, exhaustion/skipped reports, candidate ceilings before canonical filtering, lazy capacity growth, scalar MAX and bounded per-group evidence. Root differentials cover mixed supported keys, signed zero, ID maxima, permutations, graph eligibility and retained reads across raw/resident/layered disk sources with replacement and deletion. Executor allocation probes cover ID admission, one owned copy of repeated wide scalar keys, retained callback ownership and cancellation/error precedence. Search regressions compare canonical field phrase-alias occurrences and full-corpus scores, including raw window/complete parity and actual allocation peaks. Sparse overlapping-layer regressions cover metadata predicates, external identities and exact live-corpus scores in window/complete modes. The `grouped_evidence` and `grouped_evidence_native` release benches manually qualify scalar and native lexical/graph paths; neither is a CI performance gate. See [measured results](benchmarks/GROUPED_RETRIEVAL_RESULTS.md). See [contract](specs/GROUPED_RETRIEVAL_SPEC.md). |
 | Mixed numeric range projections | Existing storage unit (`//crates/storage:hawdb_storage_tests`) and root general (`//:hawdb_unit_general_tests`) CI owners. Scalar node, relationship and composite projection ranges preserve numeric predicates when Value ordering separates Int and Float. Reference envelopes cover clipped equality prefixes, strict/inclusive bounds, extreme values and NaN; homogeneous blocks must still prune. Persistent/API cases refresh bounded statistics and rebind after cold reopen to require native scalar/composite range plans, then cover delta type changes, pinned reads and reopen; the original reference and snapshot assertions remain intact. Replay filters: `mixed_numeric`, `composite_numeric_range_envelopes`. No lane, feature or profile change. |
 | SQL numeric literals beside DOUBLE PRECISION ([#1516](https://github.com/nowledge-co/hawdb/issues/1516)) | A schema- and parameter-bound pass (`hawdb_expression::sql::NumericLiteralCoercion`, bound per execution by `hawdb_relational::literal_coercion` for SELECT/FROM-less SELECT and INSERT/UPDATE/DELETE) converts a constant built only from numeric literals (`12.5`, `-12.5`, parenthesized, `1e3`, folded `12.5 + 1.0`) to the nearest DOUBLE when an arithmetic, comparison, IN or COALESCE operand is DOUBLE PRECISION (column, DOUBLE parameter, CAST, SUM/MIN/MAX of DOUBLE), matching PostgreSQL's implicit numeric-to-float8 cast. Expression unit `sql::literal_coercion::tests` covers literal forms, nearest-double conversion, unchanged DECIMAL columns/parameters/casts and integer literals, and folding errors. Root general owner `relational_sql::numeric_literal_double` differentially compares each literal form with its `CAST(... AS DOUBLE PRECISION)` spelling in UPDATE SET (all five operators, both orders) and WHERE, DELETE WHERE, INSERT VALUES, SELECT list/WHERE/IN/COALESCE/aggregate/HAVING/JOIN with an indexed DOUBLE column and FROM-less SELECT; keeps DECIMAL columns, parameters and casts beside DOUBLE strict (#1429); and pins exact BIGINT assignment with fraction/out-of-range messages instead of the 38-digit limit. CASE, BETWEEN, GREATEST/LEAST, ABS and ON CONFLICT arithmetic are unsupported SQL and outside this family. Replay: `cargo test --locked -p hawdb-expression literal_coercion` and `cargo test --locked -p hawdb --lib -- numeric_literal_double update_arithmetic`. No new CI lane. |
@@ -2093,7 +2456,7 @@ unchanged 40-pair acceptance gates; no default or scheduled lane is added.
 | WASM SIMD default and parity | Shared exact arithmetic selects `simd128` on `wasm32` without consumer target flags; vectors below 16 dimensions keep scalar. The same Core kernel suite runs manually through wasm-bindgen-test in Node.js, covering bitwise sums, unaligned/tail/extreme inputs and work/error precedence; existing native Core CI keeps AVX2/NEON coverage. The existing `in_memory_portable` owner adds SQL/Cypher scalar-bit parity at dispatch and work boundaries and runs manually in a browser Worker. Replay and engine requirements: [WASM contract](WASM.md#simd-enabled-by-default). The ignored `wasm_kernel_measurement` is a manual, serialized global-release scalar/default comparison with structured samples in [the report](benchmarks/wasm_simd_2026_11_15/README.md); no new CI/fuzz lane, profile override or timeout. Ref [#1820](https://github.com/nowledge-co/hawdb/issues/1820). |
 | RaBitQ metric and score policy | Existing vector-projection unit owner and Search default/vector feature-matrix owners cover both 1/4-bit cosine and norm-corrected squared L2, inverse-alignment self similarity, exact/subnormal/maximum norms, zero queries, allowlists, delta metric inheritance, file/reopen parity, checksum-valid norm corruption and obsolete-format refusal. Search covers ordinary Mem Float32 scores (including the 0.80 boundary and zero-score far-neighbor order), explicit/default backend selection, metric-aware cold-cache validation for wrong dimensions/non-finite/zero queries, empty filtered domains and zero-size pages without cold RaBitQ/DiskANN cache construction while reusing existing caches and backend diagnostics, cancellation before construction, during capacity admission and during row fetch, cancellation-aware cache locking, refusal before cache construction and on failed Required scans (never partial/empty success), mixed DiskANN/compatible-layer zero-cosine behavior, shared transient quantizer admission/poisoning without duplicate charge, pinned checkpoint/reopen, streamed deletion-only successors with retained readers and schema-bound cosine/Euclidean raw reranking. Existing conflict-before-checkpoint coverage now rejects schema-binding conflicts while accepting RaBitQ. Replay: `cargo test --locked -p hawdb-vector-projection --lib metric_tests`; `cargo test --locked -p hawdb-search --all-features --lib vector_metric_tests`. Core codec tests retain Euclidean RaBitQ descriptor round trips. The root general owner also extends `vector_index_incremental_retains_explicit_rabitq_and_euclidean_zero_semantics` with both RaBitQ Euclidean widths, preserving the original cosine RaBitQ and Euclidean DiskANN controls through SQL CRUD, canonical catch-up and cold Consumer reopen. The ignored `rabitq_metric_measurement` is a manual checked-profile 32/2,048-row, 1,536-dimensional nonunit corpus probe of both widths/metrics and 64/256-candidate windows, with raw rerank counts, quality and scalar/Auto result parity; replay with `cargo test --locked -p hawdb-search --all-features rabitq_metric_measurement -- --ignored --nocapture --test-threads=1`. It is excluded from ordinary CI execution; see [measured component results](benchmarks/rabitq_metrics_2026_11_03/README.md). See [contract](specs/RABITQ_VECTOR_PROJECTION_SPEC.md). No CI lane, profile or timeout changes. |
 | RaBitQ SIMD scoring | Existing `//crates/vector-projection:hawdb_vector_projection_tests` and native vector-platform CI own bitwise scalar/AVX2/NEON parity, CPU selection, all code values, unaligned and short inputs, dimension tails, filtered memory/file scans, ties and worker merging. Replay: `cargo test --locked -p hawdb-vector-projection kernel::`. The two ignored `simd_` release probes are local-only throughput and deadline-response measurements, run serially. The existing `rabitq_query_profile` example adds a local `compare` mode for interleaved scalar/native-SIMD complete-query measurements over 100,000 vectors, including raw-vector reranking and hydration with exact final-result parity. These probes do not replace native AArch64 qualification. See [method and limitations](RABITQ_VECTOR_PROJECTION_BENCHMARK.md). No CI lane, profile or fuzz job is added. |
-| QoS, cgroup, telemetry, resource-profile and runtime-tokio | Resource detection/admission, metrics and synchronous/async runtime boundaries. Existing `//crates/qos:hawdb_qos_tests` owns SharedHost SSD no-hint 12/3 defaults, explicit-hint clamps, unchanged non-SSD/mobile profiles and independent foreground/background I/O saturation/refund. Host-detector initialization refusals preserve unknown host readings, the fallback budget and independent cgroup pressure; native recovery reuses the successful detector. Focused replay: `cargo test --locked -p hawdb-qos resource::tests`. No benchmark or device-discovery qualification is implied. |
+| QoS, cgroup, telemetry, resource-profile and runtime-tokio | Resource detection/admission, metrics and synchronous/async runtime boundaries. Existing `//crates/qos:hawdb_qos_tests` owns SharedHost SSD no-hint 12/3 defaults, explicit-hint clamps, unchanged non-SSD/mobile profiles and independent foreground/background I/O saturation/refund. Host-detector initialization refusals preserve unknown host readings, the fallback budget and independent cgroup pressure; native recovery reuses the successful detector. The cgroup parser and detection tests are owned by `hawdb-util::cgroup::tests`; the existing cgroup CI step runs `cargo test -p hawdb-util cgroup::tests`. Focused replay: `cargo test --locked -p hawdb-qos resource::tests`. No benchmark or device-discovery qualification is implied. |
 | Readiness, evidence, route-ownership, nowledge-contracts, compat and qualification | Typed readiness, complete evidence identity, compatibility and host integration contracts. |
 | `crates/fuzz-contracts` | Production readiness contract values only. Its fast unit tests are not the Shiro generator/campaign. |
 | Python DB-API (`bindings/python/tests/test_dbapi.py`) | The PEP 249 layer in `hawdb.dbapi`: module globals and the PEP 249 exception hierarchy, with every engine error and every built-in error from statement parameters raised as its PEP 249 class while keeping its own type, attributes and pickling, or raised unchanged if it cannot be rebuilt as that class; a duplicate primary key and a NOT NULL violation raised as `IntegrityError` and a wrong-type value as `DataError` in autocommit and in a transaction, each still the `StorageError` or `ExecutionError` of its path, selected by the binding's `kind` (`tests/test_transactions.py` pins that `kind` on both native SQL paths, the binding's Rust `errors::tests` and FFI `error_tests` its mapping, and root `embedded::tests::relational_refusals_carry_their_kind_on_both_sql_paths` the engine's `HawDBError::Constraint`/`Schema` surface); tuple rows in SELECT-list order, a `description` with type codes, also for a key lookup that matches nothing, and identity-hashed type objects; type codes from a column's first non-null value anywhere in the result, known before any fetch, including NULL-led columns longer than a fetch chunk and all-NULL columns (`None`); rows converted per fetch (#1726): the cursor keeps no tuple it returned and releases the `QueryResult` once exhausted, on the next statement and on close, and a `tracemalloc` regression on 20,000 rows bounds `execute` to under 256 KiB of Python allocations and the `fetchall` peak to 1.25 times the returned list (the binding side, `fetchmany_tuples`, fresh dicts per fetch and `_first_non_null`, is in `tests/test_smoke.py`); `rowcount` from the engine's affected-row count for INSERT, UPDATE (including no match) and DELETE in autocommit and in a transaction, with `ON CONFLICT DO NOTHING` skips uncounted and -1 for DDL and `executemany`, plus `QueryResult.affected_rows` on `execute_sql` in both modes (Root `embedded::tests::autocommit_sql_reports_committed_affected_rows` and `transaction_sql_reports_provisional_affected_rows` pin the engine side under `//:hawdb_unit_general_tests`); the temporal constructors: `Date`, `Time` and `Timestamp` are the `datetime` classes, the `*FromTicks` constructors read ticks in UTC (also before 1970, for `__index__` integers such as NumPy's, and under a POSIX `TZ` eight hours behind UTC where `time.tzset` exists), their values bind as `TIMESTAMP`/`TIMESTAMPTZ` in autocommit and in a transaction, and `Date`/`Time` parameters are a `ProgrammingError` that is also a `SemanticError` and leaves the transaction usable; lazily begun connection transactions with commit, rollback, close and context-manager semantics; autocommit set at connect or between transactions, read-only and branch-command routing; `executemany` delegation and the aborted state after a failed batch; parameter containers matching the native rule; and refusal of closed objects and of other threads, including reused thread idents. Owned by `//bindings/python:hawdb_python_tests` and the Python Bindings pip job. Engine transaction semantics run on file and in-memory databases, durability, read-only and branch cases on a file database, and the rest in memory. The engine's column order per query shape belongs to the SQL result column order family. Catalog queries also pin tuple order and empty-result descriptions under both autocommit and transactions; SQL EXPLAIN and EXPLAIN ANALYZE pin their diagnostic column and tuple order. The `pandas.read_sql` smoke skips without pandas; the pip job installs a pinned pandas and selects it with `-k pandas`. Replay: `pytest tests/test_dbapi.py` in `bindings/python` with the wheel installed. |
@@ -2101,7 +2464,17 @@ unchanged 40-pair acceptance gates; no default or scheduled lane is added.
 | Embedded SQL admission, transaction statement recording and fail-closed parity (#1732, item 4 of #1234) | Root `embedded::tests::admitted_autocommit_sql_is_refused_when_saturated_and_reports_affected_rows` and `admitted_transaction_sql_is_refused_when_saturated_and_keeps_the_transaction`: with every CPU slot of the facade's governor held, `HawDBEmbedded::query_sql_request_admitted_with_result` and `transaction_query_sql_request_admitted_with_result` refuse INSERT, SELECT and unparsable text with a retryable `EmbeddedQueryError::Admission` (`cpu_saturated`) and run or stage nothing; a pre-cancelled task context is `Stopped`; the transaction stays open; after release both report committed or provisional `affected_rows` and the governor returns to idle. `admitted_sql_result_budget_follows_the_governor_and_names_the_read_ceiling`: with the governor's result budget aligned to a 24 MiB `max_read_result_payload_bytes` (as the Python binding aligns it to its configured ceiling, 64 MiB by default), an admitted ~20 MB SELECT succeeds in autocommit and in a transaction, and a ~40 MB one fails with `HawDBError::ReadBudgetExceeded` (`PayloadBytes`, limit = the ceiling, `budget_option()` = `max_read_result_payload_bytes`). `admitted_branch_catalog_sql_does_not_wait_for_a_busy_runtime`: an admitted `SHOW BRANCHES` on a reader whose runtime is deferred behind a writer is served from project metadata, as on the raw path. `transaction_and_admitted_sql_are_recorded_like_autocommit_sql`: explicit-transaction SQL (admitted and not) and admitted autocommit reads appear in `system.statement_summary` with their own text and statement kind, a refused statement as an error, unparsable text not at all, and successful ones in the slow-query log. `transaction_sql_fails_closed_on_a_poisoned_handle`: after a storage integrity poisoning, transaction reads, writes and admitted statements fail with the poisoned-handle error like autocommit. Binding Rust `database::tests` drive `Database.execute_sql`, `Transaction.execute_sql` and `Database.executemany_sql` with a saturated governor and expect `hawdb.exceptions.AdmissionError` with `code` and `retryable`, an open transaction (or a rolled-back batch) and working `affected_rows`; `errors::tests::admission_refusal_carries_its_code_and_retryability` pins the mapping, and `read_ceilings_are_typed_budget_errors_naming_their_option` maps read ceilings to `ResourceBudgetError` with `budget_option`. Python `tests/test_dbapi.py::test_a_large_select_keeps_the_default_read_ceiling` reads ~20 MB through the DB-API in autocommit and in a transaction at default options, and `test_a_result_over_the_read_ceiling_names_its_option` expects `OperationalError`/`ResourceBudgetError` naming `max_read_result_payload_bytes` in both modes. Python `tests/test_transactions.py::test_transaction_sql_is_recorded_in_the_statement_summary` checks the statement summary through the wheel; `tests/test_dbapi.py::test_an_admission_refusal_is_operational_and_keeps_its_code` the DB-API class. | Root tests under `//:hawdb_unit_general_tests`; replay with `cargo test --lib embedded::tests`. Binding tests in the Python Bindings pip job's `cargo test --release --locked --lib` step (`database::tests errors::tests`); Python tests in `//bindings/python:hawdb_python_tests` and the pip job. The wheel exposes no way to saturate the governor, so the native refusal is pinned in the binding's Rust tests rather than pytest. |
 | LlamaIndex property graph store (`integrations/llama-index-graph-stores-hawdb/tests`) | `HawDBPropertyGraphStore` under LlamaIndex's `PropertyGraphStore` contract, on in-memory and file databases: replaced nodes, rewrites for changed properties alone, kept relations and placeholder endpoints, and indexed copies of `triplet_source_id` and `ref_doc_id` that follow a rewrite; chunk text, label, empty-label and vector embedding round trips, including a rewrite for a changed embedding alone; LlamaIndex node round trips and deletion by chunk or document; id and property filters, JSON comparison by type, `None` versus empty lists and refused keys, values and out-of-range integers; hostile labels, ids and values bound as parameters; entity names matched by name where they differ from ids; entity-only triplets, with every property member matching on the same end; breadth-first `get_rel_map` depth, limit and ignored labels, with the limit counting each relation once and endpoints found by the ids they are stored under; per-filter deletes; the statements of each read snapshot and write transaction, recorded through a proxy under patched limits: reads split into pages by id count and node size, through the indexed copy of `ref_doc_id`, `get_triplets` over a snapshot, and `get_rel_map` as one statement per hop followed by paged endpoint sizes and reads; writes split into transactions by bytes and by row count; digest reads before any write, no write for unchanged nodes, one statement for new nodes, one per changed node, and one each for relation endpoints and relations, because each write statement the store runs takes time that grows with the stored graph; deletes split into transactions by nodes and relations, each label transaction deleting its own sources' relations, as a failed second transaction shows; filters combined in one transaction; relationships of any type counted; a node whose relations go to other deleted nodes deleted after them; and a node or relation source over the limit refused before anything is deleted; 1,500 vector embeddings of 3,072 dimensions split across 16 MiB WAL records; 3,000 chunks of 25,000 characters written, read and deleted although they exceed the 64 MiB one statement in a read snapshot returns and, on a file database, a 16 MiB WAL record; node pages that count ids, labels and names, with nodes whose labels, or ids and names, exceed a 1 MiB result limit read back by id and in full; the widest nodes and relations the store accepts, which a statement matching a relationship holds in one 16 MiB intermediate row, read back in full by `get`, `get_rel_map`, `get_triplets`, the schema and a delete by relation label: nodes of 4 MiB of values with 64 KiB ids and labels, 1 MiB of properties also kept as an indexed copy and, in entities, an embedding, linked by relations with 64 KiB labels and 1 MiB of properties; writes refused before any transaction commits (node values over 4 MiB of UTF-8, counting 4 bytes per embedding coordinate, also in CJK, node ids and labels and relation labels and endpoint ids over 64 KiB of UTF-8, also in CJK, node and relation properties over 1 MiB of JSON, non-finite or out-of-range embeddings, unencodable strings, NaN or unserializable properties, other node classes); schema labels, counts of the store's own label and type only, refresh and `aget_schema_str`; constraint and index creation that a reopened or read-only database reuses; `WrongThreadError` from every public method on another thread and on LlamaIndex's async worker thread; and one offline `PropertyGraphIndex` insert, retrieve and delete with a fixed extractor, mock LLM and embedding model and a whitespace splitter. Owned by the Python Bindings pip job on Ubuntu only: after the pandas step it installs a pinned `llama-index-core`, installs the package without dependencies over the wheel built from the same commit, runs `pip check` and the tests (about 19 seconds locally, about 14 of them opening file databases; the 3,000-chunk case takes about 0.5 seconds per database and the embedding case about 0.3). Not part of Bazel or `//bindings/python/...`; needs no network or API keys. An autouse fixture collects garbage on the test thread after each test, so no `hawdb.Database` is freed on LlamaIndex's worker thread. Replay from the repository root with a hawdb 0.28.0 or later wheel installed: `pip install ./integrations/llama-index-graph-stores-hawdb pytest` and `pytest integrations/llama-index-graph-stores-hawdb/tests`. |
 | LangChain graph store (`integrations/langchain-hawdb/tests`) | `HawDBGraph` under LangChain's `GraphStore` contract, on in-memory and file databases: two nodes and a relationship created with parameterized Cypher and read back through `query`, which returns what `Database.execute(...).fetchall()` returns, and a schema refresh that then lists their labels, relationship type, pattern and property types; statements run as written and engine errors raised unchanged; `add_graph_documents` writing nodes, relationships and their properties, endpoints no document lists created with only their id, and nothing about the source without `include_source`; stored nodes and relationships keeping their properties; the first occurrence in a call winning, also over an earlier bare endpoint mention; labels as part of node identity, with id indexes also for labels that only endpoints have; integer ids kept apart from string ids, and self-relationships; source `Document` nodes with text, metadata, MD5 or metadata ids, metadata named `text` replacing the content, one `MENTIONS` per listed node and none for bare endpoints, the caller's metadata unchanged, the first document with an id winning within a call, and stored documents keeping their properties; scalar, bytes, `Decimal`, temporal, list, map and vector values round-tripping with their schema types, and `None` not stored; node types, relationship types and property names HawDB Cypher cannot spell (spaces, non-ASCII, leading digits, empty, backticks, hyphens, metadata keys), property names that `RETURN n` and `RETURN r` hide, ids other than strings and integers, and other document classes, all refused before any transaction; the statements and parameter rows of one call, recorded through a proxy: one transaction with id indexes for new labels first, then grouped `UNWIND` statements for sources, nodes, bare endpoints, relationships and mentions, because each write statement after the first takes time that grows with the stored graph, and no index created again later; a failure injected at the last statement, and a value the binding refuses, writing nothing, indexes included; calls with nothing to write opening no transaction; nodes, source documents, ids and relationship properties over the 4 MiB and 1 MiB caps refused with short messages, and ones at the caps written and read back by the schema refresh and in read snapshots; list, map and vector properties that the statistics leave out found by sampling one node per label and one relationship per type, properties the sampled node and relationship lack found through the statistics, and their types read past explicit nulls; schema text equal to `construct_schema`; constraints and indexes listed in the schema metadata; `refresh_schema=False` reading nothing; a read-only database serving queries and the schema and refusing writes; read budgets set on `hawdb.open` applying to `query`, with writes still working because the store reads the indexes of one label at a time; `WrongThreadError` from `query`, `refresh_schema` and `add_graph_documents` on another thread and from `ainvoke` on LangChain's worker thread; other clients refused; and one offline `GraphCypherQAChain` run with a fake LLM, whose prompt holds the store's schema. Owned by the Python Bindings pip job on Ubuntu only: after the LlamaIndex step it installs a pinned `langchain-community`, installs the package without dependencies over the wheel built from the same commit, runs `pip check` and the tests (74 cases, 18 to 32 seconds locally on a loaded machine, most of it opening file databases). Not part of Bazel or `//bindings/python/...`; needs no network or API keys. An autouse fixture collects garbage on the test thread after each test, so no `hawdb.Database` is freed on a worker thread. Replay from the repository root with a hawdb 0.28.0 or later wheel installed: `pip install ./integrations/langchain-hawdb pytest` and `pytest integrations/langchain-hawdb/tests`. |
+| RAGFlow graph store (`integrations/ragflow-hawdb/tests`) | `HawDBGraphStore`, which keeps a RAGFlow v0.27.3 dataset's GraphRAG graph, on in-memory and file databases without RAGFlow or a document engine: a merged subgraph traversed one hop with `source_id` still on the entity and relation, read through the store and through direct parameterized Cypher; merges against a test-local restatement of RAGFlow's `graph_merge` (appended descriptions, `source_id`, weights and keywords, kept entity types and extra attributes, relations named from either end, merge order of entities and documents, `rank` as the degree), and 8 seeded random histories of merges and document removals, with self-relations and hostile names, against it and a restatement of `n_neighbor`; one- and two-hop paths that never step straight back, stop at a self-relation, end early at a dead end and count a missing weight as 0, ordered heaviest first then by name, truncated to `max_paths` with a warning; argument checks; the statements of each call, recorded through a proxy around `hawdb.open`: schema DDL only on a path's first write, one write transaction per merge and per document removal, one read snapshot per read, every statement one of the module's constants and names only in parameter rows; an injected failure rolling a merge back; subgraphs naming documents the graph already holds skipped, or refused when only some are held; malformed subgraphs, empty `source_id`, non-JSON attributes, directed graphs and entities or relations over the 4 MiB and 1 MiB caps refused before anything is written, also when a merge would grow an entity past the cap; entities and relations near the caps read back and traversed two hops; a merge over one 16 MiB WAL record writing nothing; document lists, `document_change`, document removal that strips `source_id`, deletes what only the document named and takes a deleted entity's other relations; `apply_change` for an entity resolution that moves relations without naming them, and a change split over transactions that completes on retry after an injected failure; `import_graph` skipping what `tidy_graph` purges and refusing a store with documents; an import of 5,001 documents stopped after its first transaction at the default limits, which leaves `holds_graph` False and every other call, including a merge of a document it has not recorded yet, failing with `StoreFormatError` until the next import deletes what it wrote and starts over, also when that restart stops while deleting; an empty import discarding an unfinished one, an empty import into an empty database writing no bookkeeping node, and an import that fits one transaction never marking the store; the store generation: a graph read before a `clear` refused with `StaleImportError` after it, a `clear` on a missing path creating the database to record its generation, an import after a `drop` refused and creating nothing, an import refused once another call created the store, and an import that starts over keeping the generation, with a stale one refused before the unfinished import is deleted; `holds_graph` after merges, removals, imports and clears; `clear`, an interrupted clear failing every call with `StoreFormatError` until a second clear finishes, and a foreign layout version refused; `CHECKPOINT` after the written-bytes threshold and after `clear`, with a failed checkpoint leaving the write committed; `drop` deleting only a HawDB database directory, never a symlink, leaving neither its lock file nor a renamed directory and creating no lock file when it refuses; `drop` renaming and deleting the directory while it holds the database, with a second process refused before the rename, at the path after it, and at the new name after it and when the deletion starts, and a handle opened with `hawdb.open` before the drop finding no database; a drop stopped while deleting, after it deleted the manifest, leaving nothing at the path and the new name and the directory's device and inode in the lock file, and finished by the next one; no directory a drop did not rename deleted: unrelated `.dropping` siblings kept, and another directory or a symlink at a recorded name, a taken new name and six kinds of foreign lock file content refused with `StoreFormatError`; a rename the system refuses deleting nothing and leaving the lock file empty; a directory sync that fails with `EIO` after the deletion leaving the drop record in place, and the next drop syncing the parent directory before it clears that record even when the renamed directory is already gone; a directory sync a file system refuses with `EINVAL` still completing the drop; the schema created again after a drop or after another process deleted the database; reads, removals and drops on a missing path creating nothing; every paging, range, statement and transaction limit patched small by rows and by bytes giving the same history; `WrongThreadError` on another thread; six threads merging through stores on one path; a second Python process holding the database, with a call and a `drop` that give up with `StoreBusyError`, the drop deleting nothing, and ones that proceed once it closes; a second process holding the lock file, as a store does from before it opens the database, keeping `drop`, reads and merges waiting; the lock file unlocked even when deleting it fails, and a call that locked a lock file a drop had just deleted locking the new one instead; `view_graph`; `store_for` id checks; and the patch file recording the RAGFlow commit, the view marker, only methods the store has, the generation passed to `import_graph`, and both graph wipes going through `wipe_graph`, which clears the store twice. Owned by the Python Bindings pip job on Ubuntu only: after the LangChain step it installs NetworkX 3.6.1, which RAGFlow v0.27.3 locks, installs the package without dependencies over the wheel built from the same commit, runs `pip check` and the tests (161 cases, 71 to 112 seconds locally with Python 3.11 and 3.13 at a load average near 7; the slowest cases, the second-process lock and drop cases, the 5,001-document import, the checkpoint, random histories, clears and a stale import, take 1.8 to 3.9 seconds each). Not part of Bazel or `//bindings/python/...`; needs no network, RAGFlow, document engine or API keys. An autouse fixture collects garbage on the test thread after each test. Replay from the repository root with a hawdb 0.36.0 or later wheel installed: `pip install ./integrations/ragflow-hawdb pytest` and `pytest integrations/ragflow-hawdb/tests`. The patch itself is checked manually, outside CI, by `integrations/ragflow-hawdb/patches/verify_patch.py` against a RAGFlow v0.27.3 checkout with the patch applied: it loads the patched `rag/graphrag` modules over in-memory stand-ins for the document engine, Redis and the models, runs merges with failed and retried chunk writes, a skipped document, entity resolution, a dataset moving into HawDB, an import stopped after some documents that the next task starts over or discards once the dataset's graph is gone, a merge by another process into a new and into a cleared store before the first import, whose refused import is ignored with the store marked ready, a wipe of a dataset's graph interleaved with a first use that imports it (the whole wipe after the first use read the chunks, and the import between the deletion of the chunks and the wipe's second clear), each leaving the graph in neither the store nor the document engine, a wipe whose store fails keeping the chunks, and HawDB turned off, and compares 40 random graphs with RAGFlow's own `graph_merge` and `n_neighbor` (about 45 seconds with Python 3.13; see the package README). |
 | Dify plugin (`integrations/dify-plugin-hawdb/tests`) | The Dify tool plugin and its external knowledge `POST /retrieval` endpoint against file databases, built by `main.py` and loaded by `dify_plugin`'s `PluginRegistration`, with each request driven through the SDK's request handler and a writer that records the lines the plugin daemon would read: manifest, tool and endpoint declarations and equal `pyproject.toml` and `requirements.txt` dependencies; a Cypher create with a parameter read back, and SQL with positional parameters, `affected_rows` and a parameter-count error; row and payload budgets as tool errors that send no rows, and as a retrieval error without records, accepting `ExecutionError` or its subclass `ResourceBudgetError` across binding releases; read-only access mode; bytes, decimal, non-finite float, temporal and vector values as JSON tags, and nodes and relationships as maps; parameter errors refused before a database is created; provider credential checks, including a refused payload budget of 0; a result over 4 MiB of JSON refused while a 4 MB result fits in one daemon line under 5 MiB; endpoint authorization (401 with error code 1001, 403 with 1002, an empty key setting and one with whitespace), malformed requests (400), Dify's validation request, an ignored `metadata_condition`, the score threshold then top-k in statement order, defaulted titles and metadata, rows that are not records, setting and statement errors, a read-only open that creates nothing and refuses writes, a large response in 64 KiB chunks and an unknown path (404); a database another handle holds as a `BranchError` tool error, including a retained diagnostic frame collected on a worker after explicit owner-thread fixture release; concurrent tool and retrieval greenlets on one database that take turns, with a control that collides without the per-path lock; a statement that blocks its worker thread while other greenlets keep running; handles closed after each call, with unraisable warnings, such as a handle freed on another thread, failing the run; and `main.py` run as a process answering a tool call and a retrieval request over stdin and stdout. Owned by the Python Bindings pip job on Ubuntu only: after the LlamaIndex steps it creates a Python 3.12 virtual environment, installs the wheel built from the same commit with a pinned `dify_plugin`, runs `pip check` and the tests (about 13 seconds locally; the read-only cases share one module database, since creating a database takes about 0.6 seconds). Not part of Bazel or `//bindings/python/...`; needs no Dify server, network or API keys. Replay from the repository root with Python 3.12 or later: `pip install -r integrations/dify-plugin-hawdb/requirements.txt pytest` and `pytest integrations/dify-plugin-hawdb/tests`. |
+
+The same sort run-mode guard also compares spill-run ordering-key allowances
+with ordinary reconstructed keys across inline/general/mixed and empty-key
+cases. Encoded compaction must retain these bounds after integration; omitting
+the metadata fails the guard. The manual `concurrent_writers --phase-diagnostic`
+mode and `scripts/diagnose-sort-writer-phases.py` retain direct begin/query/commit
+boundaries and overlapping coordinator totals for fixed non-durable 2W/0R and
+2W/2R controls. Their five-pair descriptive diagnosis is separate from the
+unchanged 40-pair acceptance gates; no default or scheduled lane is added.
 
 ## Default WAL recovery
 
@@ -2190,6 +2563,25 @@ then `cargo run --locked --example filtered_diskann_qualification -- query /tmp/
 Use another fresh path and `lsg` for the LSG control. The fixture retains its
 files, refuses existing build paths, and grants no canonical incremental/CRUD
 or production-data qualification by itself.
+
+The manual `vector_navigation_beam` example compares the built-in beam with
+explicit 128/256/512/1024 settings on one immutable L2 graph. It reads bounded
+fvecs inputs (up to 100,000 base rows and 128 held-out queries), computes
+independent scalar f64 L2 ground truth with stable ID ties, and rotates query
+order across variants and repetitions. JSON summaries separate graph distance
+comparisons, generated candidates and exact reranking, and report recall,
+query-only throughput and p50/p95 for unfiltered and deterministic 10%/1%
+metadata domains. It uses `ScoresOnly` with one query worker; it is not a
+concurrent-serving or canonical-update qualification. Use the global release
+profile for performance comparisons:
+`cargo run --locked --release --example vector_navigation_beam -- build /tmp/new-beam-index /tmp/base.fvecs 100000`,
+then `cargo run --locked --release --example vector_navigation_beam -- compare /tmp/new-beam-index /tmp/base.fvecs /tmp/query.fvecs 64 2`.
+Retain input provenance/hashes, revision, build profile and raw JSON alongside
+the report. Full eligible-domain filtered scans are controls, not approximate
+filtered-recall proof; summaries include adaptive-exact counts and fallback codes.
+Use a target directory dedicated to the worktree. The fresh SIFT result and
+limits are in `docs/benchmarks/default_navigation_beam_2026_11_23/README.md`.
+This driver is manual-only; no CI lane or timeout is added.
 
 The same manual example's `canonical` mode owns synthetic source ingestion,
 default-parameter plain/LSG builds and mixed replacement/delete/NULL/insert
@@ -2505,8 +2897,12 @@ The pinned dictionary loader's `cjk_dictionary::tests` family verifies the
 complete upstream byte digest and 48 upstream token/offset fixtures with HMM
 enabled and disabled. It remains in every existing Search unit profile; the
 standalone `hawdb_search_analyzer_workspace_allocation_tests` target imports the
-same loader and retains its complete scratch/TLS qualification. Bazel declares
-the compressed resource as compile data, including direct-source unit profiles.
+same loader and retains its complete scratch/TLS qualification; that standalone
+target is native-only because browser WASM omits Jieba. The browser fallback
+test `cjk_tokenizer::tests::browser_fallback_keeps_han_ngrams_without_jieba`
+asserts the no-Jieba analyzer identity and Han n-grams and is compiled by the
+WASM `--lib --tests` check. Bazel declares the compressed resource as compile
+data, including direct-source unit profiles.
 Replay with `cargo test --locked -p hawdb-search --lib cjk_dictionary` or
 `bazel test //crates/search:hawdb_search_tests --test_arg=cjk_dictionary`.
 The [unregistered component probe](benchmarks/jieba_dictionary_loading_2026_10_27/README.md)
@@ -2521,10 +2917,13 @@ vector_only, background_only, text_vector, text_background and vector_background
 | --- | --- | --- |
 | `//crates/search:hawdb_search_tests` and `hawdb_search_<profile>_tests` | Search unit, persistence/recovery and feature capability behavior | Large lifecycle fixtures include 128-MiB sources. The three admitted-root heap-reclamation probes run in exact-case child processes because staging-registry nodes are shared across operations; all peak and final-zero assertions remain. The `io_waves` family runs through the isolated owners below, using these same executables. Repository test profile; the full matrix still runs. Existing deadlines remain unchanged. |
 | Binary vector sidecars (`out_of_core::vector_segment::tests`, `out_of_core::vector_query::tests`, `out_of_core::tests::vector_segments`) | Layout V2 round trip of exact `f32` bits for every row subset, multi-byte IDs and empty segments; head/row CRC detection of every corrupt head byte and of corrupt selected rows (unselected corrupt rows are never read); count/dimension/length/bounds/order mismatches; refusal of superseded V1 text payloads and layouts with a rebuild message; encoder rejection of non-finite, ragged and unordered rows; query-account admission refunds, bounded run reads and cancellation; exact, filtered, DiskANN, RaBitQ and hybrid serving equal to brute-force cosine bits; Required rerank checksum/budget/cancellation guards; ID-only head mapping | Existing Search unit feature-matrix owners and repository checked profile. Graph/compressed/hybrid serving cases require `vector-search` (hybrid also `full-text-search`); format cases run in every profile. No CI scheduling or timeout changes. Replay: `cargo test --locked -p hawdb-search --lib vector_segment` and `cargo test --locked -p hawdb-search --lib vector_query`. Ref [#1469](https://github.com/nowledge-co/hawdb/issues/1469). The text-decimal selected-decode family (`out_of_core::vector_selection_tests::`) and the selected-vector arm of `out_of_core::vector_query::layout_probe::` were retired with the V1 text sidecar; their recorded results remain in [VECTOR_SELECTED_DECODE_BENCHMARK.md](VECTOR_SELECTED_DECODE_BENCHMARK.md) and [the layout investigation](benchmarks/vector_adjacency_layout_2026_10_29/README.md). |
-| Out-of-core hit hydration levels (`out_of_core::hydration::tests::hit_hydration_levels`) | Default document hydration versus sidecar hydration for vector-only requests (identical hits, no document payload reads) and `SearchHitHydration::ScoresOnly` (identical IDs and ranking scores, no hydration reads) across exact, filtered and graph vector modes, plus text/hybrid requests that keep full hydration | Existing Search unit feature-matrix owners and repository checked profile; graph cases require `vector-search`, text/hybrid cases `full-text-search`. Replay: `cargo test --locked -p hawdb-search --lib hit_hydration_levels`. |
+| Out-of-core hit hydration levels (`out_of_core::hydration::tests::hit_hydration_levels`) | Default document hydration versus sidecar hydration for vector-only requests (identical hits, no document payload reads), `SearchHitHydration::Metadata` (hits equal to `Documents` without matched terms/spans, no payload reads or content cache hits, in every mode; one lexical document block read per page, not per hit) and `SearchHitHydration::ScoresOnly` (identical IDs and ranking scores, no hydration reads) across exact, filtered and graph vector modes, plus text/hybrid requests that keep full hydration | Existing Search unit feature-matrix owners and repository checked profile; graph cases require `vector-search`, text/hybrid cases `full-text-search`. Replay: `cargo test --locked -p hawdb-search --lib hit_hydration_levels`. |
+| One-pass matched terms and spans (`query_matches::tests`) | The single analyzer pass per field equals the reference whole-document term analysis plus per-word span analysis for default, empty, Nowledge-memory and alias/stopword lexicons: phrase aliases, identifier parts, repeated words, CJK, Unicode, digits, metadata-only matches and empty queries; span count and byte refusals equal the reference collector's; a field-long unpunctuated CJK word holds and funds only its distinct query terms, not one entry per occurrence | Existing Search unit feature-matrix owners and repository checked profile; no fixtures. The out-of-core query-funded path is compared with the same reference by `out_of_core::query_output::tests`. Replay: `cargo test --locked -p hawdb-search --lib query_matches`. |
+| Ascending document-id prober (`lexical_projection::tests::robustness::ascending_document_prober_reads_each_mapping_block_once`) | Batched hit routing: over a multi-block mapping, ascending present/absent/out-of-range probes plus unordered restarts and repeats answer exactly like single probes, read each block once in an ascending pass, report bytes only for reads, and hold at most one query-funded block (released on drop) | Existing Search unit feature-matrix owners and repository checked profile; small temporary projection. Replay: `cargo test --locked -p hawdb-search --lib ascending_document_prober`. |
 | Adjacency layout investigation (`out_of_core::vector_query::layout_probe::adjacency_layout_measurement`) | Manual persistent-component A/B measurement of IDs-only/property adjacency scans with disabled/bounded engine caches | One ignored probe requires the repository-wide release profile and stays out of CI/fuzz scheduling: `cargo test --locked --release -p hawdb-search --lib layout_probe:: -- --ignored --nocapture --test-threads=1`. [Methods, results and limits](benchmarks/vector_adjacency_layout_2026_10_29/README.md). Payload-visit counters are not physical I/O; an engine cache disabled run is not an OS-cold run. The selected-vector arm was retired with the V1 text sidecar (#1469). Ref [#1326](https://github.com/nowledge-co/hawdb/issues/1326). |
 | `hawdb_search_io_wave_tests` and `hawdb_search_<profile>_io_wave_tests` | Complete standalone writer Task/Wave admission, idle release, cancellation and cleanup contracts | All nine unit feature profiles reuse their existing executable. Required crate presubmits run this family with one libtest thread and Bazel `exclusive`; no additional Rust executable or compilation profile. The runner rejects empty discovery and overlapping skips and preserves caller arguments and failures. The existing 20-second task deadlines and enclosing target timeouts are unchanged. Replay: `bazel test //crates/search:hawdb_search_text_background_io_wave_tests`; the runner itself is covered by `//crates/search:search_unit_family_script_test`. |
 | Search BM25 decode and filter reuse (`lexical_projection::`, `text_seed`) | Reusable posting buffers, corrupt-frame rollback, stable internal predicates, arbitrary callback semantics, exact metadata routing and memory ownership | Existing Search unit feature-matrix owners and repository checked profile; public text-seed cases require `full-text-search`. Allocation probes serialize through the existing measurement gate and cover 8/128/4096 postings; filter cases cover false results, cancellation, complete/window counts and sparse overlapping layers. Local replay: `bazel test //crates/search:hawdb_search_tests --test_arg=lexical_projection:: --test_arg=text_seed --test_arg=--nocapture`. Existing ignored differential campaigns remain local-only. Ref [#1206](https://github.com/nowledge-co/hawdb/issues/1206). |
+| Search BM25 posting-block ranges (`lexical_projection::tests::block_ranges`) | Binary-searched per-term posting-block ranges equal a linear manifest scan for every block boundary, spanning and absent terms; manifest key comparisons per query stay within two partition points per term (test-only counter) for statistics, local scoring and globally pruned scoring; overlapping or decreasing posting-block keys are refused at manifest decode with the storage ordering error; a cancelled posting stream yields at most its current block's decoded postings | Existing Search unit feature-matrix owners and repository checked profile; no new lane, profile or timeout. Replay: `cargo test --locked -p hawdb-search --all-features --lib lexical_projection::tests::block_ranges`. Ref [#1940](https://github.com/nowledge-co/hawdb/issues/1940). |
 | Search BM25 cursor selection (`lexical_projection::tests::cursor_selection`) | Exact score bits, tie-breaking, exhaustive match counts and callback order across empty/unknown and 1/4/16/32-term queries; pruning eligibility before the rank window fills | Existing Search unit feature-matrix owners and repository checked profile; existing pruning regressions cover active WAND and overlays. Replay: `bazel test //crates/search:hawdb_search_tests --test_arg=lexical_projection::`. The ignored 4096-document warmed timing probe is local-only: `cargo test --locked -p hawdb-search --lib cursor_selection_query_measurement -- --ignored --nocapture --test-threads=1`; two warmups and 21 repetitions per query, including statistics reads, excluding fixture construction. Ref [#1208](https://github.com/nowledge-co/hawdb/issues/1208). |
 | Resident BM25 query-term statistics (`resident_bm25::tests`) | Legacy full-vocabulary oracle versus query-only DF/TF: exact score bits, weighted fields, phrase/identifier aliases, CJK, empty/unknown terms, filtered corpus, tied rankings, offsets, complete hit counts and hybrid rank windows; vocabulary-heavy allocation regression | Existing nine Search unit feature-matrix owners and repository checked profile. Scalar oracle/allocation cases run in every profile, resident text integration requires `full-text-search`, and hybrid integration also requires `vector-search`. Replay with `--test_arg=resident_bm25:: --test_arg=resident_text_seed::`. The ignored `resident_bm25_measurement` probe compares legacy/candidate statistics and scalar scoring inside one test binary, excluding fixture setup, filtering, hydration and result shaping; two warmups and 21 alternating timed pairs per workload. It is a manual allocation/timing diagnostic, not an RSS or end-to-end latency gate: `cargo test --locked -p hawdb-search --lib resident_bm25_measurement -- --ignored --nocapture --test-threads=1`. Ref [#1289](https://github.com/nowledge-co/hawdb/issues/1289). |
 | Search BM25 verified dictionary reuse (`lexical_projection::tests::query_context::dictionaries`) | One FST validation per loaded shared block, bitwise BM25 and bounded-window parity for 1/4/32 terms, zero-allocation cache hits, Vec reuse at eviction, cancellation and failed-dictionary retry | Existing Search unit feature-matrix owners and repository checked profile. The ignored `dictionary_reuse_query_measurement` is a local-only work-count, allocation and warmed timing probe: `cargo test --locked -p hawdb-search --lib dictionary_reuse_query_measurement -- --ignored --nocapture --test-threads=1`. It uses 128/4096 single-token documents, 32 warmups and 21 timed batches; includes statistics reads and excludes fixture construction. Current writer blocks contain at most 128 total postings, so frame-only decoding cannot yet reduce their decoded memory bound. Ref [#1278](https://github.com/nowledge-co/hawdb/issues/1278). |
@@ -2743,6 +3142,11 @@ versus cache hits, cold build cost and required target inventory.
   oracle fails; `SHIRO_SECONDS=30` adds a local time budget. Explicit `--cases`
   and `--case-index` support finite verification/replay. See
   [tools/shiro](../tools/shiro/README.md).
+- The local Shiro library lane models compound SQL queries with nullable bags
+  and bounded Rust graph traversal. It covers distinct and ALL set operations,
+  recursive UNION over cycles, and recursive UNION ALL with path multiplicity.
+  Replay with `cargo test --locked --manifest-path tools/shiro/Cargo.toml
+  --lib compound_query_models` or a `keyless_bag` capability case.
 - SQL maintenance and ranges: every Shiro case compares backfilled projection,
   grouped/global COUNT/SUM/BIGINT-and-TEXT extrema and indexed view reads with an
   unindexed reference after random INSERT/UPSERT/UPDATE/DELETE, commit, rollback,
@@ -2762,6 +3166,10 @@ versus cache hits, cold build cost and required target inventory.
   scratch is cleaned. Replay indexes 1/2 for the disk modes. Source rows remain
   resident as required by materialized views; this is file recovery evidence,
   not out-of-core view support or crash/power-loss qualification.
+- Local opt-in SQL query plan guidance compares typed results and executed
+  access pattern novelty under equal guided and fixed query budgets.
+  Replay with `cargo test --locked --manifest-path tools/shiro/Cargo.toml
+  --lib plan_guidance` or `shiro qpg --seed 7 --cases 12`.
 - MVCC: `make mvcc-fuzz` defaults to 30 seconds of local transaction histories.
   `MVCC_FUZZ_ARGS="--mode pessimistic"` instead runs two pessimistic
   transactions on worker threads and also checks lock waits, deadlock victims,
@@ -2773,9 +3181,25 @@ versus cache hits, cold build cost and required target inventory.
   focused deterministic regression. See [tools/mvcc-fuzz](../tools/mvcc-fuzz/README.md).
 - Local deterministic fuzz verification:
   `bazel test //tools/shiro:shiro_tests //tools/shiro:shiro_cli_tests //:hawdb_linux_ci_fuzz_smoke_test`.
+- Typed function generation in the existing local Shiro library lane
+  covers SQL text/binary byte lengths, nullable projections and filtered
+  aggregates, and Cypher JSON and label results against typed host models.
+  Replay with `cargo test --locked --manifest-path tools/shiro/Cargo.toml
+  --lib generated_functions` or a `cypher_pipeline` capability case.
   Historical `//crates/fuzz:*` labels are compatibility wrappers only.
+- Differential Query Execution in the local Shiro library lane compares
+  result IDs and post-mutation state across SELECT, UPDATE and DELETE under
+  nullable row predicates, with and without a composite secondary index.
+  Replay with `cargo test --locked --manifest-path tools/shiro/Cargo.toml
+  --lib differential_query_execution` or a `keyless_bag` capability case.
 - A fuzz discovery belongs in CI as a small confirmed regression, not by adding
   the continuous tool or arbitrary duration-based exploration to CI.
+
+The local Shiro library lane runs CODDTest coverage for constant uncorrelated
+SQL `IN` and `NOT IN` on pinned snapshots, with an independent three-valued
+model and exact folded SQL and parameters. Replay with `cargo test --locked
+--manifest-path tools/shiro/Cargo.toml --lib coddtest` or a `keyless_bag`
+capability case.
 
 Python capsule destructor regressions (`cargo test --manifest-path bindings/python/Cargo.toml --lib destructor_tests`)
 run locally and in the Python Bindings Cargo release-profile lane after wheel
@@ -2799,6 +3223,16 @@ Windows parent validation checks metadata because a regular-file ancestor can
 surface as NotFound for the child. Preserve the requested absolute path in that
 refusal and leave the existing file untouched. The release profile and feature
 set match the existing Linux wheel lane.
+
+The same Python binding family covers explicit `Database.checkpoint()` in
+`test_file.py`: publication followed by read-only graph/SQL reopen, read-only,
+open-write-transaction and closed-handle refusals, and an in-memory no-op.
+`test_stubs.py` checks that the method's type-stub signature matches the native
+binding. These cases use the existing `//bindings/python:hawdb_python_tests`
+target and Python Bindings workflow lanes, with no profile or scheduling
+changes. Replay `pytest tests/test_file.py -k checkpoint` and
+`pytest tests/test_stubs.py` from `bindings/python` with the corresponding
+installed wheel. Ref [#1455](https://github.com/nowledge-co/hawdb/issues/1455).
 
 The same Python path family covers explicit `namespace_durability_anchor`
 forwarding through `open`, `Database` and DB-API `connect`: graph/SQL commit,
@@ -2830,8 +3264,8 @@ part of the existing Search Consumer unit target; no new CI job is required.
 
 | Family | Purpose and owner | Lane and known limits |
 | --- | --- | --- |
-| PostgreSQL regressions on HawDB alone | [`tests/pg-regress/tests/upstream_sql.rs`](../tests/pg-regress/tests/upstream_sql.rs), `make pg-regress-hawdb`; 19 unchanged upstream queries with exact source/output ranges and checked checksums | Manual Cargo integration test, `--no-default-features --test upstream_sql`; no PostgreSQL server or libpq. Covers column-left int8 comparisons, ungrouped HAVING and ordering by a non-projected input column. Original output supplies integer/ASCII-word expected rows; typed error mapping and fixture-only adaptations are explicit. Unselected syntax and ambiguous psql cells are not coverage. |
-| PostgreSQL upstream SQL comparison | Same independent project, `make pg-regress`; Rust `libpq` reference client; typed rows, NULL, duplicate multiplicity, ordering and DML counts against a real 18.0 server | Optional manual path; pinned selected Boolean/int8 and adapted SELECT cases; unsupported source statements are not coverage. Stock expected files are provenance for this live-comparison CLI. |
+| PostgreSQL regressions on HawDB alone | [`tests/pg-regress/tests/upstream_sql.rs`](../tests/pg-regress/tests/upstream_sql.rs), `make pg-regress-hawdb`; 33 unchanged upstream queries with exact source/output ranges and checked checksums | Manual Cargo integration test, `--no-default-features --test upstream_sql`. Covers column-left int8 comparisons, ungrouped HAVING, ordering by a non-projected input column, scalar and row membership including correlation and NULL/empty inputs, correlated EXISTS within OR, parenthesized derived tables, deep CTE name shadowing, and a recursive CTE sum. Two additional row-membership cases using unsupported CAST-to-int4 remain explicit exclusions, not passes. The EXISTS fixture retains all eleven logical rows with explicit TEMP/partition/series exclusions. Original output supplies integer, nullable integer and ASCII-word expected rows. Typed error mappings and fixture-only adaptations are explicit. Unselected syntax and ambiguous psql cells are not coverage. |
+| PostgreSQL upstream SQL comparison | Same independent project, `make pg-regress`; Rust `libpq` reference client; typed rows, NULL, duplicate multiplicity, ordering and DML counts against a real 18.0 server | Optional manual path; pinned selected Boolean, int8, SELECT, subselect and WITH cases; unsupported source statements are not coverage. Stock expected files are provenance for this live-comparison CLI. |
 | PostgreSQL isolation schedules | Same runner and embedded transaction worker; selected `simple-write-skew.spec` step permutations with explicit Serializable options and first-statement snapshot capture | Manual only; synchronous nonblocking steps. SSI victim/timing divergence is reported as a strict comparison mismatch, not proof of a HawDB isolation defect. Lock-wait scheduling, numeric fixtures and full PG equivalence remain outside this slice. |
 | Harness negative controls | `cargo test --locked --manifest-path tests/pg-regress/Cargo.toml --all-targets --all-features` | Local comparator/provenance controls; no production CI registration. Independent Rust fmt/Clippy and actual PG 18.0 execution remain additional evidence. |
 
@@ -3264,7 +3698,9 @@ root general owner, which runs `api::tests::graph_change_epoch`. It checks:
 - a guarded `ConcurrentDatabase` transaction commits despite a concurrent
   relational commit;
 - a concurrent graph commit refuses that transaction with a typed, retryable
-  `TransactionConflict` that writes nothing, and a retry succeeds;
+  `TransactionConflict` that writes nothing, and a retry succeeds; its key is
+  the exported `GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY` and
+  `is_graph_change_conflict()` matches it;
 - an unguarded transaction is unaffected, and a transaction's own graph writes
   do not count;
 - append-only commits and an initial import without graph rows (import marker
@@ -3313,6 +3749,26 @@ pin the mapping:
 
 No lane, feature matrix or timeout changes. Local replay:
 `cargo test --locked -p hawdb --lib resident_snapshot_admission`.
+
+Refused local QoS background admissions are the same typed refusal
+([#1926](https://github.com/nowledge-co/hawdb/issues/1926)). The QoS owner
+`refusal::tests` (`//crates/qos:hawdb_qos_tests`) pins the mapping of every
+`QosAdmissionCode` to `background_task_saturated`, the operation counts, and
+which refusals are retryable: a deferral, and not a rejection or a request
+larger than its limit. `background_disabled` maps to `CapabilityUnavailable`.
+The root general owner `api::tests::qos_admission_refusals` drives every
+`Database` background and scheduled-background entry point against a full
+background state or scheduler. Each refusal must be retryable and leave the
+handle unpoisoned and usable, and the same call must succeed once the capacity
+is free. The existing per-family tests (`search_projection_*_facade`,
+`external_content_artifacts`, `projected_graph_artifacts`, `schema_indexes`,
+`background_maintenance`, `canonical_snapshot`, `graph_analytics`) and the
+search-crate `tests::*_uses_qos_admission`/`*_defers_when_scheduler_is_full`
+assert the typed variant with exact counts. The automatic checkpoint owner's
+`denied_governor_recovers_without_another_write_or_host_checkpoint` checks the
+typed governor denial. No lane, feature matrix or timeout changes. Local
+replay: `cargo test --locked -p hawdb-qos --lib refusal`,
+`cargo test --locked -p hawdb --all-features --lib qos_admission_refusals`.
 
 ### Typed task stops everywhere
 
@@ -3417,6 +3873,22 @@ general owner runs `embedded_store::tests::search_marker_tests`.
 No lane, feature matrix or timeout changes. Local replay:
 `cargo test --locked -p hawdb --lib search_marker`.
 
+### Missing search projection refusals
+
+A missing search projection is a non-poisoning `Semantic` refusal, not
+`Storage` damage ([#1927](https://github.com/nowledge-co/hawdb/issues/1927)).
+The root general owner runs
+`embedded_store::tests::missing_search_projection_tests`. On a handle opened
+without a projection, candidate search, knowledge retrieval, document
+hydration, sampled recall validation and cleanup retry refuse with `Semantic`.
+The handle is not poisoned and keeps serving graph reads and writes. An
+incremental handle whose re-attach fails (its durable selector removed) keeps
+serving its previous reader and reports the failure in `runtime_status()`
+([#2117](https://github.com/nowledge-co/hawdb/issues/2117)).
+
+No lane, feature matrix or timeout changes. Local replay:
+`cargo test --locked -p hawdb --lib missing_search_projection`.
+
 ### Mutation RETURN
 
 Kùzu-compatible `RETURN` after a mutation clause ([#1789](https://github.com/nowledge-co/hawdb/issues/1789), [#1794](https://github.com/nowledge-co/hawdb/issues/1794), [#1793](https://github.com/nowledge-co/hawdb/issues/1793)).
@@ -3428,6 +3900,8 @@ no row and no write when MATCH finds nothing; refusals of unbound variables and
 result modifiers with no write; output row/payload refusals that leave no
 partial write on `Database`, explicit and concurrent transactions and
 concurrent autocommit; transaction visibility and rollback; and WAL reopen.
+Comma-separated independent node creation is covered by the
+[node-list CREATE family](test-index/cypher-create-node-lists.md) (#2120).
 `mutation_returns::delete` covers `DELETE`/`DETACH DELETE ... RETURN`: the
 guarded orphan-entity cleanup returning `e.id` only for a match, `count(*)`
 over several deleted rows and `0` without a match, deleted nodes returned
@@ -3524,6 +3998,8 @@ one-batch WAL/reopen in the existing root API partition.
 - `scripts/check-license-headers.test.py` is a pinned-HawkEye fixture
   check for full/SPDX forms, Python/Shell shebangs, excluded/unsupported files,
   Go line headers/build constraints, MoonBit sources/interfaces/manifests,
+  exact-name `pkg.generated.mbti` exclusions at root and nested paths while
+  similarly named `.mbt` sources and other `.mbti` files remain checked,
   generated output/dependency exclusions, historical benchmark evidence,
   mixed valid/invalid batches, wrong owners/licenses and byte preservation.
   The staged-file hook uses the same HawkEye rules for both header templates.
@@ -3963,6 +4439,15 @@ coverage. The manual workload prerequisite now has concrete owners:
   derivation. Replay: `cargo test --locked --manifest-path tools/shiro/Cargo.toml
   --lib temporal_candidate_models` and `--lib clock_reading_variants`.
   No existing case mapping, feature, profile, timeout or lane is removed.
+
+  The local Shiro optimizer qualification lane also checks generated
+  bounded-order cases with ties, NULLs, pagination and empty inputs. It
+  verifies the two forced physical pagination operators on one pinned
+  snapshot and rejects duplicate or swapped plans even when ordered results
+  agree and the baseline comparisons show diversity.
+  Replay with `cargo test --locked --manifest-path tools/shiro/Cargo.toml
+  --lib generated_bounded_order` or `shiro qualify bounded-order --seed 7
+  --case-index 1`.
 
 All three are included in local `//tools/shiro:shiro_tests`; no ordinary CI,
 schedule, profile override or performance gate is added. Cargo replay uses
@@ -4508,10 +4993,39 @@ Specification: [LOGICAL_DUMP.md](LOGICAL_DUMP.md).
     case above fails verification without writing, and
     `confirm_logical_dump_publication` is idempotent on an export and an
     import, changes no byte, and refuses a missing path or a file.
+  - host system schema registries (#1975,
+    `tests/logical_dump/system_schema.rs`, filter `system_schema::`):
+    `dump_of_an_older_persistent_format_restores_installed_migrations` imports
+    the checked-in dump that v0.37.0 (persistent format 5) wrote of two
+    registries (`golden_v1_host_ledger/`; these bytes must never change) and
+    checks the migration records, the owned tables' rows, keys, foreign key
+    and covering index, that installed migrations do not run again and that a
+    pending one does, and that SQL still cannot write the registry table.
+    `same_format_round_trip_restores_installed_and_pending_migrations` covers
+    eleven versions, import with and without registries, and a byte-identical
+    re-export. `forged_or_corrupt_ledgers_are_refused_before_anything_is_written`
+    rewrites the records and the table definition with consistent manifest
+    hashes (19 record edits, 6 definition edits; `verify_logical_dump` and
+    import refuse each and publish nothing), fails a host table after the
+    records were restored, then imports at the same destination.
+    `host_registries_decide_whether_restored_records_are_trusted` covers a
+    drifted, short, missing, reserved and repeated registry, and a well-formed
+    forgery that the registry refuses on import or on open. The record decoder
+    is covered by the `hawdb-relational` unit
+    `external_ledger_rows_must_be_ones_a_registry_upgrade_writes`, the
+    fresh-target restriction by the root unit
+    `ledger_restore_is_limited_to_a_fresh_database`, and the C ABI path by
+    `host_system_schema_records_survive_export_and_import` in
+    `bindings/ffi/src/dump_tests.rs`. No new lane or timeout.
   - the checked-in golden format 1 dump (`tests/logical_dump/golden_v1/`)
     imports with exact values. These bytes must never change. Regenerate a
     new golden version only with the `#[ignore]`d `write_golden_format_1_dump`
     and `HAWDB_GOLDEN_OUT=<dir>`.
+  - `round_trip_from_incremental_relational_checkpoints_after_reopen`
+    (#1737): two checkpoints and a WAL tail leave no `relational.N.hawdb`
+    file; the reopened source (rows rebuilt from the row-page root) exports,
+    the import (a growing import that checkpoints every 16 records) writes no
+    full-row file, queries match, and the re-export is byte-identical.
   - a legacy store whose storage manifest declares `hawdb-storage-v0` is
     refused through the embedded open with
     `UnsupportedStorageFormat(UnsupportedVersion { "storage manifest", 0, 1 })`,
@@ -4557,24 +5071,150 @@ Specification: [LOGICAL_DUMP.md](LOGICAL_DUMP.md).
   workflow on every pull request. On a published release, the same workflow
   appends `Persistent format changed: yes|no (...)` to the release notes.
 
-## Typed refusal of newer relational checkpoint layouts
+## Relational checkpoint write amplification (#1737)
+
+Specification: [Checkpoints without the full-row file](specs/ROW_PAGE_AND_DEMAND_PAGED_INDEX_SPEC.md#checkpoints-without-the-full-row-file).
+Checkpoints write only changed relational row-page and overflow generations
+and no legacy `relational.N.hawdb` file; persistent format 6.
+
+- Storage unit owner `store::relational_row_pages::tests::relational_checkpoint_writes`
+  (`cargo test --locked -p hawdb-storage --lib relational_checkpoint_writes`):
+  `row_root_decode_enforces_checkpoint_value_limits` proves reconstruction
+  preserves the legacy decoder's exact `max_values` and per-value byte
+  admission; `small_change_checkpoint_writes_relational_bytes_proportional_to_the_change`
+  asserts a three-row checkpoint creates under a tenth of the full relational
+  generation's bytes, and that doubling the table grows that cost by less than
+  a tenth of the full state, then reopens in Auto, Materialized and
+  OutOfCore/Shadow with every row and file-backed overflow segment;
+  `reopened_row_root_state_rebuilds_indexes_and_accepts_writes` checks unique
+  index postings rebuilt from the row root, an update, a delete and a further
+  checkpoint; `interrupted_incremental_relational_checkpoint_recovers_every_committed_row`
+  reuses the `CheckpointPublishStage` failpoints (persisted, WAL prepared,
+  manifest published); `legacy_full_row_checkpoint_reopens_and_moves_to_incremental_checkpoints`
+  writes the pre-format-6 full-row layout with `legacy_relational_checkpoint_file` (under a v2
+  storage manifest, so it is no downgrade path, #1976), reopens it
+  with a WAL tail, and checks that overflow values stay readable in the same
+  session after reclamation removes the old full-row file;
+  `row_root_rebuild_and_overflow_rebind_keep_descriptor_exhaustion_typed`
+  exhausts a 64-descriptor project budget and checks that row-root
+  reconstruction and checkpoint overflow rebinding both return
+  `FileDescriptors`, succeed once descriptors are released, and still report
+  `Corruption` for an overflow extent missing from the root and a damaged row
+  page.
+- Storage unit owner `relational::codec::row_root::tests`
+  (`cargo test --locked -p hawdb-storage --lib relational::codec::row_root`):
+  `row_page_read_failures_keep_their_type` and
+  `overflow_read_failures_keep_their_type` map every row-page and overflow
+  read error variant and check that `FileDescriptors`, `UnsupportedFormat`
+  and `Stopped` reach hosts as `HawDBError::FileDescriptors`,
+  `UnsupportedStorageFormat` and `RuntimeTaskStopped`, while only checksum,
+  missing-table, missing-extent and stale-generation mismatches become
+  `Corruption`.
+- Root unit owner `api::tests::relational_checkpoint_format`
+  (`cargo test --locked -p hawdb --lib relational_checkpoint_format`) unpacks
+  `tests/fixtures/format_2_relational_checkpoint.bundle`, written by HawDB
+  0.33.0 (main `150ffe84d`: full-row checkpoint, overflow bodies, composite and
+  foreign keys, a keyless table and a WAL tail). It opens it read-only and
+  writable, checks values and constraints, checkpoints twice without writing a
+  full-row file, and reopens.
+- Root power-loss family `api::tests::power_loss::relational_checkpoint`
+  (`cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::relational_checkpoint -- --test-threads=1`)
+  cuts before and after the branch head and runtime manifest renames of an
+  incremental relational checkpoint under both durability policies; every
+  lost, reordered or isolated image recovers the covered or new epoch with
+  every row and overflow value, a live unique index, and a further checkpoint
+  without a full-row file. It falls in the Windows `remaining` partition.
+- `api::tests::system_schema_registry::writable_metadata_only_transaction_checkpoints_rows_and_indexes`
+  now expects a default-residency reopen of a metadata-only checkpoint to
+  materialize its rows instead of refusing.
+
+No new lane, profile, timeout or feature. Recorder images do not qualify
+physical devices.
+
+## Root cases gated on test-support (#1965)
+
+Lanes that enable `test-support` (or the recorder under `cfg(test)`):
+
+| Lane | Runs on | Scope |
+| --- | --- | --- |
+| `//crates/storage:hawdb_storage_tests` | required Prow crates | Storage recorder, image engine and `RetirementPause` under `cfg(test)`; no root case |
+| `//:hawdb_unit_test_support_tests` | required Prow root | Every root unit case absent from the default binary, except as below |
+| Windows Bazel shards (`facade_all` profile) | required Windows contracts | Selected families only: WAL tail, Consumer reclamation, incremental vector, `registered_stationary`; not the #1959 or leftover cases |
+| Weekly Platform CI, branch power-loss | weekly/manual Linux, macOS, Windows | Complete `api::tests::power_loss` matrix with all features |
+| Windows abandonment GC qualification | manual | `api::tests::power_loss::branch_abandonment` |
+| Workspace Clippy (`prek`, Windows) | commit hook, required Windows contracts | Compiles the gated cases, runs none |
+
+`//:hawdb_unit_test_support_binary` builds `//:hawdb_unit_test_binary` in the
+`facade_test_support` feature profile, the features of `cargo test -p hawdb
+--features test-support --lib`. `scripts/run-root-test-support.sh` selects the
+difference between the two inventories, so a new gated case needs no
+registration, and fails if the #1959 or leftover cases are missing. Of
+`api::tests::power_loss`, it keeps `checkpoint_leftovers` and
+`checkpoint_temporaries`; the other families keep their weekly owner. That
+prefix rule also leaves out
+`api::tests::power_loss::interrupted_admission_alias_mount_keeps_authoritative_schema_and_data`
+without naming it; it runs in the weekly power-loss lane
+([`power-loss-checkpoint-alias-and-direct-link-cuts`](test-index/power-loss-checkpoint-alias-and-direct-link-cuts.md)).
+
+Local x86-64 run, 6 jobs, default Bazel profile: 34 cases in 21 s (`long`
+ceiling, 900 s). The first build of the profile recompiles all 331 actions of
+the root test graph, 275 s beside 309 s for the default binary; Bazel does not
+share outputs between configurations. No compilation parameter differs.
+
+Replay with `bazel test //:hawdb_unit_test_support_tests`.
+`//:root_test_support_script_test` covers the selection and its refusals.
+
+## Leftover publication candidates (#1979)
+
+- Storage unit owner (`cargo test --locked -p hawdb-storage --lib`, no feature):
+  `branch_head::tests::publication_skips_a_crashed_process_candidate` occupies
+  earlier-version and reused-PID candidate names; the publication succeeds at
+  the first attempt and a failed one removes only its own file.
+  `durability::tests::candidate_creation_skips_and_keeps_names_it_does_not_own`
+  covers the helper shared with catalog, identity and object staging files.
+- Root power-loss family `api::tests::power_loss::checkpoint_leftovers`
+  (`cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::checkpoint_leftovers`)
+  complements `checkpoint_temporaries` (#1974): it cuts a manual, an automatic
+  and a child-branch checkpoint after every file creation, and a manual and an
+  automatic one before every rename, and requires all 13 exclusively created
+  kinds among the cuts. Manual creation cuts are recovered as a killed process
+  by each of `Database`, `EmbeddedStoreHandle` (main branch) and the automatic
+  owner; the other schedules rotate them. Every cut is also recovered as a
+  power loss by `Database`: the first checkpoint must succeed and a
+  further reopen must read every row. It runs in the required
+  `//:hawdb_unit_test_support_tests` lane (#1965) and falls in the Windows
+  `remaining` partition.
+- The automatic schedules wait for as long as the owner's state, counters or
+  work units keep changing, not for a fixed time (#1985): 60 s without any
+  change is a stall, and 300 s bounds an owner that changes without finishing.
+  `a_stalled_automatic_owner_is_reported_without_waiting_for_the_total_limit`
+  parks the owner before its handoff and requires the stall report, then
+  success after release; `only_a_changing_owner_state_counts_as_progress`
+  drives both bounds with explicit times.
+
+No new profile, timeout or feature. Recorder images do not qualify
+physical devices.
+
+## Relational row-root checkpoint compatibility
 
 Root unit owner `api::tests::relational_checkpoint_layout_refusal`
 (`cargo test --locked -p hawdb --lib relational_checkpoint_layout_refusal`)
-unpacks `tests/fixtures/row_root_relational_checkpoint.bundle`, written by the
-#1737 change (nowledge-co/hawdb#1778, head `17499379f`, default config: rows
-only in the row-page root, no relational index generation). It opens it in all
-24 residency, index and read-only configurations. Each refuses with
-`UnsupportedStorageFormat` whose `format()` is
-`RELATIONAL_CHECKPOINT_LAYOUT_FORMAT` and leaves every durable byte unchanged
-(lock files and the disposable branch `runtime/` mount excluded).
+writes a current-format default-configuration checkpoint (one `docs` table,
+20 rows, no full-row file and no persistent index generation) and checks all
+24 residency, index and read-only configurations:
+18 reconstruct and read every exact `(id, body)` row; the six `Authoritative`
+configurations retain the typed `UnsupportedStorageFormat` /
+`RELATIONAL_CHECKPOINT_LAYOUT_FORMAT` refusal for the absent persistent index
+generation. Every open, successful or refused, leaves all durable bytes
+unchanged (lock files and the disposable branch `runtime/` mount excluded).
 `newer_row_root_layout_with_index_generation_opens_out_of_core_authoritative`
-unpacks the zstd-compressed `tests/fixtures/row_root_shadow_index_checkpoint.bundle.zst`
-(the same #1778 writer with `Shadow` indexes, so it binds a relational index
-generation) and checks the one configuration that must keep working:
-`OutOfCore` + `Authoritative` opens it read-only and writable with every row,
-enforces the primary key, checkpoints an insert and reopens, while a default
-open still refuses with the typed error.
+writes a Shadow then `OutOfCore` + `Authoritative` checkpoint (binding a
+relational index generation) and checks read-only and writable authoritative
+opens with every row, primary-key enforcement, insert/checkpoint/reopen and a
+complete default-mode read of the same checkpoint.
+`legacy_partial_index_v4_reopens_and_preserves_membership` and
+`legacy_covering_index_v5_reopens_and_upgrades_after_checkpoint` reopen the
+`partial_index_v4` and `covering_index_v5` fixtures.
 `v2_row_root_with_named_index_reopens_read_only_and_writable` unpacks the
 `17499379f` v2-writer fixture
 `tests/fixtures/row_root_shadow_named_index_v2.bundle.zst`, whose `docs` table
@@ -4585,7 +5225,402 @@ authoritative open, indexed lookup, writable checkpoint, and reopen.
 by `761d5b3ed` with one standalone CREATE INDEX WAL record after a checkpoint.
 It checks the replay boundary, recovered named index, and its resident postings.
 `api::tests::system_schema_registry::writable_metadata_only_transaction_checkpoints_rows_and_indexes`
-checks the same typed refusal on an `OutOfCore` + `Authoritative` checkpoint
-reopened with defaults. FFI `error_tests::newer_relational_checkpoint_layout_reports_unsupported_storage_format`
-checks the `unsupported_storage_format` kind. No new lane, profile, timeout or
-feature; `PERSISTENT_FORMAT_VERSION` is unchanged.
+checks default resident reconstruction of an `OutOfCore` + `Authoritative`
+checkpoint reopened with defaults. FFI
+`error_tests::newer_relational_checkpoint_layout_reports_unsupported_storage_format`
+continues to check the `unsupported_storage_format` kind mapping.
+No fixture, configuration, lane, profile, feature or timeout was removed.
+
+## Batched system schema registries (#1942)
+
+Root unit owner `api::tests::system_schema_registry`
+(`cargo test --locked -p hawdb --lib batched_system_schema`).
+`batched_system_schema_registries_publish_one_commit_and_no_checkpoint`
+applies six owners, each creating an empty table and an index on it, with
+`Database::apply_schema_migration_registries`. It requires one commit epoch and,
+since #1942 defers the schema checkpoint of empty tables, no canonical row
+checkpoint (an unchanged row-page generation); two owners applied one at a
+time cost none either, and a current batch neither commits nor checkpoints.
+The first row inserted into a new table advances the generation by exactly
+one step and later inserts by none; indexed reads serve the rows across a
+reopen.
+`batched_system_schema_registries_index_existing_rows_and_skip_current_owners`
+indexes an existing non-empty table in the same batch and applies only the
+pending owners of a partly current batch.
+`failed_batched_system_schema_registry_publishes_no_owner` fails one owner's
+DDL and checks that no owner advances; duplicate and engine-owner claims are
+rejected before any write.
+`batched_system_schema_crash_recovers_every_owner_or_none` kills a child
+process at each commit and checkpoint failpoint and requires every owner or
+none after reopen, usable recovered indexes and an idempotent reapply.
+`api::tests::power_loss::batched_system_schema_registries_are_whole_or_absent_across_power_loss`
+requires that the batch commit publishes no checkpoint, then cuts the
+checkpoint that the first rows in the new tables run, which carries the
+deferred schema, at the branch-head replacement under every publication fault
+plan, in `Materialized` and `OutOfCore` residency with both durability
+policies. Images before that checkpoint hold the batch only in the WAL (lost
+only when unsynchronized under `SyncOnCheckpoint`), and every image keeps the
+batch and the rows committed after it whole or absent. Fsync counts are measured with a local profiling harness,
+not in CI. No new lane, fixture, feature or timeout.
+
+## Deferred schema checkpoints for empty tables (#1942)
+
+A commit whose schema change rewrites only empty tables (new tables, and
+indexes or columns on empty tables) leaves its canonical row checkpoint to the
+next ordinary one, or to the first commit that writes a row to such a table,
+when rows are resident and relational indexes are materialized. Storage owner
+`//crates/storage:hawdb_storage_tests`:
+`store::relational_row_pages::tests::empty_table_schema_checkpoint_waits_and_stays_incremental_across_commits`
+keeps the checkpoint waiting across another table's inserts, a graph commit,
+a second new table and an index on it; the first row in a new table ends the
+wait. The checkpoint keeps the untouched tables' page descriptors, holds every
+insert made to the other table while it waited (a rewrite plan that drops them
+fails this test) and every deferred schema; an index on a non-empty table and
+a whole-snapshot replacement do not wait; a reopen recovers rows and indexes.
+Root unit owner `//:hawdb_unit_general_tests`:
+`api::tests::relational_row_dirty_budget::empty_table_ddl_waits_and_indexing_existing_rows_checkpoints`
+checks through SQL that `CREATE TABLE`, `CREATE INDEX` and `ADD COLUMN` on an
+empty table, and later writes to another table, leave the durable checkpoint
+epoch unchanged; that the first row in the new table, creating and filling a
+table in one transaction, and indexing a non-empty table each checkpoint in
+their commit; and that a reopen keeps every row.
+`empty_table_ddl_checkpoints_when_indexes_are_persistent` keeps the commit
+checkpoint with `Shadow` indexes and reopens out of core.
+`api::tests::system_schema_registry::deferred_system_schema_survives_a_process_crash_and_replay`
+kills a child process after three deferred registries and a row in another
+table (schema only in the WAL), and inside the checkpoint that the first rows
+in the new tables run (during publication and after its manifest); read-only
+replay serves every recovered row, writable reopen publishes the replayed
+schema and accepts new rows across a second reopen. Fixtures that relied on a
+DDL commit's own checkpoint (`relational_live_overlay::create_order_line`,
+`graph_bundle_integrity`, `operation_retry`, `concurrent_transactions`
+WAL group commit, two `branch_lifecycle` SQL branch tests,
+`storage_recovery` overflow backup and `object_reclamation_tests`) now
+checkpoint explicitly after their setup DDL. Replay
+with `cargo test --locked -p hawdb-storage --lib empty_table_schema_checkpoint`
+and `cargo test --locked -p hawdb --lib empty_table_ddl deferred_system_schema`.
+`api::automatic_checkpoint::tests::relational_live_overlay::live_overlay_drains_publish_a_deferred_schema_checkpoint`
+defers the schema checkpoint of an empty table and its index, then rewrites
+every row of another table until live-overlay pressure drains twice: a drain
+must publish the deferred schema, writers may retry a bounded capacity refusal,
+and every row, the new table, its index and a reopen stay correct.
+`capacity_refusal_with_a_deferred_schema_checkpoint_retries_after_the_drain`
+parks the owner at capacity pressure while the schema waits: the refused update
+appends no WAL and grows no overlay, the schema still waits, the released
+automatic drain publishes the schema without a host checkpoint, and the same
+update then succeeds and a reopen keeps both tables. A rewrite plan that drops the other table's changes, or a commit
+that captures them without the live envelope, fails both tests. Replay with
+`cargo test --locked -p hawdb --lib deferred_schema_checkpoint`.
+The fsync counts in the pull request come from a local release harness under
+`strace`, not CI. No new lane, fixture, feature or timeout.
+
+## Pending system schema on read-only handles (#1950)
+
+Root unit owner `api::tests::system_schema_registry`
+(`cargo test --locked -p hawdb --lib system_schema_registry`).
+`read_only_database_rejects_pending_application_system_schema_upgrade` and
+`read_only_open_reports_a_pending_engine_system_schema` require the typed
+`SchemaMigrationRequired` with its owner and versions for a host registry
+and for an engine registry missing from a store written without the facade, the
+unchanged message text, and a usable handle or store afterwards.
+`system_schema_status_reports_every_owner_without_writing` compares the status
+query with the upgrade refusal on writable, `Materialized` and `OutOfCore`
+read-only, and in-memory handles. Error kinds are owned by the existing C ABI
+(`error_tests`), Python (`errors::tests`) and MoonBit native unit tests. No new
+lane, fixture, feature or timeout.
+
+
+### Query-local posting reuse and multi-term merge (#1940)
+
+`lexical_projection::tests::posting_cache` and `posting_merge` stay in the
+existing Search feature matrix (`//crates/search:hawdb_search_tests`,
+`full-text-search`). The 1,024-document fixture spans many physical blocks and
+covers identical score bits, top-k ties and full match counts, independent
+single-term score accumulation, filtered hits, cache release at the former
+exact working budget, reader/checksum identity and cancellation on a cache hit.
+No feature, lane, timeout or fixture-size increase is applied to existing cases.
+The manual `crates/search/examples/bm25_query_profile.rs` driver compares complete
+ScoresOnly queries on the same deterministic generation, including sparse and
+dense multi-term queries, repeated terms, Chinese, metadata filters and offsets.
+Build both revisions under the repository release profile with
+`cargo build --locked -p hawdb-search --release --example bm25_query_profile`;
+create a new fixture with `bm25_query_profile build NEW_ROOT 16384 4096`, then
+import an ID-sorted BEIR corpus with
+`bm25_query_profile import NEW_ROOT CORPUS_JSONL SEGMENT_ROWS`, then
+send JSON lines containing `query` and optional `scope`/`offset` to
+`bm25_query_profile worker ROOT`. Compare every hit ID, rank, score bit and total
+before interpreting interleaved warm-query latency. This is manual measurement,
+not a CI performance gate; opening/building and serialization are outside timing.
+
+### Manual performance evidence (#1940 / #1942)
+
+The source-bound paired comparison is in
+[BM25 and namespace measurements](benchmarks/pr1952/README.md). Synthetic
+Search covers 13 request shapes; SciFact covers all 300 test queries. The
+manual `compare.py` driver freezes/hashes executables and verifies complete
+query outputs before accepting timing receipts. This adds no CI lane or profile.
+
+The directory-barrier implementation was withdrawn from PR #1952 because its
+checkpoint p99 non-regression was not qualified. Its complete historical small
+and bulk distributions remain in the report, including adverse tails. The
+manual `crates/storage/examples/checkpoint_namespace_profile.rs` driver uses
+ordinary embedded `GraphStore::checkpoint` with strict default durability and
+checks every node before/after and after reopen. Build with
+`cargo build --locked -p hawdb-storage --release --example checkpoint_namespace_profile`;
+run `checkpoint_namespace_profile NEW_PARENT_DIRECTORY`, sending JSON lines
+with `rows`, optional `precheckpoint` and `branch`. This manual graph-only probe
+adds no Storage regression cases or CI lane and does not qualify device power
+loss, relational/DDL registry startup or transaction throughput.
+
+## Carried graph bundles (issue 1641)
+
+Integrity follow-up: https://github.com/nowledge-co/hawdb/issues/1955.
+`api::tests::graph_bundle_integrity` runs in the existing general root group.
+It damages populated canonical records, property spill, property projection,
+adjacency descriptors, canonical manifests, retained relational row pages and
+overflow extents while preserving file length, inode and modification time.
+Each fixture first proves its exact selected-root binding survives an unchanged
+checkpoint. Publication must refuse with `StorageIntegrity`, leave the selected
+head byte-for-byte unchanged, poison the handle and invalidate an independent
+captured SQL snapshot. Manifest and row families may refuse at an earlier
+independent binding check; their coverage does not imply they reach the new
+prior-root lookup. The common closure planner compares its existing streamed
+digest against the selected sealed root's sorted binding for an already-bound
+path, adding no payload scan. Fresh generation paths remain eligible.
+The automatic owner operation-retry tests additionally hold an admitted SQL
+snapshot across a carried manifest or payload mismatch and require refusal
+after the worker reports the error. Existing private WAL I/O and preparation
+I/O guards retain non-poisoning retries. Candidate bootstrap uses detached
+poison flags; on an integrity failure it rechecks selected-root bindings with
+checkpoint work accounting, preserving shared readers only after verifying the selected source intact.
+A stopped or refused diagnostic leaves integrity unresolved and fails closed. This failure-only diagnostic can scan the selected
+closure; ordinary successful carry adds no payload scan. Storage preparation
+state tests use an admitted branch and a damaged private candidate to prove
+verified source readers stay usable, then cancel the source diagnostic and
+require shared invalidation for unresolved integrity.
+Storage artifact-binding tests distinguish physical length/CRC/SHA mismatches
+(`StorageIntegrity`) from format/budget admission refusals (`Storage`). No
+profile, timeout, feature matrix or CI lane changes.
+
+The existing storage unit owner (`//crates/storage:hawdb_storage_tests`)
+includes `store::graph_checkpoint::graph_bundle_tests` and the v2 manifest
+codec guards. They cover complete payload/descriptor carry, byte/inode identity,
+including checksum-valid rejection of published v2 manifests whose graph
+generation and source epoch are both `none`, with explicit G=C, empty initial
+and legacy v1 positive controls. They also cover
+relational DDL/writes, backup/restore/scrub, graph WAL replay, direct graph
+Catalog changes, post-reopen carry, projection-debt status and candidate cancellation/catch-up. The original inline
+`store::tests` functions are mechanically included from
+`store/tests/graph_store_cases_{1,2}.rs` in their original namespace; their test
+inventory and execution owner are unchanged.
+
+The root unit owner covers `api::tests::read_transactions::read_transaction_retains_carried_graph_base_until_release`
+(real out-of-core C!=G reader, four checkpoints, graph mutation, graph-only
+retention and release) and `store_facade_tests::derived_repair_tests::carried_graph_repair*`
+(checksum-bound quarantine and interrupted repair before/after head publication).
+The existing power-loss discovery/sharding owner includes
+`api::tests::power_loss::graph_bundle_carry` under both durability policies;
+it materializes the existing complete lost/torn/reordered publication plans
+around both head-rename boundaries and acknowledgement. No profile, timeout,
+feature matrix or new CI lane is introduced.
+
+Existing reader/cohort tests compare checkpoint C and graph G independently in
+both Materialized and OutOfCore modes, including queued cancellation, failed
+writer retirement and concurrent final fork drop. A graph bundle that is still
+current remains retained after reader release; reclamation checks first advance
+the graph and its preceding checkpoint. Corruption fixtures explicitly dirty
+the graph when they require an uncached fresh bundle, and target manifest G.
+These cases remain in the general, concurrent, recovery and analytics-core-general
+root partitions; replay the four owners with
+`bazel test //:hawdb_unit_general_tests //:hawdb_unit_concurrent_tests //:hawdb_unit_recovery_tests //:hawdb_unit_analytics_core_general_tests`.
+
+The full storage TLA suite owns `HawDBGraphBundleCarry` and its six negative controls plus a
+carried-suffix reachability control; see [scope and refinement argument](GRAPH_BUNDLE_CARRY.md). Replay
+with `cargo test --locked -p hawdb-storage --lib -- graph_bundle durable_manifest`,
+`cargo test --locked -p hawdb --all-features --lib -- read_transaction_retains_carried_graph carried_graph_repair graph_bundle_carry`,
+and the model/evidence/mutant commands in `docs/tla/README.md`. These bounded
+fixtures do not qualify physical devices, Windows namespace behavior or LDBC/TPC-C throughput.
+
+
+### Independent adjacency checkpoint origin
+
+Issue: https://github.com/nowledge-co/hawdb/issues/1960.
+[Design and boundaries](INCREMENTAL_GRAPH_CHECKPOINT.md).
+The existing `//crates/storage:hawdb_storage_tests` owner includes the
+`store::graph_checkpoint::graph_bundle_tests` independent-adjacency cases:
+Materialized/OutOfCore repeated node-property updates, exact carried bytes,
+reopen/backup/restore/scrub, relationship-property invalidation, reader-owned
+adjacency retention independent of canonical files, release/reclamation and
+captured candidate relationship suffix replay, one-epoch mixed node-property
+and relational transaction replay, and Catalog/nondefault configuration refusal.
+Manifest codec guards cover v3
+independent origins, legacy uniform origins, future-version refusal and the
+common checkpoint replay boundary. The existing general root integrity family
+`api::tests::graph_bundle_integrity` now damages a descriptor carried across
+node-property checkpoints with A<G, requiring unchanged head, poisoned owner
+and invalidated captured reader. The existing general root read-transaction owner additionally pins an A<G
+snapshot across four relationship-property rebuilds, compares actual Cypher
+traversal rows with its original values, and verifies family-specific retention
+and release. Existing interrupted derived-repair fixtures
+quarantine and resume A<G sources on both sides of head publication. The existing
+power-loss carry fixture starts from populated A<G roots and retains the full
+lost/torn/reordered plan inventory under both durability policies. Existing test lanes, profiles, timeouts and
+feature matrices are unchanged. Replay through the owning targets, or the
+storage Cargo `graph_bundle_tests` / `durable_manifest::tests` filters.
+
+Manual benchmark (not CI):
+`cargo bench --locked -p hawdb-storage --bench graph_checkpoint_carry -- <new-root> <nodes> <edges> <rounds> <carry|rebuild>`.
+Two untimed warmups precede measured synchronized OutOfCore checkpoints. JSONL
+includes checkpoint duration and newly written graph/adjacency bytes. Node-only
+updates are paired with a relationship-property rebuild control; record
+verification, scrub and reopen run outside timing. Report compilation separately
+from execution and retain raw output. No first-build or remote CI speed claim
+follows from this local manual benchmark.
+
+The companion embedded API measurement includes immutable sealed-root closure
+validation and publication:
+`cargo run --locked --release --example graph_checkpoint_carry_bench -- <new-root> <nodes> <edges> <rounds> <carry|rebuild>`.
+It disables background maintenance through typed runtime configuration to keep
+checkpoint work inside explicit calls, and records synchronized mutation time
+separately. It uses identical workload and warmup conventions through fixture
+Cypher and the public `Database::checkpoint` API. Timed work excludes queries
+and record assertions; output labels the API explicitly. Keep these results
+separate from the low-level GraphStore measurement. Both default to
+SyncOnEveryWrite and verify records, scrub and reopen outside timing.
+The embedded example accepts `sync-every-write` or `sync-on-checkpoint` after
+the required arguments, independently of pacing and profiling options. The
+latter uses the existing typed durability policy: complete transaction WAL
+writes reach the OS cache before acknowledgment, without per-commit sync.
+Power loss may discard recent acknowledged writes; checkpoint/seal and branch
+publication retain their durability barriers. Ready and result rows identify
+the selected policy, which is also used for reopen. Compare modes on the same
+binary and report mutation and checkpoint tails separately; these are different
+durability guarantees, not an equivalent-durability performance improvement.
+Use `checkpoint-every=N` (positive integer, default 1) to compare repeated
+writes between barriers. Both warmups and the final measured write checkpoint;
+otherwise checkpoints follow the measured-write interval. Rows explicitly mark
+`checkpoint_performed`; skipped checkpoints have zero duration and new bytes
+and must be excluded from checkpoint percentiles. Include every mutation in
+write percentiles, including the first write after each checkpoint. Reopen also
+verifies every final updated property value. Keep interval and policy identical
+when comparing source revisions, and report both when comparing modes.
+
+The same embedded example supports optional `step-node` / `step-relationship`
+stdin pacing for immediate A/B and B/A operation pairs. Workers announce
+`hawdb-checkpoint-pair-v1`, manifest version and background-maintenance state,
+wait for `step` before each mutation/checkpoint, and wait for `finish` before
+scrub/reopen. Initialize both fixtures before timing and allow only one active
+worker. Record order and per-pair durations; keep full-run and paired evidence
+separate. This remains manual-only and introduces no CI execution lane.
+
+For manual Unix diagnosis, append `cpu-profile` after the step mode. Resource
+snapshots outside both wall timers report process-wide user/system CPU, faults,
+context switches and block counters. The existing typed telemetry sink supplies
+cumulative WAL append/flush durations and bytes. Subtract before/after counters
+per phase; process CPU includes all threads, and wall time minus CPU is not an
+I/O-only measurement. Telemetry and sampling overhead make these diagnostic
+runs distinct from ordinary acceptance measurements. Default runs install no
+sink and retain their timing boundaries; durability and checkpoint-interval
+fields are present independently of profiling.
+
+The existing storage WAL binary unit owner also checks pre-encoded adjacency
+impact for empty, node-only, mixed and relationship-property batches, together
+with exact ordinary/prepared WAL byte parity. Its cached classification must
+not change success-only publication or replay invalidation. The manual paired
+benchmark remains the foreground-performance acceptance owner; a removed
+operation scan alone does not establish an end-to-end improvement.
+
+The storage immutable-root unit owner also covers object-store custody across
+prepared handoff: already completed staging/kind ancestry barriers are retained,
+while final object-directory synchronization and full content verification still
+run. Directory fault injection distinguishes reuse from retargeting the public
+object-store path; restored-stamp corruption must fail before changing the head.
+Each refusal reopens the old head and replays the complete acknowledged writes.
+This remains in the existing storage unit lane; no new timing CI is introduced.
+
+Unix sealed-producer publication also has direct-link coverage in the same
+immutable-object storage unit owner: source bytes are fully hashed and synced,
+the installed link must match a held source inode, and the final object name
+barrier cannot be skipped. No intermediate staging name is created. Unsupported
+links retain copying and managed COW, while other platforms retain staging.
+Source replacement with identical bytes/restored mtime refuses publication and
+retains foreign link evidence. A focused PowerLossModel observation before and
+after the target directory barrier checks lost names versus complete persisted
+payloads; existing root lost/torn/reordered cases remain integration owners.
+
+The same storage unit owner includes `read_view::generation_identity_tests`:
+compact physical-origin representation must distinguish an absent checkpoint
+from generation zero and retain independent canonical/adjacency pins. A 64-bit
+compile-time size ceiling keeps the extra origin within the original 56-byte
+published identity. Public optional getters and diagnostic Debug formatting
+retain their previous semantics.
+
+Source-bound measurements, complete raw operation pairs, foreground controls,
+exploratory whole-run data and the remaining packed-identity acceptance gate
+are recorded in [PR #1961 evidence](benchmarks/pr1961/README.md). Its reference
+controller/analysis scripts remain manual developer artifacts; they add no CI
+job, scheduled campaign or production dependency.
+
+The [checkpoint synchronization investigation](benchmarks/pr1961/SYNC_INVESTIGATION.md)
+also owns manual v3/v3 handoff/publication comparisons and bounded macOS arm64
+per-call tracing. These are diagnostic artifacts outside CI. Traced timings and
+the rejected immediate-write logger never replace ordinary performance gates;
+complete raw pairs, compressed trace logs and ABI probe provenance are retained.
+
+### WAL batch encoding buffers
+
+The ordinary `//crates/storage:hawdb_storage_tests` owner covers record-local
+operation/value buffer reuse, independent checkpoint-codec byte equality after
+large-to-small payload transitions, and bounded native scalar-batch allocation
+counts. Existing all-operation/value wire fixtures, invalid nesting, replay and
+power-loss tests remain active. Scratch buffers above 64 KiB are released after
+each frame; no process/thread cache or persisted format is added.
+
+`cargo bench --locked -p hawdb-storage --bench wal_batch_encode -- <workload> <items> <rounds>`
+builds the manual step-controlled encoding-only diagnostic. After readiness,
+write one `step` per round plus two warmups to stdin, then `finish` after both
+paired workers have completed timing. Workloads are `node`, `relationship`,
+`large-small`, `list`, `map`, `temporal`, `temporal-list`, `temporal-map` and
+`temporal-properties`. Collection workloads encode one operation with the
+requested item count; other workloads encode that many operations. Readiness
+reports both counts. The finish barrier prevents final-process cleanup from
+overlapping the peer's last timed encoding. Its borrowed input setup,
+wire roundtrip and complete byte checks remain outside its encode timer. This
+is not synchronized commit throughput, query latency or tail acceptance. Keep
+it outside CI; strict workspace all-target Clippy still checks its source.
+
+[WAL encoding evidence](benchmarks/pr1961/WAL_ENCODING.md) retains the manual
+encoding-only pair controller, shared-host ordinary query pairs and separately
+instrumented 24/120-pair CPU/WAL/call diagnostics. These add no CI execution
+lane. Keep the measured byte checks, large-first payload control, source hashes,
+all unfavorable samples and compiler-idle acceptance blocker explicit.
+
+### Recursive WAL collection buffers
+
+The same `//crates/storage:hawdb_storage_tests` owner covers List/Map/property
+entry scratch reuse. A frozen allocating container control checks complete wire
+bytes and native allocation traffic: 4096 scalar elements or empty child containers must require at least
+4096 control allocation requests, fewer than 64 optimized requests, and no
+increase in total requested bytes. Counts are thread-local allocator requests,
+not elapsed time, live memory or process RSS, and remain useful on a busy host.
+
+Portable regressions cover empty containers, length-prefix transitions at
+127/128 and 16383/16384, oversized payloads followed by recursive/small values,
+independent checkpoint-codec equality and decode roundtrips. Scratch capacities
+above 64 KiB are released after each element/entry; before encoding a nonempty recursive
+child, preceding scalar capacity is released even below that cap. Empty child
+containers keep the nonrecursive reuse path. No new CI
+lane, persistent format or benchmark run is added. Compiler-idle full-query
+performance acceptance remains separate from these allocation contracts.
+
+The same unit owner covers direct fixed-width temporal payload encoding for all
+five temporal kinds, including negative durations and offset/calendar edges.
+A preallocated output with an existing prefix must encode without allocating
+and preserve the former framed bytes; an empty output must allocate once for
+the complete frame without intermediate payload growth. One- and 4096-value scalar batches,
+Lists, Maps and node property records must use fewer than 64 allocations and
+match the independent checkpoint encoder, prepared/ordinary bytes and decode
+roundtrips. These bounds include output growth; they do not measure live memory.
+The temporal payload codec, length prefix, default durability and recovery
+boundaries remain unchanged. Manual `temporal*` workloads measure elapsed
+encoding separately from the ordinary embedded query/checkpoint comparison.

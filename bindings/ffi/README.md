@@ -57,6 +57,43 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   a relational constraint violation, such as a duplicate primary key or a
   NULL in a NOT NULL column, is `constraint`, and a value that does not fit
   the relational schema, such as one of the wrong type, is `schema`;
+  an engine runtime admission refusal is `runtime_admission_refused` and
+  carries the refused resource's reason code as `"reason"`;
+  an OS refusal for permission or a read-only mount (`EACCES`, `EPERM`,
+  `EROFS`), including a writable open whose graph root or search projection
+  directory is not writable, is `storage_permission_denied` (not retryable
+  as-is; it carries `"reason"`, `permission_denied` or `read_only_filesystem`,
+  and `"path"` when the refused file or directory is known);
+  a commit the bounded relational live overlay (row or index) cannot hold is
+  `live_overlay_limit_exceeded`, refused before WAL append with nothing
+  written (not retryable as-is; the message is unchanged from the `storage`
+  error it used to be). It carries a `"live_overlay_limit"` object:
+  `overlay` (`row` or `index`), `single_commit` (`true`: the commit alone
+  exceeds the limits, so split it; `false`: the overlay's retained entries
+  left no room, so a checkpoint that drains it makes room for the same
+  commit), `commit_entries`/`commit_bytes` (what the commit adds; `null`
+  when unknown), `commit_is_lower_bound` (`true` when capture stopped at the
+  limit, so the commit is at least that large),
+  `retained_entries`/`retained_bytes` (what the overlay holds; `null` for a
+  single commit) and `max_entries`/`max_bytes`. Refusals the engine can drain
+  itself come back as retryable `branch_busy` instead;
+  a checkpoint whose relational row change capture its bounded envelope
+  refused is `checkpoint_capture_limit_exceeded`: nothing was published, the
+  previous checkpoint and the WAL stay authoritative, and it is not storage
+  damage (not retryable as-is; the message is unchanged from the `storage`
+  error it used to be);
+  an out-of-core graph mutation the bounded delta cannot admit is
+  `out_of_core_delta_limit_exceeded`, and a write refused because the WAL
+  reached `max_wal_bytes` is `wal_limit_exceeded`; nothing was written, the
+  handle is not poisoned, and the message is unchanged from the `storage`
+  error it used to be. They carry an `"out_of_core_delta_limit"` or
+  `"wal_limit"` object: `cause` (`over_limit` or `storage_pressure`),
+  `current_bytes`, `mutation_bytes` (delta) or `append_bytes` (WAL),
+  `projected_bytes` and `limit_bytes`. They are `"retryable": true` exactly
+  when the same write is admitted after a checkpoint (it stays below the
+  storage-pressure deferral threshold, 90% of `limit_bytes`, on an empty
+  delta or a fresh WAL): checkpoint the database, then retry it. Otherwise
+  split the write or raise the limit;
   a resident search snapshot that disagrees with its published projection is
   `search_projection_mismatch` (not retryable: rebuild the search projection
   from the graph, see
@@ -66,12 +103,35 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   `search_projection_rebuild_refused`, which is not a storage failure: the
   graph and the current projection are untouched (see
   [SEARCH_PROJECTION_REBUILD.md](../../docs/SEARCH_PROJECTION_REBUILD.md));
+  an out-of-core search projection whose active manifest reached the manifest
+  limit (too many segments) is `search_projection_rebuild_required`, with
+  `"reason"` (`manifest_limit_exceeded`) and `"path"` (the projection
+  directory, when known). It is not storage corruption and not retryable: a
+  refused publication published nothing and the current generation keeps
+  serving; rebuild the projection from the graph (see
+  [SEARCH_PROJECTION_REBUILD.md](../../docs/SEARCH_PROJECTION_REBUILD.md));
   a metadata-only search projection epoch advance that published nothing
   (a commit in the range changed projected data, a change-log gap, an
   unavailable range or uncheckpointed resident changes) is
   `search_projection_epoch_advance_refused`, also not a storage failure: apply
   or catch up the range normally instead (see
   [SEARCH_PROJECTION_EPOCH_ADVANCE.md](../../docs/SEARCH_PROJECTION_EPOCH_ADVANCE.md));
+  bounded search projection catch-up refuses a changefeed prefix that ends
+  before the source head with `search_projection_prefix_behind_source`, and a
+  batch larger than its per-batch limit with
+  `search_projection_batch_budget_exceeded`; neither published anything or is
+  a storage failure, and both keep their previous message text (see
+  [REGISTERED_CONSUMER_CATCH_UP.md](../../docs/REGISTERED_CONSUMER_CATCH_UP.md#bounded-catch-up-refusals));
+  a qualified out-of-core search open whose production qualification was
+  taken at another graph commit epoch is
+  `search_production_qualification_graph_epoch_mismatch`, and one whose
+  qualification report does not qualify the projection for the release is
+  `search_production_qualification_refused`; both are stale or insufficient
+  qualifications, not storage failures, and keep their previous message text:
+  qualify again and reopen;
+  a read-only open of a database with pending system-schema migrations is
+  `system_schema_upgrade_required`, which is not a storage failure and keeps
+  its previous message text: open the database writable to upgrade;
   `invalid_argument` marks caller-side contract violations,
   `transaction_open` / `no_transaction` transaction-state misuse, and `panic`
   a contained Rust panic.
@@ -87,8 +147,12 @@ The on-disk format carries no compatibility promise until HawDB declares one.
   Existing descriptor errors and ordinary error JSON remain unchanged. The
   [resource metadata contract](../../docs/EXECUTION_REQUEST_CONTRACT.md#resource-refusal-metadata)
   lists built-in budget origins; hosts must tolerate caller-defined origins.
-- **The handle is thread-safe**: calls on one `HawdbDatabase` are
-  serialized internally. Callers that want per-thread parallelism open
+- **The handle supports concurrent calls**: ordinary reads use immutable MVCC
+  snapshots; writers prepare concurrently and serialize durable commit and
+  publication. SQL and Cypher use the shared embedded admission governor.
+  Explicit transactions, maintenance and catalog/context changes remain exclusive.
+  Callers must finish all calls
+  before closing the handle. Callers that need independent databases open
   multiple handles.
 - **Panic containment**: every entry point runs under `catch_unwind`;
   a panic reports `{"kind": "panic"}` instead of unwinding across FFI.
@@ -100,7 +164,19 @@ Parameters and results are JSON so hosts never see HawDB's `Value` type.
 - Cypher `hawdb_query`: `params_json` is a JSON object of `$name` values.
 - SQL `hawdb_query_sql`: `params_json` is a JSON array of positional `$1`
   values.
-- Results: `{"columns": [<name>, ...], "rows": [[<value>, ...], ...]}`.
+- Results: `{"columns": [<name>, ...], "rows": [[<value>, ...], ...],
+  "counters": {...}}`. `"counters"` reports the write operations the
+  statement executed, with every key always present as a non-negative
+  integer: `nodes_created`, `nodes_deleted`, `relationships_created`,
+  `relationships_deleted`, `properties_set`, `labels_added`,
+  `labels_removed`, `indexes_added`, `indexes_removed`, `constraints_added`,
+  `constraints_removed`. They count writes executed, not data changed
+  (`SET n.p = v` counts 1 even when `n.p` already equals `v`); a read, a
+  pattern that matches nothing, every SQL statement and a transaction commit
+  report all zeros, but `properties_set == 0` does not imply that nothing
+  matched. `labels_removed`, `indexes_removed` and `constraints_removed` stay
+  0 until the Cypher dialect parses `REMOVE` and `DROP`. Hosts must ignore
+  envelope keys they do not know; later releases may add more.
 
 | HawDB `Value` | JSON |
 |---|---|

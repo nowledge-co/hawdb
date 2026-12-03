@@ -107,17 +107,20 @@ magic as corruption; 0.36.x therefore reports a database checkpointed by 0.37
 as corrupt rather than unsupported. Do not downgrade to 0.36.x after a 0.37
 checkpoint; carry data across with a logical dump instead.
 
-`RELATIONAL_CHECKPOINT_LAYOUT_FORMAT` refuses intact checkpoints this reader
+`RELATIONAL_CHECKPOINT_LAYOUT_FORMAT` refuses intact checkpoints a reader
 cannot serve in the requested configuration, with `UnsupportedFeature` whose
 tag is the checkpoint generation:
 
-- relational rows stored only in the canonical row-page root, without a
-  full-row `relational.<generation>.hawdb` file, opened in any mode other than
-  `OutOfCore` residency with `Authoritative` relational indexes. Releases with
-  [#1737](https://github.com/nowledge-co/hawdb/issues/1737) write that layout,
-  as does any `OutOfCore` + `Authoritative` checkpoint;
 - `Authoritative` relational indexes on a checkpoint that never published a
-  persistent relational index generation.
+  persistent relational index generation;
+- in HawDB 0.33 through 0.37 only: relational rows stored only in the
+  canonical row-page root, without a full-row `relational.<generation>.hawdb`
+  file, opened in any mode other than `OutOfCore` residency with
+  `Authoritative` relational indexes. Persistent format 6
+  ([#1737](https://github.com/nowledge-co/hawdb/issues/1737)) writes that
+  layout by default, as does any `OutOfCore` + `Authoritative` checkpoint.
+  Format 6 and later readers rebuild resident rows from the row root instead of
+  refusing (see [Persistent format version](#persistent-format-version)).
 
 Both are configuration or layout mismatches, not corruption; the open
 changes no database file (each branch's disposable `runtime/` mount is
@@ -141,9 +144,35 @@ capabilities, including when resuming an interrupted repair. An unsupported
 record followed by a torn tail never authorizes truncation or quarantine.
 
 The storage manifest and checkpoint `version` line (`hawdb-storage-v<N>`)
-follows the same rule: an intact version of that family other than the
-supported one returns `StorageFormatError::UnsupportedVersion { format:
+follows the same rule: an intact version of that family outside the reader's
+supported revisions returns `StorageFormatError::UnsupportedVersion { format:
 "storage manifest", found: N, supported }`; any other text is malformed.
+
+The outer manifest writer now emits `hawdb-storage-v3`, with the version line
+before graph binding fields. This reader accepts v1, v2 and v3; older readers
+explicitly refuse v3. Checkpoint and graph payload codecs remain v1.
+`GraphStore::storage_version()` and `Database::storage_version()` report the
+outer writer revision (v3), rather than a common revision for every payload.
+The engine-wide persistent format version advances from 7 to 8 because an
+older binary cannot open newly written manifests. Logical dumps remain the
+portable transfer mechanism; no automatic database recreation occurs.
+
+V3 permits adjacency to retain its independent, authenticated physical origin
+across node property updates. The canonical/spill/property bundle may be newer.
+Checkpoint coverage and the WAL replay boundary remain common to all families.
+See [incremental graph checkpoints](INCREMENTAL_GRAPH_CHECKPOINT.md) for the
+eligibility, reader pinning, reclamation and maintenance contracts.
+
+V2 separates checkpoint generation C and its logical commit from graph bundle
+generation G and source commit E. A relational-only checkpoint can carry all
+four graph families at their original G/E, with their original hashes and
+descriptor bindings, while writing the new catalog/relational checkpoint at C.
+Graph WAL changes, direct graph Catalog changes, missing admitted artifacts or
+non-default graph build configurations force a new uniform bundle in v2.
+V3 permits the explicitly bound adjacency exception described above. Current, previous, candidate and
+reader graph roots protect G during reclamation without retaining unrelated
+old relational checkpoint files. See [graph bundle carry](GRAPH_BUNDLE_CARRY.md)
+for invariants, recovery boundaries and qualification limits.
 
 Upgrade the reader to a release that supports the writer's codecs and features;
 do not downgrade a database containing features that the older reader lacks.
@@ -167,6 +196,78 @@ Format` workflow fails while they disagree and states in each release's notes
 whether it changed. Development formats still break without migrations;
 embedding hosts carry data across a change with a logical dump (export with
 the old release, import with the new one). See [LOGICAL_DUMP.md](LOGICAL_DUMP.md).
+
+Version 6 ([#1737](https://github.com/nowledge-co/hawdb/issues/1737)) stops
+writing the legacy full-row `relational.<generation>.hawdb` file at checkpoint.
+The checkpoint-bound relational row-page and overflow roots, which every
+version 5 checkpoint already published, carry the relational state, and a
+checkpoint writes only their changed generations. No codec, magic or version
+constant changes. Version 6 opens every database version 5 opens, including
+full-row files and WAL tails. Releases before 0.37 already cannot read the
+row-page v5 manifests that version 5 writes. See
+[Checkpoints without the full-row file](specs/ROW_PAGE_AND_DEMAND_PAGED_INDEX_SPEC.md#checkpoints-without-the-full-row-file).
+
+Version 7 ([#1641](https://github.com/nowledge-co/hawdb/issues/1641)) writes
+the outer manifest `hawdb-storage-v2` described above. No release shipped
+version 6: HawDB 0.37 is version 5, and 0.38.0 is the first release with
+version 7.
+
+Version 8 ([#1960](https://github.com/nowledge-co/hawdb/issues/1960)) writes
+the outer manifest `hawdb-storage-v3` described above. It is the first format
+change since 0.38.0; releases that support only v2 refuse a v3 manifest.
+
+Version 9 ([#2020](https://github.com/nowledge-co/hawdb/issues/2020)) adds an
+optional durable-manifest binding to a checkpoint block generation manifest.
+A block-bound generation replaces the monolithic canonical data artifact with
+immutable canonical segment blocks, a block table, paged block descriptors and
+a generation manifest; older readers cannot select that generation and refuse
+the format. The layout is opt-in during activation. A database that never
+selects it keeps the version 8 on-disk codecs, but its
+`PERSISTENT_FORMAT_VERSION` value is 9, so a version 8 reader refuses it. Keep a
+closed copy or a logical dump before opening it with a version 9 release.
+
+#### The first checkpoint by 0.38 or later is one-way
+
+HawDB 0.38 and later open a 0.37 database in place. Opening it, and commits
+that only append to the WAL, leave the v1 manifest in place; in measurements
+0.37 could still reopen the database. The first checkpoint by 0.38 through
+0.40 publishes a v2 manifest; from then on 0.37 and earlier refuse the database
+with `UnsupportedVersion { format: "storage manifest", found: 2, supported:
+1 }`. A release with persistent format 8 publishes a v3 manifest at its first
+checkpoint; releases that support only v2 refuse it with `found: 3, supported:
+2`, and 0.37 and earlier with `found: 3, supported: 1`. They change nothing,
+and the newer release still opens it, but there is no way back in place.
+
+An explicit `checkpoint()` is only one way this happens. None of the following
+needs a call from the host to checkpoint, and the first needs no write:
+
+- **Automatic checkpoints.** A writable handle checkpoints data that is not
+  yet covered by a checkpoint after
+  `DatabaseConfig::automatic_checkpoint_max_age` (60 seconds by default), and
+  earlier under WAL or storage pressure. A WAL tail that the old release left
+  behind counts. Leaving a 0.37 database open in 0.38 or later for a minute
+  can therefore be enough.
+- **Schema changes.** A commit that creates or alters a relational table
+  checkpoints before it returns, so a pending host `SchemaMigrationRegistry`
+  migration makes the upgrade one-way during open.
+- **Recovery** that must publish a row checkpoint before it returns a writable
+  handle, and branch operations that publish a checkpoint.
+
+Do not rely on avoiding these. Before the new release first opens the database
+for writing, keep a copy of the closed database directory or export a logical
+dump with the old release. A read-only open publishes no checkpoint.
+
+`DatabaseConfig::legacy_relational_checkpoint_file` does **not** keep a
+downgrade path. It writes the full-row file next to the row-page roots, but the
+checkpoint that writes it still publishes the current manifest
+(`hawdb-storage-v3` with persistent format 8), which older readers refuse
+before they read either. No released reader needs the file, and each checkpoint
+rewrites the complete relational state to produce it. To carry data back to an
+older release, export a logical dump with the newer release and import it with
+the older one. An import there is subject to that release's own limits: for
+example, releases through 0.40 cannot import a dump that holds the migration
+records of a host `SchemaMigrationRegistry`
+([#1975](https://github.com/nowledge-co/hawdb/issues/1975)).
 
 ### PostgreSQL partial indexes
 
@@ -294,6 +395,18 @@ Stable-ID mapping publication uses the same synced temp-file rename and parent
 directory sync boundary as checkpointed artifacts. It is intentionally outside
 the graph WAL: first physical export may create mapping entries, but that action
 does not mutate graph records or increase WAL replay work.
+
+Writable recovery holds the database directory lease while reclaiming abandoned
+checkpoint preparations. It also removes regular `.hawdb.tmp` files whose base
+names belong to known generation-bound storage artifacts, including the selected
+and older generations. These names are never published recovery inputs. A crash
+before their rename must not permanently prevent the next exclusive create
+([#1974](https://github.com/nowledge-co/hawdb/issues/1974)). The sweep synchronizes
+the directory before returning. Read-only admission leaves these files intact;
+unknown names, symbolic links and unexpected temporary-file directories remain
+untouched. Individual writers still refuse an existing unowned temporary file
+instead of truncating or deleting it during a live preparation.
+
 Search projection snapshots use the same temporary-file, file sync, atomic
 rename, and parent-directory sync boundary when `SearchIndex::checkpoint`
 publishes `search_projection.hawdb`; the snapshot uses the same zstd envelope
@@ -422,6 +535,14 @@ verification refusals are the typed, non-storage
 `HawDBError::SearchProjectionRebuildRefused`. See
 [`SEARCH_PROJECTION_REBUILD.md`](SEARCH_PROJECTION_REBUILD.md).
 
+A projection whose active manifest (one entry per segment and mutation run)
+reaches the 1 MiB limit readers admit needs that rebuild too. Publication
+refuses such a manifest before writing anything, and reading one written by an
+earlier release fails the same way, with the typed, non-storage
+`HawDBError::SearchProjectionRebuildRequired` (#2117). A failed incremental
+reader refresh keeps the previous reader serving and is reported in
+`runtime_status()`.
+
 A projection whose source epoch must catch up with graph commits that changed
 nothing it indexes (import bookkeeping, additive schema statements) is moved
 with `EmbeddedStoreHandle::advance_search_projection_source_epoch`. It
@@ -432,6 +553,17 @@ projection capture. A range with projected changes, a change-log gap or an
 unavailable range is refused with the typed, non-storage
 `HawDBError::SearchProjectionEpochAdvanceRefused`. See
 [`SEARCH_PROJECTION_EPOCH_ADVANCE.md`](SEARCH_PROJECTION_EPOCH_ADVANCE.md).
+
+Bounded catch-up (`catch_up_search_projection*`) publishes only a batch that
+reaches the pinned source head. A shorter prefix is refused with the typed,
+non-storage `HawDBError::SearchProjectionPrefixBehindSource`, and a source
+commit, graph delta or combined projection delta (including host-derived
+rows) larger than its per-batch limit with
+`HawDBError::SearchProjectionBatchBudgetExceeded`; neither poisons the handle
+and both keep their previous text. Probe first with
+`EmbeddedStoreHandle::search_projection_change_batch_probe(cap)` and catch up
+only with a budget whose batch `covers_source`. See
+[`REGISTERED_CONSUMER_CATCH_UP.md`](REGISTERED_CONSUMER_CATCH_UP.md#bounded-catch-up-refusals).
 
 A host can flag the search projection as stale from outside, for example
 after an external vector store rebuilt every embedding. Two methods do this:
@@ -472,6 +604,15 @@ SEARCH_PROJECTION_MANIFEST_FORMAT`) instead of `Storage`. Writers refuse to
 publish over such a selector. Version-1 selectors omit the version fields
 and keep their earlier bytes. The bump policy is in
 [`SEARCH_PROJECTION_MANIFEST_VERSION.md`](SEARCH_PROJECTION_MANIFEST_VERSION.md).
+
+Out-of-core generations that omit an over-bound field value set
+([#1746](https://github.com/nowledge-co/hawdb/issues/1746)) write
+`HAWDB_SEARCH_SEGMENTS_V4` segment descriptors and minimum reader version 4.
+HawDB 0.33.0 through 0.37.x support selector version 2 and refuse such a
+selector with `UnsupportedStorageFormat` (`format() ==
+SEARCH_PROJECTION_MANIFEST_FORMAT`, `found: 4`, `supported: 2`); 0.31.0 and
+0.32.0 predate the gate and report `Storage`. Generations whose descriptors
+keep every value set are written unchanged as V3 descriptors.
 
 ### WAL recovery
 
@@ -651,11 +792,21 @@ and the cold opens that reused a mount's verification.
 operations inside a batch, so a budgeted recovery either applies a complete
 batch record or rejects the open before applying the next record.
 
-Checkpoint reclamation keeps the current and previous generations plus every
-physical generation pinned by an active read transaction. Unpinned intermediate
-generations are reclaimed even while an older reader remains active. Reclamation
-also follows retained row-page, overflow-extent, and append manifests so shared
-physical artifacts outlive every reader that can still reference them.
+Checkpoint reclamation keeps the selected generation, every physical generation
+pinned by an active read transaction, and — under the default
+`CheckpointGenerationRetention::CurrentAndPrevious` — the immediately previous
+generation. Hosts that prefer disk over the previous-generation rollback
+fallback select `CurrentOnly` through `DatabaseConfig` or the lower-level
+`WalReplayConfig`; the post-publication sweep then reclaims every unpinned
+generation below the selected one, including the superseded graph bundle and
+WAL. Reader pins always override the policy, and unpinned intermediate
+generations are reclaimed even while an older reader remains active.
+Reclamation also follows retained row-page, overflow-extent, and append
+manifests so shared physical artifacts outlive every reader that can still
+reference them. The proposed block-level COW layout that would let current and
+previous graph generations share unchanged canonical/adjacency/property blocks
+is specified in [`BLOCK_COW_CHECKPOINT_SPEC.md`](specs/BLOCK_COW_CHECKPOINT_SPEC.md)
+and tracked by [#2020](https://github.com/nowledge-co/hawdb/issues/2020).
 
 An admitted branch keeps its private WAL beside `branch.head`
 (`branches/<id>/wal.<generation>.hawdb`), outside the data root. Each
@@ -688,8 +839,9 @@ checkpoint after recovery removes. Each WAL directory therefore holds at most
 the current and previous generation after a checkpoint.
 
 Every checkpoint of an admitted branch also publishes its closure (durable
-manifest, relational checkpoint, canonical/adjacency/property artifacts, row
-pages, index shadow, append segments) and a sealed root into the project's
+manifest, the legacy relational checkpoint when one is written,
+canonical/adjacency/property artifacts, row pages, index shadow, append
+segments) and a sealed root into the project's
 content-addressed object store (`branches/objects/objects/<kind>/<digest>`).
 A sealed root has no parent link, so a closure no longer referenced by any
 retained root is garbage. The same post-publication pass (foreground
@@ -700,7 +852,8 @@ nothing new to publish retries it only while debt remains. Liveness is the
 project-wide mark that explicit `reclaim_branch_storage` uses: the durable head
 of every non-deleted catalog branch, every catalog creation base root (a child
 or sibling starts from a sealed parent root that may be older than the parent's
-current head), and every root registered by a live owner (each runtime's head,
+current head; `main`'s own base, its bootstrap root, only until `main`'s head
+selects another root, see below), and every root registered by a live owner (each runtime's head,
 reader snapshots, prepared checkpoint candidates and handoffs, derived-artifact
 jobs). An active owner without a root registration defers the pass. The pass
 holds the catalog metadata lock, which serializes every object publication and
@@ -708,7 +861,20 @@ root registration, from its catalog read to its last removal; an automatic pass
 that finds the lock held is deferred rather than waiting behind a publication.
 The one publication outside that lock is the bootstrap of `main`
 (`initialize_immutable_root_head`), which runs before `main` is a `Ready`
-catalog branch; a sweep requires a `Ready` owner, so none can run yet. A
+catalog branch; a sweep requires a `Ready` owner, so none can run yet.
+Bootstrapping a database whose root already holds a legacy root-layout
+generation adopts those files into `main`'s bootstrap root by hard link. They
+are not a recovery fallback once the project selector replaced the legacy
+manifest (open, admission and doctor use the branch layout; an older
+single-root binary rejects the selector), so every writable open of a
+published project unlinks the adopted files named by the bootstrap root's
+checkpoint bindings, after synchronizing the project directory so the selector
+is durable first. Only single-component, generation-numbered artifact names
+whose file length matches the bound object are removed; earlier legacy
+generations the bootstrap did not adopt, legacy WAL files and other root files
+are left alone. The removal is idempotent: a crash or failure part way leaves
+the rest for the next open, and reclamation keeps the bootstrap root (and its
+list of names) until none remains. A
 writer's own pre-publication revalidation of its `Ready` record waits for the
 lock, so another owner's publication or sweep cannot fail its checkpoint as
 busy (branch admission still reports a held lock as busy).
@@ -765,11 +931,20 @@ storage-pressure snapshot (`object_reclamation_retry_required`,
 `EmbeddedStoreHandle::reclaim_branch_storage` / `Database::reclaim_branch_storage`
 retries it. A crash between head publication and removal leaves only
 unreachable objects for a later pass. After a checkpoint the store holds the
-selected head's closure, the closure of the head it superseded while the
-checkpoint source, the retired frontend or a handle's read publication still
-pins it (released by the next pass), every pinned reader and branch closure,
-and the catalog creation baseline of each branch (for `main`, the root it was
-created or bootstrapped from).
+selected head's closure, the closure of the head it superseded while a pinned
+reader or branch closure still references it, and the catalog creation
+baseline of each child branch. `main`'s catalog record keeps its bootstrap
+root digest (admission compares it with `main`'s head at physical generation
+1), but once `main`'s durable head selects another root that bootstrap root is
+no longer a reclamation root of its own: it stays only while a child forked
+from it, a pinned reader or a retained head still references it, or while a
+legacy root-layout file it adopted remains at the project root
+([#2162](https://github.com/nowledge-co/hawdb/issues/2162)); its absence is
+then not integrity damage. Under `CurrentOnly`, a manual checkpoint discards the automatic owner's
+parked source before publication; that stale source would otherwise pin the
+superseded immutable root through the sweep. The next automatic attempt
+recaptures the advanced runtime. The default mode keeps the parked source and
+its previous-generation fallback unchanged.
 
 `DatabaseTransaction` owns a transaction-private COW graph workspace. Each
 Cypher mutation is applied to that workspace immediately, so later Cypher reads
@@ -898,8 +1073,10 @@ epoch, the WAL replay start LSN, and the next WAL LSN. This does not provide an
 in-place page-version chain. Read snapshots share immutable COW map pages and
 immutable canonical segment readers. A
 checkpoint retains all old generations while any snapshot reader is pinned;
-after the last pin is released, a later checkpoint keeps the current and
-immediately previous generations and reclaims older files.
+after the last pin is released, a later checkpoint applies
+`CheckpointGenerationRetention`: the default keeps the current and immediately
+previous generations, while `CurrentOnly` keeps only the selected generation.
+Either policy reclaims older files.
 `Database::storage_reclamation_watermark` exposes the same boundary in
 structured form: current commit epoch, optional checkpoint epoch and checkpoint commit epoch, active
 oldest reader epoch, computed safe reclaim commit epoch, and whether the store
@@ -939,6 +1116,38 @@ WAL replay entry bound.
 `DatabaseConfig::storage_residency_mode` selects materialized, out-of-core, or
 automatic checkpoint loading. Automatic mode materializes small canonical
 artifacts and retains larger artifacts behind a bounded `SegmentCache`.
+Hosts can set `auto_materialize_checkpoint_bytes` (default 64 MiB) to
+adjust the automatic crossover, or select `OutOfCore` explicitly. The
+`segment_cache_capacity_bytes` field (default 256 MiB) bounds retained
+storage pages. Smaller caches save memory and can increase I/O, especially
+when queries revisit more pages than the cache can retain. Set the policy when
+opening the database, including through `HawDBEmbeddedOpenOptions::config`
+or `EmbeddedStoreOpenOptions::with_database_config`.
+
+```rust
+use hawdb::{Database, DatabaseConfig, StorageResidencyMode};
+
+let config = DatabaseConfig {
+    storage_residency_mode: StorageResidencyMode::OutOfCore,
+    segment_cache_capacity_bytes: 16 * 1024 * 1024,
+    ..DatabaseConfig::default()
+};
+let db = Database::open_with_config("graph.hawdb", config)?;
+# Ok::<(), hawdb::HawDBError>(())
+```
+
+Use `storage_residency_report()` to compare cache residency, misses,
+evictions and live graph deltas, and sample process RSS separately. A storage
+cache budget covers cache-owned pages. Materialized rows, in-flight queries
+and other components have separate memory costs. Hosts can coordinate runtime
+admission across multiple embedded governors with a shared
+`ProcessMemoryPolicy` and fresh process RSS samples.
+
+A fused projection with a required `id(n) = ...` bound can use a
+`NodeIdSeek`. The seek checks the label of the visible node before decoding
+the needed properties, then applies the residual predicate. `EXPLAIN ANALYZE`
+reports the identity pruning strategy and visited candidates.
+
 Canonical node, relationship, adjacency, exact-property, executor, search
 projection, analytics, and checked snapshot-export paths use owned iterators so
 a scan holds at most one decoded segment plus its caller-owned batch or TopN.
@@ -1055,6 +1264,19 @@ Out-of-core writes copy only touched base records into a mutable delta. Both
 foreground WAL append and recovery replay check
 `max_out_of_core_delta_bytes` before applying a complete mutation batch. The
 admission failure is explicit and never appends or applies a partial batch.
+It is the typed `HawDBError::OutOfCoreDeltaLimitExceeded` (code
+`out_of_core_delta_limit_exceeded`, #2093). It is retryable exactly when the
+same batch is admitted once a checkpoint has emptied the delta: on a live
+commit its estimate alone must stay below the storage-pressure deferral
+threshold (90% of the limit, rounded up). A replay refusal, at open or inside
+a checkpoint, is never retryable: the WAL's recovered delta exceeds
+`max_out_of_core_delta_bytes`, so reopen with a larger limit instead of
+retrying.
+The resident delta is bounded by this limit alone, not by the runtime
+governor, including the tail a checkpoint catch-up replays: its governor
+charge ends when the frontend adopts it. See "The catch-up tail and resident
+delta" in [CHECKPOINT_WORKING_MEMORY_FLOOR.md](CHECKPOINT_WORKING_MEMORY_FLOOR.md)
+(#2124).
 `StorageResidencyReport` exposes canonical bytes and row counts, delta rows and
 estimated bytes, the configured delta limit, statistics freshness, and cache
 resident, pinned, hit, miss, eviction, admission-rejection, and digest-mismatch
@@ -1068,7 +1290,17 @@ space is sampled on the first append and after each 64 MiB of admitted WAL
 writes; cached samples are reduced by the WAL bytes written since the probe, so
 the hot commit path does not perform one filesystem query per mutation. A probe
 failure or non-admitting pressure state rejects the mutation before the WAL can
-grow and reports a stable pressure reason code.
+grow and reports a stable pressure reason code. A rejection because the WAL reached
+`max_wal_bytes` is the typed `HawDBError::WalLimitExceeded` (code
+`wal_limit_exceeded`, #2093), retryable exactly when the append's record plus
+the WAL file header stays below the WAL deferral threshold, i.e. it is
+admitted on the fresh WAL a checkpoint starts; the other rejections remain
+`Storage`. `storage_pressure_snapshot()` reports both deferral thresholds in
+bytes, `wal_defer_bytes` and `delta_defer_bytes` (`None` without a limit): a
+write whose projected WAL or delta reaches one is deferred, below it is
+admitted as far as that limit goes. Hosts schedule proactive checkpoints
+against these values, not against `max_wal_bytes` /
+`max_out_of_core_delta_bytes`.
 
 The ignored
 `larger_than_cache_query_reports_process_and_storage_resource_evidence` test is
@@ -1800,6 +2032,30 @@ other work holds the capacity or the host is short of memory: drop the request
 and retry it later unchanged. When it is false, the request can never fit the
 configured limits.
 
+Background maintenance that the local QoS policy or scheduler defers or
+rejects is reported the same way
+([#1926](https://github.com/nowledge-co/hawdb/issues/1926)). This covers the
+`*_background_*` and `*_scheduled_background_*` entry points (search
+projection deltas, rebuilds and metadata repair, artifact jobs, schema and
+index maintenance, adjacency consolidation, optimizer statistics, storage
+checkpoints, HawDB Lightning bootstrap export and graph analytics), the
+automatic checkpoint owner, and `LocalQosPolicy::admit_or_refuse` and
+`LocalQosScheduler::try_start_or_refuse`. Every QoS budget code
+(`per_work_limit_exceeded`, `total_background_limit_exceeded`,
+`class_background_limit_exceeded`, `tenant_budget_exceeded`) maps to the
+governor code `background_task_saturated`. For these refusals `requested` is the
+request's estimated background operations. `available` is the operations the
+refusing limit has left: the whole limit for a per-work limit, and 0 for a
+tenant budget, which the caller's hint owns rather than the policy. A deferral
+is `retryable` unless the request is larger than the refusing limit itself,
+which is always true of a per-work limit refusal. A rejection is never
+retryable. A policy with `background_enabled: false` is configuration, not
+load, so it returns `HawDBError::CapabilityUnavailable(BackgroundMaintenance)`
+instead (Python `CapabilityError`, C ABI `capability_unavailable`). These
+refusals used to be `storage error: background ... deferred: <reason>`. Use
+`QosAdmission`'s `code()` and `reason()` on the caller-owned ranking APIs when
+the policy's own wording is needed.
+
 A handle's default governor is detected from the host
 (`RuntimeGovernor::detect`). Unless its resources are pinned, admission
 re-samples host and cgroup memory at most once per second, the same default
@@ -1897,9 +2153,16 @@ For compare-and-publish, read it inside the write transaction with
 at the transaction's base snapshot and makes the commit conditional on it. The
 check runs under the commit's exclusive access. If a graph-changing commit was
 published after that snapshot, the commit fails with the retryable
-`HawDBError::TransactionConflict { key: "graph_change_commit_epoch", .. }` and
-writes nothing. Concurrent relational-only commits never cause this refusal,
-and neither do the transaction's own graph writes.
+`HawDBError::TransactionConflict` whose `key` is
+`hawdb::GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY` (`"graph_change_commit_epoch"`)
+and writes nothing. Concurrent relational-only commits never cause this
+refusal, and neither do the transaction's own graph writes.
+
+Hosts that must tell this refusal apart from other transaction conflicts use
+`HawDBError::is_graph_change_conflict()` or compare the key with the constant,
+not a string literal. The key value is stable. It names the conflict, not the
+`graph_change_commit_epoch` field of `EmbeddedRuntimeStatus`, which reports
+the epoch value itself.
 
 ## Relationship Locality
 
@@ -2095,16 +2358,26 @@ are not touched until final-page hydration. `SearchOutOfCoreReader::hydrate_docu
 provides the same row and payload budgets for projection-owned source chunks or
 other payloads.
 
-Final-page hit hydration has two levels (`SearchHitHydration`). The default
+Final-page hit hydration has three levels (`SearchHitHydration`). The default
 `Documents` level returns metadata fields, matched terms/spans and the vector
-score recomputed from the stored embedding. Vector-only requests without query
-terms have no matched spans, so they read only the hit's metadata sidecar
-segment and its own binary vector row instead of the full document payload;
-the hits are identical. This covers Knowledge Retrieval and Cypher vector seeds
-in vector mode. `SearchOutOfCoreReader::search_with_hydration(..,
-SearchHitHydration::ScoresOnly)` skips hydration entirely for callers that only
-consume IDs and scores; its hits carry the ranking scores and no metadata or
-matched terms.
+score recomputed from the stored embedding. Requests without query terms have
+no matched spans, so they read only the hit's metadata sidecar segment and its
+own binary vector row instead of the full document payload; the hits are
+identical. This covers Knowledge Retrieval and Cypher vector seeds in vector
+mode. `SearchOutOfCoreReader::search_with_hydration(..,
+SearchHitHydration::Metadata)` takes that sidecar path for every mode: its hits
+equal `Documents` hits with empty `matched_terms` and `matched_spans`, and no
+document payload is read or decoded. `SearchHitHydration::ScoresOnly` skips
+hydration entirely for callers that only consume IDs and scores; its hits carry
+the ranking scores and no metadata or matched terms. `Documents` stays the
+default of `search_with_options`, so existing callers keep their matched
+terms/spans; callers that do not display them opt out explicitly.
+
+Matched terms and spans come from one analyzer pass over each hit's title and
+content (plus its tokenized metadata fields for terms): the analyzer already
+emits each word's identifier tokens together, so a span's terms need no second
+analysis of the word. The result equals the earlier whole-document plus
+per-word analysis, which tests keep as a reference.
 
 The read report separates metadata-sidecar, vector-sidecar, and hydration
 payload bytes, and also exposes range reads, peak decoded sidecar and full
@@ -2121,7 +2394,18 @@ production read owner. `EmbeddedStoreOpenOptions::with_qualified_out_of_core_sea
 is the production read-owner boundary: it accepts explicit reader budgets and
 opens through the production qualification constructor only after the release
 identity, projection generation, source graph epoch, and opened graph commit
-epoch match. The admitted embedded handle then uses that pinned generation for
+epoch match. A mismatch is a stale or insufficient qualification, not
+storage damage, and refuses the open before anything is changed: an opened
+graph at another commit epoch than the qualification's canonical one (for
+example after a write between qualification and open) returns
+`HawDBError::SearchProductionQualificationGraphEpochMismatch`, and a report
+that does not qualify the opened projection for the release (another
+generation, source epoch or release identity, or unready evidence) returns
+`HawDBError::SearchProductionQualificationRefused` with its blocker codes.
+Neither poisons anything, and both keep their previous `storage error:` text;
+catch the projection up, qualify it again and reopen (#1932). Damaged
+projection files still fail the reader's own open checks as `StorageIntegrity`
+or `Storage`. The admitted embedded handle then uses that pinned generation for
 candidate search, bounded hydration, Knowledge Retrieval graph-context
 expansion, and Cypher vector seed reads without opening the full-residency
 index. Production traffic activation remains gated on representative

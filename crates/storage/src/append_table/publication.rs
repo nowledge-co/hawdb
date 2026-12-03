@@ -17,6 +17,8 @@ use crate::background::CheckpointWorkContext;
 
 mod checkpoint;
 mod manifest_encoding;
+mod retention;
+pub(crate) use retention::{AppendRetentionCursor, AppendRetentionStep};
 
 use super::binary::{
     compare_rows, read_u16_at as read_u16, read_u32_at as read_u32, read_u64_at as read_u64,
@@ -1289,6 +1291,105 @@ mod tests {
                 RelationalValue::BigInt(sequence),
             ]),
         }
+    }
+
+    #[test]
+    fn retention_cursor_checks_large_manifests_incrementally_and_obeys_cancellation() {
+        use hawdb_qos::{RuntimeCancellationToken, RuntimeTaskContext};
+        let directory = directory("retention-cursor");
+        fs::create_dir_all(&directory).unwrap();
+        let config = AppendPublicationConfig::default();
+        let mut manifest = AppendGenerationManifest {
+            generation: 2048,
+            source_commit_epoch: 2048,
+            previous_generation: Some(2047),
+            root_set_digest: integrity_digest(&[]).sha256,
+            schemas: BTreeMap::from([("events".to_string(), schema())]),
+            generated_order_watermarks: BTreeMap::from([("events".to_string(), 42)]),
+            segments: (1..=2048)
+                .map(|generation| AppendSegmentBinding {
+                    generation,
+                    source_commit_epoch: generation,
+                    artifact: AppendSegmentArtifactMetadata {
+                        encoded_len: 1,
+                        encoded_crc32c: 0,
+                        encoded_sha256: integrity_digest(&[0]).sha256,
+                    },
+                })
+                .collect(),
+        };
+        let payload = encode_manifest_payload(&manifest, config).unwrap();
+        manifest.root_set_digest = integrity_digest(&payload).sha256;
+        let encoded = encode_manifest_with_payload(&manifest, payload, config).unwrap();
+        assert!(encoded.len() > 64 * 1024);
+        let path = directory.join(append_generation_manifest_file(manifest.generation));
+        fs::write(&path, &encoded).unwrap();
+        let expected = AppendGenerationManifest::read_generation(&directory, 2048, config).unwrap();
+        let mut cursor = AppendRetentionCursor::open(&directory, 2048, config).unwrap();
+        let token = RuntimeCancellationToken::new();
+        let work = CheckpointWorkContext::new(RuntimeTaskContext::without_deadline(token.clone()));
+        assert!(matches!(
+            cursor.advance(&work).unwrap(),
+            AppendRetentionStep::Pending
+        ));
+        token.cancel();
+        assert!(matches!(
+            cursor.advance(&work),
+            Err(AppendTableError::Stopped(_))
+        ));
+        let work = CheckpointWorkContext::new(RuntimeTaskContext::default());
+        let mut actual = Vec::new();
+        let mut steps = 1;
+        loop {
+            steps += 1;
+            match cursor.advance(&work).unwrap() {
+                AppendRetentionStep::Pending => {}
+                AppendRetentionStep::Generation(generation) => actual.push(generation),
+                AppendRetentionStep::Complete => break,
+            }
+        }
+        assert!(steps > 2048);
+        assert_eq!(
+            actual,
+            expected
+                .segments
+                .iter()
+                .map(|s| s.generation)
+                .collect::<Vec<_>>()
+        );
+        // Both decoders reject corrupt identity/counts/checksums and payload.
+        for offset in [
+            0,
+            8,
+            12,
+            28,
+            36,
+            40,
+            44,
+            52,
+            84,
+            120,
+            124,
+            128,
+            encoded.len() - 1,
+        ] {
+            let mut damaged = encoded.clone();
+            damaged[offset] ^= 0x80;
+            assert!(decode_manifest(&damaged, config).is_err());
+            fs::write(&path, damaged).unwrap();
+            let rejected = match AppendRetentionCursor::open(&directory, 2048, config) {
+                Err(_) => true,
+                Ok(mut cursor) => loop {
+                    match cursor.advance(&work) {
+                        Err(_) => break true,
+                        Ok(AppendRetentionStep::Complete) => break false,
+                        Ok(_) => {}
+                    }
+                },
+            };
+            assert!(rejected, "accepted corruption at {offset}");
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
