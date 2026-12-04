@@ -40,8 +40,8 @@ publish the GitHub Release, with **Set as a pre-release** checked only for a
 
 | Target | Archive | npm package | Built on | Minimum runtime |
 | --- | --- | --- | --- | --- |
-| macOS arm64 | `hawdb-ffi-<version>-aarch64-apple-darwin.tar.gz` | `@nowledge/hawdb-ffi-darwin-arm64` | `macos-15` | macOS 11.0 |
-| macOS x86-64 | `hawdb-ffi-<version>-x86_64-apple-darwin.tar.gz` | `@nowledge/hawdb-ffi-darwin-x64` | `macos-15-intel` | macOS 11.0 |
+| macOS arm64 | `hawdb-ffi-<version>-aarch64-apple-darwin.tar.gz` | `@nowledge/hawdb-ffi-darwin-arm64` | `macos-26` | macOS 11.0 |
+| macOS x86-64 | `hawdb-ffi-<version>-x86_64-apple-darwin.tar.gz` | `@nowledge/hawdb-ffi-darwin-x64` | `macos-26-intel` | macOS 11.0 |
 | Linux x86-64, glibc | `hawdb-ffi-<version>-x86_64-unknown-linux-gnu.tar.gz` | `@nowledge/hawdb-ffi-linux-x64-gnu` | `ubuntu-24.04` | glibc 2.34 |
 | Linux AArch64, glibc | `hawdb-ffi-<version>-aarch64-unknown-linux-gnu.tar.gz` | `@nowledge/hawdb-ffi-linux-arm64-gnu` | `ubuntu-24.04-arm` | glibc 2.34 |
 | Windows x86-64, MSVC | `hawdb-ffi-<version>-x86_64-pc-windows-msvc.zip` | `@nowledge/hawdb-ffi-win32-x64-msvc` | `windows-2025` | Windows 10; Visual C++ runtime |
