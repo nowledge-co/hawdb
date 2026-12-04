@@ -55,6 +55,11 @@ class PowerLossShardTests(unittest.TestCase):
                 SHARD.PREFIX + "recovery",
                 SHARD.PREFIX + "retained_branch",
             ]
+            + [
+                prefix + "case"
+                for prefixes in SHARD.REMAINING_SHARDS.values()
+                for prefix in prefixes
+            ]
         )
         self.discovery = "\n".join(name + ": test" for name in self.names) + "\n"
 
@@ -78,6 +83,7 @@ class PowerLossShardTests(unittest.TestCase):
                 *SHARD.RECOVERY_CASES,
                 *SHARD.PUBLICATION_CASES,
                 *SHARD.FAMILY_SHARDS,
+                *SHARD.REMAINING_SHARDS,
                 "remaining",
             ]:
                 with self.subTest(shard=shard):
@@ -113,6 +119,7 @@ class PowerLossShardTests(unittest.TestCase):
                         or shard in SHARD.PUBLICATION_CASES
                         or shard == "branch-gc"
                         or shard == "remaining"
+                        or shard in SHARD.REMAINING_SHARDS
                     ):
                         self.assertEqual(arguments[0], "--exact")
                         exact_names = [test_filter, *arguments[1:]]
@@ -185,7 +192,7 @@ class PowerLossShardTests(unittest.TestCase):
         weekly = (root / ".github/workflows/ci.yml").read_text()
         native = (root / ".github/workflows/native-bindings.yml").read_text()
         self.assertCountEqual(
-            re.findall(r"shard: (recovery-[a-z-]+)", weekly), SHARD.RECOVERY_CASES
+            re.findall(r'"shard": "(recovery-[a-z-]+)"', weekly), SHARD.RECOVERY_CASES
         )
         self.assertCountEqual(
             re.findall(r"consumers-(recovery-[a-z-]+)", native), SHARD.RECOVERY_CASES
@@ -199,7 +206,7 @@ class PowerLossShardTests(unittest.TestCase):
         }
         self.assertEqual(actual, set(SHARD.PUBLICATION_CASES.values()))
         self.assertCountEqual(
-            re.findall(r"shard: (publication-[a-z-]+)", weekly), SHARD.PUBLICATION_CASES
+            re.findall(r'"shard": "(publication-[a-z-]+)"', weekly), SHARD.PUBLICATION_CASES
         )
         self.assertCountEqual(
             re.findall(r"consumers-(publication-[a-z-]+)", native), SHARD.PUBLICATION_CASES
@@ -210,22 +217,23 @@ class PowerLossShardTests(unittest.TestCase):
         actual = {name for name in re.findall(r"#\[test\]\s+fn ([a-z_]+)\(", automatic)}
         self.assertEqual(actual, set(SHARD.AUTOMATIC_CASES.values()))
         self.assertCountEqual(
-            re.findall(r"shard: ((?:head|root|wal-sync|manifest)-[a-z-]+)\n", weekly),
+            re.findall(r'"shard": "((?:head|root|wal-sync|manifest)-[a-z-]+)"', weekly),
             SHARD.AUTOMATIC_CASES,
         )
         for shard in SHARD.FAMILY_SHARDS:
-            self.assertEqual(weekly.count(f"shard: {shard}\n"), 1)
+            self.assertEqual(weekly.count(f'"shard": "{shard}"'), 1)
         self.assertCountEqual(
-            re.findall(r"- os: windows-latest\s+shard: ([a-z-]+)", weekly),
+            re.findall(r'"os": "windows-latest", "shard": "([a-z-]+)"', weekly),
             [
                 *SHARD.AUTOMATIC_CASES,
                 *SHARD.RECOVERY_CASES,
                 *SHARD.PUBLICATION_CASES,
                 *SHARD.FAMILY_SHARDS,
+                *SHARD.REMAINING_SHARDS,
                 "remaining",
             ],
         )
-        self.assertEqual(weekly.count("shard: full\n"), 2)
+        self.assertEqual(weekly.count('"shard": "full"'), 2)
 
     def test_automatic_runtime_matrix_requires_all_configurations_and_completion(self):
         all_combinations = []

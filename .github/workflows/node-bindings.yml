@@ -98,8 +98,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, platform: darwin-arm64, library: libhawdb_node.dylib }
-          - { os: macos-15-intel, platform: darwin-x64, library: libhawdb_node.dylib }
+          - { os: macos-26, platform: darwin-arm64, library: libhawdb_node.dylib }
+          - { os: macos-26-intel, platform: darwin-x64, library: libhawdb_node.dylib }
           - { os: ubuntu-24.04, platform: linux-x64-gnu, library: libhawdb_node.so }
           - { os: ubuntu-24.04-arm, platform: linux-arm64-gnu, library: libhawdb_node.so }
           - { os: windows-2025, platform: win32-x64-msvc, library: hawdb_node.dll }

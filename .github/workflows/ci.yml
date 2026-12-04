@@ -8,6 +8,10 @@ on:
         type: choice
         options: [all, runtime, power-loss]
         default: all
+      power_loss_shard:
+        description: Run only these branch power-loss shards (comma-separated, for example "remaining,reclamation"); empty runs every shard
+        type: string
+        default: ""
   schedule:
     # Scheduled workflows run the latest revision of the default branch (main).
     - cron: "37 3 * * 1"
@@ -131,7 +135,7 @@ jobs:
           - target: linux-aarch64
             runner: ubuntu-24.04-arm
           - target: macos-aarch64
-            runner: macos-15
+            runner: macos-26
           - target: windows-x86_64
             runner: windows-2025
     steps:
@@ -270,8 +274,61 @@ jobs:
           path: storage-resource-results
           if-no-files-found: error
 
+  power-loss-shards:
+    if: ${{ inputs.scope != 'runtime' }}
+    name: Select branch power-loss shards
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+    steps:
+      - id: select
+        env:
+          SHARD: ${{ inputs.power_loss_shard }}
+          ALL: |
+            [
+              {"os": "ubuntu-24.04", "shard": "full"},
+              {"os": "macos-latest", "shard": "full"},
+              {"os": "windows-latest", "shard": "head-every-write"},
+              {"os": "windows-latest", "shard": "head-checkpoint"},
+              {"os": "windows-latest", "shard": "manifest-every-write"},
+              {"os": "windows-latest", "shard": "manifest-checkpoint"},
+              {"os": "windows-latest", "shard": "root-every-write"},
+              {"os": "windows-latest", "shard": "root-checkpoint"},
+              {"os": "windows-latest", "shard": "wal-sync-every-write"},
+              {"os": "windows-latest", "shard": "wal-sync-checkpoint"},
+              {"os": "windows-latest", "shard": "remaining"},
+              {"os": "windows-latest", "shard": "reclamation"},
+              {"os": "windows-latest", "shard": "checkpoint-cuts"},
+              {"os": "windows-latest", "shard": "consumer-publication"},
+              {"os": "windows-latest", "shard": "search-publication"},
+              {"os": "windows-latest", "shard": "branch-gc"},
+              {"os": "windows-latest", "shard": "abandonment"},
+              {"os": "windows-latest", "shard": "recovery-births"},
+              {"os": "windows-latest", "shard": "recovery-unselected"},
+              {"os": "windows-latest", "shard": "recovery-selected"},
+              {"os": "windows-latest", "shard": "recovery-lost-sql-link"},
+              {"os": "windows-latest", "shard": "recovery-lost-sql-selector"},
+              {"os": "windows-latest", "shard": "recovery-lost-nodes-link"},
+              {"os": "windows-latest", "shard": "recovery-lost-nodes-selector"},
+              {"os": "windows-latest", "shard": "publication-artifacts"},
+              {"os": "windows-latest", "shard": "publication-selectors"},
+              {"os": "windows-latest", "shard": "publication-barriers"}
+            ]
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          rows = json.loads(os.environ["ALL"])
+          wanted = {name.strip() for name in os.environ.get("SHARD", "").split(",") if name.strip()}
+          unknown = wanted - {row["shard"] for row in rows}
+          if unknown:
+              raise SystemExit(f"unknown power-loss shards {sorted(unknown)}")
+          selected = [row for row in rows if not wanted or row["shard"] in wanted]
+          print("include=" + json.dumps(selected))
+          PY
+
   branch-power-loss:
     if: ${{ inputs.scope != 'runtime' }}
+    needs: power-loss-shards
     name: Branch Power Loss (${{ matrix.os }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -280,57 +337,7 @@ jobs:
       matrix:
         # Native execution checks the implementation under explicit barrier
         # assumptions; it does not certify Windows directory-flush semantics.
-        include:
-          - os: ubuntu-24.04
-            shard: full
-          - os: macos-latest
-            shard: full
-          - os: windows-latest
-            shard: head-every-write
-          - os: windows-latest
-            shard: head-checkpoint
-          - os: windows-latest
-            shard: manifest-every-write
-          - os: windows-latest
-            shard: manifest-checkpoint
-          - os: windows-latest
-            shard: root-every-write
-          - os: windows-latest
-            shard: root-checkpoint
-          - os: windows-latest
-            shard: wal-sync-every-write
-          - os: windows-latest
-            shard: wal-sync-checkpoint
-          - os: windows-latest
-            shard: remaining
-          - os: windows-latest
-            shard: consumer-publication
-          - os: windows-latest
-            shard: search-publication
-          - os: windows-latest
-            shard: branch-gc
-          - os: windows-latest
-            shard: abandonment
-          - os: windows-latest
-            shard: recovery-births
-          - os: windows-latest
-            shard: recovery-unselected
-          - os: windows-latest
-            shard: recovery-selected
-          - os: windows-latest
-            shard: recovery-lost-sql-link
-          - os: windows-latest
-            shard: recovery-lost-sql-selector
-          - os: windows-latest
-            shard: recovery-lost-nodes-link
-          - os: windows-latest
-            shard: recovery-lost-nodes-selector
-          - os: windows-latest
-            shard: publication-artifacts
-          - os: windows-latest
-            shard: publication-selectors
-          - os: windows-latest
-            shard: publication-barriers
+        include: ${{ fromJSON(needs.power-loss-shards.outputs.include) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7

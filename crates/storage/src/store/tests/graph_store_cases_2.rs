@@ -3148,3 +3148,75 @@ fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
     ];
     assert!(wal_ops_touched_records(&ddl).is_none());
 }
+
+/// A non-branch store whose checkpoint fails once the manifest write has
+/// begun must refuse further writes: the published manifest may already
+/// select the next WAL generation while the handle still appends to the old
+/// one, so a write acknowledged afterwards could be lost on reopen. A reopen
+/// recovers every write acknowledged before the failure.
+#[test]
+fn non_branch_checkpoint_failure_after_manifest_write_refuses_writes_until_reopen() {
+    enum Failure {
+        PublishedFailpoint,
+        DirectorySyncAfterRename,
+        ReplaceBeforeRename,
+    }
+    for (name, failure) in [
+        ("published", Failure::PublishedFailpoint),
+        ("dir_sync", Failure::DirectorySyncAfterRename),
+        ("replace", Failure::ReplaceBeforeRename),
+    ] {
+        let path = unique_test_dir(&format!("non_branch_manifest_failure_{name}"));
+        {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+            assert!(store.durable.as_ref().unwrap().branch_runtime.is_none());
+            store
+                .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+                .unwrap();
+            let error = match failure {
+                Failure::PublishedFailpoint => {
+                    set_checkpoint_failpoint(Some(CheckpointPublishStage::ManifestPublished));
+                    let error = store.checkpoint(&catalog).unwrap_err();
+                    set_checkpoint_failpoint(None);
+                    error
+                }
+                Failure::DirectorySyncAfterRename => {
+                    crate::durable_manifest::fail_next_manifest_sync_after_rename();
+                    store.checkpoint(&catalog).unwrap_err()
+                }
+                Failure::ReplaceBeforeRename => {
+                    let _guard = crate::durability::fail_durable_replace_for_destination(
+                        "manifest.hawdb",
+                    );
+                    store.checkpoint(&catalog).unwrap_err()
+                }
+            };
+            assert!(
+                matches!(error, HawDBError::StorageIntegrity(_)),
+                "{name}: {error:?}"
+            );
+            assert!(store.storage_handle_poisoned(), "{name}");
+            let refused = store
+                .create_node(&mut catalog, "Memory", properties([("id", Value::Int(2))]))
+                .unwrap_err();
+            assert!(refused.to_string().contains("poisoned"), "{name}: {refused}");
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+        assert_eq!(store.commit_epoch(), 1, "{name}");
+        let memory = catalog.label_id("Memory").unwrap();
+        assert_eq!(store.scan_nodes(Some(memory)).count(), 1, "{name}");
+        // The reopened handle writes and checkpoints normally.
+        store
+            .create_node(&mut catalog, "Memory", properties([("id", Value::Int(3))]))
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open(&path, &mut catalog).unwrap();
+        let memory = catalog.label_id("Memory").unwrap();
+        assert_eq!(store.scan_nodes(Some(memory)).count(), 2, "{name}");
+    }
+}

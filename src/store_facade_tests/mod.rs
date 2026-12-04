@@ -20,6 +20,7 @@
 //! delegate to storage's public, doc-hidden support API.
 
 mod checkpoint_parse_order_tests;
+mod checkpoint_publication_tests;
 mod derived_repair_tests;
 mod doctor_tests;
 mod envelope_recovery_tests;
