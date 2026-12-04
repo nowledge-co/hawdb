@@ -13,7 +13,7 @@ under `hawdb-vector-projection` default and `storage-io` features:
   front, while clean-state `Scratch::reset` still enforces task cancellation.
 - `Seen::Sparse32` updates existing ordinals without inflating load, grows by
   4x without losing states, and promotes seamlessly to `Seen::Dense` once
-  `next_slots * 32 > count` (above the 128 KiB direct-dense threshold), with
+  `next_slots * 16 > count` (above the 128 KiB direct-dense threshold), with
   chunked cancellation/deadline checks across allocation, initialization, and
   collision-bounded migration.
 - `Seen::Dense` skips `reset` on clean fresh scratches (`!dirty`) and cleanly
@@ -31,9 +31,10 @@ under `hawdb-vector-projection` default and `storage-io` features:
   without attempting to compute `sparse_slots(usize::MAX)`.
 - `benches/diskann_scratch_latency.rs` is a manual non-`cfg(test)` Cargo bench
   (`harness = false`) using only public APIs to measure production-library
-  p50/p95 latencies across repeated rounds with Top-10 hit digests and
-  brute-force recall@10 on a persisted 150,000-node x 32d `FileDiskAnn`
-  promotion graph.
+  p50/p95 latencies across repeated rounds (both `task: None` and a deadline-
+  and cancellation-bound `RuntimeTaskContext`) with Top-10 hit digests,
+  per-query tail breakdown for `unfiltered_beam32`, and brute-force recall@10
+  on a persisted 150,000-node x 32d `FileDiskAnn` promotion graph.
 - `diskann::benchmark::diskann_scratch_benchmark` and
   `diskann::benchmark::diskann_large_vamana_150k_benchmark` are `#[ignore]`
   manual `#[cfg(test)]` `--release` drivers reporting exact `peak_scratch`

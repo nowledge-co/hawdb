@@ -7,9 +7,13 @@
 //! Because this is a Cargo `[[bench]]` target (`harness = false`), it links the
 //! exact production `hawdb-vector-projection` library without `cfg(test)` peak
 //! instrumentation and uses only public APIs (`search_diskann`, `FileDiskAnn`,
-//! `DiskAnnIndex`, `CandidateSet`). The exact same file runs unmodified against
-//! baseline `71bf4f3a7` after adding the `[[bench]]` entry to
-//! `crates/vector-projection/Cargo.toml`.
+//! `DiskAnnIndex`, `CandidateSet`, `RuntimeTaskContext`). The exact same file
+//! runs unmodified against baseline `origin/main` after adding the `[[bench]]`
+//! entry to `crates/vector-projection/Cargo.toml`.
+//!
+//! Measures both `task_none` (`task: None`) and `task_bound` (a real deadline-
+//! and cancellation-enabled `RuntimeTaskContext::with_timeout`), and prints
+//! per-query tail medians for the highest-visit `unfiltered_beam32` queries.
 //!
 //! Replay:
 //! ```console
@@ -19,7 +23,7 @@
 //! ```
 
 use hawdb_core::vector::PreparedVectorQuery;
-use hawdb_core::VectorDistance;
+use hawdb_core::{RuntimeTaskContext, VectorDistance};
 #[cfg(feature = "storage-io")]
 use hawdb_storage::file_io::File;
 use hawdb_vector_projection::diskann::{
@@ -33,7 +37,7 @@ use std::hint::black_box;
 use std::io::BufWriter;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const COUNT: usize = 150_000;
 const DIM: usize = 32;
@@ -137,84 +141,119 @@ fn measure_production_graph(
         .map(|(_, q)| exact_top_k_ids(entries, q, Some(&allow_25pct), TOP_K))
         .collect();
 
-    for &beam_width in &[16usize, 32, 128] {
-        let options = DiskAnnSearchOptions {
-            beam_width,
-            max_visited: graph.len(),
-            max_working_bytes: 64 << 20,
-            task: None,
-            result_bound: None,
-        };
-        for (filter_name, candidates, truths) in [
-            ("unfiltered", None, &truth_unfiltered),
-            (
-                "filtered25",
-                Some(CandidateSet {
-                    ids: &allow_25pct,
-                    exact: true,
-                }),
-                &truth_filtered25,
-            ),
-        ] {
-            // Warmup pass (not timed).
-            for (_, query) in queries {
-                let out = search_diskann(graph, query, TOP_K, candidates, options).unwrap();
-                black_box(&out);
-            }
+    let bound_task = RuntimeTaskContext::with_timeout(Duration::from_secs(60));
+    let task_modes: [(&str, Option<&RuntimeTaskContext>); 2] =
+        [("task_none", None), ("task_bound", Some(&bound_task))];
 
-            let mut round_p50s = Vec::with_capacity(rounds);
-            let mut round_p95s = Vec::with_capacity(rounds);
-            let mut expected_digest = None;
-            let mut avg_visited = 0usize;
-            let mut recall = 0.0f64;
+    for (task_label, task) in task_modes {
+        for &beam_width in &[16usize, 32, 128] {
+            let options = DiskAnnSearchOptions {
+                beam_width,
+                max_visited: graph.len(),
+                max_working_bytes: 64 << 20,
+                task,
+                result_bound: None,
+            };
+            for (filter_name, candidates, truths) in [
+                ("unfiltered", None, &truth_unfiltered),
+                (
+                    "filtered25",
+                    Some(CandidateSet {
+                        ids: &allow_25pct,
+                        exact: true,
+                    }),
+                    &truth_filtered25,
+                ),
+            ] {
+                // Warmup pass (not timed).
+                for (_, query) in queries {
+                    let out = search_diskann(graph, query, TOP_K, candidates, options).unwrap();
+                    black_box(&out);
+                }
 
-            for _ in 0..rounds {
-                let mut samples = Vec::with_capacity(queries.len());
-                let mut digest = 0xcbf2_9ce4_8422_2325u64;
-                let mut total_visited = 0usize;
-                let mut recall_hits = 0usize;
+                let mut round_p50s = Vec::with_capacity(rounds);
+                let mut round_p95s = Vec::with_capacity(rounds);
+                let mut per_query_samples: Vec<Vec<f64>> = (0..queries.len())
+                    .map(|_| Vec::with_capacity(rounds))
+                    .collect();
+                let mut per_query_visited = vec![0usize; queries.len()];
+                let mut expected_digest = None;
+                let mut avg_visited = 0usize;
+                let mut recall = 0.0f64;
 
-                for (query_idx, (_, query)) in queries.iter().enumerate() {
-                    let start = Instant::now();
-                    let output = search_diskann(graph, query, TOP_K, candidates, options).unwrap();
-                    samples.push(start.elapsed().as_secs_f64() * 1e6);
-                    total_visited += output.report.visited_nodes;
-                    digest = hit_digest_step(digest, &output.hits);
-                    if query_idx < recall_n {
-                        let truth = &truths[query_idx];
-                        recall_hits += output
-                            .hits
-                            .iter()
-                            .filter(|hit| truth.contains(&hit.id))
-                            .count();
+                for _ in 0..rounds {
+                    let mut samples = Vec::with_capacity(queries.len());
+                    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+                    let mut total_visited = 0usize;
+                    let mut recall_hits = 0usize;
+
+                    for (query_idx, (_, query)) in queries.iter().enumerate() {
+                        let start = Instant::now();
+                        let output =
+                            search_diskann(graph, query, TOP_K, candidates, options).unwrap();
+                        let elapsed_us = start.elapsed().as_secs_f64() * 1e6;
+                        samples.push(elapsed_us);
+                        per_query_samples[query_idx].push(elapsed_us);
+                        per_query_visited[query_idx] = output.report.visited_nodes;
+                        total_visited += output.report.visited_nodes;
+                        digest = hit_digest_step(digest, &output.hits);
+                        if query_idx < recall_n {
+                            let truth = &truths[query_idx];
+                            recall_hits += output
+                                .hits
+                                .iter()
+                                .filter(|hit| truth.contains(&hit.id))
+                                .count();
+                        }
+                        black_box(&output);
                     }
-                    black_box(&output);
+
+                    if let Some(prev) = expected_digest {
+                        assert_eq!(prev, digest, "nondeterministic digest across rounds");
+                    } else {
+                        expected_digest = Some(digest);
+                    }
+                    avg_visited = total_visited / queries.len();
+                    recall = recall_hits as f64 / (recall_n * TOP_K) as f64;
+                    round_p50s.push(percentile_us(&mut samples, 0.50));
+                    round_p95s.push(percentile_us(&mut samples, 0.95));
                 }
 
-                if let Some(prev) = expected_digest {
-                    assert_eq!(prev, digest, "nondeterministic digest across rounds");
-                } else {
-                    expected_digest = Some(digest);
+                let mut p50_sorted = round_p50s.clone();
+                let mut p95_sorted = round_p95s.clone();
+                let med_p50 = percentile_us(&mut p50_sorted, 0.50);
+                let med_p95 = percentile_us(&mut p95_sorted, 0.50);
+                let min_p50 = p50_sorted[0];
+                let max_p50 = *p50_sorted.last().unwrap();
+                let min_p95 = p95_sorted[0];
+                let max_p95 = *p95_sorted.last().unwrap();
+
+                println!(
+                    "prod_150k_32d_{task_label}_{filter_name}_beam{beam_width:<3} | avg_vis={avg_visited:6} | recall@10={recall:.4} | p50_med={med_p50:8.2} us [{min_p50:7.2}..{max_p50:7.2}] | p95_med={med_p95:8.2} us [{min_p95:7.2}..{max_p95:7.2}] | digest={:#018x}",
+                    expected_digest.unwrap()
+                );
+
+                if filter_name == "unfiltered" && beam_width == 32 {
+                    let mut ranked: Vec<(usize, usize, f64)> = per_query_visited
+                        .iter()
+                        .enumerate()
+                        .map(|(q_idx, &vis)| {
+                            let mut q_samples = per_query_samples[q_idx].clone();
+                            (q_idx, vis, percentile_us(&mut q_samples, 0.50))
+                        })
+                        .collect();
+                    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let tail_summary: Vec<String> = ranked
+                        .iter()
+                        .take(7)
+                        .map(|(q_idx, vis, med)| format!("q{q_idx}(vis={vis})={med:.2}us"))
+                        .collect();
+                    println!(
+                        "  tail_top7_by_vis_{task_label}_unfiltered_beam32: {}",
+                        tail_summary.join(", ")
+                    );
                 }
-                avg_visited = total_visited / queries.len();
-                recall = recall_hits as f64 / (recall_n * TOP_K) as f64;
-                round_p50s.push(percentile_us(&mut samples, 0.50));
-                round_p95s.push(percentile_us(&mut samples, 0.95));
             }
-
-            let mut p50_sorted = round_p50s.clone();
-            let mut p95_sorted = round_p95s.clone();
-            let med_p50 = percentile_us(&mut p50_sorted, 0.50);
-            let med_p95 = percentile_us(&mut p95_sorted, 0.50);
-            let min_p50 = p50_sorted[0];
-            let max_p50 = *p50_sorted.last().unwrap();
-            let min_p95 = p95_sorted[0];
-            let max_p95 = *p95_sorted.last().unwrap();
-
-            println!(
-                "prod_150k_32d_{filter_name}_beam{beam_width:<3} | avg_vis={avg_visited:6} | recall@10={recall:.4} | p50_med={med_p50:8.2} us [{min_p50:7.2}..{max_p50:7.2}] | p95_med={med_p95:8.2} us [{min_p95:7.2}..{max_p95:7.2}] | digest={:#018x}",
-                expected_digest.unwrap()
-            );
         }
     }
 }

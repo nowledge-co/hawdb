@@ -398,6 +398,9 @@ impl Bridges {
     }
 
     fn clear(&mut self) {
+        if self.allocated == 0 {
+            return;
+        }
         for slot in (1..self.chunks.len()).rev() {
             if self.chunks[slot].capacity() > 0 {
                 let empty = std::mem::take(&mut self.chunks[slot]);
@@ -574,7 +577,7 @@ impl Scratch {
 
 /// `Seen::Dense` stores plain `0..=3` states (with `dirty` skipping `reset` on
 /// fresh single-query scratches) so every dense lookup is a single byte load.
-const INITIAL_MIN_SPARSE_SLOTS: usize = 512;
+const INITIAL_MIN_SPARSE_SLOTS: usize = 1024;
 /// Up to 128 KiB (L1/L2 cache resident), direct dense indexing avoids sparse
 /// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
 /// and clean-state resets still remove the 4x bridge allocation and double fill.
@@ -817,7 +820,7 @@ impl Seen {
     }
 
     /// Grows `Sparse32` by 4x (capped at `max_slots`) or promotes to `Self::Dense`
-    /// when `promote_to_dense` holds and `next_slots * 32 > count`. Checks task
+    /// when `promote_to_dense` holds and `next_slots * 16 > count`. Checks task
     /// cancellation/deadline in bounded chunks during initialization and migration.
     #[cold]
     fn grow_sparse32_and_insert(
@@ -842,7 +845,7 @@ impl Seen {
         debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
         let old_bytes = values.capacity() * size_of::<u32>();
         let next_slots = values.len().saturating_mul(4).min(*max_slots);
-        if *promote_to_dense && next_slots.saturating_mul(32) > *count {
+        if *promote_to_dense && next_slots.saturating_mul(16) > *count {
             let mut dense = vec![0u8; *count];
             for &entry in values.iter() {
                 if entry != 0 {
@@ -899,7 +902,7 @@ impl Seen {
         debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
         let old_bytes = values.capacity() * size_of::<u32>();
         let next_slots = values.len().saturating_mul(4).min(*max_slots);
-        if *promote_to_dense && next_slots.saturating_mul(32) > *count {
+        if *promote_to_dense && next_slots.saturating_mul(16) > *count {
             let mut dense = Vec::with_capacity(*count);
             while dense.len() < *count {
                 on_chunk()?;
