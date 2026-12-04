@@ -426,6 +426,7 @@ impl ExpectedErrorClass {
             HawDBError::UnsupportedStorageFormat(_)
             | HawDBError::Storage(_)
             | HawDBError::StoragePermissionDenied { .. }
+            | HawDBError::StorageWritesFenced { .. }
             | HawDBError::LiveOverlayLimitExceeded { .. }
             | HawDBError::CheckpointCaptureLimitExceeded { .. }
             | HawDBError::OutOfCoreDeltaLimitExceeded { .. }

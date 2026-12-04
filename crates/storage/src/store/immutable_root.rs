@@ -4378,6 +4378,7 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    mod alias_mount_rename;
     mod branch_wal_reclamation;
     mod object_reclamation;
     mod unpublished_block_publication;

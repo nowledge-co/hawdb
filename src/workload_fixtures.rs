@@ -725,6 +725,7 @@ fn error_class(error: &crate::HawDBError) -> String {
         | crate::HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         crate::HawDBError::Storage(_)
         | crate::HawDBError::StoragePermissionDenied { .. }
+        | crate::HawDBError::StorageWritesFenced { .. }
         | crate::HawDBError::LiveOverlayLimitExceeded { .. }
         | crate::HawDBError::CheckpointCaptureLimitExceeded { .. }
         | crate::HawDBError::OutOfCoreDeltaLimitExceeded { .. }

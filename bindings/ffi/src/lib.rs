@@ -37,8 +37,14 @@
 //! code as `"reason"`. A `storage_permission_denied` error also carries `"reason"`
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
 //! engine knew which file or directory was refused; a Windows file held by
-//! another process reports `storage_file_in_use` (not retryable: back off,
-//! close and reopen) with reason `file_in_use`.
+//! another process reports `storage_file_in_use` with reason `file_in_use`
+//! (not retryable; back off and repeat the call, unless later writes report
+//! `storage_writes_fenced`, which requires a reopen).
+//! A `storage_writes_fenced` error (the handle refuses further writes after a
+//! storage failure left its on-disk state uncertain; reads continue; not
+//! retryable on this handle: close it and open the database again) carries
+//! `"reason"` (`publish_outcome_unknown` or `sidecar_publish_failed`) and no
+//! `"path"`.
 //! A `search_projection_rebuild_required` error (an out-of-core search
 //! projection that must be rebuilt from the graph, for example because its
 //! active manifest reached the manifest limit; not storage corruption and
@@ -204,8 +210,8 @@ struct FfiError {
     retryable: bool,
     resource_budget: Option<serde_json::Value>,
     /// `reason` (and, when known, `path`) of an error that has one: a
-    /// `storage_permission_denied` refusal or a `runtime_admission_refused`
-    /// one. Boxed to keep the error small.
+    /// `storage_permission_denied` or `storage_writes_fenced` refusal or a
+    /// `runtime_admission_refused` one. Boxed to keep the error small.
     reason_fields: Option<Box<ReasonFields>>,
     /// The typed limit of a `live_overlay_limit_exceeded` refusal. Boxed to
     /// keep the error small.
@@ -326,6 +332,10 @@ fn reason_fields(error: &HawDBError) -> Option<Box<ReasonFields>> {
         HawDBError::StoragePermissionDenied { reason, path, .. } => Some(Box::new(ReasonFields {
             reason: reason.as_str(),
             path: path.as_ref().map(|path| path.display().to_string()),
+        })),
+        HawDBError::StorageWritesFenced { reason, .. } => Some(Box::new(ReasonFields {
+            reason: reason.as_str(),
+            path: None,
         })),
         HawDBError::SearchProjectionRebuildRequired {
             reason, projection, ..

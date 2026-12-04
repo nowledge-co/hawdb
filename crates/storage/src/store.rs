@@ -21,6 +21,7 @@ use crate::schema::{
 };
 use crate::telemetry::TelemetrySink;
 use crate::value::Value;
+use hawdb_core::error::StorageWritesFencedReason;
 use hawdb_core::{DeclaredPropertyDefault, PropertyDefault, QueryCounters, RuntimeTaskContext};
 use hawdb_integrity::{checksum_u64, Sha256Digest};
 use hawdb_storage::mutation::compact_transaction_graph_ops;
@@ -1167,6 +1168,10 @@ pub struct GraphStore {
     max_out_of_core_delta_bytes: Option<u64>,
     post_wal_apply_poisoned: Arc<AtomicBool>,
     integrity_poisoned: Arc<AtomicBool>,
+    /// Set when a storage failure left on-disk state uncertain (#2217):
+    /// writes are refused with this reason until the database is reopened;
+    /// reads continue. Shared with snapshots and checkpoint sources.
+    writes_fenced: WritesFence,
     relational_state: RelationalState,
     append_state: AppendState,
     append_mutation_limits: AppendMutationLimits,
@@ -1878,6 +1883,51 @@ fn record_relationship_endpoint_locks(
         });
 }
 
+/// The shared write fence of a handle (#2217): the first fencing failure's
+/// reason and message, returned for every later write.
+#[derive(Clone, Default)]
+struct WritesFence(Arc<std::sync::Mutex<Option<(StorageWritesFencedReason, String)>>>);
+
+impl WritesFence {
+    fn fence(&self, reason: StorageWritesFencedReason, message: String) {
+        let mut fenced = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fenced.is_none() {
+            *fenced = Some((reason, message));
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        match &*self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some((reason, message)) => Err(HawDBError::writes_fenced(
+                *reason,
+                format!("this handle refuses writes after an earlier failure: {message}"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn reason(&self) -> Option<StorageWritesFencedReason> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(reason, _)| *reason)
+    }
+}
+
+impl std::fmt::Debug for WritesFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WritesFence").field(&self.reason()).finish()
+    }
+}
+
 fn ensure_graph_read_flags_usable(
     integrity_poisoned: &AtomicBool,
     post_wal_apply_poisoned: &AtomicBool,
@@ -1930,9 +1980,38 @@ impl GraphStore {
 
     #[doc(hidden)]
     pub fn poison_on_storage_error<T>(&self, result: &Result<T>) {
-        if matches!(result, Err(HawDBError::StorageIntegrity(_))) {
-            self.integrity_poisoned.store(true, AtomicOrdering::Release);
+        match result {
+            Err(HawDBError::StorageIntegrity(_)) => {
+                self.integrity_poisoned.store(true, AtomicOrdering::Release);
+            }
+            // A rename landed but its outcome could not be confirmed, or a
+            // publication left on-disk state uncertain: refuse writes until
+            // a reopen recovers from the published state (#2217).
+            Err(HawDBError::PublishOutcomeUnknown { .. }) => self.writes_fenced.fence(
+                StorageWritesFencedReason::PublishOutcomeUnknown,
+                result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            ),
+            Err(HawDBError::StorageWritesFenced { reason, message }) => {
+                self.writes_fenced.fence(*reason, message.clone())
+            }
+            _ => {}
         }
+    }
+
+    /// Refuses a write once the handle is fenced (#2217). Reads do not call
+    /// this; [`Self::ensure_usable`] stays unaffected by the fence.
+    #[doc(hidden)]
+    pub fn ensure_writes_allowed(&self) -> Result<()> {
+        self.writes_fenced.check()
+    }
+
+    /// The reason this handle refuses writes, if it does (#2217).
+    pub fn writes_fenced(&self) -> Option<StorageWritesFencedReason> {
+        self.writes_fenced.reason()
     }
 
     pub fn open(path: impl AsRef<Path>, catalog: &mut Catalog) -> Result<Self> {
@@ -2223,6 +2302,7 @@ impl GraphStore {
             max_out_of_core_delta_bytes: replay_config.max_out_of_core_delta_bytes,
             post_wal_apply_poisoned: Arc::new(AtomicBool::new(false)),
             integrity_poisoned: Arc::new(AtomicBool::new(false)),
+            writes_fenced: WritesFence::default(),
             relational_state: RelationalState::default(),
             append_state: AppendState::default(),
             append_mutation_limits: AppendMutationLimits::default(),
@@ -2771,6 +2851,7 @@ impl GraphStore {
             max_out_of_core_delta_bytes: self.max_out_of_core_delta_bytes,
             post_wal_apply_poisoned: Arc::clone(&self.post_wal_apply_poisoned),
             integrity_poisoned: Arc::clone(&self.integrity_poisoned),
+            writes_fenced: self.writes_fenced.clone(),
             relational_state: self.relational_state.clone(),
             append_state: self.append_state.clone(),
             append_mutation_limits: self.append_mutation_limits,
@@ -4376,6 +4457,7 @@ mod tests {
     mod id_eq_mutation;
     mod id_in_mutation;
     mod pending_node_ids;
+    mod writes_fence;
 
     use super::{
         canonical_adjacency_artifact_generation_file, canonical_manifest_generation_file,

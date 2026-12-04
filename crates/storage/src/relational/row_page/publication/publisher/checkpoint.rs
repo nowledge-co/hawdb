@@ -235,7 +235,17 @@ pub(super) fn publish(
     // Once publication starts, complete its existing synchronization barrier.
     // Cancellation afterward can lose a reply but cannot undo its rename.
     publication_io(work, destination, "row-page artifact publication", || {
-        durable_publish_immutable(source, destination)
+        durable_publish_immutable(source, destination)?;
+        if crate::relational::take_row_page_publish_outcome_unknown() {
+            return Err(RelationalRowPagePublicationError::PublishOutcomeUnknown(
+                Box::new(hawdb_core::HawDBError::PublishOutcomeUnknown {
+                    destination: destination.to_path_buf(),
+                    message: "injected: row-page artifact publication renamed without a reply"
+                        .to_string(),
+                }),
+            ));
+        }
+        Ok(())
     })
 }
 

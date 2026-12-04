@@ -19,6 +19,9 @@ use crate::{HawDBError, StorageResidencyMode};
 mod composite_mutations;
 #[path = "storage_recovery/wal_tail.rs"]
 mod wal_tail;
+#[cfg(feature = "test-support")]
+#[path = "storage_recovery/writes_fence.rs"]
+mod writes_fence;
 
 fn project_unique_bytes(root: &std::path::Path) -> u64 {
     #[cfg(unix)]

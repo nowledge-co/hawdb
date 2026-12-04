@@ -586,9 +586,20 @@ restored. On Windows, a file held by another process without the needed
 sharing (`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`, often backup or
 antivirus software) raises the same exception with
 `kind == "storage_file_in_use"`, `reason == "file_in_use"` and
-`retryable == False`: the condition is usually transient, but the refused
-operation may have applied part of its work, so back off, close the database
-and open it again rather than repeating the call.
+`retryable == False`: the condition is usually transient. If it was refused
+while opening, open again; otherwise back off and repeat the call on the same
+handle. Where the refusal left the outcome uncertain, the handle fences its
+writes and later writes raise `kind == "storage_writes_fenced"` (below): close
+the database and open it again.
+
+A handle that fenced its writes after a storage failure left its on-disk
+state uncertain raises `StorageError` with `kind == "storage_writes_fenced"`,
+`reason` (`"publish_outcome_unknown"`: a publish step renamed its output but
+could not confirm the result; `"sidecar_publish_failed"`: checkpoint cache
+files were partly replaced before the checkpoint manifest was published) and
+`retryable == False`. Every later write on that handle raises the same error
+with the same reason; reads continue. Close the handle and open the database
+again: the reopen recovers from the published state.
 
 A commit the bounded relational live overlay cannot hold raises
 `StorageError` with `kind == "live_overlay_limit_exceeded"` and
