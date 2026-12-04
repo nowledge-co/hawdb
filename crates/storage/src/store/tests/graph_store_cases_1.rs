@@ -2994,6 +2994,176 @@ fn out_of_core_checkpoint_uses_generation_bound_dense_adjacency_and_fails_closed
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// #2161: checkpointed adjacency entries reference the canonical
+/// relationship, so a read that needs the relationship record resolves each
+/// entry through a canonical lookup. Those lookups are charged to the
+/// adjacency read accounting of the traversed direction. Key-only reads,
+/// including the ordered expansions Cypher uses (which read records by id
+/// afterwards), resolve nothing through adjacency.
+#[test]
+fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
+    use crate::read_view::{ControlledGraphReadAllocator, GraphReadAllocation};
+    use hawdb_storage::graph_index_metrics::PersistentGraphIndexClass as Class;
+
+    struct Permit(usize);
+    impl GraphReadAllocation for Permit {
+        fn bytes(&self) -> usize {
+            self.0
+        }
+        fn grow(&mut self, bytes: usize) -> crate::Result<()> {
+            self.0 += bytes;
+            Ok(())
+        }
+    }
+
+    const EDGES: usize = 64;
+    let path = unique_test_dir("adjacency_reference_resolve_reads");
+    let replay_config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let (hub, leaves) = {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            replay_config,
+        )
+        .unwrap();
+        let hub = store
+            .create_node(&mut catalog, "Hub", BTreeMap::new())
+            .unwrap();
+        let mut leaves = Vec::new();
+        for k in 0..EDGES {
+            let leaf = store
+                .create_node(&mut catalog, "Leaf", BTreeMap::new())
+                .unwrap();
+            store
+                .create_relationship(
+                    &mut catalog,
+                    hub,
+                    leaf,
+                    "LINK",
+                    properties([("w", Value::Int(k as i64))]),
+                )
+                .unwrap();
+            leaves.push(leaf);
+        }
+        store.checkpoint(&catalog).unwrap();
+        (hub, leaves)
+    };
+    let mut catalog = Catalog::default();
+    let store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    let link = catalog.rel_type_id("LINK").unwrap();
+    let reads = || store.storage_residency_report().graph_index_reads;
+
+    // Record reads over the hub's outgoing adjacency resolve every entry.
+    let before = reads();
+    let mut weights = Vec::new();
+    store
+        .visit_adjacent_relationships_owned(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |relationship| {
+                weights.push(relationship.properties["w"].clone());
+                GraphScanControl::Continue
+            },
+        )
+        .unwrap();
+    assert_eq!(weights.len(), EDGES);
+    let forward = reads().delta_since(before);
+    assert_eq!(forward.adjacency_records_decoded, EDGES as u64);
+    assert_eq!(forward.adjacency_canonical_resolves, EDGES as u64);
+    assert!(forward.adjacency_canonical_resolve_bytes_read > 0);
+    assert!(
+        forward.adjacency_canonical_resolve_cache_hits
+            + forward.adjacency_canonical_resolve_cache_misses
+            >= EDGES as u64
+    );
+    assert_eq!(
+        forward.bytes_read(Class::ForwardAdjacency),
+        forward.adjacency_bytes_read
+            + forward.adjacency_descriptor_storage_bytes_read
+    );
+    assert_eq!(forward.bytes_read(Class::ReverseAdjacency), 0);
+
+    // The ordered record read charges each leaf's incoming resolve to the
+    // reverse class.
+    let before = reads();
+    let mut visited = 0;
+    for &leaf in &leaves {
+        store
+            .try_visit_ordered_adjacent_relationships_owned(
+                leaf,
+                Some(link),
+                AdjacencyDirection::Incoming,
+                usize::MAX,
+                |relationship| {
+                    assert_eq!(relationship.source, hub);
+                    visited += 1;
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(visited, EDGES);
+    let reverse = reads().delta_since(before);
+    assert_eq!(reverse.adjacency_canonical_resolves, EDGES as u64);
+    assert!(reverse.adjacency_canonical_resolve_bytes_read > 0);
+    assert_eq!(
+        reverse.bytes_read(Class::ReverseAdjacency),
+        reverse.adjacency_bytes_read
+            + reverse.adjacency_descriptor_storage_bytes_read
+    );
+    assert_eq!(reverse.operation_count(Class::ForwardAdjacency), 0);
+
+    // Key-only reads decode every entry and resolve none of them.
+    let mut admit = |bytes| Ok(Some(Box::new(Permit(bytes)) as Box<dyn GraphReadAllocation>));
+    let before = reads();
+    let mut entries = 0;
+    store
+        .visit_ordered_adjacency_entries_with_allocation(
+            (hub, Some(link), AdjacencyDirection::Outgoing),
+            usize::MAX,
+            &mut ControlledGraphReadAllocator::new(&mut admit, None),
+            |_| {
+                entries += 1;
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(entries, EDGES);
+    let mut projected = 0;
+    store
+        .visit_ordered_projected_relationships_with_allocation(
+            (hub, Some(link), AdjacencyDirection::Outgoing),
+            &BTreeSet::from(["w".to_owned()]),
+            usize::MAX,
+            &mut ControlledGraphReadAllocator::new(&mut admit, None),
+            |_| {
+                projected += 1;
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(projected, EDGES);
+    let key_only = reads().delta_since(before);
+    assert_eq!(key_only.operation_count(Class::ForwardAdjacency), 2);
+    assert_eq!(key_only.adjacency_records_decoded, 2 * EDGES as u64);
+    assert_eq!(key_only.adjacency_canonical_resolves, 0);
+    assert_eq!(key_only.adjacency_canonical_resolve_bytes_read, 0);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn out_of_core_checkpoint_requires_adjacency_generation_binding() {
     let path = unique_test_dir("canonical_adjacency_required");

@@ -628,21 +628,13 @@ impl EncodedEntry {
     }
 }
 
-/// Test support (#2161): while set, every writer in the process writes the
-/// full relationship record into each entry, as releases before the change
-/// did, so upgrade tests can build a store in that legacy shape.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub static LEGACY_INLINE_PAYLOADS_FOR_TEST: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 pub struct CanonicalAdjacencyWriter {
     source_admits: bool,
     config: CanonicalAdjacencyConfig,
     work: Option<CheckpointWorkContext>,
     /// Write the full relationship record into each entry, as releases before
     /// #2161 did, so tests can read artifacts in that legacy shape.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     legacy_inline_payloads: bool,
 }
 
@@ -655,22 +647,25 @@ impl Drop for TemporaryAdjacencyArtifact {
 }
 
 impl CanonicalAdjacencyWriter {
-    #[cfg(any(test, feature = "test-support"))]
-    fn legacy_inline_payloads(&self) -> bool {
-        #[cfg(test)]
-        return self.legacy_inline_payloads;
-        #[cfg(not(test))]
-        return false;
-    }
-
     pub const fn new(config: CanonicalAdjacencyConfig) -> Self {
         Self {
             config,
             work: None,
             source_admits: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             legacy_inline_payloads: false,
         }
+    }
+
+    /// Test support (#2161): write the full relationship record into each
+    /// entry, as releases before the change did, so upgrade tests can build
+    /// an artifact in that legacy shape.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_legacy_inline_payloads(mut self, enabled: bool) -> Self {
+        self.legacy_inline_payloads = enabled;
+        self
     }
 
     #[doc(hidden)]
@@ -756,7 +751,7 @@ impl CanonicalAdjacencyWriter {
             config: self.config,
             work: self.work.clone(),
             source_admits: true,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             legacy_inline_payloads: self.legacy_inline_payloads,
         };
         writer.write_borrowed_steps(
@@ -846,9 +841,7 @@ impl CanonicalAdjacencyWriter {
             #[cfg(not(any(test, feature = "test-support")))]
             let payload = Vec::new();
             #[cfg(any(test, feature = "test-support"))]
-            let payload = if self.legacy_inline_payloads()
-                || LEGACY_INLINE_PAYLOADS_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst)
-            {
+            let payload = if self.legacy_inline_payloads {
                 crate::canonical::encode_relationship(relationship)
                     .map_err(|error| CanonicalAdjacencyError::Source(error.to_string()))?
             } else {
@@ -1785,6 +1778,16 @@ pub struct CanonicalAdjacencyReadReport {
     pub records_decoded: u64,
     pub sparse_blocks_read: u64,
     pub dense_blocks_read: u64,
+    /// Reference entries resolved through a canonical relationship lookup
+    /// (#2161). Counted by the caller that performs the lookup, through
+    /// `record_canonical_resolve`; key-only scans resolve nothing.
+    pub canonical_resolves: u64,
+    /// Canonical segment and descriptor bytes read by those lookups.
+    pub canonical_resolve_bytes_read: u64,
+    /// Canonical segment and descriptor cache hits of those lookups.
+    pub canonical_resolve_cache_hits: u64,
+    /// Canonical segment and descriptor cache misses of those lookups.
+    pub canonical_resolve_cache_misses: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2029,24 +2032,6 @@ impl CanonicalAdjacencyReader {
                 result
             }
         }
-    }
-
-    pub fn scan_endpoint_control(
-        &self,
-        endpoint: NodeId,
-        direction: AdjacencyDirection,
-        rel_type: Option<RelTypeId>,
-        mut consumer: impl FnMut(RelRecord) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
-    ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
-        self.scan_endpoint_entries_control(endpoint, direction, rel_type, |entry| match entry {
-            CanonicalAdjacencyEntry::Inline(relationship) => consumer(relationship),
-            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
-                Err(CanonicalAdjacencyError::Corrupt(format!(
-                    "canonical adjacency relationship {} requires canonical resolution",
-                    relationship_id.0
-                )))
-            }
-        })
     }
 
     pub fn scan_endpoint_entries_control(
@@ -2404,6 +2389,40 @@ impl CanonicalAdjacencyReader {
 }
 
 impl CanonicalAdjacencyReadReport {
+    /// Charges one canonical relationship lookup that resolved a
+    /// `CanonicalAdjacencyEntry::CanonicalReference` (#2161).
+    pub fn record_canonical_resolve(&mut self, read: &crate::canonical::CanonicalReadReport) {
+        self.canonical_resolves = self.canonical_resolves.saturating_add(1);
+        self.canonical_resolve_bytes_read = self.canonical_resolve_bytes_read.saturating_add(
+            read.bytes_read
+                .saturating_add(read.descriptor_storage_bytes_read),
+        );
+        self.canonical_resolve_cache_hits = self
+            .canonical_resolve_cache_hits
+            .saturating_add(read.cache_hits.saturating_add(read.descriptor_cache_hits));
+        self.canonical_resolve_cache_misses = self.canonical_resolve_cache_misses.saturating_add(
+            read.cache_misses
+                .saturating_add(read.descriptor_cache_misses),
+        );
+    }
+
+    /// Adds the canonical lookups charged to `resolves`, which a caller
+    /// accumulates while the scan that returns `self` is running.
+    pub fn add_canonical_resolves(&mut self, resolves: &Self) {
+        self.canonical_resolves = self
+            .canonical_resolves
+            .saturating_add(resolves.canonical_resolves);
+        self.canonical_resolve_bytes_read = self
+            .canonical_resolve_bytes_read
+            .saturating_add(resolves.canonical_resolve_bytes_read);
+        self.canonical_resolve_cache_hits = self
+            .canonical_resolve_cache_hits
+            .saturating_add(resolves.canonical_resolve_cache_hits);
+        self.canonical_resolve_cache_misses = self
+            .canonical_resolve_cache_misses
+            .saturating_add(resolves.canonical_resolve_cache_misses);
+    }
+
     fn record_descriptor_read(&mut self, report: GraphDescriptorTreeReadReport) {
         self.descriptor_pages_visited = report.pages_visited;
         self.descriptor_page_bytes_decoded = report.page_bytes_decoded;
@@ -2843,9 +2862,8 @@ mod tests {
         let mut seen = Vec::new();
         for legacy in [true, false] {
             let path = root.join(format!("adjacency-{legacy}.hawdb"));
-            let mut writer = CanonicalAdjacencyWriter::new(CanonicalAdjacencyConfig::default());
-            writer.legacy_inline_payloads = legacy;
-            let output = writer
+            let output = CanonicalAdjacencyWriter::new(CanonicalAdjacencyConfig::default())
+                .with_legacy_inline_payloads(legacy)
                 .write_fallible(&path, ManifestGeneration(1), relationships())
                 .unwrap();
             let manifest = CanonicalAdjacencyManifest::decode(
@@ -3225,8 +3243,11 @@ mod tests {
             .unwrap();
         assert!(output.descriptor_tree.is_none());
         assert!(output.report.spill_run_count > 1);
-        assert!(output.report.sparse_block_count > 0);
-        assert!(output.report.dense_block_count > 1);
+        // One sparse block per single-entry endpoint (endpoint 2 outgoing and
+        // the five incoming endpoints); endpoint 1's four outgoing entries
+        // are dense and split across two blocks.
+        assert_eq!(output.report.sparse_block_count, 6);
+        assert_eq!(output.report.dense_block_count, 2);
         let resident_manifest = output
             .resident_manifest
             .as_ref()
@@ -3257,7 +3278,8 @@ mod tests {
         assert_eq!(control, CanonicalScanControl::Continue);
         assert_eq!(ids, vec![1, 2, 5, 7]);
         assert_eq!(report.records_decoded, 4);
-        assert!(report.dense_blocks_read > 1);
+        assert_eq!(report.blocks_read, 2);
+        assert_eq!(report.dense_blocks_read, 2);
         assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()

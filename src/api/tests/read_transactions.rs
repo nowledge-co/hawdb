@@ -1048,9 +1048,6 @@ fn read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints() {
 #[cfg(feature = "test-support")]
 #[test]
 fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
-    use hawdb_storage::canonical_adjacency::LEGACY_INLINE_PAYLOADS_FOR_TEST;
-    use std::sync::atomic::Ordering;
-
     const READS: [&str; 2] = [
         "MATCH (:Hub {id: 0})-[r:LINK]->(l) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
         "MATCH (l:Leaf)<-[r:LINK]-(:Hub) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
@@ -1118,9 +1115,17 @@ fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
             )
             .unwrap();
         }
-        LEGACY_INLINE_PAYLOADS_FOR_TEST.store(legacy_first_generation, Ordering::SeqCst);
+        // Only this handle's first checkpoint writes the legacy shape.
+        let set_legacy = |db: &Database, enabled: bool| {
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .set_legacy_inline_adjacency_payloads(enabled);
+        };
+        set_legacy(&db, legacy_first_generation);
         let first = db.checkpoint();
-        LEGACY_INLINE_PAYLOADS_FOR_TEST.store(false, Ordering::SeqCst);
+        set_legacy(&db, false);
         first.unwrap();
         drop(automatic_suspension);
         drop(db);

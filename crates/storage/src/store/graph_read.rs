@@ -3222,29 +3222,15 @@ impl GraphStore {
                 }
             };
             if let Some(adjacency) = &self.canonical_adjacency {
-                let (report, control) = adjacency
+                let mut resolves = CanonicalAdjacencyReadReport::default();
+                let (mut report, control) = adjacency
                     .scan_endpoint_entries_control(node_id, direction, rel_type, |entry| {
-                        let relationship = match entry {
-                            CanonicalAdjacencyEntry::Inline(relationship) => relationship,
-                            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
-                                reader
-                                    .get_relationship(relationship_id)
-                                    .map_err(|error| {
-                                        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(
-                                            error.to_string(),
-                                        )
-                                    })?
-                                    .ok_or_else(|| {
-                                        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(format!(
-                                            "canonical adjacency references missing relationship {}",
-                                            relationship_id.0
-                                        ))
-                                    })?
-                            }
-                        };
+                        let relationship =
+                            resolve_canonical_adjacency_entry(reader, entry, &mut resolves)?;
                         Ok(consume_canonical(relationship))
                     })
                     .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+                report.add_canonical_resolves(&resolves);
                 let class = match direction {
                     AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
                     AdjacencyDirection::Incoming => PersistentGraphIndexClass::ReverseAdjacency,
@@ -3876,26 +3862,10 @@ impl GraphStore {
 
         let mut graph_control = GraphScanControl::Continue;
         let mut consumer_error = None;
-        let (report, canonical_control) = adjacency
+        let mut resolves = CanonicalAdjacencyReadReport::default();
+        let (mut report, canonical_control) = adjacency
             .scan_endpoint_entries_control(node_id, direction, Some(rel_type), |entry| {
-                let relationship = match entry {
-                    CanonicalAdjacencyEntry::Inline(relationship) => relationship,
-                    CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => reader
-                        .get_relationship(relationship_id)
-                        .map_err(|error| {
-                            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(
-                                error.to_string(),
-                            )
-                        })?
-                        .ok_or_else(|| {
-                            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(
-                                format!(
-                                    "canonical adjacency references missing relationship {}",
-                                    relationship_id.0
-                                ),
-                            )
-                        })?,
-                };
+                let relationship = resolve_canonical_adjacency_entry(reader, entry, &mut resolves)?;
                 if self.relationship_tombstones.contains(&relationship.id)
                     || self.relationships.contains_key(&relationship.id)
                 {
@@ -3933,6 +3903,7 @@ impl GraphStore {
                 }
             })
             .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+        report.add_canonical_resolves(&resolves);
         self.graph_index_read_metrics.record_adjacency(
             match direction {
                 AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
@@ -5090,6 +5061,32 @@ fn properties_match_composite_range(
         && properties.get(&seek.range_property).is_some_and(|value| {
             range_bounds_match(value, seek.lower.as_ref(), seek.upper.as_ref())
         })
+}
+
+/// Returns the relationship an adjacency entry carries, looking a
+/// `CanonicalReference` up in `reader` (#2161) and charging that lookup to
+/// `resolves` so adjacency read accounting includes it.
+fn resolve_canonical_adjacency_entry(
+    reader: &CanonicalSegmentReader,
+    entry: CanonicalAdjacencyEntry,
+    resolves: &mut CanonicalAdjacencyReadReport,
+) -> std::result::Result<RelRecord, hawdb_storage::canonical_adjacency::CanonicalAdjacencyError> {
+    let relationship_id = match entry {
+        CanonicalAdjacencyEntry::Inline(relationship) => return Ok(relationship),
+        CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => relationship_id,
+    };
+    let (relationship, read) = reader
+        .get_relationship_with_report(relationship_id)
+        .map_err(|error| {
+            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(error.to_string())
+        })?;
+    resolves.record_canonical_resolve(&read);
+    relationship.ok_or_else(|| {
+        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency references missing relationship {}",
+            relationship_id.0
+        ))
+    })
 }
 
 fn ordered_relationship_key(
