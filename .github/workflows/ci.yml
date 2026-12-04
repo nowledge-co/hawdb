@@ -135,7 +135,7 @@ jobs:
           - target: linux-aarch64
             runner: ubuntu-24.04-arm
           - target: macos-aarch64
-            runner: macos-15
+            runner: macos-26
           - target: windows-x86_64
             runner: windows-2025
     steps:
