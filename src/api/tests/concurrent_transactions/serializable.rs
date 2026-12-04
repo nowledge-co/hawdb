@@ -932,6 +932,20 @@ fn serializable_queued_cancellation_prevents_wal_and_publication() {
 
 #[test]
 fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transactions() {
+    assert_group_sync_failure(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_capacity_group_sync_failure_preserves_each_members_cause_and_recovery() {
+    // ENOSPC is shared by supported Unix hosts; EDQUOT differs on Darwin.
+    let quota = if cfg!(target_os = "macos") { 69 } else { 122 };
+    for os_code in [28, quota] {
+        assert_group_sync_failure(Some(os_code));
+    }
+}
+
+fn assert_group_sync_failure(os_code: Option<i32>) {
     let path = super::super::unique_test_dir("serializable_sync_failure");
     let mut database = Database::open(&path).unwrap();
     for table in ["first", "second"] {
@@ -974,9 +988,11 @@ fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transacti
         .enumerate()
         .map(|(index, tx)| {
             let worker = std::thread::spawn(move || {
-                crate::store::set_wal_group_sync_failpoint(true);
+                crate::store::set_wal_group_sync_failpoint(os_code.is_none());
+                crate::store::set_wal_group_sync_os_error(os_code);
                 let result = tx.commit();
                 crate::store::set_wal_group_sync_failpoint(false);
+                crate::store::set_wal_group_sync_os_error(None);
                 result
             });
             super::crash_recovery::wait_submitted(&db, index as u64 + 1);
@@ -985,14 +1001,42 @@ fn serializable_group_sync_failure_poisons_access_and_reopens_complete_transacti
         .collect::<Vec<_>>();
     release_autocommit_reads(&gate);
     for worker in handles {
-        assert!(worker
-            .join()
-            .unwrap()
-            .unwrap_err()
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error
             .to_string()
             .contains("WAL group durability barrier failed"));
+        assert!(error.to_string().contains("close and reopen"));
+        assert!(error.requires_storage_reopen());
+        if let Some(os_code) = os_code {
+            use crate::error::{DiskCapacityErrorKind, DiskCapacityRecovery};
+            assert_eq!(error.sqlstate(), Some("53100"));
+            let HawDBError::DiskCapacity(cause) = error else {
+                panic!("expected native capacity cause: {error:?}");
+            };
+            assert_eq!(cause.os_code, Some(os_code));
+            assert_eq!(cause.recovery, DiskCapacityRecovery::ReopenRequired);
+            assert_eq!(cause.operation, "wal_group_sync");
+            assert_eq!(
+                cause.kind,
+                if os_code == 28 {
+                    DiskCapacityErrorKind::StorageFull
+                } else {
+                    DiskCapacityErrorKind::QuotaExceeded
+                }
+            );
+        } else {
+            assert!(matches!(error, HawDBError::StorageIntegrity(_)));
+        }
     }
-    assert!(db.query_sql("SELECT id FROM first").is_err());
+    let snapshot = db.wal_group_commit_snapshot().unwrap();
+    assert_eq!(
+        snapshot.group_count, 1,
+        "both callers shared the failed barrier"
+    );
+    assert_eq!(snapshot.completed_commits, 0);
+    assert_eq!(snapshot.shared_sync_count, 0);
+    let poison = db.query_sql("SELECT id FROM first").unwrap_err();
+    assert!(poison.to_string().contains("close and reopen"));
     drop(db);
     let mut reopened = Database::open(&path).unwrap();
     let mut recovered = Vec::new();

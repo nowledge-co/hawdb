@@ -625,6 +625,9 @@ thread_local! {
     static WAL_GROUP_SYNC_FAILPOINT: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    static WAL_GROUP_SYNC_OS_ERROR: std::cell::Cell<Option<i32>> = const {
+        std::cell::Cell::new(None)
+    };
 }
 
 fn wal_apply_failpoint() -> Result<()> {
@@ -729,7 +732,16 @@ pub fn set_wal_group_sync_failpoint(enabled: bool) {
     WAL_GROUP_SYNC_FAILPOINT.with(|failpoint| failpoint.set(enabled));
 }
 
+/// Inject a native I/O cause at the shared WAL synchronization barrier.
+#[doc(hidden)]
+pub fn set_wal_group_sync_os_error(os_code: Option<i32>) {
+    WAL_GROUP_SYNC_OS_ERROR.with(|failpoint| failpoint.set(os_code));
+}
+
 fn wal_group_sync_failpoint() -> Result<()> {
+    if let Some(os_code) = WAL_GROUP_SYNC_OS_ERROR.with(std::cell::Cell::take) {
+        return Err(std::io::Error::from_raw_os_error(os_code).into());
+    }
     if WAL_GROUP_SYNC_FAILPOINT.with(std::cell::Cell::take) {
         return Err(HawDBError::Storage(
             "injected WAL group sync failure".to_string(),
