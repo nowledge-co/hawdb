@@ -1002,3 +1002,37 @@ fn read_transaction_retains_independent_adjacency_origin_until_release() {
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// #2161: adjacency entries reference the canonical relationship instead of
+/// copying it, so a reader resolves edge properties from its own snapshot. A
+/// read transaction opened before edge updates keeps seeing the old values
+/// across later checkpoints, in the default residency (the out-of-core case is
+/// `read_transaction_retains_independent_adjacency_origin_until_release`).
+#[test]
+fn read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints() {
+    let path = unique_test_dir("read_transaction_edge_properties_snapshot");
+    let mut db = Database::open(&path).unwrap();
+    let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    db.query("CREATE (:EdgeNote {id: 1})-[:LINK {weight: 0, label: 'old'}]->(:EdgeTarget {id: 2})")
+        .unwrap();
+    db.checkpoint().unwrap();
+    let mut reader = db.begin_read_transaction().unwrap();
+    let query = "MATCH (:EdgeNote)-[r:LINK]->(t) RETURN r.weight AS weight, r.label AS label, t.id AS target";
+    let expected = reader.query(query).unwrap().rows;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0]["weight"], Value::Int(0));
+    for weight in 1..4 {
+        db.query_with_params(
+            "MATCH ()-[r:LINK]->() SET r.weight = $weight, r.label = 'new'",
+            &BTreeMap::from([("weight".into(), Value::Int(weight))]),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(reader.query(query).unwrap().rows, expected);
+        let current = db.query(query).unwrap().rows;
+        assert_eq!(current[0]["weight"], Value::Int(weight));
+        assert_eq!(current[0]["label"], Value::String("new".into()));
+    }
+    drop(reader);
+    drop(automatic_suspension);
+}
