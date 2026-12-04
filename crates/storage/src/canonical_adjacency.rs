@@ -581,10 +581,17 @@ pub enum CanonicalAdjacencyEntry {
 pub struct CanonicalAdjacencyInput<'a> {
     pub relationship_id: crate::RelId,
     pub neighbor_id: NodeId,
+    pub rel_type: RelTypeId,
     payload: &'a [u8],
 }
 
 impl CanonicalAdjacencyInput<'_> {
+    /// The entry this input encodes: an inline record (written before
+    /// #2161) or a reference to resolve through the canonical generation.
+    pub fn into_entry(self) -> Result<CanonicalAdjacencyEntry, CanonicalAdjacencyError> {
+        self.decode()
+    }
+
     fn decode(self) -> Result<CanonicalAdjacencyEntry, CanonicalAdjacencyError> {
         if self.payload.is_empty() {
             Ok(CanonicalAdjacencyEntry::CanonicalReference {
@@ -2428,10 +2435,17 @@ impl CanonicalAdjacencyReadReport {
     /// `CanonicalAdjacencyEntry::CanonicalReference` (#2161).
     pub fn record_canonical_resolve(&mut self, read: &crate::canonical::CanonicalReadReport) {
         self.canonical_resolves = self.canonical_resolves.saturating_add(1);
-        self.canonical_resolve_bytes_read = self.canonical_resolve_bytes_read.saturating_add(
+        // Count bytes actually read from storage: a segment served from the
+        // cache costs no read. `CanonicalReadReport::bytes_read` counts the
+        // segment either way, so take it only on a miss.
+        let segment_bytes = if read.cache_misses > 0 {
             read.bytes_read
-                .saturating_add(read.descriptor_storage_bytes_read),
-        );
+        } else {
+            0
+        };
+        self.canonical_resolve_bytes_read = self
+            .canonical_resolve_bytes_read
+            .saturating_add(segment_bytes.saturating_add(read.descriptor_storage_bytes_read));
         self.canonical_resolve_cache_hits = self
             .canonical_resolve_cache_hits
             .saturating_add(read.cache_hits.saturating_add(read.descriptor_cache_hits));
@@ -2659,6 +2673,7 @@ fn decode_block_inputs(
         consumer(CanonicalAdjacencyInput {
             relationship_id: crate::RelId(rel_id),
             neighbor_id: neighbor,
+            rel_type,
             payload,
         })?;
         previous = Some(key);

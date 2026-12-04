@@ -3082,7 +3082,11 @@ fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
     let forward = reads().delta_since(before);
     assert_eq!(forward.adjacency_records_decoded, EDGES as u64);
     assert_eq!(forward.adjacency_canonical_resolves, EDGES as u64);
-    assert!(forward.adjacency_canonical_resolve_bytes_read > 0);
+    // Bytes are charged only for segments read from storage (cache misses).
+    assert_eq!(
+        forward.adjacency_canonical_resolve_bytes_read == 0,
+        forward.adjacency_canonical_resolve_cache_misses == 0
+    );
     assert!(
         forward.adjacency_canonical_resolve_cache_hits
             + forward.adjacency_canonical_resolve_cache_misses
@@ -3094,6 +3098,47 @@ fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
             + forward.adjacency_descriptor_storage_bytes_read
     );
     assert_eq!(forward.bytes_read(Class::ReverseAdjacency), 0);
+
+    // Resolve bytes count only storage reads: repeating the scan with the
+    // canonical segments cached resolves every entry again but reads nothing.
+    let before = reads();
+    store
+        .visit_adjacent_relationships_owned(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |_| GraphScanControl::Continue,
+        )
+        .unwrap();
+    let warm = reads().delta_since(before);
+    assert_eq!(warm.adjacency_canonical_resolves, EDGES as u64);
+    assert_eq!(warm.adjacency_canonical_resolve_cache_misses, 0);
+    assert_eq!(warm.adjacency_canonical_resolve_bytes_read, 0);
+
+    // A key-only consumer of the lazy visitor resolves nothing; asking one
+    // entry for its record resolves exactly that one.
+    let before = reads();
+    let mut keys = 0;
+    let mut resolved = None;
+    store
+        .visit_adjacent_relationship_refs(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |relationship| {
+                assert_eq!(relationship.source, hub);
+                assert_eq!(relationship.rel_type, link);
+                keys += 1;
+                if keys == 10 {
+                    resolved = Some(relationship.record()?);
+                }
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(keys, EDGES);
+    assert!(resolved.is_some_and(|record| record.properties.contains_key("w")));
+    assert_eq!(reads().delta_since(before).adjacency_canonical_resolves, 1);
 
     // The ordered record read charges each leaf's incoming resolve to the
     // reverse class.
@@ -3117,7 +3162,10 @@ fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
     assert_eq!(visited, EDGES);
     let reverse = reads().delta_since(before);
     assert_eq!(reverse.adjacency_canonical_resolves, EDGES as u64);
-    assert!(reverse.adjacency_canonical_resolve_bytes_read > 0);
+    assert_eq!(
+        reverse.adjacency_canonical_resolve_bytes_read == 0,
+        reverse.adjacency_canonical_resolve_cache_misses == 0
+    );
     assert_eq!(
         reverse.bytes_read(Class::ReverseAdjacency),
         reverse.adjacency_bytes_read
@@ -3160,6 +3208,37 @@ fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
     assert_eq!(key_only.adjacency_records_decoded, 2 * EDGES as u64);
     assert_eq!(key_only.adjacency_canonical_resolves, 0);
     assert_eq!(key_only.adjacency_canonical_resolve_bytes_read, 0);
+    drop(store);
+
+    // With a segment cache too small to keep anything, every resolve misses
+    // and is charged its storage bytes.
+    let mut catalog = Catalog::default();
+    let store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        WalReplayConfig {
+            segment_cache_capacity_bytes: 1,
+            ..replay_config
+        },
+    )
+    .unwrap();
+    let before = store.storage_residency_report().graph_index_reads;
+    store
+        .visit_adjacent_relationships_owned(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |_| GraphScanControl::Continue,
+        )
+        .unwrap();
+    let cold = store
+        .storage_residency_report()
+        .graph_index_reads
+        .delta_since(before);
+    assert_eq!(cold.adjacency_canonical_resolves, EDGES as u64);
+    assert!(cold.adjacency_canonical_resolve_cache_misses > 0);
+    assert!(cold.adjacency_canonical_resolve_bytes_read > 0);
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }

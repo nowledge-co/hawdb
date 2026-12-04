@@ -447,7 +447,8 @@ fn collect_bounded_path_facts(
     if work.bounded_path_exhausted() || hop > MAX_BOUNDED_PATH_STAT_HOPS {
         return Ok(());
     }
-    store.try_visit_adjacent_relationships_owned(
+    // Only the key (id, target) is used: no canonical record lookup (#2161).
+    store.visit_adjacent_relationship_refs(
         current,
         Some(spec.rel_type),
         AdjacencyDirection::Outgoing,

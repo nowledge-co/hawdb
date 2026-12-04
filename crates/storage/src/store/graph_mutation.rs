@@ -1507,16 +1507,19 @@ impl GraphStore {
         properties: &BTreeMap<String, Value>,
     ) -> Result<Option<RelId>> {
         let mut found = None;
-        self.visit_adjacent_relationships_owned(
+        // Match the key first; fetch the record only for candidate edges to
+        // `target` (#2161: checkpointed entries carry no record).
+        self.visit_adjacent_relationship_refs(
             source,
             Some(rel_type_id),
             AdjacencyDirection::Outgoing,
             |relationship| {
-                if relationship.target == target && &relationship.properties == properties {
+                if relationship.target == target && &relationship.record()?.properties == properties
+                {
                     found = Some(relationship.id);
-                    GraphScanControl::Stop
+                    Ok(GraphScanControl::Stop)
                 } else {
-                    GraphScanControl::Continue
+                    Ok(GraphScanControl::Continue)
                 }
             },
         )?;
@@ -1531,18 +1534,19 @@ impl GraphStore {
         properties: &BTreeMap<String, Value>,
     ) -> Result<Option<RelId>> {
         let mut found = None;
-        self.visit_adjacent_relationships_owned(
+        self.visit_adjacent_relationship_refs(
             source,
             Some(rel_type_id),
             AdjacencyDirection::Outgoing,
             |relationship| {
                 if relationship.target == target
-                    && properties_contain_all(&relationship.properties, properties)
+                    && (properties.is_empty()
+                        || properties_contain_all(&relationship.record()?.properties, properties))
                 {
                     found = Some(relationship.id);
-                    GraphScanControl::Stop
+                    Ok(GraphScanControl::Stop)
                 } else {
-                    GraphScanControl::Continue
+                    Ok(GraphScanControl::Continue)
                 }
             },
         )?;
