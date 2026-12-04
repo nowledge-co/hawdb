@@ -1984,6 +1984,43 @@ impl GraphStore {
                 durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path);
             return Err(error);
         }
+        // From the manifest write on, the durable selector may already name
+        // the new generation (and its WAL) while this handle still follows
+        // the old one, so a failure from here on requires a reopen. A branch
+        // store already refuses writes then (its local WAL generation no
+        // longer matches the branch head; see the caller). A store without a
+        // branch has no such check: escalate so the handle is poisoned rather
+        // than acknowledging commits into a WAL the manifest no longer selects.
+        let branch_store = durable.branch_runtime.is_some();
+        self.publish_and_adopt_checkpoint(
+            &mut prepared,
+            generation,
+            oldest_reader_commit_epoch,
+            pinned_reader_generations,
+            shadow_admission,
+        )
+        .map_err(|error| match error {
+            HawDBError::StorageIntegrity(_) => error,
+            error if branch_store => error,
+            error => HawDBError::StorageIntegrity(format!(
+                "checkpoint publication failed after the manifest write began; close and reopen the database: {error}"
+            )),
+        })
+    }
+
+    /// The part of checkpoint publication that starts with the manifest
+    /// write; see the caller for why its failures require a reopen.
+    fn publish_and_adopt_checkpoint(
+        &mut self,
+        prepared: &mut PreparedCheckpoint,
+        generation: u64,
+        oldest_reader_commit_epoch: Option<u64>,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
+        shadow_admission: Option<ColumnarShadowAdmission>,
+    ) -> Result<()> {
+        let durable = self.durable.as_mut().ok_or_else(|| {
+            HawDBError::Storage("prepared checkpoint requires durable storage".to_string())
+        })?;
         durable.publish_checkpoint_manifest(
             prepared.generation,
             prepared.manifest_artifacts,
@@ -2008,7 +2045,7 @@ impl GraphStore {
         let adopt_memory = crate::background::CheckpointMemoryMeter::default();
         self.checkpoint_adopt_peak_bytes = None;
         self.adopt_prepared_checkpoint_state_with_work_context(
-            &mut prepared,
+            prepared,
             &adopt_memory.work_context(),
         )?;
         self.checkpoint_adopt_peak_bytes = Some(adopt_memory.peak_bytes());
