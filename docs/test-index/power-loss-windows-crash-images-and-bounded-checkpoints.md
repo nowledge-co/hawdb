@@ -1,0 +1,28 @@
+# Windows power-loss runtime and bounded checkpoint directories (#2171)
+
+Owner: api::tests::power_loss::checkpoint_leftovers::repeated_checkpoints_keep_the_branch_directory_bounded
+Lane: `//:hawdb_unit_general_tests` (existing root lane); Weekly Platform CI "Branch Power Loss" (every OS; Windows `remaining` shard)
+Replay: `cargo test --locked -p hawdb --all-features --lib -- api::tests::power_loss::checkpoint_leftovers::repeated_checkpoints_keep_the_branch_directory_bounded --exact --nocapture`
+
+Forty manual checkpoints rewrite the same graph and SQL rows (a spilled body
+each round) and the test counts the files and bytes under the branch
+directory after each one. After round 10 the file count may grow by at most
+eight and the bytes may at most double; the failure lists the file kinds
+(digits folded) that grew. It holds on Linux and Windows (62 files from
+round 2 to 40 on both), so superseded checkpoint files are reclaimed on
+Windows.
+
+Crash images (`ImageEngine::materialize`) are written without a sync per
+file: they are fixtures reopened in the same process, which never loses
+power, and those syncs were about 43% of the fsyncs of a slow
+`checkpoint_leftovers` case. The database under test keeps its own syncs.
+
+The two `checkpoint_leftovers` cases that cut every `Rename` event are
+ignored on Windows: the recorder models no Windows namespace barrier, so
+renames stay pending and each later checkpoint observes still-pending
+renames of earlier overflow extents, and the loop never ends. They run on
+Linux and macOS; #2184 tracks modelling Windows rename durability.
+
+When a recorder image refuses bytes it prints the file count, files with
+unsynced changes, pending operations and the largest files, so a budget
+failure shows what filled the image.

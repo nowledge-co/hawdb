@@ -381,6 +381,15 @@ fn manual_checkpoint_created_files_do_not_block_the_next_checkpoint() {
 }
 
 #[test]
+// The recorder keeps Windows renames pending (it models no Windows namespace
+// barrier), so every later checkpoint observes still-pending renames of
+// earlier overflow extents and the cut-every loop never ends (#2171). The
+// real directory stays bounded on Windows. Re-enable once #2184 models Windows
+// rename durability.
+#[cfg_attr(
+    windows,
+    ignore = "the recorder models no Windows rename durability (#2184)"
+)]
 fn manual_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::Rename, ObservationBoundary::Before, false, false);
 }
@@ -391,6 +400,15 @@ fn child_branch_checkpoint_created_files_do_not_block_the_next_checkpoint() {
 }
 
 #[test]
+// The recorder keeps Windows renames pending (it models no Windows namespace
+// barrier), so every later checkpoint observes still-pending renames of
+// earlier overflow extents and the cut-every loop never ends (#2171). The
+// real directory stays bounded on Windows. Re-enable once #2184 models Windows
+// rename durability.
+#[cfg_attr(
+    windows,
+    ignore = "the recorder models no Windows rename durability (#2184)"
+)]
 fn automatic_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::Rename, ObservationBoundary::Before, false, true);
 }
@@ -480,4 +498,103 @@ fn only_a_changing_owner_state_counts_as_progress() {
     }
     let error = check.observe(at(300), owner(6), stall, total).unwrap_err();
     assert!(error.contains("unfinished after 300s"), "{error}");
+}
+
+/// Files and bytes under a branch directory, and the file names with digits
+/// folded so successive generations of one file compare equal.
+fn branch_files(root: &Path, branch: Uuid) -> (usize, u64, BTreeMap<String, usize>) {
+    fn walk(
+        directory: &Path,
+        files: &mut usize,
+        bytes: &mut u64,
+        kinds: &mut BTreeMap<String, usize>,
+    ) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(&entry.path(), files, bytes, kinds);
+            } else {
+                *files += 1;
+                *bytes += entry.metadata().unwrap().len();
+                let name = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .replace(|c: char| c.is_ascii_hexdigit(), "#");
+                *kinds.entry(name).or_default() += 1;
+            }
+        }
+    }
+    let (mut files, mut bytes, mut kinds) = (0, 0, BTreeMap::new());
+    walk(
+        &root.join(format!("branches/{branch}")),
+        &mut files,
+        &mut bytes,
+        &mut kinds,
+    );
+    (files, bytes, kinds)
+}
+
+/// #2171: repeated manual checkpoints over the same rows must not accumulate
+/// superseded files. The number of files under the branch directory stays
+/// bounded after the first rounds; a platform that cannot delete a superseded file (for
+/// example a file still open without delete sharing on Windows) fails here
+/// with the kinds of files that grew.
+#[test]
+fn repeated_checkpoints_keep_the_branch_directory_bounded() {
+    let fixture = Fixture::with_max_open_files(MAX_OPEN_FILES);
+    let mut database = Database::open_with_durability_and_config(
+        &fixture.root,
+        DurabilityPolicy::SyncOnEveryWrite,
+        config(),
+    )
+    .unwrap();
+    seed(&mut database);
+    let branch = database
+        .describe_branch(BranchSelector::Name("main".into()))
+        .unwrap()
+        .id;
+    let (mut history, mut sizes) = (Vec::new(), Vec::new());
+    // Each round rewrites the same rows, so the live data stays the same size
+    // and every checkpoint supersedes the previous one's files.
+    for round in 1..=40 {
+        let parameters = BTreeMap::from([("body".to_string(), Value::String(body(round)))]);
+        database
+            .query_with_params("MATCH (d:Doc {id: 0}) SET d.body = $body", &parameters)
+            .unwrap();
+        database
+            .query_sql_with_params(
+                "UPDATE docs SET body = $1 WHERE id = 0",
+                &[Value::String(body(round))],
+            )
+            .unwrap();
+        database.checkpoint().unwrap();
+        let (files, bytes, kinds) = branch_files(&fixture.root, branch);
+        eprintln!("checkpoint round {round}: {files} files, {bytes} bytes");
+        history.push((files, kinds));
+        sizes.push(bytes);
+    }
+    let (early, early_kinds) = &history[9];
+    let (late, late_kinds) = &history[39];
+    let grown: BTreeMap<_, _> = late_kinds
+        .iter()
+        .filter(|(name, count)| **count > early_kinds.get(*name).copied().unwrap_or(0))
+        .map(|(name, count)| {
+            (
+                name.clone(),
+                (early_kinds.get(name).copied().unwrap_or(0), *count),
+            )
+        })
+        .collect();
+    let bytes = |round: usize| sizes[round - 1];
+    assert!(
+        bytes(40) <= 2 * bytes(10),
+        "branch bytes grew from {} after round 10 to {} after round 40",
+        bytes(10),
+        bytes(40)
+    );
+    assert!(
+        *late <= early + 8,
+        "branch files grew from {early} after round 10 to {late} after round 40; grown kinds (round 10, round 40): {grown:?}"
+    );
 }
