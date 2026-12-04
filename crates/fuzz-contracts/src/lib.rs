@@ -203,6 +203,7 @@ pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str
             ..
         }
         | HawDBError::FileDescriptors(_)
+        | HawDBError::DiskCapacity(_)
         | HawDBError::StorageIntegrity(_)
         | HawDBError::WalRecoveryIo { .. }
         | HawDBError::PublishOutcomeUnknown { .. }

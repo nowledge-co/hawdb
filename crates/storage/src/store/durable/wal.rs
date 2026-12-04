@@ -395,30 +395,43 @@ impl DurableStore {
                     Ok(())
                 })();
                 let append_result = match write_result {
-                    Err(error) => match self.rollback_failed_wal_write(file.file()) {
-                        Ok(()) => {
-                            // A group may still need this handle to acknowledge
-                            // earlier entries even when no later write retries.
-                            self.wal_append_file = Some(Arc::clone(&file));
-                            Err(HawDBError::Storage(format!(
-                                "WAL write failed and was rolled back to byte {}: {error}",
-                                self.wal_bytes
-                            )))
+                    Err(error) => {
+                        match self.rollback_failed_wal_write(file.file()) {
+                            Ok(()) => {
+                                // A group may still need this handle to acknowledge
+                                // earlier entries even when no later write retries.
+                                self.wal_append_file = Some(Arc::clone(&file));
+                                let message = format!(
+                                    "WAL write failed and was rolled back to byte {}: {error}",
+                                    self.wal_bytes
+                                );
+                                Err(error.with_storage_outcome("wal_append_rolled_back", hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable, message))
+                            }
+                            Err(rollback_error) => {
+                                let message = format!("WAL write failed: {error}; rollback to byte {} failed: {rollback_error}; close and recover the database", self.wal_bytes);
+                                let cause = if matches!(error, HawDBError::DiskCapacity(_)) {
+                                    error
+                                } else {
+                                    rollback_error
+                                };
+                                Err(cause.with_storage_outcome(
+                                    "wal_rollback_failed",
+                                    hawdb_core::error::DiskCapacityRecovery::ReopenRequired,
+                                    message,
+                                ))
+                            }
                         }
-                        Err(rollback_error) => Err(HawDBError::StorageIntegrity(format!(
-                            "WAL write failed: {error}; rollback to byte {} failed: {rollback_error}; close and recover the database",
-                            self.wal_bytes
-                        ))),
-                    },
+                    }
                     Ok(()) => {
                         process_crash_failpoint("after_wal_append");
                         let sync_result = self.finish_wal_append(file.as_ref(), created);
                         if sync_result.is_ok() && !sync_deferred {
                             process_crash_failpoint("after_wal_sync");
                         }
-                        sync_result.map_err(|error| HawDBError::StorageIntegrity(format!(
-                            "WAL append outcome is uncertain after writing the complete record: {error}"
-                        )))
+                        sync_result.map_err(|error| {
+                            let message = format!("WAL append outcome is uncertain after writing the complete record: {error}");
+                            error.with_storage_outcome("wal_sync", hawdb_core::error::DiskCapacityRecovery::ReopenRequired, message)
+                        })
                     }
                 };
                 match append_result {
@@ -532,9 +545,13 @@ impl DurableStore {
             self.require_captured_wal_append(&file)
         })();
         synchronization.map_err(|error| {
-            HawDBError::StorageIntegrity(format!(
-                "projection source synchronization outcome is uncertain: {error}"
-            ))
+            let message =
+                format!("projection source synchronization outcome is uncertain: {error}");
+            error.with_storage_outcome(
+                "source_prefix_sync",
+                hawdb_core::error::DiskCapacityRecovery::ReopenRequired,
+                message,
+            )
         })?;
         self.advance_known_durable_commit_epoch(self.wal_commit_epoch);
         Ok(self.known_durable_commit_epoch)
@@ -588,6 +605,24 @@ impl DurableStore {
         pending_wal_bytes: u64,
         mut signals: StoragePressureSignals,
     ) -> Result<()> {
+        if let Some(capacity) = self.disk_capacity_snapshot(pending_wal_bytes) {
+            if !capacity.admits_mutation() {
+                return Err(HawDBError::DiskCapacity(
+                    hawdb_core::error::DiskCapacityError {
+                        kind: if capacity.observation_known {
+                            hawdb_core::error::DiskCapacityErrorKind::Admission
+                        } else {
+                            hawdb_core::error::DiskCapacityErrorKind::ProbeUnavailable
+                        },
+                        recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                        operation: "wal_admission".into(),
+                        os_code: None,
+                        message: format!("disk capacity admission refused: {capacity:?}"),
+                    },
+                ));
+            }
+            signals.disk_capacity = Some(capacity);
+        }
         let available_free_space_bytes = self
             .available_space_for_wal_admission()?
             .saturating_sub(pending_wal_bytes);
@@ -608,6 +643,9 @@ impl DurableStore {
         }) else {
             return Ok(());
         };
+        // A refused writer cannot advance the byte watermark. Retry must
+        // measure space again instead of retaining a full-disk observation.
+        self.wal_free_space_probe.last_available_bytes = None;
         let reasons = pressure
             .reason_codes
             .iter()
@@ -631,43 +669,75 @@ impl DurableStore {
             pressure.available_free_space_bytes.unwrap_or_default(),
             pressure.estimated_checkpoint_temporary_bytes,
         );
-        // The WAL reaching `max_wal_bytes` is typed and retryable after a
-        // checkpoint when the append alone fits (#2093); other refusals stay
-        // untyped. Both display the same text.
-        let wal_cause = if has(Reason::WalHardLimit) {
-            Some(WalLimitCause::OverLimit)
-        } else if has(Reason::WalDeferThreshold) {
-            Some(WalLimitCause::StoragePressure)
-        } else {
-            None
-        };
-        match (wal_cause, self.max_wal_bytes) {
-            (Some(cause), Some(limit)) if checkpoint_recovers => {
-                // A checkpoint starts a fresh WAL, so the same record is
-                // appended with the file header; it is admitted only below
-                // the deferral threshold.
-                let header = WAL_BINARY_FILE_HEADER_BYTES as u64;
-                let current = projected_wal_bytes.saturating_sub(pending_wal_bytes);
-                let record = if current == 0 {
-                    pending_wal_bytes.saturating_sub(header)
-                } else {
-                    pending_wal_bytes
-                };
-                let fits_after_checkpoint = record.saturating_add(header)
-                    < hawdb_storage::pressure::storage_pressure_defer_bytes(limit);
-                Err(HawDBError::WalLimitExceeded {
-                    limit: Box::new(WalLimitError::new(
-                        cause,
-                        current,
-                        pending_wal_bytes,
-                        limit,
-                        fits_after_checkpoint,
-                    )),
+        if pressure
+            .reason_codes
+            .contains(&hawdb_storage::pressure::StoragePressureReasonCode::FreeSpaceReserve)
+        {
+            Err(HawDBError::DiskCapacity(
+                hawdb_core::error::DiskCapacityError {
+                    kind: hawdb_core::error::DiskCapacityErrorKind::Admission,
+                    recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                    operation: "wal_temporary_space_admission".into(),
+                    os_code: None,
                     message,
-                })
+                },
+            ))
+        } else {
+            // The WAL reaching `max_wal_bytes` is typed and retryable after a
+            // checkpoint when the append alone fits (#2093); other refusals stay
+            // untyped. Both display the same text.
+            let wal_cause = if has(Reason::WalHardLimit) {
+                Some(WalLimitCause::OverLimit)
+            } else if has(Reason::WalDeferThreshold) {
+                Some(WalLimitCause::StoragePressure)
+            } else {
+                None
+            };
+            match (wal_cause, self.max_wal_bytes) {
+                (Some(cause), Some(limit)) if checkpoint_recovers => {
+                    // A checkpoint starts a fresh WAL, so the same record is
+                    // appended with the file header; it is admitted only below
+                    // the deferral threshold.
+                    let header = WAL_BINARY_FILE_HEADER_BYTES as u64;
+                    let current = projected_wal_bytes.saturating_sub(pending_wal_bytes);
+                    let record = if current == 0 {
+                        pending_wal_bytes.saturating_sub(header)
+                    } else {
+                        pending_wal_bytes
+                    };
+                    let fits_after_checkpoint = record.saturating_add(header)
+                        < hawdb_storage::pressure::storage_pressure_defer_bytes(limit);
+                    Err(HawDBError::WalLimitExceeded {
+                        limit: Box::new(WalLimitError::new(
+                            cause,
+                            current,
+                            pending_wal_bytes,
+                            limit,
+                            fits_after_checkpoint,
+                        )),
+                        message,
+                    })
+                }
+                _ => Err(HawDBError::Storage(message)),
             }
-            _ => Err(HawDBError::Storage(message)),
         }
+    }
+
+    pub(in crate::store) fn disk_capacity_snapshot(
+        &self,
+        pending_bytes: u64,
+    ) -> Option<hawdb_storage::pressure::DiskCapacitySnapshot> {
+        let policy = self.disk_capacity_policy?;
+        #[cfg(test)]
+        let sample = self
+            .disk_capacity_sample_override
+            .unwrap_or_else(|| hawdb_storage::pressure::disk_capacity::probe(&self.root_path));
+        #[cfg(not(test))]
+        let sample = hawdb_storage::pressure::disk_capacity::probe(&self.root_path);
+        Some(self.disk_capacity_monitor.observe(
+            policy,
+            sample.map(|(available, total)| (available.saturating_sub(pending_bytes), total)),
+        ))
     }
 
     fn available_space_for_wal_admission(&mut self) -> Result<u64> {
@@ -683,10 +753,15 @@ impl DurableStore {
             #[cfg(not(test))]
             let available = available_storage_space(&self.root_path);
             let available = available.ok_or_else(|| {
-                HawDBError::Storage(
-                    "WAL append rejected because filesystem free space could not be inspected"
-                        .to_string(),
-                )
+                HawDBError::DiskCapacity(hawdb_core::error::DiskCapacityError {
+                    kind: hawdb_core::error::DiskCapacityErrorKind::ProbeUnavailable,
+                    recovery: hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable,
+                    operation: "wal_space_probe".into(),
+                    os_code: None,
+                    message:
+                        "WAL append rejected because filesystem free space could not be inspected"
+                            .into(),
+                })
             })?;
             self.wal_free_space_probe.last_available_bytes = Some(available);
             self.wal_free_space_probe.wal_bytes_since_probe = 0;
@@ -890,6 +965,35 @@ mod tests {
     use crate::store::{set_wal_append_failpoint, GraphStore, WalAppendFailure};
     use hawdb_core::{schema::Catalog, Value};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn disk_capacity_refusal_refreshes_cached_probe_before_retry() {
+        let root = path();
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+        store
+            .durable
+            .as_mut()
+            .unwrap()
+            .set_wal_available_space_override(0);
+        assert!(store
+            .create_node(&mut catalog, "Record", BTreeMap::new())
+            .is_err());
+        let durable = store.durable.as_mut().unwrap();
+        assert_eq!(durable.wal_free_space_probe_count(), 1);
+        // Change only the observed environment, not the cached watermark.
+        durable.wal_free_space_probe.available_bytes_override = Some(u64::MAX);
+        store
+            .create_node(&mut catalog, "Record", BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            store.durable.as_ref().unwrap().wal_free_space_probe_count(),
+            2
+        );
+        assert_eq!(store.scan_nodes(None).count(), 1);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn admitted_wal_pressure_does_not_observe_generation_inventory() {
@@ -1146,8 +1250,10 @@ mod tests {
             });
             set_wal_append_failpoint(WalAppendFailure::PartialWrite);
             let result = store.create_node(&mut catalog, "Record", BTreeMap::new());
-            assert!(matches!(result, Err(HawDBError::StorageIntegrity(message))
-                if message.contains("WAL name changed during append rollback")));
+            assert!(matches!(result, Err(HawDBError::DiskCapacity(error))
+                if error.kind == hawdb_core::error::DiskCapacityErrorKind::StorageFull
+                    && error.recovery == hawdb_core::error::DiskCapacityRecovery::ReopenRequired
+                    && error.message.contains("WAL name changed during append rollback")));
             assert!(store.ensure_usable().is_err());
             assert_eq!(std::fs::read(&original).unwrap(), before);
             assert_eq!(std::fs::read(&wal_path).unwrap(), foreign);
@@ -1171,7 +1277,9 @@ mod tests {
             set_wal_append_failpoint(WalAppendFailure::PartialWrite);
             assert!(matches!(
                 store.create_node(&mut catalog, "Record", BTreeMap::new()),
-                Err(HawDBError::Storage(_))
+                Err(HawDBError::DiskCapacity(error))
+                    if error.kind == hawdb_core::error::DiskCapacityErrorKind::StorageFull
+                    && error.recovery == hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable
             ));
             store.ensure_usable().unwrap();
             let durable = store.durable.as_ref().unwrap();

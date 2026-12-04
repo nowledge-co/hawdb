@@ -1327,7 +1327,10 @@ impl CheckpointCandidate {
         // Resource/cancellation/I/O errors before mutation retain the last
         // complete prefix. The apply path marks failures after mutation starts;
         // integrity faults are terminal even when no mutation has occurred.
-        if matches!(result, Err(HawDBError::StorageIntegrity(_))) {
+        if result
+            .as_ref()
+            .is_err_and(|error| error.requires_storage_reopen())
+        {
             self.failed = true;
         }
         if result.is_ok() {
@@ -1558,15 +1561,14 @@ impl CheckpointCandidate {
                 // rollback snapshot is taken for a partially applied record.
                 entry
                     .replay_into_with_boundary(store, catalog, work, &mut self.failed)
-                    .map_err(|error| {
+                    .inspect_err(|error| {
                         // A corrupt transaction in the authoritative source WAL
                         // cannot be retried or followed by acknowledged writes.
-                        if matches!(error, HawDBError::StorageIntegrity(_)) {
+                        if error.requires_storage_reopen() {
                             source
                                 .integrity_poisoned
                                 .store(true, AtomicOrdering::Release);
                         }
-                        error
                     })?;
                 if let Some((rows, indexes)) = unchanged_views {
                     store.publish_relational_row_live_view(rows);

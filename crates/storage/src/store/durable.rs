@@ -176,6 +176,10 @@ pub(super) struct DurableStore {
     /// Persistent property projection builds refused by a budget (#2019).
     pub(super) property_projection_budget_refusals: Arc<PropertyProjectionBudgetRefusals>,
     wal_free_space_probe: WalFreeSpaceProbeState,
+    disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    #[cfg(test)]
+    pub(super) disk_capacity_sample_override: Option<Option<(u64, u64)>>,
+    disk_capacity_monitor: Arc<hawdb_storage::pressure::disk_capacity::DiskCapacityMonitor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,6 +349,7 @@ struct DurableStoreOpenOptions {
     max_batch_operations: Option<usize>,
     checkpoint_generation_retention: CheckpointGenerationRetention,
     automatic_tail_repair: Option<WalReplayConfig>,
+    disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     /// Immutable object namespace for a branch-backed store. Ordinary stores
     /// derive it from `artifact_path`; branch materialization keeps objects in
     /// a sibling directory instead.
@@ -464,6 +469,7 @@ impl DurableStore {
                 max_record_bytes: replay_config.max_record_bytes,
                 max_batch_operations: replay_config.max_batch_operations,
                 checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
+                disk_capacity_policy: replay_config.disk_capacity_policy,
                 automatic_tail_repair: (replay_config.recovery_mode
                     == hawdb_storage::config::RecoveryMode::AutoRepairTornTail)
                     .then_some(replay_config),
@@ -489,6 +495,7 @@ impl DurableStore {
                 read_only: true,
                 initialize_if_empty: false,
                 load_rebuildable_artifacts: true,
+                disk_capacity_policy: None,
                 automatic_tail_repair: None,
                 segment_cache_capacity_bytes,
                 max_graph_manifest_open_bytes,
@@ -539,6 +546,7 @@ impl DurableStore {
                 read_only: true,
                 initialize_if_empty: false,
                 load_rebuildable_artifacts: false,
+                disk_capacity_policy: None,
                 automatic_tail_repair: None,
                 segment_cache_capacity_bytes,
                 max_graph_manifest_open_bytes,
@@ -626,6 +634,7 @@ impl DurableStore {
             max_record_bytes: replay_config.max_record_bytes,
             max_batch_operations: replay_config.max_batch_operations,
             checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
+            disk_capacity_policy: replay_config.disk_capacity_policy,
             automatic_tail_repair: None,
             immutable_object_root: None,
         }
@@ -649,6 +658,7 @@ impl DurableStore {
             max_batch_operations,
             checkpoint_generation_retention,
             automatic_tail_repair,
+            disk_capacity_policy,
             immutable_object_root,
         } = options;
         if max_graph_manifest_open_bytes == 0 {
@@ -843,6 +853,10 @@ impl DurableStore {
             )),
             property_projection_budget_refusals: Arc::default(),
             wal_free_space_probe: WalFreeSpaceProbeState::default(),
+            disk_capacity_policy,
+            disk_capacity_monitor: Arc::default(),
+            #[cfg(test)]
+            disk_capacity_sample_override: None,
         })
     }
 

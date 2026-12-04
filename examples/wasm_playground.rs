@@ -83,6 +83,7 @@ impl QueryBridge {
                     HawDBError::Parse(_) => "parse",
                     HawDBError::Semantic(_) => "semantic",
                     HawDBError::Storage(_) => "storage",
+                    HawDBError::DiskCapacity(_) => "disk_capacity",
                     HawDBError::StoragePermissionDenied { .. } => "storage_permission_denied",
                     HawDBError::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
                     HawDBError::OutOfCoreDeltaLimitExceeded { .. } => {

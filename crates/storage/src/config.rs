@@ -147,6 +147,9 @@ pub struct WalReplayConfig {
     pub max_open_files: usize,
     /// Enforce foreground descriptor capacity. Internal I/O is always non-strict.
     pub strict_capacity_limit: bool,
+    /// Optional volume-percentage admission policy. No disk space is allocated.
+    /// None retains only the existing operation-specific space checks.
+    pub disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     pub recovery_mode: RecoveryMode,
     pub max_entries: Option<usize>,
     pub max_bytes: Option<u64>,
@@ -186,6 +189,7 @@ impl Default for WalReplayConfig {
         Self {
             max_open_files: crate::file_descriptors::DEFAULT_MAX_OPEN_FILES,
             strict_capacity_limit: false,
+            disk_capacity_policy: None,
             recovery_mode: RecoveryMode::default(),
             max_entries: Some(DEFAULT_MAX_WAL_REPLAY_ENTRIES),
             max_bytes: Some(DEFAULT_MAX_WAL_REPLAY_BYTES),
