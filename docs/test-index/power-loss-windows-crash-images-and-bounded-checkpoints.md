@@ -26,3 +26,9 @@ Linux and macOS; #2184 tracks modelling Windows rename durability.
 When a recorder image refuses bytes it prints the file count, files with
 unsynced changes, pending operations and the largest files, so a budget
 failure shows what filled the image.
+
+`shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers` is
+ignored on Windows: reopen there relinks every checkpoint alias because the
+same-file reuse check in `mount_alias` is unix-only (#2186). It had never run
+on Windows before the shard split, because the old `remaining` shard always
+timed out before it.

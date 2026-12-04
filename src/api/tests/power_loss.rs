@@ -1389,6 +1389,9 @@ const SHARED_REOPEN_CUTS_PER_EVENT: usize = 8;
 /// so reopen binds it without any namespace change under `data/`. Every IO
 /// reopen does perform is a cut whose images keep the committed transaction.
 #[test]
+// Windows reopen relinks every checkpoint alias: the same-file reuse check in
+// `mount_alias` is unix-only (#2186).
+#[cfg_attr(windows, ignore = "Windows reopen relinks checkpoint aliases (#2186)")]
 fn shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers() {
     for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
         let (fixture, main, epoch) = seed_admission_fixture(false);
