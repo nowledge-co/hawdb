@@ -628,6 +628,14 @@ impl EncodedEntry {
     }
 }
 
+/// Test support (#2161): while set, every writer in the process writes the
+/// full relationship record into each entry, as releases before the change
+/// did, so upgrade tests can build a store in that legacy shape.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub static LEGACY_INLINE_PAYLOADS_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct CanonicalAdjacencyWriter {
     source_admits: bool,
     config: CanonicalAdjacencyConfig,
@@ -647,6 +655,14 @@ impl Drop for TemporaryAdjacencyArtifact {
 }
 
 impl CanonicalAdjacencyWriter {
+    #[cfg(any(test, feature = "test-support"))]
+    fn legacy_inline_payloads(&self) -> bool {
+        #[cfg(test)]
+        return self.legacy_inline_payloads;
+        #[cfg(not(test))]
+        return false;
+    }
+
     pub const fn new(config: CanonicalAdjacencyConfig) -> Self {
         Self {
             config,
@@ -827,10 +843,12 @@ impl CanonicalAdjacencyWriter {
             // Entries reference the canonical relationship instead of copying
             // it into both directions (#2161): readers resolve an empty
             // payload as `CanonicalAdjacencyEntry::CanonicalReference`.
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             let payload = Vec::new();
-            #[cfg(test)]
-            let payload = if self.legacy_inline_payloads {
+            #[cfg(any(test, feature = "test-support"))]
+            let payload = if self.legacy_inline_payloads()
+                || LEGACY_INLINE_PAYLOADS_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 crate::canonical::encode_relationship(relationship)
                     .map_err(|error| CanonicalAdjacencyError::Source(error.to_string()))?
             } else {
