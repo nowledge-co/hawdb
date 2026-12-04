@@ -42,6 +42,9 @@ TypeInvariant == /\ checked \in BOOLEAN
 KeyBound == checked /\ Narrow => Selected(predicate, after) \subseteq Bound
 ReplayStable == checked /\ (\A k \in Claimed: before[k] = after[k]) =>
                   Selected(predicate, before) = Selected(predicate, after)
+\* The OR-extraction mutant may violate either obligation first. Keep both
+\* under one diagnostic without weakening their conjunction.
+PredicateReplaySafe == KeyBound /\ ReplayStable
 NoResidualWitness == ~(checked /\ Narrow /\ Selected(predicate,before) = {} /\ Selected(predicate,after) # {})
 NoDisjointWitness == ~(checked /\ Narrow /\ before # after /\
                        (\A k \in Bound: before[k] = after[k]) /\ Selected(predicate,before) # {})
