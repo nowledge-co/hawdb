@@ -237,6 +237,24 @@ fn recover(root: &Path, branch: Uuid, recovery: Recovery, rounds: usize, context
     }
 }
 
+/// Windows bound on rename cuts (#2171). The recorder keeps Windows renames
+/// pending (it models no Windows namespace barrier, #2184), so each later
+/// checkpoint also observes still-pending renames of earlier overflow
+/// extents and an unbounded sweep never ends. A Windows probe saw every
+/// distinct file kind within the first 58 rename cuts; Linux and macOS end
+/// naturally after ~76. Every cut still reopens the image, checks the graph
+/// and SQL rows and runs the next checkpoint, and the per-kind coverage
+/// assertion below still applies.
+const WINDOWS_RENAME_CUTS: usize = 64;
+
+fn cut_limit(event: IoEvent) -> usize {
+    if cfg!(windows) && event == IoEvent::Rename {
+        WINDOWS_RENAME_CUTS
+    } else {
+        usize::MAX
+    }
+}
+
 /// Cuts one checkpoint per round at the next unseen event until a checkpoint
 /// has no further event of this kind.
 fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automatic: bool) {
@@ -267,7 +285,7 @@ fn cut_every(event: IoEvent, boundary: ObservationBoundary, child: bool, automat
     }
     let mut seen = BTreeMap::<String, usize>::new();
     let mut images = 0;
-    for skip in 0.. {
+    for skip in 0..cut_limit(event) {
         let rounds = skip + 2;
         let suspension =
             automatic.then(|| database.runtime.suspend_automatic_checkpoint().unwrap());
@@ -381,15 +399,6 @@ fn manual_checkpoint_created_files_do_not_block_the_next_checkpoint() {
 }
 
 #[test]
-// The recorder keeps Windows renames pending (it models no Windows namespace
-// barrier), so every later checkpoint observes still-pending renames of
-// earlier overflow extents and the cut-every loop never ends (#2171). The
-// real directory stays bounded on Windows. Re-enable once #2184 models Windows
-// rename durability.
-#[cfg_attr(
-    windows,
-    ignore = "the recorder models no Windows rename durability (#2184)"
-)]
 fn manual_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::Rename, ObservationBoundary::Before, false, false);
 }
@@ -400,15 +409,6 @@ fn child_branch_checkpoint_created_files_do_not_block_the_next_checkpoint() {
 }
 
 #[test]
-// The recorder keeps Windows renames pending (it models no Windows namespace
-// barrier), so every later checkpoint observes still-pending renames of
-// earlier overflow extents and the cut-every loop never ends (#2171). The
-// real directory stays bounded on Windows. Re-enable once #2184 models Windows
-// rename durability.
-#[cfg_attr(
-    windows,
-    ignore = "the recorder models no Windows rename durability (#2184)"
-)]
 fn automatic_checkpoint_unrenamed_files_do_not_block_the_next_checkpoint() {
     cut_every(IoEvent::Rename, ObservationBoundary::Before, false, true);
 }
@@ -520,7 +520,7 @@ fn branch_files(root: &Path, branch: Uuid) -> (usize, u64, BTreeMap<String, usiz
                 let name = entry
                     .file_name()
                     .to_string_lossy()
-                    .replace(|c: char| c.is_ascii_hexdigit(), "#");
+                    .replace(|c: char| c.is_ascii_digit(), "#");
                 *kinds.entry(name).or_default() += 1;
             }
         }

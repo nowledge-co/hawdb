@@ -17,18 +17,22 @@ file: they are fixtures reopened in the same process, which never loses
 power, and those syncs were about 43% of the fsyncs of a slow
 `checkpoint_leftovers` case. The database under test keeps its own syncs.
 
-The two `checkpoint_leftovers` cases that cut every `Rename` event are
-ignored on Windows: the recorder models no Windows namespace barrier, so
-renames stay pending and each later checkpoint observes still-pending
-renames of earlier overflow extents, and the loop never ends. They run on
-Linux and macOS; #2184 tracks modelling Windows rename durability.
+The two `checkpoint_leftovers` cases that cut every `Rename` event are bounded
+to 64 cuts on Windows (`WINDOWS_RENAME_CUTS`): the recorder models no Windows
+namespace barrier, so renames stay pending and each later checkpoint observes
+still-pending renames of earlier overflow extents; an unbounded sweep never
+ends there (#2184). A Windows probe saw every distinct file kind within the
+first 58 cuts. Every cut still reopens the image, checks the graph and SQL
+rows and runs the next checkpoint, and the per-kind coverage assertion still
+applies. Linux and macOS sweep every cut as before (~76).
 
 When a recorder image refuses bytes it prints the file count, files with
 unsynced changes, pending operations and the largest files, so a budget
 failure shows what filled the image.
 
-`shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers` is
-ignored on Windows: reopen there relinks every checkpoint alias because the
-same-file reuse check in `mount_alias` is unix-only (#2186). It had never run
-on Windows before the shard split, because the old `remaining` shard always
-timed out before it.
+`shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers`
+skips only its no-relink assertion on Windows: reopen there relinks every
+checkpoint alias because the same-file reuse check in `mount_alias` is
+unix-only (#2186). Its reopen-cut recovery half runs on every platform. It had
+never run on Windows before the shard split, because the old `remaining`
+shard always timed out first.
