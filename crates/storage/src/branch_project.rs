@@ -329,8 +329,9 @@ impl ProjectMetadata {
 
     /// Unlinks the legacy root-layout generation that the bootstrap adopted
     /// into `main`'s initial sealed root, once this published selector is
-    /// durable (#2162). Idempotent; returns the number of removed links.
-    /// A failed or interrupted pass is retried by the next writable open, and
+    /// durable and writable main data admission has succeeded (#2162, #2227).
+    /// The caller owns that admission proof. Idempotent; returns the number of
+    /// removed links. A failed pass is retried after the next successful admission;
     /// reclamation keeps the bootstrap root until no such file remains.
     pub fn retire_legacy_bootstrap_artifacts(&self) -> Result<usize> {
         let _descriptor_operation = self.files.io_context().internal_operation()?;

@@ -777,7 +777,11 @@ is authoritative; after it the catalog's `main` is authoritative. Preserve the
 old artifacts until the new closure and the selector are durable; afterwards
 they are not a fallback, and the adopted legacy generation files named by the
 bootstrap root's checkpoint bindings are unlinked from the project root
-(idempotently, on every writable open until none remains). This is metadata adoption,
+only after successful writable main data admission, including format and schema
+checks (idempotently, on subsequent successful admissions until none remains).
+Metadata-only opens, read-only opens, and refused main admissions preserve them;
+selecting a child does not authorize retirement of unadmitted main evidence
+(https://github.com/nowledge-co/hawdb/issues/2227). This is metadata adoption,
 not a requirement for a compatibility decoder or a data-copy migration. An
 unsealed adopted main may open through the existing library entrypoint, but
 cannot be a branch source until immutable object publication is implemented.

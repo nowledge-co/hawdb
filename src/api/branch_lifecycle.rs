@@ -3081,6 +3081,7 @@ impl Database {
             .runtime
             .reserve_target_admission_resources()
             .map_err(BranchLifecycleError::Runtime)?;
+        let branch_id = record.id;
         let admitted = self.admit_branch_record(&record)?;
         let (store, schema) = admitted.into_parts();
         let mut candidate = Self::new_with_config(self.config.clone());
@@ -3138,6 +3139,12 @@ impl Database {
             .runtime
             .retain_project_capture(self.runtime.captured_project().cloned());
         self.runtime = candidate.runtime;
+        drop(_resources);
+        if !self.config.read_only
+            && let Some(project) = self.runtime.captured_project()
+        {
+            super::runtime_cell::retire_admitted_legacy_bootstrap(project, branch_id);
+        }
         Ok(())
     }
 

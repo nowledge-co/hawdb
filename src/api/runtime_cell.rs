@@ -634,6 +634,7 @@ fn recover_default_branch(
     project.require_original_namespace()?;
     let metadata = project.metadata()?;
     let record = metadata.main().clone();
+    let branch_id = record.id;
     drop(metadata);
     let root = project.file_descriptors().root();
     let admitted =
@@ -683,5 +684,29 @@ fn recover_default_branch(
         &mut candidate.runtime.get_mut()?.store,
         pending.telemetry.clone(),
     );
-    candidate.runtime.into_admitted()
+    let admitted = candidate.runtime.into_admitted()?;
+    if !pending.config.read_only {
+        retire_admitted_legacy_bootstrap(project, branch_id);
+    }
+    Ok(admitted)
+}
+
+/// Retirement must follow successful main data admission, including format
+/// and schema checks. Metadata-only opens and refused candidates keep evidence.
+pub(super) fn retire_admitted_legacy_bootstrap(
+    project: &CapturedProject,
+    branch: hawdb_storage::branch_catalog::BranchId,
+) {
+    // Best effort: reclamation retains the bootstrap root while links remain.
+    // Recheck captured custody before touching the original project namespace.
+    let _ = project
+        .require_original_namespace()
+        .and_then(|()| project.metadata())
+        .and_then(|metadata| {
+            if metadata.main().id == branch {
+                metadata.retire_legacy_bootstrap_artifacts()
+            } else {
+                Ok(0)
+            }
+        });
 }

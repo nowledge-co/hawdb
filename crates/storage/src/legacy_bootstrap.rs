@@ -22,8 +22,9 @@
 //! `branches/objects`, the legacy decoder refuses the selector, and a damaged
 //! selector or catalog never falls back to the legacy layout. They are only a
 //! second link to the bootstrap closure, so they are removed after the
-//! selector is durable. Reclamation keeps `main`'s bootstrap root, and with it
-//! this list of names, until none of them remains.
+//! selector is durable and writable main data admission succeeds. Metadata-only
+//! opens and format refusals must not retire evidence. Reclamation keeps
+//! `main`'s bootstrap root, and with it this list of names, until none remains.
 
 use crate::artifact_files::storage_generation_for_file;
 use crate::branch_catalog::Catalog;
@@ -95,7 +96,8 @@ fn bootstrap_root(objects: &ImmutableObjectStore, digest: [u8; 32]) -> Result<Op
 /// replaced the legacy manifest is durable before any legacy file
 /// disappears, and again afterwards. The operation is idempotent: an
 /// interrupted or failed pass leaves the remainder for the next writable
-/// open, and an already reclaimed bootstrap root means there is nothing left.
+/// data admission, and an already reclaimed bootstrap root means there is
+/// nothing left. The caller must have admitted main successfully before calling.
 pub(crate) fn retire_legacy_bootstrap_artifacts(
     project_root: &Path,
     catalog: &Catalog,

@@ -1152,6 +1152,7 @@ fn legacy_root_retirement_cuts_reopen_and_finish_cleanup() {
             })
             .unwrap();
         let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+        database.commit_epoch().unwrap();
         fixture.model.capture().unwrap();
         let cut = fixture
             .model

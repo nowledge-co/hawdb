@@ -1,6 +1,6 @@
 # Legacy root-layout bootstrap generation is reclaimed (#2162)
 
-Owner: `api::tests::object_reclamation::legacy_bootstrap_generation_is_reclaimed_after_main_moves_on`; `api::tests::object_reclamation::interrupted_legacy_retirement_is_completed_by_the_next_open`; `api::tests::object_reclamation::fresh_empty_bootstrap_root_is_released_after_first_checkpoint`; `api::tests::object_reclamation::child_forked_at_bootstrap_root_keeps_it_until_deleted`; `api::tests::object_reclamation::read_only_open_never_retires_legacy_files`; `api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup`; `store::immutable_root::tests::object_reclamation` (hawdb-storage)
+Owner: `api::tests::object_reclamation::legacy_admission_*`; `api::tests::object_reclamation::legacy_bootstrap_generation_is_reclaimed_after_main_moves_on`; `api::tests::object_reclamation::interrupted_legacy_retirement_is_completed_by_the_next_open`; `api::tests::object_reclamation::fresh_empty_bootstrap_root_is_released_after_first_checkpoint`; `api::tests::object_reclamation::child_forked_at_bootstrap_root_keeps_it_until_deleted`; `api::tests::object_reclamation::read_only_open_never_retires_legacy_files`; `api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup`; `store::immutable_root::tests::object_reclamation` (hawdb-storage)
 Lane: `//:hawdb_unit_general_tests` (root `api::tests::object_reclamation` cases); `//crates/storage:hawdb_storage_tests` (storage cases); the `api::tests::power_loss` case belongs to the existing weekly/Windows power-loss owners (docs/BRANCH_POWER_LOSS_QUALIFICATION.md), not to `//:hawdb_unit_test_support_tests`
 Replay: `cargo test --locked -p hawdb --lib api::tests::object_reclamation`; `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup -- --test-threads=1`; `cargo test --locked -p hawdb-storage --lib object_reclamation`
 
@@ -51,5 +51,20 @@ bootstrap closure as a reclamation root forever (an LDBC SF0.1 import kept
   used the project root's dead bootstrap file `checkpoint.1.hawdb` as their
   "retirement leaves it intact" sentinel; it is now retired at open, so they
   watch the main branch's newest data-root checkpoint instead.
+
+The `legacy_admission_*` regressions for
+https://github.com/nowledge-co/hawdb/issues/2227 cover:
+
+- metadata-only open/close preserves the complete file/byte/mtime map;
+- default main admission and explicit `USE BRANCH main` retire only after success;
+- a damaged main head refuses both entry points without changing any files;
+- a real unsupported relational checkpoint layout preserves all durable files,
+  including every restored adopted artifact (disposable `runtime/` mounts are
+  excluded for this existing layout-refusal contract);
+- selecting a valid child while main is damaged keeps main's adopted files.
+
+The read-only snapshot assertion remains unchanged. Existing successful cleanup
+and power-loss guards explicitly force data admission before checking retirement;
+none of their deletion, row, retained-root, or crash-image assertions is removed.
 
 No new lane, profile or timeout.
