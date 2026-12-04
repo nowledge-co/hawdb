@@ -66,6 +66,38 @@ fn failed_checkpoint_alias_rename_poisons_until_readmission(failure: AliasRename
     let mut main = fixture.admit(fixture.main, DurabilityPolicy::SyncOnEveryWrite);
     write_schema_and_graph(&mut main);
     checkpoint(&mut main).unwrap();
+    // A child branch shares the main branch's checkpoint objects; its view
+    // must not change whatever happens to main's aliases (#2217).
+    let child = branch_id(2);
+    fixture.fork(&main, child, "child");
+    let child_view = || {
+        let branch = fixture.admit(child, DurabilityPolicy::SyncOnEveryWrite);
+        let view = (
+            branch.store().commit_epoch(),
+            message_rows(&branch),
+            branch.store().node_count_for_label(None),
+        );
+        drop(branch);
+        view
+    };
+    let child_before = child_view();
+    let object_bytes = || {
+        let mut files = Vec::new();
+        let mut pending = vec![fixture.objects.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(entry.path());
+                } else {
+                    files.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    };
+    let objects_before = object_bytes();
     write_row(&mut main, "acknowledged");
     let head = *main.head();
     let epoch = main.store().commit_epoch();
@@ -93,6 +125,19 @@ fn failed_checkpoint_alias_rename_poisons_until_readmission(failure: AliasRename
     assert_eq!(*main.head(), head);
     assert!(alias_candidates(&fixture.project).is_empty(), "{failure:?}");
     assert_objects_intact(&fixture);
+    // Every object that existed before the failure still has its bytes, and
+    // the branch sharing them reads exactly what it read before.
+    let objects_after = object_bytes();
+    for (path, bytes) in &objects_before {
+        let after = objects_after.iter().find(|(found, _)| found == path);
+        assert_eq!(
+            after.map(|(_, after)| after),
+            Some(bytes),
+            "{failure:?}: {}",
+            path.display()
+        );
+    }
+    assert_eq!(child_view(), child_before, "{failure:?}");
     drop(main);
 
     // Readmission recovers the head's root, then retries the checkpoint.
@@ -111,6 +156,7 @@ fn failed_checkpoint_alias_rename_poisons_until_readmission(failure: AliasRename
     assert_eq!(main.store().node_count_for_label(None), 3);
     drop(main);
     assert_objects_intact(&fixture);
+    assert_eq!(child_view(), child_before, "{failure:?}");
 }
 
 #[test]

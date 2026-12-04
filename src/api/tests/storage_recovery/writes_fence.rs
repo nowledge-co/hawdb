@@ -88,6 +88,21 @@ fn publish_outcome_unknown_fences_writes_and_reopen_recovers() {
         "SQL INSERT",
     );
     assert_fenced(db.checkpoint().unwrap_err(), "checkpoint");
+    // Schema changes take the same gate: no DDL path bypasses the fence.
+    assert_fenced(
+        db.query_sql("CREATE TABLE fenced_extra (id INTEGER PRIMARY KEY)")
+            .unwrap_err(),
+        "SQL CREATE TABLE",
+    );
+    assert_fenced(
+        db.query_sql("CREATE INDEX docs_body_fenced ON docs (body)")
+            .unwrap_err(),
+        "SQL CREATE INDEX",
+    );
+    assert_fenced(
+        db.query("CREATE RANGE INDEX ON :Memory(id)").unwrap_err(),
+        "Cypher CREATE RANGE INDEX",
+    );
     // The fence is not the integrity poison: reads continue.
     assert!(!db.storage_handle_poisoned().unwrap());
     assert_eq!(db.commit_epoch().unwrap(), epoch);

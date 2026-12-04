@@ -1,14 +1,19 @@
 # Write fence after an uncertain storage publication (#2217)
 
-Owner: `store::tests::writes_fence`; `store::durable::checkpoint::tests::partial_sidecar_reopen`; `immutable_files::tests::alias_rename_*`; `store::immutable_root::tests::alias_mount_rename`; `api::tests::storage_recovery::writes_fence` (`test-support`)
+Owner: `store::tests::writes_fence`; `store::immutable_root::tests::writes_fence_branch`; `store::durable::checkpoint::tests::partial_sidecar_reopen`; `immutable_files::tests::alias_rename_*`; `store::immutable_root::tests::alias_mount_rename`; `api::tests::storage_recovery::writes_fence` (`test-support`)
 Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//:hawdb_unit_test_support_tests` (existing test-support lane)
 Replay: `cargo test --locked -p hawdb-storage --lib -- writes_fence partial_sidecar_reopen alias_rename alias_mount_rename`; `cargo test --locked -p hawdb --features test-support --lib storage_recovery::writes_fence`
 
 A handle fences its writes when a storage failure left the outcome of a
 publication uncertain: later writes, commits, checkpoints and compactions
 return `HawDBError::StorageWritesFenced` (`storage_writes_fenced`, not
-retryable) with the reason of the first fencing failure; reads continue; a
-reopen recovers from the published state and clears the fence. The fence is
+retryable) with the reason of the first fencing failure; reads continue.
+Only rebuilding the runtime from the published on-disk state clears the
+fence: a reopen, or readmitting a branch from its published head
+(`store::immutable_root::tests::writes_fence_branch::fenced_branch_is_cleared_only_by_readmission_from_its_published_head`:
+the fenced runtime keeps refusing writes and publishes nothing; readmission
+is unfenced, equals the acknowledged state and the unchanged head, then
+writes, compacts, checkpoints and readmits consistently). The fence is
 shared with snapshots and checkpoint sources and checked at
 `Database::ensure_writable`, `commit_prepared_mutation_ops`, the durable WAL
 appends, checkpoint and compaction entry and checkpoint publication.
@@ -52,5 +57,10 @@ and `partial_write_rolls_back_and_next_commit_succeeds` (WAL rollback), and
 `failed_branch_wal_removal_is_retryable_reclamation_debt` (reclamation).
 `branch_checkpoint_alias_rename_*_poisons_until_readmission` record that an
 alias failure inside a branch checkpoint, after the local WAL rotation,
-already poisons the handle (`StorageIntegrity`), with the branch head and
-objects intact and a retry after readmission succeeding.
+already poisons the handle (`StorageIntegrity`), with the branch head intact,
+every object that existed before the failure byte-identical, a child branch
+sharing those objects reading exactly what it read before (also after main is
+readmitted, written and checkpointed), and a retry after readmission
+succeeding. The `Database` test also requires SQL `CREATE TABLE`, SQL
+`CREATE INDEX` and Cypher `CREATE RANGE INDEX` on a fenced handle to return
+`storage_writes_fenced`.

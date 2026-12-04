@@ -294,6 +294,10 @@ pub enum HawDBError {
     /// handle: close it and open the database again; a reopen recovers from
     /// the published state. Every later write on the fenced handle returns
     /// the reason of the failure that fenced it.
+    ///
+    /// Only rebuilding the runtime from the state published on disk clears
+    /// the fence: opening the database again, or readmitting a branch from
+    /// its published head. Nothing done on the fenced runtime clears it.
     StorageWritesFenced {
         reason: StorageWritesFencedReason,
         message: String,
