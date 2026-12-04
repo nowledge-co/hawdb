@@ -1,8 +1,20 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Manual `--release` benchmarks for DiskANN scratch workspace sizing,
-//! peak live scratch bytes, sparse-to-dense promotion, and recall/digest parity:
+//! Manual `--release` `#[cfg(test)]` drivers for DiskANN scratch workspace peak
+//! allocation (`peak_scratch`), promotion counts (`dense=X/N`), and parity.
+//!
+//! Because `cargo test --lib` enables `#[cfg(test)]` peak-byte accounting on the
+//! `Scratch` hot path, use the separate non-`cfg(test)` production Cargo bench
+//! (`crates/vector-projection/benches/diskann_scratch_latency.rs`) for
+//! authoritative production-path latency comparisons:
+//! ```console
+//! HAWDB_DISKANN_150K_ARTIFACT=/tmp/hawdb_150k_32d.diskann \
+//! HAWDB_DISKANN_BENCH_ROUNDS=5 \
+//! cargo bench --locked -p hawdb-vector-projection --bench diskann_scratch_latency
+//! ```
+//!
+//! Test-instrumented peak-memory drivers:
 //!
 //! 1. `diskann_scratch_benchmark`: synthetic scaling isolation (1M/2M/100k/200k),
 //!    synthetic forward-chain with real 128d Cosine distance evaluations, and

@@ -368,16 +368,17 @@ impl Bridges {
     #[cold]
     fn push_new_chunk(&mut self, ordinal: u32) {
         let slot = self.active;
-        let remaining = self.max_bridges.saturating_sub(self.allocated);
-        let step = INITIAL_BRIDGE_CHUNK
-            .checked_shl(slot as u32)
-            .unwrap_or(remaining);
-        let cap = remaining.min(step).max(1);
         let chunk = &mut self.chunks[slot];
-        debug_assert_eq!(chunk.capacity(), 0);
-        chunk.reserve_exact(cap);
+        if chunk.capacity() == 0 {
+            let remaining = self.max_bridges.saturating_sub(self.allocated);
+            let step = INITIAL_BRIDGE_CHUNK
+                .checked_shl(slot as u32)
+                .unwrap_or(remaining);
+            let cap = remaining.min(step).max(1);
+            chunk.reserve_exact(cap);
+            self.allocated += chunk.capacity();
+        }
         chunk.push(ordinal);
-        self.allocated += chunk.capacity();
         self.active += 1;
     }
 
@@ -391,22 +392,20 @@ impl Bridges {
             if slot == 0 {
                 return None;
             }
-            let empty = std::mem::take(&mut self.chunks[slot]);
-            self.allocated = self.allocated.saturating_sub(empty.capacity());
             self.active -= 1;
         }
         None
     }
 
     fn clear(&mut self) {
-        for slot in (1..self.active).rev() {
-            let empty = std::mem::take(&mut self.chunks[slot]);
-            self.allocated = self.allocated.saturating_sub(empty.capacity());
+        for slot in (1..self.chunks.len()).rev() {
+            if self.chunks[slot].capacity() > 0 {
+                let empty = std::mem::take(&mut self.chunks[slot]);
+                self.allocated = self.allocated.saturating_sub(empty.capacity());
+            }
         }
-        if self.active > 0 {
-            self.chunks[0].clear();
-            self.active = usize::from(self.chunks[0].capacity() > 0);
-        }
+        self.chunks[0].clear();
+        self.active = usize::from(self.chunks[0].capacity() > 0);
     }
 
     #[cfg(test)]
@@ -421,7 +420,7 @@ impl Bridges {
 
     #[cfg(test)]
     fn capacity(&self) -> usize {
-        self.chunks[..self.active].iter().map(Vec::capacity).sum()
+        self.chunks.iter().map(Vec::capacity).sum()
     }
 
     #[cfg(test)]
@@ -526,11 +525,12 @@ impl Scratch {
         &mut self,
         ordinal: u32,
         lookup: SeenLookup,
+        state: u8,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
         let transient = self
             .seen
-            .insert_unseen(ordinal, lookup, task)
+            .insert_unseen(ordinal, lookup, state, task)
             .map_err(|err| *err)?;
         #[cfg(test)]
         {
@@ -574,7 +574,7 @@ impl Scratch {
 
 /// `Seen::Dense` stores plain `0..=3` states (with `dirty` skipping `reset` on
 /// fresh single-query scratches) so every dense lookup is a single byte load.
-const INITIAL_MIN_SPARSE_SLOTS: usize = 64;
+const INITIAL_MIN_SPARSE_SLOTS: usize = 512;
 /// Up to 128 KiB (L1/L2 cache resident), direct dense indexing avoids sparse
 /// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
 /// and clean-state resets still remove the 4x bridge allocation and double fill.
@@ -778,18 +778,21 @@ impl Seen {
         }
     }
 
-    /// Inserts a newly admitted unseen `ordinal` with state `1`, reusing the
-    /// slot position from `lookup` to avoid a second hash probe.
+    /// Inserts a newly admitted unseen `ordinal` with `state` (`1..=3`), reusing
+    /// the slot position from `lookup` to avoid a second hash probe.
     #[inline(always)]
     fn insert_unseen(
         &mut self,
         ordinal: u32,
         lookup: SeenLookup,
+        state: u8,
         task: Option<&RuntimeTaskContext>,
     ) -> std::result::Result<usize, Box<ProjectionError>> {
+        debug_assert!((1..=3).contains(&state));
+        let masked = state & 0x03;
         match (self, lookup) {
             (Self::Dense { values, dirty }, SeenLookup::EmptyDense) => {
-                values[ordinal as usize] = 1;
+                values[ordinal as usize] = masked;
                 *dirty = true;
                 Ok(0)
             }
@@ -797,19 +800,19 @@ impl Seen {
                 if (*len + 1).saturating_mul(2) <= values.len() =>
             {
                 debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
-                values[position] = (ordinal << 2) | 1;
+                values[position] = (ordinal << 2) | u32::from(masked);
                 *len += 1;
                 Ok(0)
             }
             (this @ Self::Sparse32 { .. }, SeenLookup::EmptySparse32(_)) => this
-                .grow_sparse32_and_insert(ordinal, 1, task)
+                .grow_sparse32_and_insert(ordinal, masked, task)
                 .map_err(Box::new),
             (Self::Sparse64 { values, len }, SeenLookup::EmptySparse64(position)) => {
-                values[position] = u64::from(ordinal) | (1u64 << 32);
+                values[position] = u64::from(ordinal) | (u64::from(masked) << 32);
                 *len += 1;
                 Ok(0)
             }
-            (this, _) => this.set(ordinal, 1, task),
+            (this, _) => this.set(ordinal, masked, task),
         }
     }
 
@@ -823,7 +826,56 @@ impl Seen {
         state: u8,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<usize> {
-        self.grow_sparse32_with_checkpoint(ordinal, state, || checkpoint(task))
+        if task.is_some() {
+            return self.grow_sparse32_with_checkpoint(ordinal, state, || checkpoint(task));
+        }
+        let Self::Sparse32 {
+            values,
+            len,
+            count,
+            max_slots,
+            promote_to_dense,
+        } = self
+        else {
+            unreachable!("grow_sparse32_and_insert called on non-Sparse32 Seen");
+        };
+        debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+        let old_bytes = values.capacity() * size_of::<u32>();
+        let next_slots = values.len().saturating_mul(4).min(*max_slots);
+        if *promote_to_dense && next_slots.saturating_mul(32) > *count {
+            let mut dense = vec![0u8; *count];
+            for &entry in values.iter() {
+                if entry != 0 {
+                    dense[(entry >> 2) as usize] = (entry & 0x03) as u8;
+                }
+            }
+            dense[ordinal as usize] = state & 0x03;
+            *self = Self::Dense {
+                values: dense,
+                dirty: true,
+            };
+            return Ok(old_bytes);
+        }
+        let mut grown = vec![0u32; next_slots];
+        let mask = next_slots - 1;
+        for &entry in values.iter() {
+            if entry == 0 {
+                continue;
+            }
+            let mut target = Self::hash32(entry >> 2) & mask;
+            while grown[target] != 0 {
+                target = (target + 1) & mask;
+            }
+            grown[target] = entry;
+        }
+        let mut position = Self::hash32(ordinal) & mask;
+        while grown[position] != 0 {
+            position = (position + 1) & mask;
+        }
+        grown[position] = (ordinal << 2) | u32::from(state & 0x03);
+        *values = grown;
+        *len += 1;
+        Ok(old_bytes)
     }
 
     #[cold]
@@ -1304,16 +1356,19 @@ fn admit(
         return Ok(None);
     }
     charge_query_work(options, report)?;
-    scratch.insert_unseen(ordinal, lookup, options.task)?;
+    let id = graph.id(ordinal)?;
+    let allowed = (policy.allowed)(id)?;
+    let initial_state = if allowed {
+        1
+    } else if policy.expand_rejected {
+        3
+    } else {
+        2
+    };
+    scratch.insert_unseen(ordinal, lookup, initial_state, options.task)?;
     report.visited_nodes += 1;
     report.predicate_checks += 1;
-    let id = graph.id(ordinal)?;
-    if !(policy.allowed)(id)? {
-        scratch.set_seen(
-            ordinal,
-            if policy.expand_rejected { 3 } else { 2 },
-            options.task,
-        )?;
+    if !allowed {
         if policy.expand_rejected {
             scratch.push_bridge(ordinal);
         }
