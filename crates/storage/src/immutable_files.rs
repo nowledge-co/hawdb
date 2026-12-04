@@ -31,6 +31,28 @@ thread_local! {
     pub(crate) static NEXT_ALIAS_LINK_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
+/// The existing alias at `path` is the same native file as `verified`.
+/// Opens the alias for attributes only (no data access), without following a
+/// reparse point and with full sharing, so it neither blocks another holder
+/// nor needs one to share reads.
+#[cfg(windows)]
+fn windows_alias_is(path: &Path, verified: &File) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let alias = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let alias = crate::native_file_identity::of_file(&alias)?;
+    let verified = verified.with_native(crate::native_file_identity::of_file)?;
+    Ok(alias == verified)
+}
+
 fn link_alias(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(test)]
     if let Some(kind) = NEXT_ALIAS_LINK_ERROR.with(|slot| slot.take()) {
@@ -401,6 +423,17 @@ impl ImmutableFileHandles {
                 == crate::native_file_identity::of_metadata(&_verified.metadata()?)
         {
             // Restore copy-on-write tracking even when admission cleared it.
+            return self.bind(path, binding);
+        }
+        // Windows compares the volume serial and 128-bit file ID of a handle
+        // to the existing alias (#2186). Without this, every reopen relinked
+        // and replaced each alias, and a reader that holds the alias without
+        // delete sharing (backup or antivirus software) failed the reopen.
+        // Any failure to inspect the alias falls back to relinking, as on Unix.
+        #[cfg(windows)]
+        if fs::symlink_metadata(path).is_ok_and(|alias| alias.is_file())
+            && windows_alias_is(path, _verified).unwrap_or(false)
+        {
             return self.bind(path, binding);
         }
         let candidate = loop {
