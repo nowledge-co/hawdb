@@ -1,8 +1,8 @@
 # Windows power-loss runtime and bounded checkpoint directories (#2171)
 
-Owner: api::tests::power_loss::checkpoint_leftovers::repeated_checkpoints_keep_the_branch_directory_bounded
+Owner: api::tests::power_loss::checkpoint_leftovers::repeated_checkpoints_keep_the_branch_directory_bounded; api::tests::power_loss::reopen_succeeds_while_checkpoint_aliases_are_held_without_delete_sharing; api::tests::power_loss::shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers
 Lane: `//:hawdb_unit_general_tests` (existing root lane); Weekly Platform CI "Branch Power Loss" (every OS; Windows `remaining` shard)
-Replay: `cargo test --locked -p hawdb --all-features --lib -- api::tests::power_loss::checkpoint_leftovers::repeated_checkpoints_keep_the_branch_directory_bounded --exact --nocapture`
+Replay: `cargo test --locked -p hawdb --all-features --lib -- api::tests::power_loss::checkpoint_leftovers::repeated_checkpoints_keep_the_branch_directory_bounded --exact --nocapture`; `cargo test --locked -p hawdb --all-features --lib -- api::tests::power_loss::shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers --exact`; Windows only: `cargo test --locked -p hawdb --all-features --lib -- api::tests::power_loss::reopen_succeeds_while_checkpoint_aliases_are_held_without_delete_sharing --exact`
 
 Forty manual checkpoints rewrite the same graph and SQL rows (a spilled body
 each round) and the test counts the files and bytes under the branch
@@ -31,8 +31,16 @@ unsynced changes, pending operations and the largest files, so a budget
 failure shows what filled the image.
 
 `shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers`
-skips only its no-relink assertion on Windows: reopen there relinks every
-checkpoint alias because the same-file reuse check in `mount_alias` is
-unix-only (#2186). Its reopen-cut recovery half runs on every platform. It had
-never run on Windows before the shard split, because the old `remaining`
-shard always timed out first.
+runs in full on every platform. Before #2186, Windows reopen relinked every
+checkpoint alias, because the same-file reuse check in `mount_alias` was
+unix-only. Windows now compares the alias's volume serial and 128-bit file
+ID with the verified object and reuses it, so the no-relink assertion holds
+there too. Without that change it fails on Windows ("shared-inode reopen must
+not relink checkpoint aliases").
+
+`reopen_succeeds_while_checkpoint_aliases_are_held_without_delete_sharing`
+(Windows only) holds every checkpoint file under `data/` without
+`FILE_SHARE_DELETE`, asserts that deleting a held file fails, reopens, and
+checks the commit epoch. It passes with and without the #2186 change: Rust's
+Windows rename replaced a held alias. It is a preservation guard for reopen
+under such holders, not the RED for #2186.
