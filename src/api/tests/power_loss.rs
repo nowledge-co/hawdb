@@ -1352,6 +1352,46 @@ fn seed_admission_fixture(copied_layout: bool) -> (Fixture, Uuid, u64) {
     (fixture, main, epoch)
 }
 
+/// #2186: on Windows a reader that holds the checkpoint files without delete
+/// sharing (backup or antivirus software) must not fail the reopen. Reopen
+/// reuses each alias that already is the published object instead of
+/// replacing it.
+#[cfg(windows)]
+#[test]
+fn reopen_succeeds_while_checkpoint_aliases_are_held_without_delete_sharing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    let (fixture, main, epoch) = seed_admission_fixture(false);
+    let data = fixture
+        .root
+        .join("branches")
+        .join(main.to_string())
+        .join("data");
+    let mut held = Vec::new();
+    for entry in std::fs::read_dir(&data).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            held.push(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(&path)
+                    .unwrap(),
+            );
+        }
+    }
+    assert!(
+        !held.is_empty(),
+        "no checkpoint files under {}",
+        data.display()
+    );
+    let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+    assert_eq!(database.commit_epoch().unwrap(), epoch);
+    drop(database);
+    drop(held);
+}
+
 /// Copied (unshared) producer layout: reopen replaces each producer with an
 /// alias of its published object. A cut at that link must still recover.
 #[test]
@@ -1390,15 +1430,7 @@ const SHARED_REOPEN_CUTS_PER_EVENT: usize = 8;
 /// reopen does perform is a cut whose images keep the committed transaction.
 #[test]
 fn shared_inode_admission_needs_no_alias_mount_and_every_reopen_cut_recovers() {
-    // Windows reopen still relinks every checkpoint alias: the same-file reuse
-    // check in `mount_alias` is unix-only (#2186). Only this no-relink half is
-    // skipped there; every reopen cut below must still recover on Windows.
-    let no_relink_boundaries: &[ObservationBoundary] = if cfg!(windows) {
-        &[]
-    } else {
-        &[ObservationBoundary::Before, ObservationBoundary::After]
-    };
-    for &boundary in no_relink_boundaries {
+    for boundary in [ObservationBoundary::Before, ObservationBoundary::After] {
         let (fixture, main, epoch) = seed_admission_fixture(false);
         fixture
             .model
