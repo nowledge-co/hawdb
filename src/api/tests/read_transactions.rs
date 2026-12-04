@@ -1208,3 +1208,90 @@ fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
         .iter()
         .any(|row| row.contains("updated")));
 }
+
+/// #2161: relationship MERGE over checkpointed reference entries matches by
+/// key first and resolves the record only for edges to the same target. With
+/// parallel edges between one pair it resolves them and must find exactly the
+/// one whose properties match, without creating another.
+#[test]
+fn merge_resolves_parallel_reference_edges_and_matches_the_right_one() {
+    let path = unique_test_dir("merge_parallel_reference_edges");
+    let config = || DatabaseConfig {
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&path, config()).unwrap();
+        db.query("CREATE (:Hub {id: 0})").unwrap();
+        db.query("CREATE (:Target {id: 1})").unwrap();
+        db.query("CREATE (:Target {id: 2})").unwrap();
+        for k in 0..50 {
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (t:Target {id: 1}) CREATE (h)-[:PAR {k: $k}]->(t)",
+                &BTreeMap::from([("k".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+    }
+    let mut db = Database::open_with_config(&path, config()).unwrap();
+    let id_of = |db: &mut Database, k: i64| {
+        db.query_with_params(
+            "MATCH (:Hub)-[r:PAR {k: $k}]->(:Target {id: 1}) RETURN id(r) AS id",
+            &BTreeMap::from([("k".into(), Value::Int(k))]),
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>()
+    };
+    let count = |db: &mut Database| {
+        db.query("MATCH (:Hub)-[r:PAR]->() RETURN count(r) AS n")
+            .unwrap()
+            .rows[0]["n"]
+            .clone()
+    };
+    let expected = id_of(&mut db, 37);
+    assert_eq!(expected.len(), 1);
+    let resolves = |db: &Database| {
+        db.storage_residency_report()
+            .unwrap()
+            .graph_index_reads
+            .adjacency_canonical_resolves
+    };
+
+    // A parallel edge with matching properties is found, not duplicated.
+    let before = resolves(&db);
+    let merged = db
+        .query("MATCH (h:Hub {id: 0}), (t:Target {id: 1}) MERGE (h)-[r:PAR {k: 37}]->(t) RETURN id(r) AS id")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(merged, expected);
+    assert_eq!(count(&mut db), Value::Int(50));
+    assert!(resolves(&db) > before, "the parallel edges were resolved");
+
+    // The same pattern towards another target resolves nothing and creates.
+    let before = resolves(&db);
+    db.query("MATCH (h:Hub {id: 0}), (t:Target {id: 2}) MERGE (h)-[:PAR {k: 37}]->(t)")
+        .unwrap();
+    assert_eq!(
+        resolves(&db),
+        before,
+        "no edge to target 2 needs its record"
+    );
+    assert_eq!(count(&mut db), Value::Int(51));
+
+    // No parallel edge matches: every one is resolved, then one is created.
+    db.query("MATCH (h:Hub {id: 0}), (t:Target {id: 1}) MERGE (h)-[:PAR {k: 999}]->(t)")
+        .unwrap();
+    assert_eq!(count(&mut db), Value::Int(52));
+    assert_eq!(id_of(&mut db, 37), expected);
+    drop(db);
+    let mut db = Database::open_with_config(&path, config()).unwrap();
+    assert_eq!(count(&mut db), Value::Int(52));
+    assert_eq!(id_of(&mut db, 37), expected);
+}
