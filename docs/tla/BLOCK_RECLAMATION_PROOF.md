@@ -94,10 +94,20 @@ dependencies, rather than treating those dependencies as unreferenced garbage.
 
 `HawDBBlockReclamationRemoveLiveBlock.cfg` sets `RemoveLiveBlocks = TRUE`, which
 makes `Reclaim` also remove one block from the retained live set. TLC rejects it
-with `Invariant DurableManifestBlocksPublished is violated.` in the checked
-configuration: the counterexample removes a prepared manifest's block before
-selection. This control demonstrates that prepared roots participate in the
-no-live-block-removal invariant.
+with `Invariant LiveManifestsComplete is violated.` in the checked
+configuration. `LiveManifestsComplete` is exactly the conjunction of
+`SelectedManifestComplete`, `RetainedManifestComplete`,
+`PinnedManifestComplete` and `DurableManifestBlocksPublished`: the same four
+completeness assertions previously listed separately in this mutant config.
+The positive config still checks each original predicate independently.
+
+A counterexample can remove a prepared manifest's block before selection,
+violating `DurableManifestBlocksPublished`; a different exploration order can
+expose another live root first. Grouping the predicates gives the standalone
+mutant manifest one exact diagnostic without depending on which root TLC
+reports first. It preserves all four safety obligations, both retention
+policies, reader pins, model transitions and bounds. No invariant is disabled,
+and the checker still rejects unexpected diagnostics and surviving mutants.
 
 `HawDBBlockReclamationDropPreviousGeneration.cfg` sets
 `DropPreviousGeneration = TRUE`, which removes the policy-retained previous
@@ -142,12 +152,12 @@ scripts/check-storage-tla.sh --check-mutants
 
 The checked finite instance uses blocks `{b0, b1, b2}`, one reader and
 generations `0..3`. The positive check completed with no error over 321,780
-generated and 71,831 distinct states, complete depth 19 (`result.txt`: `ok`,
+generated and 71,831 distinct states, complete depth 20 (`result.txt`: `ok`,
 exit `0`). The live-block mutant completed with `invariant_violation`, exit
-`12`, first error `Invariant DurableManifestBlocksPublished is violated.`,
-over 470 generated and 244 distinct states, depth 7. The previous-generation mutant
+`12`, first error `Invariant LiveManifestsComplete is violated.`,
+over 419 generated and 223 distinct states, depth 7. The previous-generation mutant
 completed with `invariant_violation`, exit `12`, first error
-`Invariant PreviousGenerationRetained is violated.`, over 943 generated and
-425 distinct states, depth 8. These results cover the positive target and both
+`Invariant PreviousGenerationRetained is violated.`, over 674 generated and
+309 distinct states, depth 7. These results cover the positive target and both
 affected mutation controls listed above; they do not claim a fresh run of the
 unrelated full storage-model mutant registry.

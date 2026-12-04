@@ -256,4 +256,13 @@ DurableManifestBlocksPublished ==
     writerPhase = "manifestDurable" =>
         manifestBlocks[targetGeneration] \subseteq publishedBlocks
 
+(* Keep the live-block negative control's diagnostic independent of which
+   root loses a block first. This is exactly the conjunction of the four
+   individually checked completeness predicates in the positive model. *)
+LiveManifestsComplete ==
+    /\ SelectedManifestComplete
+    /\ RetainedManifestComplete
+    /\ PinnedManifestComplete
+    /\ DurableManifestBlocksPublished
+
 =============================================================================
