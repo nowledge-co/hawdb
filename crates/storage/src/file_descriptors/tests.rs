@@ -813,7 +813,10 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
             File::open(&path).unwrap_err(),
             File::create(&path).unwrap_err(),
         ] {
-            assert_eq!(error.raw_os_error(), Some(32));
+            // #2220: the refusal names its path; the native code is still
+            // readable through the label.
+            assert_eq!(hawdb_core::error::native_os_error(&error), Some(32));
+            assert!(error.to_string().contains("data"), "{error}");
             assert_eq!(file_descriptor_error(&error), None);
             let observed = fixture.project.metrics();
             assert_eq!((observed.open, observed.reserved), (0, 1));
