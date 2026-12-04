@@ -1334,8 +1334,6 @@ fn find_live_overlay_limit(
     None
 }
 
-/// Whether the OS refused an operation for permission, a read-only mount or
-/// (Windows) a file held by another process.
 /// The path a refused (permission or read-only mount) file-layer operation addressed,
 /// carried inside the `io::Error` so its kind survives (#2054).
 #[derive(Debug)]
@@ -1366,7 +1364,7 @@ pub fn with_permission_denied_path(
     let kind = error.kind();
     // A Windows sharing or lock violation keeps its native code unwrapped:
     // callers retry on it and inspect `raw_os_error()`. It still maps to
-    // `FileInUse`, just without the path (#2188).
+    // `FileInUse`, just without the path (#2188; path follow-up #2220).
     if !matches!(
         StoragePermissionReason::of(&error),
         Some(
