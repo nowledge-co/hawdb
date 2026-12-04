@@ -20,37 +20,43 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const WAL_TAIL_RECOVERY_PROTOCOL: &str = "hawdb-wal-tail-recovery-fuzz-v1";
+mod replay;
+use replay::Violation;
+pub use replay::{replay_wal_tail_case, shrink_wal_tail_case, WalTailCase};
 
-/// Replay a truncation case from fresh state, comparing the entire recovered
-/// graph with the prefix observed before an unacknowledged multi-record batch.
+pub const WAL_TAIL_RECOVERY_PROTOCOL: &str = "hawdb-wal-tail-recovery-fuzz-v2";
+
 pub fn run_wal_tail_recovery_case(seed: u64) -> Result<JsonValue, String> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "hawdb-wal-tail-fuzz-{}-{seed}-{nonce}",
-        std::process::id()
-    ));
-    let result = run_case(&path, seed).map_err(|error| format!("WAL tail seed {seed}: {error}"));
-    let _ = fs::remove_dir_all(path);
-    result
+    let report = replay_wal_tail_case(
+        &WalTailCase::generate(seed),
+        &std::env::temp_dir().join("shiro-wal-evidence"),
+    )?;
+    if report["success"] == true {
+        Ok(report)
+    } else {
+        Err(report.to_string())
+    }
 }
 
-fn run_case(path: &Path, seed: u64) -> Result<JsonValue, Box<dyn Error>> {
+fn run_case(path: &Path, case: &WalTailCase) -> Result<JsonValue, Box<dyn Error>> {
+    let seed = case.seed;
+    let durability = if case.relaxed {
+        hawdb::DurabilityPolicy::SyncOnCheckpoint
+    } else {
+        hawdb::DurabilityPolicy::SyncOnEveryWrite
+    };
     let config = DatabaseConfig {
-        storage_residency_mode: if seed & 16 == 0 {
-            StorageResidencyMode::Materialized
-        } else {
+        storage_residency_mode: if case.out_of_core {
             StorageResidencyMode::OutOfCore
+        } else {
+            StorageResidencyMode::Materialized
         },
         recovery_mode: RecoveryMode::Strict,
         ..DatabaseConfig::default()
     };
-    let mut db = Database::open_with_config(path, config.clone())?;
+    let mut db = Database::open_with_durability_and_config(path, durability, config.clone())?;
     db.query("CREATE (:Memory {id: 1, payload: 'checkpoint'})")?;
-    let checkpoint = seed & 8 != 0;
+    let checkpoint = case.checkpoint;
     if checkpoint {
         db.checkpoint()?;
     }
@@ -76,10 +82,10 @@ fn run_case(path: &Path, seed: u64) -> Result<JsonValue, Box<dyn Error>> {
         .ok_or("missing WAL fixture")?
         .1;
     let prefix = fs::read(&wal)?;
-    let payload_len = 32 * 1024 + (seed.rotate_right(13) as usize % (64 * 1024));
+    let payload_len = case.payload_bytes;
     let payload = "x".repeat(payload_len);
     let mut tx = db.begin_transaction()?;
-    for index in 0..(2 + seed % 3) {
+    for index in 0..case.batch_operations {
         tx.query_with_params(
             "CREATE (:Memory {id: $id, payload: $payload})",
             &BTreeMap::from([
@@ -96,10 +102,12 @@ fn run_case(path: &Path, seed: u64) -> Result<JsonValue, Box<dyn Error>> {
         .checked_sub(prefix.len())
         .ok_or("WAL shrank during append")?;
     if record_bytes < 32 * 1024 {
-        return Err("fixture did not produce a fragmented batch".into());
+        return Err(Box::new(Violation(
+            "fixture_did_not_produce_a_fragmented_batch",
+        )));
     }
     let next_block = 28 + ((prefix.len() - 28) / (32 * 1024) + 1) * (32 * 1024);
-    let cut = match seed % 8 {
+    let cut = match case.cut_mode {
         0 => prefix.len() + 1,
         1 => prefix.len() + 7,
         2 => prefix.len() + 14,
@@ -111,32 +119,56 @@ fn run_case(path: &Path, seed: u64) -> Result<JsonValue, Box<dyn Error>> {
     };
     // Only bytes in the not-yet-acknowledged batch are removed. The expected
     // result comes from the pre-batch query, independently of decoder framing.
+    if cut <= prefix.len() || cut >= complete.len() {
+        return Err(Box::new(Violation("cut_outside_unacknowledged_batch")));
+    }
+    let evidence = path.parent().ok_or("missing evidence root")?;
+    fs::write(evidence.join("wal-before.bin"), &prefix)?;
+    fs::write(evidence.join("wal-complete.bin"), &complete)?;
+    fs::write(
+        evidence.join("trace.json"),
+        serde_json::to_vec_pretty(&json!({
+            "case": case.json(), "query": query, "expected_epoch": expected_epoch,
+            "expected_rows": expected.iter().map(|row| crate::row_json(&row.to_owned_row())).collect::<Vec<_>>(),
+            "cut_offset": cut, "wal_relative_path": wal.strip_prefix(path)?,
+            "note": "Synthetic truncation after close; not a physical power-loss simulation"
+        }))?,
+    )?;
     let torn = &complete[..cut];
     fs::write(&wal, torn)?;
-    let mut strict = Database::open_with_config(path, config.clone())?;
+    let mut strict = Database::open_with_durability_and_config(path, durability, config.clone())?;
     if strict.query(query).is_ok() {
-        return Err("strict data admission accepted the incomplete batch".into());
+        return Err(Box::new(Violation(
+            "strict_data_admission_accepted_the_incomplete_batch",
+        )));
     }
     if fs::read(&wal)? != torn {
-        return Err("strict open modified the WAL".into());
+        return Err(Box::new(Violation("strict_open_modified_the_WAL")));
     }
-    let mut repaired = Database::open_with_config(
+    let mut repaired = Database::open_with_durability_and_config(
         path,
+        durability,
         DatabaseConfig {
             recovery_mode: RecoveryMode::AutoRepairTornTail,
             ..config.clone()
         },
     )?;
     if repaired.query(query)?.rows != expected || repaired.commit_epoch()? != expected_epoch {
-        return Err("repair did not recover exactly the acknowledged prefix".into());
+        return Err(Box::new(Violation(
+            "repair_did_not_recover_exactly_the_acknowledged_prefix",
+        )));
     }
     let report = repaired.storage_recovery_report()?;
     if !report.torn_tail_repaired || report.discarded_wal_tail_bytes != (cut - prefix.len()) as u64
     {
-        return Err("repair report disagrees with the injected tail".into());
+        return Err(Box::new(Violation(
+            "repair_report_disagrees_with_the_injected_tail",
+        )));
     }
     if fs::read(&wal)? != prefix {
-        return Err("repair changed the acknowledged WAL prefix".into());
+        return Err(Box::new(Violation(
+            "repair_changed_the_acknowledged_WAL_prefix",
+        )));
     }
     drop(strict);
     let audits = fs::read_dir(branch_directory.join("doctor"))?
@@ -148,7 +180,7 @@ fn run_case(path: &Path, seed: u64) -> Result<JsonValue, Box<dyn Error>> {
         })
         .collect::<Vec<_>>();
     if audits.len() != 1 {
-        return Err("missing unique applied audit".into());
+        return Err(Box::new(Violation("missing_unique_applied_audit")));
     }
     let audit: JsonValue = serde_json::from_slice(&fs::read(&audits[0])?)?;
     let quarantine = audit["quarantine_file"]
@@ -157,19 +189,24 @@ fn run_case(path: &Path, seed: u64) -> Result<JsonValue, Box<dyn Error>> {
     if fs::read(branch_directory.join("doctor/quarantine").join(quarantine))?
         != torn[prefix.len()..]
     {
-        return Err("quarantine did not retain exact discarded suffix bytes".into());
+        return Err(Box::new(Violation(
+            "quarantine_did_not_retain_exact_discarded_suffix_bytes",
+        )));
     }
     repaired.query("CREATE (:Memory {id: 3, payload: 'after-repair'})")?;
     let after_repair = repaired.query(query)?.rows;
     drop(repaired);
-    let mut reopened = Database::open_with_config(path, config)?;
+    let mut reopened = Database::open_with_durability_and_config(path, durability, config)?;
     if reopened.query(query)?.rows != after_repair || reopened.commit_epoch()? != expected_epoch + 1
     {
-        return Err("post-repair append did not survive strict reopen".into());
+        return Err(Box::new(Violation(
+            "post-repair_append_did_not_survive_strict_reopen",
+        )));
     }
     Ok(json!({
         "protocol": WAL_TAIL_RECOVERY_PROTOCOL,
         "seed": seed,
+        "case": case.json(),
         "checkpoint": checkpoint,
         "payload_bytes": payload_len,
         "prefix_bytes": prefix.len(),
@@ -186,7 +223,7 @@ mod tests {
 
     #[test]
     fn seeded_wal_tail_recovery_covers_fragment_boundaries_and_residency_modes() {
-        for seed in 0..32 {
+        for seed in 0..64 {
             let report = run_wal_tail_recovery_case(seed).unwrap();
             assert_eq!(report["success"], true, "seed {seed}");
         }
