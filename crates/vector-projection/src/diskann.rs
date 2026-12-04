@@ -297,6 +297,7 @@ impl Neighbor {
 struct Scratch {
     seen: Seen,
     bridges: Vec<u32>,
+    max_bridges: usize,
     beam: Vec<Neighbor>,
     /// Construction needs all visited candidates, not just the final beam.
     visited: Vec<u32>,
@@ -306,12 +307,24 @@ struct Scratch {
 impl Scratch {
     fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
         Ok(Self {
-            seen: Seen::new(count, max_visited)?,
-            bridges: Vec::with_capacity(count.min(max_visited)),
+            seen: Seen::new(count, beam, max_visited)?,
+            bridges: Vec::new(),
+            max_bridges: count.min(max_visited),
             beam: Vec::with_capacity(beam),
             visited: Vec::new(),
             collect_visited: false,
         })
+    }
+
+    fn push_bridge(&mut self, ordinal: u32) {
+        if self.bridges.len() == self.bridges.capacity() {
+            let remaining = self.max_bridges.saturating_sub(self.bridges.len());
+            let grow = self.bridges.capacity().max(64).min(remaining);
+            if grow > 0 {
+                self.bridges.reserve_exact(grow);
+            }
+        }
+        self.bridges.push(ordinal);
     }
 
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
@@ -321,38 +334,97 @@ impl Scratch {
         self.visited.clear();
         Ok(())
     }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.seen.allocated_bytes()
+            + self.bridges.capacity() * size_of::<u32>()
+            + self.beam.capacity() * size_of::<Neighbor>()
+            + self.visited.capacity() * size_of::<u32>()
+    }
 }
 
+/// Top 6 bits store the active dense generation (1..=63); bottom 2 bits store state (0..=3).
+const MAX_DENSE_GENERATION: u8 = 0x3F;
+const INITIAL_MIN_SPARSE_SLOTS: usize = 64;
+
 enum Seen {
-    Dense(Vec<u8>),
-    Sparse(Vec<u64>),
+    Dense {
+        values: Vec<u8>,
+        generation: u8,
+        dirty: bool,
+    },
+    Sparse {
+        values: Vec<u64>,
+        len: usize,
+        count: usize,
+        max_visited: usize,
+    },
 }
 
 impl Seen {
-    fn new(count: usize, max_visited: usize) -> Result<Self> {
-        Ok(if count <= max_visited {
-            Self::Dense(vec![0; count])
+    fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
+        if count == 0 {
+            return Ok(Self::Dense {
+                values: Vec::new(),
+                generation: 1,
+                dirty: false,
+            });
+        }
+        let initial_slots = initial_sparse_slots(beam, max_visited)?;
+        if count <= max_visited && count <= initial_slots.saturating_mul(size_of::<u64>()) {
+            Ok(Self::Dense {
+                values: vec![0; count],
+                generation: 1,
+                dirty: false,
+            })
         } else {
-            Self::Sparse(vec![u64::MAX; sparse_slots(max_visited)?])
-        })
+            Ok(Self::Sparse {
+                values: vec![u64::MAX; initial_slots],
+                len: 0,
+                count,
+                max_visited,
+            })
+        }
     }
+
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
+        checkpoint(task)?;
         match self {
-            Self::Dense(values) => {
+            Self::Dense {
+                values,
+                generation,
+                dirty,
+            } => {
+                if !*dirty {
+                    return Ok(());
+                }
+                if *generation < MAX_DENSE_GENERATION {
+                    *generation += 1;
+                    *dirty = false;
+                    return Ok(());
+                }
                 for chunk in values.chunks_mut(16_384) {
                     checkpoint(task)?;
                     chunk.fill(0);
                 }
+                *generation = 1;
+                *dirty = false;
             }
-            Self::Sparse(values) => {
+            Self::Sparse { values, len, .. } => {
+                if *len == 0 {
+                    return Ok(());
+                }
                 for chunk in values.chunks_mut(4096) {
                     checkpoint(task)?;
                     chunk.fill(u64::MAX);
                 }
+                *len = 0;
             }
         }
         Ok(())
     }
+
     fn slot(values: &[u64], ordinal: u32) -> usize {
         let mask = values.len() - 1;
         let mut position = ordinal.wrapping_mul(0x9e37_79b9) as usize & mask;
@@ -361,10 +433,20 @@ impl Seen {
         }
         position
     }
+
     fn state(&self, ordinal: u32) -> u8 {
         match self {
-            Self::Dense(values) => values[ordinal as usize],
-            Self::Sparse(values) => {
+            Self::Dense {
+                values, generation, ..
+            } => {
+                let raw = values[ordinal as usize];
+                if (raw >> 2) == *generation {
+                    raw & 0x03
+                } else {
+                    0
+                }
+            }
+            Self::Sparse { values, .. } => {
                 let value = values[Self::slot(values, ordinal)];
                 if value == u64::MAX {
                     0
@@ -374,14 +456,82 @@ impl Seen {
             }
         }
     }
+
     fn set(&mut self, ordinal: u32, state: u8) {
+        debug_assert!(state <= 3);
         match self {
-            Self::Dense(values) => values[ordinal as usize] = state,
-            Self::Sparse(values) => {
+            Self::Dense {
+                values,
+                generation,
+                dirty,
+            } => {
+                values[ordinal as usize] = (*generation << 2) | (state & 0x03);
+                *dirty = true;
+            }
+            Self::Sparse {
+                values,
+                len,
+                count,
+                max_visited,
+            } => {
                 let position = Self::slot(values, ordinal);
+                if values[position] != u64::MAX {
+                    values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+                    return;
+                }
+                if (*len + 1).saturating_mul(2) > values.len() {
+                    let next_slots = values.len().saturating_mul(2);
+                    if *count <= *max_visited
+                        && next_slots.saturating_mul(size_of::<u64>()) > *count
+                    {
+                        let mut dense = vec![0u8; *count];
+                        let generation = 1u8;
+                        for &entry in values.iter() {
+                            if entry != u64::MAX {
+                                let existing_ordinal = entry as u32 as usize;
+                                let existing_state = ((entry >> 32) as u8) & 0x03;
+                                dense[existing_ordinal] = (generation << 2) | existing_state;
+                            }
+                        }
+                        dense[ordinal as usize] = (generation << 2) | (state & 0x03);
+                        *self = Self::Dense {
+                            values: dense,
+                            generation,
+                            dirty: true,
+                        };
+                        return;
+                    }
+                    let mut grown = vec![u64::MAX; next_slots];
+                    for &entry in values.iter() {
+                        if entry != u64::MAX {
+                            let existing_ordinal = entry as u32;
+                            let target = Self::slot(&grown, existing_ordinal);
+                            grown[target] = entry;
+                        }
+                    }
+                    *values = grown;
+                    let position = Self::slot(values, ordinal);
+                    values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+                    *len += 1;
+                    return;
+                }
                 values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+                *len += 1;
             }
         }
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Dense { values, .. } => values.capacity() * size_of::<u8>(),
+            Self::Sparse { values, .. } => values.capacity() * size_of::<u64>(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense { .. })
     }
 }
 
@@ -705,7 +855,7 @@ fn admit(
         // eligible vertex. Promote it once without another predicate/vector read.
         if state == 2 && policy.expand_rejected {
             scratch.seen.set(ordinal, 3);
-            scratch.bridges.push(ordinal);
+            scratch.push_bridge(ordinal);
         }
         return Ok(None);
     }
@@ -719,7 +869,7 @@ fn admit(
             .seen
             .set(ordinal, if policy.expand_rejected { 3 } else { 2 });
         if policy.expand_rejected {
-            scratch.bridges.push(ordinal);
+            scratch.push_bridge(ordinal);
         }
         report.bridge_nodes += 1;
         return Ok(None);
@@ -891,6 +1041,16 @@ fn sparse_slots(max_visited: usize) -> Result<usize> {
         .checked_mul(2)
         .and_then(usize::checked_next_power_of_two)
         .ok_or_else(|| configuration("DiskANN visited-set capacity overflow"))
+}
+
+fn initial_sparse_slots(beam: usize, max_visited: usize) -> Result<usize> {
+    let max_slots = sparse_slots(max_visited)?;
+    let target = beam
+        .saturating_mul(4)
+        .max(INITIAL_MIN_SPARSE_SLOTS)
+        .checked_next_power_of_two()
+        .unwrap_or(max_slots);
+    Ok(target.min(max_slots))
 }
 
 fn scratch_bytes(count: usize, beam: usize, max_visited: usize) -> Result<usize> {

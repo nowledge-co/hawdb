@@ -1385,3 +1385,107 @@ fn diskann_small_domain_scan_cancellation_returns_no_output() {
     assert!(matches!(result, Err(ProjectionError::Cancelled(_))));
     assert_eq!(graph.scored.borrow().len(), 40);
 }
+
+#[test]
+fn diskann_scratch_starts_small_for_large_graphs_and_respects_cancellation_on_clean_reset() {
+    for (count, max_visited) in [(1_000_000, 1_000_000), (2_000_000, 1_000_000)] {
+        let mut scratch = Scratch::new(count, 128, max_visited).unwrap();
+        assert!(!scratch.seen.is_dense());
+        assert_eq!(scratch.bridges.capacity(), 0);
+        assert!(
+            scratch.allocated_bytes() <= 16 * 1024,
+            "expected small initial scratch for count={count}, got {} bytes",
+            scratch.allocated_bytes()
+        );
+        scratch.reset(None).unwrap();
+        let token = RuntimeCancellationToken::new();
+        token.cancel();
+        let task = RuntimeTaskContext::without_deadline(token);
+        assert!(matches!(
+            scratch.reset(Some(&task)),
+            Err(ProjectionError::Cancelled(_))
+        ));
+    }
+}
+
+#[test]
+fn diskann_seen_sparse_updates_growth_and_dense_promotion_preserve_all_states() {
+    // count <= max_visited: starts Sparse (512 B), grows, then promotes to Dense at > 10_000 B.
+    let count = 10_000usize;
+    let mut seen = Seen::new(count, 16, count).unwrap();
+    assert!(!seen.is_dense());
+    assert_eq!(seen.allocated_bytes(), 64 * size_of::<u64>());
+
+    let mut expected = vec![0u8; count];
+    // Insert 700 distinct ordinals (triggers 64 -> 128 -> 256 -> 512 -> 1024 -> Dense promotion).
+    for i in 0..700u32 {
+        let ordinal = i * 13 + 1;
+        seen.set(ordinal, 1);
+        expected[ordinal as usize] = 1;
+        // Updating an already-present ordinal must preserve state without inflating load.
+        let updated = ((i % 3) + 1) as u8;
+        seen.set(ordinal, updated);
+        expected[ordinal as usize] = updated;
+    }
+    assert!(seen.is_dense());
+    for (ordinal, &state) in expected.iter().enumerate() {
+        assert_eq!(seen.state(ordinal as u32), state, "ordinal {ordinal}");
+    }
+
+    // count > max_visited: stays Sparse across doublings and resets cleanly.
+    let mut sparse = Seen::new(100_000, 16, 1000).unwrap();
+    assert!(!sparse.is_dense());
+    for i in 0..600u32 {
+        let ordinal = i * 101;
+        let state = ((i % 3) + 1) as u8;
+        sparse.set(ordinal, 1);
+        sparse.set(ordinal, state);
+    }
+    assert!(!sparse.is_dense());
+    for i in 0..600u32 {
+        let ordinal = i * 101;
+        assert_eq!(sparse.state(ordinal), ((i % 3) + 1) as u8);
+        assert_eq!(sparse.state(ordinal + 1), 0);
+    }
+    sparse.reset(None).unwrap();
+    for i in 0..600u32 {
+        assert_eq!(sparse.state(i * 101), 0);
+    }
+}
+
+#[test]
+fn diskann_dense_generation_reset_survives_wraparound_past_64_cycles() {
+    let mut seen = Seen::new(256, 16, 256).unwrap();
+    assert!(seen.is_dense());
+    for cycle in 0..130u32 {
+        let a = cycle % 256;
+        let b = (cycle * 7 + 3) % 256;
+        assert_eq!(seen.state(a), 0, "stale state before set in cycle {cycle}");
+        seen.set(a, 1);
+        seen.set(b, 3);
+        assert_eq!(seen.state(b), 3);
+        if a != b {
+            assert_eq!(seen.state(a), 1);
+        }
+        seen.reset(None).unwrap();
+        assert_eq!(seen.state(a), 0, "state survived reset in cycle {cycle}");
+        assert_eq!(seen.state(b), 0, "state survived reset in cycle {cycle}");
+    }
+}
+
+#[test]
+fn diskann_bridges_allocation_stays_lazy_and_bounded() {
+    for max_bridges in [5usize, 70, 200] {
+        let mut scratch = Scratch::new(max_bridges, 16, max_bridges).unwrap();
+        assert_eq!(scratch.bridges.capacity(), 0);
+        for ordinal in 0..max_bridges as u32 {
+            scratch.push_bridge(ordinal);
+            assert!(
+                scratch.bridges.capacity() <= max_bridges,
+                "bridges capacity {} exceeded max_bridges {max_bridges}",
+                scratch.bridges.capacity()
+            );
+        }
+        assert_eq!(scratch.bridges.len(), max_bridges);
+    }
+}
