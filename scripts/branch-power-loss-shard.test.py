@@ -55,6 +55,11 @@ class PowerLossShardTests(unittest.TestCase):
                 SHARD.PREFIX + "recovery",
                 SHARD.PREFIX + "retained_branch",
             ]
+            + [
+                prefix + "case"
+                for prefixes in SHARD.REMAINING_SHARDS.values()
+                for prefix in prefixes
+            ]
         )
         self.discovery = "\n".join(name + ": test" for name in self.names) + "\n"
 
@@ -78,6 +83,7 @@ class PowerLossShardTests(unittest.TestCase):
                 *SHARD.RECOVERY_CASES,
                 *SHARD.PUBLICATION_CASES,
                 *SHARD.FAMILY_SHARDS,
+                *SHARD.REMAINING_SHARDS,
                 "remaining",
             ]:
                 with self.subTest(shard=shard):
@@ -113,6 +119,7 @@ class PowerLossShardTests(unittest.TestCase):
                         or shard in SHARD.PUBLICATION_CASES
                         or shard == "branch-gc"
                         or shard == "remaining"
+                        or shard in SHARD.REMAINING_SHARDS
                     ):
                         self.assertEqual(arguments[0], "--exact")
                         exact_names = [test_filter, *arguments[1:]]
@@ -222,6 +229,7 @@ class PowerLossShardTests(unittest.TestCase):
                 *SHARD.RECOVERY_CASES,
                 *SHARD.PUBLICATION_CASES,
                 *SHARD.FAMILY_SHARDS,
+                *SHARD.REMAINING_SHARDS,
                 "remaining",
             ],
         )

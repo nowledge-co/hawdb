@@ -9,7 +9,7 @@ on:
         options: [all, runtime, power-loss]
         default: all
       power_loss_shard:
-        description: Run only this branch power-loss shard (for example "remaining"); empty runs every shard
+        description: Run only these branch power-loss shards (comma-separated, for example "remaining,reclamation"); empty runs every shard
         type: string
         default: ""
   schedule:
@@ -297,6 +297,8 @@ jobs:
               {"os": "windows-latest", "shard": "wal-sync-every-write"},
               {"os": "windows-latest", "shard": "wal-sync-checkpoint"},
               {"os": "windows-latest", "shard": "remaining"},
+              {"os": "windows-latest", "shard": "reclamation"},
+              {"os": "windows-latest", "shard": "checkpoint-cuts"},
               {"os": "windows-latest", "shard": "consumer-publication"},
               {"os": "windows-latest", "shard": "search-publication"},
               {"os": "windows-latest", "shard": "branch-gc"},
@@ -316,10 +318,11 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           rows = json.loads(os.environ["ALL"])
-          shard = os.environ.get("SHARD", "")
-          selected = [row for row in rows if not shard or row["shard"] == shard]
-          if not selected:
-              raise SystemExit(f"unknown power-loss shard {shard!r}")
+          wanted = {name.strip() for name in os.environ.get("SHARD", "").split(",") if name.strip()}
+          unknown = wanted - {row["shard"] for row in rows}
+          if unknown:
+              raise SystemExit(f"unknown power-loss shards {sorted(unknown)}")
+          selected = [row for row in rows if not wanted or row["shard"] in wanted]
           print("include=" + json.dumps(selected))
           PY
 
