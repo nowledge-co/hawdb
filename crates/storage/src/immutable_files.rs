@@ -981,6 +981,45 @@ mod tests {
         }
     }
 
+    /// #2188: an alias mount refused mid-way (here at the hard link, as a
+    /// Windows sharing violation would be) leaves no candidate behind and the
+    /// next mount, as a reopen performs it, installs the verified alias.
+    #[test]
+    fn refused_alias_mount_is_safe_to_repeat() {
+        let fixture = Fixture::new();
+        let path = fixture.mount("selected.hawdb");
+        // Replace the alias with a different file so the next mount must
+        // relink on every platform.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"stale alias").unwrap();
+        fixture.project.immutable_handles.unbind(&path).unwrap();
+        let binding = || ImmutableFileBinding {
+            reference: fixture.reference,
+            object_path: fixture.objects.object_path(fixture.reference),
+        };
+        let context = crate::file_descriptors::context_for_path(&path).unwrap();
+        NEXT_ALIAS_LINK_ERROR.with(|slot| slot.set(Some(io::ErrorKind::PermissionDenied)));
+        let refused = fixture
+            .project
+            .immutable_handles
+            .mount(&path, binding(), &context);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // Nothing was replaced and no alias candidate was left behind.
+        assert_eq!(std::fs::read(&path).unwrap(), b"stale alias");
+        let leftovers: Vec<_> = std::fs::read_dir(&fixture.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("selected.hawdb") && name != "selected.hawdb")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fixture
+            .project
+            .immutable_handles
+            .mount(&path, binding(), &context)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), fixture.bytes);
+    }
+
     #[cfg(unix)]
     #[test]
     fn equal_content_alias_with_multiple_links_is_remounted_to_verified_object() {

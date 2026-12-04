@@ -1122,8 +1122,8 @@ impl HawDBError {
 
 /// Why the OS refused a [`HawDBError::StoragePermissionDenied`] operation.
 /// `PermissionDenied` and `ReadOnlyFilesystem` share the code
-/// `storage_permission_denied` and are not retryable; `FileInUse` has its own
-/// retryable code `storage_file_in_use` (#2188).
+/// `storage_permission_denied`; `FileInUse` has its own code
+/// `storage_file_in_use` (#2188). None of them is [`HawDBError::is_retryable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StoragePermissionReason {
@@ -1133,9 +1133,23 @@ pub enum StoragePermissionReason {
     /// remount after disk errors, so check the disk rather than permissions.
     ReadOnlyFilesystem,
     /// Windows `ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`: another
-    /// process (often backup or antivirus software) holds the file without
-    /// the needed sharing. Usually transient: retrying after a back-off may
-    /// succeed. HawDB does not retry on its own (#2188).
+    /// process (often backup or antivirus software) holds a file HawDB opens,
+    /// writes, renames, links or removes without the needed sharing (#2188).
+    ///
+    /// The condition is usually transient, but the refused operation is not
+    /// guaranteed to have applied nothing, so this is not
+    /// [`HawDBError::is_retryable`]. Recover by backing off, closing the
+    /// database and opening it again; HawDB does not retry on its own.
+    ///
+    /// - Refused while opening: opening again is safe. Open-time recovery
+    ///   (WAL replay, checkpoint alias mounts) is designed to restart from
+    ///   any interruption; the power-loss suites cut every reopen IO and
+    ///   require the next open to recover.
+    /// - Refused during a write, commit or checkpoint: the handle is not
+    ///   generally marked unusable by this error (only some paths, such as a
+    ///   failed WAL sync group, refuse later writes), so do not continue on
+    ///   it; close it and reopen. Durability follows the WAL as for any
+    ///   storage I/O failure.
     FileInUse,
 }
 
@@ -2070,10 +2084,6 @@ impl HawDBError {
             Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
             Self::OutOfCoreDeltaLimitExceeded { limit, .. } => limit.is_retryable(),
             Self::WalLimitExceeded { limit, .. } => limit.is_retryable(),
-            Self::StoragePermissionDenied {
-                reason: StoragePermissionReason::FileInUse,
-                ..
-            } => true,
             _ => false,
         }
     }
@@ -2505,7 +2515,7 @@ mod code_tests {
                     message: "x".into(),
                 },
                 "storage_file_in_use",
-                true,
+                false,
             ),
             (
                 HawDBError::LiveOverlayLimitExceeded {
@@ -2963,7 +2973,9 @@ mod permission_denied_tests {
             message: "in use".into(),
         };
         assert_eq!(error.code(), "storage_file_in_use");
-        assert!(error.is_retryable());
+        // Transient, but the refused operation may have applied part of its
+        // work: recover by reopening, not by repeating the call.
+        assert!(!error.is_retryable());
         assert_eq!(StoragePermissionReason::FileInUse.as_str(), "file_in_use");
         assert!(
             error.to_string().contains("file in use by another process"),
@@ -2980,7 +2992,7 @@ mod permission_denied_tests {
                 "{error:?}"
             );
             assert_eq!(error.code(), "storage_file_in_use");
-            assert!(error.is_retryable());
+            assert!(!error.is_retryable());
         }
     }
 

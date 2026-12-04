@@ -586,7 +586,9 @@ restored. On Windows, a file held by another process without the needed
 sharing (`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`, often backup or
 antivirus software) raises the same exception with
 `kind == "storage_file_in_use"`, `reason == "file_in_use"` and
-`retryable == True`: retrying after a back-off may succeed.
+`retryable == False`: the condition is usually transient, but the refused
+operation may have applied part of its work, so back off, close the database
+and open it again rather than repeating the call.
 
 A commit the bounded relational live overlay cannot hold raises
 `StorageError` with `kind == "live_overlay_limit_exceeded"` and
