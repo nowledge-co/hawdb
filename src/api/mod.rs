@@ -113,6 +113,13 @@ pub use graph_fold::{
 
 mod artifact_jobs;
 mod automatic_checkpoint;
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+#[doc(hidden)]
+pub mod unstable {
+    pub use super::automatic_checkpoint::{
+        take_automatic_checkpoint_thread_waits, AutomaticCheckpointThreadWaits,
+    };
+}
 pub use automatic_checkpoint::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,

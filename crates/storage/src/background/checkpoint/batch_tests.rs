@@ -18,7 +18,9 @@ use super::tests::CheckpointWorkProbe;
 use super::*;
 use hawdb_core::time::Duration;
 use hawdb_core::RuntimeCancellationToken;
+use hawdb_core::{RuntimeIoWaveController, RuntimeIoWaveError, RuntimeIoWavePermit};
 use hawdb_qos::LocalQosPolicy;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 const N: usize = CHECKPOINT_UNITS_PER_ADMISSION;
@@ -437,4 +439,563 @@ fn unscheduled_units_count_progress_and_observe_cancellation_at_every_unit() {
     let unit = plain.start_unit().unwrap();
     assert!(unit.accounting.is_none());
     unit.finish();
+}
+
+// Grouped units (#2163): `G` builder units share one accounted unit.
+
+const G: usize = CHECKPOINT_UNITS_PER_GROUP;
+
+/// A grouped context whose group clock stands still: only the unit bound
+/// ends a group, so the counts do not depend on how fast the test runs.
+fn grouped(
+    probe: &Arc<CheckpointWorkProbe>,
+    scheduler: &LocalQosScheduler,
+) -> CheckpointWorkContext {
+    probe.context(scheduler.clone()).with_grouped_units_clocked(
+        G,
+        CHECKPOINT_UNIT_GROUP_TIME_CAP,
+        Arc::new(ManualClock::default()),
+    )
+}
+
+#[test]
+fn grouped_units_charge_one_accounted_unit_per_group_and_count_every_builder_unit() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let units = 1_000;
+    for index in 0..units {
+        work.start_unit().unwrap().finish();
+        // The open group's accounted unit stays charged between its builder
+        // units: the work between them is running work.
+        assert_eq!(scheduler.state().running_background_operations, 1);
+        // Progress is published per ended group, at most one group late.
+        let published = progress.load(Ordering::Relaxed);
+        assert_eq!(published, (index / G * G) as u64, "index={index}");
+    }
+    let groups = units.div_ceil(G);
+    let stats = work.unit_batch_stats();
+    assert_eq!(stats.units, groups as u64);
+    assert_eq!(stats.builder_units, ((groups - 1) * G) as u64);
+    assert_eq!(probe.started.load(Ordering::SeqCst), groups);
+    assert_eq!(probe.completed.load(Ordering::SeqCst), groups - 1);
+    assert_eq!(stats.admissions, batches(groups));
+    assert_eq!(stats.clock_reads, batches(groups));
+    work.release_unit_batch();
+    let stats = work.unit_batch_stats();
+    assert_eq!(progress.load(Ordering::Relaxed), units as u64);
+    assert_eq!(stats.builder_units, units as u64);
+    assert_eq!(stats.finished_units, groups as u64);
+    assert_eq!(stats.abandoned_units, 0);
+    assert_eq!(probe.active_units.load(Ordering::SeqCst), 0);
+    probe.assert_released(&scheduler);
+
+    // The classification unit is not progress; the work inside is.
+    let before = progress.load(Ordering::Relaxed);
+    work.classify(|work| {
+        for _ in 0..(G + 3) {
+            work.start_unit().unwrap().finish();
+        }
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(progress.load(Ordering::Relaxed) - before, (G + 3) as u64);
+    assert_eq!(
+        work.unit_batch_stats().builder_units,
+        (units + G + 4) as u64
+    );
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn grouped_units_observe_cancellation_at_every_builder_unit() {
+    let scheduler = one_operation();
+    for cut in 1..=(3 * G + 2) {
+        let probe = Arc::new(CheckpointWorkProbe::default());
+        let progress = Arc::new(AtomicU64::new(0));
+        let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+        let mut started = 0;
+        let error = loop {
+            match work.start_unit() {
+                Ok(unit) => {
+                    started += 1;
+                    unit.finish();
+                    if started == cut {
+                        probe.cancellation.cancel();
+                    }
+                }
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error,
+            CheckpointWorkError::Stopped(RuntimeCancellationReason::Cancelled),
+            "cut={cut}"
+        );
+        // Not one builder unit starts after the cancellation, wherever it
+        // falls in a group, and the stopped start ends the group and batch.
+        assert_eq!(started, cut);
+        let stats = work.unit_batch_stats();
+        assert_eq!(stats.builder_units, cut as u64, "cut={cut}");
+        assert_eq!(stats.units, cut.div_ceil(G) as u64, "cut={cut}");
+        assert_eq!(progress.load(Ordering::Relaxed), cut as u64, "cut={cut}");
+        assert_eq!(probe.active_units.load(Ordering::SeqCst), 0, "cut={cut}");
+        probe.assert_released(&scheduler);
+    }
+}
+
+#[test]
+fn failed_classification_ends_its_group_abandoned_without_progress() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let result = work.classify(|work| {
+        for _ in 0..(G + 5) {
+            work.start_unit().unwrap().finish();
+        }
+        // Dropped unfinished: the group is not ended early.
+        drop(work.start_unit().unwrap());
+        assert_eq!(scheduler.state().running_background_operations, 1);
+        Err::<(), _>("operation failed")
+    });
+    assert!(matches!(
+        result,
+        Err(CheckpointOperationError::Operation("operation failed"))
+    ));
+    let stats = work.unit_batch_stats();
+    // The first group (classification unit + G - 1) ended at the next
+    // start; the second ended abandoned with the operation.
+    assert_eq!(
+        (stats.units, stats.finished_units, stats.abandoned_units),
+        (2, 1, 1)
+    );
+    assert_eq!(stats.builder_units, (G + 7) as u64);
+    assert_eq!(progress.load(Ordering::Relaxed), (G - 1) as u64);
+    assert_eq!(probe.active_units.load(Ordering::SeqCst), 0);
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn competing_background_work_takes_the_operation_at_a_group_boundary() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let work = grouped(&probe, &scheduler);
+    for _ in 0..3 {
+        work.start_unit().unwrap().finish();
+    }
+    // Inside a group the operation stays charged.
+    assert!(scheduler
+        .try_start(WorkRequest::background(WorkClass::Projection, 1))
+        .is_err());
+    // An owner releases before it waits: the group ends and the batch
+    // is free for competing work, which defers the next group.
+    work.release_unit_batch();
+    let competitor = scheduler
+        .try_start(WorkRequest::background(WorkClass::Projection, 1))
+        .unwrap();
+    assert!(matches!(
+        work.start_unit(),
+        Err(CheckpointWorkError::Admission(QosAdmission::Defer { .. }))
+    ));
+    competitor.finish();
+    work.start_unit().unwrap().finish();
+    work.release_unit_batch();
+    let stats = work.unit_batch_stats();
+    assert_eq!((stats.units, stats.admissions, stats.refusals), (2, 3, 1));
+    assert_eq!(stats.builder_units, 4);
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn grouped_deadline_is_checked_at_every_group() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    probe.context(scheduler.clone());
+    let short = RuntimeTaskContext::new(
+        probe.cancellation.clone(),
+        Some(Instant::now() + Duration::from_millis(50)),
+    );
+    // The group clock stands still, so only the unit bound ends groups
+    // (the time cap has its own test).
+    let work = CheckpointWorkContext::new(short)
+        .with_scheduler(scheduler.clone())
+        .with_grouped_units_clocked(
+            G,
+            CHECKPOINT_UNIT_GROUP_TIME_CAP,
+            Arc::new(ManualClock::default()),
+        );
+    work.start_unit().unwrap().finish();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // The deadline passed inside the first group: at most the rest of that
+    // group runs, and the next group's start observes it (not only the
+    // next batch of `N` groups).
+    for _ in 1..G {
+        work.start_unit().unwrap().finish();
+    }
+    assert!(matches!(
+        work.start_unit(),
+        Err(CheckpointWorkError::Stopped(
+            RuntimeCancellationReason::DeadlineExceeded
+        ))
+    ));
+    let stats = work.unit_batch_stats();
+    assert_eq!(stats.builder_units, G as u64);
+    assert_eq!((stats.units, stats.admissions), (1, 1));
+    assert_eq!(scheduler.state().running_background_operations, 0);
+}
+
+#[test]
+fn dropping_a_grouped_context_ends_its_open_group() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let clone = work.clone();
+    for _ in 0..5 {
+        clone.start_unit().unwrap().finish();
+    }
+    drop(clone);
+    assert_eq!(scheduler.state().running_background_operations, 1);
+    drop(work);
+    assert_eq!(progress.load(Ordering::Relaxed), 5);
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+    probe.assert_released(&scheduler);
+}
+
+/// A manual group clock (nanoseconds); coarse and precise readings agree.
+#[derive(Debug, Default)]
+struct ManualClock(AtomicU64);
+
+impl super::group::GroupClock for ManualClock {
+    fn precise_nanos(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn coarse_nanos(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_group_past_its_time_cap_ends_at_the_next_builder_unit() {
+    const CAP: Duration = CHECKPOINT_UNIT_GROUP_TIME_CAP;
+    let cap = CAP.as_nanos() as u64;
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let clock = Arc::new(ManualClock::default());
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let work = probe
+        .context(scheduler.clone())
+        .with_progress_counter(progress.clone())
+        .with_grouped_units_clocked(G, CAP, clock.clone());
+    // Opens a group at t0; units within the cap join it.
+    work.start_unit().unwrap().finish();
+    clock.0.fetch_add(cap - 1, Ordering::SeqCst);
+    work.start_unit().unwrap().finish();
+    work.start_unit().unwrap().finish();
+    assert_eq!(work.unit_batch_stats().units, 1);
+    assert_eq!(progress.load(Ordering::Relaxed), 0);
+    // The group has now held the slot for the cap: the next builder unit
+    // ends it (3 builder units, far below `G`) and opens the next group.
+    clock.0.fetch_add(1, Ordering::SeqCst);
+    work.start_unit().unwrap().finish();
+    let stats = work.unit_batch_stats();
+    assert_eq!((stats.units, stats.finished_units), (2, 1));
+    assert_eq!(stats.builder_units, 3);
+    assert_eq!(progress.load(Ordering::Relaxed), 3);
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+    // The next group starts its own cap: one long gap ends it at once.
+    for _ in 0..3 {
+        work.start_unit().unwrap().finish();
+    }
+    clock.0.fetch_add(10 * cap, Ordering::SeqCst);
+    work.start_unit().unwrap().finish();
+    let stats = work.unit_batch_stats();
+    assert_eq!(stats.units, 3);
+    assert_eq!(stats.builder_units, 7);
+    // A group whose units are fast still ends at `G` units.
+    for _ in 1..G {
+        work.start_unit().unwrap().finish();
+    }
+    assert_eq!(work.unit_batch_stats().units, 3);
+    work.start_unit().unwrap().finish();
+    assert_eq!(work.unit_batch_stats().units, 4);
+    work.release_unit_batch();
+    assert_eq!(progress.load(Ordering::Relaxed), (8 + G) as u64);
+    probe.assert_released(&scheduler);
+}
+
+#[test]
+fn group_stats_record_how_long_each_group_held_the_slot() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let clock = Arc::new(ManualClock::default());
+    let work = probe.context(scheduler.clone()).with_grouped_units_clocked(
+        G,
+        CHECKPOINT_UNIT_GROUP_TIME_CAP,
+        clock.clone(),
+    );
+    let before = super::group::checkpoint_unit_group_stats();
+    work.start_unit().unwrap().finish();
+    // A hold far above anything a concurrent test records.
+    clock.0.fetch_add(1 << 38, Ordering::SeqCst);
+    work.release_unit_batch();
+    let after = super::group::checkpoint_unit_group_stats();
+    assert!(after.groups > before.groups);
+    assert!(after.hold_buckets[38] > before.hold_buckets[38]);
+    assert!(after.max_hold_nanos >= 1 << 38);
+    probe.assert_released(&scheduler);
+}
+
+/// An I/O wave controller whose `acquire` reports entry and then blocks
+/// until released, like a wave waiting for a governor I/O slot.
+#[derive(Debug, Default)]
+struct BlockingIoWaves {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[derive(Debug)]
+struct NoWave;
+
+impl RuntimeIoWaveController for BlockingIoWaves {
+    fn try_acquire(
+        &self,
+        _: NonZeroUsize,
+        _: &RuntimeTaskContext,
+    ) -> Result<Option<Box<dyn RuntimeIoWavePermit>>, RuntimeIoWaveError> {
+        Ok(Some(Box::new(NoWave)))
+    }
+
+    fn acquire(
+        &self,
+        _: NonZeroUsize,
+        _: &RuntimeTaskContext,
+    ) -> Result<Box<dyn RuntimeIoWavePermit>, RuntimeIoWaveError> {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            let release = self.release.lock().unwrap().take().unwrap();
+            release.recv().unwrap();
+        }
+        Ok(Box::new(NoWave))
+    }
+}
+
+/// #2163: a grouped context ends its open group before an I/O wave, so a
+/// wave that blocks (or the I/O after it) never holds the local QoS slot:
+/// competing background work gets the slot while the builder is blocked.
+#[test]
+fn a_blocked_io_wave_does_not_hold_the_groups_qos_slot() {
+    for direct in [false, true] {
+        let scheduler = one_operation();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let waves = Arc::new(BlockingIoWaves {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let progress = Arc::new(AtomicU64::new(0));
+        let work = CheckpointWorkContext::new(
+            RuntimeTaskContext::default().with_io_wave_controller(waves),
+        )
+        .with_scheduler(scheduler.clone())
+        .with_progress_counter(progress.clone())
+        .with_grouped_units_clocked(
+            G,
+            CHECKPOINT_UNIT_GROUP_TIME_CAP,
+            Arc::new(ManualClock::default()),
+        );
+        for _ in 0..3 {
+            work.start_unit().unwrap().finish();
+        }
+        // The open group holds the slot between its units.
+        assert!(scheduler
+            .try_start(WorkRequest::background(WorkClass::Projection, 1))
+            .is_err());
+        let blocked = std::thread::spawn({
+            let work = work.clone();
+            move || {
+                // Builder code waits for a wave between two units, through
+                // the context or its task directly.
+                let wave = if direct {
+                    work.task_context()
+                        .acquire_io_wave(NonZeroUsize::MIN)
+                        .unwrap()
+                } else {
+                    work.io_wave().unwrap()
+                };
+                drop(wave);
+                work.start_unit().unwrap().finish();
+                work.release_unit_batch();
+            }
+        });
+        entered.recv().unwrap();
+        // Blocked mid-catch-up: the group ended before the wave, its units
+        // are published as progress, and the slot is free for other work.
+        let published = progress.load(Ordering::Relaxed);
+        let competitor = scheduler.try_start(WorkRequest::background(WorkClass::Projection, 1));
+        let freed = competitor.is_ok();
+        if let Ok(competitor) = competitor {
+            competitor.finish();
+        }
+        release.send(()).unwrap();
+        blocked.join().unwrap();
+        assert!(
+            freed,
+            "the slot is free while the builder waits (direct={direct})"
+        );
+        assert_eq!(published, 3, "direct={direct}");
+        let stats = work.unit_batch_stats();
+        assert_eq!((stats.units, stats.builder_units), (2, 4));
+        assert_eq!(progress.load(Ordering::Relaxed), 4);
+        assert_eq!(scheduler.state().running_background_operations, 0);
+    }
+}
+
+/// #2163 review: a live builder unit keeps its group's accounted unit (and
+/// the batch's slot) across full groups and an owner release, as a live
+/// unit keeps an ungrouped running batch. Only finished units are progress.
+#[test]
+fn a_live_outer_unit_keeps_the_group_accounted_across_group_boundaries() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    let outer = work.start_unit().unwrap();
+    let inner_units = 3 * G;
+    for _ in 0..inner_units {
+        let inner = work.clone().start_unit().unwrap();
+        assert_eq!(scheduler.state().running_background_operations, 1);
+        inner.finish();
+        assert_eq!(scheduler.state().running_background_operations, 1);
+    }
+    // Groups 1-3 handed the live outer unit over as they filled; they
+    // published their finished inner units only (G - 1, G and G).
+    assert_eq!(progress.load(Ordering::Relaxed), (3 * G - 1) as u64);
+    let stats = work.unit_batch_stats();
+    assert_eq!((stats.units, stats.finished_units), (4, 3));
+    // An owner release with a live unit closes the group but keeps it, and
+    // the slot, until the unit ends.
+    work.release_unit_batch();
+    assert_eq!(scheduler.state().running_background_operations, 1);
+    assert!(scheduler
+        .try_start(WorkRequest::background(WorkClass::Projection, 1))
+        .is_err());
+    outer.finish();
+    assert_eq!(progress.load(Ordering::Relaxed), (inner_units + 1) as u64);
+    let stats = work.unit_batch_stats();
+    assert_eq!(
+        (stats.units, stats.finished_units, stats.abandoned_units),
+        (4, 4, 0)
+    );
+    assert_eq!(stats.builder_units, (inner_units + 1) as u64);
+    assert_eq!(probe.active_units.load(Ordering::SeqCst), 0);
+    probe.assert_released(&scheduler);
+}
+
+/// #2163 review: a dropped builder unit fails its group (abandoned, no
+/// progress), and a failed operation's group with a live unit ends
+/// abandoned when that unit ends, not before.
+#[test]
+fn an_abandoned_builder_unit_fails_its_group_and_is_not_progress() {
+    let scheduler = one_operation();
+    let probe = Arc::new(CheckpointWorkProbe::default());
+    let progress = Arc::new(AtomicU64::new(0));
+    let work = grouped(&probe, &scheduler).with_progress_counter(progress.clone());
+    for _ in 0..3 {
+        work.start_unit().unwrap().finish();
+    }
+    drop(work.start_unit().unwrap());
+    for _ in 0..2 {
+        work.start_unit().unwrap().finish();
+    }
+    // The group stays charged until it ends.
+    assert_eq!(scheduler.state().running_background_operations, 1);
+    work.release_unit_batch();
+    let stats = work.unit_batch_stats();
+    assert_eq!(
+        (stats.units, stats.finished_units, stats.abandoned_units),
+        (1, 0, 1)
+    );
+    assert_eq!(stats.builder_units, 6);
+    assert_eq!(progress.load(Ordering::Relaxed), 0);
+    probe.assert_released(&scheduler);
+
+    // The next group starts clean.
+    work.start_unit().unwrap().finish();
+    work.release_unit_batch();
+    assert_eq!(progress.load(Ordering::Relaxed), 1);
+    assert_eq!(work.unit_batch_stats().finished_units, 1);
+
+    // A failed operation with a live unit: the group ends abandoned only
+    // when the unit ends.
+    let live = work.start_unit().unwrap();
+    work.end_unit_batch(true);
+    assert_eq!(scheduler.state().running_background_operations, 1);
+    live.finish();
+    let stats = work.unit_batch_stats();
+    assert_eq!((stats.finished_units, stats.abandoned_units), (1, 2));
+    assert_eq!(progress.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.active_units.load(Ordering::SeqCst), 0);
+    probe.assert_released(&scheduler);
+}
+
+/// #2163 review: an I/O wave acquired while a builder unit is live does not
+/// end the group under it: the live unit keeps the slot through the wave,
+/// as an ungrouped live unit does, and the group ends when the unit ends.
+#[test]
+fn an_io_wave_does_not_end_a_group_with_a_live_unit() {
+    let scheduler = one_operation();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let waves = Arc::new(BlockingIoWaves {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let progress = Arc::new(AtomicU64::new(0));
+    let work =
+        CheckpointWorkContext::new(RuntimeTaskContext::default().with_io_wave_controller(waves))
+            .with_scheduler(scheduler.clone())
+            .with_progress_counter(progress.clone())
+            .with_grouped_units_clocked(
+                G,
+                CHECKPOINT_UNIT_GROUP_TIME_CAP,
+                Arc::new(ManualClock::default()),
+            );
+    work.start_unit().unwrap().finish();
+    let outer = work.start_unit().unwrap();
+    let blocked = std::thread::spawn({
+        let work = work.clone();
+        move || {
+            drop(work.io_wave().unwrap());
+            work.start_unit().unwrap().finish();
+        }
+    });
+    entered.recv().unwrap();
+    let competitor = scheduler.try_start(WorkRequest::background(WorkClass::Projection, 1));
+    let held = competitor.is_err();
+    if let Ok(competitor) = competitor {
+        competitor.finish();
+    }
+    let published = progress.load(Ordering::Relaxed);
+    release.send(()).unwrap();
+    blocked.join().unwrap();
+    assert!(held, "the live unit keeps the slot through the wave");
+    assert_eq!(published, 0, "nothing is published while the unit is live");
+    // The wave closed the group; the unit after the wave handed the live
+    // outer unit to a new group.
+    assert_eq!(work.unit_batch_stats().units, 2);
+    outer.finish();
+    work.release_unit_batch();
+    let stats = work.unit_batch_stats();
+    assert_eq!(
+        (stats.units, stats.finished_units, stats.abandoned_units),
+        (2, 2, 0)
+    );
+    assert_eq!(stats.builder_units, 3);
+    assert_eq!(progress.load(Ordering::Relaxed), 3);
+    assert_eq!(scheduler.state().running_background_operations, 0);
 }

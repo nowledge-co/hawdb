@@ -849,6 +849,7 @@ mod rebind_tests {
                 units: stats.units - base_stats.units,
                 finished_units: stats.finished_units - base_stats.finished_units,
                 abandoned_units: stats.abandoned_units - base_stats.abandoned_units,
+                builder_units: stats.builder_units - base_stats.builder_units,
                 admissions: stats.admissions - base_stats.admissions,
                 refusals: stats.refusals - base_stats.refusals,
                 clock_reads: stats.clock_reads - base_stats.clock_reads,

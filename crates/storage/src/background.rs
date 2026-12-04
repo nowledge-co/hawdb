@@ -31,11 +31,19 @@ pub use checkpoint::{
     CheckpointOperationError, CheckpointOversizedRecord, CheckpointOversizedRecordLog,
     CheckpointServedCharges, CheckpointSharedBytes, CheckpointText, CheckpointUnitBatchStats,
     CheckpointWorkContext, CheckpointWorkError, CHECKPOINT_UNITS_PER_ADMISSION,
+    CHECKPOINT_UNITS_PER_GROUP, CHECKPOINT_UNIT_GROUP_TIME_CAP,
 };
 pub(crate) use checkpoint::{
     checkpoint_decode_allocation, CheckpointBytes, CheckpointDecodeContext, CheckpointVectorPush,
     CheckpointWorkUnit,
 };
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+#[doc(hidden)]
+pub mod unstable {
+    pub use super::checkpoint::{
+        checkpoint_unit_group_stats, CheckpointUnitGroupStats, CHECKPOINT_GROUP_HOLD_BUCKETS,
+    };
+}
 pub(crate) use checkpoint::{decode_vector, validate_vector};
 pub(crate) use checkpoint::{reserve_checkpoint_vector, CheckpointSharedValues, CheckpointValues};
 pub(crate) use checkpoint::{
