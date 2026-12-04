@@ -2437,7 +2437,9 @@ impl CanonicalAdjacencyReadReport {
         self.canonical_resolves = self.canonical_resolves.saturating_add(1);
         // Count bytes actually read from storage: a segment served from the
         // cache costs no read. `CanonicalReadReport::bytes_read` counts the
-        // segment either way, so take it only on a miss.
+        // segment either way, so take it only on a miss. This assumes one
+        // point lookup (`get_relationship_with_report`) reads one segment, so
+        // its hit and miss cannot be mixed within a single resolve.
         let segment_bytes = if read.cache_misses > 0 {
             read.bytes_read
         } else {

@@ -1514,7 +1514,8 @@ impl GraphStore {
             Some(rel_type_id),
             AdjacencyDirection::Outgoing,
             |relationship| {
-                if relationship.target == target && &relationship.record()?.properties == properties
+                if relationship.target == target
+                    && relationship.with_record(|record| &record.properties == properties)?
                 {
                     found = Some(relationship.id);
                     Ok(GraphScanControl::Stop)
@@ -1541,7 +1542,9 @@ impl GraphStore {
             |relationship| {
                 if relationship.target == target
                     && (properties.is_empty()
-                        || properties_contain_all(&relationship.record()?.properties, properties))
+                        || relationship.with_record(|record| {
+                            properties_contain_all(&record.properties, properties)
+                        })?)
                 {
                     found = Some(relationship.id);
                     Ok(GraphScanControl::Stop)

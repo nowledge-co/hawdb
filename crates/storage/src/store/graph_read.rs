@@ -5211,6 +5211,15 @@ impl AdjacentRelationship<'_> {
         }
     }
 
+    /// Runs `f` on the record without cloning one the visitor already owns
+    /// (an uncheckpointed or inline entry); a reference is resolved first.
+    pub fn with_record<T>(&self, f: impl FnOnce(&RelRecord) -> T) -> Result<T> {
+        match &self.record {
+            AdjacentRecord::Owned(relationship) => Ok(f(relationship)),
+            AdjacentRecord::Reference { .. } => self.record().map(|record| f(&record)),
+        }
+    }
+
     /// Like [`Self::record`], without cloning an owned record.
     pub fn into_record(self) -> Result<RelRecord> {
         match self.record {
