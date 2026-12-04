@@ -32,17 +32,19 @@ thread_local! {
 }
 
 /// The existing alias at `path` is the same native file as `verified`.
-/// Opens the alias without following a reparse point and with full sharing,
-/// so it never blocks another holder.
+/// Opens the alias for attributes only (no data access), without following a
+/// reparse point and with full sharing, so it neither blocks another holder
+/// nor needs one to share reads.
 #[cfg(windows)]
 fn windows_alias_is(path: &Path, verified: &File) -> io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_SHARE_READ: u32 = 0x1;
     const FILE_SHARE_WRITE: u32 = 0x2;
     const FILE_SHARE_DELETE: u32 = 0x4;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let alias = std::fs::OpenOptions::new()
-        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
