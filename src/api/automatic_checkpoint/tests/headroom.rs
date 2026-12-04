@@ -15,6 +15,7 @@
 use super::*;
 mod active_cleanup;
 mod admitted_transaction;
+mod begin_wait;
 mod capacity_wait;
 mod foreground;
 mod notifications;

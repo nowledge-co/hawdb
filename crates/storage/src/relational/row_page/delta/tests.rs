@@ -1964,10 +1964,21 @@ fn run_seal_write_failure_fails_the_seal_and_publishes_nothing() {
     assert_eq!(result.unwrap().runs, 1);
     let control_bytes = fs::read(run_path(&control, &control_base)).unwrap();
     assert!(control_bytes.len() > 3 * codec::RUN_WRITE_CHUNK_BYTES);
-    // Body chunks, then the header rewrite, then one sync: nothing buffered
-    // is left for after the header or the sync.
-    let (sync, rest) = control_events.split_last().unwrap();
-    assert_eq!(*sync, NativeWriteEvent::Sync);
+    // Body chunks, then the header rewrite, then the sync(s): nothing
+    // buffered is left for after the header or the first sync. Windows
+    // publication also syncs the retained candidate handle after the rename,
+    // so the tail may hold more than one sync; no write follows any of them.
+    let first_sync = control_events
+        .iter()
+        .position(|event| *event == NativeWriteEvent::Sync)
+        .expect("the seal syncs the run");
+    let (rest, syncs) = control_events.split_at(first_sync);
+    assert!(
+        syncs.iter().all(|event| *event == NativeWriteEvent::Sync),
+        "{control_events:?}"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(syncs.len(), 1, "{control_events:?}");
     let (header, body_writes) = rest.split_last().unwrap();
     assert_eq!(*header, NativeWriteEvent::Write(codec::RUN_HEADER_BYTES));
     let mut body_bytes = 0;

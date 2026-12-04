@@ -1055,7 +1055,8 @@ impl Database {
                         .transpose()
                     })?;
                 let execution = {
-                    let mut branch_runtime_access = self.runtime.get_mut()?;
+                    // The task bounds the wait at the publication barrier (#2177).
+                    let mut branch_runtime_access = self.runtime.get_mut_for_task(task_context)?;
                     let branch_runtime = &mut *branch_runtime_access;
                     hawdb_core::temporal::with_statement_clock(statement_clock, || {
                         let output_limits = hawdb_executor::result_delivery::OutputLimits {
@@ -1132,7 +1133,7 @@ impl Database {
                 let profiled = if executor::requires_write_access(&optimized.physical_plan) {
                     // Projection registration is a procedure result, but its
                     // WAL append must use the same guard as other writes.
-                    let mut access = self.runtime.get_mut()?;
+                    let mut access = self.runtime.get_mut_for_task(task_context)?;
                     let branch_runtime = &mut *access;
                     executor::execute_with_request(
                         request,

@@ -21,6 +21,7 @@ use hawdb_qos::{
     WorkClass, WorkRequest,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 fn resources() -> RuntimeGovernor {
     RuntimeGovernor::new(
@@ -281,4 +282,271 @@ fn nested_graph_size_visits_every_cell_and_propagates_each_denial() {
         assert_eq!(result, Err(denied));
         assert_eq!(reached, denied);
     }
+}
+
+/// Cancels when the `cancel_at`-th accounted unit (unit group) starts.
+#[derive(Debug)]
+struct CancelGroup {
+    groups: AtomicUsize,
+    cancel_at: usize,
+    cancellation: RuntimeCancellationToken,
+}
+
+impl QosTelemetrySink for CancelGroup {
+    fn record_qos(&self, _: QosTelemetryEvent) {}
+
+    fn observes_units(&self) -> bool {
+        true
+    }
+
+    fn record_qos_unit(&self, event: QosUnitEvent) {
+        if event.phase == QosUnitPhase::Started
+            && self.groups.fetch_add(1, Ordering::SeqCst) + 1 == self.cancel_at
+        {
+            self.cancellation.cancel();
+        }
+    }
+}
+
+/// #2163: catch-up charges its builder units to local QoS in groups, but a
+/// cancellation in the middle of a long catch-up still stops it within the
+/// builder unit that observes it, and the candidate resumes afterwards.
+#[test]
+fn grouped_catch_up_stops_at_the_first_builder_unit_after_cancellation_and_resumes() {
+    const CANCEL_AT: usize = 5;
+    let group = crate::background::CHECKPOINT_UNITS_PER_GROUP;
+    let root = root();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+    add(&mut store, &mut catalog, 0);
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
+        ..LocalQosPolicy::default()
+    });
+    let source = store.checkpoint_source();
+    let mut candidate = source
+        .prepare_checkpoint_candidate_with_work_context(
+            &catalog,
+            &crate::background::CheckpointWorkContext::default().with_scheduler(scheduler.clone()),
+        )
+        .unwrap()
+        .unwrap();
+    // A long tail: far more builder units than the groups before the cut.
+    let commits = 200;
+    for id in 1..=commits {
+        add(&mut store, &mut catalog, id);
+    }
+    let captured = store.checkpoint_source();
+    let cancellation = RuntimeCancellationToken::new();
+    let sink = Arc::new(CancelGroup {
+        groups: AtomicUsize::new(0),
+        cancel_at: CANCEL_AT,
+        cancellation: cancellation.clone(),
+    });
+    scheduler.set_telemetry_sink(Some(sink.clone()));
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let work = crate::background::CheckpointWorkContext::new(RuntimeTaskContext::without_deadline(
+        cancellation,
+    ))
+    .with_served_charges(candidate.served_charges())
+    .with_scheduler(scheduler.clone())
+    .with_progress_counter(progress.clone())
+    .with_grouped_units(group);
+    let error = candidate
+        .catch_up_with_work_context(&captured, &work)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::background::CheckpointOperationError::Work(
+                crate::background::CheckpointWorkError::Stopped(
+                    hawdb_core::RuntimeCancellationReason::Cancelled
+                )
+            )
+        ),
+        "{error:?}"
+    );
+    let stats = work.unit_batch_stats();
+    // `CANCEL_AT - 1` groups of at most `group` builder units ran (nested
+    // classifications end a group early); the builder unit that started the
+    // next group observed the cancellation and was abandoned. Nothing ran
+    // after it.
+    assert_eq!(stats.units, CANCEL_AT as u64);
+    assert_eq!(stats.abandoned_units, 1);
+    assert!(
+        stats.builder_units > CANCEL_AT as u64
+            && stats.builder_units <= ((CANCEL_AT - 1) * group + 1) as u64,
+        "{stats:?}"
+    );
+    assert_eq!(sink.groups.load(Ordering::SeqCst), CANCEL_AT);
+    // Progress counts the finished builder units: not the classification
+    // units (the outer one and nested ones, each of which ended a group),
+    // not the abandoned one.
+    let progress = progress.load(Ordering::Relaxed);
+    assert!(
+        progress + 2 <= stats.builder_units
+            && progress + 2 + (CANCEL_AT as u64 - 1) >= stats.builder_units,
+        "progress={progress} {stats:?}"
+    );
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    scheduler.set_telemetry_sink(None);
+    assert!(candidate.can_continue_from(&captured));
+    let resumed = crate::background::CheckpointWorkContext::default()
+        .with_served_charges(candidate.served_charges())
+        .with_scheduler(scheduler.clone())
+        .with_grouped_units(group);
+    let tail = candidate
+        .catch_up_with_work_context(&captured, &resumed)
+        .unwrap();
+    assert_eq!(tail.entries, commits as u64);
+    // The whole catch-up is far longer than the cut.
+    assert!(
+        resumed.unit_batch_stats().builder_units > 4 * (CANCEL_AT * group) as u64,
+        "{:?}",
+        resumed.unit_batch_stats()
+    );
+    candidate
+        .finish_catch_up_with_work_context(&resumed)
+        .unwrap();
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    catalog = store
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+        .unwrap();
+    assert_eq!(store.node_count_for_label(None), commits as usize + 1);
+    drop(candidate);
+    drop(captured);
+    drop(source);
+    drop(store);
+    let recovered = GraphStore::open(&root, &mut catalog).unwrap();
+    assert_eq!(recovered.node_count_for_label(None), commits as usize + 1);
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Blocks the `block_at`-th I/O wave until released, like a wave waiting
+/// for a governor I/O slot; reports how many waves were acquired.
+#[derive(Debug)]
+struct ParkWave {
+    waves: AtomicUsize,
+    block_at: usize,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl hawdb_core::RuntimeIoWaveController for ParkWave {
+    fn try_acquire(
+        &self,
+        slots: NonZeroUsize,
+        context: &RuntimeTaskContext,
+    ) -> std::result::Result<
+        Option<Box<dyn hawdb_core::RuntimeIoWavePermit>>,
+        hawdb_core::RuntimeIoWaveError,
+    > {
+        self.acquire(slots, context).map(Some)
+    }
+
+    fn acquire(
+        &self,
+        _: NonZeroUsize,
+        _: &RuntimeTaskContext,
+    ) -> std::result::Result<Box<dyn hawdb_core::RuntimeIoWavePermit>, hawdb_core::RuntimeIoWaveError>
+    {
+        if self.waves.fetch_add(1, Ordering::SeqCst) + 1 == self.block_at {
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let release = self.release.lock().unwrap().take().unwrap();
+            release.recv().unwrap();
+        }
+        Ok(Box::new(()))
+    }
+}
+
+/// #2163: catch-up parked in an I/O wave in the middle of its replay does
+/// not keep its unit group's local QoS slot: another background task gets
+/// the one-operation slot while catch-up waits, and catch-up then finishes.
+#[test]
+fn catch_up_parked_in_an_io_wave_releases_the_local_qos_slot() {
+    let group = crate::background::CHECKPOINT_UNITS_PER_GROUP;
+    let root = root();
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+    add(&mut store, &mut catalog, 0);
+    let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+        max_background_operations: Some(1),
+        max_total_background_operations: Some(1),
+        ..LocalQosPolicy::default()
+    });
+    let source = store.checkpoint_source();
+    let mut candidate = source
+        .prepare_checkpoint_candidate_with_work_context(
+            &catalog,
+            &crate::background::CheckpointWorkContext::default().with_scheduler(scheduler.clone()),
+        )
+        .unwrap()
+        .unwrap();
+    let commits = 50;
+    for id in 1..=commits {
+        add(&mut store, &mut catalog, id);
+    }
+    let captured = store.checkpoint_source();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let waves = Arc::new(ParkWave {
+        waves: AtomicUsize::new(0),
+        block_at: 3,
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let task = RuntimeTaskContext::default().with_io_wave_controller(waves.clone());
+    let work = crate::background::CheckpointWorkContext::new(task)
+        .with_served_charges(candidate.served_charges())
+        .with_scheduler(scheduler.clone())
+        .with_grouped_units(group);
+    let groups_before = crate::background::unstable::checkpoint_unit_group_stats();
+    std::thread::scope(|scope| {
+        let catch_up = scope.spawn(|| {
+            candidate
+                .catch_up_with_work_context(&captured, &work)
+                .unwrap()
+                .entries
+        });
+        entered.recv().unwrap();
+        // Parked in the third wave, with builder units before it.
+        let units = work.unit_batch_stats().units;
+        let competitor = scheduler.try_start(WorkRequest::background(WorkClass::Projection, 1));
+        let freed = competitor.is_ok();
+        if let Ok(competitor) = competitor {
+            competitor.finish_with_outcome(true);
+        }
+        release.send(()).unwrap();
+        assert_eq!(catch_up.join().unwrap(), commits as u64);
+        assert!(units >= 1);
+        assert!(freed, "parked catch-up holds no local QoS slot");
+    });
+    assert!(waves.waves.load(Ordering::SeqCst) >= 3);
+    assert!(
+        crate::background::unstable::checkpoint_unit_group_stats().wave_ended_groups
+            > groups_before.wave_ended_groups
+    );
+    candidate.finish_catch_up_with_work_context(&work).unwrap();
+    assert_eq!(scheduler.state().running_background_operations, 0);
+    catalog = store
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+        .unwrap();
+    assert_eq!(store.node_count_for_label(None), commits as usize + 1);
+    drop(candidate);
+    drop(captured);
+    drop(source);
+    drop(work);
+    drop(store);
+    let recovered = GraphStore::open(&root, &mut catalog).unwrap();
+    assert_eq!(recovered.node_count_for_label(None), commits as usize + 1);
+    drop(recovered);
+    fs::remove_dir_all(root).unwrap();
 }

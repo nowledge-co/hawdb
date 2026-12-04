@@ -1229,11 +1229,18 @@ impl CheckpointCandidate {
         let mut work = crate::background::CheckpointWorkContext::new(task.clone())
             .with_served_charges(self.served_charges());
         if let Some(scheduler) = &self.scheduler {
-            work = work.with_scheduler(scheduler.clone());
+            // Catch-up units are one value, key or posting each (#2163).
+            work = work
+                .with_scheduler(scheduler.clone())
+                .with_grouped_units(crate::background::CHECKPOINT_UNITS_PER_GROUP);
         }
         // Existing callers retain their original operation diagnostics. The
         // automatic owner uses the classified entry below to choose retries.
-        self.catch_up_checked(source, &work)
+        let result = self.catch_up_checked(source, &work);
+        // Retained builder clones must not keep the unit group or batch
+        // open; a failed catch-up ends its group abandoned.
+        work.end_unit_batch(result.is_err());
+        result
     }
 
     /// Preserve resource/cancellation denials separately from storage failures

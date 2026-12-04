@@ -328,7 +328,20 @@ manual checkpoint API. Progress observation uses an atomic counter without
 calling a host callback from builder units; a fenced writer reads it every
 50 ms (#2163). However much progress renews it, one capacity wait ends with
 the same busy result after 30 s in total (`CAPACITY_WAIT_TOTAL_LIMIT`), or at
-the caller's earlier wait deadline. `AutomaticCheckpointReport` counts capacity-fence waits,
+the caller's earlier wait deadline. The caller's task bounds this wait on every
+path that carries one, not only at commit (#2177): beginning a transaction
+(`Database::begin_transaction_with_context`,
+`begin_transaction_with_isolation_and_context`, SQL sessions and the SQL
+autocommit transaction under a task) and autocommit Cypher and SQL writes
+under a request task take the publication barrier with that task, so its
+cancellation or deadline stops the wait with `RuntimeTaskStopped` and its wait
+deadline (`RuntimeTaskContext::wait_deadline`, e.g. `with_admission_wait`)
+returns the same retryable busy result. A begin refused this way leaves no
+transaction open and holds nothing. Calls without a task (`begin_transaction`,
+`DatabaseSession`, the FFI, Node, MoonBit and Python bindings, which carry no
+admission wait) remain bounded only by the 30 s total. `ConcurrentDatabase`
+and `EmbeddedStoreHandle` begins do not take the barrier; their commits do,
+under the transaction's task. `AutomaticCheckpointReport` counts capacity-fence waits,
 renewals and refusals, names the limit that began the latest fence
 (`last_capacity_fence`), reports the backlog beside each limit (`backlog`) and
 the catch-up throughput (`catch_up_commits` over `catch_up_time`), so a fence

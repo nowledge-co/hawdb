@@ -787,7 +787,7 @@ impl HawDBEmbedded {
                 "a user transaction is already open on this database".into(),
             ));
         }
-        let (runtime, state) = self.database.transaction_parts()?;
+        let (runtime, state) = self.database.transaction_parts(None)?;
         self.transaction = Some(EmbeddedTransaction { runtime, state });
         Ok(())
     }

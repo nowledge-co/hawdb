@@ -34,6 +34,7 @@ use crate::store::{
     validate_new_backup_destination, wal_generation_file, BackupManifest, BACKUP_MANIFEST_FILE,
     MANIFEST_FILE, STABLE_ID_MAPPING_FILE,
 };
+use hawdb_storage::backup::{backup_entry_path, logical_backup_name};
 use hawdb_storage::{
     append_table::{
         append_generation_manifest_file, append_segment_file, AppendGenerationReader,
@@ -500,15 +501,13 @@ impl DurableStore {
                         .map_err(HawDBError::from_storage_error)?;
                     let mut add_reference = |reference| -> Result<()> {
                         let path = objects.object_path(reference);
-                        let name = path
-                            .strip_prefix(&self.root_path)
-                            .map_err(|_| {
+                        let name = logical_backup_name(
+                            path.strip_prefix(&self.root_path).map_err(|_| {
                                 HawDBError::Storage(
                                     "checkpoint block object is outside its database root".into(),
                                 )
-                            })?
-                            .to_string_lossy()
-                            .into_owned();
+                            })?,
+                        )?;
                         sources.insert(name, path);
                         Ok(())
                     };
@@ -628,7 +627,7 @@ impl DurableStore {
             }
             let mut files = Vec::with_capacity(sources.len());
             for (name, source) in sources {
-                let target = destination.join(&name);
+                let target = backup_entry_path(destination, &name)?;
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }

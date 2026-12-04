@@ -39,6 +39,7 @@ pub(crate) use values::{reserve_checkpoint_vector, CheckpointSharedValues, Check
 mod allocation;
 mod attribution;
 mod charge;
+mod group;
 mod oversized;
 mod served;
 pub(crate) use allocation::{
@@ -51,6 +52,10 @@ pub use attribution::{
 #[cfg(test)]
 pub(crate) use charge::tests as charge_tests;
 pub use charge::CheckpointMemoryCharge;
+pub use group::{
+    checkpoint_unit_group_stats, CheckpointUnitGroupStats, CHECKPOINT_GROUP_HOLD_BUCKETS,
+    CHECKPOINT_UNITS_PER_GROUP, CHECKPOINT_UNIT_GROUP_TIME_CAP,
+};
 pub use oversized::{CheckpointOversizedRecord, CheckpointOversizedRecordLog};
 pub use served::CheckpointServedCharges;
 
@@ -105,6 +110,9 @@ struct WorkShared {
     /// Records the catch-up leases whose charge ends when a store serves
     /// them (#2124); `task` reserves through it.
     served: Option<Arc<CheckpointServedCharges>>,
+    /// The task's own I/O wave controller while `task` carries the
+    /// group-ending wrapper of a grouped context (#2163).
+    unwrapped_io: Option<Arc<dyn hawdb_core::RuntimeIoWaveController>>,
 }
 
 /// What a started unit needs when it ends. Kept apart from the task so a
@@ -113,18 +121,38 @@ struct WorkShared {
 struct UnitAccounting {
     batch: Option<Arc<UnitBatch>>,
     progress: Option<Arc<AtomicU64>>,
+    /// Groups consecutive builder units into one accounted unit of `batch`
+    /// ([`CheckpointWorkContext::with_grouped_units`], #2163).
+    group: Option<group::UnitGroup>,
+}
+
+impl Drop for UnitAccounting {
+    fn drop(&mut self) {
+        // No context shares this accounting any more: end a group left open
+        // before the batch reference is released.
+        if let (Some(group), Some(batch)) = (&mut self.group, &self.batch) {
+            group.end_on_drop(self.progress.as_deref(), batch);
+        }
+    }
 }
 
 /// Counters of the batched local admission shared by a context and its clones.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointUnitBatchStats {
-    /// Units started (admitted to a batch), including later abandoned ones.
+    /// Accounted units started (admitted to a batch), including later
+    /// abandoned ones. Without grouping every builder unit is one accounted
+    /// unit; a grouped context charges up to [`CHECKPOINT_UNITS_PER_GROUP`]
+    /// builder units as one (#2163).
     pub units: u64,
-    /// Units that ended successfully.
+    /// Accounted units that ended successfully.
     pub finished_units: u64,
-    /// Units dropped without finishing.
+    /// Accounted units dropped without finishing, or groups with an
+    /// abandoned builder unit.
     pub abandoned_units: u64,
+    /// Builder units covered by the accounted units that have ended. Equals
+    /// `finished_units + abandoned_units` without grouping.
+    pub builder_units: u64,
     /// Scheduler admission attempts, including refused ones.
     pub admissions: u64,
     /// Scheduler refusals.
@@ -234,9 +262,11 @@ impl UnitBatch {
         })
     }
 
-    fn end(&self, success: bool) {
+    /// End one accounted unit covering `builder_units` builder units.
+    fn end(&self, success: bool, builder_units: u64) {
         let mut state = self.lock();
         state.active -= 1;
+        state.stats.builder_units += builder_units;
         if success {
             state.stats.finished_units += 1;
         } else {
@@ -304,6 +334,7 @@ impl CheckpointWorkContext {
                 units: None,
                 oversized: None,
                 served: None,
+                unwrapped_io: None,
             }),
             recorded_failure: None,
         }
@@ -360,6 +391,31 @@ impl CheckpointWorkContext {
         self.shared.served.clone()
     }
 
+    /// Charge up to `per_group` consecutive builder units of this context
+    /// and its clones as one accounted unit of the scheduler batch (#2163;
+    /// semantics in `checkpoint/group.rs`). Only with a scheduler; every
+    /// builder unit still observes cancellation. For fine-grained work such
+    /// as catch-up, whose units are one value or key each.
+    pub fn with_grouped_units(mut self, per_group: usize) -> Self {
+        Arc::make_mut(&mut self.shared)
+            .set_units(|units| units.group = Some(group::UnitGroup::new(per_group)));
+        self
+    }
+
+    /// [`Self::with_grouped_units`] with another time cap and group clock.
+    #[cfg(test)]
+    fn with_grouped_units_clocked(
+        mut self,
+        per_group: usize,
+        cap: std::time::Duration,
+        clock: Arc<dyn group::GroupClock>,
+    ) -> Self {
+        Arc::make_mut(&mut self.shared).set_units(|units| {
+            units.group = Some(group::UnitGroup::with_clock(per_group, cap, clock))
+        });
+        self
+    }
+
     pub fn with_scheduler(mut self, scheduler: LocalQosScheduler) -> Self {
         let batch = Some(Arc::new(UnitBatch::new(scheduler.clone())));
         let shared = Arc::make_mut(&mut self.shared);
@@ -372,8 +428,25 @@ impl CheckpointWorkContext {
     /// when no unit is active, otherwise when the last active unit ends.
     /// Owners call this before they wait or park outside builder work.
     pub fn release_unit_batch(&self) {
+        self.end_unit_batch(false);
+    }
+
+    /// [`Self::release_unit_batch`] after the owner's operation ended, ending
+    /// an open unit group abandoned when the operation `failed` (#2163).
+    pub(crate) fn end_unit_batch(&self, failed: bool) {
         if let Some(batch) = self.batch() {
+            self.end_group(batch, failed);
             batch.close(false);
+        }
+    }
+
+    /// End an open unit group before its batch is released.
+    #[inline]
+    fn end_group(&self, batch: &UnitBatch, failed: bool) {
+        if let Some(units) = &self.shared.units
+            && let Some(group) = &units.group
+        {
+            group.end(units.progress.as_deref(), batch, failed);
         }
     }
 
@@ -466,13 +539,14 @@ impl CheckpointWorkContext {
         scoped.recorded_failure = Some(recorded.clone());
         unit.finish_without_progress();
         let result = operation(&scoped);
-        // A classified operation is the owner's admission scope: never let
-        // its batch outlive it, whatever clones the operation retained.
-        self.release_unit_batch();
         let failure = recorded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        // A classified operation is the owner's admission scope: never let
+        // its batch outlive it, whatever clones the operation retained. A
+        // unit group ends abandoned when the operation failed (#2163).
+        self.end_unit_batch(failure.is_some() || result.is_err());
         match failure {
             Some(error) => Err(CheckpointOperationError::Work(self.record_failure(error))),
             None => result.map_err(CheckpointOperationError::Operation),
@@ -497,17 +571,88 @@ impl CheckpointWorkContext {
     /// counter, one reference count (#1651).
     #[inline]
     pub(crate) fn start_unit(&self) -> Result<CheckpointWorkUnit, CheckpointWorkError> {
-        match self.batch() {
-            None => {
-                self.checkpoint()?;
-                Ok(CheckpointWorkUnit {
-                    // Only a progress counter needs the unit to hold anything.
-                    accounting: self.shared.units.clone(),
-                    observer: None,
-                })
-            }
-            Some(batch) => self.start_batched_unit(batch),
+        if let Some(units) = &self.shared.units
+            && let Some(batch) = &units.batch
+        {
+            return match &units.group {
+                Some(group) => self.start_grouped_unit(units, group, batch),
+                None => self.start_batched_unit(batch),
+            };
         }
+        self.checkpoint()?;
+        Ok(CheckpointWorkUnit {
+            // Only a progress counter needs the unit to hold anything.
+            accounting: self.shared.units.clone(),
+            observer: None,
+            grouped: false,
+        })
+    }
+
+    /// A builder unit of a grouped context: a cancellation check, one
+    /// compare-exchange while its group is open and not full, and one
+    /// reference to the accounting (#2163). The unit is live in its group
+    /// until it ends; the group's accounted unit is ended by the group.
+    #[inline]
+    fn start_grouped_unit(
+        &self,
+        units: &UnitAccounting,
+        group: &group::UnitGroup,
+        batch: &Arc<UnitBatch>,
+    ) -> Result<CheckpointWorkUnit, CheckpointWorkError> {
+        if let Err(reason) = self.shared.task.check_cancellation() {
+            // Do not keep the group's accounted unit or an idle permit for a
+            // stopped task. Its completed units succeeded.
+            self.end_group(batch, false);
+            batch.close(false);
+            return Err(self.record_failure(CheckpointWorkError::Stopped(reason)));
+        }
+        if !group.try_join() {
+            self.start_group(units, group, batch)?;
+        }
+        Ok(CheckpointWorkUnit {
+            accounting: self.shared.units.clone(),
+            observer: None,
+            grouped: true,
+        })
+    }
+
+    /// End the full group, if any, and open the next one with this builder
+    /// unit, starting its accounted unit on the batch. Live units of the
+    /// previous group move to the new one, whose accounted unit starts
+    /// before the previous one ends.
+    #[inline(never)]
+    fn start_group(
+        &self,
+        units: &UnitAccounting,
+        group: &group::UnitGroup,
+        batch: &Arc<UnitBatch>,
+    ) -> Result<(), CheckpointWorkError> {
+        let (held, handover) = match group.slow_start(units.progress.as_deref(), batch) {
+            group::SlowStart::Joined => return Ok(()),
+            group::SlowStart::Open { held, handover } => (held, handover),
+        };
+        // The deadline is observed at every group, not only at every batch
+        // of groups: one clock read per group, and only for a task that has
+        // a deadline (#2163).
+        let task = &self.shared.task;
+        if task.deadline().is_some()
+            && let Err(reason) = task.check_deadline_at(Instant::now())
+        {
+            drop(held);
+            batch.close(false);
+            return Err(self.record_failure(CheckpointWorkError::Stopped(reason)));
+        }
+        let mut accounted = self.start_batched_unit(batch)?;
+        // The group now holds the accounted unit and ends it.
+        accounted.accounting = None;
+        group.open(
+            held,
+            accounted.observer.take(),
+            handover,
+            units.progress.as_deref(),
+            batch,
+        );
+        Ok(())
     }
 
     #[inline(never)]
@@ -533,6 +678,7 @@ impl CheckpointWorkContext {
         let unit = CheckpointWorkUnit {
             accounting: self.shared.units.clone(),
             observer: observer.map(|observer| (observer, unit_in_batch)),
+            grouped: false,
         };
         if let Some((observer, unit_in_batch)) = &unit.observer {
             observer.record_qos_unit(QosUnitEvent {
@@ -659,9 +805,45 @@ impl WorkShared {
         if let Some(current) = &self.units {
             units.batch = current.batch.clone();
             units.progress = current.progress.clone();
+            // The configuration only: a group open on the current accounting
+            // stays there and is ended by its own units or owner.
+            units.group = current.group.as_ref().map(group::UnitGroup::fresh);
         }
         edit(&mut units);
-        self.units = (units.batch.is_some() || units.progress.is_some()).then(|| Arc::new(units));
+        self.units = (units.batch.is_some() || units.progress.is_some() || units.group.is_some())
+            .then(|| Arc::new(units));
+        self.wrap_io_waves();
+    }
+
+    /// A grouped context ends its open unit group before every I/O wave
+    /// (#2163): the wave may wait for an I/O slot, and the I/O it covers may
+    /// block, so no group keeps the local QoS slot through either. Rebuilt
+    /// whenever the accounting is replaced, around the task's own controller.
+    fn wrap_io_waves(&mut self) {
+        let grouped = self
+            .units
+            .as_ref()
+            .filter(|units| units.group.is_some() && units.batch.is_some());
+        let inner = self
+            .unwrapped_io
+            .clone()
+            .or_else(|| self.task.io_wave_controller().cloned());
+        let Some(inner) = inner else {
+            return;
+        };
+        match grouped {
+            Some(units) => {
+                self.task = self.task.clone().with_io_wave_controller(Arc::new(
+                    group::GroupEndingIoWaves::new(inner.clone(), Arc::downgrade(units)),
+                ));
+                self.unwrapped_io = Some(inner);
+            }
+            None => {
+                if let Some(inner) = self.unwrapped_io.take() {
+                    self.task = self.task.clone().with_io_wave_controller(inner);
+                }
+            }
+        }
     }
 }
 
@@ -669,14 +851,23 @@ impl WorkShared {
 /// unfinished marks its admission batch failed and releases that batch as
 /// soon as no other unit is active. It holds one reference to its context's
 /// unit accounting, or nothing when there is neither batch nor progress.
+/// A builder unit of a grouped context is live in its group until it ends:
+/// its group's accounted unit is held while it runs and ends with the group;
+/// its progress is published, and its abandonment fails the group, when the
+/// group ends (#2163).
 pub(crate) struct CheckpointWorkUnit {
     accounting: Option<Arc<UnitAccounting>>,
     observer: Option<(Arc<dyn QosTelemetrySink>, usize)>,
+    grouped: bool,
 }
 
 impl CheckpointWorkUnit {
     #[inline]
     pub(crate) fn finish(mut self) {
+        if self.grouped {
+            self.end_grouped(true, true);
+            return;
+        }
         if let Some(progress) = self
             .accounting
             .as_ref()
@@ -688,14 +879,29 @@ impl CheckpointWorkUnit {
     }
 
     fn finish_without_progress(mut self) {
+        if self.grouped {
+            self.end_grouped(true, false);
+            return;
+        }
         self.end(true);
     }
 
     /// Inlined, so ending or dropping a unit that holds nothing is one test.
     #[inline]
     fn end(&mut self, success: bool) {
-        if let Some(accounting) = self.accounting.take() {
+        if self.grouped {
+            self.end_grouped(success, false);
+        } else if let Some(accounting) = self.accounting.take() {
             self.end_accounted(accounting, success);
+        }
+    }
+
+    #[inline]
+    fn end_grouped(&mut self, success: bool, counted: bool) {
+        if let Some(accounting) = self.accounting.take()
+            && let (Some(group), Some(batch)) = (&accounting.group, &accounting.batch)
+        {
+            group.unit_ended(success, counted, accounting.progress.as_deref(), batch);
         }
     }
 
@@ -704,7 +910,7 @@ impl CheckpointWorkUnit {
         let Some(batch) = &accounting.batch else {
             return;
         };
-        batch.end(success);
+        batch.end(success, 1);
         if let Some((observer, unit_in_batch)) = self.observer.take() {
             observer.record_qos_unit(QosUnitEvent {
                 phase: if success {
