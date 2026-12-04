@@ -2034,6 +2034,41 @@ impl CanonicalAdjacencyReader {
         }
     }
 
+    /// Visits the inline relationship records of an endpoint's entries.
+    ///
+    /// Deprecated (#2161): checkpoints written since that change store
+    /// reference entries without an inline record, and this reader has no
+    /// canonical segment reader to resolve them. Inline entries (written by
+    /// earlier releases) are passed to `consumer` as before; the first
+    /// reference entry ends the scan with `CanonicalAdjacencyError::Source`
+    /// naming the relationship. That error does not poison the reader, unlike
+    /// the `Corrupt` error this method returned for reference entries before.
+    /// Migrate to [`Self::scan_endpoint_entries_control`] and resolve
+    /// `CanonicalAdjacencyEntry::CanonicalReference` with
+    /// `CanonicalSegmentReader::get_relationship` from the same snapshot.
+    /// Planned removal: the next minor release.
+    #[deprecated(
+        since = "0.44.0",
+        note = "reference entries need canonical resolution; use scan_endpoint_entries_control and CanonicalSegmentReader::get_relationship (#2161)"
+    )]
+    pub fn scan_endpoint_control(
+        &self,
+        endpoint: NodeId,
+        direction: AdjacencyDirection,
+        rel_type: Option<RelTypeId>,
+        mut consumer: impl FnMut(RelRecord) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
+    ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
+        self.scan_endpoint_entries_control(endpoint, direction, rel_type, |entry| match entry {
+            CanonicalAdjacencyEntry::Inline(relationship) => consumer(relationship),
+            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
+                Err(CanonicalAdjacencyError::Source(format!(
+                    "canonical adjacency relationship {} is a reference entry; resolve it with CanonicalSegmentReader::get_relationship (scan_endpoint_control is deprecated, #2161)",
+                    relationship_id.0
+                )))
+            }
+        })
+    }
+
     pub fn scan_endpoint_entries_control(
         &self,
         endpoint: NodeId,
@@ -2916,6 +2951,45 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(entries.len(), 6);
+            // The deprecated record scan keeps its behaviour for inline
+            // entries, and refuses reference entries without poisoning the
+            // reader (#2161).
+            let mut records = Vec::new();
+            #[allow(deprecated)]
+            let deprecated = reader.scan_endpoint_control(
+                NodeId(1),
+                AdjacencyDirection::Outgoing,
+                Some(RelTypeId(2)),
+                |record| {
+                    records.push((record.id, record.properties.get("since").cloned()));
+                    Ok(CanonicalScanControl::Continue)
+                },
+            );
+            if legacy {
+                deprecated.unwrap();
+                assert_eq!(
+                    records,
+                    (1..=6u64)
+                        .map(|id| (RelId(id), Some(hawdb_core::Value::Int(id as i64))))
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                let error = deprecated.unwrap_err();
+                assert!(
+                    matches!(&error, CanonicalAdjacencyError::Source(message) if message.contains("reference entry")),
+                    "{error}"
+                );
+                assert!(records.is_empty());
+                assert!(!reader.poisoned.load(Ordering::Acquire));
+                reader
+                    .scan_endpoint_inputs_control(
+                        NodeId(1),
+                        AdjacencyDirection::Outgoing,
+                        Some(RelTypeId(2)),
+                        |_| Ok(CanonicalScanControl::Continue),
+                    )
+                    .unwrap();
+            }
             seen.push((entries, keys, fs::metadata(&path).unwrap().len()));
         }
         // Same entries and keys in both shapes; the new artifact is smaller.
