@@ -134,6 +134,7 @@ struct TicketFields {
 
 enum CleanupFailure {
     Descriptor(hawdb_core::error::FileDescriptorError),
+    IoCapacity,
     Other,
 }
 impl From<HawDBError> for CleanupFailure {
@@ -201,9 +202,15 @@ pub struct SearchStagingCleanupReport {
     pub reserved_disk_bytes: u64,
     pub retained_memory_bytes: usize,
     pub descriptor_denials: usize,
+    /// Pending tickets whose nonblocking cleanup yielded to an occupied I/O wave.
+    pub io_capacity_denials: usize,
+    /// Attempts in this call refused fresh memory or I/O admission before native
+    /// cleanup. Their previous pending disposition and custody remain intact.
+    pub admission_refusals: usize,
     /// Tickets that used their bounded retry work without finishing.
     pub progress_limited_stages: usize,
-    /// Non-descriptor failures; retained paths remain evidence for inspection.
+    /// Persistent or unknown native failures, including interrupted cleanup.
+    /// I/O saturation and pre-effect admission refusals are reported separately.
     pub blocked_stages: usize,
     pub descriptor_error: Option<hawdb_core::error::FileDescriptorError>,
 }
@@ -322,27 +329,41 @@ fn retry_registered(
                 }
             };
             report.attempted_stages += 1;
-            // A panic after this point is an unknown cleanup failure. Normal
-            // errors below replace it with their concrete disposition.
-            attempt.ticket().error = Some(CleanupFailure::Other);
-            let result = (|| {
-                if let Some(native) = &attempt.ticket().captured {
-                    let _host = task
+            let admission: Result<_> = (|| {
+                let ticket = attempt.ticket();
+                let host = if let Some(native) = &ticket.captured {
+                    let host = task
                         .reserve_working_memory(_workspace.bytes() as u64)
                         .map_err(HawDBError::from_execution_error)?;
-                    if native.governed && _host.is_none() {
+                    if native.governed && host.is_none() {
                         return Err(HawDBError::Execution(
                             "governed scratch retry requires fresh memory admission".into(),
                         ));
                     }
-                    let _io =
-                        crate::out_of_core::scratch_directory::io_scope(task, native.governed)?;
+                    host
+                } else {
+                    None
+                };
+                let io = crate::out_of_core::scratch_directory::io_scope(task, ticket.governed)?;
+                Ok((host, io))
+            })();
+            let (_host, _io) = match admission {
+                Ok(admission) => admission,
+                Err(error @ HawDBError::RuntimeTaskStopped(_)) => return Err(error),
+                Err(_) => {
+                    // No native cleanup started. A refused caller must not
+                    // replace the existing evidence of a blocked or yielded stage.
+                    report.admission_refusals += 1;
+                    continue;
+                }
+            };
+            // Native work can now start. Unwind is an unknown cleanup failure;
+            // normal errors replace it with their concrete disposition.
+            attempt.ticket().error = Some(CleanupFailure::Other);
+            let result = (|| {
+                if attempt.ticket().captured.is_some() {
                     return attempt.ticket().remove_batches(max_batches);
                 }
-                let _io = crate::out_of_core::scratch_directory::io_scope(
-                    task,
-                    attempt.ticket().governed,
-                )?;
                 let _project = ProjectFileDescriptors::acquire_component(
                     attempt
                         .ticket()
@@ -391,6 +412,7 @@ fn retry_registered(
                     report.descriptor_denials += 1;
                     report.descriptor_error = Some(error.clone());
                 }
+                Some(CleanupFailure::IoCapacity) => report.io_capacity_denials += 1,
                 Some(CleanupFailure::Other) => report.blocked_stages += 1,
                 None => report.progress_limited_stages += 1,
             }
@@ -646,7 +668,8 @@ impl StageDirectory {
                 .project
                 .as_ref()
                 .map(|project| project.io_context().internal_operation())
-                .transpose()?
+                .transpose()
+                .map_err(HawDBError::from)?
                 .flatten();
             let governed = attempt
                 .ticket()
@@ -669,9 +692,10 @@ impl StageDirectory {
                         {
                             Ok(permit)
                         }
-                        _ => Err(HawDBError::Execution(
-                            "stage cleanup awaits I/O capacity".into(),
-                        )),
+                        hawdb_core::RuntimeIoWaveTryAcquire::Pending => {
+                            Err(CleanupFailure::IoCapacity)
+                        }
+                        _ => Err(CleanupFailure::Other),
                     }
                 })
                 .transpose()?;
@@ -682,6 +706,7 @@ impl StageDirectory {
                 } else {
                     usize::MAX
                 })
+                .map_err(CleanupFailure::from)
         })();
         let pending = match result {
             Ok(true) => {
@@ -689,7 +714,7 @@ impl StageDirectory {
                 false
             }
             result => {
-                attempt.ticket().error = result.err().map(CleanupFailure::from);
+                attempt.ticket().error = result.err();
                 drop(attempt);
                 true
             }
