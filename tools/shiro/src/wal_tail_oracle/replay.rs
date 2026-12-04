@@ -5,7 +5,8 @@ use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CASE_PROTOCOL: &str = "shiro-wal-tail-case-v1";
+const CASE_PROTOCOL: &str = "shiro-wal-tail-case-v2";
+const LEGACY_CASE_PROTOCOL: &str = "shiro-wal-tail-case-v1";
 static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
 
 /// Editable inputs, never paths to an existing database. Replay always builds a
@@ -19,6 +20,7 @@ pub struct WalTailCase {
     pub payload_bytes: usize,
     pub batch_operations: u64,
     pub cut_mode: u64,
+    pub payload_pattern: u64,
 }
 
 impl WalTailCase {
@@ -28,9 +30,19 @@ impl WalTailCase {
             checkpoint: seed & 8 != 0,
             out_of_core: seed & 16 != 0,
             relaxed: seed & 32 != 0,
-            payload_bytes: 32 * 1024 + (seed.rotate_right(13) as usize % (64 * 1024)),
-            batch_operations: 2 + seed % 3,
+            payload_bytes: match (seed >> 8) % 8 {
+                0 => 32 * 1024,
+                1 => 32 * 1024 + 1,
+                2 => 64 * 1024 - 1,
+                3 => 64 * 1024,
+                4 => 64 * 1024 + 1,
+                5 => 128 * 1024 - 1,
+                6 => 128 * 1024 + 1,
+                _ => 32 * 1024 + (seed.rotate_right(13) as usize % (64 * 1024)),
+            },
+            batch_operations: 2 + seed.rotate_right(9) % 7,
             cut_mode: seed % 8,
+            payload_pattern: (seed >> 6) % 4,
         }
     }
 
@@ -38,7 +50,7 @@ impl WalTailCase {
         json!({"protocol": CASE_PROTOCOL, "seed": self.seed, "checkpoint": self.checkpoint,
             "out_of_core": self.out_of_core, "relaxed": self.relaxed,
             "payload_bytes": self.payload_bytes, "batch_operations": self.batch_operations,
-            "cut_mode": self.cut_mode})
+            "cut_mode": self.cut_mode, "payload_pattern": self.payload_pattern})
     }
 
     pub fn parse(value: &JsonValue) -> Result<Self, String> {
@@ -53,10 +65,15 @@ impl WalTailCase {
             "batch_operations",
             "cut_mode",
         ];
-        if object.len() != fields.len() || fields.iter().any(|key| !object.contains_key(*key)) {
+        let legacy = value["protocol"] == LEGACY_CASE_PROTOCOL;
+        let expected_fields = fields.len() + usize::from(!legacy);
+        if object.len() != expected_fields
+            || fields.iter().any(|key| !object.contains_key(*key))
+            || (!legacy && !object.contains_key("payload_pattern"))
+        {
             return Err("WAL case has missing or unknown fields".into());
         }
-        if value["protocol"] != CASE_PROTOCOL {
+        if !legacy && value["protocol"] != CASE_PROTOCOL {
             return Err("unsupported WAL case protocol".into());
         }
         let number = |key: &str| {
@@ -78,18 +95,47 @@ impl WalTailCase {
                 .map_err(|_| "payload size overflow")?,
             batch_operations: number("batch_operations")?,
             cut_mode: number("cut_mode")?,
+            payload_pattern: if legacy {
+                0
+            } else {
+                number("payload_pattern")?
+            },
         };
         case.validate()?;
         Ok(case)
+    }
+
+    pub(super) fn payload(&self, index: u64) -> String {
+        let mut payload = String::with_capacity(self.payload_bytes);
+        let mut state = self.seed ^ index.wrapping_mul(0x9e3779b97f4a7c15);
+        while payload.len() < self.payload_bytes {
+            let token = match self.payload_pattern {
+                0 => "x",
+                1 => "\0\n\r\t\"'\\",
+                2 => "图🙂é",
+                _ => {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    payload.push(char::from(32 + ((state >> 32) % 95) as u8));
+                    continue;
+                }
+            };
+            if payload.len() + token.len() <= self.payload_bytes {
+                payload.push_str(token);
+            } else {
+                payload.push('x');
+            }
+        }
+        payload
     }
 
     fn validate(&self) -> Result<(), String> {
         if !(32 * 1024..=1024 * 1024).contains(&self.payload_bytes)
             || !(2..=8).contains(&self.batch_operations)
             || self.cut_mode > 7
+            || self.payload_pattern > 3
         {
             return Err(
-                "WAL case requires 32 KiB..1 MiB payload, 2..8 batch operations and cut_mode 0..7"
+                "WAL case requires 32 KiB..1 MiB payload, 2..8 batch operations cut_mode 0..7 and payload_pattern 0..3"
                     .into(),
             );
         }
@@ -279,6 +325,53 @@ mod tests {
         let mut invalid = WalTailCase::generate(0).json();
         invalid["database"] = json!("foreign");
         assert!(WalTailCase::parse(&invalid).is_err());
+    }
+
+    #[test]
+    fn legacy_cases_keep_their_bytes_and_patterns_are_reproducible() {
+        let mut legacy = WalTailCase::generate(193).json();
+        legacy["protocol"] = json!(LEGACY_CASE_PROTOCOL);
+        legacy.as_object_mut().unwrap().remove("payload_pattern");
+        let parsed = WalTailCase::parse(&legacy).unwrap();
+        assert_eq!(parsed.payload(0), "x".repeat(parsed.payload_bytes));
+        for pattern in 0..4 {
+            let mut case = parsed.clone();
+            case.payload_pattern = pattern;
+            case.payload_bytes = 32 * 1024 + 1;
+            let payload = case.payload(3);
+            assert_eq!(payload.len(), case.payload_bytes);
+            assert_eq!(
+                payload,
+                WalTailCase::parse(&case.json()).unwrap().payload(3)
+            );
+            if pattern != 0 {
+                assert_ne!(payload, "x".repeat(case.payload_bytes));
+            }
+            let report = shrink_with(case, |_| {
+                Ok(json!({
+                    "success": false, "failure_signature": "partial_batch"
+                }))
+            })
+            .unwrap();
+            assert_eq!(report["case"]["payload_pattern"], pattern);
+        }
+        let mut invalid = parsed.json();
+        invalid["payload_pattern"] = json!(4);
+        assert!(WalTailCase::parse(&invalid).is_err());
+    }
+
+    #[test]
+    fn generation_reaches_all_batch_sizes_patterns_and_length_boundaries() {
+        let cases = (0..4096).map(WalTailCase::generate).collect::<Vec<_>>();
+        for operations in 2..=8 {
+            assert!(cases.iter().any(|case| case.batch_operations == operations));
+        }
+        for pattern in 0..4 {
+            assert!(cases.iter().any(|case| case.payload_pattern == pattern));
+        }
+        for bytes in [32768, 32769, 65535, 65536, 65537, 131071, 131073] {
+            assert!(cases.iter().any(|case| case.payload_bytes == bytes));
+        }
     }
 
     #[test]

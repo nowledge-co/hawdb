@@ -83,14 +83,13 @@ fn run_case(path: &Path, case: &WalTailCase) -> Result<JsonValue, Box<dyn Error>
         .1;
     let prefix = fs::read(&wal)?;
     let payload_len = case.payload_bytes;
-    let payload = "x".repeat(payload_len);
     let mut tx = db.begin_transaction()?;
     for index in 0..case.batch_operations {
         tx.query_with_params(
             "CREATE (:Memory {id: $id, payload: $payload})",
             &BTreeMap::from([
                 ("id".to_string(), Value::Int(100 + index as i64)),
-                ("payload".to_string(), Value::String(payload.clone())),
+                ("payload".to_string(), Value::String(case.payload(index))),
             ]),
         )?;
     }
@@ -238,6 +237,19 @@ mod tests {
         for seed in 0..64 {
             let report = run_wal_tail_recovery_case(seed).unwrap();
             assert_eq!(report["success"], true, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn wal_tail_payload_patterns_recover_in_both_durability_and_residency_modes() {
+        for pattern in 0..4 {
+            for mode in 0..4 {
+                let seed = (pattern << 6) | (mode << 4) | 15 | (((pattern + mode) % 7) << 8);
+                let case = WalTailCase::generate(seed);
+                let artifacts = std::env::temp_dir().join("shiro-wal-pattern-evidence");
+                let report = replay_wal_tail_case(&case, &artifacts).unwrap();
+                assert_eq!(report["success"], true, "{report}");
+            }
         }
     }
 

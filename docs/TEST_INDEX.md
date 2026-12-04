@@ -3129,6 +3129,11 @@ versus cache hits, cold build cost and required target inventory.
 - Shiro WAL-tail protocol v2: `wal_tail_oracle` in the existing manual
   `//tools/shiro:shiro_fast_tests` target now covers 64 seeds across both
   durability policies, checkpoint/residency choices and all eight cut classes.
+  An additional 16-case payload matrix covers control characters, multibyte UTF-8,
+  repeated and deterministic varied ASCII across both durability/residency modes
+  and seven payload lengths around 32/64/128 KiB.
+  Replay tests retain v1 payload bytes, validate v2 patterns, keep patterns during
+  shrinking, and assert generator coverage of batch sizes and boundary lengths.
   `wal_tail_oracle::replay::tests` checks bounded case decoding, exact-signature
   shrink, recovery-stage error classification, fixture I/O refusal, and mismatch/panic evidence retention; storage CLI tests cover exclusive
   action parsing. Replay with `cargo test --locked --manifest-path

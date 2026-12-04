@@ -431,6 +431,11 @@ cargo run --locked --manifest-path tools/shiro/Cargo.toml --bin shiro-storage --
 
 The versioned JSON case is editable: payload size (32 KiB–1 MiB), batch size
 (2–8 operations), cut class (0–7), checkpoint, residency and durability mode.
+Case v2 adds `payload_pattern`: 0 repeats `x`, 1 mixes control/quote characters,
+2 uses multibyte UTF-8, and 3 generates deterministic printable ASCII per row.
+Version 1 inputs still decode with pattern 0 and retain their original bytes.
+Generation samples every allowed batch size and biases lengths around 32/64/128 KiB.
+Shrinking preserves the payload pattern as well as the failure signature.
 The seed selects the within-record offset for cut class 7. Generate refuses to
 overwrite an existing file; malformed/unknown/oversized case files are refused
 before opening any database. Replay always creates a fresh synthetic database.
