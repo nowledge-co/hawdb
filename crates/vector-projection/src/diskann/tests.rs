@@ -1411,15 +1411,15 @@ fn diskann_scratch_starts_small_for_large_graphs_and_respects_cancellation_on_cl
 #[test]
 fn diskann_seen_sparse_updates_growth_and_dense_promotion_preserve_all_states() {
     // count <= max_visited and > DENSE_DIRECT_THRESHOLD: starts Sparse32 (256 B),
-    // grows by 4x, then promotes to Dense once `next_slots * 8 > count`.
+    // grows by 4x, then promotes to Dense once `next_slots * 32 > count`.
     let count = 200_000usize;
     let mut seen = Seen::new(count, 16, count).unwrap();
     assert!(!seen.is_dense());
     assert_eq!(seen.allocated_bytes(), 64 * size_of::<u32>());
 
     let mut expected = vec![0u8; count];
-    // Insert 9,000 distinct ordinals (triggers 64 -> 256 -> 1024 -> 4096 -> 16384 -> Dense
-    // promotion once next_slots = 65536 and 65536 * 8 > 200_000).
+    // Insert 9,000 distinct ordinals (triggers 64 -> 256 -> 1024 -> 4096 -> Dense
+    // promotion once next_slots = 16384 and 16384 * 32 > 200_000).
     for i in 0..9_000u32 {
         let ordinal = i * 21;
         seen.set(ordinal, 1, None).unwrap();
@@ -1644,16 +1644,16 @@ fn diskann_sparse_growth_checks_cancellation_in_bounded_chunks() {
     assert_eq!(sparse.state(8_191), 1);
     assert_eq!(sparse.state(8_192), 0);
 
-    // 2. Mid-promotion cancellation (Sparse32 -> Dense(200_000) = 13 init + 4 migrate chunks).
+    // 2. Mid-promotion cancellation (Sparse32 4_096 -> Dense(200_000) = 13 init + 1 migrate chunks).
     let mut promoting = Seen::new(200_000, 16, 200_000).unwrap();
-    for ordinal in 0..8_192u32 {
+    for ordinal in 0..2_048u32 {
         promoting.set(ordinal, 2, None).unwrap();
     }
     assert!(!promoting.is_dense());
     let token = RuntimeCancellationToken::new();
     let task = RuntimeTaskContext::without_deadline(token.clone());
     let mut checks = 0usize;
-    let err = promoting.grow_sparse32_with_checkpoint(8_192, 1, || {
+    let err = promoting.grow_sparse32_with_checkpoint(2_048, 1, || {
         checks += 1;
         if checks == 3 {
             token.cancel();
@@ -1663,19 +1663,19 @@ fn diskann_sparse_growth_checks_cancellation_in_bounded_chunks() {
     assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
     assert_eq!(checks, 3);
     assert!(!promoting.is_dense());
-    assert_eq!(promoting.state(8_191), 2);
-    assert_eq!(promoting.state(8_192), 0);
+    assert_eq!(promoting.state(2_047), 2);
+    assert_eq!(promoting.state(2_048), 0);
 
     // 3. Pre-cancelled task on `Scratch::set_seen` cancels before allocating the replacement.
     let mut scratch = Scratch::new(200_000, 16, 200_000).unwrap();
-    for ordinal in 0..8_192u32 {
+    for ordinal in 0..2_048u32 {
         scratch.set_seen(ordinal, 1, None).unwrap();
     }
     let peak_before = scratch.peak_allocated_bytes();
     let cancelled = RuntimeCancellationToken::new();
     cancelled.cancel();
     let cancelled_task = RuntimeTaskContext::without_deadline(cancelled);
-    let err = scratch.set_seen(8_192, 1, Some(&cancelled_task));
+    let err = scratch.set_seen(2_048, 1, Some(&cancelled_task));
     assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
     assert_eq!(scratch.peak_allocated_bytes(), peak_before);
     assert!(!scratch.seen.is_dense());
@@ -1707,4 +1707,68 @@ fn diskann_working_memory_bound_matches_exact_legacy_formula() {
         };
         assert_eq!(opts.working_memory_bound(count, top_k).unwrap(), expected);
     }
+}
+
+#[test]
+fn diskann_sparse_growth_bounds_collision_probe_work_for_cancellation() {
+    // 1. Strided ordinals (i * 65_536) must spread across buckets rather than collapsing to 0.
+    let mask = 65_536usize - 1;
+    let unique_buckets: std::collections::HashSet<usize> = (0..1_024u32)
+        .map(|i| Seen::hash32(i.wrapping_mul(65_536)) & mask)
+        .collect();
+    assert!(
+        unique_buckets.len() > 900,
+        "expected strided ordinals to spread across buckets, got {}",
+        unique_buckets.len()
+    );
+
+    // 2. Construct an adversarial set where 1,500 ordinals all hash to bucket 0 in
+    //    the 65_536-slot target table (~1.12M collision probes if unchecked).
+    let mut colliding = Vec::with_capacity(1_500);
+    let mut candidate = 1u32;
+    while colliding.len() < 1_500 {
+        if (Seen::hash32(candidate) & mask) == 0 {
+            colliding.push(candidate);
+        }
+        candidate += 1;
+    }
+
+    let mut sparse = Seen::new(200_000_000, 16, 200_000).unwrap();
+    for &ordinal in &colliding {
+        sparse.set(ordinal, 2, None).unwrap();
+    }
+    let mut filler = 1u32;
+    let mut inserted = colliding.len();
+    while inserted < 8_192 {
+        if sparse.state(filler) == 0 {
+            sparse.set(filler, 1, None).unwrap();
+            inserted += 1;
+        }
+        filler += 1;
+    }
+    assert_eq!(sparse.allocated_bytes(), 16_384 * size_of::<u32>());
+
+    // Trigger 16_384 -> 65_536 growth. Initialization takes 1 (entry) + 16 (65536/4096) = 17
+    // checkpoints; cancel during collision probing at checkpoint 20 (well before the ~275
+    // checkpoints a complete 1.12M-probe migration would require).
+    let trigger = filler + 10_000;
+    assert_eq!(sparse.state(trigger), 0);
+    let token = RuntimeCancellationToken::new();
+    let task = RuntimeTaskContext::without_deadline(token.clone());
+    let mut checks = 0usize;
+    let err = sparse.grow_sparse32_with_checkpoint(trigger, 1, || {
+        checks += 1;
+        if checks == 20 {
+            token.cancel();
+        }
+        checkpoint(Some(&task))
+    });
+    assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
+    assert_eq!(checks, 20);
+    // Original table must remain completely intact on cancellation.
+    assert_eq!(sparse.allocated_bytes(), 16_384 * size_of::<u32>());
+    for &ordinal in &colliding {
+        assert_eq!(sparse.state(ordinal), 2);
+    }
+    assert_eq!(sparse.state(trigger), 0);
 }

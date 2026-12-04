@@ -1,22 +1,39 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Manual `--release` benchmark comparing DiskANN scratch workspace behavior
-//! across shallow large-graph queries, high-visit sparse-to-dense promotion
-//! paths (both synthetic and real 128-dim Cosine vectors), and real
-//! `DiskAnnIndex` graphs above and below `DENSE_DIRECT_THRESHOLD`.
+//! Manual `--release` benchmarks for DiskANN scratch workspace sizing,
+//! peak live scratch bytes, sparse-to-dense promotion, and recall/digest parity:
 //!
-//! Run with:
-//! ```console
-//! cargo test --locked --release -p hawdb-vector-projection --lib \
-//!     diskann::benchmark::diskann_scratch_benchmark -- --ignored --nocapture
-//! ```
+//! 1. `diskann_scratch_benchmark`: synthetic scaling isolation (1M/2M/100k/200k),
+//!    synthetic forward-chain with real 128d Cosine distance evaluations, and
+//!    real 4k/24k `DiskAnnIndex` graphs:
+//!    ```console
+//!    cargo test --locked --release -p hawdb-vector-projection --lib \
+//!        diskann::benchmark::diskann_scratch_benchmark -- --ignored --nocapture
+//!    ```
+//! 2. `diskann_large_vamana_150k_benchmark`: genuine 150,000-node x 32d Cosine
+//!    `DiskAnnIndex` (`> DENSE_DIRECT_THRESHOLD = 131_072`), optionally persisted
+//!    via `HAWDB_DISKANN_150K_ARTIFACT=/path/to/150k.diskann` so baseline and
+//!    candidate benchmark the exact same persisted `FileDiskAnn` artifact across
+//!    50 distinct queries covering both shallow `Sparse32` and high-visit
+//!    `Sparse32 -> Dense` promotion:
+//!    ```console
+//!    HAWDB_DISKANN_150K_ARTIFACT=/tmp/hawdb_150k_32d.diskann \
+//!    cargo test --locked --release -p hawdb-vector-projection --lib \
+//!        diskann::benchmark::diskann_large_vamana_150k_benchmark -- --ignored --nocapture
+//!    ```
 
 use super::*;
 use hawdb_core::vector::PreparedVectorQuery;
 use hawdb_core::VectorDistance;
+#[cfg(feature = "storage-io")]
+use hawdb_storage::file_io::File;
+#[cfg(not(feature = "storage-io"))]
+use std::fs::File;
 use std::hint::black_box;
+use std::io::BufWriter;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::time::Instant;
 
 const VECTOR_SEED: u64 = 42;
@@ -139,10 +156,10 @@ impl DiskAnnRead for SyntheticChainGraph {
     }
 }
 
-/// Real 128-dim Cosine vector graph with deterministic bounded-degree navigation
-/// links over a large corpus (100k-200k vectors) so high-visit promotion/rehash
-/// paths can be benchmarked with real vector distances in seconds.
-struct RealVectorChainGraph {
+/// Synthetic forward-chain graph that evaluates real 128-dim Cosine distances
+/// along `0..active_len` (advertising `count` ordinals). Distinct from the real
+/// multi-query Vamana benchmarks below.
+struct SyntheticRealDistanceChain {
     count: usize,
     active_len: usize,
     dimension: usize,
@@ -150,18 +167,13 @@ struct RealVectorChainGraph {
     vectors: Vec<f32>,
 }
 
-impl RealVectorChainGraph {
-    /// Generates real 128-dim unit vectors whose cosine angle to `query`
-    /// decreases monotonically along `0..active_len`, ensuring greedy beam
-    /// traversal evaluates real 128-dim Cosine distances across all `active_len`
-    /// vertices.
+impl SyntheticRealDistanceChain {
     fn new(count: usize, active_len: usize, query: &[f32], degree: usize, seed: u64) -> Self {
         let dimension = query.len();
         let random = generate_unit_vectors(active_len, dimension, seed);
         let mut vectors = Vec::with_capacity(active_len * dimension);
         let denom = active_len.max(1) as f32;
         for (index, (_, mut base)) in random.into_iter().enumerate() {
-            // Project out the query component so `base` is orthogonal to `query`.
             let dot: f32 = base.iter().zip(query).map(|(a, b)| a * b).sum();
             let mut ortho_norm_sq = 0.0f32;
             for (v, &q) in base.iter_mut().zip(query) {
@@ -192,7 +204,7 @@ impl RealVectorChainGraph {
     }
 }
 
-impl DiskAnnRead for RealVectorChainGraph {
+impl DiskAnnRead for SyntheticRealDistanceChain {
     fn len(&self) -> usize {
         self.count
     }
@@ -261,8 +273,8 @@ fn measure_search_case(
     options: DiskAnnSearchOptions<'_>,
     reps: usize,
 ) {
-    // Warmup
-    let warmup = search_diskann(graph, query, TOP_K, candidates, options).unwrap();
+    let (warmup, peak_scratch, final_dense) =
+        search_diskann_with_scratch_stats(graph, query, TOP_K, candidates, options).unwrap();
     let visited = warmup.report.visited_nodes;
     let digest = hit_digest_step(0xcbf2_9ce4_8422_2325, &warmup.hits);
 
@@ -276,9 +288,80 @@ fn measure_search_case(
     let p50 = percentile_us(&mut samples, 0.50);
     let p95 = percentile_us(&mut samples, 0.95);
     println!(
-        "{name:38} | count={:7} | visited={visited:6} | p50={p50:9.2} us | p95={p95:9.2} us | digest={digest:#018x}",
+        "{name:38} | count={:7} | vis={visited:6} | peak_scratch={peak_scratch:8} B | dense={final_dense:<5} | p50={p50:9.2} us | p95={p95:9.2} us | digest={digest:#018x}",
         graph.len()
     );
+}
+
+fn measure_graph_queries(
+    label: &str,
+    graph: &impl DiskAnnRead,
+    entries: &[(u64, Vec<f32>)],
+    queries: &[(u64, Vec<f32>)],
+    beam_widths: &[usize],
+    recall_sample_queries: usize,
+) {
+    let count = graph.len();
+    let allow: Vec<u64> = (0..count as u64).filter(|id| id % 4 == 0).collect();
+
+    for &beam_width in beam_widths {
+        let options = DiskAnnSearchOptions {
+            beam_width,
+            max_visited: 1_000_000,
+            max_working_bytes: 64 << 20,
+            task: None,
+            result_bound: None,
+        };
+        for (filter_name, candidates) in [
+            ("unfiltered", None),
+            ("filtered25", Some(CandidateSet::exact(&allow))),
+        ] {
+            // Warmup + scratch-peak inspection pass over all queries
+            let mut max_peak_scratch = 0usize;
+            let mut dense_count = 0usize;
+            for (_, query) in queries {
+                let (out, peak, is_dense) =
+                    search_diskann_with_scratch_stats(graph, query, TOP_K, candidates, options)
+                        .unwrap();
+                black_box(&out);
+                max_peak_scratch = max_peak_scratch.max(peak);
+                if is_dense {
+                    dense_count += 1;
+                }
+            }
+
+            // Timed pass using public `search_diskann`
+            let mut samples = Vec::with_capacity(queries.len());
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            let mut total_visited = 0usize;
+            let mut recall_hits = 0usize;
+            let recall_n = queries.len().min(recall_sample_queries);
+
+            for (query_idx, (_, query)) in queries.iter().enumerate() {
+                let start = Instant::now();
+                let output = search_diskann(graph, query, TOP_K, candidates, options).unwrap();
+                samples.push(start.elapsed().as_secs_f64() * 1e6);
+                total_visited += output.report.visited_nodes;
+                digest = hit_digest_step(digest, &output.hits);
+                if query_idx < recall_n {
+                    let truth = exact_top_k_ids(entries, query, candidates.map(|c| c.ids), TOP_K);
+                    recall_hits += output
+                        .hits
+                        .iter()
+                        .filter(|hit| truth.contains(&hit.id))
+                        .count();
+                }
+            }
+            let avg_visited = total_visited / queries.len();
+            let recall = recall_hits as f64 / (recall_n * TOP_K) as f64;
+            let p50 = percentile_us(&mut samples, 0.50);
+            let p95 = percentile_us(&mut samples, 0.95);
+            println!(
+                "{label}_{filter_name}_beam{beam_width:<3} | avg_vis={avg_visited:6} | peak_scratch={max_peak_scratch:8} B | dense={dense_count:>2}/{:<2} | recall@10={recall:.4} | p50={p50:9.2} us | p95={p95:9.2} us | digest={digest:#018x}",
+                queries.len()
+            );
+        }
+    }
 }
 
 fn measure_real_diskann_index(
@@ -312,54 +395,7 @@ fn measure_real_diskann_index(
     .unwrap();
     let build_ms = build_start.elapsed().as_secs_f64() * 1e3;
     println!("{label}_build ({count}x{dimension}d, {threads}t) | build={build_ms:8.2} ms");
-
-    let allow: Vec<u64> = (0..count as u64).filter(|id| id % 4 == 0).collect();
-
-    for &beam_width in beam_widths {
-        let options = DiskAnnSearchOptions {
-            beam_width,
-            max_visited: 1_000_000,
-            max_working_bytes: 64 << 20,
-            task: None,
-            result_bound: None,
-        };
-        for (filter_name, candidates) in [
-            ("unfiltered", None),
-            ("filtered25", Some(CandidateSet::exact(&allow))),
-        ] {
-            // Warmup first query
-            black_box(search_diskann(&index, &queries[0].1, TOP_K, candidates, options).unwrap());
-
-            let mut samples = Vec::with_capacity(queries.len());
-            let mut digest = 0xcbf2_9ce4_8422_2325u64;
-            let mut total_visited = 0usize;
-            let mut recall_hits = 0usize;
-            let recall_sample_queries = queries.len().min(20);
-
-            for (query_idx, (_, query)) in queries.iter().enumerate() {
-                let start = Instant::now();
-                let output = search_diskann(&index, query, TOP_K, candidates, options).unwrap();
-                samples.push(start.elapsed().as_secs_f64() * 1e6);
-                total_visited += output.report.visited_nodes;
-                digest = hit_digest_step(digest, &output.hits);
-                if query_idx < recall_sample_queries {
-                    let truth = exact_top_k_ids(&entries, query, candidates.map(|c| c.ids), TOP_K);
-                    recall_hits += output
-                        .hits
-                        .iter()
-                        .filter(|hit| truth.contains(&hit.id))
-                        .count();
-                }
-            }
-            let avg_visited = total_visited / queries.len();
-            let recall = recall_hits as f64 / (recall_sample_queries * TOP_K) as f64;
-            let p50 = percentile_us(&mut samples, 0.50);
-            let p95 = percentile_us(&mut samples, 0.95);
-            println!(
-                "{label}_{filter_name}_beam{beam_width:<3}            | avg_vis={avg_visited:6} | recall@10={recall:.4} | p50={p50:9.2} us | p95={p95:9.2} us | digest={digest:#018x}"
-            );
-        }
-    }
+    measure_graph_queries(label, &index, &entries, &queries, beam_widths, 20);
 }
 
 #[test]
@@ -376,6 +412,13 @@ fn diskann_scratch_benchmark() {
     let opts_100k = DiskAnnSearchOptions {
         beam_width: 128,
         max_visited: 100_000,
+        max_working_bytes: 64 << 20,
+        task: None,
+        result_bound: None,
+    };
+    let opts_200k = DiskAnnSearchOptions {
+        beam_width: 128,
+        max_visited: 200_000,
         max_working_bytes: 64 << 20,
         task: None,
         result_bound: None,
@@ -407,7 +450,7 @@ fn diskann_scratch_benchmark() {
         50,
     );
     measure_search_case(
-        "synth_high_visit_100k_promote",
+        "synth_high_visit_100k_dense",
         &SyntheticChainGraph {
             count: 100_000,
             active_len: 20_000,
@@ -431,54 +474,140 @@ fn diskann_scratch_benchmark() {
         50,
     );
 
-    println!("=== Real 128d Cosine vectors (200k graphs above 128 KiB threshold: shallow/promote/rehash) ===");
-    let opts_200k = DiskAnnSearchOptions {
-        beam_width: 128,
-        max_visited: 200_000,
-        max_working_bytes: 64 << 20,
-        task: None,
-        result_bound: None,
-    };
+    println!("=== Synthetic forward-chain with real 128d Cosine distances (200k ordinals) ===");
     let real_query = generate_unit_vectors(1, 128, QUERY_SEED).pop().unwrap().1;
-    let real_200k_shallow = RealVectorChainGraph::new(200_000, 400, &real_query, 4, VECTOR_SEED);
+    let chain_200k_shallow =
+        SyntheticRealDistanceChain::new(200_000, 400, &real_query, 4, VECTOR_SEED);
     measure_search_case(
-        "real128_shallow_200k_sparse32",
-        &real_200k_shallow,
+        "chain128_shallow_200k_sparse32",
+        &chain_200k_shallow,
         &real_query,
         None,
         opts_200k,
         200,
     );
-    let real_200k_promote = RealVectorChainGraph::new(200_000, 20_000, &real_query, 4, VECTOR_SEED);
+    let chain_200k_promote_d4 =
+        SyntheticRealDistanceChain::new(200_000, 20_000, &real_query, 4, VECTOR_SEED);
     measure_search_case(
-        "real128_high_visit_200k_promote_d4",
-        &real_200k_promote,
+        "chain128_high_visit_200k_promote_d4",
+        &chain_200k_promote_d4,
         &real_query,
         None,
         opts_200k,
         50,
     );
-    let real_200k_promote_d8 =
-        RealVectorChainGraph::new(200_000, 20_000, &real_query, 8, VECTOR_SEED);
+    let chain_200k_promote_d8 =
+        SyntheticRealDistanceChain::new(200_000, 20_000, &real_query, 8, VECTOR_SEED);
     measure_search_case(
-        "real128_high_visit_200k_promote_d8",
-        &real_200k_promote_d8,
+        "chain128_high_visit_200k_promote_d8",
+        &chain_200k_promote_d8,
         &real_query,
         None,
         opts_200k,
         50,
     );
-    let real_200k_rehash = RealVectorChainGraph::new(200_000, 60_000, &real_query, 4, VECTOR_SEED);
+    let chain_200k_rehash =
+        SyntheticRealDistanceChain::new(200_000, 60_000, &real_query, 4, VECTOR_SEED);
     measure_search_case(
-        "real128_high_visit_200k_sparse_rehash",
-        &real_200k_rehash,
+        "chain128_high_visit_200k_rehash",
+        &chain_200k_rehash,
         &real_query,
         None,
         opts_100k,
         30,
     );
 
-    println!("=== Real DiskAnnIndex (4k & 24k Vamana graphs, direct-dense + lazy bridges) ===");
+    println!("=== Real DiskAnnIndex controls (4k & 24k <= 128 KiB direct-dense) ===");
     measure_real_diskann_index("real_vamana_4k_128d", 4_000, 128, 100, &[64]);
     measure_real_diskann_index("real_vamana_24k_128d", 24_000, 128, 50, &[16, 32, 128]);
+}
+
+#[test]
+#[ignore = "manual release-mode 150k-node real DiskAnnIndex/FileDiskAnn promotion benchmark for issue #2198"]
+fn diskann_large_vamana_150k_benchmark() {
+    const COUNT: usize = 150_000;
+    const DIM: usize = 32;
+    const QUERIES: usize = 50;
+    const IDENTITY: DiskAnnArtifactIdentity = DiskAnnArtifactIdentity {
+        source_digest: [0x21; 32],
+        binding_digest: [0x98; 32],
+        source_epoch: 1,
+        generation: 1,
+    };
+
+    let entries = generate_unit_vectors(COUNT, DIM, VECTOR_SEED);
+    let queries = generate_unit_vectors(QUERIES, DIM, QUERY_SEED);
+    let artifact_path = std::env::var_os("HAWDB_DISKANN_150K_ARTIFACT").map(PathBuf::from);
+
+    if let Some(path) = artifact_path.as_ref().filter(|p| p.exists()) {
+        let mut inspect = File::open(path).expect("open existing 150k artifact");
+        let meta = FileDiskAnn::inspect_file(&mut inspect).expect("inspect 150k artifact");
+        assert_eq!(meta.node_count, COUNT);
+        assert_eq!(meta.dimension, DIM);
+        let mapped = FileDiskAnn::open_file(inspect, meta.identity).expect("open 150k FileDiskAnn");
+        println!(
+            "=== Real persisted FileDiskAnn ({COUNT}x{DIM}d, max_deg={}, loaded from {}) ===",
+            meta.max_degree,
+            path.display()
+        );
+        measure_graph_queries(
+            "real_vamana_150k_32d",
+            &mapped,
+            &entries,
+            &queries,
+            &[16, 32, 128],
+            10,
+        );
+        return;
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(1);
+    let config = DiskAnnBuildConfig {
+        max_degree: 24,
+        build_beam: 48,
+        alpha: 1.2,
+        max_working_bytes: 1 << 30,
+        lsg: None,
+        max_build_threads: NonZeroUsize::new(threads).unwrap(),
+    };
+    let build_start = Instant::now();
+    let index =
+        DiskAnnIndex::build(DIM, VectorDistance::Cosine, entries.clone(), config, None).unwrap();
+    let build_ms = build_start.elapsed().as_secs_f64() * 1e3;
+    println!("real_vamana_150k_32d_build ({COUNT}x{DIM}d, {threads}t) | build={build_ms:8.2} ms");
+
+    if let Some(path) = artifact_path {
+        let file = File::create(&path).expect("create 150k artifact file");
+        let mut writer = BufWriter::new(file);
+        index
+            .write_artifact(&mut writer, IDENTITY, None)
+            .expect("write 150k DiskAnn artifact");
+        drop(writer);
+        let read_file = File::open(&path).expect("reopen 150k artifact");
+        let mapped = FileDiskAnn::open_file(read_file, IDENTITY).expect("open 150k FileDiskAnn");
+        println!(
+            "=== Real persisted FileDiskAnn ({COUNT}x{DIM}d, max_deg=24, saved to {}) ===",
+            path.display()
+        );
+        measure_graph_queries(
+            "real_vamana_150k_32d",
+            &mapped,
+            &entries,
+            &queries,
+            &[16, 32, 128],
+            10,
+        );
+    } else {
+        println!("=== Real in-memory DiskAnnIndex ({COUNT}x{DIM}d, max_deg=24) ===");
+        measure_graph_queries(
+            "real_vamana_150k_32d",
+            &index,
+            &entries,
+            &queries,
+            &[16, 32, 128],
+            10,
+        );
+    }
 }

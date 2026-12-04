@@ -173,6 +173,27 @@ pub fn search_diskann(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(graph, query, top_k, candidates, options).map(|(output, _, _)| output)
+}
+
+#[cfg(test)]
+pub(super) fn search_diskann_with_scratch_stats(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+) -> Result<(DiskAnnSearchOutput, usize, bool)> {
+    search_diskann_inner(graph, query, top_k, candidates, options)
+}
+
+fn search_diskann_inner(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+) -> Result<(DiskAnnSearchOutput, usize, bool)> {
     checkpoint(options.task)?;
     if graph.len() > u32::MAX as usize {
         return Err(corrupt("DiskANN provider count exceeds ordinal space"));
@@ -207,10 +228,14 @@ pub fn search_diskann(
         }
     }
     if top_k == 0 || graph.is_empty() || candidates.is_some_and(|set| set.ids.is_empty()) {
-        return Ok(DiskAnnSearchOutput {
-            hits: Vec::new(),
-            report: DiskAnnSearchReport::default(),
-        });
+        return Ok((
+            DiskAnnSearchOutput {
+                hits: Vec::new(),
+                report: DiskAnnSearchReport::default(),
+            },
+            0,
+            false,
+        ));
     }
     let beam_width = options.beam_width.min(graph.len());
     let required = options.working_memory_bound(graph.len(), top_k)?;
@@ -260,7 +285,16 @@ pub fn search_diskann(
             distance: neighbor.distance,
         });
     }
-    Ok(DiskAnnSearchOutput { hits, report })
+    #[cfg(test)]
+    let (peak_scratch_bytes, final_is_dense) =
+        (scratch.peak_allocated_bytes(), scratch.seen.is_dense());
+    #[cfg(not(test))]
+    let (peak_scratch_bytes, final_is_dense) = (0usize, false);
+    Ok((
+        DiskAnnSearchOutput { hits, report },
+        peak_scratch_bytes,
+        final_is_dense,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -469,14 +503,14 @@ impl Scratch {
         scratch
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_seen(
         &mut self,
         ordinal: u32,
         state: u8,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
-        let transient = self.seen.set(ordinal, state, task)?;
+        let transient = self.seen.set(ordinal, state, task).map_err(|err| *err)?;
         #[cfg(test)]
         {
             let peak = self.allocated_bytes().saturating_add(transient);
@@ -487,14 +521,17 @@ impl Scratch {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert_unseen(
         &mut self,
         ordinal: u32,
         lookup: SeenLookup,
         task: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
-        let transient = self.seen.insert_unseen(ordinal, lookup, task)?;
+        let transient = self
+            .seen
+            .insert_unseen(ordinal, lookup, task)
+            .map_err(|err| *err)?;
         #[cfg(test)]
         {
             let peak = self.allocated_bytes().saturating_add(transient);
@@ -535,8 +572,8 @@ impl Scratch {
     }
 }
 
-/// Top 6 bits store the active dense generation (1..=63); bottom 2 bits store state (0..=3).
-const MAX_DENSE_GENERATION: u8 = 0x3F;
+/// `Seen::Dense` stores plain `0..=3` states (with `dirty` skipping `reset` on
+/// fresh single-query scratches) so every dense lookup is a single byte load.
 const INITIAL_MIN_SPARSE_SLOTS: usize = 64;
 /// Up to 128 KiB (L1/L2 cache resident), direct dense indexing avoids sparse
 /// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
@@ -558,7 +595,6 @@ enum SeenLookup {
 enum Seen {
     Dense {
         values: Vec<u8>,
-        generation: u8,
         dirty: bool,
     },
     Sparse32 {
@@ -571,14 +607,16 @@ enum Seen {
     /// Used only for graphs exceeding `2^30` ordinals where `u32` cannot pack
     /// both ordinal and state; pre-sized to `sparse_slots(max_visited)` so it
     /// never incurs a transient rehash peak above `scratch_bytes`.
-    Sparse64 { values: Vec<u64>, len: usize },
+    Sparse64 {
+        values: Vec<u64>,
+        len: usize,
+    },
 }
 
 impl Seen {
     fn new_dense(count: usize) -> Self {
         Self::Dense {
             values: vec![0; count],
-            generation: 1,
             dirty: false,
         }
     }
@@ -623,24 +661,14 @@ impl Seen {
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
         checkpoint(task)?;
         match self {
-            Self::Dense {
-                values,
-                generation,
-                dirty,
-            } => {
+            Self::Dense { values, dirty } => {
                 if !*dirty {
-                    return Ok(());
-                }
-                if *generation < MAX_DENSE_GENERATION {
-                    *generation += 1;
-                    *dirty = false;
                     return Ok(());
                 }
                 for chunk in values.chunks_mut(16_384) {
                     checkpoint(task)?;
                     chunk.fill(0);
                 }
-                *generation = 1;
                 *dirty = false;
             }
             Self::Sparse32 { values, len, .. } => {
@@ -668,9 +696,17 @@ impl Seen {
     }
 
     #[inline]
+    fn hash32(ordinal: u32) -> usize {
+        // Bijective 32-bit mix folds high bits into low bits so strided
+        // ordinals (e.g. `i * 65_536`) spread across buckets in 3 ALU ops.
+        let mixed = (ordinal ^ (ordinal >> 16)).wrapping_mul(0x9e37_79b1);
+        (mixed ^ (mixed >> 16)) as usize
+    }
+
+    #[inline]
     fn slot32(values: &[u32], ordinal: u32) -> usize {
         let mask = values.len() - 1;
-        let mut position = ordinal.wrapping_mul(0x9e37_79b9) as usize & mask;
+        let mut position = Self::hash32(ordinal) & mask;
         while values[position] != 0 && (values[position] >> 2) != ordinal {
             position = (position + 1) & mask;
         }
@@ -680,27 +716,23 @@ impl Seen {
     #[inline]
     fn slot64(values: &[u64], ordinal: u32) -> usize {
         let mask = values.len() - 1;
-        let mut position = ordinal.wrapping_mul(0x9e37_79b9) as usize & mask;
+        let mut position = Self::hash32(ordinal) & mask;
         while values[position] != u64::MAX && values[position] as u32 != ordinal {
             position = (position + 1) & mask;
         }
         position
     }
 
-    #[inline]
+    #[inline(always)]
     fn lookup(&self, ordinal: u32) -> SeenLookup {
         match self {
-            Self::Dense {
-                values, generation, ..
-            } => {
-                let raw = values[ordinal as usize];
-                if (raw >> 2) == *generation {
-                    let state = raw & 0x03;
-                    if state != 0 {
-                        return SeenLookup::Seen(state);
-                    }
+            Self::Dense { values, .. } => {
+                let state = values[ordinal as usize];
+                if state != 0 {
+                    SeenLookup::Seen(state)
+                } else {
+                    SeenLookup::EmptyDense
                 }
-                SeenLookup::EmptyDense
             }
             Self::Sparse32 { values, .. } => {
                 let position = Self::slot32(values, ordinal);
@@ -723,35 +755,41 @@ impl Seen {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn state(&self, ordinal: u32) -> u8 {
-        match self.lookup(ordinal) {
-            SeenLookup::Seen(state) => state,
-            SeenLookup::EmptyDense
-            | SeenLookup::EmptySparse32(_)
-            | SeenLookup::EmptySparse64(_) => 0,
+        match self {
+            Self::Dense { values, .. } => values[ordinal as usize],
+            Self::Sparse32 { values, .. } => {
+                let value = values[Self::slot32(values, ordinal)];
+                if value == 0 {
+                    0
+                } else {
+                    (value & 0x03) as u8
+                }
+            }
+            Self::Sparse64 { values, .. } => {
+                let value = values[Self::slot64(values, ordinal)];
+                if value == u64::MAX {
+                    0
+                } else {
+                    (value >> 32) as u8
+                }
+            }
         }
     }
 
     /// Inserts a newly admitted unseen `ordinal` with state `1`, reusing the
     /// slot position from `lookup` to avoid a second hash probe.
-    #[inline]
+    #[inline(always)]
     fn insert_unseen(
         &mut self,
         ordinal: u32,
         lookup: SeenLookup,
         task: Option<&RuntimeTaskContext>,
-    ) -> Result<usize> {
+    ) -> std::result::Result<usize, Box<ProjectionError>> {
         match (self, lookup) {
-            (
-                Self::Dense {
-                    values,
-                    generation,
-                    dirty,
-                },
-                SeenLookup::EmptyDense,
-            ) => {
-                values[ordinal as usize] = (*generation << 2) | 1;
+            (Self::Dense { values, dirty }, SeenLookup::EmptyDense) => {
+                values[ordinal as usize] = 1;
                 *dirty = true;
                 Ok(0)
             }
@@ -763,9 +801,9 @@ impl Seen {
                 *len += 1;
                 Ok(0)
             }
-            (this @ Self::Sparse32 { .. }, SeenLookup::EmptySparse32(_)) => {
-                this.grow_sparse32_and_insert(ordinal, 1, task)
-            }
+            (this @ Self::Sparse32 { .. }, SeenLookup::EmptySparse32(_)) => this
+                .grow_sparse32_and_insert(ordinal, 1, task)
+                .map_err(Box::new),
             (Self::Sparse64 { values, len }, SeenLookup::EmptySparse64(position)) => {
                 values[position] = u64::from(ordinal) | (1u64 << 32);
                 *len += 1;
@@ -776,7 +814,7 @@ impl Seen {
     }
 
     /// Grows `Sparse32` by 4x (capped at `max_slots`) or promotes to `Self::Dense`
-    /// when `promote_to_dense` holds and `next_slots * 8 > count`. Checks task
+    /// when `promote_to_dense` holds and `next_slots * 32 > count`. Checks task
     /// cancellation/deadline in bounded chunks during initialization and migration.
     #[cold]
     fn grow_sparse32_and_insert(
@@ -809,28 +847,26 @@ impl Seen {
         debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
         let old_bytes = values.capacity() * size_of::<u32>();
         let next_slots = values.len().saturating_mul(4).min(*max_slots);
-        if *promote_to_dense && next_slots.saturating_mul(size_of::<u64>()) > *count {
+        if *promote_to_dense && next_slots.saturating_mul(32) > *count {
             let mut dense = Vec::with_capacity(*count);
             while dense.len() < *count {
                 on_chunk()?;
                 let end = dense.len().saturating_add(16_384).min(*count);
                 dense.resize(end, 0);
             }
-            let generation = 1u8;
             for chunk in values.chunks(4_096) {
                 on_chunk()?;
                 for &entry in chunk {
                     if entry != 0 {
                         let existing_ordinal = (entry >> 2) as usize;
                         let existing_state = (entry & 0x03) as u8;
-                        dense[existing_ordinal] = (generation << 2) | existing_state;
+                        dense[existing_ordinal] = existing_state;
                     }
                 }
             }
-            dense[ordinal as usize] = (generation << 2) | (state & 0x03);
+            dense[ordinal as usize] = state & 0x03;
             *self = Self::Dense {
                 values: dense,
-                generation,
                 dirty: true,
             };
             return Ok(old_bytes);
@@ -841,35 +877,62 @@ impl Seen {
             let end = grown.len().saturating_add(4_096).min(next_slots);
             grown.resize(end, 0);
         }
-        for chunk in values.chunks(4_096) {
-            on_chunk()?;
-            for &entry in chunk {
-                if entry != 0 {
-                    let existing_ordinal = entry >> 2;
-                    let target = Self::slot32(&grown, existing_ordinal);
-                    grown[target] = entry;
+        let mask = next_slots - 1;
+        let mut work = 0usize;
+        for &entry in values.iter() {
+            work += 1;
+            if work >= 4_096 {
+                on_chunk()?;
+                work = 0;
+            }
+            if entry == 0 {
+                continue;
+            }
+            let existing_ordinal = entry >> 2;
+            let mut target = Self::hash32(existing_ordinal) & mask;
+            if grown[target] != 0 {
+                loop {
+                    target = (target + 1) & mask;
+                    work += 1;
+                    if work >= 4_096 {
+                        on_chunk()?;
+                        work = 0;
+                    }
+                    if grown[target] == 0 {
+                        break;
+                    }
                 }
             }
+            grown[target] = entry;
         }
+        let mut position = Self::hash32(ordinal) & mask;
+        while grown[position] != 0 {
+            position = (position + 1) & mask;
+            work += 1;
+            if work >= 4_096 {
+                on_chunk()?;
+                work = 0;
+            }
+        }
+        grown[position] = (ordinal << 2) | u32::from(state & 0x03);
         *values = grown;
-        let position = Self::slot32(values, ordinal);
-        values[position] = (ordinal << 2) | u32::from(state & 0x03);
         *len += 1;
         Ok(old_bytes)
     }
 
     /// Sets `ordinal`'s state (`1..=3`) and returns the byte size of any old
     /// table held live alongside a newly allocated replacement during growth.
-    #[inline]
-    fn set(&mut self, ordinal: u32, state: u8, task: Option<&RuntimeTaskContext>) -> Result<usize> {
+    #[inline(always)]
+    fn set(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> std::result::Result<usize, Box<ProjectionError>> {
         debug_assert!((1..=3).contains(&state));
         match self {
-            Self::Dense {
-                values,
-                generation,
-                dirty,
-            } => {
-                values[ordinal as usize] = (*generation << 2) | (state & 0x03);
+            Self::Dense { values, dirty } => {
+                values[ordinal as usize] = state & 0x03;
                 *dirty = true;
                 Ok(0)
             }
@@ -882,7 +945,9 @@ impl Seen {
                     return Ok(0);
                 }
                 if (*len + 1).saturating_mul(2) > values.len() {
-                    return self.grow_sparse32_and_insert(ordinal, state, task);
+                    return self
+                        .grow_sparse32_and_insert(ordinal, state, task)
+                        .map_err(Box::new);
                 }
                 values[position] = encoded;
                 *len += 1;
