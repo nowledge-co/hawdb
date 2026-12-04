@@ -208,13 +208,8 @@ impl DiskAnnIndex {
             return Ok(index);
         }
         let mut scratches = (0..threads)
-            .map(|_| {
-                let mut scratch = Scratch::new(count, config.build_beam.min(count), count)?;
-                scratch.collect_visited = true;
-                scratch.visited = Vec::with_capacity(count);
-                Ok(scratch)
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|_| Scratch::new_for_build(count, config.build_beam.min(count)))
+            .collect::<Vec<_>>();
         // Vamana first removes redundant short edges with alpha=1, then adds
         // longer alternatives using the requested relaxation. With more than one
         // worker, insertions run in batches whose sizes depend only on the node
@@ -332,9 +327,7 @@ impl DiskAnnIndex {
         task: Option<&RuntimeTaskContext>,
     ) -> Result<()> {
         let count = self.nodes.len();
-        let mut scratch = Scratch::new(count, config.build_beam.min(count), count)?;
-        scratch.collect_visited = true;
-        scratch.visited = Vec::with_capacity(count);
+        let mut scratch = Scratch::new_for_build(count, config.build_beam.min(count));
         for alpha in [1.0, config.alpha] {
             for position in 0..count {
                 checkpoint(task)?;

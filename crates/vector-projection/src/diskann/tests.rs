@@ -1410,16 +1410,17 @@ fn diskann_scratch_starts_small_for_large_graphs_and_respects_cancellation_on_cl
 
 #[test]
 fn diskann_seen_sparse_updates_growth_and_dense_promotion_preserve_all_states() {
-    // count <= max_visited: starts Sparse (512 B), grows, then promotes to Dense at > 10_000 B.
-    let count = 10_000usize;
+    // count <= max_visited and > DENSE_DIRECT_THRESHOLD: starts Sparse32 (256 B),
+    // grows, then promotes to Dense once the next sparse table exceeds `count` bytes.
+    let count = 20_000usize;
     let mut seen = Seen::new(count, 16, count).unwrap();
     assert!(!seen.is_dense());
-    assert_eq!(seen.allocated_bytes(), 64 * size_of::<u64>());
+    assert_eq!(seen.allocated_bytes(), 64 * size_of::<u32>());
 
     let mut expected = vec![0u8; count];
-    // Insert 700 distinct ordinals (triggers 64 -> 128 -> 256 -> 512 -> 1024 -> Dense promotion).
-    for i in 0..700u32 {
-        let ordinal = i * 13 + 1;
+    // Insert 2,100 distinct ordinals (triggers 64 -> ... -> 4096 -> Dense promotion at 8192*4 > 20_000).
+    for i in 0..2_100u32 {
+        let ordinal = i * 9;
         seen.set(ordinal, 1);
         expected[ordinal as usize] = 1;
         // Updating an already-present ordinal must preserve state without inflating load.
@@ -1432,7 +1433,7 @@ fn diskann_seen_sparse_updates_growth_and_dense_promotion_preserve_all_states() 
         assert_eq!(seen.state(ordinal as u32), state, "ordinal {ordinal}");
     }
 
-    // count > max_visited: stays Sparse across doublings and resets cleanly.
+    // count > max_visited: stays Sparse32 across doublings and resets cleanly.
     let mut sparse = Seen::new(100_000, 16, 1000).unwrap();
     assert!(!sparse.is_dense());
     for i in 0..600u32 {
@@ -1475,7 +1476,7 @@ fn diskann_dense_generation_reset_survives_wraparound_past_64_cycles() {
 
 #[test]
 fn diskann_bridges_allocation_stays_lazy_and_bounded() {
-    for max_bridges in [5usize, 70, 200] {
+    for max_bridges in [5usize, 70, 200, 5_000] {
         let mut scratch = Scratch::new(max_bridges, 16, max_bridges).unwrap();
         assert_eq!(scratch.bridges.capacity(), 0);
         for ordinal in 0..max_bridges as u32 {
@@ -1487,5 +1488,133 @@ fn diskann_bridges_allocation_stays_lazy_and_bounded() {
             );
         }
         assert_eq!(scratch.bridges.len(), max_bridges);
+        for ordinal in (0..max_bridges as u32).rev() {
+            assert_eq!(scratch.bridges.pop(), Some(ordinal));
+        }
+        assert!(scratch.bridges.is_empty());
+    }
+}
+
+#[test]
+fn diskann_scratch_growth_peak_stays_within_exact_admitted_budget() {
+    // 1. count > max_visited, including the 524,289-visit final Sparse32 rehash
+    //    (1,048,576 -> 2,097,152 slots) plus worst-case bridges.
+    for (count, beam, max_visited, visits, push_bridges) in [
+        (20_000usize, 16usize, 5_000usize, 5_000usize, true),
+        (1_100_000, 16, 1_000_000, 525_000, false),
+        // 2. count <= max_visited, hitting Sparse32 -> Dense promotion with bridges.
+        (20_000, 16, 20_000, 20_000, true),
+        // 3. Dense direct path + bridge overflow boundary.
+        (100, 16, 100, 100, true),
+        (500, 16, 500, 500, true),
+        // 4. Huge virtual graph (> 2^30) using pre-sized Sparse64.
+        (u32::MAX as usize, 4, 4, 4, true),
+    ] {
+        let budget = scratch_bytes(count, beam, max_visited).unwrap();
+        let mut scratch = Scratch::new(count, beam, max_visited).unwrap();
+        for ordinal in 0..visits as u32 {
+            scratch.set_seen(ordinal, 1);
+            if push_bridges {
+                scratch.set_seen(ordinal, 3);
+                scratch.push_bridge(ordinal);
+            }
+        }
+        assert!(
+            scratch.peak_allocated_bytes() <= budget,
+            "count={count} max_visited={max_visited} push_bridges={push_bridges}: peak {} exceeded admitted budget {budget}",
+            scratch.peak_allocated_bytes()
+        );
+    }
+
+    // Exercise an actual traversal triggering Sparse32 growth under exact max_working_bytes.
+    struct ChainGraph {
+        count: usize,
+        chain_len: usize,
+    }
+    impl DiskAnnRead for ChainGraph {
+        fn len(&self) -> usize {
+            self.count
+        }
+        fn dimension(&self) -> usize {
+            2
+        }
+        fn max_degree(&self) -> usize {
+            1
+        }
+        fn metric(&self) -> VectorDistance {
+            VectorDistance::Euclidean
+        }
+        fn entry_point(&self) -> Option<u32> {
+            Some(0)
+        }
+        fn id(&self, ordinal: u32) -> Result<u64> {
+            Ok(u64::from(ordinal))
+        }
+        fn neighbors(&self, ordinal: u32) -> Result<impl Iterator<Item = u32>> {
+            let next = ((ordinal as usize) + 1 < self.chain_len).then_some(ordinal + 1);
+            Ok(next.into_iter())
+        }
+        fn distance(
+            &self,
+            _query: &[f32],
+            ordinal: u32,
+            _task: Option<&RuntimeTaskContext>,
+        ) -> Result<f64> {
+            Ok((self.chain_len.saturating_sub(ordinal as usize)) as f64)
+        }
+    }
+    let graph = ChainGraph {
+        count: 20_000,
+        chain_len: 5_000,
+    };
+    let search_opts = DiskAnnSearchOptions {
+        beam_width: 16,
+        max_visited: 5_000,
+        max_working_bytes: usize::MAX,
+        task: None,
+        result_bound: None,
+    };
+    let exact_bound = search_opts.working_memory_bound(graph.len(), 4).unwrap();
+    let output = search_diskann(
+        &graph,
+        &[0.0, 0.0],
+        4,
+        None,
+        DiskAnnSearchOptions {
+            max_working_bytes: exact_bound,
+            ..search_opts
+        },
+    )
+    .unwrap();
+    assert_eq!(output.report.visited_nodes, 5_000);
+    assert_eq!(output.hits[0].id, 4_999);
+}
+
+#[test]
+fn diskann_search_accepts_unbounded_max_visited_on_dense_graphs() {
+    for (count, beam_width, top_k) in [(2usize, 1usize, 1usize), (10_000, 16, 4)] {
+        let graph = VirtualGraph { count, link: None };
+        let opts = DiskAnnSearchOptions {
+            beam_width,
+            max_visited: usize::MAX,
+            max_working_bytes: usize::MAX,
+            task: None,
+            result_bound: None,
+        };
+        let bound = opts.working_memory_bound(count, top_k).unwrap();
+        let output = search_diskann(
+            &graph,
+            &[0.0, 0.0],
+            top_k,
+            None,
+            DiskAnnSearchOptions {
+                max_working_bytes: bound,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(output.report.visited_nodes, 1);
+        assert_eq!(output.hits.len(), 1);
+        assert_eq!(output.hits[0].id, 0);
     }
 }
