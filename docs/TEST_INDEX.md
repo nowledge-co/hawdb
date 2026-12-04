@@ -3130,7 +3130,7 @@ versus cache hits, cold build cost and required target inventory.
   `//tools/shiro:shiro_fast_tests` target now covers 64 seeds across both
   durability policies, checkpoint/residency choices and all eight cut classes.
   `wal_tail_oracle::replay::tests` checks bounded case decoding, exact-signature
-  shrink and mismatch/panic evidence retention; storage CLI tests cover exclusive
+  shrink, recovery-stage error classification, fixture I/O refusal, and mismatch/panic evidence retention; storage CLI tests cover exclusive
   action parsing. Replay with `cargo test --locked --manifest-path
   tools/shiro/Cargo.toml --lib wal_tail` and `--bin shiro-storage wal_actions`.
   The full matrix performs synchronized fixture I/O; first-build cost is separate

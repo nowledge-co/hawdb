@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod replay;
-use replay::Violation;
+use replay::{recovery_step, Violation};
 pub use replay::{replay_wal_tail_case, shrink_wal_tail_case, WalTailCase};
 
 pub const WAL_TAIL_RECOVERY_PROTOCOL: &str = "hawdb-wal-tail-recovery-fuzz-v2";
@@ -145,20 +145,25 @@ fn run_case(path: &Path, case: &WalTailCase) -> Result<JsonValue, Box<dyn Error>
     if fs::read(&wal)? != torn {
         return Err(Box::new(Violation("strict_open_modified_the_WAL")));
     }
-    let mut repaired = Database::open_with_durability_and_config(
-        path,
-        durability,
-        DatabaseConfig {
-            recovery_mode: RecoveryMode::AutoRepairTornTail,
-            ..config.clone()
-        },
+    let mut repaired = recovery_step(
+        "repair_open",
+        Database::open_with_durability_and_config(
+            path,
+            durability,
+            DatabaseConfig {
+                recovery_mode: RecoveryMode::AutoRepairTornTail,
+                ..config.clone()
+            },
+        ),
     )?;
-    if repaired.query(query)?.rows != expected || repaired.commit_epoch()? != expected_epoch {
+    if recovery_step("repair_read", repaired.query(query))?.rows != expected
+        || recovery_step("repair_epoch", repaired.commit_epoch())? != expected_epoch
+    {
         return Err(Box::new(Violation(
             "repair_did_not_recover_exactly_the_acknowledged_prefix",
         )));
     }
-    let report = repaired.storage_recovery_report()?;
+    let report = recovery_step("repair_report", repaired.storage_recovery_report())?;
     if !report.torn_tail_repaired || report.discarded_wal_tail_bytes != (cut - prefix.len()) as u64
     {
         return Err(Box::new(Violation(
@@ -193,11 +198,18 @@ fn run_case(path: &Path, case: &WalTailCase) -> Result<JsonValue, Box<dyn Error>
             "quarantine_did_not_retain_exact_discarded_suffix_bytes",
         )));
     }
-    repaired.query("CREATE (:Memory {id: 3, payload: 'after-repair'})")?;
-    let after_repair = repaired.query(query)?.rows;
+    recovery_step(
+        "post_repair_write",
+        repaired.query("CREATE (:Memory {id: 3, payload: 'after-repair'})"),
+    )?;
+    let after_repair = recovery_step("post_repair_read", repaired.query(query))?.rows;
     drop(repaired);
-    let mut reopened = Database::open_with_durability_and_config(path, durability, config)?;
-    if reopened.query(query)?.rows != after_repair || reopened.commit_epoch()? != expected_epoch + 1
+    let mut reopened = recovery_step(
+        "strict_reopen",
+        Database::open_with_durability_and_config(path, durability, config),
+    )?;
+    if recovery_step("strict_reopen_read", reopened.query(query))?.rows != after_repair
+        || recovery_step("strict_reopen_epoch", reopened.commit_epoch())? != expected_epoch + 1
     {
         return Err(Box::new(Violation(
             "post-repair_append_did_not_survive_strict_reopen",

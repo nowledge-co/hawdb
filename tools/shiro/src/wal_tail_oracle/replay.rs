@@ -132,9 +132,13 @@ fn finish_case(
             return Ok(report);
         }
         Ok(Err(error)) => {
-            let signature = error
-                .downcast_ref::<Violation>()
-                .map_or("infrastructure".into(), |v| v.0.to_string());
+            let signature = if let Some(failure) = error.downcast_ref::<RecoveryFailure>() {
+                format!("{}_{}", failure.stage, failure.cause.code())
+            } else {
+                error
+                    .downcast_ref::<Violation>()
+                    .map_or("infrastructure".into(), |v| v.0.to_string())
+            };
             (signature, error.to_string())
         }
         Err(_) => ("panic".into(), "WAL recovery oracle panicked".into()),
@@ -148,6 +152,45 @@ fn finish_case(
     )
     .map_err(|e| format!("cannot persist failure report in {}: {e}", path.display()))?;
     Ok(report)
+}
+
+#[derive(Debug)]
+struct RecoveryFailure {
+    stage: &'static str,
+    cause: hawdb::HawDBError,
+}
+
+impl std::fmt::Display for RecoveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.stage, self.cause)
+    }
+}
+impl Error for RecoveryFailure {}
+
+pub(super) fn recovery_step<T>(
+    stage: &'static str,
+    result: Result<T, hawdb::HawDBError>,
+) -> Result<T, Box<dyn Error>> {
+    use hawdb::HawDBError::*;
+    result.map_err(|cause| -> Box<dyn Error> {
+        match cause {
+            StorageIntegrity(_)
+            | UnsupportedStorageFormat(_)
+            | Execution(_)
+            | Parse(_)
+            | Semantic(_)
+            | Constraint { .. }
+            | Schema { .. }
+            | ReadOnly { .. }
+            | WalRecoveryIo {
+                kind: std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof,
+                ..
+            } => Box::new(RecoveryFailure { stage, cause }),
+            // Untyped Storage also wraps native filesystem errors. Only shrink
+            // a failure when the engine supplies an identifiable contract cause.
+            _ => Box::new(cause),
+        }
+    })
 }
 
 #[derive(Debug)]
@@ -252,6 +295,55 @@ mod tests {
             json!({"success": false, "failure_signature": "infrastructure"})
         ))
         .is_err());
+    }
+
+    #[test]
+    fn recovery_errors_shrink_by_stage_and_fixture_io_does_not() {
+        let path = std::env::temp_dir().join(format!(
+            "shiro-classify-{}-{}",
+            std::process::id(),
+            NEXT_CASE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        for stage in ["repair_open", "strict_reopen"] {
+            let mut case = WalTailCase::generate(7);
+            case.batch_operations = 5;
+            let report = shrink_with(case, |candidate| {
+                finish_case(&path, candidate, || {
+                    recovery_step(
+                        stage,
+                        Err(hawdb::HawDBError::StorageIntegrity("damaged WAL".into())),
+                    )
+                })
+            })
+            .unwrap();
+            assert_eq!(report["case"]["batch_operations"], 2);
+            assert_eq!(
+                report["failure_signature"],
+                format!(
+                    "{}_{}",
+                    stage,
+                    hawdb::HawDBError::StorageIntegrity(String::new()).code()
+                )
+            );
+            assert!(report["evidence"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("damaged WAL"));
+        }
+        assert!(
+            shrink_with(WalTailCase::generate(0), |candidate| finish_case(
+                &path,
+                candidate,
+                || {
+                    let error = fs::File::open(path.join("missing")).unwrap_err();
+                    recovery_step("strict_reopen", Err(error.into()))
+                }
+            ))
+            .unwrap_err()
+            .contains("only invariant failures")
+        );
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
