@@ -1336,10 +1336,6 @@ fn find_live_overlay_limit(
 
 /// Whether the OS refused an operation for permission, a read-only mount or
 /// (Windows) a file held by another process.
-fn is_permission_refusal(error: &std::io::Error) -> bool {
-    StoragePermissionReason::of(error).is_some()
-}
-
 /// The path a refused (permission or read-only mount) file-layer operation addressed,
 /// carried inside the `io::Error` so its kind survives (#2054).
 #[derive(Debug)]
@@ -1368,10 +1364,17 @@ pub fn with_permission_denied_path(
     path: &std::path::Path,
 ) -> std::io::Error {
     let kind = error.kind();
-    if !is_permission_refusal(&error)
-        || error
-            .get_ref()
-            .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
+    // A Windows sharing or lock violation keeps its native code unwrapped:
+    // callers retry on it and inspect `raw_os_error()`. It still maps to
+    // `FileInUse`, just without the path (#2188).
+    if !matches!(
+        StoragePermissionReason::of(&error),
+        Some(
+            StoragePermissionReason::PermissionDenied | StoragePermissionReason::ReadOnlyFilesystem
+        )
+    ) || error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
     {
         return error;
     }
@@ -2981,14 +2984,23 @@ mod permission_denied_tests {
             error.to_string().contains("file in use by another process"),
             "{error}"
         );
-        // Native Windows errors convert through the same path as permission refusals.
+        // Native Windows errors stay unwrapped so callers keep
+        // `raw_os_error()`, and still convert to `FileInUse` (no path).
         #[cfg(windows)]
         for code in [32, 33] {
             let labelled =
                 with_permission_denied_path(Error::from_raw_os_error(code), Path::new("/data/x"));
+            assert_eq!(labelled.raw_os_error(), Some(code));
             let error = HawDBError::from(labelled);
             assert!(
-                matches!(&error, HawDBError::StoragePermissionDenied { reason: StoragePermissionReason::FileInUse, path: Some(path), .. } if path == &PathBuf::from("/data/x")),
+                matches!(
+                    &error,
+                    HawDBError::StoragePermissionDenied {
+                        reason: StoragePermissionReason::FileInUse,
+                        path: None,
+                        ..
+                    }
+                ),
                 "{error:?}"
             );
             assert_eq!(error.code(), "storage_file_in_use");

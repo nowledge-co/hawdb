@@ -30,9 +30,12 @@ which Rust leaves uncategorized, map to `StoragePermissionReason::FileInUse`:
 the same variant, but with its own code `storage_file_in_use`, so a host can
 back off, close and reopen instead of reporting a permission problem or a
 generic storage failure (#2188). It is not `is_retryable()`: the refused
-operation may have applied part of its work. `windows_sharing_and_lock_violations_map_to_file_in_use`
-checks the mapping, code, retryability and message on every platform, and the
-native Windows conversion on Windows. `immutable_files::tests::refused_alias_mount_is_safe_to_repeat`
+operation may have applied part of its work. These native errors are not
+wrapped with the path (the error has `path: None`), so callers that inspect
+`raw_os_error()`, such as the file-descriptor retry, still see 32/33.
+`windows_sharing_and_lock_violations_map_to_file_in_use` checks the mapping,
+code, retryability and message on every platform, and on Windows that the
+native code survives `with_permission_denied_path` and converts to `FileInUse`. `immutable_files::tests::refused_alias_mount_is_safe_to_repeat`
 refuses a checkpoint alias mount at its hard link and requires the next mount
 (as a reopen performs it) to install the verified alias with no candidate
 left behind.
