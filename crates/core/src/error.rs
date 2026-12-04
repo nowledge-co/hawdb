@@ -1121,7 +1121,9 @@ impl HawDBError {
 }
 
 /// Why the OS refused a [`HawDBError::StoragePermissionDenied`] operation.
-/// Both share the code `storage_permission_denied`.
+/// `PermissionDenied` and `ReadOnlyFilesystem` share the code
+/// `storage_permission_denied` and are not retryable; `FileInUse` has its own
+/// retryable code `storage_file_in_use` (#2188).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum StoragePermissionReason {
@@ -1130,6 +1132,11 @@ pub enum StoragePermissionReason {
     /// `EROFS`: the filesystem is mounted read-only. This includes a kernel
     /// remount after disk errors, so check the disk rather than permissions.
     ReadOnlyFilesystem,
+    /// Windows `ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`: another
+    /// process (often backup or antivirus software) holds the file without
+    /// the needed sharing. Usually transient: retrying after a back-off may
+    /// succeed. HawDB does not retry on its own (#2188).
+    FileInUse,
 }
 
 impl StoragePermissionReason {
@@ -1138,6 +1145,7 @@ impl StoragePermissionReason {
         match self {
             Self::PermissionDenied => "permission_denied",
             Self::ReadOnlyFilesystem => "read_only_filesystem",
+            Self::FileInUse => "file_in_use",
         }
     }
 
@@ -1145,13 +1153,28 @@ impl StoragePermissionReason {
         match self {
             Self::PermissionDenied => "permission denied",
             Self::ReadOnlyFilesystem => "refused by a read-only filesystem",
+            Self::FileInUse => "file in use by another process",
         }
     }
 
-    fn of(kind: std::io::ErrorKind) -> Option<Self> {
-        match kind {
+    fn of(error: &std::io::Error) -> Option<Self> {
+        // Rust leaves these Windows codes uncategorized, so match them first.
+        #[cfg(windows)]
+        if let Some(reason) = error.raw_os_error().and_then(Self::of_windows_code) {
+            return Some(reason);
+        }
+        match error.kind() {
             std::io::ErrorKind::PermissionDenied => Some(Self::PermissionDenied),
             std::io::ErrorKind::ReadOnlyFilesystem => Some(Self::ReadOnlyFilesystem),
+            _ => None,
+        }
+    }
+
+    /// `ERROR_SHARING_VIOLATION` (32) and `ERROR_LOCK_VIOLATION` (33).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    const fn of_windows_code(code: i32) -> Option<Self> {
+        match code {
+            32 | 33 => Some(Self::FileInUse),
             _ => None,
         }
     }
@@ -1297,9 +1320,10 @@ fn find_live_overlay_limit(
     None
 }
 
-/// Whether the OS refused an operation for permission or a read-only mount.
-fn is_permission_refusal(kind: std::io::ErrorKind) -> bool {
-    StoragePermissionReason::of(kind).is_some()
+/// Whether the OS refused an operation for permission, a read-only mount or
+/// (Windows) a file held by another process.
+fn is_permission_refusal(error: &std::io::Error) -> bool {
+    StoragePermissionReason::of(error).is_some()
 }
 
 /// The path a refused (permission or read-only mount) file-layer operation addressed,
@@ -1330,7 +1354,7 @@ pub fn with_permission_denied_path(
     path: &std::path::Path,
 ) -> std::io::Error {
     let kind = error.kind();
-    if !is_permission_refusal(kind)
+    if !is_permission_refusal(&error)
         || error
             .get_ref()
             .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
@@ -1355,13 +1379,13 @@ fn find_permission_denied(
     let mut current = Some(error);
     while let Some(error) = current {
         if let Some(error) = error.downcast_ref::<PermissionDeniedPath>()
-            && let Some(found) = StoragePermissionReason::of(error.source.kind())
+            && let Some(found) = StoragePermissionReason::of(&error.source)
         {
             return Some((found, Some(error.path.clone())));
         }
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
             if reason.is_none() {
-                reason = StoragePermissionReason::of(io.kind());
+                reason = StoragePermissionReason::of(io);
             }
             if let Some(inner) = io.get_ref()
                 && let Some(found) = find_permission_denied(inner)
@@ -1936,6 +1960,10 @@ impl HawDBError {
             Self::Parse(..) => "parse",
             Self::Semantic(..) => "semantic",
             Self::Storage(..) => "storage",
+            Self::StoragePermissionDenied {
+                reason: StoragePermissionReason::FileInUse,
+                ..
+            } => "storage_file_in_use",
             Self::StoragePermissionDenied { .. } => "storage_permission_denied",
             Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
             Self::CheckpointCaptureLimitExceeded { .. } => "checkpoint_capture_limit_exceeded",
@@ -2042,6 +2070,10 @@ impl HawDBError {
             Self::ResourceBudgetExceeded(refusal) => refusal.retryable,
             Self::OutOfCoreDeltaLimitExceeded { limit, .. } => limit.is_retryable(),
             Self::WalLimitExceeded { limit, .. } => limit.is_retryable(),
+            Self::StoragePermissionDenied {
+                reason: StoragePermissionReason::FileInUse,
+                ..
+            } => true,
             _ => false,
         }
     }
@@ -2264,21 +2296,39 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
 }
 
 impl HawDBError {
-    /// Every stable [`HawDBError::code`], one per variant, in variant order.
+    /// Every stable [`HawDBError::code`]: one per variant, in variant order,
+    /// followed by the codes a variant reports for particular reasons
+    /// (`storage_file_in_use`, #2188).
     ///
     /// Hosts can check that they classify each code explicitly, so a variant
-    /// added by a newer HawDB fails their test instead of falling into a
-    /// fallback arm. Built from the same per-variant samples the exhaustive
-    /// `variant_ordinal` match guards, so it cannot omit a variant (#2056).
+    /// or reason code added by a newer HawDB fails their test instead of
+    /// falling into a fallback arm. Built from the same per-variant samples the
+    /// exhaustive `variant_ordinal` match guards, so it cannot omit a variant
+    /// (#2056).
     pub fn all_codes() -> &'static [&'static str] {
         static CODES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
         CODES.get_or_init(|| {
             let mut samples = every_variant_sample();
             samples.sort_by_key(variant_ordinal);
             assert_eq!(samples.len(), VARIANT_COUNT, "one sample per variant");
-            samples.iter().map(HawDBError::code).collect()
+            samples
+                .iter()
+                .chain(&reason_code_samples())
+                .map(HawDBError::code)
+                .collect()
         })
     }
+}
+
+/// One sample for each code a variant reports for a particular reason, beyond
+/// its variant code. Not API.
+#[doc(hidden)]
+pub fn reason_code_samples() -> Vec<HawDBError> {
+    vec![HawDBError::StoragePermissionDenied {
+        reason: StoragePermissionReason::FileInUse,
+        path: None,
+        message: "sample".into(),
+    }]
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
@@ -2449,6 +2499,15 @@ mod code_tests {
                 false,
             ),
             (
+                HawDBError::StoragePermissionDenied {
+                    reason: StoragePermissionReason::FileInUse,
+                    path: Some("/x".into()),
+                    message: "x".into(),
+                },
+                "storage_file_in_use",
+                true,
+            ),
+            (
                 HawDBError::LiveOverlayLimitExceeded {
                     limit: Box::new(LiveOverlayLimitError::retained(
                         LiveOverlayKind::Index,
@@ -2579,11 +2638,18 @@ mod code_tests {
     #[test]
     fn all_codes_lists_every_variant_code_once_in_variant_order() {
         let codes = HawDBError::all_codes();
-        assert_eq!(codes.len(), VARIANT_COUNT);
+        let reasons = reason_code_samples();
+        assert_eq!(codes.len(), VARIANT_COUNT + reasons.len());
         for error in every_variant_sample() {
             assert_eq!(codes[variant_ordinal(&error)], error.code(), "{error:?}");
         }
+        for (index, error) in reasons.iter().enumerate() {
+            assert_eq!(codes[VARIANT_COUNT + index], error.code(), "{error:?}");
+        }
         assert!(codes.contains(&"storage_permission_denied"));
+        assert!(codes.contains(&"storage_file_in_use"));
+        let distinct: std::collections::BTreeSet<_> = codes.iter().collect();
+        assert_eq!(distinct.len(), codes.len(), "codes are distinct");
     }
 
     /// Every variant has its own non-empty `snake_case` code.
@@ -2879,6 +2945,44 @@ mod permission_denied_tests {
     use super::*;
     use std::io::{Error, ErrorKind};
     use std::path::{Path, PathBuf};
+
+    /// #2188: Windows sharing and lock violations are a retryable
+    /// `storage_file_in_use`, not a generic `storage` error.
+    #[test]
+    fn windows_sharing_and_lock_violations_map_to_file_in_use() {
+        for code in [32, 33] {
+            assert_eq!(
+                StoragePermissionReason::of_windows_code(code),
+                Some(StoragePermissionReason::FileInUse)
+            );
+        }
+        assert_eq!(StoragePermissionReason::of_windows_code(5), None);
+        let error = HawDBError::StoragePermissionDenied {
+            reason: StoragePermissionReason::FileInUse,
+            path: Some(PathBuf::from("/data/x")),
+            message: "in use".into(),
+        };
+        assert_eq!(error.code(), "storage_file_in_use");
+        assert!(error.is_retryable());
+        assert_eq!(StoragePermissionReason::FileInUse.as_str(), "file_in_use");
+        assert!(
+            error.to_string().contains("file in use by another process"),
+            "{error}"
+        );
+        // Native Windows errors convert through the same path as permission refusals.
+        #[cfg(windows)]
+        for code in [32, 33] {
+            let labelled =
+                with_permission_denied_path(Error::from_raw_os_error(code), Path::new("/data/x"));
+            let error = HawDBError::from(labelled);
+            assert!(
+                matches!(&error, HawDBError::StoragePermissionDenied { reason: StoragePermissionReason::FileInUse, path: Some(path), .. } if path == &PathBuf::from("/data/x")),
+                "{error:?}"
+            );
+            assert_eq!(error.code(), "storage_file_in_use");
+            assert!(error.is_retryable());
+        }
+    }
 
     #[test]
     fn a_refusal_with_a_path_keeps_its_kind_and_reports_the_path() {

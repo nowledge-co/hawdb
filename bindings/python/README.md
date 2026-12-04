@@ -582,7 +582,11 @@ directory is not writable, raises `StorageError` with
 `EACCES`/`EPERM`, `"read_only_filesystem"` for `EROFS`, which includes a
 kernel remount after disk errors), `path` (the refused file or directory, or
 `None`) and `retryable == False`. The same call succeeds once access is
-restored.
+restored. On Windows, a file held by another process without the needed
+sharing (`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`, often backup or
+antivirus software) raises the same exception with
+`kind == "storage_file_in_use"`, `reason == "file_in_use"` and
+`retryable == True`: retrying after a back-off may succeed.
 
 A commit the bounded relational live overlay cannot hold raises
 `StorageError` with `kind == "live_overlay_limit_exceeded"` and

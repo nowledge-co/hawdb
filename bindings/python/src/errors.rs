@@ -142,7 +142,8 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             let exception = StorageError::new_err(message);
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
-                value.setattr("kind", "storage_permission_denied")?;
+                // `storage_permission_denied`, or `storage_file_in_use` (#2188).
+                value.setattr("kind", error.code())?;
                 value.setattr("reason", reason.as_str())?;
                 value.setattr("path", path.as_ref().map(|path| path.display().to_string()))
             })();

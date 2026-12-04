@@ -36,7 +36,9 @@
 //! A `runtime_admission_refused` error carries the refused resource's reason
 //! code as `"reason"`. A `storage_permission_denied` error also carries `"reason"`
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
-//! engine knew which file or directory was refused.
+//! engine knew which file or directory was refused; a Windows file held by
+//! another process reports `storage_file_in_use` (retryable) with reason
+//! `file_in_use`.
 //! A `search_projection_rebuild_required` error (an out-of-core search
 //! projection that must be rebuilt from the graph, for example because its
 //! active manifest reached the manifest limit; not storage corruption and
