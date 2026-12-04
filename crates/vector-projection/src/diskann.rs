@@ -10,6 +10,8 @@ use crate::{CandidateSet, ProjectionError, Result};
 use hawdb_core::{RuntimeTaskContext, VectorDistance};
 
 mod artifact;
+#[cfg(test)]
+mod benchmark;
 mod bound;
 #[cfg(test)]
 mod bound_tests;
@@ -294,27 +296,15 @@ impl Neighbor {
     }
 }
 
-/// Initial inline bridge chunk (256 bytes); larger bridge stacks append
-/// non-reallocating geometric chunks up to `MAX_OVERFLOW_BRIDGE_CHUNK`.
+/// Inline geometric bridge chunks (`64, 128, 256, ...`) cover up to `u32::MAX`
+/// ordinals in 27 slots with zero heap chunk-header overhead and zero data
+/// reallocations, preserving the exact `count.min(max_visited) * 4` bound.
 const INITIAL_BRIDGE_CHUNK: usize = 64;
-const MAX_OVERFLOW_BRIDGE_CHUNK: usize = 65_536;
-
-fn bridge_overflow_chunks(max_bridges: usize) -> usize {
-    let mut remaining = max_bridges.saturating_sub(INITIAL_BRIDGE_CHUNK);
-    let mut chunk_size = INITIAL_BRIDGE_CHUNK * 2;
-    let mut chunks = 0usize;
-    while remaining > 0 {
-        let take = remaining.min(chunk_size);
-        remaining -= take;
-        chunks += 1;
-        chunk_size = chunk_size.saturating_mul(2).min(MAX_OVERFLOW_BRIDGE_CHUNK);
-    }
-    chunks
-}
+const BRIDGE_CHUNK_SLOTS: usize = 27;
 
 struct Bridges {
-    head: Vec<u32>,
-    overflow: Vec<Vec<u32>>,
+    chunks: [Vec<u32>; BRIDGE_CHUNK_SLOTS],
+    active: usize,
     max_bridges: usize,
     allocated: usize,
 }
@@ -322,98 +312,93 @@ struct Bridges {
 impl Bridges {
     fn new(max_bridges: usize) -> Self {
         Self {
-            head: Vec::new(),
-            overflow: Vec::new(),
+            chunks: std::array::from_fn(|_| Vec::new()),
+            active: 0,
             max_bridges,
             allocated: 0,
         }
     }
 
+    #[inline]
     fn push(&mut self, ordinal: u32) {
-        if self.overflow.is_empty() {
-            if self.head.capacity() == 0 {
-                let cap = self.max_bridges.min(INITIAL_BRIDGE_CHUNK);
-                self.head.reserve_exact(cap);
-                self.allocated = self.head.capacity();
-            }
-            if self.head.len() < self.head.capacity() {
-                self.head.push(ordinal);
+        if self.active > 0 {
+            let chunk = &mut self.chunks[self.active - 1];
+            if chunk.len() < chunk.capacity() {
+                chunk.push(ordinal);
                 return;
             }
         }
-        if self
-            .overflow
-            .last()
-            .is_none_or(|chunk| chunk.len() == chunk.capacity())
-        {
-            if self.overflow.capacity() == 0 {
-                let max_chunks = bridge_overflow_chunks(self.max_bridges);
-                self.overflow.reserve_exact(max_chunks);
-            }
-            let remaining = self.max_bridges.saturating_sub(self.allocated);
-            let step = INITIAL_BRIDGE_CHUNK
-                .checked_shl((self.overflow.len() + 1).min(usize::BITS as usize - 1) as u32)
-                .unwrap_or(MAX_OVERFLOW_BRIDGE_CHUNK)
-                .min(MAX_OVERFLOW_BRIDGE_CHUNK);
-            let cap = remaining.min(step).max(1);
-            let mut chunk = Vec::new();
-            chunk.reserve_exact(cap);
-            chunk.push(ordinal);
-            self.allocated += chunk.capacity();
-            self.overflow.push(chunk);
-        } else if let Some(chunk) = self.overflow.last_mut() {
-            chunk.push(ordinal);
-        }
+        self.push_new_chunk(ordinal);
+    }
+
+    #[cold]
+    fn push_new_chunk(&mut self, ordinal: u32) {
+        let slot = self.active;
+        let remaining = self.max_bridges.saturating_sub(self.allocated);
+        let step = INITIAL_BRIDGE_CHUNK
+            .checked_shl(slot as u32)
+            .unwrap_or(remaining);
+        let cap = remaining.min(step).max(1);
+        let chunk = &mut self.chunks[slot];
+        debug_assert_eq!(chunk.capacity(), 0);
+        chunk.reserve_exact(cap);
+        chunk.push(ordinal);
+        self.allocated += chunk.capacity();
+        self.active += 1;
     }
 
     #[inline]
     fn pop(&mut self) -> Option<u32> {
-        if self.overflow.is_empty() {
-            return self.head.pop();
-        }
-        while let Some(chunk) = self.overflow.last_mut() {
-            if let Some(ordinal) = chunk.pop() {
+        while self.active > 0 {
+            let slot = self.active - 1;
+            if let Some(ordinal) = self.chunks[slot].pop() {
                 return Some(ordinal);
             }
-            if let Some(empty) = self.overflow.pop() {
-                self.allocated = self.allocated.saturating_sub(empty.capacity());
+            if slot == 0 {
+                return None;
             }
+            let empty = std::mem::take(&mut self.chunks[slot]);
+            self.allocated = self.allocated.saturating_sub(empty.capacity());
+            self.active -= 1;
         }
-        self.head.pop()
+        None
     }
 
     fn clear(&mut self) {
-        self.head.clear();
-        for chunk in self.overflow.drain(..) {
-            self.allocated = self.allocated.saturating_sub(chunk.capacity());
+        for slot in (1..self.active).rev() {
+            let empty = std::mem::take(&mut self.chunks[slot]);
+            self.allocated = self.allocated.saturating_sub(empty.capacity());
+        }
+        if self.active > 0 {
+            self.chunks[0].clear();
+            self.active = usize::from(self.chunks[0].capacity() > 0);
         }
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.overflow.iter().all(Vec::is_empty)
+        self.chunks[..self.active].iter().all(Vec::is_empty)
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.head.len() + self.overflow.iter().map(Vec::len).sum::<usize>()
+        self.chunks[..self.active].iter().map(Vec::len).sum()
     }
 
     #[cfg(test)]
     fn capacity(&self) -> usize {
-        self.head.capacity() + self.overflow.iter().map(Vec::capacity).sum::<usize>()
+        self.chunks[..self.active].iter().map(Vec::capacity).sum()
     }
 
     #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
-        self.capacity() * size_of::<u32>() + self.overflow.capacity() * size_of::<Vec<u32>>()
+        self.capacity() * size_of::<u32>()
     }
 
     #[cfg(test)]
     fn to_vec(&self) -> Vec<u32> {
         let mut items = Vec::with_capacity(self.len());
-        items.extend_from_slice(&self.head);
-        for chunk in &self.overflow {
+        for chunk in &self.chunks[..self.active] {
             items.extend_from_slice(chunk);
         }
         items
@@ -485,8 +470,13 @@ impl Scratch {
     }
 
     #[inline]
-    fn set_seen(&mut self, ordinal: u32, state: u8) {
-        let transient = self.seen.set(ordinal, state);
+    fn set_seen(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let transient = self.seen.set(ordinal, state, task)?;
         #[cfg(test)]
         {
             let peak = self.allocated_bytes().saturating_add(transient);
@@ -494,11 +484,17 @@ impl Scratch {
         }
         #[cfg(not(test))]
         let _ = transient;
+        Ok(())
     }
 
     #[inline]
-    fn insert_unseen(&mut self, ordinal: u32, lookup: SeenLookup) {
-        let transient = self.seen.insert_unseen(ordinal, lookup);
+    fn insert_unseen(
+        &mut self,
+        ordinal: u32,
+        lookup: SeenLookup,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let transient = self.seen.insert_unseen(ordinal, lookup, task)?;
         #[cfg(test)]
         {
             let peak = self.allocated_bytes().saturating_add(transient);
@@ -506,6 +502,7 @@ impl Scratch {
         }
         #[cfg(not(test))]
         let _ = transient;
+        Ok(())
     }
 
     fn push_bridge(&mut self, ordinal: u32) {
@@ -541,9 +538,10 @@ impl Scratch {
 /// Top 6 bits store the active dense generation (1..=63); bottom 2 bits store state (0..=3).
 const MAX_DENSE_GENERATION: u8 = 0x3F;
 const INITIAL_MIN_SPARSE_SLOTS: usize = 64;
-/// Up to 16 KiB (one L1-resident page), direct dense indexing avoids sparse
-/// hashing and rehash overhead with negligible upfront allocation.
-const DENSE_DIRECT_THRESHOLD: usize = 16_384;
+/// Up to 128 KiB (L1/L2 cache resident), direct dense indexing avoids sparse
+/// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
+/// and clean-state resets still remove the 4x bridge allocation and double fill.
+const DENSE_DIRECT_THRESHOLD: usize = 131_072;
 /// Ordinals `< 2^30` fit with a non-zero 2-bit state (`1..=3`) inside one `u32`,
 /// leaving `0` as the empty sentinel and keeping `Sparse32` rehash peaks strictly
 /// below the `sparse_slots(max_visited) * size_of::<u64>()` budget.
@@ -738,7 +736,12 @@ impl Seen {
     /// Inserts a newly admitted unseen `ordinal` with state `1`, reusing the
     /// slot position from `lookup` to avoid a second hash probe.
     #[inline]
-    fn insert_unseen(&mut self, ordinal: u32, lookup: SeenLookup) -> usize {
+    fn insert_unseen(
+        &mut self,
+        ordinal: u32,
+        lookup: SeenLookup,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<usize> {
         match (self, lookup) {
             (
                 Self::Dense {
@@ -750,7 +753,7 @@ impl Seen {
             ) => {
                 values[ordinal as usize] = (*generation << 2) | 1;
                 *dirty = true;
-                0
+                Ok(0)
             }
             (Self::Sparse32 { values, len, .. }, SeenLookup::EmptySparse32(position))
                 if (*len + 1).saturating_mul(2) <= values.len() =>
@@ -758,25 +761,41 @@ impl Seen {
                 debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
                 values[position] = (ordinal << 2) | 1;
                 *len += 1;
-                0
+                Ok(0)
             }
             (this @ Self::Sparse32 { .. }, SeenLookup::EmptySparse32(_)) => {
-                this.grow_sparse32_and_insert(ordinal, 1)
+                this.grow_sparse32_and_insert(ordinal, 1, task)
             }
             (Self::Sparse64 { values, len }, SeenLookup::EmptySparse64(position)) => {
                 values[position] = u64::from(ordinal) | (1u64 << 32);
                 *len += 1;
-                0
+                Ok(0)
             }
-            (this, _) => this.set(ordinal, 1),
+            (this, _) => this.set(ordinal, 1, task),
         }
     }
 
     /// Grows `Sparse32` by 4x (capped at `max_slots`) or promotes to `Self::Dense`
-    /// when `promote_to_dense` holds and the grown sparse table would exceed `count`
-    /// bytes. Returns the byte size of the previous table held live during growth.
+    /// when `promote_to_dense` holds and `next_slots * 8 > count`. Checks task
+    /// cancellation/deadline in bounded chunks during initialization and migration.
     #[cold]
-    fn grow_sparse32_and_insert(&mut self, ordinal: u32, state: u8) -> usize {
+    fn grow_sparse32_and_insert(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<usize> {
+        self.grow_sparse32_with_checkpoint(ordinal, state, || checkpoint(task))
+    }
+
+    #[cold]
+    fn grow_sparse32_with_checkpoint(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        mut on_chunk: impl FnMut() -> Result<()>,
+    ) -> Result<usize> {
+        on_chunk()?;
         let Self::Sparse32 {
             values,
             len,
@@ -785,19 +804,27 @@ impl Seen {
             promote_to_dense,
         } = self
         else {
-            unreachable!("grow_sparse32_and_insert called on non-Sparse32 Seen");
+            unreachable!("grow_sparse32_with_checkpoint called on non-Sparse32 Seen");
         };
         debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
         let old_bytes = values.capacity() * size_of::<u32>();
         let next_slots = values.len().saturating_mul(4).min(*max_slots);
-        if *promote_to_dense && next_slots.saturating_mul(size_of::<u32>()) > *count {
-            let mut dense = vec![0u8; *count];
+        if *promote_to_dense && next_slots.saturating_mul(size_of::<u64>()) > *count {
+            let mut dense = Vec::with_capacity(*count);
+            while dense.len() < *count {
+                on_chunk()?;
+                let end = dense.len().saturating_add(16_384).min(*count);
+                dense.resize(end, 0);
+            }
             let generation = 1u8;
-            for &entry in values.iter() {
-                if entry != 0 {
-                    let existing_ordinal = (entry >> 2) as usize;
-                    let existing_state = (entry & 0x03) as u8;
-                    dense[existing_ordinal] = (generation << 2) | existing_state;
+            for chunk in values.chunks(4_096) {
+                on_chunk()?;
+                for &entry in chunk {
+                    if entry != 0 {
+                        let existing_ordinal = (entry >> 2) as usize;
+                        let existing_state = (entry & 0x03) as u8;
+                        dense[existing_ordinal] = (generation << 2) | existing_state;
+                    }
                 }
             }
             dense[ordinal as usize] = (generation << 2) | (state & 0x03);
@@ -806,27 +833,35 @@ impl Seen {
                 generation,
                 dirty: true,
             };
-            return old_bytes;
+            return Ok(old_bytes);
         }
-        let mut grown = vec![0u32; next_slots];
-        for &entry in values.iter() {
-            if entry != 0 {
-                let existing_ordinal = entry >> 2;
-                let target = Self::slot32(&grown, existing_ordinal);
-                grown[target] = entry;
+        let mut grown = Vec::with_capacity(next_slots);
+        while grown.len() < next_slots {
+            on_chunk()?;
+            let end = grown.len().saturating_add(4_096).min(next_slots);
+            grown.resize(end, 0);
+        }
+        for chunk in values.chunks(4_096) {
+            on_chunk()?;
+            for &entry in chunk {
+                if entry != 0 {
+                    let existing_ordinal = entry >> 2;
+                    let target = Self::slot32(&grown, existing_ordinal);
+                    grown[target] = entry;
+                }
             }
         }
         *values = grown;
         let position = Self::slot32(values, ordinal);
         values[position] = (ordinal << 2) | u32::from(state & 0x03);
         *len += 1;
-        old_bytes
+        Ok(old_bytes)
     }
 
     /// Sets `ordinal`'s state (`1..=3`) and returns the byte size of any old
     /// table held live alongside a newly allocated replacement during growth.
     #[inline]
-    fn set(&mut self, ordinal: u32, state: u8) -> usize {
+    fn set(&mut self, ordinal: u32, state: u8, task: Option<&RuntimeTaskContext>) -> Result<usize> {
         debug_assert!((1..=3).contains(&state));
         match self {
             Self::Dense {
@@ -836,7 +871,7 @@ impl Seen {
             } => {
                 values[ordinal as usize] = (*generation << 2) | (state & 0x03);
                 *dirty = true;
-                0
+                Ok(0)
             }
             Self::Sparse32 { values, len, .. } => {
                 debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
@@ -844,14 +879,14 @@ impl Seen {
                 let position = Self::slot32(values, ordinal);
                 if values[position] != 0 {
                     values[position] = encoded;
-                    return 0;
+                    return Ok(0);
                 }
                 if (*len + 1).saturating_mul(2) > values.len() {
-                    return self.grow_sparse32_and_insert(ordinal, state);
+                    return self.grow_sparse32_and_insert(ordinal, state, task);
                 }
                 values[position] = encoded;
                 *len += 1;
-                0
+                Ok(0)
             }
             Self::Sparse64 { values, len } => {
                 let position = Self::slot64(values, ordinal);
@@ -859,7 +894,7 @@ impl Seen {
                     *len += 1;
                 }
                 values[position] = u64::from(ordinal) | (u64::from(state) << 32);
-                0
+                Ok(0)
             }
         }
     }
@@ -1198,18 +1233,22 @@ fn admit(
         // A rejected second-hop vertex can later be a first-hop neighbor of an
         // eligible vertex. Promote it once without another predicate/vector read.
         if state == 2 && policy.expand_rejected {
-            scratch.set_seen(ordinal, 3);
+            scratch.set_seen(ordinal, 3, options.task)?;
             scratch.push_bridge(ordinal);
         }
         return Ok(None);
     }
     charge_query_work(options, report)?;
-    scratch.insert_unseen(ordinal, lookup);
+    scratch.insert_unseen(ordinal, lookup, options.task)?;
     report.visited_nodes += 1;
     report.predicate_checks += 1;
     let id = graph.id(ordinal)?;
     if !(policy.allowed)(id)? {
-        scratch.set_seen(ordinal, if policy.expand_rejected { 3 } else { 2 });
+        scratch.set_seen(
+            ordinal,
+            if policy.expand_rejected { 3 } else { 2 },
+            options.task,
+        )?;
         if policy.expand_rejected {
             scratch.push_bridge(ordinal);
         }
@@ -1410,17 +1449,10 @@ fn scratch_bytes(count: usize, beam: usize, max_visited: usize) -> Result<usize>
             .checked_mul(size_of::<u64>())
             .ok_or_else(|| configuration("DiskANN visited-set memory overflow"))?
     };
-    let max_bridges = count.min(max_visited);
-    let bridges_bytes = max_bridges
+    count
+        .min(max_visited)
         .checked_mul(size_of::<u32>())
-        .and_then(|bytes| {
-            bytes.checked_add(
-                bridge_overflow_chunks(max_bridges).checked_mul(size_of::<Vec<u32>>())?,
-            )
-        })
-        .ok_or_else(|| configuration("DiskANN scratch memory bound overflow"))?;
-    bridges_bytes
-        .checked_add(seen_bytes)
+        .and_then(|bytes| bytes.checked_add(seen_bytes))
         .and_then(|bytes| bytes.checked_add(beam.checked_mul(size_of::<Neighbor>())?))
         .ok_or_else(|| configuration("DiskANN scratch memory bound overflow"))
 }
