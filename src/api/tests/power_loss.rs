@@ -1386,6 +1386,17 @@ fn reopen_succeeds_while_checkpoint_aliases_are_held_without_delete_sharing() {
         "no checkpoint files under {}",
         data.display()
     );
+    // The holders really refuse delete sharing: removing a held file fails.
+    let probe = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    assert!(
+        std::fs::remove_file(&probe).is_err(),
+        "a held checkpoint file was removable: {}",
+        probe.display()
+    );
     let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
     assert_eq!(database.commit_epoch().unwrap(), epoch);
     drop(database);
