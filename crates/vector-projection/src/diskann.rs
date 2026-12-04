@@ -10,6 +10,8 @@ use crate::{CandidateSet, ProjectionError, Result};
 use hawdb_core::{RuntimeTaskContext, VectorDistance};
 
 mod artifact;
+#[cfg(test)]
+mod benchmark;
 mod bound;
 #[cfg(test)]
 mod bound_tests;
@@ -171,6 +173,27 @@ pub fn search_diskann(
     candidates: Option<CandidateSet<'_>>,
     options: DiskAnnSearchOptions<'_>,
 ) -> Result<DiskAnnSearchOutput> {
+    search_diskann_inner(graph, query, top_k, candidates, options).map(|(output, _, _)| output)
+}
+
+#[cfg(test)]
+pub(super) fn search_diskann_with_scratch_stats(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+) -> Result<(DiskAnnSearchOutput, usize, bool)> {
+    search_diskann_inner(graph, query, top_k, candidates, options)
+}
+
+fn search_diskann_inner(
+    graph: &impl DiskAnnRead,
+    query: &[f32],
+    top_k: usize,
+    candidates: Option<CandidateSet<'_>>,
+    options: DiskAnnSearchOptions<'_>,
+) -> Result<(DiskAnnSearchOutput, usize, bool)> {
     checkpoint(options.task)?;
     if graph.len() > u32::MAX as usize {
         return Err(corrupt("DiskANN provider count exceeds ordinal space"));
@@ -205,10 +228,14 @@ pub fn search_diskann(
         }
     }
     if top_k == 0 || graph.is_empty() || candidates.is_some_and(|set| set.ids.is_empty()) {
-        return Ok(DiskAnnSearchOutput {
-            hits: Vec::new(),
-            report: DiskAnnSearchReport::default(),
-        });
+        return Ok((
+            DiskAnnSearchOutput {
+                hits: Vec::new(),
+                report: DiskAnnSearchReport::default(),
+            },
+            0,
+            false,
+        ));
     }
     let beam_width = options.beam_width.min(graph.len());
     let required = options.working_memory_bound(graph.len(), top_k)?;
@@ -258,7 +285,16 @@ pub fn search_diskann(
             distance: neighbor.distance,
         });
     }
-    Ok(DiskAnnSearchOutput { hits, report })
+    #[cfg(test)]
+    let (peak_scratch_bytes, final_is_dense) =
+        (scratch.peak_allocated_bytes(), scratch.seen.is_dense());
+    #[cfg(not(test))]
+    let (peak_scratch_bytes, final_is_dense) = (0usize, false);
+    Ok((
+        DiskAnnSearchOutput { hits, report },
+        peak_scratch_bytes,
+        final_is_dense,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -294,24 +330,227 @@ impl Neighbor {
     }
 }
 
+/// Inline geometric bridge chunks (`64, 128, 256, ...`) cover up to `u32::MAX`
+/// ordinals in 27 slots with zero heap chunk-header overhead and zero data
+/// reallocations, preserving the exact `count.min(max_visited) * 4` bound.
+const INITIAL_BRIDGE_CHUNK: usize = 64;
+const BRIDGE_CHUNK_SLOTS: usize = 27;
+
+struct Bridges {
+    chunks: [Vec<u32>; BRIDGE_CHUNK_SLOTS],
+    active: usize,
+    max_bridges: usize,
+    allocated: usize,
+}
+
+impl Bridges {
+    fn new(max_bridges: usize) -> Self {
+        Self {
+            chunks: std::array::from_fn(|_| Vec::new()),
+            active: 0,
+            max_bridges,
+            allocated: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, ordinal: u32) {
+        if self.active > 0 {
+            let chunk = &mut self.chunks[self.active - 1];
+            if chunk.len() < chunk.capacity() {
+                chunk.push(ordinal);
+                return;
+            }
+        }
+        self.push_new_chunk(ordinal);
+    }
+
+    #[cold]
+    fn push_new_chunk(&mut self, ordinal: u32) {
+        let slot = self.active;
+        let chunk = &mut self.chunks[slot];
+        if chunk.capacity() == 0 {
+            let remaining = self.max_bridges.saturating_sub(self.allocated);
+            let step = INITIAL_BRIDGE_CHUNK
+                .checked_shl(slot as u32)
+                .unwrap_or(remaining);
+            let cap = remaining.min(step).max(1);
+            chunk.reserve_exact(cap);
+            self.allocated += chunk.capacity();
+        }
+        chunk.push(ordinal);
+        self.active += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u32> {
+        while self.active > 0 {
+            let slot = self.active - 1;
+            if let Some(ordinal) = self.chunks[slot].pop() {
+                return Some(ordinal);
+            }
+            if slot == 0 {
+                return None;
+            }
+            self.active -= 1;
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        if self.allocated == 0 {
+            return;
+        }
+        for slot in (1..self.chunks.len()).rev() {
+            if self.chunks[slot].capacity() > 0 {
+                let empty = std::mem::take(&mut self.chunks[slot]);
+                self.allocated = self.allocated.saturating_sub(empty.capacity());
+            }
+        }
+        self.chunks[0].clear();
+        self.active = usize::from(self.chunks[0].capacity() > 0);
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.chunks[..self.active].iter().all(Vec::is_empty)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.chunks[..self.active].iter().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.capacity() * size_of::<u32>()
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<u32> {
+        let mut items = Vec::with_capacity(self.len());
+        for chunk in &self.chunks[..self.active] {
+            items.extend_from_slice(chunk);
+        }
+        items
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> PartialEq<[u32; N]> for Bridges {
+    fn eq(&self, other: &[u32; N]) -> bool {
+        self.to_vec().as_slice() == other.as_slice()
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for Bridges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_vec().fmt(f)
+    }
+}
+
 struct Scratch {
     seen: Seen,
-    bridges: Vec<u32>,
+    bridges: Bridges,
     beam: Vec<Neighbor>,
     /// Construction needs all visited candidates, not just the final beam.
     visited: Vec<u32>,
     collect_visited: bool,
+    #[cfg(test)]
+    peak_allocated_bytes: usize,
 }
 
 impl Scratch {
     fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
-        Ok(Self {
-            seen: Seen::new(count, max_visited)?,
-            bridges: Vec::with_capacity(count.min(max_visited)),
+        let scratch = Self {
+            seen: Seen::new(count, beam, max_visited)?,
+            bridges: Bridges::new(count.min(max_visited)),
             beam: Vec::with_capacity(beam),
             visited: Vec::new(),
             collect_visited: false,
-        })
+            #[cfg(test)]
+            peak_allocated_bytes: 0,
+        };
+        #[cfg(test)]
+        let mut scratch = scratch;
+        #[cfg(test)]
+        {
+            scratch.peak_allocated_bytes = scratch.allocated_bytes();
+        }
+        Ok(scratch)
+    }
+
+    fn new_for_build(count: usize, beam: usize) -> Self {
+        let scratch = Self {
+            seen: Seen::new_dense(count),
+            bridges: Bridges::new(count),
+            beam: Vec::with_capacity(beam),
+            visited: Vec::with_capacity(count),
+            collect_visited: true,
+            #[cfg(test)]
+            peak_allocated_bytes: 0,
+        };
+        #[cfg(test)]
+        let mut scratch = scratch;
+        #[cfg(test)]
+        {
+            scratch.peak_allocated_bytes = scratch.allocated_bytes();
+        }
+        scratch
+    }
+
+    #[inline(always)]
+    fn set_seen(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let transient = self.seen.set(ordinal, state, task).map_err(|err| *err)?;
+        #[cfg(test)]
+        {
+            let peak = self.allocated_bytes().saturating_add(transient);
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(peak);
+        }
+        #[cfg(not(test))]
+        let _ = transient;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn insert_unseen(
+        &mut self,
+        ordinal: u32,
+        lookup: SeenLookup,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let transient = self
+            .seen
+            .insert_unseen(ordinal, lookup, state, task)
+            .map_err(|err| *err)?;
+        #[cfg(test)]
+        {
+            let peak = self.allocated_bytes().saturating_add(transient);
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(peak);
+        }
+        #[cfg(not(test))]
+        let _ = transient;
+        Ok(())
+    }
+
+    fn push_bridge(&mut self, ordinal: u32) {
+        self.bridges.push(ordinal);
+        #[cfg(test)]
+        {
+            self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes());
+        }
     }
 
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
@@ -321,51 +560,225 @@ impl Scratch {
         self.visited.clear();
         Ok(())
     }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.seen.allocated_bytes()
+            + self.bridges.allocated_bytes()
+            + self.beam.capacity() * size_of::<Neighbor>()
+            + self.visited.capacity() * size_of::<u32>()
+    }
+
+    #[cfg(test)]
+    fn peak_allocated_bytes(&self) -> usize {
+        self.peak_allocated_bytes
+    }
+}
+
+/// `Seen::Dense` stores plain `0..=3` states (with `dirty` skipping `reset` on
+/// fresh single-query scratches) so every dense lookup is a single byte load.
+const INITIAL_MIN_SPARSE_SLOTS: usize = 1024;
+/// Up to 128 KiB (L1/L2 cache resident), direct dense indexing avoids sparse
+/// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
+/// and clean-state resets still remove the 4x bridge allocation and double fill.
+const DENSE_DIRECT_THRESHOLD: usize = 131_072;
+/// Wider beams (such as the default `beam = 128`) routinely cross 2,000+ visits
+/// on medium graphs and would otherwise always promote mid-query; scale the
+/// direct-dense threshold up to 256 KiB (still L2-resident, while graphs above
+/// 256 KiB stay in `Sparse32` up to 8,192 visits before promoting).
+const MAX_BEAM_DENSE_THRESHOLD: usize = 262_144;
+/// Ordinals `< 2^30` fit with a non-zero 2-bit state (`1..=3`) inside one `u32`,
+/// leaving `0` as the empty sentinel and keeping `Sparse32` rehash peaks strictly
+/// below the `sparse_slots(max_visited) * size_of::<u64>()` budget.
+const MAX_SPARSE32_COUNT: usize = 1 << 30;
+
+#[derive(Clone, Copy)]
+enum SeenLookup {
+    Seen(u8),
+    EmptyDense,
+    EmptySparse32(usize),
+    EmptySparse64(usize),
 }
 
 enum Seen {
-    Dense(Vec<u8>),
-    Sparse(Vec<u64>),
+    Dense {
+        values: Vec<u8>,
+        dirty: bool,
+    },
+    Sparse32 {
+        values: Vec<u32>,
+        len: usize,
+        count: usize,
+        max_slots: usize,
+        promote_to_dense: bool,
+    },
+    /// Used only for graphs exceeding `2^30` ordinals where `u32` cannot pack
+    /// both ordinal and state; pre-sized to `sparse_slots(max_visited)` so it
+    /// never incurs a transient rehash peak above `scratch_bytes`.
+    Sparse64 {
+        values: Vec<u64>,
+        len: usize,
+    },
 }
 
 impl Seen {
-    fn new(count: usize, max_visited: usize) -> Result<Self> {
-        Ok(if count <= max_visited {
-            Self::Dense(vec![0; count])
-        } else {
-            Self::Sparse(vec![u64::MAX; sparse_slots(max_visited)?])
+    fn new_dense(count: usize) -> Self {
+        Self::Dense {
+            values: vec![0; count],
+            dirty: false,
+        }
+    }
+
+    fn new(count: usize, beam: usize, max_visited: usize) -> Result<Self> {
+        if count == 0 {
+            return Ok(Self::new_dense(0));
+        }
+        if count <= max_visited {
+            let direct_dense_limit = DENSE_DIRECT_THRESHOLD
+                .max(beam.saturating_mul(2_048).min(MAX_BEAM_DENSE_THRESHOLD));
+            if count > MAX_SPARSE32_COUNT || count <= direct_dense_limit {
+                return Ok(Self::new_dense(count));
+            }
+            let initial_slots = initial_sparse_slots_for_dense(beam, count);
+            if count <= initial_slots.saturating_mul(size_of::<u32>()) {
+                return Ok(Self::new_dense(count));
+            }
+            return Ok(Self::Sparse32 {
+                values: vec![0; initial_slots],
+                len: 0,
+                count,
+                max_slots: usize::MAX,
+                promote_to_dense: true,
+            });
+        }
+        let max_slots = sparse_slots(max_visited)?;
+        if count > MAX_SPARSE32_COUNT {
+            return Ok(Self::Sparse64 {
+                values: vec![u64::MAX; max_slots],
+                len: 0,
+            });
+        }
+        let initial_slots = initial_sparse_slots_capped(beam, max_slots);
+        Ok(Self::Sparse32 {
+            values: vec![0; initial_slots],
+            len: 0,
+            count,
+            max_slots,
+            promote_to_dense: false,
         })
     }
+
     fn reset(&mut self, task: Option<&RuntimeTaskContext>) -> Result<()> {
+        checkpoint(task)?;
         match self {
-            Self::Dense(values) => {
+            Self::Dense { values, dirty } => {
+                if !*dirty {
+                    return Ok(());
+                }
                 for chunk in values.chunks_mut(16_384) {
                     checkpoint(task)?;
                     chunk.fill(0);
                 }
+                *dirty = false;
             }
-            Self::Sparse(values) => {
+            Self::Sparse32 { values, len, .. } => {
+                if *len == 0 {
+                    return Ok(());
+                }
+                for chunk in values.chunks_mut(8192) {
+                    checkpoint(task)?;
+                    chunk.fill(0);
+                }
+                *len = 0;
+            }
+            Self::Sparse64 { values, len } => {
+                if *len == 0 {
+                    return Ok(());
+                }
                 for chunk in values.chunks_mut(4096) {
                     checkpoint(task)?;
                     chunk.fill(u64::MAX);
                 }
+                *len = 0;
             }
         }
         Ok(())
     }
-    fn slot(values: &[u64], ordinal: u32) -> usize {
+
+    #[inline]
+    fn hash32(ordinal: u32) -> usize {
+        // Bijective 32-bit mix folds high bits into low bits so strided
+        // ordinals (e.g. `i * 65_536`) spread across buckets in 3 ALU ops.
+        let mixed = (ordinal ^ (ordinal >> 16)).wrapping_mul(0x9e37_79b1);
+        (mixed ^ (mixed >> 16)) as usize
+    }
+
+    #[inline]
+    fn slot32(values: &[u32], ordinal: u32) -> usize {
         let mask = values.len() - 1;
-        let mut position = ordinal.wrapping_mul(0x9e37_79b9) as usize & mask;
+        let mut position = Self::hash32(ordinal) & mask;
+        while values[position] != 0 && (values[position] >> 2) != ordinal {
+            position = (position + 1) & mask;
+        }
+        position
+    }
+
+    #[inline]
+    fn slot64(values: &[u64], ordinal: u32) -> usize {
+        let mask = values.len() - 1;
+        let mut position = Self::hash32(ordinal) & mask;
         while values[position] != u64::MAX && values[position] as u32 != ordinal {
             position = (position + 1) & mask;
         }
         position
     }
+
+    #[inline(always)]
+    fn lookup(&self, ordinal: u32) -> SeenLookup {
+        match self {
+            Self::Dense { values, .. } => {
+                let state = values[ordinal as usize];
+                if state != 0 {
+                    SeenLookup::Seen(state)
+                } else {
+                    SeenLookup::EmptyDense
+                }
+            }
+            Self::Sparse32 { values, .. } => {
+                let position = Self::slot32(values, ordinal);
+                let value = values[position];
+                if value == 0 {
+                    SeenLookup::EmptySparse32(position)
+                } else {
+                    SeenLookup::Seen((value & 0x03) as u8)
+                }
+            }
+            Self::Sparse64 { values, .. } => {
+                let position = Self::slot64(values, ordinal);
+                let value = values[position];
+                if value == u64::MAX {
+                    SeenLookup::EmptySparse64(position)
+                } else {
+                    SeenLookup::Seen((value >> 32) as u8)
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
     fn state(&self, ordinal: u32) -> u8 {
         match self {
-            Self::Dense(values) => values[ordinal as usize],
-            Self::Sparse(values) => {
-                let value = values[Self::slot(values, ordinal)];
+            Self::Dense { values, .. } => values[ordinal as usize],
+            Self::Sparse32 { values, .. } => {
+                let value = values[Self::slot32(values, ordinal)];
+                if value == 0 {
+                    0
+                } else {
+                    (value & 0x03) as u8
+                }
+            }
+            Self::Sparse64 { values, .. } => {
+                let value = values[Self::slot64(values, ordinal)];
                 if value == u64::MAX {
                     0
                 } else {
@@ -374,14 +787,257 @@ impl Seen {
             }
         }
     }
-    fn set(&mut self, ordinal: u32, state: u8) {
-        match self {
-            Self::Dense(values) => values[ordinal as usize] = state,
-            Self::Sparse(values) => {
-                let position = Self::slot(values, ordinal);
-                values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+
+    /// Inserts a newly admitted unseen `ordinal` with `state` (`1..=3`), reusing
+    /// the slot position from `lookup` to avoid a second hash probe.
+    #[inline(always)]
+    fn insert_unseen(
+        &mut self,
+        ordinal: u32,
+        lookup: SeenLookup,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> std::result::Result<usize, Box<ProjectionError>> {
+        debug_assert!((1..=3).contains(&state));
+        let masked = state & 0x03;
+        match (self, lookup) {
+            (Self::Dense { values, dirty }, SeenLookup::EmptyDense) => {
+                values[ordinal as usize] = masked;
+                *dirty = true;
+                Ok(0)
+            }
+            (Self::Sparse32 { values, len, .. }, SeenLookup::EmptySparse32(position))
+                if (*len + 1).saturating_mul(2) <= values.len() =>
+            {
+                debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+                values[position] = (ordinal << 2) | u32::from(masked);
+                *len += 1;
+                Ok(0)
+            }
+            (this @ Self::Sparse32 { .. }, SeenLookup::EmptySparse32(_)) => this
+                .grow_sparse32_and_insert(ordinal, masked, task)
+                .map_err(Box::new),
+            (Self::Sparse64 { values, len }, SeenLookup::EmptySparse64(position)) => {
+                values[position] = u64::from(ordinal) | (u64::from(masked) << 32);
+                *len += 1;
+                Ok(0)
+            }
+            (this, _) => this.set(ordinal, masked, task),
+        }
+    }
+
+    /// Grows `Sparse32` by 4x (capped at `max_slots`) or promotes to `Self::Dense`
+    /// when `promote_to_dense` holds and `next_slots * 16 > count`. Checks task
+    /// cancellation/deadline in bounded chunks during initialization and migration.
+    #[cold]
+    fn grow_sparse32_and_insert(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<usize> {
+        if task.is_some() {
+            return self.grow_sparse32_with_checkpoint(ordinal, state, || checkpoint(task));
+        }
+        let Self::Sparse32 {
+            values,
+            len,
+            count,
+            max_slots,
+            promote_to_dense,
+        } = self
+        else {
+            unreachable!("grow_sparse32_and_insert called on non-Sparse32 Seen");
+        };
+        debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+        let old_bytes = values.capacity() * size_of::<u32>();
+        let next_slots = values.len().saturating_mul(4).min(*max_slots);
+        if *promote_to_dense && next_slots.saturating_mul(16) > *count {
+            let mut dense = vec![0u8; *count];
+            for &entry in values.iter() {
+                if entry != 0 {
+                    dense[(entry >> 2) as usize] = (entry & 0x03) as u8;
+                }
+            }
+            dense[ordinal as usize] = state & 0x03;
+            *self = Self::Dense {
+                values: dense,
+                dirty: true,
+            };
+            return Ok(old_bytes);
+        }
+        let mut grown = vec![0u32; next_slots];
+        let mask = next_slots - 1;
+        for &entry in values.iter() {
+            if entry == 0 {
+                continue;
+            }
+            let mut target = Self::hash32(entry >> 2) & mask;
+            while grown[target] != 0 {
+                target = (target + 1) & mask;
+            }
+            grown[target] = entry;
+        }
+        let mut position = Self::hash32(ordinal) & mask;
+        while grown[position] != 0 {
+            position = (position + 1) & mask;
+        }
+        grown[position] = (ordinal << 2) | u32::from(state & 0x03);
+        *values = grown;
+        *len += 1;
+        Ok(old_bytes)
+    }
+
+    #[cold]
+    fn grow_sparse32_with_checkpoint(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        mut on_chunk: impl FnMut() -> Result<()>,
+    ) -> Result<usize> {
+        on_chunk()?;
+        let Self::Sparse32 {
+            values,
+            len,
+            count,
+            max_slots,
+            promote_to_dense,
+        } = self
+        else {
+            unreachable!("grow_sparse32_with_checkpoint called on non-Sparse32 Seen");
+        };
+        debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+        let old_bytes = values.capacity() * size_of::<u32>();
+        let next_slots = values.len().saturating_mul(4).min(*max_slots);
+        if *promote_to_dense && next_slots.saturating_mul(16) > *count {
+            let mut dense = Vec::with_capacity(*count);
+            while dense.len() < *count {
+                on_chunk()?;
+                let end = dense.len().saturating_add(16_384).min(*count);
+                dense.resize(end, 0);
+            }
+            for chunk in values.chunks(4_096) {
+                on_chunk()?;
+                for &entry in chunk {
+                    if entry != 0 {
+                        let existing_ordinal = (entry >> 2) as usize;
+                        let existing_state = (entry & 0x03) as u8;
+                        dense[existing_ordinal] = existing_state;
+                    }
+                }
+            }
+            dense[ordinal as usize] = state & 0x03;
+            *self = Self::Dense {
+                values: dense,
+                dirty: true,
+            };
+            return Ok(old_bytes);
+        }
+        let mut grown = Vec::with_capacity(next_slots);
+        while grown.len() < next_slots {
+            on_chunk()?;
+            let end = grown.len().saturating_add(4_096).min(next_slots);
+            grown.resize(end, 0);
+        }
+        let mask = next_slots - 1;
+        let mut work = 0usize;
+        for &entry in values.iter() {
+            work += 1;
+            if work >= 4_096 {
+                on_chunk()?;
+                work = 0;
+            }
+            if entry == 0 {
+                continue;
+            }
+            let existing_ordinal = entry >> 2;
+            let mut target = Self::hash32(existing_ordinal) & mask;
+            if grown[target] != 0 {
+                loop {
+                    target = (target + 1) & mask;
+                    work += 1;
+                    if work >= 4_096 {
+                        on_chunk()?;
+                        work = 0;
+                    }
+                    if grown[target] == 0 {
+                        break;
+                    }
+                }
+            }
+            grown[target] = entry;
+        }
+        let mut position = Self::hash32(ordinal) & mask;
+        while grown[position] != 0 {
+            position = (position + 1) & mask;
+            work += 1;
+            if work >= 4_096 {
+                on_chunk()?;
+                work = 0;
             }
         }
+        grown[position] = (ordinal << 2) | u32::from(state & 0x03);
+        *values = grown;
+        *len += 1;
+        Ok(old_bytes)
+    }
+
+    /// Sets `ordinal`'s state (`1..=3`) and returns the byte size of any old
+    /// table held live alongside a newly allocated replacement during growth.
+    #[inline(always)]
+    fn set(
+        &mut self,
+        ordinal: u32,
+        state: u8,
+        task: Option<&RuntimeTaskContext>,
+    ) -> std::result::Result<usize, Box<ProjectionError>> {
+        debug_assert!((1..=3).contains(&state));
+        match self {
+            Self::Dense { values, dirty } => {
+                values[ordinal as usize] = state & 0x03;
+                *dirty = true;
+                Ok(0)
+            }
+            Self::Sparse32 { values, len, .. } => {
+                debug_assert!((ordinal as usize) < MAX_SPARSE32_COUNT);
+                let encoded = (ordinal << 2) | u32::from(state & 0x03);
+                let position = Self::slot32(values, ordinal);
+                if values[position] != 0 {
+                    values[position] = encoded;
+                    return Ok(0);
+                }
+                if (*len + 1).saturating_mul(2) > values.len() {
+                    return self
+                        .grow_sparse32_and_insert(ordinal, state, task)
+                        .map_err(Box::new);
+                }
+                values[position] = encoded;
+                *len += 1;
+                Ok(0)
+            }
+            Self::Sparse64 { values, len } => {
+                let position = Self::slot64(values, ordinal);
+                if values[position] == u64::MAX {
+                    *len += 1;
+                }
+                values[position] = u64::from(ordinal) | (u64::from(state) << 32);
+                Ok(0)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Dense { values, .. } => values.capacity() * size_of::<u8>(),
+            Self::Sparse32 { values, .. } => values.capacity() * size_of::<u32>(),
+            Self::Sparse64 { values, .. } => values.capacity() * size_of::<u64>(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_dense(&self) -> bool {
+        matches!(self, Self::Dense { .. })
     }
 }
 
@@ -699,27 +1355,67 @@ fn admit(
     if ordinal as usize >= graph.len() {
         return Err(corrupt("DiskANN link is outside its pinned graph"));
     }
-    let state = scratch.seen.state(ordinal);
-    if state != 0 {
+    if let Seen::Dense { values, dirty } = &mut scratch.seen {
+        let slot = &mut values[ordinal as usize];
+        let state = *slot;
+        if state != 0 {
+            // A rejected second-hop vertex can later be a first-hop neighbor of an
+            // eligible vertex. Promote it once without another predicate/vector read.
+            if state == 2 && policy.expand_rejected {
+                *slot = 3;
+                *dirty = true;
+                scratch.push_bridge(ordinal);
+            }
+            return Ok(None);
+        }
+        charge_query_work(options, report)?;
+        let id = graph.id(ordinal)?;
+        let allowed = (policy.allowed)(id)?;
+        *slot = if allowed {
+            1
+        } else if policy.expand_rejected {
+            3
+        } else {
+            2
+        };
+        *dirty = true;
+        report.visited_nodes += 1;
+        report.predicate_checks += 1;
+        if !allowed {
+            if policy.expand_rejected {
+                scratch.push_bridge(ordinal);
+            }
+            report.bridge_nodes += 1;
+            return Ok(None);
+        }
+        return Ok(Some(id));
+    }
+    let lookup = scratch.seen.lookup(ordinal);
+    if let SeenLookup::Seen(state) = lookup {
         // A rejected second-hop vertex can later be a first-hop neighbor of an
         // eligible vertex. Promote it once without another predicate/vector read.
         if state == 2 && policy.expand_rejected {
-            scratch.seen.set(ordinal, 3);
-            scratch.bridges.push(ordinal);
+            scratch.set_seen(ordinal, 3, options.task)?;
+            scratch.push_bridge(ordinal);
         }
         return Ok(None);
     }
     charge_query_work(options, report)?;
-    scratch.seen.set(ordinal, 1);
+    let id = graph.id(ordinal)?;
+    let allowed = (policy.allowed)(id)?;
+    let initial_state = if allowed {
+        1
+    } else if policy.expand_rejected {
+        3
+    } else {
+        2
+    };
+    scratch.insert_unseen(ordinal, lookup, initial_state, options.task)?;
     report.visited_nodes += 1;
     report.predicate_checks += 1;
-    let id = graph.id(ordinal)?;
-    if !(policy.allowed)(id)? {
-        scratch
-            .seen
-            .set(ordinal, if policy.expand_rejected { 3 } else { 2 });
+    if !allowed {
         if policy.expand_rejected {
-            scratch.bridges.push(ordinal);
+            scratch.push_bridge(ordinal);
         }
         report.bridge_nodes += 1;
         return Ok(None);
@@ -891,6 +1587,23 @@ fn sparse_slots(max_visited: usize) -> Result<usize> {
         .checked_mul(2)
         .and_then(usize::checked_next_power_of_two)
         .ok_or_else(|| configuration("DiskANN visited-set capacity overflow"))
+}
+
+fn initial_sparse_slots_capped(beam: usize, max_slots: usize) -> usize {
+    let target = beam
+        .saturating_mul(4)
+        .max(INITIAL_MIN_SPARSE_SLOTS)
+        .checked_next_power_of_two()
+        .unwrap_or(max_slots);
+    target.min(max_slots).max(2)
+}
+
+fn initial_sparse_slots_for_dense(beam: usize, count: usize) -> usize {
+    let max_slots = count
+        .saturating_mul(2)
+        .checked_next_power_of_two()
+        .unwrap_or(1usize << (usize::BITS - 1));
+    initial_sparse_slots_capped(beam, max_slots)
 }
 
 fn scratch_bytes(count: usize, beam: usize, max_visited: usize) -> Result<usize> {
