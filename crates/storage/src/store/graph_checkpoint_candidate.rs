@@ -489,6 +489,7 @@ impl GraphStore {
         self.version_snapshot_pin = source.version_snapshot_pin.take();
         self.post_wal_apply_poisoned = Arc::clone(&source.post_wal_apply_poisoned);
         self.integrity_poisoned = Arc::clone(&source.integrity_poisoned);
+        self.writes_fenced = source.writes_fenced.clone();
         self.search_projection_graph_changes = source.search_projection_graph_changes.clone();
         self.search_projection_change_log_start_epoch =
             source.search_projection_change_log_start_epoch;
@@ -876,6 +877,7 @@ impl CheckpointCandidate {
             // The original shared flags are restored on successful selection.
             store.post_wal_apply_poisoned = Arc::new(AtomicBool::new(false));
             store.integrity_poisoned = Arc::new(AtomicBool::new(false));
+            store.writes_fenced = Default::default();
             let prepared = self.prepared.as_mut().expect("candidate owns its base");
             let durable = store.durable.as_mut().expect("candidate is durable");
             let manifest = durable.checkpoint_manifest(

@@ -2261,6 +2261,7 @@ impl GraphStore {
         } = options;
         let capture_relational_mutation_rows = capture_relational_mutation_rows.unwrap_or(true);
         self.ensure_usable()?;
+        self.ensure_writes_allowed()?;
         ensure_mutation_commit_limits(&ops, &rows, limits)?;
         if let Some(captured_graph_ops) = captured_graph_ops {
             captured_graph_ops.extend(ops.iter().cloned());
@@ -2737,6 +2738,7 @@ impl GraphStore {
     }
 
     pub(super) fn append_durable_wal_single(&mut self, op: WalOp) -> Result<()> {
+        self.ensure_writes_allowed()?;
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
         self.pending_commit_changes_adjacency = false;
@@ -2777,6 +2779,7 @@ impl GraphStore {
         ops: &[WalOp],
         prepared: Option<crate::wal::binary::PreparedWalBatch>,
     ) -> Result<()> {
+        self.ensure_writes_allowed()?;
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
         self.pending_commit_changes_adjacency = false;

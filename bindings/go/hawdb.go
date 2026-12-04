@@ -47,7 +47,10 @@ type DB struct {
 // engine's error kind in snake_case (e.g. "capability_unavailable",
 // "admission", "stopped", "storage_permission_denied" for an OS permission
 // or read-only-mount refusal (the error JSON adds "reason" and, when known,
-// "path"), "live_overlay_limit_exceeded" for a commit the bounded relational
+// "path"), "storage_writes_fenced" for a write on a handle that fenced its
+// writes after a storage failure left its on-disk state uncertain (reads
+// continue; close and reopen the database; the error JSON adds "reason"),
+// "live_overlay_limit_exceeded" for a commit the bounded relational
 // live overlay cannot hold (nothing was written; the error JSON adds a
 // "live_overlay_limit" object whose "single_commit" is true when the commit
 // must be split and false when a checkpoint that drains the overlay makes

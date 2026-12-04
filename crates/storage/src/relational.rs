@@ -69,6 +69,33 @@ mod recovery;
 mod resident_rows;
 mod row_page;
 use resident_rows::RelationalRowPages;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static ROW_PAGE_PUBLISH_OUTCOME_UNKNOWN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Test hook (#2217): the next row-page artifact publication on this thread
+/// completes its rename and then reports `PublishOutcomeUnknown`, as a lost
+/// reply after the rename does. Fires once.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_row_page_publication_after_rename() {
+    ROW_PAGE_PUBLISH_OUTCOME_UNKNOWN.with(|armed| armed.set(true));
+}
+
+/// Consumes the hook armed by [`fail_next_row_page_publication_after_rename`].
+fn take_row_page_publish_outcome_unknown() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        ROW_PAGE_PUBLISH_OUTCOME_UNKNOWN.with(|armed| armed.replace(false))
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        false
+    }
+}
 pub(crate) use row_page::CheckpointSnapshotPointRequest;
 
 pub use codec::{

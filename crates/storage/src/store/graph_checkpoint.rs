@@ -336,6 +336,8 @@ impl GraphStore {
         catalog: &Catalog,
     ) -> Result<Option<CheckpointPreparation>> {
         self.ensure_usable()?;
+        // A fenced handle refuses checkpoints before preparing anything (#2217).
+        self.ensure_writes_allowed()?;
         if self.durable.is_none() {
             return Ok(None);
         }
@@ -435,9 +437,9 @@ impl GraphStore {
             task,
             admission,
         );
-        if matches!(&result, Err(HawDBError::StorageIntegrity(_))) {
-            self.integrity_poisoned.store(true, AtomicOrdering::Release);
-        }
+        // Integrity poisons the handle; an unconfirmed publication or a
+        // partly replaced sidecar fences its writes (#2217).
+        self.poison_on_storage_error(&result);
         result
     }
 
@@ -498,6 +500,7 @@ impl GraphStore {
         admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
     ) -> Result<RelationalRowPageCompactionReport> {
         self.ensure_usable()?;
+        self.ensure_writes_allowed()?;
         row_compaction_checkpoint(task)?;
         let admitted_memory_bytes = self.relational_row_page_compaction_admission_bytes(config)?;
         let durable = self.durable.as_ref().expect("validated durable store");
@@ -621,9 +624,9 @@ impl GraphStore {
             task,
             admission,
         );
-        if matches!(&result, Err(HawDBError::StorageIntegrity(_))) {
-            self.integrity_poisoned.store(true, AtomicOrdering::Release);
-        }
+        // Integrity poisons the handle; an unconfirmed publication or a
+        // partly replaced sidecar fences its writes (#2217).
+        self.poison_on_storage_error(&result);
         result
     }
 
@@ -636,6 +639,7 @@ impl GraphStore {
         admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
     ) -> Result<RelationalOverflowCompactionReport> {
         self.ensure_usable()?;
+        self.ensure_writes_allowed()?;
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let durable = self.durable.as_ref().ok_or_else(|| {
             HawDBError::Storage(
@@ -785,6 +789,8 @@ impl GraphStore {
         oldest_reader_commit_epoch: Option<u64>,
         build_config: DerivedArtifactBuildConfig,
     ) -> Result<()> {
+        // A fenced handle refuses checkpoints before preparing anything (#2217).
+        self.ensure_writes_allowed()?;
         let Some(prepared) = self.prepare_checkpoint_with_build_config(catalog, build_config)?
         else {
             self.reclaim_version_history();
@@ -1926,6 +1932,8 @@ impl GraphStore {
         shadow_admission: Option<ColumnarShadowAdmission>,
     ) -> Result<()> {
         let _descriptor_operation = self.internal_descriptor_operation()?;
+        // A fenced handle publishes nothing more (#2217).
+        self.ensure_writes_allowed()?;
         let result = self.publish_prepared_checkpoint_with_reclamation_inner(
             prepared,
             oldest_reader_commit_epoch,

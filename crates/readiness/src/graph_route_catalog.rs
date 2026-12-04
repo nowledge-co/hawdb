@@ -646,6 +646,7 @@ fn error_class(error: &HawDBError) -> &'static str {
         HawDBError::Semantic(_) => "semantic",
         HawDBError::Storage(_)
         | HawDBError::StoragePermissionDenied { .. }
+        | HawDBError::StorageWritesFenced { .. }
         | HawDBError::LiveOverlayLimitExceeded { .. }
         | HawDBError::CheckpointCaptureLimitExceeded { .. }
         | HawDBError::OutOfCoreDeltaLimitExceeded { .. }

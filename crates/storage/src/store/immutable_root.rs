@@ -4378,9 +4378,11 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    mod alias_mount_rename;
     mod branch_wal_reclamation;
     mod object_reclamation;
     mod unpublished_block_publication;
+    mod writes_fence_branch;
 
     fn write_row(branch: &mut AdmittedBranchStore, body: &str) {
         let (store, catalog) = branch.store_and_catalog_mut();

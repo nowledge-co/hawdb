@@ -289,6 +289,19 @@ pub enum HawDBError {
         path: Option<std::path::PathBuf>,
         message: String,
     },
+    /// The handle refuses further writes after a storage failure left its
+    /// on-disk state uncertain (#2217). Reads continue. Not retryable on this
+    /// handle: close it and open the database again; a reopen recovers from
+    /// the published state. Every later write on the fenced handle returns
+    /// the reason of the failure that fenced it.
+    ///
+    /// Only rebuilding the runtime from the state published on disk clears
+    /// the fence: opening the database again, or readmitting a branch from
+    /// its published head. Nothing done on the fenced runtime clears it.
+    StorageWritesFenced {
+        reason: StorageWritesFencedReason,
+        message: String,
+    },
     /// A commit the bounded relational live overlay (row or index) could not
     /// hold, refused before WAL append: nothing was written (#2057). `limit`
     /// says which overlay refused and why:
@@ -670,6 +683,11 @@ impl Display for HawDBError {
                 path: None,
                 message,
             } => write!(f, "storage {}: {message}", reason.description()),
+            HawDBError::StorageWritesFenced { reason, message } => write!(
+                f,
+                "storage writes fenced ({}): {message}; close and reopen the database",
+                reason.description()
+            ),
             HawDBError::Constraint { surface, message }
             | HawDBError::Schema { surface, message } => {
                 write!(f, "{}: {message}", surface.prefix())
@@ -944,6 +962,14 @@ impl HawDBError {
         }
     }
 
+    /// A [`HawDBError::StorageWritesFenced`] refusal for `reason` (#2217).
+    pub fn writes_fenced(reason: StorageWritesFencedReason, message: impl Into<String>) -> Self {
+        Self::StorageWritesFenced {
+            reason,
+            message: message.into(),
+        }
+    }
+
     /// Preserve typed storage refusals through nested error wrappers.
     pub fn from_storage_error(error: impl std::error::Error + 'static) -> Self {
         if let Some(error) = (&error as &dyn std::error::Error).downcast_ref::<Self>() {
@@ -1136,20 +1162,27 @@ pub enum StoragePermissionReason {
     /// process (often backup or antivirus software) holds a file HawDB opens,
     /// writes, renames, links or removes without the needed sharing (#2188).
     ///
-    /// The condition is usually transient, but the refused operation is not
-    /// guaranteed to have applied nothing, so this is not
-    /// [`HawDBError::is_retryable`]. Recover by backing off, closing the
-    /// database and opening it again; HawDB does not retry on its own.
+    /// The condition is usually transient. It is not
+    /// [`HawDBError::is_retryable`], because whether repeating the operation
+    /// is enough depends on where it was refused; HawDB does not retry on its
+    /// own (#2217):
     ///
     /// - Refused while opening: opening again is safe. Open-time recovery
     ///   (WAL replay, checkpoint alias mounts) is designed to restart from
     ///   any interruption; the power-loss suites cut every reopen IO and
     ///   require the next open to recover.
-    /// - Refused during a write, commit or checkpoint: the handle is not
-    ///   generally marked unusable by this error (only some paths, such as a
-    ///   failed WAL sync group, refuse later writes), so do not continue on
-    ///   it; close it and reopen. Durability follows the WAL as for any
-    ///   storage I/O failure.
+    /// - Refused while a checkpoint or compaction was preparing, or on a WAL
+    ///   write that rolled back: nothing was published, the handle stays
+    ///   writable, and the same call can be repeated after backing off. A
+    ///   reopen is not needed and may meet the same holder.
+    /// - Refused where the outcome is uncertain (after a publish rename, or
+    ///   while checkpoint cache files were being replaced): the handle fences
+    ///   its writes, and every later write returns
+    ///   [`HawDBError::StorageWritesFenced`]; close the database and open it
+    ///   again. Paths whose failure already means a possible inconsistency
+    ///   (a failed WAL sync, or a branch checkpoint that rotated its local WAL
+    ///   before the branch head was published) return
+    ///   [`HawDBError::StorageIntegrity`] and refuse reads as well.
     FileInUse,
 }
 
@@ -1190,6 +1223,35 @@ impl StoragePermissionReason {
         match code {
             32 | 33 => Some(Self::FileInUse),
             _ => None,
+        }
+    }
+}
+
+/// Why a handle fenced its writes ([`HawDBError::StorageWritesFenced`],
+/// #2217). Every reason shares the code `storage_writes_fenced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StorageWritesFencedReason {
+    /// A publish step renamed its output but could not confirm the result.
+    PublishOutcomeUnknown,
+    /// Checkpoint cache files (projected graphs, source scan) were partly
+    /// replaced before the checkpoint manifest was published.
+    SidecarPublishFailed,
+}
+
+impl StorageWritesFencedReason {
+    /// A stable `snake_case` name, as reported by the bindings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublishOutcomeUnknown => "publish_outcome_unknown",
+            Self::SidecarPublishFailed => "sidecar_publish_failed",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::PublishOutcomeUnknown => "publish outcome unknown",
+            Self::SidecarPublishFailed => "checkpoint sidecar publish failed",
         }
     }
 }
@@ -1980,6 +2042,7 @@ impl HawDBError {
                 ..
             } => "storage_file_in_use",
             Self::StoragePermissionDenied { .. } => "storage_permission_denied",
+            Self::StorageWritesFenced { .. } => "storage_writes_fenced",
             Self::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
             Self::CheckpointCaptureLimitExceeded { .. } => "checkpoint_capture_limit_exceeded",
             Self::OutOfCoreDeltaLimitExceeded { .. } => "out_of_core_delta_limit_exceeded",
@@ -2134,6 +2197,10 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         HawDBError::StoragePermissionDenied {
             reason: StoragePermissionReason::PermissionDenied,
             path: Some("/sample".into()),
+            message: "sample".into(),
+        },
+        HawDBError::StorageWritesFenced {
+            reason: StorageWritesFencedReason::PublishOutcomeUnknown,
             message: "sample".into(),
         },
         HawDBError::LiveOverlayLimitExceeded {
@@ -2343,7 +2410,7 @@ pub fn reason_code_samples() -> Vec<HawDBError> {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 46;
+const VARIANT_COUNT: usize = 47;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2399,6 +2466,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::OutOfCoreDeltaLimitExceeded { .. } => 43,
         HawDBError::WalLimitExceeded { .. } => 44,
         HawDBError::SearchProjectionRebuildRequired { .. } => 45,
+        HawDBError::StorageWritesFenced { .. } => 46,
     }
 }
 
@@ -2516,6 +2584,14 @@ mod code_tests {
                     message: "x".into(),
                 },
                 "storage_file_in_use",
+                false,
+            ),
+            (
+                HawDBError::StorageWritesFenced {
+                    reason: StorageWritesFencedReason::SidecarPublishFailed,
+                    message: "x".into(),
+                },
+                "storage_writes_fenced",
                 false,
             ),
             (
@@ -2661,6 +2737,13 @@ mod code_tests {
         assert!(codes.contains(&"storage_file_in_use"));
         let distinct: std::collections::BTreeSet<_> = codes.iter().collect();
         assert_eq!(distinct.len(), codes.len(), "codes are distinct");
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|code| **code == "storage_writes_fenced")
+                .count(),
+            1
+        );
     }
 
     /// Every variant has its own non-empty `snake_case` code.
@@ -3060,5 +3143,44 @@ mod permission_denied_tests {
             HawDBError::from(not_found),
             HawDBError::Storage(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod writes_fenced_tests {
+    use super::*;
+
+    const REASONS: [StorageWritesFencedReason; 2] = [
+        StorageWritesFencedReason::PublishOutcomeUnknown,
+        StorageWritesFencedReason::SidecarPublishFailed,
+    ];
+
+    #[test]
+    fn every_reason_shares_one_code_and_is_not_retryable() {
+        for reason in REASONS {
+            let error = HawDBError::writes_fenced(reason, "rename not confirmed");
+            assert!(
+                matches!(&error, HawDBError::StorageWritesFenced { reason: found, message }
+                    if *found == reason && message == "rename not confirmed"),
+                "{error:?}"
+            );
+            assert_eq!(error.code(), "storage_writes_fenced");
+            assert!(!error.is_retryable());
+            let text = error.to_string();
+            assert!(text.starts_with("storage writes fenced ("), "{text}");
+            assert!(text.contains(reason.description()), "{text}");
+            assert!(
+                text.ends_with("rename not confirmed; close and reopen the database"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn reason_strings_are_stable() {
+        assert_eq!(
+            REASONS.map(StorageWritesFencedReason::as_str),
+            ["publish_outcome_unknown", "sidecar_publish_failed",]
+        );
     }
 }

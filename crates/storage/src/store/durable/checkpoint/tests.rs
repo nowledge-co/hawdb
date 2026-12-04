@@ -860,3 +860,442 @@ fn checkpoint_units_relational_publication_cancels_every_io_preserves_evidence_a
     retry.assert_released(&local);
     assert_recovered(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Partial checkpoint sidecar publication followed by reopen (#2217 question).
+//
+// A second checkpoint fails inside `publish_checkpoint_sidecars` after some
+// sidecars were already replaced but before the manifest was published. The
+// test compares the failed store, after drop + reopen, with a control store
+// that ran the identical operations with a successful second checkpoint.
+// ---------------------------------------------------------------------------
+
+mod partial_sidecar_reopen {
+    use super::*;
+    use crate::projection::ProjectedGraphDefinition;
+    use crate::store::SourceScanCandidateRead;
+    use crate::RelRecord;
+    use hawdb_storage::scan::{ScanPredicate, ScanSegmentAccessPlan};
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Failure {
+        None,
+        SourceScanPayload,
+        SourceScanDescriptor,
+    }
+
+    fn props(entries: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect()
+    }
+
+    fn definition(labels: &[&str], rel_types: &[&str]) -> ProjectedGraphDefinition {
+        ProjectedGraphDefinition {
+            node_labels: labels.iter().map(|value| (*value).to_string()).collect(),
+            rel_types: rel_types.iter().map(|value| (*value).to_string()).collect(),
+            relationship_predicates: Default::default(),
+        }
+    }
+
+    fn sidecar_bytes(root: &Path) -> Vec<Option<Vec<u8>>> {
+        [
+            PROJECTED_GRAPHS_FILE,
+            source_scan::SOURCE_SCAN_PAYLOAD_FILE,
+            source_scan::SOURCE_SCAN_DESCRIPTOR_FILE,
+        ]
+        .map(|file| std::fs::read(root.join(file)).ok())
+        .into()
+    }
+
+    /// Everything logically observable: records, commit epoch, projected
+    /// graph definitions and the projection each definition denotes.
+    fn logical_state(store: &GraphStore, catalog: &Catalog) -> String {
+        let nodes = store
+            .nodes
+            .iter()
+            .map(|(id, record)| (*id, record.clone()))
+            .collect::<Vec<(NodeId, NodeRecord)>>();
+        let relationships = store
+            .relationships
+            .iter()
+            .map(|(id, record)| (*id, record.clone()))
+            .collect::<Vec<(crate::RelId, RelRecord)>>();
+        let definitions = store
+            .projected_graphs
+            .iter()
+            .map(|(name, definition)| {
+                let reference =
+                    crate::store::projected_graph_from_definition(catalog, store, definition);
+                (name.clone(), definition.clone(), format!("{reference:?}"))
+            })
+            .collect::<Vec<_>>();
+        format!(
+            "commit_epoch={}\nnodes={nodes:?}\nrelationships={relationships:?}\nprojections={definitions:?}",
+            store.commit_epoch()
+        )
+    }
+
+    /// Any served projected artifact must equal the projection recomputed
+    /// from the recovered records. Returns the names that were served.
+    fn assert_served_projected_artifacts_match(
+        store: &GraphStore,
+        catalog: &Catalog,
+        label: &str,
+    ) -> Vec<String> {
+        let mut served = Vec::new();
+        for (name, definition) in store.projected_graphs.iter() {
+            if let Some(artifact) = store.projected_graph_artifact(name, definition) {
+                let reference =
+                    crate::store::projected_graph_from_definition(catalog, store, definition);
+                assert_eq!(
+                    format!("{artifact:?}"),
+                    format!("{reference:?}"),
+                    "{label}: served projected artifact {name} diverges from recovered records"
+                );
+                served.push(name.clone());
+            }
+        }
+        served
+    }
+
+    /// Returns `Some(rows)` when the Source sidecar is served; asserts that
+    /// served rows equal the recovered Source nodes.
+    fn source_scan_read(store: &GraphStore, catalog: &Catalog, label: &str) -> String {
+        let plan = store.plan_published_source_scan(&ScanPredicate::True);
+        let plan_text = match &plan {
+            ScanSegmentAccessPlan::Read(_) => "Read".to_string(),
+            ScanSegmentAccessPlan::Fallback(reason) => format!("Fallback({reason:?})"),
+        };
+        let read = store.read_published_source_scan_candidates(
+            &ScanPredicate::True,
+            NonZeroUsize::new(2).unwrap(),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        );
+        match read {
+            Ok(SourceScanCandidateRead::Rows {
+                rows, graph_epoch, ..
+            }) => {
+                let source = catalog.label_id("Source").unwrap();
+                let expected = store
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.labels.contains(&source))
+                    .map(|(id, node)| (id.0, node.properties.clone()))
+                    .collect::<Vec<_>>();
+                let actual = rows
+                    .iter()
+                    .map(|row| (row.node_id, row.properties.clone()))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{label}: source scan served wrong rows");
+                format!(
+                    "plan={plan_text} rows={} graph_epoch={graph_epoch}",
+                    rows.len()
+                )
+            }
+            Ok(SourceScanCandidateRead::Fallback(reason)) => {
+                format!("plan={plan_text} fallback={reason:?}")
+            }
+            Err(error) => format!("plan={plan_text} error={error}"),
+        }
+    }
+
+    fn statuses(store: &GraphStore) -> String {
+        store
+            .projected_graph_statuses()
+            .iter()
+            .map(|status| {
+                format!(
+                    "{}:reusable={},projection_epoch={:?},commit_epoch={:?}",
+                    status.name, status.reusable, status.projection_epoch, status.commit_epoch
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    struct Outcome {
+        root: PathBuf,
+        logical_after_reopen: String,
+        logical_after_recheckpoint: String,
+    }
+
+    fn run(label: &str, failure: Failure, write_after_failure: bool) -> Outcome {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "hawdb-partial-sidecar-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+        let mut people = Vec::new();
+        for id in 0..4 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Source",
+                    props(&[("id", Value::String(format!("source-{id}")))]),
+                )
+                .unwrap();
+            people.push(
+                store
+                    .create_node(&mut catalog, "Person", props(&[("n", Value::Int(id))]))
+                    .unwrap(),
+            );
+        }
+        for pair in people.windows(2) {
+            store
+                .create_relationship(&mut catalog, pair[0], pair[1], "KNOWS", BTreeMap::new())
+                .unwrap();
+        }
+        store
+            .register_projected_graph("g", definition(&["Person"], &["KNOWS"]))
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        let first = sidecar_bytes(&root);
+        assert!(
+            first.iter().all(Option::is_some),
+            "{label}: first checkpoint published all sidecars"
+        );
+        let first_manifest = std::fs::read(root.join("manifest.hawdb")).ok();
+        let first_epoch = store.commit_epoch();
+
+        // Changes between the checkpoints: more Source rows, a changed Source
+        // property, more relationships, a new projection and a redefinition.
+        for id in 4..7 {
+            store
+                .create_node(
+                    &mut catalog,
+                    "Source",
+                    props(&[("id", Value::String(format!("source-{id}")))]),
+                )
+                .unwrap();
+        }
+        store
+            .set_node_property(&mut catalog, "Source", None, "touched", Value::Int(1))
+            .unwrap();
+        store
+            .create_relationship(&mut catalog, people[3], people[0], "LIKES", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(&mut catalog, people[0], people[2], "KNOWS", BTreeMap::new())
+            .unwrap();
+        store
+            .register_projected_graph("h", definition(&["Person"], &["LIKES"]))
+            .unwrap();
+        store
+            .register_projected_graph("g", definition(&["Person"], &["KNOWS", "LIKES"]))
+            .unwrap();
+        let second_epoch = store.commit_epoch();
+
+        // Arm the replace failure only once publication has replaced the
+        // projected graphs sidecar: the staging writes of preparation use the
+        // same file names and must succeed.
+        let destination = match failure {
+            Failure::None => None,
+            Failure::SourceScanPayload => Some(source_scan::SOURCE_SCAN_PAYLOAD_FILE),
+            Failure::SourceScanDescriptor => Some(source_scan::SOURCE_SCAN_DESCRIPTOR_FILE),
+        };
+        let guard = std::rc::Rc::new(RefCell::new(None));
+        if let Some(destination) = destination {
+            let armed = guard.clone();
+            AFTER_FIRST_PUBLICATION.with_borrow_mut(|callback| {
+                assert!(callback.is_none());
+                *callback = Some(Box::new(move || {
+                    *armed.borrow_mut() = Some(
+                        crate::durability::fail_durable_replace_for_destination(destination),
+                    );
+                }));
+            });
+        }
+        let result = store.checkpoint(&catalog);
+        assert_eq!(
+            guard.borrow().is_some(),
+            destination.is_some(),
+            "{label}: failpoint armed during publication"
+        );
+        drop(guard.borrow_mut().take());
+        AFTER_FIRST_PUBLICATION.with_borrow_mut(|callback| *callback = None);
+        let after = sidecar_bytes(&root);
+        let manifest_after = std::fs::read(root.join("manifest.hawdb")).ok();
+        let changed = after
+            .iter()
+            .zip(&first)
+            .map(|(after, first)| after != first)
+            .collect::<Vec<_>>();
+        eprintln!(
+            "[{label}] epochs first={first_epoch} second={second_epoch}; checkpoint#2 result={:?}",
+            result.as_ref().map_err(ToString::to_string)
+        );
+        eprintln!(
+            "[{label}] sidecar changed vs first checkpoint [projected, payload, descriptor]={changed:?}; manifest changed={}",
+            manifest_after != first_manifest
+        );
+        match failure {
+            Failure::None => assert!(result.is_ok()),
+            Failure::SourceScanPayload => {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected durable replace"));
+                assert_eq!(changed, vec![true, false, false], "{label}");
+                assert_eq!(
+                    manifest_after, first_manifest,
+                    "{label}: manifest still old"
+                );
+            }
+            Failure::SourceScanDescriptor => {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected durable replace"));
+                assert_eq!(changed, vec![true, true, false], "{label}");
+                assert_eq!(
+                    manifest_after, first_manifest,
+                    "{label}: manifest still old"
+                );
+            }
+        }
+
+        // Same, non-reopened handle.
+        let usable = store.ensure_usable().map_err(|error| error.to_string());
+        let served = assert_served_projected_artifacts_match(&store, &catalog, label);
+        eprintln!(
+            "[{label}] same handle: ensure_usable={usable:?} statuses=[{}] served_projected={served:?} source_scan={}",
+            statuses(&store),
+            source_scan_read(&store, &catalog, label)
+        );
+        // A partly replaced sidecar fences this handle's writes (#2217);
+        // reads above still work. A control run is not fenced.
+        if !matches!(failure, Failure::None) {
+            assert!(usable.is_ok(), "{label}: reads stay available");
+            assert_eq!(
+                store.writes_fenced(),
+                Some(hawdb_core::error::StorageWritesFencedReason::SidecarPublishFailed),
+                "{label}"
+            );
+            let refused = store
+                .create_node(
+                    &mut catalog,
+                    "Source",
+                    props(&[("id", Value::String("after-failure".into()))]),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    HawDBError::StorageWritesFenced {
+                        reason: hawdb_core::error::StorageWritesFencedReason::SidecarPublishFailed,
+                        ..
+                    }
+                ),
+                "{label}: {refused:?}"
+            );
+            assert!(store.checkpoint(&catalog).is_err(), "{label}");
+        } else {
+            assert_eq!(store.writes_fenced(), None, "{label}");
+        }
+        drop(store);
+        // The write moves to the first reopen: the commit epoch then passes
+        // the epoch the partly published projected graphs file was built at,
+        // so the next reopen must ignore that file (see the filter in
+        // `GraphStore::load_projected_graph_artifacts`).
+        if write_after_failure {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+            assert_eq!(
+                store.writes_fenced(),
+                None,
+                "{label}: a reopen clears the fence"
+            );
+            // Change what the projected graphs cover, so a stale artifact
+            // served after the next reopen would differ from the recompute.
+            let person = catalog.label_id("Person").unwrap();
+            let people = store
+                .scan_nodes(Some(person))
+                .map(|node| node.id)
+                .collect::<Vec<_>>();
+            store
+                .create_relationship(&mut catalog, people[1], people[3], "KNOWS", BTreeMap::new())
+                .unwrap();
+            drop(store);
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&root, &mut catalog).unwrap();
+        let logical_after_reopen = logical_state(&store, &catalog);
+        let served = assert_served_projected_artifacts_match(&store, &catalog, label);
+        eprintln!(
+            "[{label}] reopen: commit_epoch={} statuses=[{}] served_projected={served:?} source_scan={} sidecars present={:?}",
+            store.commit_epoch(),
+            statuses(&store),
+            source_scan_read(&store, &catalog, label),
+            sidecar_bytes(&root).iter().map(Option::is_some).collect::<Vec<_>>()
+        );
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open(&root, &mut catalog).unwrap();
+        let logical_after_recheckpoint = logical_state(&store, &catalog);
+        let served = assert_served_projected_artifacts_match(&store, &catalog, label);
+        eprintln!(
+            "[{label}] reopen after re-checkpoint: statuses=[{}] served_projected={served:?} source_scan={}",
+            statuses(&store),
+            source_scan_read(&store, &catalog, label)
+        );
+        drop(store);
+        Outcome {
+            root,
+            logical_after_reopen,
+            logical_after_recheckpoint,
+        }
+    }
+
+    fn compare(failure: Failure, write_after_failure: bool) {
+        let control = run(
+            &format!("control/{failure:?}/write={write_after_failure}"),
+            Failure::None,
+            write_after_failure,
+        );
+        let failed = run(
+            &format!("failed/{failure:?}/write={write_after_failure}"),
+            failure,
+            write_after_failure,
+        );
+        assert_eq!(
+            failed.logical_after_reopen, control.logical_after_reopen,
+            "reopened logical state diverges from control"
+        );
+        assert_eq!(
+            failed.logical_after_recheckpoint, control.logical_after_recheckpoint,
+            "re-checkpointed logical state diverges from control"
+        );
+        std::fs::remove_dir_all(control.root).unwrap();
+        std::fs::remove_dir_all(failed.root).unwrap();
+    }
+
+    #[test]
+    fn partial_sidecar_publication_descriptor_failure_reopens_like_control() {
+        compare(Failure::SourceScanDescriptor, false);
+    }
+
+    #[test]
+    fn partial_sidecar_publication_payload_failure_reopens_like_control() {
+        compare(Failure::SourceScanPayload, false);
+    }
+
+    #[test]
+    fn partial_sidecar_publication_descriptor_failure_then_write_reopens_like_control() {
+        compare(Failure::SourceScanDescriptor, true);
+    }
+
+    #[test]
+    fn partial_sidecar_publication_payload_failure_then_write_reopens_like_control() {
+        compare(Failure::SourceScanPayload, true);
+    }
+}

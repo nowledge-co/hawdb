@@ -28,9 +28,10 @@ check. Unix only; skipped for euid 0.
 On Windows, `ERROR_SHARING_VIOLATION` (32) and `ERROR_LOCK_VIOLATION` (33),
 which Rust leaves uncategorized, map to `StoragePermissionReason::FileInUse`:
 the same variant, but with its own code `storage_file_in_use`, so a host can
-back off, close and reopen instead of reporting a permission problem or a
-generic storage failure (#2188). It is not `is_retryable()`: the refused
-operation may have applied part of its work. These native errors are not
+back off and retry instead of reporting a permission problem or a generic
+storage failure (#2188). It is not `is_retryable()`: whether repeating the
+call is enough depends on the stage; where the outcome is uncertain the handle
+fences its writes (`storage_writes_fenced`, #2217) and needs a reopen. These native errors are not
 wrapped with the path (the error has `path: None`), so callers that inspect
 `raw_os_error()`, such as the file-descriptor retry, still see 32/33.
 `windows_sharing_and_lock_violations_map_to_file_in_use` checks the mapping,
