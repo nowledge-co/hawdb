@@ -11,6 +11,7 @@ under `dev` or `nightly`, and a draft, a tag/version mismatch or a prerelease
 flag that disagrees with the version reaches no build, upload or npm job.
 """
 
+import ast
 import importlib.util
 import json
 import os
@@ -352,6 +353,24 @@ class NpmDistTagTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, (version, tag))
             self.assertIn("refusing to publish", result.stderr)
             self.assertEqual(published, [], (version, tag))
+
+
+class BazelFacadeVersionTests(unittest.TestCase):
+    def test_bazel_facade_versions_match_cargo(self):
+        manifest = (ROOT / "Cargo.toml").read_text()
+        version = re.search(r'^version = "([^"\n]+)"$', manifest, re.MULTILINE).group(1)
+        facades = {"hawdb", "hawdb_graph_text", "hawdb_minimal"}
+        found = {}
+        for node in ast.walk(ast.parse((ROOT / "BUILD.bazel").read_text())):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id != "rust_library":
+                continue
+            fields = {field.arg: field.value for field in node.keywords}
+            name = ast.literal_eval(fields["name"])
+            if name in facades:
+                found[name] = ast.literal_eval(fields["version"]) if "version" in fields else None
+        self.assertEqual(found, {name: version for name in facades})
 
 
 if __name__ == "__main__":

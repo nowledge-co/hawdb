@@ -9,8 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-hawdb-core = { path = "../core", version = "0.43.1" }
-hawdb-util = { path = "../util", version = "0.43.1" }
+hawdb-core = { path = "../core", version = "0.43.2" }
+hawdb-util = { path = "../util", version = "0.43.2" }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [target.'cfg(unix)'.dependencies]

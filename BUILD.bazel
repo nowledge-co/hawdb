@@ -290,6 +290,7 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
 
 rust_library(
     name = "hawdb",
+    version = "0.43.2",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = _HAWDB_DEFAULT_FEATURES,
@@ -306,6 +307,7 @@ rust_library(
 # Matches `--no-default-features --features full-text-search` for embedded hosts.
 rust_library(
     name = "hawdb_graph_text",
+    version = "0.43.2",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = ["full-text-search"],
@@ -320,6 +322,7 @@ rust_library(
 # Matches `hawdb = { default-features = false }` for dependency-boundary checks.
 rust_library(
     name = "hawdb_minimal",
+    version = "0.43.2",
     crate_features = windows_native_features("hawdb", []),
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
@@ -629,6 +632,8 @@ py_test(
         "scripts/native-release-mode.test.py",
     ],
     data = [
+        "BUILD.bazel",
+        "Cargo.toml",
         ".github/workflows/native-release.yml",
         "scripts/npm/publish-assembled.sh",
     ],

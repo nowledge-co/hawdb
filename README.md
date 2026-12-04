@@ -33,7 +33,7 @@ paths in [Language bindings](#language-bindings).
 
 ```toml
 [dependencies]
-hawdb = "0.43.1"
+hawdb = "0.43.2"
 ```
 
 To follow the repository tip instead of a release:
