@@ -233,7 +233,7 @@ fn measure_production_graph(
                     expected_digest.unwrap()
                 );
 
-                if filter_name == "unfiltered" && beam_width == 32 {
+                if filter_name == "unfiltered" && (beam_width == 32 || beam_width == 128) {
                     let mut ranked: Vec<(usize, usize, f64)> = per_query_visited
                         .iter()
                         .enumerate()
@@ -249,7 +249,7 @@ fn measure_production_graph(
                         .map(|(q_idx, vis, med)| format!("q{q_idx}(vis={vis})={med:.2}us"))
                         .collect();
                     println!(
-                        "  tail_top7_by_vis_{task_label}_unfiltered_beam32: {}",
+                        "  tail_top7_by_vis_{task_label}_unfiltered_beam{beam_width}: {}",
                         tail_summary.join(", ")
                     );
                 }

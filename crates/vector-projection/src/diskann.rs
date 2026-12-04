@@ -582,6 +582,11 @@ const INITIAL_MIN_SPARSE_SLOTS: usize = 1024;
 /// hashing overhead on bounded-degree Vamana traversals while lazy `Bridges`
 /// and clean-state resets still remove the 4x bridge allocation and double fill.
 const DENSE_DIRECT_THRESHOLD: usize = 131_072;
+/// Wider beams (such as the default `beam = 128`) routinely cross 2,000+ visits
+/// on medium graphs and would otherwise always promote mid-query; scale the
+/// direct-dense threshold up to 256 KiB (still L2-resident, while graphs above
+/// 256 KiB stay in `Sparse32` up to 8,192 visits before promoting).
+const MAX_BEAM_DENSE_THRESHOLD: usize = 262_144;
 /// Ordinals `< 2^30` fit with a non-zero 2-bit state (`1..=3`) inside one `u32`,
 /// leaving `0` as the empty sentinel and keeping `Sparse32` rehash peaks strictly
 /// below the `sparse_slots(max_visited) * size_of::<u64>()` budget.
@@ -629,7 +634,9 @@ impl Seen {
             return Ok(Self::new_dense(0));
         }
         if count <= max_visited {
-            if count > MAX_SPARSE32_COUNT || count <= DENSE_DIRECT_THRESHOLD {
+            let direct_dense_limit = DENSE_DIRECT_THRESHOLD
+                .max(beam.saturating_mul(2_048).min(MAX_BEAM_DENSE_THRESHOLD));
+            if count > MAX_SPARSE32_COUNT || count <= direct_dense_limit {
                 return Ok(Self::new_dense(count));
             }
             let initial_slots = initial_sparse_slots_for_dense(beam, count);
@@ -1347,6 +1354,41 @@ fn admit(
     checkpoint(options.task)?;
     if ordinal as usize >= graph.len() {
         return Err(corrupt("DiskANN link is outside its pinned graph"));
+    }
+    if let Seen::Dense { values, dirty } = &mut scratch.seen {
+        let slot = &mut values[ordinal as usize];
+        let state = *slot;
+        if state != 0 {
+            // A rejected second-hop vertex can later be a first-hop neighbor of an
+            // eligible vertex. Promote it once without another predicate/vector read.
+            if state == 2 && policy.expand_rejected {
+                *slot = 3;
+                *dirty = true;
+                scratch.push_bridge(ordinal);
+            }
+            return Ok(None);
+        }
+        charge_query_work(options, report)?;
+        let id = graph.id(ordinal)?;
+        let allowed = (policy.allowed)(id)?;
+        *slot = if allowed {
+            1
+        } else if policy.expand_rejected {
+            3
+        } else {
+            2
+        };
+        *dirty = true;
+        report.visited_nodes += 1;
+        report.predicate_checks += 1;
+        if !allowed {
+            if policy.expand_rejected {
+                scratch.push_bridge(ordinal);
+            }
+            report.bridge_nodes += 1;
+            return Ok(None);
+        }
+        return Ok(Some(id));
     }
     let lookup = scratch.seen.lookup(ordinal);
     if let SeenLookup::Seen(state) = lookup {

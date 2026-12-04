@@ -13,9 +13,9 @@ under `hawdb-vector-projection` default and `storage-io` features:
   front, while clean-state `Scratch::reset` still enforces task cancellation.
 - `Seen::Sparse32` updates existing ordinals without inflating load, grows by
   4x without losing states, and promotes seamlessly to `Seen::Dense` once
-  `next_slots * 16 > count` (above the 128 KiB direct-dense threshold), with
-  chunked cancellation/deadline checks across allocation, initialization, and
-  collision-bounded migration.
+  `next_slots * 16 > count` (above the beam-scaled 128-256 KiB direct-dense
+  threshold), with chunked cancellation/deadline checks across allocation,
+  initialization, and collision-bounded migration.
 - `Seen::Dense` skips `reset` on clean fresh scratches (`!dirty`) and cleanly
   clears all states across 130+ repeated reset cycles.
 - `Bridges` uses 27 inline stack chunk slots (`[Vec<u32>; 27]`) with 0 heap

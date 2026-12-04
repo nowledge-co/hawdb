@@ -1406,6 +1406,19 @@ fn diskann_scratch_starts_small_for_large_graphs_and_respects_cancellation_on_cl
             Err(ProjectionError::Cancelled(_))
         ));
     }
+
+    // Beam-scaled direct-dense policy between 128 KiB and 256 KiB:
+    // narrow beams stay Sparse32 (4 KiB), default beam=128 goes direct-dense
+    // (avoiding guaranteed mid-query promotion), and graphs > 256 KiB stay Sparse32.
+    let narrow_150k = Scratch::new(150_000, 32, 150_000).unwrap();
+    assert!(!narrow_150k.seen.is_dense());
+    assert_eq!(narrow_150k.bridges.capacity(), 0);
+    let wide_150k = Scratch::new(150_000, 128, 150_000).unwrap();
+    assert!(wide_150k.seen.is_dense());
+    assert_eq!(wide_150k.bridges.capacity(), 0);
+    let wide_300k = Scratch::new(300_000, 128, 300_000).unwrap();
+    assert!(!wide_300k.seen.is_dense());
+    assert_eq!(wide_300k.bridges.capacity(), 0);
 }
 
 #[test]
