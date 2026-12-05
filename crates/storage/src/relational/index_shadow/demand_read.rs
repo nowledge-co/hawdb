@@ -13,11 +13,16 @@
 // limitations under the License.
 
 use super::super::{RelationalIndexRangeScan, RelationalIndexScanDirection};
+#[cfg(test)]
+use super::IndexLeafPosting;
 use super::{
-    encode_relational_key, index_leaf_posting_rows, IndexLeafPosting, IndexPageId,
-    RelationalIndexRootDescriptor, RelationalIndexShadowError, RelationalIndexShadowReader,
+    encode_relational_key, IndexPageId, RelationalIndexRootDescriptor, RelationalIndexShadowError,
+    RelationalIndexShadowReader,
 };
-use crate::index_page::{ImmutableIndexPage, ImmutableIndexPageBody, IndexPostingPage};
+use crate::index_page::{
+    IndexLeafEntryView, IndexLeafPostingView, IndexLeafView, IndexPageViewBody, InlineRowIdIter,
+    VerifiedIndexPage,
+};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 
@@ -226,7 +231,7 @@ impl RelationalIndexShadowReader {
             &encoded,
             &mut |context, entry| {
                 rows = rows
-                    .checked_add(index_leaf_posting_rows(&entry.posting)?)
+                    .checked_add(entry.posting.row_count())
                     .ok_or_else(|| context.corrupt("index posting count overflow"))?;
                 // Ordinary indexes have one physical key per complete logical key.
                 Ok(if entry.key.len() == encoded.len() {
@@ -275,10 +280,8 @@ impl RelationalIndexShadowReader {
         let descriptor = self.root_descriptor(table, index)?.clone();
         let encoded = self.encode_lookup_key(key)?;
         let mut context = ReadContext::new_admitted(self, limits, read_admission);
-        if let Some(posting) = context.find_exact_posting(&descriptor, &encoded)? {
-            let outcome = context.visit_posting(&posting, &mut visit)?;
-            context.report.stopped_early = outcome == VisitOutcome::Stopped;
-        }
+        let outcome = context.visit_exact_posting(&descriptor, &encoded, &mut visit)?;
+        context.report.stopped_early = outcome == VisitOutcome::Stopped;
         Ok(context.report)
     }
 
@@ -368,7 +371,7 @@ impl RelationalIndexShadowReader {
             root.height,
             None,
             &encoded,
-            &mut |context, entry| context.visit_prefix_posting(&entry, &mut visit),
+            &mut |context, entry| context.visit_prefix_posting(entry, &mut visit),
         )?;
         context.report.stopped_early = outcome == VisitOutcome::Stopped;
         Ok(context.report)
@@ -441,7 +444,7 @@ impl RelationalIndexShadowReader {
                 None,
                 &encoded_prefix,
                 &mut |context, entry| {
-                    context.visit_prefix_posting(&entry, &mut |index_key, primary_key| {
+                    context.visit_prefix_posting(entry, &mut |index_key, primary_key| {
                         visit(&prefix, index_key, primary_key)
                     })
                 },
@@ -591,23 +594,20 @@ impl<'a> ReadContext<'a> {
         }
     }
 
+    #[cfg(test)]
     fn find_exact_posting(
         &mut self,
         descriptor: &RelationalIndexRootDescriptor,
         encoded: &[u8],
     ) -> Result<Option<IndexLeafPosting>, RelationalIndexShadowError> {
         let root = self.read_root(descriptor)?;
-        let Some(leaf) = self.find_leaf(root.child, root.height, encoded)? else {
+        let Some(leaf_page) = self.find_leaf(root.child, root.height, encoded)? else {
             return Ok(None);
         };
-        let ImmutableIndexPageBody::Leaf(mut leaf) = leaf.body else {
+        let IndexPageViewBody::Leaf(leaf) = leaf_page.view().body() else {
             return Err(self.corrupt("index traversal ended on a non-leaf page"));
         };
-        let mut comparisons = 0usize;
-        let position = leaf.entries.binary_search_by(|entry| {
-            comparisons = comparisons.saturating_add(1);
-            entry.key.as_slice().cmp(encoded)
-        });
+        let (position, comparisons) = leaf.binary_search_key(encoded);
         self.report.leaf_entries_visited = self
             .report
             .leaf_entries_visited
@@ -615,8 +615,49 @@ impl<'a> ReadContext<'a> {
             .ok_or_else(|| self.admission("leaf-entry counter overflow"))?;
         Ok(position.ok().map(|position| {
             self.report.matched_index_keys = 1;
-            leaf.entries.swap_remove(position).posting
+            leaf.entry_at(position).posting.to_owned_posting()
         }))
+    }
+
+    fn visit_exact_posting(
+        &mut self,
+        descriptor: &RelationalIndexRootDescriptor,
+        encoded: &[u8],
+        visit: &mut impl FnMut(&super::RelationalKey) -> bool,
+    ) -> Result<VisitOutcome, RelationalIndexShadowError> {
+        let root = self.read_root(descriptor)?;
+        let Some(leaf_page) = self.find_leaf(root.child, root.height, encoded)? else {
+            return Ok(VisitOutcome::Continue);
+        };
+        let IndexPageViewBody::Leaf(leaf) = leaf_page.view().body() else {
+            return Err(self.corrupt("index traversal ended on a non-leaf page"));
+        };
+        let (position, comparisons) = leaf.binary_search_key(encoded);
+        self.report.leaf_entries_visited = self
+            .report
+            .leaf_entries_visited
+            .checked_add(comparisons)
+            .ok_or_else(|| self.admission("leaf-entry counter overflow"))?;
+        let Ok(position) = position else {
+            return Ok(VisitOutcome::Continue);
+        };
+        self.report.matched_index_keys = 1;
+        let entry = leaf.entry_at(position);
+        match entry.posting {
+            IndexLeafPostingView::Inline { count, data } => {
+                for row_id in InlineRowIdIter::new(count, data) {
+                    if !self.visit_row(row_id, visit)? {
+                        return Ok(VisitOutcome::Stopped);
+                    }
+                }
+                Ok(VisitOutcome::Continue)
+            }
+            IndexLeafPostingView::Page { first, total_rows } => {
+                // Drop the leaf page pin before reading posting-chain pages.
+                drop(leaf_page);
+                self.visit_posting_chain(first, total_rows, visit)
+            }
+        }
     }
 
     fn read_root(
@@ -630,7 +671,7 @@ impl<'a> ReadContext<'a> {
             )));
         }
         let page = self.read_page(descriptor.root_page_id)?;
-        let ImmutableIndexPageBody::Root(root) = page.body else {
+        let Some(root) = page.root() else {
             return Err(self.corrupt("manifest root descriptor references a non-root page"));
         };
         if root.identity != descriptor.identity
@@ -639,7 +680,7 @@ impl<'a> ReadContext<'a> {
         {
             return Err(self.corrupt("root page disagrees with its manifest descriptor"));
         }
-        Ok(root)
+        Ok(root.clone())
     }
 
     fn find_leaf(
@@ -647,24 +688,23 @@ impl<'a> ReadContext<'a> {
         mut page_id: IndexPageId,
         mut height: u32,
         key: &[u8],
-    ) -> Result<Option<ImmutableIndexPage>, RelationalIndexShadowError> {
+    ) -> Result<Option<VerifiedIndexPage>, RelationalIndexShadowError> {
         let mut expected_upper_bound: Option<Vec<u8>> = None;
         while height > 1 {
             let page = self.read_page(page_id)?;
             if let Some(expected) = &expected_upper_bound {
                 self.validate_page_upper_bound(&page, expected)?;
             }
-            let ImmutableIndexPageBody::Interior(interior) = page.body else {
+            let IndexPageViewBody::Interior(interior) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected an interior page"));
             };
-            let position = interior
-                .entries
-                .partition_point(|entry| entry.upper_bound.as_slice() < key);
-            let Some(entry) = interior.entries.get(position) else {
+            let position = interior.partition_point(|upper_bound| upper_bound < key);
+            if position >= interior.len() {
                 return Ok(None);
-            };
-            page_id = entry.child;
-            expected_upper_bound = Some(entry.upper_bound.clone());
+            }
+            let (upper_bound, child) = interior.entry_at(position);
+            page_id = child;
+            expected_upper_bound = Some(upper_bound.to_vec());
             height -= 1;
         }
         let page = self.read_page(page_id)?;
@@ -682,7 +722,7 @@ impl<'a> ReadContext<'a> {
         prefix: &[u8],
         visit: &mut impl FnMut(
             &mut Self,
-            crate::index_page::IndexLeafEntry,
+            IndexLeafEntryView<'_>,
         ) -> Result<VisitOutcome, RelationalIndexShadowError>,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         let page = self.read_page(page_id)?;
@@ -690,25 +730,28 @@ impl<'a> ReadContext<'a> {
             self.validate_page_upper_bound(&page, expected)?;
         }
         if height == 1 {
-            let ImmutableIndexPageBody::Leaf(leaf) = page.body else {
+            let IndexPageViewBody::Leaf(leaf) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected a leaf page"));
             };
-            return self.visit_leaf_prefix(leaf.entries, prefix, visit);
+            return self.visit_leaf_prefix(leaf, prefix, visit);
         }
-        let ImmutableIndexPageBody::Interior(interior) = page.body else {
-            return Err(self.corrupt("index traversal expected an interior page"));
+        let children: Vec<(IndexPageId, Vec<u8>)> = {
+            let IndexPageViewBody::Interior(interior) = page.view().body() else {
+                return Err(self.corrupt("index traversal expected an interior page"));
+            };
+            let start = interior.partition_point(|upper_bound| upper_bound < prefix);
+            let mut selected = Vec::with_capacity(interior.len().saturating_sub(start));
+            for ordinal in start..interior.len() {
+                let (upper_bound, child) = interior.entry_at(ordinal);
+                selected.push((child, upper_bound.to_vec()));
+            }
+            selected
         };
-        let start = interior
-            .entries
-            .partition_point(|entry| entry.upper_bound.as_slice() < prefix);
-        for entry in interior.entries.into_iter().skip(start) {
-            match self.visit_prefix_subtree(
-                entry.child,
-                height - 1,
-                Some(&entry.upper_bound),
-                prefix,
-                visit,
-            )? {
+        // Release the interior page pin before descending so cache capacity
+        // needs at most one active pin during tree descent.
+        drop(page);
+        for (child, upper_bound) in children {
+            match self.visit_prefix_subtree(child, height - 1, Some(&upper_bound), prefix, visit)? {
                 VisitOutcome::Continue => {}
                 outcome => return Ok(outcome),
             }
@@ -730,21 +773,17 @@ impl<'a> ReadContext<'a> {
             self.validate_page_upper_bound(&page, expected)?;
         }
         if height == 1 {
-            let ImmutableIndexPageBody::Leaf(leaf) = page.body else {
+            let IndexPageViewBody::Leaf(leaf) = page.view().body() else {
                 return Err(self.corrupt("index traversal expected a leaf page"));
             };
-            let start = leaf
-                .entries
-                .partition_point(|entry| bounds.before(&entry.key));
-            let end = leaf
-                .entries
-                .partition_point(|entry| !bounds.after(&entry.key));
+            let start = leaf.partition_point(|key| bounds.before(key));
+            let end = leaf.partition_point(|key| !bounds.after(key));
             for offset in 0..end.saturating_sub(start) {
                 let ordinal = match direction {
                     RelationalIndexScanDirection::Forward => start + offset,
                     RelationalIndexScanDirection::Backward => end - 1 - offset,
                 };
-                let entry = &leaf.entries[ordinal];
+                let entry = leaf.entry_at(ordinal);
                 self.report.leaf_entries_visited = self
                     .report
                     .leaf_entries_visited
@@ -756,15 +795,15 @@ impl<'a> ReadContext<'a> {
                     .checked_add(1)
                     .ok_or_else(|| self.admission("matched-key counter overflow"))?;
                 let index_key =
-                    decode_relational_key(&entry.key).inspect_err(|_| self.reader.poison())?;
-                if self.visit_ordered_posting(&index_key, &entry.posting, visit)?
+                    decode_relational_key(entry.key).inspect_err(|_| self.reader.poison())?;
+                if self.visit_ordered_posting(&index_key, entry.posting, visit)?
                     == VisitOutcome::Stopped
                 {
                     return Ok(VisitOutcome::Stopped);
                 }
             }
             let past = match direction {
-                RelationalIndexScanDirection::Forward => end < leaf.entries.len(),
+                RelationalIndexScanDirection::Forward => end < leaf.len(),
                 RelationalIndexScanDirection::Backward => start > 0,
             };
             return Ok(if past {
@@ -773,32 +812,35 @@ impl<'a> ReadContext<'a> {
                 VisitOutcome::Continue
             });
         }
-        let ImmutableIndexPageBody::Interior(interior) = page.body else {
-            return Err(self.corrupt("index traversal expected an interior page"));
-        };
-        let start = interior
-            .entries
-            .partition_point(|entry| bounds.before(&entry.upper_bound));
-        let end = bounds
-            .upper
-            .as_ref()
-            .map_or(interior.entries.len(), |upper| {
-                interior
-                    .entries
-                    .partition_point(|entry| &entry.upper_bound < upper)
-                    .saturating_add(1)
-                    .min(interior.entries.len())
-            });
-        for offset in 0..end.saturating_sub(start) {
-            let ordinal = match direction {
-                RelationalIndexScanDirection::Forward => start + offset,
-                RelationalIndexScanDirection::Backward => end - 1 - offset,
+        let children: Vec<(IndexPageId, Vec<u8>)> = {
+            let IndexPageViewBody::Interior(interior) = page.view().body() else {
+                return Err(self.corrupt("index traversal expected an interior page"));
             };
-            let entry = &interior.entries[ordinal];
+            let start = interior.partition_point(|upper_bound| bounds.before(upper_bound));
+            let end = bounds.upper.as_ref().map_or(interior.len(), |upper| {
+                interior
+                    .partition_point(|upper_bound| upper_bound < upper.as_slice())
+                    .saturating_add(1)
+                    .min(interior.len())
+            });
+            let count = end.saturating_sub(start);
+            let mut selected = Vec::with_capacity(count);
+            for offset in 0..count {
+                let ordinal = match direction {
+                    RelationalIndexScanDirection::Forward => start + offset,
+                    RelationalIndexScanDirection::Backward => end - 1 - offset,
+                };
+                let (upper_bound, child) = interior.entry_at(ordinal);
+                selected.push((child, upper_bound.to_vec()));
+            }
+            selected
+        };
+        drop(page);
+        for (child, upper_bound) in children {
             match self.visit_range_subtree(
-                entry.child,
+                child,
                 height - 1,
-                Some(&entry.upper_bound),
+                Some(&upper_bound),
                 bounds,
                 direction,
                 visit,
@@ -812,20 +854,10 @@ impl<'a> ReadContext<'a> {
 
     fn validate_page_upper_bound(
         &self,
-        page: &ImmutableIndexPage,
+        page: &VerifiedIndexPage,
         expected: &[u8],
     ) -> Result<(), RelationalIndexShadowError> {
-        let actual = match &page.body {
-            ImmutableIndexPageBody::Interior(interior) => interior
-                .entries
-                .last()
-                .map(|entry| entry.upper_bound.as_slice()),
-            ImmutableIndexPageBody::Leaf(leaf) => {
-                leaf.entries.last().map(|entry| entry.key.as_slice())
-            }
-            _ => None,
-        };
-        if actual != Some(expected) {
+        if page.last_upper_bound() != Some(expected) {
             return Err(self.corrupt("parent separator disagrees with child page upper bound"));
         }
         Ok(())
@@ -833,15 +865,16 @@ impl<'a> ReadContext<'a> {
 
     fn visit_leaf_prefix(
         &mut self,
-        entries: Vec<crate::index_page::IndexLeafEntry>,
+        leaf: IndexLeafView<'_>,
         prefix: &[u8],
         visit: &mut impl FnMut(
             &mut Self,
-            crate::index_page::IndexLeafEntry,
+            IndexLeafEntryView<'_>,
         ) -> Result<VisitOutcome, RelationalIndexShadowError>,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
-        let start = entries.partition_point(|entry| entry.key.as_slice() < prefix);
-        for entry in entries.into_iter().skip(start) {
+        let start = leaf.partition_point(|key| key < prefix);
+        for ordinal in start..leaf.len() {
+            let entry = leaf.entry_at(ordinal);
             self.report.leaf_entries_visited = self
                 .report
                 .leaf_entries_visited
@@ -865,37 +898,37 @@ impl<'a> ReadContext<'a> {
 
     fn visit_prefix_posting(
         &mut self,
-        entry: &crate::index_page::IndexLeafEntry,
+        entry: IndexLeafEntryView<'_>,
         visit: &mut impl FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
-        let index_key = decode_relational_key(&entry.key).inspect_err(|_| self.reader.poison())?;
-        self.visit_ordered_posting(&index_key, &entry.posting, visit)
+        let index_key = decode_relational_key(entry.key).inspect_err(|_| self.reader.poison())?;
+        self.visit_ordered_posting(&index_key, entry.posting, visit)
     }
 
     fn visit_ordered_posting(
         &mut self,
         index_key: &super::RelationalKey,
-        posting: &IndexLeafPosting,
+        posting: IndexLeafPostingView<'_>,
         visit: &mut impl FnMut(&super::RelationalKey, &super::RelationalKey) -> bool,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
-        self.visit_posting(posting, &mut |primary_key| visit(index_key, primary_key))
+        self.visit_posting_view(posting, &mut |primary_key| visit(index_key, primary_key))
     }
 
-    fn visit_posting(
+    fn visit_posting_view(
         &mut self,
-        posting: &IndexLeafPosting,
+        posting: IndexLeafPostingView<'_>,
         visit: &mut impl FnMut(&super::RelationalKey) -> bool,
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         match posting {
-            IndexLeafPosting::Inline(row_ids) => {
-                for row_id in row_ids {
-                    if !self.visit_row(row_id.as_bytes(), visit)? {
+            IndexLeafPostingView::Inline { count, data } => {
+                for row_id in InlineRowIdIter::new(count, data) {
+                    if !self.visit_row(row_id, visit)? {
                         return Ok(VisitOutcome::Stopped);
                     }
                 }
             }
-            IndexLeafPosting::Page { first, total_rows } => {
-                return self.visit_posting_chain(*first, *total_rows, visit);
+            IndexLeafPostingView::Page { first, total_rows } => {
+                return self.visit_posting_chain(first, total_rows, visit);
             }
         }
         Ok(VisitOutcome::Continue)
@@ -909,32 +942,32 @@ impl<'a> ReadContext<'a> {
     ) -> Result<VisitOutcome, RelationalIndexShadowError> {
         let mut next = Some(first);
         let mut remaining = total_rows;
-        let mut previous_row_id: Option<Vec<u8>> = None;
+        let mut previous_page_last: Option<Vec<u8>> = None;
         while let Some(page_id) = next {
             let page = self.read_page(page_id)?;
-            let ImmutableIndexPageBody::Posting(IndexPostingPage {
-                next: following,
-                row_ids,
-            }) = page.body
-            else {
+            let IndexPageViewBody::Posting(posting) = page.view().body() else {
                 return Err(self.corrupt("posting reference points to a non-posting page"));
             };
-            let row_count = u64::try_from(row_ids.len())
+            let following = posting.next();
+            let row_count = u64::try_from(posting.len())
                 .map_err(|_| self.corrupt("posting row count does not fit u64"))?;
             if row_count > remaining {
                 return Err(self.corrupt("posting chain exceeds its declared cardinality"));
             }
-            for row_id in row_ids {
-                if previous_row_id
+            if posting.len() > 0
+                && previous_page_last
                     .as_ref()
-                    .is_some_and(|previous| previous.as_slice() >= row_id.as_bytes())
-                {
-                    return Err(self.corrupt("posting chain row locators are not strictly ordered"));
-                }
-                previous_row_id = Some(row_id.as_bytes().to_vec());
-                if !self.visit_row(row_id.as_bytes(), visit)? {
+                    .is_some_and(|previous| previous.as_slice() >= posting.row_id_at(0))
+            {
+                return Err(self.corrupt("posting chain row locators are not strictly ordered"));
+            }
+            for ordinal in 0..posting.len() {
+                if !self.visit_row(posting.row_id_at(ordinal), visit)? {
                     return Ok(VisitOutcome::Stopped);
                 }
+            }
+            if following.is_some() && posting.len() > 0 {
+                previous_page_last = Some(posting.row_id_at(posting.len() - 1).to_vec());
             }
             remaining -= row_count;
             if remaining == 0 && following.is_some() {
@@ -972,7 +1005,7 @@ impl<'a> ReadContext<'a> {
     fn read_page(
         &mut self,
         page_id: IndexPageId,
-    ) -> Result<ImmutableIndexPage, RelationalIndexShadowError> {
+    ) -> Result<VerifiedIndexPage, RelationalIndexShadowError> {
         let page_bytes = usize::try_from(self.reader.manifest().page_bytes)
             .map_err(|_| self.corrupt("manifest page size overflows usize"))?;
         self.read_admission
@@ -1002,9 +1035,11 @@ impl<'a> ReadContext<'a> {
         self.read_admission
             .charge(IndexReadCharge::Page(page_bytes))?;
         let remaining_file_bytes = self.read_admission.file_budget(remaining_file_bytes)?;
-        let read =
-            self.reader
-                .read_page_accounted(page_id, remaining_file_bytes, self.read_admission)?;
+        let read = self.reader.read_page_view_accounted(
+            page_id,
+            remaining_file_bytes,
+            self.read_admission,
+        )?;
         self.report.pages_read += 1;
         self.report.bytes_read = next_bytes;
         self.report.cache_hits += usize::from(read.cache_hit);
