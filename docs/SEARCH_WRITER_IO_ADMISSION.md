@@ -52,5 +52,12 @@ includes the final admitted spool flush, and excludes generation artifacts and
 publication. On one contended macOS run, owned input used 257 acquisitions and
 streamed input used 1,793; raw controls used zero. Those counts describe the
 current admission granularity. Single-run timings are not a throughput result.
-Pending I/O refusals currently remain in the cleanup report's non-descriptor
-`blocked_stages` count; the retained ticket is retryable with fresh admission.
+Cleanup reports separate pending I/O saturation (`io_capacity_denials`) from
+persistent or unknown cleanup failures (`blocked_stages`), descriptor refusals
+and bounded-batch progress. `admission_refusals` counts attempts in the current
+retry call that could not obtain fresh memory or I/O admission before native
+cleanup began. Those refusals preserve the ticket's prior disposition and all
+retained evidence/accounting. A task stopped while awaiting I/O returns the
+typed `RuntimeTaskStopped` error and likewise preserves that prior disposition.
+Inspection with zero attempts reports pending dispositions and zero admission
+refusals; successful fresh admission can resume cleanup.
