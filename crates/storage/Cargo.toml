@@ -50,4 +50,5 @@ harness = false
 
 [[bench]]
 name = "wal_write_and_apply"
+name = "ooc_resident_index_probe"
 harness = false
