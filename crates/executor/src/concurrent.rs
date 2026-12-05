@@ -17,14 +17,13 @@ use hawdb_core::temporal::{pinned_statement_clock, with_optional_statement_clock
 use hawdb_core::{
     HawDBError, Result as HawDBResult, RuntimeCancellationReason, RuntimeTaskContext,
 };
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const ORDERED_STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(10);
@@ -72,18 +71,16 @@ impl SharedExecutorPool {
     }
 
     pub fn shared_bounded(worker_limit: NonZeroUsize) -> Result<Self, SharedExecutorPoolError> {
-        static SHARED: OnceLock<
-            Mutex<BTreeMap<usize, Result<SharedExecutorPool, SharedExecutorPoolError>>>,
-        > = OnceLock::new();
-        let worker_count = default_shared_worker_count().min(worker_limit);
-        let mut shared = SHARED
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        shared
-            .entry(worker_count.get())
-            .or_insert_with(|| Self::new(worker_count))
-            .clone()
+        static SHARED: OnceLock<Result<SharedExecutorPool, SharedExecutorPoolError>> =
+            OnceLock::new();
+        let base = SHARED
+            .get_or_init(|| Self::new(default_shared_worker_count()))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(Self {
+            inner: Arc::clone(&base.inner),
+            worker_count: base.worker_count.min(worker_limit),
+        })
     }
 
     pub fn worker_count(&self) -> usize {
@@ -164,39 +161,55 @@ impl BoundedExecutor {
             return inputs.iter().map(operation).collect();
         };
 
-        let worker_count = self.max_parallelism().min(inputs.len());
+        let worker_count = self
+            .max_parallelism()
+            .min(pool.worker_count())
+            .min(inputs.len());
+        if worker_count <= 1 {
+            return inputs.iter().map(operation).collect();
+        }
         let next = AtomicUsize::new(0);
-        let outputs = Mutex::new(
-            std::iter::repeat_with(|| None)
-                .take(inputs.len())
-                .collect::<Vec<Option<R>>>(),
-        );
+        let worker_outputs = Mutex::new(Vec::<Vec<(usize, R)>>::with_capacity(worker_count));
+        let per_worker_hint = inputs.len().div_ceil(worker_count);
 
         // Workers observe the caller's statement clock.
         let statement_clock = pinned_statement_clock();
         let run = || {
             rayon::scope(|scope| {
                 for _ in 0..worker_count {
-                    scope.spawn(|_| loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(input) = inputs.get(index) else {
-                            break;
-                        };
-                        let output =
-                            with_optional_statement_clock(statement_clock, || operation(input));
-                        outputs
-                            .lock()
-                            .expect("bounded executor output lock should not be poisoned")[index] =
-                            Some(output);
+                    scope.spawn(|_| {
+                        let mut local = Vec::with_capacity(per_worker_hint);
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(input) = inputs.get(index) else {
+                                break;
+                            };
+                            let output =
+                                with_optional_statement_clock(statement_clock, || operation(input));
+                            local.push((index, output));
+                        }
+                        if !local.is_empty() {
+                            worker_outputs
+                                .lock()
+                                .expect("bounded executor output lock should not be poisoned")
+                                .push(local);
+                        }
                     });
                 }
             });
         };
         pool.inner.install(run);
 
-        outputs
+        let mut ordered: Vec<Option<R>> = (0..inputs.len()).map(|_| None).collect();
+        for batch in worker_outputs
             .into_inner()
             .expect("bounded executor output lock should not be poisoned")
+        {
+            for (index, output) in batch {
+                ordered[index] = Some(output);
+            }
+        }
+        ordered
             .into_iter()
             .map(|output| output.expect("each bounded executor input must produce one output"))
             .collect()
@@ -231,38 +244,55 @@ impl BoundedExecutor {
             return Ok(output);
         };
 
-        let worker_count = self.max_parallelism().min(inputs.len());
+        let worker_count = self
+            .max_parallelism()
+            .min(pool.worker_count())
+            .min(inputs.len());
+        if worker_count <= 1 {
+            let output = inputs
+                .iter()
+                .map(|input| {
+                    context.checkpoint()?;
+                    Ok(operation(input))
+                })
+                .collect::<Result<Vec<_>, RuntimeCancellationReason>>()?;
+            context.checkpoint()?;
+            return Ok(output);
+        }
         let next = AtomicUsize::new(0);
         let stopped = Mutex::new(None);
-        let outputs = Mutex::new(
-            std::iter::repeat_with(|| None)
-                .take(inputs.len())
-                .collect::<Vec<Option<R>>>(),
-        );
+        let worker_outputs = Mutex::new(Vec::<Vec<(usize, R)>>::with_capacity(worker_count));
+        let per_worker_hint = inputs.len().div_ceil(worker_count);
 
         // Workers observe the caller's statement clock.
         let statement_clock = pinned_statement_clock();
         let run = || {
             rayon::scope(|scope| {
                 for _ in 0..worker_count {
-                    scope.spawn(|_| loop {
-                        if let Err(reason) = context.checkpoint() {
-                            let mut stopped = stopped.lock().expect(
-                                "bounded executor cancellation lock should not be poisoned",
-                            );
-                            stopped.get_or_insert(reason);
-                            break;
+                    scope.spawn(|_| {
+                        let mut local = Vec::with_capacity(per_worker_hint);
+                        loop {
+                            if let Err(reason) = context.checkpoint() {
+                                let mut stopped = stopped.lock().expect(
+                                    "bounded executor cancellation lock should not be poisoned",
+                                );
+                                stopped.get_or_insert(reason);
+                                break;
+                            }
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(input) = inputs.get(index) else {
+                                break;
+                            };
+                            let output =
+                                with_optional_statement_clock(statement_clock, || operation(input));
+                            local.push((index, output));
                         }
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(input) = inputs.get(index) else {
-                            break;
-                        };
-                        let output =
-                            with_optional_statement_clock(statement_clock, || operation(input));
-                        outputs
-                            .lock()
-                            .expect("bounded executor output lock should not be poisoned")[index] =
-                            Some(output);
+                        if !local.is_empty() {
+                            worker_outputs
+                                .lock()
+                                .expect("bounded executor output lock should not be poisoned")
+                                .push(local);
+                        }
                     });
                 }
             });
@@ -276,9 +306,16 @@ impl BoundedExecutor {
             return Err(reason);
         }
         context.checkpoint()?;
-        Ok(outputs
+        let mut ordered: Vec<Option<R>> = (0..inputs.len()).map(|_| None).collect();
+        for batch in worker_outputs
             .into_inner()
             .expect("bounded executor output lock should not be poisoned")
+        {
+            for (index, output) in batch {
+                ordered[index] = Some(output);
+            }
+        }
+        Ok(ordered
             .into_iter()
             .map(|output| output.expect("each bounded executor input must produce one output"))
             .collect())
@@ -312,112 +349,186 @@ impl BoundedExecutor {
             return run_sequential_index_stream(input_count, context, &operation, &mut consume);
         }
 
-        let window = OrderedWorkWindow {
-            state: Mutex::new(OrderedWorkState {
-                next_index: 0,
-                consumed_prefix: 0,
-                stopped: false,
-            }),
-            changed: Condvar::new(),
+        // At most `worker_count` indices are live in [consumed_prefix, consumed_prefix + worker_count)
+        // at any moment, so channel occupancy is strictly bounded by `worker_count` without
+        // paying `sync_channel` backpressure bookkeeping on every send/recv.
+        let dispatch = OrderedDispatch {
+            next_index: CachePadded(AtomicUsize::new(0)),
+            consumed_prefix: CachePadded(AtomicUsize::new(0)),
+            active_workers: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+            spawn_lock: Mutex::new(()),
         };
-        let (sender, receiver) = mpsc::sync_channel(worker_count);
-        let mut reorder = BTreeMap::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut reorder: Vec<Option<R>> = (0..worker_count).map(|_| None).collect();
+        let mut reorder_len = 0usize;
         let mut report = BoundedOrderedStreamReport::default();
 
         // Workers observe the caller's statement clock.
         let statement_clock = pinned_statement_clock();
         let result = pool.inner.in_place_scope(|scope| {
-            for _ in 0..worker_count {
-                let sender = sender.clone();
-                let window = &window;
-                let operation = &operation;
-                scope.spawn(move |_| {
-                    while let Some(index) =
-                        claim_ordered_index(window, input_count, worker_count, context)
-                    {
-                    if let Err(reason) = context_checkpoint(context) {
-                        let _ = sender.send(OrderedWorkerMessage::Stopped(reason));
-                        break;
-                    }
-                    let output = catch_unwind(AssertUnwindSafe(|| with_optional_statement_clock(statement_clock, || operation(index))))
-                        .unwrap_or_else(|_| {
-                            Err(HawDBError::Execution(format!(
-                                "bounded executor worker panicked at input index {index}"
-                            )))
-                        });
-                    if sender
-                        .send(OrderedWorkerMessage::Output(index, output))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    }
-                });
-            }
-            drop(sender);
+            let spawn_workers = |count: usize| {
+                for _ in 0..count {
+                    let sender = sender.clone();
+                    let dispatch = &dispatch;
+                    let operation = &operation;
+                    scope.spawn(move |_| loop {
+                        match try_claim_ordered_index(dispatch, input_count, worker_count, context)
+                        {
+                            OrderedClaim::Index(index) => {
+                                let output = catch_unwind(AssertUnwindSafe(|| {
+                                    with_optional_statement_clock(statement_clock, || {
+                                        operation(index)
+                                    })
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(HawDBError::Execution(format!(
+                                        "bounded executor worker panicked at input index {index}"
+                                    )))
+                                });
+                                if sender
+                                    .send(OrderedWorkerMessage::Output(index, output))
+                                    .is_err()
+                                {
+                                    retire_ordered_worker(dispatch);
+                                    break;
+                                }
+                            }
+                            OrderedClaim::Stopped(reason) => {
+                                let _ = sender.send(OrderedWorkerMessage::Stopped(reason));
+                                break;
+                            }
+                            OrderedClaim::Idle => break,
+                        }
+                    });
+                }
+            };
+
+            let initial = advance_and_reserve_ordered_workers(&dispatch, 0, input_count, worker_count);
+            spawn_workers(initial);
 
             let mut next_expected = 0usize;
             let result = 'receive: loop {
                 if let Err(reason) = context_checkpoint(context) {
                     break Err(runtime_stopped_error(reason));
                 }
-                match receiver.recv_timeout(ORDERED_STREAM_CHECK_INTERVAL) {
-                    Ok(OrderedWorkerMessage::Output(index, output)) => {
-                        let output = match output {
-                            Ok(output) => output,
-                            Err(error) => break Err(error),
-                        };
-                        if reorder.insert(index, output).is_some() {
-                            break Err(HawDBError::Execution(format!(
-                                "bounded executor produced duplicate output index {index}"
-                            )));
+                let mut polled = receiver.try_recv().ok();
+                if polled.is_none() {
+                    for _ in 0..ORDERED_WINDOW_SPIN_LIMIT {
+                        std::hint::spin_loop();
+                        if let Ok(message) = receiver.try_recv() {
+                            polled = Some(message);
+                            break;
                         }
-                        report.peak_reorder_entries =
-                            report.peak_reorder_entries.max(reorder.len());
-
-                        while let Some(output) = reorder.remove(&next_expected) {
-                            let control = match catch_unwind(AssertUnwindSafe(|| {
-                                consume(next_expected, output)
-                            }))
-                            .unwrap_or_else(|_| {
-                                Err(HawDBError::Execution(format!(
-                                    "bounded executor consumer panicked at input index {next_expected}"
-                                )))
-                            }) {
-                                Ok(control) => control,
+                    }
+                }
+                let mut current = match polled {
+                    Some(message) => message,
+                    None => {
+                        let first = if context.is_some() {
+                            receiver.recv_timeout(ORDERED_STREAM_CHECK_INTERVAL)
+                        } else {
+                            receiver.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                        };
+                        match first {
+                            Ok(message) => message,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                break Err(HawDBError::Execution(format!(
+                                    "bounded executor stopped after {next_expected} of {input_count} ordered outputs"
+                                )));
+                            }
+                        }
+                    }
+                };
+                let advanced_from = next_expected;
+                loop {
+                    match current {
+                        OrderedWorkerMessage::Output(index, output) => {
+                            let output = match output {
+                                Ok(output) => output,
                                 Err(error) => break 'receive Err(error),
                             };
-                            next_expected = next_expected.saturating_add(1);
-                            if control == BoundedOrderedStreamControl::Stop {
-                                report.stopped_early = true;
-                                break;
+                            if index < next_expected
+                                || index >= next_expected.saturating_add(worker_count)
+                            {
+                                break 'receive Err(HawDBError::Execution(format!(
+                                    "bounded executor produced out-of-window output index {index}"
+                                )));
                             }
-                            advance_ordered_prefix(&window, next_expected);
+                            let slot = index % worker_count;
+                            if reorder[slot].replace(output).is_some() {
+                                break 'receive Err(HawDBError::Execution(format!(
+                                    "bounded executor produced duplicate output index {index}"
+                                )));
+                            }
+                            reorder_len = reorder_len.saturating_add(1);
+                            report.peak_reorder_entries =
+                                report.peak_reorder_entries.max(reorder_len);
+
+                            let drained_from = next_expected;
+                            while let Some(output) = reorder[next_expected % worker_count].take() {
+                                reorder_len = reorder_len.saturating_sub(1);
+                                let control = match catch_unwind(AssertUnwindSafe(|| {
+                                    consume(next_expected, output)
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(HawDBError::Execution(format!(
+                                        "bounded executor consumer panicked at input index {next_expected}"
+                                    )))
+                                }) {
+                                    Ok(control) => control,
+                                    Err(error) => break 'receive Err(error),
+                                };
+                                next_expected = next_expected.saturating_add(1);
+                                if control == BoundedOrderedStreamControl::Stop {
+                                    report.stopped_early = true;
+                                    break;
+                                }
+                            }
+                            if report.stopped_early {
+                                break 'receive Ok(report);
+                            }
+                            if next_expected == input_count {
+                                break 'receive Ok(report);
+                            }
+                            if next_expected > drained_from {
+                                // Publish the opened window immediately for spinning workers;
+                                // the post-batch Dekker check below replenishes any retired ones.
+                                dispatch
+                                    .consumed_prefix
+                                    .0
+                                    .store(next_expected, Ordering::Release);
+                            }
                         }
-                        if report.stopped_early {
-                            break Ok(report);
-                        }
-                        if next_expected == input_count {
-                            break Ok(report);
+                        OrderedWorkerMessage::Stopped(reason) => {
+                            break 'receive Err(runtime_stopped_error(reason));
                         }
                     }
-                    Ok(OrderedWorkerMessage::Stopped(reason)) => {
-                        break Err(runtime_stopped_error(reason));
+                    match receiver.try_recv() {
+                        Ok(next_message) => current = next_message,
+                        Err(_) => break,
                     }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        break Err(HawDBError::Execution(format!(
-                            "bounded executor stopped after {next_expected} of {input_count} ordered outputs"
-                        )));
+                }
+                if next_expected > advanced_from {
+                    let replenish = advance_and_reserve_ordered_workers(
+                        &dispatch,
+                        next_expected,
+                        input_count,
+                        worker_count,
+                    );
+                    if replenish > 0 {
+                        spawn_workers(replenish);
                     }
                 }
             };
 
-            stop_ordered_window(&window);
+            stop_ordered_dispatch(&dispatch);
             if let Err(error) = &result {
                 cancel_resource_exhaustion(error, context);
             }
             drop(receiver);
+            drop(sender);
             result
         });
         match result {
@@ -442,20 +553,166 @@ pub(crate) struct BoundedOrderedStreamReport {
     pub(crate) stopped_early: bool,
 }
 
-struct OrderedWorkWindow {
-    state: Mutex<OrderedWorkState>,
-    changed: Condvar,
+const ORDERED_WINDOW_SPIN_LIMIT: u32 = 256;
+const ORDERED_WINDOW_YIELD_LIMIT: u32 = 32;
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+struct OrderedDispatch {
+    next_index: CachePadded<AtomicUsize>,
+    consumed_prefix: CachePadded<AtomicUsize>,
+    active_workers: AtomicUsize,
+    stopped: AtomicBool,
+    spawn_lock: Mutex<()>,
 }
 
-struct OrderedWorkState {
-    next_index: usize,
-    consumed_prefix: usize,
-    stopped: bool,
+enum OrderedClaim {
+    Index(usize),
+    Stopped(RuntimeCancellationReason),
+    Idle,
 }
 
 enum OrderedWorkerMessage<R> {
     Output(usize, HawDBResult<R>),
     Stopped(RuntimeCancellationReason),
+}
+
+fn try_claim_ordered_index(
+    dispatch: &OrderedDispatch,
+    input_count: usize,
+    worker_count: usize,
+    context: Option<&RuntimeTaskContext>,
+) -> OrderedClaim {
+    loop {
+        if dispatch.stopped.load(Ordering::Acquire) {
+            retire_ordered_worker(dispatch);
+            return OrderedClaim::Idle;
+        }
+        if let Err(reason) = context_checkpoint(context) {
+            dispatch.stopped.store(true, Ordering::Release);
+            retire_ordered_worker(dispatch);
+            return OrderedClaim::Stopped(reason);
+        }
+
+        let mut spins = 0u32;
+        let mut yields = 0u32;
+        loop {
+            if dispatch.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let next = dispatch.next_index.0.load(Ordering::Acquire);
+            if next >= input_count {
+                break;
+            }
+            let window_end = dispatch
+                .consumed_prefix
+                .0
+                .load(Ordering::Acquire)
+                .saturating_add(worker_count)
+                .min(input_count);
+            if next < window_end {
+                if dispatch
+                    .next_index
+                    .0
+                    .compare_exchange_weak(next, next + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return OrderedClaim::Index(next);
+                }
+                continue;
+            }
+            if spins < ORDERED_WINDOW_SPIN_LIMIT {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            if yields < ORDERED_WINDOW_YIELD_LIMIT {
+                yields += 1;
+                // Cooperatively run other Rayon pool work while giving the
+                // coordinator time to drain a ready prefix before retiring.
+                let _ = rayon::yield_now();
+                spins = 0;
+                continue;
+            }
+            break;
+        }
+
+        // Dekker handshake with `advance_and_reserve_ordered_workers`: decrement
+        // `active_workers` with SeqCst before re-checking `consumed_prefix` with
+        // SeqCst so a concurrent prefix advance can never miss a retiring worker.
+        let _guard = dispatch
+            .spawn_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if dispatch.stopped.load(Ordering::Acquire) {
+            dispatch.active_workers.fetch_sub(1, Ordering::SeqCst);
+            return OrderedClaim::Idle;
+        }
+        if let Err(reason) = context_checkpoint(context) {
+            dispatch.stopped.store(true, Ordering::Release);
+            dispatch.active_workers.fetch_sub(1, Ordering::SeqCst);
+            return OrderedClaim::Stopped(reason);
+        }
+        dispatch.active_workers.fetch_sub(1, Ordering::SeqCst);
+        let next = dispatch.next_index.0.load(Ordering::SeqCst);
+        let window_end = dispatch
+            .consumed_prefix
+            .0
+            .load(Ordering::SeqCst)
+            .saturating_add(worker_count)
+            .min(input_count);
+        if next < window_end {
+            dispatch.active_workers.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        return OrderedClaim::Idle;
+    }
+}
+
+fn advance_and_reserve_ordered_workers(
+    dispatch: &OrderedDispatch,
+    consumed_prefix: usize,
+    input_count: usize,
+    worker_count: usize,
+) -> usize {
+    dispatch
+        .consumed_prefix
+        .0
+        .store(consumed_prefix, Ordering::SeqCst);
+    if dispatch.active_workers.load(Ordering::SeqCst) == worker_count {
+        return 0;
+    }
+    let _guard = dispatch
+        .spawn_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if dispatch.stopped.load(Ordering::Acquire) {
+        return 0;
+    }
+    let next = dispatch.next_index.0.load(Ordering::SeqCst);
+    let window_end = consumed_prefix
+        .saturating_add(worker_count)
+        .min(input_count);
+    let available = window_end.saturating_sub(next);
+    let active = dispatch.active_workers.load(Ordering::SeqCst);
+    let needed = available.min(worker_count.saturating_sub(active));
+    if needed > 0 {
+        dispatch.active_workers.fetch_add(needed, Ordering::SeqCst);
+    }
+    needed
+}
+
+fn retire_ordered_worker(dispatch: &OrderedDispatch) {
+    let _guard = dispatch
+        .spawn_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    dispatch.active_workers.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn stop_ordered_dispatch(dispatch: &OrderedDispatch) {
+    dispatch.stopped.store(true, Ordering::Release);
 }
 
 fn run_sequential_index_stream<R, F, C>(
@@ -509,48 +766,6 @@ fn cancel_resource_exhaustion(error: &HawDBError, context: Option<&RuntimeTaskCo
     }
 }
 
-fn claim_ordered_index(
-    window: &OrderedWorkWindow,
-    input_count: usize,
-    worker_count: usize,
-    context: Option<&RuntimeTaskContext>,
-) -> Option<usize> {
-    let mut state = lock_recover(&window.state);
-    loop {
-        if state.stopped || context_checkpoint(context).is_err() {
-            state.stopped = true;
-            window.changed.notify_all();
-            return None;
-        }
-        let window_end = state.consumed_prefix.saturating_add(worker_count);
-        if state.next_index < input_count && state.next_index < window_end {
-            let index = state.next_index;
-            state.next_index = state.next_index.saturating_add(1);
-            return Some(index);
-        }
-        if state.next_index == input_count {
-            return None;
-        }
-        let (next_state, _) = window
-            .changed
-            .wait_timeout(state, ORDERED_STREAM_CHECK_INTERVAL)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state = next_state;
-    }
-}
-
-fn advance_ordered_prefix(window: &OrderedWorkWindow, consumed_prefix: usize) {
-    let mut state = lock_recover(&window.state);
-    state.consumed_prefix = state.consumed_prefix.max(consumed_prefix);
-    window.changed.notify_all();
-}
-
-fn stop_ordered_window(window: &OrderedWorkWindow) {
-    let mut state = lock_recover(&window.state);
-    state.stopped = true;
-    window.changed.notify_all();
-}
-
 fn context_checkpoint(
     context: Option<&RuntimeTaskContext>,
 ) -> Result<(), RuntimeCancellationReason> {
@@ -563,12 +778,6 @@ fn runtime_checkpoint(context: Option<&RuntimeTaskContext>) -> HawDBResult<()> {
 
 fn runtime_stopped_error(reason: RuntimeCancellationReason) -> HawDBError {
     HawDBError::RuntimeTaskStopped(reason)
-}
-
-fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Default for BoundedExecutor {
@@ -710,5 +919,87 @@ mod tests {
 
         assert_eq!(result, Err(RuntimeCancellationReason::Cancelled));
         assert_eq!(visited.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_bounded_reuses_single_process_wide_rayon_pool() {
+        let default_pool = SharedExecutorPool::shared_default().unwrap();
+        let one = SharedExecutorPool::shared_bounded(NonZeroUsize::MIN).unwrap();
+        let two = SharedExecutorPool::shared_bounded(NonZeroUsize::new(2).unwrap()).unwrap();
+        let four = SharedExecutorPool::shared_bounded(NonZeroUsize::new(4).unwrap()).unwrap();
+
+        assert!(std::sync::Arc::ptr_eq(&default_pool.inner, &one.inner));
+        assert!(std::sync::Arc::ptr_eq(&default_pool.inner, &two.inner));
+        assert!(std::sync::Arc::ptr_eq(&default_pool.inner, &four.inner));
+        assert_eq!(one.worker_count(), 1);
+        assert_eq!(two.worker_count(), default_pool.worker_count().min(2));
+        assert_eq!(four.worker_count(), default_pool.worker_count().min(4));
+    }
+
+    #[test]
+    fn ordered_stream_event_driven_avoids_pool_starvation_under_concurrent_callers() {
+        let pool = SharedExecutorPool::new(NonZeroUsize::new(2).unwrap()).unwrap();
+        let mut handles = Vec::new();
+        for caller in 0..4usize {
+            let pool = pool.clone();
+            handles.push(std::thread::spawn(move || {
+                let executor = BoundedExecutor::with_pool(NonZeroUsize::new(2).unwrap(), pool);
+                let mut seen = Vec::new();
+                let report = executor
+                    .try_for_each_index_ordered(
+                        16,
+                        None,
+                        |index| {
+                            if index % 4 == 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Ok((caller, index * 3))
+                        },
+                        |index, value| {
+                            assert_eq!(value, (caller, index * 3));
+                            seen.push(index);
+                            Ok(super::BoundedOrderedStreamControl::Continue)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(seen, (0..16).collect::<Vec<_>>());
+                assert!(report.peak_reorder_entries <= 2);
+                assert!(!report.stopped_early);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ordered_stream_ring_buffer_handles_wraparound_and_early_stop() {
+        let pool = SharedExecutorPool::new(NonZeroUsize::new(4).unwrap()).unwrap();
+        let executor = BoundedExecutor::with_pool(NonZeroUsize::new(4).unwrap(), pool);
+        let mut seen = Vec::new();
+        let report = executor
+            .try_for_each_index_ordered(
+                32,
+                None,
+                |index| {
+                    if index % 4 == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Ok(index + 100)
+                },
+                |index, value| {
+                    assert_eq!(value, index + 100);
+                    seen.push(index);
+                    if index == 19 {
+                        Ok(super::BoundedOrderedStreamControl::Stop)
+                    } else {
+                        Ok(super::BoundedOrderedStreamControl::Continue)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, (0..20).collect::<Vec<_>>());
+        assert!(report.stopped_early);
+        assert!(report.peak_reorder_entries <= 4);
     }
 }

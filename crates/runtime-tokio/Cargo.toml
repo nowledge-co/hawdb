@@ -14,3 +14,7 @@ hawdb-qos = { path = "../qos", version = "0.44.0" }
 hawdb-scheduler = { path = "../scheduler", version = "0.44.0" }
 hawdb-storage = { path = "../storage", version = "0.44.0" }
 tokio = { version = "1.49", features = ["rt-multi-thread", "sync", "time"] }
+
+[[bench]]
+name = "runtime_scheduler_hotpaths"
+harness = false
