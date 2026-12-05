@@ -8073,6 +8073,7 @@ mod initial_import_checkpoint_tests;
 mod live_overlay_report_tests;
 mod missing_search_projection_tests;
 mod object_reclamation_tests;
+mod off_lock_checkpoint_tests;
 mod qualified_search_epoch_tests;
 mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;

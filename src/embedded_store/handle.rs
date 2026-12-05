@@ -750,10 +750,10 @@ impl EmbeddedStoreHandle {
         // No pre-admitted columnar shadow (#2070): like the automatic owner
         // and `Database::checkpoint_context`, an enabled shadow build admits
         // its own builder reservation once the checkpoint is published.
-        self.write_store()?
-            .graph_mut()
-            .database_mut()
-            .checkpoint_with_admission(crate::api::CheckpointAdmission::Admitted(&mut admission))
+        // Run checkpoint serialization and fsync off `write_store()` (#2203)
+        // so concurrent readers and writers are not blocked during preparation.
+        self.run_off_lock_checkpoint(task_context, &mut admission, false)?;
+        Ok(())
     }
 
     /// Publishes a pending relational schema checkpoint through the admitted
@@ -825,13 +825,66 @@ impl EmbeddedStoreHandle {
         };
         let mut admission = self.admit_explicit_checkpoint(task_context, plan_source)?;
         task_context.checkpoint()?;
-        self.write_store()?
-            .graph_mut()
-            .database_mut()
-            .settle_pending_schema_checkpoints_internal(
-                None,
-                crate::api::CheckpointAdmission::Admitted(&mut admission),
+        self.run_off_lock_checkpoint(task_context, &mut admission, true)
+    }
+
+    /// Runs explicit checkpoint preparation off the exclusive `write_store()`
+    /// lock (#2203): captures an immutable COW source under a brief write
+    /// guard, releases the guard while `source.prepare_with` serializes and
+    /// fsyncs artifacts, then reacquires briefly to publish and refresh
+    /// `PublishedCanonicalRead`.
+    fn run_off_lock_checkpoint(
+        &self,
+        task_context: &RuntimeTaskContext,
+        admission: &mut hawdb_storage::background::ExplicitCheckpointAdmission,
+        only_if_schema_pending: bool,
+    ) -> Result<bool> {
+        let _checkpoint_serial = self.concurrent.lock_checkpoint_serial()?;
+        task_context.checkpoint()?;
+        let started = hawdb_core::time::Instant::now();
+        let (source, durable, pending_epoch, _descriptor_operation) = {
+            let mut store = self.lock_store_for_checkpoint()?;
+            let database = store.graph_mut().database_mut();
+            if only_if_schema_pending && !database.relational_row_schema_checkpoint_required()? {
+                admission.release_unused_floor();
+                return Ok(false);
+            }
+            let (source, durable, commit_epoch, descriptor_operation) =
+                database.begin_off_lock_checkpoint()?;
+            (
+                source,
+                durable,
+                only_if_schema_pending.then_some(commit_epoch),
+                descriptor_operation,
             )
+        };
+        let mut explicit = crate::api::ExplicitCheckpointWork::Admitted(
+            crate::api::ExplicitAdmissionRef::Borrowed(admission),
+        );
+        let prepared = source.prepare_with(&mut explicit)?;
+        let reclamation_work = explicit.reclamation_work_context();
+
+        let mut store = self.lock_store_for_checkpoint()?;
+        let database = store.graph_mut().database_mut();
+        let result = match prepared {
+            Some(prepared) => database.publish_prepared_checkpoint(prepared),
+            None => {
+                database.finish_noop_checkpoint(&reclamation_work)?;
+                Ok(())
+            }
+        };
+        admission.release_unused_floor();
+        database.record_explicit_maintenance(Some(admission))?;
+        if durable {
+            database.record_checkpoint_telemetry(started, result.is_ok())?;
+        }
+        result?;
+        if let Some(pending_epoch) = pending_epoch
+            && database.current_commit_epoch()? == pending_epoch
+        {
+            database.ensure_schema_checkpoint_settled()?;
+        }
+        Ok(true)
     }
 
     /// The single explicit maintenance admission of a typed checkpoint
@@ -2802,6 +2855,31 @@ impl EmbeddedStoreHandle {
         Ok(EmbeddedStoreWriteGuard {
             store,
             _exclusive: Some(exclusive),
+            retired: None,
+            published: &self.published_read,
+            read_publication_failed: &self.read_publication_failed,
+        })
+    }
+
+    /// Acquires the short commit-publication write lock (`self.inner`) without
+    /// taking `exclusive_database_lease()`, matching `MemDatabaseOwner::lock()`
+    /// so concurrent MVCC transactions never wait on or deadlock against a
+    /// database-wide lock during checkpoint capture or publication (#2203).
+    fn lock_store_for_checkpoint(&self) -> Result<EmbeddedStoreWriteGuard<'_>> {
+        let poisoned =
+            || HawDBError::StorageIntegrity("canonical read publication is poisoned".into());
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        let store = self.inner.write().map_err(|_| {
+            HawDBError::Execution("nowledge mem embedded store write lock poisoned".to_string())
+        })?;
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        Ok(EmbeddedStoreWriteGuard {
+            store,
+            _exclusive: None,
             retired: None,
             published: &self.published_read,
             read_publication_failed: &self.read_publication_failed,
