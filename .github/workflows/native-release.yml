@@ -143,6 +143,7 @@ jobs:
         if: runner.os != 'Windows'
         uses: ./.github/actions/native-bazel
         with:
+          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
           scope: native-release
       - name: Restore native Windows Bazel toolchain and caches
         id: windows-bazel

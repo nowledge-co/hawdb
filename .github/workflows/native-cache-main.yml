@@ -41,6 +41,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/native-bazel
         with:
+          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
           scope: native-release
       - name: Build release-profile action outputs
         run: >-

@@ -69,6 +69,7 @@ jobs:
           python-version: "3.12"
       - uses: ./.github/actions/native-bazel
         with:
+          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
           scope: ios-release
       - uses: ./.github/actions/native-cargo-cache
         with:

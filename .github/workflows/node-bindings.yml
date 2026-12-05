@@ -134,6 +134,7 @@ jobs:
         if: runner.os != 'Windows'
         uses: ./.github/actions/native-bazel
         with:
+          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
           scope: node
       - name: Configure cached Windows Bazel
         id: windows-bazel

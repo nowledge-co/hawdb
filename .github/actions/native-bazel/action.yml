@@ -1,6 +1,9 @@
 name: Cached native Bazel
 description: Configure isolated GCS action caching and native dependency caches
 inputs:
+  workload-identity-provider:
+    description: Dedicated HawDB cache provider supplied by the caller
+    required: true
   scope:
     description: Workflow/profile label for diagnostics; action hashes own compatibility
     required: true
@@ -19,7 +22,7 @@ runs:
       if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
       with:
-        workload_identity_provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
         project_id: ci-cd-503413
     - name: Verify bucket read and write boundaries
       if: steps.auth.outcome == 'success'
