@@ -38,8 +38,9 @@
 //! (`permission_denied` or `read_only_filesystem`) and `"path"` when the
 //! engine knew which file or directory was refused; a Windows file held by
 //! another process reports `storage_file_in_use` with reason `file_in_use`
-//! (not retryable; back off and repeat the call, unless later writes report
-//! `storage_writes_fenced`, which requires a reopen).
+//! and, like the other refusals, `"path"` (#2220) (not retryable; back off
+//! and repeat the call, unless later writes report `storage_writes_fenced`,
+//! which requires a reopen).
 //! A `storage_writes_fenced` error (the handle refuses further writes after a
 //! storage failure left its on-disk state uncertain; reads continue; not
 //! retryable on this handle: close it and open the database again) carries
