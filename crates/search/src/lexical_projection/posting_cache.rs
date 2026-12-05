@@ -4,6 +4,7 @@
 //! Optional query-local reuse between corpus statistics and posting streams.
 
 use super::*;
+use std::collections::{HashMap, VecDeque};
 
 type Key = (usize, u64, u64, u64);
 type Dictionary = fst::Map<PostingDictionaryBytes>;
@@ -32,6 +33,13 @@ impl DictionaryStorage {
         };
         Some(dictionary.into_fst().into_inner().bytes)
     }
+
+    pub(super) fn shared(&self) -> Option<Arc<Dictionary>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Shared(dictionary) => Some(Arc::clone(dictionary)),
+        }
+    }
 }
 
 struct Entry {
@@ -42,8 +50,22 @@ struct Entry {
 
 #[derive(Default)]
 struct Entries {
-    values: BTreeMap<Key, Entry>,
+    values: HashMap<Key, Entry>,
+    order: VecDeque<Key>,
     bytes: usize,
+}
+
+impl Entries {
+    fn evict_to_fit(&mut self, max_bytes: usize) {
+        while self.bytes > max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.values.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
 }
 
 /// Scoped to one query over its pinned readers. A reader address is only an
@@ -51,15 +73,18 @@ struct Entries {
 pub(crate) struct PostingBlockCache {
     entries: RefCell<Entries>,
     limit: usize,
+    effective_limit: std::cell::Cell<usize>,
     accepting: std::cell::Cell<bool>,
 }
 
 impl PostingBlockCache {
     pub(crate) fn new(working_bytes: usize) -> Self {
+        let limit = (working_bytes / 8).min(2 * 1024 * 1024);
         Self {
             entries: RefCell::default(),
-            limit: (working_bytes / 8).min(2 * 1024 * 1024),
-            accepting: std::cell::Cell::new(true),
+            limit,
+            effective_limit: std::cell::Cell::new(limit),
+            accepting: std::cell::Cell::new(limit > 0),
         }
     }
 
@@ -106,11 +131,13 @@ impl PostingBlockCache {
         let mut entries = self.entries.borrow_mut();
         let key = Self::key(reader, block);
         let limit = self
-            .limit
+            .effective_limit
+            .get()
             .min(usize::try_from(reader.config.query_memory_bytes.get() / 8).unwrap_or(usize::MAX));
-        if entries.values.contains_key(&key) || bytes > limit.saturating_sub(entries.bytes) {
+        if entries.values.contains_key(&key) || bytes > limit {
             return DictionaryStorage::Owned(dictionary);
         }
+        entries.evict_to_fit(limit.saturating_sub(bytes));
         // Reuse is optional: a cache must never turn a successful bounded query
         // into a refusal. The stream's existing workspace funds borrowed blocks.
         let memory = match context.map(|query| query.memory.reserve(bytes)).transpose() {
@@ -126,6 +153,7 @@ impl PostingBlockCache {
                 _memory: memory,
             },
         );
+        entries.order.push_back(key);
         entries.bytes += bytes;
         DictionaryStorage::Shared(dictionary)
     }
@@ -134,6 +162,7 @@ impl PostingBlockCache {
         let address = std::ptr::from_ref(reader) as usize;
         let mut entries = self.entries.borrow_mut();
         entries.values.retain(|key, _| key.0 != address);
+        entries.order.retain(|key| key.0 != address);
         entries.bytes = entries.values.values().map(|entry| entry.bytes).sum();
     }
 
@@ -143,10 +172,17 @@ impl PostingBlockCache {
     }
 
     pub(super) fn prepare_scoring(&self, workspace: u64, budget: u64) {
-        self.accepting.set(false);
-        if workspace.saturating_add(self.entries.borrow().bytes as u64) > budget {
-            self.clear();
+        // Keep bounded multi-slot block caching active during scoring within
+        // remaining headroom so multi-term queries spanning multiple blocks do
+        // not thrash the single-slot `PostingReadBuffer` (#2210).
+        let headroom = usize::try_from(budget.saturating_sub(workspace)).unwrap_or(usize::MAX);
+        let scoring_limit = self.limit.min(headroom);
+        self.effective_limit.set(scoring_limit);
+        let mut entries = self.entries.borrow_mut();
+        if entries.bytes > scoring_limit {
+            entries.evict_to_fit(scoring_limit);
         }
+        self.accepting.set(scoring_limit > 0);
     }
 
     pub(crate) fn reclaim_on_refusal<T>(
