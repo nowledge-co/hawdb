@@ -5,6 +5,7 @@
 
 use super::*;
 use hawdb_core::RuntimeMemoryTarget;
+use std::sync::atomic::AtomicU8;
 use std::sync::Weak;
 
 const RECOVERY_DELAY: Duration = Duration::from_millis(250);
@@ -12,6 +13,7 @@ const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub(super) struct GovernorMemoryTarget {
     governor: Weak<RuntimeGovernorInner>,
+    current_shift: AtomicU8,
     recovery: Mutex<Recovery>,
 }
 
@@ -41,6 +43,7 @@ impl GovernorMemoryTarget {
     pub(super) fn new(governor: &Arc<RuntimeGovernorInner>) -> Self {
         Self {
             governor: Arc::downgrade(governor),
+            current_shift: AtomicU8::new(0),
             recovery: Mutex::new(Recovery::default()),
         }
     }
@@ -51,19 +54,11 @@ impl RuntimeMemoryTarget for GovernorMemoryTarget {
         let Some(governor) = self.governor.upgrade() else {
             return hard_limit;
         };
-        let (pressure, policy) = {
-            let state = mutex_lock(&governor.state);
-            (
-                state.resources.memory.pressure,
-                state.process_memory_policy.clone(),
-            )
-        };
-        let mut shift = match pressure {
-            RuntimeMemoryPressure::Critical => 2,
-            RuntimeMemoryPressure::Elevated => 1,
-            RuntimeMemoryPressure::Normal | RuntimeMemoryPressure::Unknown => 0,
-        };
-        if let Some(policy) = policy {
+        let (mut shift, has_policy) = governor.memory_target_hint();
+        if shift == 0 && !has_policy && self.current_shift.load(Ordering::Acquire) == 0 {
+            return hard_limit;
+        }
+        if has_policy && let Some(policy) = &governor.process_memory_policy {
             let snapshot = policy.snapshot();
             // Admission also pauses for stale/missing samples. Distinguish
             // unavailable feedback from a current sample reporting pressure.
@@ -76,6 +71,7 @@ impl RuntimeMemoryTarget for GovernorMemoryTarget {
             });
         }
         let shift = mutex_lock(&self.recovery).observe(shift, Instant::now());
+        self.current_shift.store(shift as u8, Ordering::Release);
         hard_limit >> shift
     }
 }
@@ -181,8 +177,9 @@ mod tests {
         let child = task.child();
         let maintenance = background.bind_task_context(RuntimeTaskContext::default());
         assert_eq!(task.working_memory_target(4096), 4096);
-        mutex_lock(&governor.inner.state).resources.memory.pressure =
-            RuntimeMemoryPressure::Critical;
+        let mut critical = governor.snapshot().resources;
+        critical.memory.pressure = RuntimeMemoryPressure::Critical;
+        governor.update_resources(critical);
         assert_eq!(task.working_memory_target(4096), 1024);
         assert_eq!(child.working_memory_target(4096), 1024);
         assert_eq!(maintenance.working_memory_target(4096), 1024);
@@ -197,10 +194,50 @@ mod tests {
                 .working_memory_target(4096),
             1024
         );
-        mutex_lock(&governor.inner.state).resources.memory.pressure = RuntimeMemoryPressure::Normal;
+        let mut normal = critical;
+        normal.memory.pressure = RuntimeMemoryPressure::Normal;
+        governor.update_resources(normal);
         assert_eq!(child.working_memory_target(4096), 1024);
         drop(background);
         drop(permit);
         assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    }
+
+    #[test]
+    fn lock_free_target_completes_while_governor_state_lock_is_held() {
+        let resources = RuntimeResourceSnapshot::from_parts(
+            crate::RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            crate::RuntimeMemorySnapshot::from_limits(
+                Some(1 << 30),
+                Some(1 << 30),
+                None,
+                None,
+                None,
+            ),
+        );
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig::shared_host(),
+            resources,
+            IoConcurrencyBudget::new(4, 1),
+        );
+        let permit = governor
+            .try_admit(RuntimeWorkRequest::foreground_query(256 * 1024, 0))
+            .unwrap();
+        let task = permit.bind_task_context(RuntimeTaskContext::default());
+        let state_guard = mutex_lock(&governor.inner.state);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = scope.spawn(move || {
+                let target = task.working_memory_target(4096);
+                tx.send(target).unwrap();
+            });
+            let received = rx.recv_timeout(Duration::from_secs(5));
+            drop(state_guard);
+            handle.join().unwrap();
+            assert_eq!(
+                received.expect("working_memory_target must not acquire governor.state"),
+                4096
+            );
+        });
     }
 }

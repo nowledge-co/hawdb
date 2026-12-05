@@ -1094,6 +1094,9 @@ impl LocalQosScheduler {
     }
 
     pub fn admit(&self, request: &WorkRequest) -> QosAdmission {
+        if request.priority == WorkPriority::Foreground {
+            return self.inner.policy.foreground_admission();
+        }
         self.inner.policy.admit(&self.inner.state(), request)
     }
 
@@ -1182,6 +1185,11 @@ impl LocalQosScheduler {
         request: &WorkRequest,
         batch: Option<&Arc<BatchSlot>>,
     ) -> (QosAdmission, LocalQosState) {
+        if request.priority == WorkPriority::Foreground {
+            let admission = self.inner.policy.foreground_admission();
+            unstable::record_thread_admission(std::time::Duration::ZERO);
+            return (admission, LocalQosState::default());
+        }
         let admission_started = Instant::now();
         let (admission, reclaimed, refused_state) = {
             let mut state = self.inner.lock();
