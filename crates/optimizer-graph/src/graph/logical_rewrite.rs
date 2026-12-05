@@ -94,15 +94,15 @@ fn rewrite_logical_plan_with_pass_limit(
 
     for pass in 1..=max_passes {
         let mut pass_events = Vec::new();
-        let next = rewrite_bottom_up(current.clone(), &mut pass_events);
-        if next == current {
+        let next = rewrite_bottom_up(current, &mut pass_events);
+        if pass_events.is_empty() {
             let applied_rules = events.len();
             return LogicalRewriteOutput {
                 trace: LOGICAL_REWRITE_STAGE.trace(
-                    StageStats::new(input_count, logical_node_count(&current))
+                    StageStats::new(input_count, logical_node_count(&next))
                         .with_rule_counts(applied_rules, 0),
                 ),
-                plan: current,
+                plan: next,
                 events,
                 warning: None,
             };

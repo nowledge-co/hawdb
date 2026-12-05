@@ -719,6 +719,18 @@ pub fn stream_node_projection_scan_batches(
     observer: &dyn ExecutionObserver,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_node_projection_scan_batches_filtered(spec, context, observer, None, emit)
+}
+
+pub type BindingPredicate<'a> = &'a mut dyn FnMut(&Binding) -> Result<bool>;
+
+pub fn stream_node_projection_scan_batches_filtered(
+    spec: NodeProjectionScanSpec<'_>,
+    context: NodeScanContext<'_>,
+    observer: &dyn ExecutionObserver,
+    mut post_filter: Option<BindingPredicate<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let source_account = context.source_account();
     let context = NodeScanContext {
         memory_account: &source_account,
@@ -753,6 +765,7 @@ pub fn stream_node_projection_scan_batches(
     };
     if resident_scan.is_some()
         && spec.predicate.is_none()
+        && post_filter.is_none()
         && !spec.items.is_empty()
         && spec.items.iter().all(|item| match &item.expression {
             ProjectionExpression::Property { variable, property } => {
@@ -784,6 +797,9 @@ pub fn stream_node_projection_scan_batches(
         observer,
     )?;
     let graph = context.expression_graph(observer);
+    let prepared_spec_predicate = spec
+        .predicate
+        .map(|predicate| crate::expression::PreparedPredicate::new(predicate, context.catalog));
     let mut visit = |node: ProjectedNodeRecord| {
         runtime_checkpoint(context.task_context)?;
         visited = visited.saturating_add(1);
@@ -796,9 +812,8 @@ pub fn stream_node_projection_scan_batches(
             return Ok(ScanControl::Continue);
         }
         let binding = node_binding(spec.variable, node);
-        if let Some(predicate) = spec.predicate
-            && !evaluate_predicate_with_context(
-                predicate,
+        if let Some(predicate) = prepared_spec_predicate.as_ref()
+            && !predicate.evaluate_with_context(
                 context.catalog,
                 context.store,
                 &binding,
@@ -812,7 +827,37 @@ pub fn stream_node_projection_scan_batches(
         {
             return Ok(ScanControl::Continue);
         }
-        let control = if spec.items.is_empty() {
+        let control = if let Some(filter) = post_filter.as_deref_mut() {
+            let projected_binding = if spec.items.is_empty() {
+                binding
+            } else {
+                let (values, layout) = prepare_borrowed_projection(
+                    spec.items,
+                    context.memory_account,
+                    None,
+                    |expression| {
+                        prepared.evaluate_in_graph(
+                            expression,
+                            context.catalog,
+                            &binding,
+                            Some(context.memory_account),
+                            observer,
+                            Some(&graph),
+                        )
+                    },
+                )?;
+                let owned = values
+                    .into_iter()
+                    .map(|(name, value)| (name, value.into_owned()))
+                    .collect();
+                drop(layout);
+                Binding::values(owned)
+            };
+            if !filter(&projected_binding)? {
+                return Ok(ScanControl::Continue);
+            }
+            batch.push(projected_binding, emit)?
+        } else if spec.items.is_empty() {
             batch.push(binding, emit)?
         } else if let Some(projection) = &small_projection {
             projection.push(
@@ -1184,6 +1229,17 @@ pub fn stream_node_access_batches(
     context: NodeScanContext<'_>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_node_access_batches_filtered(variable, label, access, context, &mut |_| Ok(true), emit)
+}
+
+pub fn stream_node_access_batches_filtered(
+    variable: &str,
+    label: &str,
+    access: &NodeProjectionAccess,
+    context: NodeScanContext<'_>,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let Some(label_id) = context.catalog.label_id(label) else {
         return Ok(BatchControl::Continue);
     };
@@ -1194,7 +1250,7 @@ pub fn stream_node_access_batches(
             property_filter: None,
         },
         context,
-        &mut |_| Ok(true),
+        predicate,
         emit,
         |admit, consumer| {
             context
@@ -1202,6 +1258,13 @@ pub fn stream_node_access_batches(
                 .visit_nodes_by_access_with_allocation(label_id, access, admit, consumer)
         },
     )
+}
+
+pub struct IndexNodeSeekSpec<'a> {
+    pub variable: &'a str,
+    pub label: &'a str,
+    pub property: &'a str,
+    pub values: &'a [Value],
 }
 
 pub fn stream_index_node_seek_batches(
@@ -1213,10 +1276,38 @@ pub fn stream_index_node_seek_batches(
     observer: &dyn ExecutionObserver,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_seek_batches_filtered(
+        IndexNodeSeekSpec {
+            variable,
+            label,
+            property,
+            values,
+        },
+        context,
+        observer,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub fn stream_index_node_seek_batches_filtered(
+    spec: IndexNodeSeekSpec<'_>,
+    context: NodeScanContext<'_>,
+    observer: &dyn ExecutionObserver,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    let IndexNodeSeekSpec {
+        variable,
+        label,
+        property,
+        values,
+    } = spec;
     let Some(label_id) = context.catalog.label_id(label) else {
         return Ok(BatchControl::Continue);
     };
     let mut matched = 0usize;
+    let mut accepted = 0usize;
     let _access_copy = owned::admit_access_copy(
         context.memory_account,
         context.task_context,
@@ -1234,9 +1325,13 @@ pub fn stream_index_node_seek_batches(
             property_filter: None,
         },
         context,
-        &mut |_| {
+        &mut |binding| {
             matched = matched.saturating_add(1);
-            Ok(true)
+            let keep = predicate(binding)?;
+            if keep {
+                accepted = accepted.saturating_add(1);
+            }
+            Ok(keep)
         },
         emit,
         |admit, consumer| {
@@ -1246,6 +1341,7 @@ pub fn stream_index_node_seek_batches(
         },
     )?;
     let candidate_count_before_pruning = context.store.node_count_for_label(Some(label_id));
+    let output_count = accepted.min(context.execution_limit.output_rows.unwrap_or(usize::MAX));
     observer.record_scan_pruning_report(ScanPruningReport {
         target_kind: ScanPruningTargetKind::Node,
         label_id: Some(label_id),
@@ -1264,8 +1360,8 @@ pub fn stream_index_node_seek_batches(
         candidate_count_before_pruning,
         pruned_candidate_count: candidate_count_before_pruning.saturating_sub(matched),
         candidate_count_before_filter: matched,
-        output_count: matched.min(context.execution_limit.output_rows.unwrap_or(usize::MAX)),
-        filtered_out_count: 0,
+        output_count,
+        filtered_out_count: matched.saturating_sub(accepted),
     });
     Ok(control)
 }
@@ -1276,6 +1372,26 @@ pub fn stream_index_node_union_seek_batches(
     branches: &[ExactPropertySeekBranch],
     context: NodeScanContext<'_>,
     observer: &dyn ExecutionObserver,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
+    stream_index_node_union_seek_batches_filtered(
+        variable,
+        label,
+        branches,
+        context,
+        observer,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub fn stream_index_node_union_seek_batches_filtered(
+    variable: &str,
+    label: &str,
+    branches: &[ExactPropertySeekBranch],
+    context: NodeScanContext<'_>,
+    observer: &dyn ExecutionObserver,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let Some(label_id) = context.catalog.label_id(label) else {
@@ -1304,6 +1420,9 @@ pub fn stream_index_node_union_seek_batches(
         &mut |binding| {
             let id = binding.nodes[variable].id;
             if !seen.try_insert(id)? {
+                return Ok(false);
+            }
+            if !predicate(binding)? {
                 return Ok(false);
             }
             emitted = emitted.saturating_add(1);
@@ -1344,7 +1463,7 @@ pub fn stream_index_node_union_seek_batches(
         pruned_candidate_count: candidate_count_before_pruning.saturating_sub(seen.len()),
         candidate_count_before_filter: seen.len(),
         output_count: emitted,
-        filtered_out_count: 0,
+        filtered_out_count: seen.len().saturating_sub(emitted),
     });
     Ok(control)
 }

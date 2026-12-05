@@ -127,6 +127,18 @@ impl<K: Eq, V> HashGroups<K, V> {
         None
     }
 
+    pub(super) fn find_index(&self, key: &HashedKey<K>) -> Option<usize> {
+        self.find(key)
+    }
+
+    pub(super) fn value(&self, index: usize) -> &V {
+        &self.entries[index].value
+    }
+
+    pub(super) fn value_mut(&mut self, index: usize) -> &mut V {
+        &mut self.entries[index].value
+    }
+
     pub(super) fn get(&self, key: &HashedKey<K>) -> Option<&V> {
         self.find(key).map(|index| &self.entries[index].value)
     }
