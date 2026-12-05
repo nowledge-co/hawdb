@@ -36,6 +36,8 @@ const PAGE_BYTES: usize = 4096;
 
 #[path = "tests/admission.rs"]
 mod admission;
+#[path = "tests/descriptor_cache.rs"]
+mod descriptor_cache;
 
 #[test]
 fn descriptor_exhaustion_preserves_demand_reader_for_retry() {
