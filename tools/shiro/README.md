@@ -412,3 +412,52 @@ checkpoint contract as optimizer campaigns. Resume validates the protocol,
 seed, configured case count, steps per case, shard identity, and the exact
 completed case prefix before continuing, so it cannot silently combine cases
 from different campaigns.
+
+### WAL recovery cases and retained evidence
+
+The `shiro-storage` WAL oracle uses protocol `hawdb-wal-tail-recovery-fuzz-v2`.
+Its 64-seed matrix covers eight cut classes, materialized/out-of-core storage,
+checkpoint/no-checkpoint histories and both durability policies. This is
+synthetic WAL truncation after close, **not** lost-write/reordering or physical
+power-loss qualification. The separate disk-capacity admission model and native
+write/rollback/sync injection regressions remain owned by storage/API tests.
+
+```sh
+cargo run --locked --manifest-path tools/shiro/Cargo.toml --bin shiro-storage -- --wal-tail --seed 7 --cases 64
+cargo run --locked --manifest-path tools/shiro/Cargo.toml --bin shiro-storage -- --wal-tail-generate /tmp/wal-case.json --seed 39
+cargo run --locked --manifest-path tools/shiro/Cargo.toml --bin shiro-storage -- --wal-tail-replay /tmp/wal-case.json --log-directory /tmp/shiro-evidence
+cargo run --locked --manifest-path tools/shiro/Cargo.toml --bin shiro-storage -- --wal-tail-shrink /tmp/wal-case.json --log-directory /tmp/shiro-evidence > /tmp/wal-reduction.json
+```
+
+The versioned JSON case is editable: payload size (32 KiB–1 MiB), batch size
+(2–8 operations), cut class (0–7), checkpoint, residency and durability mode.
+Case v2 adds `payload_pattern`: 0 repeats `x`, 1 mixes control/quote characters,
+2 uses multibyte UTF-8, and 3 generates deterministic printable ASCII per row.
+Version 1 inputs still decode with pattern 0 and retain their original bytes.
+Generation samples every allowed batch size and biases lengths around 32/64/128 KiB.
+Shrinking preserves the payload pattern as well as the failure signature.
+The seed selects the within-record offset for cut class 7. Generate refuses to
+overwrite an existing file; malformed/unknown/oversized case files are refused
+before opening any database. Replay always creates a fresh synthetic database.
+`--cases`/`--case-index` retain their legacy campaign meaning; replay consumes a
+single case file instead of generating a campaign.
+
+On a WAL mismatch or panic, keep the unique `wal-evidence/` directory beneath
+`--log-directory`: `case.json`, `failure.json`, and, when truncation was reached,
+`trace.json`, `wal-before.bin`, `wal-complete.bin`, the database and recovery
+quarantine. Successful cases are removed. Parser corruption/panic cases likewise
+retain their fixture and report `artifact_directory`. The library's legacy
+seed-only WAL runner retains failed evidence under the system temporary
+`shiro-wal-evidence` directory and includes its path in the error.
+
+Shrinking preserves the exact invariant signature, checkpoint/residency and
+durability mode while reducing batch size, payload and cut class. Its report
+contains the reduced `case` object and original failure signature; save that
+object as a case file for replay. It refuses passing, infrastructure-error and
+panic inputs rather than calling them a minimized semantic failure. Failed
+candidates retain their own evidence. Recovery error signatures include all
+diagnostic fields; varying paths or other incidental details can prevent a
+reduction rather than allowing a different failure to replace the original.
+Replay exits 1 on a detected failure and
+2 on invalid input/infrastructure setup errors; successful shrinking exits 0.
+The tool is unpublished and all campaigns remain local/manual, outside CI.
