@@ -4280,6 +4280,24 @@ impl hawdb_storage::graph_engine::GraphReadEngine for GraphStore {
         GraphStore::basic_statistics(self)
     }
 
+    fn label_node_count(&self, label: LabelId) -> u64 {
+        self.basic_statistics
+            .label_counts
+            .get(&label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn ordered_index_capability_stamp(&self) -> Option<u64> {
+        Some(if self.canonical_base.is_none() {
+            0
+        } else {
+            self.persistent_property_projection
+                .as_ref()
+                .map_or(1, |projection| projection.capability_stamp())
+        })
+    }
+
     fn statistics(&self, catalog: &hawdb_core::Catalog) -> hawdb_core::GraphStatistics {
         GraphStore::statistics(self, catalog)
     }
