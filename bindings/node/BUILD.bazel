@@ -1,10 +1,14 @@
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+
 package(default_visibility = ["//visibility:public"])
 
-# Native builds and runtime checks are owned by Node Bindings CI through Cargo.
+# Runtime checks remain owned by Node Bindings CI against the Bazel artifact.
 filegroup(
     name = "hawdb_node_sources",
     srcs = glob([
         "Cargo.lock",
+        "Cargo.Bazel.lock",
         "*.json",
         "*.md",
         "*.rs",
@@ -14,4 +18,24 @@ filegroup(
         "tests/**",
         "examples/**",
     ]),
+)
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    crate_name = "hawdb_node",
+    edition = "2024",
+    version = "0.44.0",
+    deps = ["@node_crates//:napi-build"],
+)
+
+rust_shared_library(
+    name = "hawdb_node",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "hawdb_node",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    version = "0.44.0",
+    deps = [":build_script", "//bindings/ffi:hawdb_ffi_library", "@node_crates//:napi"],
+    proc_macro_deps = ["@node_crates//:napi-derive"],
 )

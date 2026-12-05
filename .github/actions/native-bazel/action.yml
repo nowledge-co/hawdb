@@ -1,0 +1,85 @@
+name: Cached native Bazel
+description: Configure isolated GCS action caching and native dependency caches
+inputs:
+  workload-identity-provider:
+    description: Dedicated HawDB cache provider supplied by the caller
+    required: true
+  scope:
+    description: Workflow/profile label for diagnostics; action hashes own compatibility
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Configure Bazel and dependency caches
+      uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+      with:
+        bazelisk-cache: true
+        repository-cache: true
+        external-cache: true
+        disk-cache: false
+    - name: Authenticate to the isolated HawDB cache
+      id: auth
+      if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+      with:
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        project_id: ci-cd-503413
+    - name: Verify bucket read and write boundaries
+      if: steps.auth.outcome == 'success'
+      shell: bash
+      env:
+        CACHE_TOKEN: ${{ steps.auth.outputs.auth_token }}
+        CACHE_WRITE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      run: |
+        python3 - <<'PYCODE'
+        import os
+        import urllib.error
+        import urllib.request
+        import uuid
+
+        base = "https://storage.googleapis.com/hawdb-native-bazel-cache/"
+        headers = {"Authorization": "Bearer " + os.environ["CACHE_TOKEN"]}
+        def request(path, method="GET", data=None):
+            req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+            return urllib.request.urlopen(req, timeout=30)
+
+        with request("health/auth-v1") as response:
+            assert response.read() == b"hawdb-native-cache-v1\n", "Unexpected cache marker"
+        path = "health/probe-" + str(uuid.uuid4())
+        try:
+            with request(path, "PUT", b"cache-permission-probe") as response:
+                assert response.status == 200
+        except urllib.error.HTTPError as error:
+            if os.environ["CACHE_WRITE"] == "true" or error.code != 403:
+                raise
+            print("Cache read succeeded; IAM refused PR/release writes (403).")
+        else:
+            with request(path, "DELETE"):
+                pass
+            assert os.environ["CACHE_WRITE"] == "true", "Read-only identity unexpectedly wrote cache"
+            print("Main cache writer read/write/delete probe succeeded.")
+        PYCODE
+    - name: Configure remote cache access
+      if: steps.auth.outcome == 'success'
+      shell: bash
+      env:
+        CACHE_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+        CACHE_WRITE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      run: |
+        python3 - <<'PYCODE'
+        import os
+        from pathlib import Path
+
+        # The external-account file refreshes OIDC through the runner endpoint.
+        # IAM independently enforces write access; changing this flag cannot
+        # turn a PR identity into a writer.
+        credentials = Path(os.environ["CACHE_CREDENTIALS"]).as_posix()
+        with (Path.home() / ".bazelrc").open("a") as config:
+            config.write("\nbuild --remote_cache=https://storage.googleapis.com/hawdb-native-bazel-cache/v1\n")
+            config.write(f'build --google_credentials="{credentials}"\n')
+            config.write(f'build --remote_upload_local_results={os.environ["CACHE_WRITE"]}\n')
+        PYCODE
+    - name: Explain fork fallback
+      if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+      shell: bash
+      run: echo 'Fork PR uses local builds without Google credentials; runtime acceptance is unchanged.'

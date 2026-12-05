@@ -5612,3 +5612,33 @@ roundtrips. These bounds include output growth; they do not measure live memory.
 The temporal payload codec, length prefix, default durability and recovery
 boundaries remain unchanged. Manual `temporal*` workloads measure elapsed
 encoding separately from the ordinary embedded query/checkpoint comparison.
+
+## Native build cache and iOS packaging (#2234)
+
+`bindings/swift/test_build_apple.py` runs in the existing Swift Apple workflow
+before native compilation. It retains the device/both-simulator architecture,
+canonical-header and static-link flag refusals, and covers declared Bazel
+compiler diagnostics on a cache hit, exact artifact selection, missing/empty/
+ambiguous outputs and unsupported platform refusal. Replay:
+`python3 bindings/swift/test_build_apple.py`.
+
+Node Bindings retains Node 22/24, installed npm and actual/ASAR Electron tests
+against `//bindings/node:hawdb_node`. Native Release retains shared/static C
+linking and Bun checks; Swift Apple retains device build and complete simulator
+XCTest against all three release-profile Bazel slices. Cargo strict Clippy
+remains independently owned; only Cargo downloads are cached. Build event JSON and iOS compiler
+output artifacts distinguish first-build costs and cached actions; no test,
+profile, timeout or architecture was removed to obtain cache hits.
+
+`Native Cache Main` is a main-push-only Intel `--config=prebuilt` compilation
+owner that primes the isolated GCS cache for read-only PRs; it does not publish
+artifacts, run an extra test family, or replace downstream link acceptance.
+It uses the existing 150-minute native-build ceiling, cancellation of superseded
+main builds, one runner and no added retries. Its BEP records the added first-build
+cost separately from PR execution and cache reuse. Native action outputs use the GCS bucket described in
+[NATIVE_BUILD_CACHE.md](NATIVE_BUILD_CACHE.md). Every authenticated native job
+checks the marker read and verifies its IAM write boundary; main push may write,
+PR/release/manual identities must receive HTTP 403 on writes. Fork PRs retain
+full local build/runtime acceptance without requesting Google credentials.
+Dependency caches remain separate; large action and Cargo target archives are
+not added to GitHub's 10 GiB quota.
