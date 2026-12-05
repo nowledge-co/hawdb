@@ -323,6 +323,7 @@ impl GraphAlgorithmSpec<'_> {
             }
             let mut batch = Vec::new();
             let mut batch_bytes = 0usize;
+            let mut batch_spare_slot_bytes = 0usize;
             let mut output_tracker = OperatorMemoryTracker::with_account(
                 context.memory.query_memory_bytes,
                 context.memory_ledger.account(
@@ -390,24 +391,31 @@ impl GraphAlgorithmSpec<'_> {
                         .chain(identity.into_iter().flat_map(identity_entries)),
                 );
                 check_algorithm_row_payload(bytes, context.memory.batch_payload_bytes.get())?;
+                let mut net_bytes = if staged_output {
+                    bytes
+                } else {
+                    crate::pipeline::net_binding_row_bytes(bytes, batch_spare_slot_bytes)
+                };
                 if !batch.is_empty()
                     && (batch.len() == context.memory.batch_rows.get()
-                        || batch_bytes.saturating_add(bytes)
+                        || batch_bytes.saturating_add(net_bytes)
                             > context.memory.batch_payload_bytes.get()
-                        || (!staged_output && output_tracker.would_exceed(bytes)))
+                        || (!staged_output && output_tracker.would_exceed(net_bytes)))
                 {
                     let control = emit(std::mem::take(&mut batch))?;
                     if !staged_output {
                         output_tracker.reset();
                     }
                     batch_bytes = 0;
+                    batch_spare_slot_bytes = 0;
                     if control == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
                     }
                     runtime_checkpoint(context.task_context)?;
+                    net_bytes = bytes;
                 }
                 if !staged_output {
-                    output_tracker.try_charge(bytes)?;
+                    output_tracker.try_charge(net_bytes)?;
                 }
                 if let Some(values) = identity {
                     row.values.extend(
@@ -415,8 +423,27 @@ impl GraphAlgorithmSpec<'_> {
                             .map(|(name, value)| (name.to_string(), value.clone())),
                     );
                 }
-                batch_bytes = batch_bytes.saturating_add(bytes);
-                crate::pipeline::reserve_binding_slot(&mut batch);
+                batch_bytes = batch_bytes.saturating_add(net_bytes);
+                if staged_output {
+                    crate::pipeline::grow_binding_batch_prepaid(
+                        &mut batch,
+                        context.memory.batch_rows.get(),
+                        batch_bytes,
+                        output_tracker
+                            .used_bytes
+                            .min(context.memory.batch_payload_bytes.get()),
+                    );
+                } else {
+                    let added_spare = crate::pipeline::consume_or_grow_binding_slot_for_tracker(
+                        &mut batch,
+                        context.memory.batch_rows.get(),
+                        context.memory.batch_payload_bytes.get(),
+                        batch_bytes,
+                        &mut output_tracker,
+                        &mut batch_spare_slot_bytes,
+                    );
+                    batch_bytes = batch_bytes.saturating_add(added_spare);
+                }
                 batch.push(row);
             }
             if !batch.is_empty() {

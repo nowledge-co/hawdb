@@ -237,6 +237,7 @@ struct CartesianOutput {
     batch: BindingBatch,
     emitted: usize,
     tracker: OperatorMemoryTracker,
+    spare_slot_bytes: usize,
 }
 
 impl CartesianOutput {
@@ -254,6 +255,7 @@ impl CartesianOutput {
             batch: Vec::new(),
             emitted: 0,
             tracker: OperatorMemoryTracker::with_account(memory_budget, account),
+            spare_slot_bytes: 0,
         }
     }
 
@@ -265,18 +267,30 @@ impl CartesianOutput {
     ) -> Result<BatchControl> {
         let reserved_bytes = binding_memory_bytes(left).saturating_add(binding_memory_bytes(right));
         ensure_operator_item_fits(self.operator, reserved_bytes, &self.tracker)?;
-        if self.tracker.would_exceed(reserved_bytes)
+        let mut net_reserved =
+            crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
+        if self.tracker.would_exceed(net_reserved)
             && !self.batch.is_empty()
             && self.emit(emit)? == BatchControl::Stop
         {
             return Ok(BatchControl::Stop);
         }
-        self.tracker.try_charge(reserved_bytes)?;
+        net_reserved =
+            crate::pipeline::net_binding_row_bytes(reserved_bytes, self.spare_slot_bytes);
+        self.tracker.try_charge(net_reserved)?;
         let binding = merge_cartesian_bindings(left, right);
         let actual_bytes = binding_memory_bytes(&binding);
         self.tracker
             .release(reserved_bytes.saturating_sub(actual_bytes));
-        crate::pipeline::reserve_binding_slot(&mut self.batch);
+        let used_row_bytes = self.tracker.used_bytes;
+        crate::pipeline::consume_or_grow_binding_slot_for_tracker(
+            &mut self.batch,
+            self.batch_rows,
+            self.tracker.budget_bytes,
+            used_row_bytes,
+            &mut self.tracker,
+            &mut self.spare_slot_bytes,
+        );
         self.batch.push(binding);
         self.emitted = self.emitted.saturating_add(1);
         if self.batch.len() == self.batch_rows && self.emit(emit)? == BatchControl::Stop {
@@ -306,6 +320,7 @@ impl CartesianOutput {
     ) -> Result<BatchControl> {
         let outgoing = std::mem::take(&mut self.batch);
         self.tracker.reset();
+        self.spare_slot_bytes = 0;
         emit(outgoing)
     }
 

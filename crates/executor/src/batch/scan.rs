@@ -586,8 +586,13 @@ pub(super) fn stream_adjacency_exists_batches(
                 _ => false,
             };
             if exists {
-                filtered.reserve_before_allocation()?;
-                filtered.push(binding);
+                let bytes = binding_memory_bytes(&binding);
+                if filtered.reserve_row_before_allocation(bytes, &mut emit_filtered)?
+                    == BatchControl::Stop
+                {
+                    return Ok(BatchControl::Stop);
+                }
+                filtered.push_admitted(binding, bytes);
                 if filtered.is_full() && filtered.emit(&mut emit_filtered)? == BatchControl::Stop {
                     return Ok(BatchControl::Stop);
                 }
@@ -684,6 +689,7 @@ pub(super) fn stream_adjacency_expand_batches(
     let mut output_lease = output_account.reserve(0)?;
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
+    let mut output_spare_slot_bytes = 0usize;
     let mut expand_batch = |batch: BindingBatch| -> Result<BatchControl> {
         runtime_checkpoint(context.task_context)?;
         for binding in batch {
@@ -705,6 +711,7 @@ pub(super) fn stream_adjacency_expand_batches(
                 graph_expansion: &mut graph_expansion,
                 output: &mut output,
                 output_bytes: &mut output_bytes,
+                output_spare_slot_bytes: &mut output_spare_slot_bytes,
                 output_lease: &mut output_lease,
                 emit,
             };
@@ -989,6 +996,7 @@ struct ExpandBatchConsumer<'a, 'context> {
     graph_expansion: &'a mut GraphExpansionExecutionState,
     output: &'a mut Vec<Binding>,
     output_bytes: &'a mut usize,
+    output_spare_slot_bytes: &'a mut usize,
     output_lease: &'a mut crate::QueryMemoryLease,
     emit: &'a mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 }
@@ -1030,16 +1038,20 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             }
             .into());
         }
+        let mut net_candidate_bytes =
+            crate::pipeline::net_binding_row_bytes(candidate_bytes, *self.output_spare_slot_bytes);
         if !self.output.is_empty()
             && (self.output.len() == self.context.memory.batch_rows.get()
-                || self.output_bytes.saturating_add(candidate_bytes) > batch_payload_bytes)
+                || self.output_bytes.saturating_add(net_candidate_bytes) > batch_payload_bytes)
         {
             let emitted = std::mem::take(self.output);
             self.output_lease.reset();
             *self.output_bytes = 0;
+            *self.output_spare_slot_bytes = 0;
             if (self.emit)(emitted)? == BatchControl::Stop {
                 return Ok(ScanControl::Stop);
             }
+            net_candidate_bytes = candidate_bytes;
         }
         // A downstream callback may cancel while accepting the previous batch.
         // Check again before admitting or constructing the next output row.
@@ -1052,7 +1064,7 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
         }
         // The lazy constructor cannot run until its complete retained output
         // allocation is charged. This same lease then owns the buffered row.
-        self.output_lease.grow(candidate_bytes)?;
+        self.output_lease.grow(net_candidate_bytes)?;
         let mut candidate = create();
         if scoring {
             crate::scoring::advance_seed_hop(
@@ -1066,8 +1078,15 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             crate::binding::binding_payload_bytes(&candidate.binding),
             payload_bytes
         );
-        *self.output_bytes = self.output_bytes.saturating_add(candidate_bytes);
-        crate::pipeline::reserve_binding_slot(self.output);
+        *self.output_bytes = self.output_bytes.saturating_add(net_candidate_bytes);
+        crate::pipeline::consume_or_grow_binding_slot_for_lease(
+            self.output,
+            self.context.memory.batch_rows.get(),
+            batch_payload_bytes,
+            self.output_bytes,
+            self.output_lease,
+            self.output_spare_slot_bytes,
+        );
         self.output.push(candidate.binding);
         Ok(
             if self
@@ -1162,6 +1181,7 @@ mod expand_output_tests {
             };
             let mut output = Vec::new();
             let mut output_bytes = 0;
+            let mut output_spare_slot_bytes = 0;
             if buffered {
                 let buffered_row = Binding::scalar("v", Value::Null);
                 output_bytes = binding_memory_bytes(&buffered_row);
@@ -1177,6 +1197,7 @@ mod expand_output_tests {
                     graph_expansion: &mut graph_expansion,
                     output: &mut output,
                     output_bytes: &mut output_bytes,
+                    output_spare_slot_bytes: &mut output_spare_slot_bytes,
                     output_lease: &mut lease,
                     emit: &mut emit,
                 };
