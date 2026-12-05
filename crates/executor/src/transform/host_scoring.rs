@@ -300,7 +300,8 @@ impl BindingBatchSource for ScoredHostCohort<'_> {
                 )));
             }
             if !output.is_empty()
-                && output_bytes.saturating_add(bytes) > context.memory.batch_payload_bytes.get()
+                && (output_bytes.saturating_add(bytes) > context.memory.batch_payload_bytes.get()
+                    || output.would_exceed_payload(bytes))
             {
                 if output.emit(emit)? == BatchControl::Stop {
                     return Ok(BatchControl::Stop);
