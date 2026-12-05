@@ -32,7 +32,7 @@ use std::io::{BufWriter, Write};
 pub(super) mod checkpoint;
 mod codec;
 
-pub(super) use codec::{read_descriptor, ROOT_DESCRIPTOR_BYTES};
+pub(super) use codec::{read_descriptor, read_descriptor_at, ROOT_DESCRIPTOR_BYTES};
 use codec::{validate_descriptor, WireDescriptor};
 const ROOT_DESCRIPTOR_BINDING_OFFSET: usize = 100;
 
