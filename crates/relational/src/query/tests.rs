@@ -27,6 +27,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 mod aggregate_memory;
 mod authoritative_nested_index;
+mod bound_plan_and_pushdown;
 mod columnar_aggregate;
 mod compound_queries;
 mod cross_join;

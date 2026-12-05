@@ -17,6 +17,8 @@ use crate::{prepare_postgres_sql, PreparedPostgresStatement, SqlStatement};
 use hawdb_core::time::Instant;
 use hawdb_core::Result;
 use hawdb_plan_cache::{LfuCache, PlanCacheStats};
+use std::any::Any;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod mutation_retention;
@@ -25,11 +27,64 @@ const MAX_MUTATION_TEMPLATES: usize = 256;
 const MAX_MUTATION_TEMPLATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MUTATION_ENTRY_BYTES: usize = 256 * 1024;
 
+struct CachedBoundPlanEntry {
+    schema_epoch: u64,
+    param_shape_key: u64,
+    plan: Arc<dyn Any + Send + Sync>,
+}
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BoundRelationalPlanSlot {
+    cached: Mutex<Option<CachedBoundPlanEntry>>,
+}
+
+impl fmt::Debug for BoundRelationalPlanSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundRelationalPlanSlot").finish()
+    }
+}
+
+impl BoundRelationalPlanSlot {
+    pub fn get(
+        &self,
+        schema_epoch: u64,
+        param_shape_key: u64,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        let guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.as_ref()?;
+        (entry.schema_epoch == schema_epoch && entry.param_shape_key == param_shape_key)
+            .then(|| Arc::clone(&entry.plan))
+    }
+
+    pub fn set(&self, schema_epoch: u64, param_shape_key: u64, plan: Arc<dyn Any + Send + Sync>) {
+        let mut guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(CachedBoundPlanEntry {
+            schema_epoch,
+            param_shape_key,
+            plan,
+        });
+    }
+}
+
+#[derive(Debug)]
+struct CachedQueryTemplate {
+    statement: Arc<PreparedPostgresStatement>,
+    bound_plan: Arc<BoundRelationalPlanSlot>,
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct PreparedRelationalSql {
     pub template: Arc<PreparedPostgresStatement>,
     pub parse_nanos: u64,
+    pub bound_plan: Option<Arc<BoundRelationalPlanSlot>>,
 }
 
 impl PreparedRelationalSql {
@@ -58,7 +113,7 @@ pub struct RelationalPlanTemplateCache {
 
 #[derive(Debug)]
 struct TemplateCaches {
-    queries: LfuCache<String, Arc<PreparedPostgresStatement>>,
+    queries: LfuCache<String, Arc<CachedQueryTemplate>>,
     mutations: LfuCache<String, Arc<PreparedPostgresStatement>>,
 }
 
@@ -81,18 +136,21 @@ impl RelationalPlanTemplateCache {
     }
 
     pub fn prepare(&self, sql: &str) -> Result<PreparedRelationalSql> {
-        let key = sql.to_string();
         {
             let mut entries = self.entries();
-            let template = entries.queries.get(&key).or_else(|| {
-                let template = entries.mutations.get(&key)?;
+            if let Some(cached) = entries.queries.get(sql) {
+                return Ok(PreparedRelationalSql {
+                    template: Arc::clone(&cached.statement),
+                    parse_nanos: 0,
+                    bound_plan: Some(Arc::clone(&cached.bound_plan)),
+                });
+            }
+            if let Some(template) = entries.mutations.get(sql) {
                 entries.queries.record_bypass();
-                Some(template)
-            });
-            if let Some(template) = template {
                 return Ok(PreparedRelationalSql {
                     template,
                     parse_nanos: 0,
+                    bound_plan: None,
                 });
             }
         }
@@ -102,9 +160,22 @@ impl RelationalPlanTemplateCache {
         let started = Instant::now();
         let template = Arc::new(prepare_postgres_sql(sql)?);
         let parse_nanos = elapsed_nanos(started);
+        let key = sql.to_string();
         let mut entries = self.entries();
         if is_cacheable_query(&template.statement) {
-            entries.queries.insert(key, Arc::clone(&template));
+            let bound_plan = Arc::new(BoundRelationalPlanSlot::default());
+            entries.queries.insert(
+                key,
+                Arc::new(CachedQueryTemplate {
+                    statement: Arc::clone(&template),
+                    bound_plan: Arc::clone(&bound_plan),
+                }),
+            );
+            Ok(PreparedRelationalSql {
+                template,
+                parse_nanos,
+                bound_plan: Some(bound_plan),
+            })
         } else {
             // Mutations and project-catalog commands must not evict reusable
             // data-query templates from the selected branch's cache.
@@ -121,11 +192,12 @@ impl RelationalPlanTemplateCache {
                     entries.mutations.record_rejected_admission();
                 }
             }
+            Ok(PreparedRelationalSql {
+                template,
+                parse_nanos,
+                bound_plan: None,
+            })
         }
-        Ok(PreparedRelationalSql {
-            template,
-            parse_nanos,
-        })
     }
 
     pub fn stats(&self) -> PlanCacheStats {

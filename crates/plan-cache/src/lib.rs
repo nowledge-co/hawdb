@@ -168,7 +168,11 @@ where
         }
     }
 
-    pub fn get(&mut self, key: &K) -> Option<V> {
+    pub fn get<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         if self.max_entries == Some(0)
             || self.max_bytes == Some(0)
             || self.max_entry_bytes == Some(0)
