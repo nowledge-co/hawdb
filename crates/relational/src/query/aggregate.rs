@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
+
 use super::expression::resolve_column_with_type;
 use super::{
     aggregate_group_base_memory_bytes, bind_bound, charge_aggregate_memory, map_payload_bytes,
@@ -243,8 +248,8 @@ pub(super) fn execute_aggregate_select<'a>(
             )],
         });
     }
-    let projection_template = super::having::projection_template(select, parameters, state)?;
-    let mut groups = BTreeMap::<Vec<RelationalValue>, Vec<AggregateProjectionState>>::new();
+    debug_assert!(select.group_by.is_empty());
+    let mut group = super::having::projection_template(select, parameters, state)?;
     let mut memory_tracker = OperatorMemoryTracker::with_account(
         execution_memory.blocking_operator_bytes,
         memory_ledger.account(
@@ -254,13 +259,10 @@ pub(super) fn execute_aggregate_select<'a>(
         ),
     );
     let mut aggregate_input_rows = 0usize;
-    if select.group_by.is_empty() {
-        charge_aggregate_memory(
-            aggregate_group_base_memory_bytes(&[], &projection_template),
-            &mut memory_tracker,
-        )?;
-        groups.insert(Vec::new(), projection_template.clone());
-    }
+    charge_aggregate_memory(
+        aggregate_group_base_memory_bytes(&[], &group),
+        &mut memory_tracker,
+    )?;
     visit_relational_rows(
         select,
         parameters,
@@ -276,24 +278,7 @@ pub(super) fn execute_aggregate_select<'a>(
         subquery_filter,
         &mut |row| {
             aggregate_input_rows = aggregate_input_rows.saturating_add(1);
-            let key = if select.group_by.is_empty() {
-                Vec::new()
-            } else {
-                select
-                    .group_by
-                    .iter()
-                    .map(|column| resolve_column(&row, column).cloned())
-                    .collect::<Result<Vec<_>>>()?
-            };
-            if !groups.contains_key(&key) {
-                charge_aggregate_memory(
-                    aggregate_group_base_memory_bytes(&key, &projection_template),
-                    &mut memory_tracker,
-                )?;
-                groups.insert(key.clone(), projection_template.clone());
-            }
-            let group = groups.get_mut(&key).expect("aggregate group was inserted");
-            for projection in group {
+            for projection in &mut group {
                 let delta = projection
                     .update(&|column| resolve_column_with_type(&row, column), parameters)?;
                 memory_tracker.release(delta.released_bytes);
@@ -304,7 +289,7 @@ pub(super) fn execute_aggregate_select<'a>(
     )?;
     pipeline.finish()?;
     let intermediate_rows = pipeline.intermediate_rows;
-    if groups.len() > limits.max_intermediate_rows {
+    if 1 > limits.max_intermediate_rows {
         return Err(HawDBError::Execution(format!(
             "relational aggregate groups exceed max_intermediate_rows {}",
             limits.max_intermediate_rows
@@ -319,17 +304,16 @@ pub(super) fn execute_aggregate_select<'a>(
         .unwrap_or(usize::MAX);
     let mut output = Vec::new();
     let mut payload_bytes = 0usize;
-    let mut skipped = 0;
-    for (_, projections) in groups {
-        let Some(projections) = super::having::filter_group(projections)? else {
-            continue;
-        };
-        if skipped < offset {
-            skipped += 1;
-            continue;
-        }
-        if output.len() >= limit.min(limits.max_output_rows.saturating_add(1)) {
-            break;
+    if let Some(projections) = super::having::filter_group(group)?
+        && offset == 0
+        && limit > 0
+    {
+        if limits.max_output_rows == 0 {
+            return Err(HawDBError::read_budget_exceeded(
+                hawdb_core::ReadBudgetResource::Rows,
+                0,
+                "relational SQL output exceeds max_output_rows 0",
+            ));
         }
         let mut row = Row::new();
         for projection in projections {
@@ -352,16 +336,6 @@ pub(super) fn execute_aggregate_select<'a>(
             ));
         }
         output.push(row);
-    }
-    if output.len() > limits.max_output_rows {
-        return Err(HawDBError::read_budget_exceeded(
-            hawdb_core::ReadBudgetResource::Rows,
-            limits.max_output_rows,
-            format!(
-                "relational SQL output exceeds max_output_rows {}",
-                limits.max_output_rows
-            ),
-        ));
     }
     Ok(RelationalQueryOutput {
         rows: QueryRows::try_from_named_rows(output_schema.clone(), output)?,
@@ -533,6 +507,78 @@ pub(super) fn execute_grouped_aggregate<'a>(
         .transpose()?
         .unwrap_or(usize::MAX);
     let detection_limit = requested.min(limits.max_output_rows.saturating_add(1));
+
+    // Fast path (#2206): accumulate groups directly in an admitted in-memory
+    // hash table so low- and medium-cardinality GROUP BY queries avoid O(N log N)
+    // external sorting and N primary-key storage re-fetches. If multi-group state
+    // would exceed blocking_operator_bytes (or shared query memory), release the
+    // hash table cleanly and fall back to the sort-based ExternalTopN path.
+    let pipeline_snapshot = pipeline.clone();
+    let hash_inputs = GroupedAggregateScanInputs {
+        select,
+        projection_template: &projection_template,
+        parameters,
+        state,
+        base_schema,
+        base_qualifier,
+        base_access,
+        joins,
+        tree_execution,
+        index_runtime,
+        row_runtime,
+        execution_memory,
+        memory_ledger,
+        subquery_filter,
+    };
+    let hash_outcome = execute_grouped_aggregate_in_memory(&hash_inputs, pipeline)?;
+    if let InMemoryHashAggregateOutcome::Completed {
+        mut entries,
+        tracker,
+        input_rows,
+    } = hash_outcome
+    {
+        pipeline.finish()?;
+        // Sort only the G distinct groups in ascending group-key order (NULLS LAST)
+        // to match the sort-based path deterministically.
+        entries.sort_by(|left, right| compare_group_keys(&left.key, &right.key));
+        let mut output = Vec::new();
+        let mut payload_bytes = 0usize;
+        for entry in entries {
+            if !emit_aggregate_group(
+                entry.states,
+                &mut offset,
+                requested,
+                detection_limit,
+                limits,
+                &mut payload_bytes,
+                &mut output,
+            )? {
+                break;
+            }
+        }
+        return Ok(RelationalQueryOutput {
+            rows: QueryRows::try_from_named_rows(output_schema.clone(), output)?,
+            stage_timings: RelationalSqlStageTimings::default(),
+            join_planning: join_planning.clone(),
+            operator_cardinality_profiles: pipeline.operator_cardinality_profiles(),
+            intermediate_rows: pipeline.intermediate_rows,
+            hydration: row_runtime.hydration(),
+            access_path,
+            join_access_paths,
+            index_execution_evidence: index_runtime.evidence(),
+            row_execution_evidence: row_runtime.evidence(),
+            search_index_scan: None,
+            blocking_operator_memory_reports: vec![hawdb_executor::blocking::in_memory_report(
+                "RelationalAggregateExec",
+                &tracker,
+                tracker.peak_bytes,
+                input_rows,
+                execution_memory,
+            )],
+        });
+    }
+    *pipeline = pipeline_snapshot;
+
     let observer = RelationalBlockingObserver::default();
     let task_context = pipeline.task_context;
     let locator_layout = match tree_execution {
@@ -719,3 +765,282 @@ pub(super) fn emit_aggregate_group(
     Ok(output.len() < requested && output.len() < detection_limit)
 }
 use hawdb_executor::observer::ExecutionObserver;
+
+const GROUP_HASH_SLOT_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<GroupEntry>().saturating_add(std::mem::size_of::<(u64, GroupBucket)>());
+
+enum GroupBucket {
+    Single(usize),
+    Collisions(Vec<usize>),
+}
+
+struct GroupEntry {
+    key: Vec<RelationalValue>,
+    states: Vec<AggregateProjectionState>,
+}
+
+enum GroupKeyRefs<'a> {
+    Inline {
+        values: [&'a RelationalValue; 4],
+        len: usize,
+    },
+    Heap(Vec<&'a RelationalValue>),
+}
+
+impl<'a> GroupKeyRefs<'a> {
+    fn resolve(row: &'a super::BoundRow<'_>, group_by: &[SqlColumnRef]) -> Result<Self> {
+        if group_by.len() <= 4 {
+            let mut values = [&RelationalValue::Null; 4];
+            for (slot, column) in values.iter_mut().zip(group_by.iter()) {
+                let value = resolve_column(row, column)?;
+                if matches!(value, RelationalValue::Overflow(_)) {
+                    return Err(HawDBError::Execution(
+                        "ORDER BY requires overflow hydration before qualification".to_string(),
+                    ));
+                }
+                *slot = value;
+            }
+            Ok(Self::Inline {
+                values,
+                len: group_by.len(),
+            })
+        } else {
+            let mut values = Vec::with_capacity(group_by.len());
+            for column in group_by {
+                let value = resolve_column(row, column)?;
+                if matches!(value, RelationalValue::Overflow(_)) {
+                    return Err(HawDBError::Execution(
+                        "ORDER BY requires overflow hydration before qualification".to_string(),
+                    ));
+                }
+                values.push(value);
+            }
+            Ok(Self::Heap(values))
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a RelationalValue] {
+        match self {
+            Self::Inline { values, len } => &values[..*len],
+            Self::Heap(values) => values.as_slice(),
+        }
+    }
+}
+
+enum InMemoryHashAggregateOutcome {
+    Completed {
+        entries: Vec<GroupEntry>,
+        tracker: OperatorMemoryTracker,
+        input_rows: usize,
+    },
+    Overflowed,
+}
+
+struct InMemoryHashAggregate {
+    hasher: RandomState,
+    buckets: HashMap<u64, GroupBucket>,
+    entries: Vec<GroupEntry>,
+    tracker: OperatorMemoryTracker,
+}
+
+impl InMemoryHashAggregate {
+    fn new(
+        execution_memory: &hawdb_executor::ExecutionMemoryConfig,
+        memory_ledger: &QueryMemoryLedger,
+    ) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            buckets: HashMap::new(),
+            entries: Vec::new(),
+            tracker: OperatorMemoryTracker::with_account(
+                execution_memory.blocking_operator_bytes,
+                memory_ledger.account(
+                    QueryMemoryClass::BlockingState,
+                    "RelationalGroupedAggregate",
+                    execution_memory.blocking_operator_bytes,
+                ),
+            ),
+        }
+    }
+
+    fn hash_key(&self, key: &[&RelationalValue]) -> u64 {
+        let mut state = self.hasher.build_hasher();
+        key.len().hash(&mut state);
+        for value in key {
+            (*value).hash(&mut state);
+        }
+        state.finish()
+    }
+
+    fn find_entry(&self, hash: u64, key: &[&RelationalValue]) -> Option<usize> {
+        match self.buckets.get(&hash)? {
+            GroupBucket::Single(index) => self.entry_matches(*index, key).then_some(*index),
+            GroupBucket::Collisions(indices) => indices
+                .iter()
+                .copied()
+                .find(|index| self.entry_matches(*index, key)),
+        }
+    }
+
+    fn entry_matches(&self, index: usize, key: &[&RelationalValue]) -> bool {
+        let entry_key = &self.entries[index].key;
+        entry_key.len() == key.len()
+            && entry_key
+                .iter()
+                .zip(key.iter().copied())
+                .all(|(left, right)| left == right)
+    }
+
+    fn insert_bucket(&mut self, hash: u64, index: usize) {
+        match self.buckets.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(GroupBucket::Single(index));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                GroupBucket::Single(existing) => {
+                    let existing = *existing;
+                    *entry.get_mut() = GroupBucket::Collisions(vec![existing, index]);
+                }
+                GroupBucket::Collisions(indices) => {
+                    indices.push(index);
+                }
+            },
+        }
+    }
+
+    fn push_row(
+        &mut self,
+        row: &super::BoundRow<'_>,
+        group_by: &[SqlColumnRef],
+        projection_template: &[AggregateProjectionState],
+        parameters: &[Value],
+    ) -> Result<bool> {
+        let key_refs = GroupKeyRefs::resolve(row, group_by)?;
+        let key_slice = key_refs.as_slice();
+        let hash = self.hash_key(key_slice);
+        let entry_index = if let Some(index) = self.find_entry(hash, key_slice) {
+            index
+        } else {
+            let owned_key: Vec<RelationalValue> =
+                key_slice.iter().map(|value| (*value).clone()).collect();
+            let group_bytes = aggregate_group_base_memory_bytes(&owned_key, projection_template)
+                .saturating_add(GROUP_HASH_SLOT_OVERHEAD_BYTES);
+            if self.entries.is_empty() {
+                charge_aggregate_memory(group_bytes, &mut self.tracker)?;
+            } else if self.tracker.try_charge(group_bytes).is_err() {
+                return Ok(false);
+            }
+            let index = self.entries.len();
+            self.entries.push(GroupEntry {
+                key: owned_key,
+                states: projection_template.to_vec(),
+            });
+            self.insert_bucket(hash, index);
+            index
+        };
+        let single_group = self.entries.len() == 1;
+        let group = &mut self.entries[entry_index].states;
+        for projection in group {
+            let delta =
+                projection.update(&|column| resolve_column_with_type(row, column), parameters)?;
+            self.tracker.release(delta.released_bytes);
+            if delta.added_bytes > 0 {
+                if single_group {
+                    charge_aggregate_memory(delta.added_bytes, &mut self.tracker)?;
+                } else if self.tracker.try_charge(delta.added_bytes).is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+struct GroupedAggregateScanInputs<'a, 'b, 'c, R> {
+    select: &'a SelectStatement,
+    projection_template: &'b [AggregateProjectionState],
+    parameters: &'a [Value],
+    state: &'a RelationalState,
+    base_schema: &'a RelationalTableSchema,
+    base_qualifier: &'a str,
+    base_access: &'a RelationalBaseAccess,
+    joins: &'a [PlannedJoin<'a>],
+    tree_execution: Option<&'b RelationalPhysicalJoinExecution<'a>>,
+    index_runtime: &'b RelationalIndexRuntime<'a, R>,
+    row_runtime: &'b RelationalRowRuntime<'a>,
+    execution_memory: &'b hawdb_executor::ExecutionMemoryConfig,
+    memory_ledger: &'b QueryMemoryLedger,
+    subquery_filter: Option<&'b super::RelationalSubqueryFilter<'c>>,
+}
+
+fn execute_grouped_aggregate_in_memory<'a, R>(
+    inputs: &GroupedAggregateScanInputs<'a, '_, '_, R>,
+    pipeline: &mut RelationalPipelineState<'a>,
+) -> Result<InMemoryHashAggregateOutcome>
+where
+    R: crate::index_runtime::RelationalIndexStoreReader,
+{
+    let mut aggregate = InMemoryHashAggregate::new(inputs.execution_memory, inputs.memory_ledger);
+    let mut input_rows = 0usize;
+    let mut overflowed = false;
+    visit_relational_rows(
+        inputs.select,
+        inputs.parameters,
+        inputs.state,
+        inputs.base_schema,
+        inputs.base_qualifier,
+        inputs.base_access,
+        inputs.joins,
+        inputs.tree_execution,
+        pipeline,
+        inputs.index_runtime,
+        inputs.row_runtime,
+        inputs.subquery_filter,
+        &mut |row| {
+            if !aggregate.push_row(
+                &row,
+                &inputs.select.group_by,
+                inputs.projection_template,
+                inputs.parameters,
+            )? {
+                overflowed = true;
+                return Ok(false);
+            }
+            input_rows = input_rows.saturating_add(1);
+            Ok(true)
+        },
+    )?;
+    if overflowed {
+        return Ok(InMemoryHashAggregateOutcome::Overflowed);
+    }
+    Ok(InMemoryHashAggregateOutcome::Completed {
+        entries: aggregate.entries,
+        tracker: aggregate.tracker,
+        input_rows,
+    })
+}
+
+fn compare_group_key_value(left: &RelationalValue, right: &RelationalValue) -> Ordering {
+    match (
+        matches!(left, RelationalValue::Null),
+        matches!(right, RelationalValue::Null),
+    ) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => left.cmp(right),
+    }
+}
+
+fn compare_group_keys(left: &[RelationalValue], right: &[RelationalValue]) -> Ordering {
+    for (left_value, right_value) in left.iter().zip(right) {
+        let ordering = compare_group_key_value(left_value, right_value);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+#[cfg(test)]
+mod hash_aggregate_tests;
