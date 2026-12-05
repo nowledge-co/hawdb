@@ -434,3 +434,33 @@ fn diskann_empty_and_singleton_files_are_valid_graphs() {
         assert_eq!(result.hits.len(), graph.len());
     }
 }
+
+#[test]
+fn streaming_validator_handles_unaligned_chunk_sizes_and_preserves_checksum_priority() {
+    let bytes = encoded();
+    let header: [u8; HEADER_BYTES] = bytes[..HEADER_BYTES].try_into().unwrap();
+    let metadata = DiskAnnArtifactMetadata::decode(&header).unwrap();
+    let body = &bytes[HEADER_BYTES..bytes.len() - FOOTER_BYTES];
+    let admission = Admission::default();
+
+    // Feed valid body across unaligned chunk sizes (1, 3, 7, 13, 29, 101 bytes).
+    for chunk_size in [1, 3, 7, 13, 29, 101] {
+        let mut validator = StreamingRecordValidator::new(&metadata);
+        for chunk in body.chunks(chunk_size) {
+            validator.feed(chunk, &admission).unwrap();
+        }
+        validator.finish().unwrap();
+    }
+
+    // Corrupt a coordinate to NaN WITHOUT re-signing the checksum: open must
+    // still report checksum/footer mismatch rather than record validation error.
+    let mut unsigned_nan = bytes.clone();
+    unsigned_nan[HEADER_BYTES + 24..HEADER_BYTES + 28].copy_from_slice(&f32::NAN.to_le_bytes());
+    let err = Source::new(&unsigned_nan)
+        .open(identity(), &Admission::default())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("checksum"),
+        "expected checksum mismatch priority, got: {err}"
+    );
+}

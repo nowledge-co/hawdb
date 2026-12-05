@@ -39,9 +39,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use crate::model::{encoded_vector_bytes, RaBitQBitWidth};
+#[cfg(test)]
+use crate::model::encoded_vector_bytes;
+use crate::model::RaBitQBitWidth;
 use std::arch::aarch64::*;
 
+#[cfg(test)]
 pub(super) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
     assert!(std::arch::is_aarch64_feature_detected!("neon"));
     assert!(codes.len() >= encoded_vector_bytes(query.len(), bit_width));
@@ -55,7 +58,7 @@ pub(super) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth
 }
 
 #[target_feature(enable = "neon")]
-unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
+pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
     let (signs, refinement) = codes.split_at(query.len().div_ceil(8));
     // SAFETY: each constant array contains exactly four lanes.
     let (low_positions, high_positions, low_shifts, high_shifts) = unsafe {
@@ -67,7 +70,10 @@ unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
         )
     };
     let weight = vdupq_n_u32(if FOUR_BIT { 8 } else { 1 });
-    let mut sum = -0.0f32;
+    let mask = vdupq_n_u32(7);
+    // Negative zero preserves IEEE-754 additive identity across all 8 lanes.
+    let mut acc_low = vdupq_n_f32(-0.0f32);
+    let mut acc_high = vdupq_n_f32(-0.0f32);
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
         let sign = vdupq_n_u32(u32::from(signs[block]));
@@ -83,28 +89,25 @@ unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
             ]));
             // Three-bit codes fit in 24 bits, so Faiss's 64-bit shifts and
             // narrowing can be specialized to two four-lane 32-bit shifts.
-            let mask = vdupq_n_u32(7);
-            low = vaddq_u32(low, vandq_u32(vshlq_u32(packed, low_shifts), mask));
-            high = vaddq_u32(high, vandq_u32(vshlq_u32(packed, high_shifts), mask));
+            low = vorrq_u32(low, vandq_u32(vshlq_u32(packed, low_shifts), mask));
+            high = vorrq_u32(high, vandq_u32(vshlq_u32(packed, high_shifts), mask));
         }
-        let mut products = [0.0f32; 8];
-        // SAFETY: chunk and products each contain eight f32 values; both
-        // four-lane halves are in bounds. NEON loads/stores allow unaligned data.
+        // SAFETY: chunk contains eight f32 values; both four-lane halves are in
+        // bounds. Separate mul + add matches scalar/AVX2 rounding bit-for-bit.
         unsafe {
-            vst1q_f32(
-                products.as_mut_ptr(),
-                vmulq_f32(vld1q_f32(chunk.as_ptr()), vcvtq_f32_u32(low)),
-            );
-            vst1q_f32(
-                products.as_mut_ptr().add(4),
-                vmulq_f32(vld1q_f32(chunk.as_ptr().add(4)), vcvtq_f32_u32(high)),
-            );
-        }
-        // Match scalar rounding and ties; do not use Faiss's FMA/reduction.
-        for product in products {
-            sum += product;
+            let prod_low = vmulq_f32(vld1q_f32(chunk.as_ptr()), vcvtq_f32_u32(low));
+            let prod_high = vmulq_f32(vld1q_f32(chunk.as_ptr().add(4)), vcvtq_f32_u32(high));
+            acc_low = vaddq_f32(acc_low, prod_low);
+            acc_high = vaddq_f32(acc_high, prod_high);
         }
     }
+    let mut lanes = [0.0f32; 8];
+    // SAFETY: lanes has space for exactly eight f32 values (two four-lane halves).
+    unsafe {
+        vst1q_f32(lanes.as_mut_ptr(), acc_low);
+        vst1q_f32(lanes.as_mut_ptr().add(4), acc_high);
+    }
+    let mut sum = super::reduce_8_lanes(lanes);
     let bit_width = if FOUR_BIT {
         RaBitQBitWidth::Four
     } else {
