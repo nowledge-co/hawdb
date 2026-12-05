@@ -20,14 +20,23 @@ use super::{
     RelationalKey, RelationalLocatorLayout, RelationalOperatorId, RelationalPhysicalJoinExecution,
     RelationalPhysicalJoinNode, RelationalPhysicalOutputSchema, RelationalPhysicalRelation,
     RelationalPipelineState, RelationalRowRuntime, RelationalRowSetLocator, RelationalState,
-    Result, SqlJoinKind, SqlPredicate, Value,
+    RelationalTableSchema, Result, SqlJoinKind, SqlPredicate, Value,
 };
+use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::blocking::{
     AdmittedHashJoin, AdmittedHashJoinAdapter, AdmittedHashJoinCandidate, AdmittedHashJoinControl,
     AdmittedHashJoinRecord, AdmittedHashJoinSide,
 };
+use hawdb_executor::kernel::OperatorMemoryTracker;
+use hawdb_executor::pipeline::runtime_checkpoint;
+use hawdb_executor::{
+    BlockingOperatorMemoryReport, ExecutionMemoryConfig, QueryMemoryAccount, QueryMemoryClass,
+    QueryMemoryLedger,
+};
+use std::collections::HashMap;
 
 pub(super) const HASH_JOIN_SPILL_BINDING_NAME: &str = "__hawdb_relational_hash_locator";
+const HASH_JOIN_OPERATOR_NAME: &str = "RelationalHashJoin";
 
 pub(super) fn hash_join_spill_locator(binding: ExecutorBinding) -> Result<RelationalRowSetLocator> {
     if !binding.nodes.is_empty() || !binding.relationships.is_empty() || binding.values.len() != 1 {
@@ -43,6 +52,13 @@ pub(super) fn hash_join_spill_locator(binding: ExecutorBinding) -> Result<Relati
     RelationalRowSetLocator::decode_hash_spill_record(payload)
 }
 
+fn combine_bound_rows<'a>(left_row: &BoundRow<'a>, right_row: &BoundRow<'a>) -> BoundRow<'a> {
+    let mut bindings = Vec::with_capacity(left_row.bindings.len() + right_row.bindings.len());
+    bindings.extend(left_row.bindings.iter().cloned());
+    bindings.extend(right_row.bindings.iter().cloned());
+    BoundRow { bindings }
+}
+
 pub(super) fn visit_hash_join_candidate<'a>(
     context: &HashJoinCandidateContext<'_>,
     pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
@@ -52,17 +68,13 @@ pub(super) fn visit_hash_join_candidate<'a>(
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
     pipeline.borrow_mut().account_candidate_work()?;
-    let mut combined = left_row.clone();
-    combined.bindings.extend(right_row.bindings.clone());
+    let combined = combine_bound_rows(left_row, right_row);
     for predicate in context.predicates {
         if predicate_truth(predicate, &combined, context.parameters)? != Some(true) {
             return Ok(true);
         }
     }
     *matched = true;
-    context
-        .output_schema
-        .ensure_matches(combined.schema_bindings())?;
     pipeline
         .borrow_mut()
         .account_operator_row(context.operator_id)?;
@@ -72,21 +84,17 @@ pub(super) fn visit_hash_join_candidate<'a>(
 pub(super) struct HashJoinCandidateContext<'a> {
     pub(super) operator_id: RelationalOperatorId,
     pub(super) predicates: &'a [SqlPredicate],
-    pub(super) output_schema: &'a RelationalPhysicalOutputSchema,
     pub(super) parameters: &'a [Value],
 }
 
 pub(super) fn visit_hash_join_unmatched<'a>(
     operator_id: RelationalOperatorId,
-    output_schema: &RelationalPhysicalOutputSchema,
     pipeline: &RefCell<&mut RelationalPipelineState<'_>>,
     left_row: &BoundRow<'a>,
     null_right: &BoundRow<'a>,
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
-    let mut combined = left_row.clone();
-    combined.bindings.extend(null_right.bindings.clone());
-    output_schema.ensure_matches(combined.schema_bindings())?;
+    let combined = combine_bound_rows(left_row, null_right);
     pipeline.borrow_mut().account_operator_row(operator_id)?;
     visit(combined)
 }
@@ -112,17 +120,134 @@ fn relational_hash_join_hash(key: &RelationalKey) -> u64 {
     hasher.finish()
 }
 
+fn relational_key_memory_bytes(key: &RelationalKey) -> usize {
+    key.0.iter().fold(
+        std::mem::size_of::<RelationalKey>().saturating_add(key.0.len().saturating_mul(
+            std::mem::size_of::<hawdb_storage::relational::RelationalValue>(),
+        )),
+        |acc, value| acc.saturating_add(value.estimated_payload_bytes()),
+    )
+}
+
+fn bound_row_memory_bytes(row: &BoundRow<'_>) -> usize {
+    row.bindings.iter().fold(
+        std::mem::size_of::<BoundRow<'_>>().saturating_add(
+            row.bindings
+                .len()
+                .saturating_mul(std::mem::size_of::<super::Binding<'_>>()),
+        ),
+        |acc, binding| {
+            acc.saturating_add(binding.row.as_ref().map_or(
+                0,
+                crate::row_runtime::RelationalReadRow::estimated_memory_bytes,
+            ))
+        },
+    )
+}
+
+/// Native in-memory build table storing projected `BoundRow`s directly keyed
+/// by `RelationalKey` within the admitted `blocking_operator_bytes` budget
+/// (#2205). When memory admission or soft pressure requests spilling, callers
+/// drain the accumulated rows into `AdmittedHashJoin` (locator-based spill).
+struct InMemoryHashJoinBuild<'a> {
+    table: HashMap<RelationalKey, Vec<BoundRow<'a>>>,
+    tracker: OperatorMemoryTracker,
+    account: QueryMemoryAccount,
+    budget_bytes: usize,
+    max_spill_bytes: u64,
+    max_spill_runs: usize,
+    input_rows: usize,
+    candidate_rows: usize,
+}
+
+impl<'a> InMemoryHashJoinBuild<'a> {
+    fn new(memory: &ExecutionMemoryConfig, memory_ledger: &QueryMemoryLedger) -> Self {
+        let account = memory_ledger.account(
+            QueryMemoryClass::BlockingState,
+            HASH_JOIN_OPERATOR_NAME,
+            memory.blocking_operator_bytes,
+        );
+        let tracker =
+            OperatorMemoryTracker::with_account(memory.blocking_operator_bytes, account.clone());
+        Self {
+            table: HashMap::new(),
+            tracker,
+            account,
+            budget_bytes: memory.blocking_operator_bytes.get(),
+            max_spill_bytes: memory.max_spill_bytes.get(),
+            max_spill_runs: memory.max_spill_runs.get(),
+            input_rows: 0,
+            candidate_rows: 0,
+        }
+    }
+
+    fn entry_memory_bytes(&self, key: &RelationalKey, row: &BoundRow<'a>) -> usize {
+        let row_bytes = bound_row_memory_bytes(row);
+        if self.table.contains_key(key) {
+            row_bytes.saturating_add(std::mem::size_of::<BoundRow<'a>>())
+        } else {
+            relational_key_memory_bytes(key)
+                .saturating_add(row_bytes)
+                .saturating_add(std::mem::size_of::<Vec<BoundRow<'a>>>())
+                .saturating_add(64)
+        }
+    }
+
+    fn can_insert(&mut self, bytes: usize, task_context: Option<&RuntimeTaskContext>) -> bool {
+        !self.tracker.should_spill(bytes, task_context) && self.account.can_reserve(bytes)
+    }
+
+    fn should_spill_before_probe(&mut self, task_context: Option<&RuntimeTaskContext>) -> bool {
+        self.tracker.should_spill(0, task_context)
+    }
+
+    fn insert(&mut self, key: RelationalKey, row: BoundRow<'a>, bytes: usize) -> Result<()> {
+        self.tracker.try_charge(bytes)?;
+        self.table.entry(key).or_default().push(row);
+        self.input_rows = self.input_rows.saturating_add(1);
+        Ok(())
+    }
+
+    fn into_entries(mut self) -> Vec<(RelationalKey, BoundRow<'a>)> {
+        let mut entries = Vec::with_capacity(self.input_rows);
+        for (key, rows) in self.table.drain() {
+            for row in rows {
+                entries.push((key.clone(), row));
+            }
+        }
+        // Release the in-memory lease before `AdmittedHashJoin` opens its own.
+        drop(self.tracker);
+        entries
+    }
+
+    fn report(&self) -> BlockingOperatorMemoryReport {
+        BlockingOperatorMemoryReport {
+            operator: HASH_JOIN_OPERATOR_NAME.to_string(),
+            budget_bytes: self.budget_bytes,
+            peak_tracked_bytes: self.tracker.peak_bytes,
+            input_rows: self.input_rows,
+            candidate_rows: self.candidate_rows,
+            replay_rows: 0,
+            repartitions: 0,
+            max_spill_bytes: self.max_spill_bytes,
+            max_spill_runs: self.max_spill_runs,
+            spilled_bytes: 0,
+            spill_run_count: 0,
+            spilled_rows: 0,
+        }
+    }
+}
+
 struct RelationalHashJoinAdapter<'state, 'context, 'runtime, 'pipeline> {
     operator_id: RelationalOperatorId,
     kind: SqlJoinKind,
     predicates: &'context [SqlPredicate],
     equi_join_keys: &'context RelationalEquiJoinKeys,
     right_relation: &'context RelationalPhysicalRelation,
+    right_schema: &'state RelationalTableSchema,
     left_locator_layout: &'context RelationalLocatorLayout<'state>,
     right_locator_layout: &'context RelationalLocatorLayout<'state>,
-    output_schema: &'context RelationalPhysicalOutputSchema,
     parameters: &'context [Value],
-    state: &'state RelationalState,
     row_runtime: &'context RelationalRowRuntime<'state>,
     pipeline: &'context RefCell<&'pipeline mut RelationalPipelineState<'runtime>>,
     visit: &'context mut dyn FnMut(BoundRow<'state>) -> Result<bool>,
@@ -132,26 +257,10 @@ struct RelationalHashJoinAdapter<'state, 'context, 'runtime, 'pipeline> {
 impl<'state, 'context, 'runtime, 'pipeline>
     RelationalHashJoinAdapter<'state, 'context, 'runtime, 'pipeline>
 {
-    fn record_for_build(&self, row: &BoundRow<'state>) -> Result<Option<AdmittedHashJoinRecord>> {
-        let Some(key) = bound_relation_join_key(row, self.right_relation, self.equi_join_keys)?
-        else {
-            return Ok(None);
-        };
-        self.record(key, typed_row_set_locator(row)?)
-    }
-
     fn record_for_probe(&self, row: &BoundRow<'state>) -> Result<Option<AdmittedHashJoinRecord>> {
         self.pipeline.borrow_mut().account_candidate_work()?;
-        let right_schema = self
-            .state
-            .table_schema(&self.right_relation.table)
-            .ok_or_else(|| {
-                HawDBError::Semantic(format!(
-                    "unknown relational table {}",
-                    self.right_relation.table
-                ))
-            })?;
-        let Some(key) = bound_join_key(row, right_schema, &self.equi_join_keys.columns)? else {
+        let Some(key) = bound_join_key(row, self.right_schema, &self.equi_join_keys.columns)?
+        else {
             return Ok(None);
         };
         self.record(key, typed_row_set_locator(row)?)
@@ -199,22 +308,12 @@ impl<'state, 'context, 'runtime, 'pipeline>
                 self.left_locator_layout,
                 self.row_runtime,
                 |row| {
-                    let right_schema = self
-                        .state
-                        .table_schema(&self.right_relation.table)
+                    bound_join_key(row, self.right_schema, &self.equi_join_keys.columns)?
                         .ok_or_else(|| {
-                            HawDBError::Semantic(format!(
-                                "unknown relational table {}",
-                                self.right_relation.table
-                            ))
-                        })?;
-                    bound_join_key(row, right_schema, &self.equi_join_keys.columns)?.ok_or_else(
-                        || {
                             HawDBError::StorageIntegrity(
                                 "hash join spill probe row has a null join key".to_string(),
                             )
-                        },
-                    )
+                        })
                 },
             ),
         }
@@ -226,12 +325,30 @@ impl<'state, 'context, 'runtime, 'pipeline>
         };
         visit_hash_join_unmatched(
             self.operator_id,
-            self.output_schema,
             self.pipeline,
             left_row,
             null_right,
             self.visit,
         )
+    }
+
+    fn spill_build_to_admitted<'mem>(
+        &self,
+        build: InMemoryHashJoinBuild<'state>,
+        pending: Option<(RelationalKey, BoundRow<'state>)>,
+        memory: &'mem ExecutionMemoryConfig,
+        memory_ledger: &'mem QueryMemoryLedger,
+        task_context: Option<&'mem RuntimeTaskContext>,
+    ) -> Result<AdmittedHashJoin<'mem>> {
+        let entries = build.into_entries();
+        let mut join =
+            AdmittedHashJoin::new(HASH_JOIN_OPERATOR_NAME, memory, memory_ledger, task_context);
+        for (key, row) in entries.into_iter().chain(pending) {
+            if let Some(record) = self.record(key, typed_row_set_locator(&row)?)? {
+                join.push_build(record)?;
+            }
+        }
+        Ok(join)
     }
 }
 
@@ -258,22 +375,13 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
     ) -> Result<AdmittedHashJoinCandidate> {
         let probe_locator = self.locator(probe)?;
         let build_locator = self.locator(build)?;
-        let right_schema = self
-            .state
-            .table_schema(&self.right_relation.table)
-            .ok_or_else(|| {
-                HawDBError::Semantic(format!(
-                    "unknown relational table {}",
-                    self.right_relation.table
-                ))
-            })?;
         with_typed_locator_bound_row_for_scan(
             &probe_locator,
             self.left_locator_layout,
             self.row_runtime,
             |left_row| {
                 let left_key =
-                    bound_join_key(left_row, right_schema, &self.equi_join_keys.columns)?
+                    bound_join_key(left_row, self.right_schema, &self.equi_join_keys.columns)?
                         .ok_or_else(|| {
                             HawDBError::StorageIntegrity(
                                 "hash join spill probe row has a null join key".to_string(),
@@ -302,7 +410,6 @@ impl AdmittedHashJoinAdapter for RelationalHashJoinAdapter<'_, '_, '_, '_> {
                             &HashJoinCandidateContext {
                                 operator_id: self.operator_id,
                                 predicates: self.predicates,
-                                output_schema: self.output_schema,
                                 parameters: self.parameters,
                             },
                             self.pipeline,
@@ -381,34 +488,46 @@ pub(super) fn visit_hash_join<'a>(
             "hash join requires two relation inputs".to_string(),
         ));
     };
+    let right_schema = state.table_schema(&right_relation.table).ok_or_else(|| {
+        HawDBError::Semantic(format!("unknown relational table {}", right_relation.table))
+    })?;
+    // Validate the join output schema once upfront rather than on every match (#2205).
+    output_schema.ensure_matches([left_relation, right_relation].into_iter().map(|relation| {
+        crate::physical_plan::RelationalPhysicalOutputBindingRef {
+            binding: relation.binding,
+            table: relation.table.as_str(),
+            qualifier: relation.qualifier.as_str(),
+        }
+    }))?;
     let left_locator_layout = relational_physical_relation_locator_layout(state, left_relation)?;
     let right_locator_layout = relational_physical_relation_locator_layout(state, right_relation)?;
     let task_context = pipeline.borrow().task_context;
     let null_right = (kind == SqlJoinKind::Left)
         .then(|| null_extended_tree_row(right, state))
         .transpose()?;
-    let mut join = AdmittedHashJoin::new(
-        "RelationalHashJoin",
-        execution.memory,
-        execution.memory_ledger,
-        task_context,
-    );
+
     let mut adapter = RelationalHashJoinAdapter {
         operator_id,
         kind,
         predicates,
         equi_join_keys,
         right_relation,
+        right_schema,
         left_locator_layout: &left_locator_layout,
         right_locator_layout: &right_locator_layout,
-        output_schema,
         parameters,
-        state,
         row_runtime,
         pipeline,
         visit,
         null_right,
     };
+
+    let mut in_memory = Some(InMemoryHashJoinBuild::new(
+        execution.memory,
+        execution.memory_ledger,
+    ));
+    let mut spilled: Option<AdmittedHashJoin<'_>> = None;
+
     visit_prepared_physical_join_plan_node(
         right,
         None,
@@ -420,12 +539,108 @@ pub(super) fn visit_hash_join<'a>(
         index_runtime,
         row_runtime,
         &mut |row| {
-            if let Some(record) = adapter.record_for_build(&row)? {
+            let Some(key) = bound_relation_join_key(&row, right_relation, equi_join_keys)? else {
+                return Ok(true);
+            };
+            if let Some(mem) = in_memory.as_mut() {
+                runtime_checkpoint(task_context)?;
+                let needed = mem.entry_memory_bytes(&key, &row);
+                if mem.can_insert(needed, task_context) {
+                    mem.insert(key, row, needed)?;
+                    return Ok(true);
+                }
+                let mem = in_memory
+                    .take()
+                    .expect("in-memory build exists before spilling");
+                spilled = Some(adapter.spill_build_to_admitted(
+                    mem,
+                    Some((key, row)),
+                    execution.memory,
+                    execution.memory_ledger,
+                    task_context,
+                )?);
+                return Ok(true);
+            }
+            let join = spilled
+                .as_mut()
+                .expect("spilled hash join initialized after leaving in-memory mode");
+            if let Some(record) = adapter.record(key, typed_row_set_locator(&row)?)? {
                 join.push_build(record)?;
             }
             Ok(true)
         },
     )?;
+
+    if let Some(mem) = in_memory.as_mut()
+        && mem.should_spill_before_probe(task_context)
+    {
+        let mem = in_memory.take().expect("checked above");
+        spilled = Some(adapter.spill_build_to_admitted(
+            mem,
+            None,
+            execution.memory,
+            execution.memory_ledger,
+            task_context,
+        )?);
+    }
+
+    if let Some(mut mem) = in_memory {
+        let candidate_context = HashJoinCandidateContext {
+            operator_id,
+            predicates,
+            parameters,
+        };
+        let fully_consumed = visit_prepared_physical_join_plan_node(
+            left,
+            None,
+            parameters,
+            state,
+            profiled_base_binding,
+            execution,
+            pipeline,
+            index_runtime,
+            row_runtime,
+            &mut |left_row| {
+                runtime_checkpoint(task_context)?;
+                pipeline.borrow_mut().account_candidate_work()?;
+                mem.input_rows = mem.input_rows.saturating_add(1);
+                let Some(left_key) =
+                    bound_join_key(&left_row, right_schema, &equi_join_keys.columns)?
+                else {
+                    return adapter.visit_unmatched_row(&left_row);
+                };
+                let mut matched = false;
+                if let Some(build_rows) = mem.table.get(&left_key) {
+                    for right_row in build_rows {
+                        runtime_checkpoint(task_context)?;
+                        mem.candidate_rows = mem.candidate_rows.saturating_add(1);
+                        let keep_going = visit_hash_join_candidate(
+                            &candidate_context,
+                            adapter.pipeline,
+                            &left_row,
+                            right_row,
+                            &mut matched,
+                            adapter.visit,
+                        )?;
+                        if !keep_going {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if !matched {
+                    return adapter.visit_unmatched_row(&left_row);
+                }
+                Ok(true)
+            },
+        )?;
+        let report = mem.report();
+        drop(mem);
+        drop(adapter);
+        execution.reports.borrow_mut().push(report);
+        return Ok(fully_consumed);
+    }
+
+    let mut join = spilled.expect("either in-memory or spilled hash join is active");
     join.finish_build()?;
     let fully_consumed = visit_prepared_physical_join_plan_node(
         left,
@@ -453,3 +668,6 @@ pub(super) fn visit_hash_join<'a>(
     execution.reports.borrow_mut().push(join.report());
     Ok(completed)
 }
+
+#[cfg(test)]
+mod in_memory_tests;
