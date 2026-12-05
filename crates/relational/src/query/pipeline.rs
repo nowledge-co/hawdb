@@ -86,6 +86,7 @@ pub(super) fn relational_physical_join_plan_locator_layout<'a>(
     RelationalLocatorLayout::from_bindings(bindings)
 }
 
+#[derive(Clone)]
 pub(super) struct RelationalPipelineState<'a> {
     pub(super) task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
     pub(super) batch_rows: usize,
