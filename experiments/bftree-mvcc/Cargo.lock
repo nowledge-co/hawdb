@@ -260,7 +260,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hawdb-analytics"
-version = "0.43.1"
+version = "0.44.0"
 dependencies = [
  "hawdb-core",
 ]
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-core"
-version = "0.43.1"
+version = "0.44.0"
 dependencies = [
  "getrandom 0.4.3",
  "num-bigint",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-integrity"
-version = "0.43.1"
+version = "0.44.0"
 dependencies = [
  "crc32c",
  "sha2",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-qos"
-version = "0.43.1"
+version = "0.44.0"
 dependencies = [
  "hawdb-core",
  "hawdb-util",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-storage"
-version = "0.43.1"
+version = "0.44.0"
 dependencies = [
  "fs2",
  "hawdb-analytics",
@@ -329,14 +329,14 @@ dependencies = [
 
 [[package]]
 name = "hawdb-telemetry"
-version = "0.43.1"
+version = "0.44.0"
 dependencies = [
  "hawdb-qos",
 ]
 
 [[package]]
 name = "hawdb-util"
-version = "0.43.1"
+version = "0.44.0"
 
 [[package]]
 name = "hybrid-array"

@@ -203,6 +203,33 @@ impl CapturedProject {
         Ok(metadata)
     }
 
+    /// Retire bootstrap evidence only after the caller has admitted writable
+    /// main data, including format and schema checks. A child authorizes no
+    /// retirement. Custody and metadata failures are retained in the report.
+    pub fn retire_admitted_legacy_bootstrap_artifacts(
+        &self,
+        branch: BranchId,
+    ) -> Option<crate::legacy_bootstrap::LegacyBootstrapRetirementReport> {
+        use crate::legacy_bootstrap::{
+            LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
+        };
+        if branch != self.selector.main_branch_id() {
+            return None;
+        }
+        match self
+            .require_original_namespace()
+            .and_then(|()| self.metadata())
+        {
+            Ok(metadata) if metadata.main().id == branch => {
+                Some(metadata.retire_legacy_bootstrap_artifacts())
+            }
+            Ok(_) => None,
+            Err(error) => Some(LegacyBootstrapRetirementReport::failed(
+                LegacyBootstrapRetirementError::from_error(&error),
+            )),
+        }
+    }
+
     pub(crate) fn locked_catalog(&self) -> Result<branch_catalog::Catalog> {
         self.with_locked_catalog(|_, _, catalog| Ok(catalog))
     }
@@ -329,9 +356,10 @@ impl ProjectMetadata {
 
     /// Unlinks the legacy root-layout generation that the bootstrap adopted
     /// into `main`'s initial sealed root, once this published selector is
-    /// durable (#2162), through the held project directory. Idempotent and
-    /// infallible: failures are recorded in the returned report (#2170). A
-    /// failed or interrupted pass is retried by the next writable open, and
+    /// durable and writable main data admission has succeeded (#2162, #2227),
+    /// through the held project directory. Idempotent and infallible: failures
+    /// are recorded in the returned report (#2170). A failed pass is retried
+    /// after the next successful writable main admission, and
     /// reclamation keeps the bootstrap root until no such file remains.
     pub fn retire_legacy_bootstrap_artifacts(
         &self,

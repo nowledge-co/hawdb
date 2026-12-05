@@ -622,7 +622,7 @@ impl ConcurrentDatabase {
             .cloned())
     }
 
-    /// Reads the legacy bootstrap retirement outcome of the writable open
+    /// Reads the legacy bootstrap retirement outcome of writable main admission
     /// (#2170); see `Database::legacy_bootstrap_retirement_report`.
     pub fn legacy_bootstrap_retirement_report(
         &self,

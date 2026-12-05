@@ -65,6 +65,7 @@ pub(super) struct DeferredBranchAdmission {
 #[derive(Debug)]
 pub(super) struct BranchRuntimeCell {
     admitted: Arc<SharedBranchRuntime>,
+    pub(super) legacy_bootstrap_retirement: OnceLock<super::LegacyBootstrapRetirementReport>,
     pending: Option<DeferredBranchAdmission>,
     project: Option<CapturedProject>,
     admission: Mutex<()>,
@@ -187,6 +188,7 @@ impl BranchRuntimeCell {
         publication.attach_frontend(&admitted);
         Self {
             admitted,
+            legacy_bootstrap_retirement: OnceLock::new(),
             pending: None,
             project: None,
             admission: Mutex::new(()),
@@ -203,6 +205,7 @@ impl BranchRuntimeCell {
         publication.attach_frontend(&admitted);
         Self {
             admitted,
+            legacy_bootstrap_retirement: OnceLock::new(),
             pending: Some(pending),
             project: Some(project),
             admission: Mutex::new(()),
@@ -243,7 +246,12 @@ impl BranchRuntimeCell {
         let project = self.project.as_ref().ok_or_else(|| {
             HawDBError::StorageIntegrity("database has no captured project".into())
         })?;
-        let candidate = recover_default_branch(pending, project)?;
+        let (candidate, retirement) = recover_default_branch(pending, project)?;
+        // Admission and retirement have completed. Publish their diagnostic
+        // before the runtime becomes visible to concurrent fast-path readers.
+        if let Some(report) = retirement {
+            let _ = self.legacy_bootstrap_retirement.set(report);
+        }
         self.admitted.initialize(candidate)?;
         drop(admission);
         self.arm_automatic(
@@ -624,7 +632,10 @@ pub(super) fn record_recovery_telemetry(store: &GraphStore, telemetry: &dyn Tele
 fn recover_default_branch(
     pending: &DeferredBranchAdmission,
     project: &CapturedProject,
-) -> Result<AdmittedBranchRuntime> {
+) -> Result<(
+    AdmittedBranchRuntime,
+    Option<super::LegacyBootstrapRetirementReport>,
+)> {
     let _descriptor_operation = project
         .file_descriptors()
         .io_context()
@@ -634,6 +645,7 @@ fn recover_default_branch(
     project.require_original_namespace()?;
     let metadata = project.metadata()?;
     let record = metadata.main().clone();
+    let branch_id = record.id;
     drop(metadata);
     let root = project.file_descriptors().root();
     let admitted =
@@ -683,5 +695,11 @@ fn recover_default_branch(
         &mut candidate.runtime.get_mut()?.store,
         pending.telemetry.clone(),
     );
-    candidate.runtime.into_admitted()
+    let admitted = candidate.runtime.into_admitted()?;
+    let retirement = if pending.config.read_only {
+        None
+    } else {
+        project.retire_admitted_legacy_bootstrap_artifacts(branch_id)
+    };
+    Ok((admitted, retirement))
 }
