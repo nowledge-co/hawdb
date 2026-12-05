@@ -50,4 +50,5 @@ harness = false
 
 [[bench]]
 name = "wal_write_and_apply"
+name = "relational_row_and_overflow_read"
 harness = false
