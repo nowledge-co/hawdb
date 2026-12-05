@@ -1396,8 +1396,10 @@ fn find_live_overlay_limit(
     None
 }
 
-/// The path a refused (permission or read-only mount) file-layer operation addressed,
-/// carried inside the `io::Error` so its kind survives (#2054).
+/// The path a refused (permission, read-only mount or, on Windows, file in
+/// use) file-layer operation addressed, carried inside the `io::Error` so its
+/// kind survives (#2054, #2220). Read the native code with
+/// [`native_os_error`].
 #[derive(Debug)]
 pub struct PermissionDeniedPath {
     path: std::path::PathBuf,
@@ -1416,25 +1418,21 @@ impl std::error::Error for PermissionDeniedPath {
     }
 }
 
-/// Attach `path` to a permission or read-only-mount refusal, keeping its
-/// kind. Other errors, and errors that already carry a path, are returned
+/// Attach `path` to a refusal that maps to a [`StoragePermissionReason`],
+/// keeping its kind. Other errors, and errors that already carry a path, are returned
 /// unchanged.
 pub fn with_permission_denied_path(
     error: std::io::Error,
     path: &std::path::Path,
 ) -> std::io::Error {
     let kind = error.kind();
-    // A Windows sharing or lock violation keeps its native code unwrapped:
-    // callers retry on it and inspect `raw_os_error()`. It still maps to
-    // `FileInUse`, just without the path (#2188; path follow-up #2220).
-    if !matches!(
-        StoragePermissionReason::of(&error),
-        Some(
-            StoragePermissionReason::PermissionDenied | StoragePermissionReason::ReadOnlyFilesystem
-        )
-    ) || error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
+    // Every refusal reason, including a Windows sharing or lock violation
+    // (`FileInUse`), carries its path (#2220). Wrapping hides the native code
+    // from `raw_os_error()`; read it with [`native_os_error`].
+    if StoragePermissionReason::of(&error).is_none()
+        || error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<PermissionDeniedPath>())
     {
         return error;
     }
@@ -1445,6 +1443,25 @@ pub fn with_permission_denied_path(
             source: error,
         },
     )
+}
+
+/// The native OS error code of `error`, looking through the path label that
+/// [`with_permission_denied_path`] adds to refusals (#2220).
+///
+/// `io::Error::raw_os_error` returns `None` once a refusal carries its path,
+/// so code that branches on a native code (for example a Windows retry on
+/// `ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION`) must use this instead.
+pub fn native_os_error(error: &std::io::Error) -> Option<i32> {
+    if let Some(code) = error.raw_os_error() {
+        return Some(code);
+    }
+    let inner = error.get_ref()?;
+    if let Some(labelled) = inner.downcast_ref::<PermissionDeniedPath>() {
+        return native_os_error(&labelled.source);
+    }
+    inner
+        .downcast_ref::<std::io::Error>()
+        .and_then(native_os_error)
 }
 
 /// The refusal's reason and, when the file layer attached one, its path, if
@@ -3065,28 +3082,47 @@ mod permission_denied_tests {
             error.to_string().contains("file in use by another process"),
             "{error}"
         );
-        // Native Windows errors stay unwrapped so callers keep
-        // `raw_os_error()`, and still convert to `FileInUse` (no path).
+        // #2220: a sharing or lock violation carries its path like every
+        // other refusal; the native code stays readable through
+        // `native_os_error`, though `raw_os_error()` no longer sees it.
         #[cfg(windows)]
         for code in [32, 33] {
             let labelled =
                 with_permission_denied_path(Error::from_raw_os_error(code), Path::new("/data/x"));
-            assert_eq!(labelled.raw_os_error(), Some(code));
+            assert_eq!(labelled.raw_os_error(), None);
+            assert_eq!(native_os_error(&labelled), Some(code));
+            assert!(labelled.to_string().starts_with("/data/x: "), "{labelled}");
             let error = HawDBError::from(labelled);
             assert!(
                 matches!(
                     &error,
                     HawDBError::StoragePermissionDenied {
                         reason: StoragePermissionReason::FileInUse,
-                        path: None,
+                        path: Some(path),
                         ..
-                    }
+                    } if path == Path::new("/data/x")
                 ),
                 "{error:?}"
             );
             assert_eq!(error.code(), "storage_file_in_use");
             assert!(!error.is_retryable());
         }
+    }
+
+    /// #2220: the path label hides the native code from `raw_os_error()`;
+    /// `native_os_error` still reads it, through nested `io::Error`s too.
+    #[test]
+    fn native_os_error_reads_through_the_path_label() {
+        let code = if cfg!(windows) { 5 } else { 13 };
+        let labelled =
+            with_permission_denied_path(Error::from_raw_os_error(code), Path::new("/data/x"));
+        assert_eq!(labelled.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(labelled.raw_os_error(), None);
+        assert_eq!(native_os_error(&labelled), Some(code));
+        let nested = Error::new(ErrorKind::PermissionDenied, labelled);
+        assert_eq!(native_os_error(&nested), Some(code));
+        assert_eq!(native_os_error(&Error::from_raw_os_error(2)), Some(2));
+        assert_eq!(native_os_error(&Error::other("no native code")), None);
     }
 
     #[test]

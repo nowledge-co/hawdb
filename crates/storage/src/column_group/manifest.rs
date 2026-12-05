@@ -1078,8 +1078,14 @@ fn replace_published_file(candidate: &Path, path: &Path) -> Result<(), ColumnGro
 }
 
 fn is_transient_windows_sharing_violation(error: &std::io::Error) -> bool {
-    // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32).
-    cfg!(windows) && matches!(error.raw_os_error(), Some(5) | Some(32))
+    // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32). The file layer
+    // labels both refusals with their path, which hides the code from
+    // `raw_os_error()`; 5 was never retried from #2054 until #2220.
+    cfg!(windows)
+        && matches!(
+            hawdb_core::error::native_os_error(error),
+            Some(5) | Some(32)
+        )
 }
 
 fn candidate_path(path: &Path) -> PathBuf {
@@ -1366,6 +1372,62 @@ mod tests {
             ManifestGeneration(2)
         );
         fs::remove_dir_all(root.as_ref()).unwrap();
+    }
+
+    /// #2220: since #2054 the file layer labels an `ERROR_ACCESS_DENIED` (5)
+    /// refusal with its path, which hid the code from `raw_os_error()`, so a
+    /// manifest replace refused with 5 failed at once instead of retrying.
+    /// A read-only destination refuses the replace with 5 until a second
+    /// thread clears the attribute; the publish must retry through it.
+    #[cfg(windows)]
+    #[test]
+    // Clearing the read-only attribute is the point here; on Windows it does
+    // not make the file world-writable as the lint warns for Unix.
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn windows_access_denied_replace_is_retried_through_the_path_label() {
+        let root = unique_dir("access-denied-retry");
+        fs::create_dir_all(&root).unwrap();
+        let published = root.join("published.hawdb");
+        fs::write(&published, b"old").unwrap();
+        let read_only = |value: bool| {
+            let mut permissions = std::fs::metadata(&published).unwrap().permissions();
+            permissions.set_readonly(value);
+            std::fs::set_permissions(&published, permissions).unwrap();
+        };
+
+        // The obstruction is real and reaches the retry check labelled: the
+        // native code is 5, and `raw_os_error()` alone no longer sees it.
+        read_only(true);
+        let probe = root.join("probe.hawdb");
+        fs::write(&probe, b"probe").unwrap();
+        let refused = durable_replace_file(&probe, &published).unwrap_err();
+        assert_eq!(
+            hawdb_core::error::native_os_error(&refused),
+            Some(5),
+            "{refused}"
+        );
+        assert_eq!(refused.raw_os_error(), None, "{refused}");
+        assert!(
+            is_transient_windows_sharing_violation(&refused),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&published).unwrap(), b"old");
+        fs::remove_file(&probe).unwrap();
+
+        let release = {
+            let published = published.clone();
+            thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(40));
+                let mut permissions = std::fs::metadata(&published).unwrap().permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(&published, permissions).unwrap();
+            })
+        };
+        publish_bytes(&published, b"new").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&published).unwrap(), b"new");
+        read_only(false);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -176,6 +176,33 @@ sh_test(
 )
 
 sh_test(
+    name = "native_os_error_test",
+    size = "small",
+    srcs = ["scripts/check-native-os-error.py"],
+    data = glob(["src/**/*.rs"]) + [
+        "scripts/check-typed-task-stops.py",
+        "//crates/core:query_limit_inventory_sources",
+        "//crates/executor:query_limit_inventory_sources",
+        "//crates/search:query_limit_inventory_sources",
+        "//crates/relational:query_limit_inventory_sources",
+        "//crates/storage:typed_task_stop_sources",
+        "//crates/analytics:typed_task_stop_sources",
+        "//crates/runtime-tokio:typed_task_stop_sources",
+        "//crates/vector-projection:query_limit_inventory_sources",
+    ],
+)
+
+sh_test(
+    name = "native_os_error_script_test",
+    size = "small",
+    srcs = ["scripts/check-native-os-error.test.py"],
+    data = [
+        "scripts/check-native-os-error.py",
+        "scripts/check-typed-task-stops.py",
+    ],
+)
+
+sh_test(
     name = "publish_crates_script_test",
     size = "small",
     srcs = ["scripts/publish-crates.test.sh"],
@@ -290,7 +317,7 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
 
 rust_library(
     name = "hawdb",
-    version = "0.43.2",
+    version = "0.44.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = _HAWDB_DEFAULT_FEATURES,
@@ -307,7 +334,7 @@ rust_library(
 # Matches `--no-default-features --features full-text-search` for embedded hosts.
 rust_library(
     name = "hawdb_graph_text",
-    version = "0.43.2",
+    version = "0.44.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = ["full-text-search"],
@@ -322,7 +349,7 @@ rust_library(
 # Matches `hawdb = { default-features = false }` for dependency-boundary checks.
 rust_library(
     name = "hawdb_minimal",
-    version = "0.43.2",
+    version = "0.44.0",
     crate_features = windows_native_features("hawdb", []),
     crate_name = "hawdb",
     crate_root = "src/lib.rs",

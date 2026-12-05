@@ -41,6 +41,15 @@ pass_filenames = false
 always_run = true
 priority = 3
 
+[[repos.hooks]]
+id = "native-os-error"
+name = "Native OS codes read through the path label (#2220)"
+entry = "python3 scripts/check-native-os-error.py"
+language = "system"
+pass_filenames = false
+always_run = true
+priority = 3
+
 [[repos]]
 repo = "https://github.com/fast/hawkeye"
 rev = "12072370b89c4472ff8074e9e99582de1bfb696e" # v7.2.0

@@ -75,6 +75,8 @@ function install(source: string, name: string, consumer: string): void {
   }
 }
 
+// Packing, extracting and loading a native library needs the subprocess budget,
+// rather than Bun's 5-second unit-test default (Intel release smoke).
 test("packed packages load HawDB without an explicit library path", () => {
   const summary = assemble({
     version,
@@ -130,7 +132,7 @@ test("packed packages load HawDB without an explicit library path", () => {
   const output = JSON.parse(run([process.execPath, "check.ts"], consumer));
   expect(output.version).toBe(`hawdb ${version}`);
   expect(output.rows).toEqual([{ answer: 42 }]);
-});
+}, 60_000);
 
 test("refuses an older platform package resolved in place of the pinned one", () => {
   // Reproduces installing the main package with optional dependencies omitted
@@ -181,4 +183,4 @@ test("refuses an older platform package resolved in place of the pinned one", ()
       `${platformPackageName(platform)} is version ${older}, but @nowledge/hawdb-bun is ${version}`,
     );
   }
-});
+}, 60_000);
