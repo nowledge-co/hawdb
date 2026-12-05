@@ -16,3 +16,7 @@ hawdb-expression = { path = "../expression", version = "0.44.0" }
 hawdb-integrity = { path = "../integrity", version = "0.44.0" }
 hawdb-optimizer = { path = "../optimizer", version = "0.44.0" }
 hawdb-storage = { path = "../storage", version = "0.44.0" }
+
+[[bench]]
+name = "relational_hash_join"
+harness = false

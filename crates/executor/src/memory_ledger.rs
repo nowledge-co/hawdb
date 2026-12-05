@@ -649,7 +649,8 @@ impl QueryMemoryAccount {
         account
     }
 
-    pub(crate) fn can_reserve(&self, bytes: usize) -> bool {
+    #[doc(hidden)]
+    pub fn can_reserve(&self, bytes: usize) -> bool {
         self.ledger.inner.can_reserve(self.account_id, bytes)
     }
 

@@ -122,7 +122,8 @@ impl OperatorMemoryTracker {
     /// two incoming rows and IO progress room; never spill an empty work area.
     /// Sample shared host feedback once per 64 checks, including checks without
     /// growth (join probes). Hard limits still apply to every allocation.
-    pub(crate) fn should_spill(
+    #[doc(hidden)]
+    pub fn should_spill(
         &mut self,
         bytes: usize,
         task: Option<&hawdb_core::RuntimeTaskContext>,
