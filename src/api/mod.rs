@@ -127,6 +127,7 @@ pub use automatic_checkpoint::{
 pub use database_maintenance::SynchronousSchemaCheckpointMemoryReport;
 pub(crate) use database_maintenance::{
     admit_explicit_checkpoint, explicit_checkpoint_capacity_required_bytes, CheckpointAdmission,
+    ExplicitAdmissionRef, ExplicitCheckpointWork,
 };
 pub use hawdb_storage::background::CheckpointOversizedRecord;
 mod branch_lifecycle;

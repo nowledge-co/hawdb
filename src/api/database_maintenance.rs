@@ -852,6 +852,68 @@ impl Database {
         })
     }
 
+    /// Captures the descriptor reservation, durability flag, current commit
+    /// epoch, and immutable COW checkpoint source under a brief exclusive
+    /// database borrow so callers can run `source.prepare_with(...)` off-lock
+    /// (#2203).
+    pub(crate) fn begin_off_lock_checkpoint(
+        &mut self,
+    ) -> Result<(
+        DatabaseCheckpointSource,
+        bool,
+        u64,
+        Option<hawdb_storage::file_descriptors::DescriptorReservation>,
+    )> {
+        let descriptor_operation = self.internal_descriptor_operation()?;
+        self.ensure_writable()?;
+        let (durable, commit_epoch) = {
+            let runtime = self.runtime.get()?;
+            (
+                runtime.store.storage_recovery_report().durable,
+                runtime.store.commit_epoch(),
+            )
+        };
+        let source = self.checkpoint_source()?;
+        Ok((source, durable, commit_epoch, descriptor_operation))
+    }
+
+    pub(crate) fn current_commit_epoch(&self) -> Result<u64> {
+        Ok(self.runtime.get()?.store.commit_epoch())
+    }
+
+    pub(crate) fn finish_noop_checkpoint(
+        &mut self,
+        reclamation_work: &hawdb_storage::background::CheckpointWorkContext,
+    ) -> Result<()> {
+        let mut runtime = self.runtime.get_mut()?;
+        runtime.store.reclaim_version_history();
+        // Nothing new to publish: still retry object debt left by an
+        // earlier post-publication sweep (#1736).
+        runtime
+            .store
+            .retry_pending_object_reclamation_with_work_context(reclamation_work);
+        Ok(())
+    }
+
+    pub(crate) fn record_checkpoint_telemetry(
+        &self,
+        started: hawdb_core::time::Instant,
+        success: bool,
+    ) -> Result<()> {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_kernel(KernelTelemetry {
+                operation: KernelTelemetryOperation::Checkpoint,
+                success,
+                elapsed_micros: elapsed_micros(started),
+                item_count: 1,
+                byte_count: 0,
+                fsync_micros: 0,
+                generation: self.storage_reclamation_watermark()?.checkpoint_epoch,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn publish_prepared_checkpoint(
         &mut self,
         prepared: PreparedDatabaseCheckpoint,
