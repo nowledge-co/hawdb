@@ -19,11 +19,16 @@
 //! the ordinary point directory, framing and scan paths decode it unchanged.
 
 use super::{CanonicalSegmentDescriptor, CanonicalSegmentKind};
+use crate::cache::{
+    ManifestGeneration, RepresentationKind, SegmentCache, SegmentCacheError, SegmentCacheKey,
+    StoreId,
+};
 use crate::checkpoint_block::{self, CheckpointBlockKind};
 use crate::checkpoint_block_table::CheckpointBlockTable;
 use crate::immutable_object::ImmutableObjectStore;
 use crate::scan::{SegmentRangeRead, SegmentReadError};
 use std::io;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct BlockSegmentSource {
@@ -46,11 +51,90 @@ impl BlockSegmentSource {
         }
     }
 
+    pub(crate) fn read_segment_cached(
+        &self,
+        artifact_id: u64,
+        descriptor: &CanonicalSegmentDescriptor,
+        cache_identity: Option<(&Arc<SegmentCache>, StoreId, ManifestGeneration)>,
+    ) -> Result<SegmentRangeRead, SegmentReadError> {
+        let cache_key = cache_identity.map(|(cache, store_id, manifest_generation)| {
+            (
+                cache,
+                SegmentCacheKey {
+                    store_id,
+                    manifest_generation,
+                    segment_id: descriptor.segment_id,
+                    content_digest: descriptor.content_digest,
+                    representation: RepresentationKind::RawBytes,
+                },
+            )
+        });
+        if let Some((cache, key)) = cache_key
+            && let Some(lease) = cache.get(&key)
+        {
+            return Ok(SegmentRangeRead {
+                payload: lease.into_bytes(),
+                cache_hit: true,
+                cache_miss: false,
+            });
+        }
+        let bytes = self.read_segment_bytes(artifact_id, descriptor, cache_key.map(|(c, _)| c))?;
+        if let Some((cache, key)) = cache_key {
+            match cache.insert_prehashed(key, bytes) {
+                Ok(lease) => {
+                    return Ok(SegmentRangeRead {
+                        payload: lease.into_bytes(),
+                        cache_hit: false,
+                        cache_miss: true,
+                    });
+                }
+                Err(rejection) => {
+                    let (source, payload) = rejection.into_parts();
+                    match source {
+                        SegmentCacheError::EntryTooLarge { .. }
+                        | SegmentCacheError::PinnedCapacity { .. } => {
+                            return Ok(SegmentRangeRead {
+                                payload: payload.into(),
+                                cache_hit: false,
+                                cache_miss: true,
+                            });
+                        }
+                        source => {
+                            return Err(SegmentReadError::Cache {
+                                artifact_id,
+                                source,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(SegmentRangeRead {
+            payload: bytes.into(),
+            cache_hit: false,
+            cache_miss: false,
+        })
+    }
+
     pub(crate) fn read_segment(
         &self,
         artifact_id: u64,
         descriptor: &CanonicalSegmentDescriptor,
     ) -> Result<SegmentRangeRead, SegmentReadError> {
+        let bytes = self.read_segment_bytes(artifact_id, descriptor, None)?;
+        Ok(SegmentRangeRead {
+            payload: bytes.into(),
+            cache_hit: false,
+            cache_miss: false,
+        })
+    }
+
+    fn read_segment_bytes(
+        &self,
+        artifact_id: u64,
+        descriptor: &CanonicalSegmentDescriptor,
+        cache: Option<&Arc<SegmentCache>>,
+    ) -> Result<Vec<u8>, SegmentReadError> {
         let index = usize::try_from(descriptor.segment_id.saturating_sub(1)).map_err(|_| {
             SegmentReadError::ArtifactNotFound {
                 artifact_id: descriptor.segment_id,
@@ -101,16 +185,15 @@ impl BlockSegmentSource {
         bytes.extend_from_slice(&descriptor.record_count.to_le_bytes());
         bytes.extend_from_slice(block.payload());
         if crate::cache::content_digest(&bytes) != descriptor.content_digest {
+            if let Some(cache) = cache {
+                cache.record_digest_mismatch();
+            }
             return Err(SegmentReadError::DigestMismatch {
                 artifact_id,
                 segment_id: descriptor.segment_id,
             });
         }
-        Ok(SegmentRangeRead {
-            payload: bytes.into(),
-            cache_hit: false,
-            cache_miss: false,
-        })
+        Ok(bytes)
     }
 }
 

@@ -93,17 +93,22 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn bytes(&self, input: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError> {
         let unit = self.work.start_unit()?;
-        self.reserve(input.len())?;
+        self.reserve(len)?;
         let mut output = Vec::new();
         output
-            .try_reserve_exact(input.len())
-            .map_err(|e| self.allocation(e, input.len()))?;
-        if output.capacity() != input.len() {
-            return Err(self.allocation("canonical byte capacity exceeds admission", input.len()));
+            .try_reserve_exact(len)
+            .map_err(|e| self.allocation(e, len))?;
+        if output.capacity() != len {
+            return Err(self.allocation("canonical byte capacity exceeds admission", len));
         }
         unit.finish();
+        Ok(output)
+    }
+
+    fn bytes(&self, input: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
+        let mut output = self.reserve_bytes(input.len())?;
         for chunk in input.chunks(64 * 1024) {
             let unit = self.work.start_unit()?;
             output.extend_from_slice(chunk);
@@ -250,6 +255,10 @@ impl record_decode::Decoder for Decoder<'_> {
 
     fn bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
         self.bytes(bytes)
+    }
+
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError> {
+        self.reserve_bytes(len)
     }
 
     fn list(&self, count: usize) -> Result<Vec<Value>, CanonicalSegmentError> {
