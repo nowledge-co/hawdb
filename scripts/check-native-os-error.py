@@ -55,64 +55,94 @@ CFG_ALL_TEST = re.compile(r"#\[cfg\(all\(\s*test\s*,[^\]\n]*\)\]")
 def production_text(source):
     return _SCAN.production_text(CFG_ALL_TEST.sub("#[cfg(test)]", source))
 
-# (path, stripped source line) -> why that call never sees a labelled error.
+# (path, stripped source line) -> (expected number of such calls, why that
+# call never sees a labelled error). The count catches a second, identical
+# call added to the same file.
 ALLOWLIST = {
     (
         "crates/core/src/error.rs",
         "if let Some(reason) = error.raw_os_error().and_then(Self::of_windows_code) {",
-    ): "StoragePermissionReason::of classifies an unlabelled error; "
-    "find_permission_denied unwraps the label before calling it",
+    ): (
+        1,
+        "StoragePermissionReason::of classifies an unlabelled error; "
+        "find_permission_denied unwraps the label before calling it",
+    ),
     (
         "crates/core/src/error.rs",
         "if let Some(code) = error.raw_os_error() {",
-    ): "native_os_error itself: the unlabelled fast path before it looks through the label",
+    ): (
+        1,
+        "native_os_error itself: the unlabelled fast path before it looks through the label",
+    ),
     (
         "crates/core/src/error.rs",
         "if let Some(code) = error.raw_os_error()",
-    ): "file_descriptor_error: OS descriptor limits (EMFILE/ENFILE, Windows 4) are not "
-    "refusals, so the file layer never labels them",
+    ): (
+        1,
+        "file_descriptor_error: OS descriptor limits (EMFILE/ENFILE, Windows 4) are not "
+        "refusals, so the file layer never labels them",
+    ),
     (
         "crates/storage/src/file_descriptors/os_limit.rs",
         "let current = read().map_err(|error| rejected(None, requested, error.raw_os_error()))?;",
-    ): "getrlimit result: OS limit call, not a file-layer operation",
+    ): (
+        1,
+        "getrlimit result: OS limit call, not a file-layer operation",
+    ),
     (
         "crates/storage/src/file_descriptors/os_limit.rs",
         "os_code: error.raw_os_error(),",
-    ): "setrlimit result: OS limit call, not a file-layer operation",
+    ): (
+        1,
+        "setrlimit result: OS limit call, not a file-layer operation",
+    ),
     (
         "crates/storage/src/file_io/source_directory/unix.rs",
         "return if error.raw_os_error() == Some(0) {",
-    ): "io::Error::last_os_error() straight after readdir: never labelled",
+    ): (
+        1,
+        "io::Error::last_os_error() straight after readdir: never labelled",
+    ),
     (
         "crates/storage/src/file_io/source_directory/windows.rs",
         "error.raw_os_error()",
-    ): "cfg(test) diagnostic print of a native cursor error before it is returned unlabelled",
+    ): (
+        1,
+        "cfg(test) diagnostic print of a native cursor error before it is returned unlabelled",
+    ),
 }
 
 
-def violations_in(relative, source):
+def calls_in(source):
+    """(line number, stripped line) of each production `.raw_os_error()`."""
     text = production_text(source)
     structure = _SCAN.mask(text)
     lines = text.split("\n")
     found = []
     for match in CALL.finditer(structure):
         line = text.count("\n", 0, match.start()) + 1
-        stripped = lines[line - 1].strip()
-        if (relative, stripped) in ALLOWLIST:
-            continue
-        found.append(f"{relative}:{line}: {stripped}")
+        found.append((line, lines[line - 1].strip()))
+    return found
+
+
+def violations_in(relative, source):
+    found = []
+    seen = {}
+    for line, stripped in calls_in(source):
+        key = (relative, stripped)
+        seen[key] = seen.get(key, 0) + 1
+        allowed = ALLOWLIST.get(key, (0, ""))[0]
+        if seen[key] > allowed:
+            found.append(f"{relative}:{line}: {stripped}")
     return found
 
 
 def used_allowlist(root):
-    used = set()
-    for path, relative, source in production_sources(root):
-        text = production_text(source)
-        structure = _SCAN.mask(text)
-        lines = text.split("\n")
-        for match in CALL.finditer(structure):
-            line = text.count("\n", 0, match.start()) + 1
-            used.add((relative, lines[line - 1].strip()))
+    used = {}
+    for _, relative, source in production_sources(root):
+        for _, stripped in calls_in(source):
+            key = (relative, stripped)
+            used[key] = used.get(key, 0) + 1
     return used
 
 
@@ -141,8 +171,10 @@ def scan(root):
     found = []
     for _, relative, source in production_sources(root):
         found.extend(violations_in(relative, source))
-    stale = sorted(set(ALLOWLIST) - used_allowlist(root))
-    found.extend(f"{path}: stale allowlist entry: {line}" for path, line in stale)
+    used = used_allowlist(root)
+    for (path, line), (count, _) in sorted(ALLOWLIST.items()):
+        if used.get((path, line), 0) < count:
+            found.append(f"{path}: stale allowlist entry: {line}")
     return found
 
 

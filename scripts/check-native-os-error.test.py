@@ -135,8 +135,22 @@ class NativeOsErrorTest(unittest.TestCase):
         self.assertEqual(len(stale), len(CHECK.ALLOWLIST) - 1)
         self.assertEqual(self.violations(), [])
 
-    def test_every_allowlist_entry_has_a_reason(self):
-        for key, reason in CHECK.ALLOWLIST.items():
+    def test_a_duplicate_of_an_allowlisted_line_is_refused(self):
+        (path, line), = [
+            key
+            for key in CHECK.ALLOWLIST
+            if key[0] == "crates/storage/src/file_io/source_directory/unix.rs"
+        ]
+        self.write(
+            path,
+            "fn f(error: io::Error) {\n    " + line + "\n}\n"
+            "fn g(error: io::Error) {\n    " + line + "\n}\n",
+        )
+        self.assertEqual(self.violations(), [f"{path}:5: {line}"])
+
+    def test_every_allowlist_entry_has_a_count_and_a_reason(self):
+        for key, (count, reason) in CHECK.ALLOWLIST.items():
+            self.assertGreaterEqual(count, 1, key)
             self.assertTrue(reason.strip(), key)
 
 

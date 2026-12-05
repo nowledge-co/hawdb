@@ -1381,6 +1381,9 @@ mod tests {
     /// thread clears the attribute; the publish must retry through it.
     #[cfg(windows)]
     #[test]
+    // Clearing the read-only attribute is the point here; on Windows it does
+    // not make the file world-writable as the lint warns for Unix.
+    #[allow(clippy::permissions_set_readonly_false)]
     fn windows_access_denied_replace_is_retried_through_the_path_label() {
         let root = unique_dir("access-denied-retry");
         fs::create_dir_all(&root).unwrap();

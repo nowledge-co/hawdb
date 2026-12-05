@@ -808,15 +808,16 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
     let reservation = fixture.project.reserve(1).unwrap();
     let expected = fixture.project.metrics();
     assert_eq!((expected.open, expected.reserved), (0, 1));
+    let mut refusals = Vec::new();
     for _ in 0..3 {
         for error in [
             File::open(&path).unwrap_err(),
             File::create(&path).unwrap_err(),
         ] {
-            // #2220: the refusal names its path; the native code is still
-            // readable through the label.
+            // #2220: the refusal carries its path label; the native code is
+            // still readable through it.
+            assert_eq!(error.raw_os_error(), None);
             assert_eq!(hawdb_core::error::native_os_error(&error), Some(32));
-            assert!(error.to_string().contains("data"), "{error}");
             assert_eq!(file_descriptor_error(&error), None);
             let observed = fixture.project.metrics();
             assert_eq!((observed.open, observed.reserved), (0, 1));
@@ -824,6 +825,7 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
             assert_eq!(observed.os_limit_rejections, expected.os_limit_rejections);
             assert!(observed.high_water <= observed.limit);
             assert_eq!(native_descriptor_count(), before + 1);
+            refusals.push(error);
         }
     }
     drop(held);
@@ -840,6 +842,12 @@ fn windows_sharing_violation_returns_quota_and_native_handles_for_retry() {
     assert_eq!(fixture.project.metrics().open, 0);
     assert_eq!(fixture.project.metrics().reserved, 0);
     assert_eq!(native_descriptor_count(), before);
+    // Formatted only after the handle counts: rendering a native Windows
+    // message (FormatMessageW) can load the system message table, which keeps
+    // a process handle that is not the engine's.
+    for error in refusals {
+        assert!(error.to_string().contains("data"), "{error}");
+    }
 }
 
 #[cfg(target_os = "linux")]

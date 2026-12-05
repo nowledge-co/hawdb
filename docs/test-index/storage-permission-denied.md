@@ -53,9 +53,9 @@ publish to succeed through the retry.
 
 `scripts/check-native-os-error.py` (Bazel `//:native_os_error_test`, prek hook
 `native-os-error`) refuses any new production `.raw_os_error()` call outside
-its allowlist; each allowlist entry states why that error is never labelled.
+its allowlist; each allowlist entry states why that error is never labelled and how many such calls the file holds, so a duplicate of an allowed line is refused too.
 `//:native_os_error_script_test` (`scripts/check-native-os-error.test.py`)
-holds its controls: refused calls (including rustfmt-wrapped ones), the
+holds its controls: refused calls (including rustfmt-wrapped ones and a duplicate of an allowed line), the
 helper passing, test code, comments and strings skipped, `cfg(any(test, ..))`
 still scanned, and stale allowlist entries reported.
 `immutable_files::tests::refused_alias_mount_is_safe_to_repeat`
