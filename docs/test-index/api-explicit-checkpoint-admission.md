@@ -113,10 +113,10 @@ and completes, returning owner, floor and leases.
 `the_unused_floor_is_released_once_the_checkpoint_is_published`: the governor
 holds exactly the floor after admission and, after publication with the
 admission still alive, only the owner charge plus live allocations. The
-mid-checkpoint `ResourceBudgetExceeded` cases now use one ~12 MB node (beyond
-a canonical segment) whose memory beyond the floor is admitted partway
-through; the refusal carries the governor's `retryable` (true when crowded
-out). The qos case
+mid-checkpoint `ResourceBudgetExceeded` cases capture and plan a bounded live
+delta of long relational keys. Their independently charged key allocations
+exceed the production floor after an oversized canonical node is written;
+the refusal carries the governor's `retryable` (true when crowded out). The qos case
 `waiting_floor_admission_queues_for_owner_and_floor_together` pins the
 waiting form, including the process-policy reservation split.
 Replay: `cargo test --locked -p hawdb --lib floor`; `cargo test --locked -p hawdb-qos --lib waiting_floor`.
@@ -134,7 +134,7 @@ once (`memory_saturated`, not retryable, `requested` = requirement).
 runs `CHECKPOINT` under a query permit of floor - 1 bytes on `Database` and
 `ConcurrentDatabase`, and under a governed context with no memory reservation:
 each returns the non-retryable query-scoped `ResourceBudgetExceeded` stating
-"a query that runs CHECKPOINT needs a permit with at least 17949600 bytes of
+"a query that runs CHECKPOINT needs a permit with at least 67108864 bytes of
 memory (has N)", with no admission beyond the caller's, no file written (every
 file and length under the store unchanged), the commit and checkpoint epochs
 unchanged and the handle unpoisoned; a floor-sized permit then checkpoints.

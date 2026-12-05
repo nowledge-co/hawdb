@@ -36,9 +36,15 @@ pub const EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES: u64 = 64 * 1024;
 /// same floor the automatic owner reserves for each round
 /// (`hawdb::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`). Explicit work is refused
 /// at once, non-retryably, when the governor's memory capacity is below it.
-pub const EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
-    crate::canonical::CanonicalCheckpointWriterFloor::DEFAULT.total()
+pub const EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 = {
+    let derived = crate::canonical::CanonicalCheckpointWriterFloor::DEFAULT.total()
         + EXPLICIT_CHECKPOINT_OWNER_MEMORY_BYTES;
+    if derived > 64 * 1024 * 1024 {
+        derived
+    } else {
+        64 * 1024 * 1024
+    }
+};
 
 /// The part of [`EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] reserved
 /// beside the owner's fixed charge.
