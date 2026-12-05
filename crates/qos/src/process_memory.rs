@@ -89,6 +89,7 @@ impl ProcessMemoryPolicyConfig {
 #[derive(Clone)]
 pub struct ProcessMemoryPolicy {
     inner: Arc<Mutex<ProcessMemoryPolicyState>>,
+    resident_limit_bytes: u64,
 }
 
 struct ProcessMemoryPolicyState {
@@ -141,6 +142,7 @@ pub(crate) struct ProcessMemoryReservation {
 
 impl ProcessMemoryPolicy {
     pub fn new(config: ProcessMemoryPolicyConfig) -> Self {
+        let resident_limit_bytes = config.resident_limit_bytes.get();
         Self {
             inner: Arc::new(Mutex::new(ProcessMemoryPolicyState {
                 config,
@@ -152,6 +154,7 @@ impl ProcessMemoryPolicy {
                 admission_paused: true,
                 notifiers: Vec::new(),
             })),
+            resident_limit_bytes,
         }
     }
 
@@ -198,7 +201,7 @@ impl ProcessMemoryPolicy {
     }
 
     pub(crate) fn resident_limit_bytes(&self) -> u64 {
-        policy_lock(&self.inner).config.resident_limit_bytes.get()
+        self.resident_limit_bytes
     }
 
     pub(crate) fn register_notifier(&self, notifier: Weak<dyn ProcessMemoryPolicyNotifier>) {

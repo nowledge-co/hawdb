@@ -29,3 +29,7 @@ loom = "0.7"
 [features]
 default = []
 loom-tests = []
+
+[[bench]]
+name = "governor_hotpath"
+harness = false

@@ -31,8 +31,8 @@ use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::task::{Poll, Waker};
 
 const PER_MILLION: u64 = 1_000_000;
@@ -479,6 +479,8 @@ pub struct RuntimeGovernor {
 struct RuntimeGovernorInner {
     config: RuntimeGovernorConfig,
     storage_io: IoConcurrencyBudget,
+    /// Immutable host-owned RSS policy, readable without locking `state`.
+    process_memory_policy: Option<ProcessMemoryPolicy>,
     state: Mutex<RuntimeGovernorState>,
     io_available: Condvar,
     resource_detector: Mutex<Option<RuntimeResourceDetector>>,
@@ -486,17 +488,22 @@ struct RuntimeGovernorInner {
     /// host snapshot fresh. Caller-supplied snapshots (`new*`) never get one.
     host_refresh: Option<HostRefreshGate>,
     telemetry: RwLock<Option<Arc<dyn RuntimeTelemetrySink>>>,
-    /// Lock-free memory admission signal for owners that pool admitted
-    /// memory (#2163): bit 0 is set while memory pressure is `Critical`; the
-    /// rest counts memory refusals and pressure changes. See
-    /// [`hawdb_core::RuntimeMemoryController::pooled_admission`].
+    /// Fast-path gate avoiding `telemetry` RwLock acquisition when no sink is set.
+    has_telemetry: AtomicBool,
+    /// Lock-free memory admission and target signal (#2163, #2194):
+    /// - bits 0..=1: pressure shift (0 = Normal/Unknown, 1 = Elevated, 2 = Critical)
+    /// - bit 2: `process_memory_policy.is_some()`
+    /// - bits 3..63: monotonic epoch counting memory refusals and pressure changes
     memory_admission: AtomicU64,
 }
 
-/// Bit 0 of [`RuntimeGovernorInner::memory_admission`].
-const MEMORY_ADMISSION_CRITICAL: u64 = 1;
+/// Bits 0..=1 of [`RuntimeGovernorInner::memory_admission`].
+const MEMORY_ADMISSION_PRESSURE_MASK: u64 = 0b11;
+const MEMORY_ADMISSION_PRESSURE_CRITICAL: u64 = 2;
+/// Bit 2 of [`RuntimeGovernorInner::memory_admission`].
+const MEMORY_ADMISSION_HAS_POLICY: u64 = 0b100;
 /// One step of the epoch in [`RuntimeGovernorInner::memory_admission`].
-const MEMORY_ADMISSION_EPOCH: u64 = 2;
+const MEMORY_ADMISSION_EPOCH: u64 = 8;
 
 /// Rate gate for re-sampling the host from admission, checked without taking
 /// the governor state lock.
@@ -551,7 +558,6 @@ struct RuntimeGovernorState {
     resources: RuntimeResourceSnapshot,
     resources_pinned: bool,
     limits: RuntimeGovernorLimits,
-    process_memory_policy: Option<ProcessMemoryPolicy>,
     active_foreground_tasks: usize,
     active_background_tasks: usize,
     active_blocking_tasks: usize,
@@ -656,6 +662,9 @@ pub struct RuntimeAdmissionWaiter {
     enqueued_at: Instant,
     signal: Arc<RuntimeAdmissionSignal>,
     observed_generation: u64,
+    /// Cleared when removed on admission or non-retryable refusal so `Drop`
+    /// skips reacquiring the global state mutex.
+    queued: AtomicBool,
 }
 
 impl RuntimeAdmissionWaiter {
@@ -700,10 +709,13 @@ impl RuntimeAdmissionWaiter {
 
 impl Drop for RuntimeAdmissionWaiter {
     fn drop(&mut self) {
+        if !self.queued.load(Ordering::Acquire) {
+            return;
+        }
         let next = {
             let mut state = mutex_lock(&self.governor.state);
             remove_admission_waiter(&mut state, self.id)
-                .then(|| selected_admission_signal(&state, Instant::now()))
+                .then(|| selected_admission_signal_if_waiting(&state))
                 .flatten()
         };
         if let Some(next) = next {
@@ -781,13 +793,45 @@ pub struct RuntimePermit {
     governor: Arc<RuntimeGovernorInner>,
     request: RuntimeWorkRequest,
     executor_thread_limit: NonZeroUsize,
-    io_wave_controller: Arc<GovernorIoWaveController>,
+    io_wave_controller: OnceLock<Arc<dyn RuntimeIoWaveController>>,
     process_memory_reservation: Option<ProcessMemoryReservation>,
     memory_controller: Option<Arc<working_memory::GovernorMemoryController>>,
-    memory_target: Arc<memory_target::GovernorMemoryTarget>,
+    memory_target: OnceLock<Arc<memory_target::GovernorMemoryTarget>>,
     /// This permit's entry in the governor's active Background tasks.
     background_task: Option<u64>,
     released: bool,
+}
+
+#[derive(Debug)]
+struct ZeroSlotIoWaveController;
+
+impl RuntimeIoWaveController for ZeroSlotIoWaveController {
+    fn try_acquire(
+        &self,
+        slots: NonZeroUsize,
+        _context: &RuntimeTaskContext,
+    ) -> Result<Option<Box<dyn RuntimeIoWavePermit>>, RuntimeIoWaveError> {
+        Err(RuntimeIoWaveError::ReservationExceeded {
+            requested_slots: slots.get(),
+            reserved_slots: 0,
+        })
+    }
+
+    fn acquire(
+        &self,
+        slots: NonZeroUsize,
+        _context: &RuntimeTaskContext,
+    ) -> Result<Box<dyn RuntimeIoWavePermit>, RuntimeIoWaveError> {
+        Err(RuntimeIoWaveError::ReservationExceeded {
+            requested_slots: slots.get(),
+            reserved_slots: 0,
+        })
+    }
+}
+
+fn zero_slot_io_wave_controller() -> Arc<dyn RuntimeIoWaveController> {
+    static CONTROLLER: OnceLock<Arc<dyn RuntimeIoWaveController>> = OnceLock::new();
+    Arc::clone(CONTROLLER.get_or_init(|| Arc::new(ZeroSlotIoWaveController)))
 }
 
 #[derive(Debug)]
@@ -796,7 +840,7 @@ struct GovernorIoWaveController {
     priority: RuntimeWorkPriority,
     reserved_slots: usize,
     reservation_scope: RuntimeIoReservationScope,
-    task_reservation: Arc<TaskIoReservation>,
+    task_reservation: Option<Arc<TaskIoReservation>>,
 }
 
 #[derive(Debug)]
@@ -862,15 +906,21 @@ impl RuntimeGovernor {
             None => (None, None),
         };
         let limits = derive_limits(config, resources, storage_io, 0);
+        let initial_memory_admission = memory_admission_pressure_bits(resources.memory.pressure)
+            | if process_memory_policy.is_some() {
+                MEMORY_ADMISSION_HAS_POLICY
+            } else {
+                0
+            };
         let governor = Self {
             inner: Arc::new(RuntimeGovernorInner {
                 config,
                 storage_io,
+                process_memory_policy: process_memory_policy.clone(),
                 state: Mutex::new(RuntimeGovernorState {
                     resources,
                     resources_pinned: false,
                     limits,
-                    process_memory_policy: process_memory_policy.clone(),
                     active_foreground_tasks: 0,
                     active_background_tasks: 0,
                     active_blocking_tasks: 0,
@@ -897,9 +947,8 @@ impl RuntimeGovernor {
                 resource_detector: Mutex::new(resource_detector),
                 host_refresh,
                 telemetry: RwLock::new(None),
-                memory_admission: AtomicU64::new(memory_admission_critical_bit(
-                    resources.memory.pressure,
-                )),
+                has_telemetry: AtomicBool::new(false),
+                memory_admission: AtomicU64::new(initial_memory_admission),
             }),
         };
         if let Some(process_memory_policy) = process_memory_policy {
@@ -972,7 +1021,15 @@ impl RuntimeGovernor {
     }
 
     pub fn set_telemetry_sink(&self, telemetry: Option<Arc<dyn RuntimeTelemetrySink>>) {
-        *write_lock(&self.inner.telemetry) = telemetry;
+        let mut guard = write_lock(&self.inner.telemetry);
+        let present = telemetry.is_some();
+        *guard = telemetry;
+        self.inner.has_telemetry.store(present, Ordering::Release);
+    }
+
+    /// Returns the immutable configured result memory budget without locking.
+    pub fn result_budget_bytes(&self) -> u64 {
+        self.inner.config.result_budget_bytes
     }
 
     pub fn try_admit(
@@ -1092,6 +1149,7 @@ impl RuntimeGovernor {
             enqueued_at,
             signal,
             observed_generation: 0,
+            queued: AtomicBool::new(true),
         }
     }
 
@@ -1120,9 +1178,36 @@ impl RuntimeGovernor {
         request: RuntimeWorkRequest,
         rank: RuntimeWorkPriority,
     ) -> Result<RuntimePermit, RuntimeAdmissionError> {
+        self.try_admit_core(waiter, request, rank, false, true)
+            .expect("recording mode always yields a result")
+    }
+
+    /// Uncontended immediate fast path for `admit_waiting_inner`. Returns `None`
+    /// without recording a retryable rejection when the caller should fall back
+    /// to enqueuing a waiter, preserving exact counters, telemetry, and fairness.
+    fn try_admit_fast_for_waiting(
+        &self,
+        request: RuntimeWorkRequest,
+        rank: RuntimeWorkPriority,
+        beside: bool,
+    ) -> Option<Result<RuntimePermit, RuntimeAdmissionError>> {
+        self.try_admit_core(None, request, rank, !beside, false)
+    }
+
+    fn try_admit_core(
+        &self,
+        waiter: Option<&RuntimeAdmissionWaiter>,
+        request: RuntimeWorkRequest,
+        rank: RuntimeWorkPriority,
+        require_empty_queue: bool,
+        record_retryable_rejection: bool,
+    ) -> Option<Result<RuntimePermit, RuntimeAdmissionError>> {
         self.refresh_from_host_if_due();
         let (result, next) = {
             let mut state = mutex_lock(&self.inner.state);
+            if require_empty_queue && !state.admission_waiters.is_empty() {
+                return None;
+            }
             if let Some(waiter) = waiter
                 && let Some(entry) = state
                     .admission_waiters
@@ -1131,9 +1216,16 @@ impl RuntimeGovernor {
             {
                 entry.last_request = Some(request);
             }
-            let queue_error = admission_queue_error(&state, waiter, request, rank, Instant::now());
+            let queue_error = admission_queue_error(
+                &state,
+                self.inner.process_memory_policy.as_ref(),
+                waiter,
+                request,
+                rank,
+            );
             let resource_error = admission_error(&state, request);
-            let process_memory_capacity_error = state
+            let process_memory_capacity_error = self
+                .inner
                 .process_memory_policy
                 .as_ref()
                 .filter(|policy| request.exceeds_memory_capacity(policy.resident_limit_bytes()))
@@ -1152,7 +1244,7 @@ impl RuntimeGovernor {
                 .or(resource_error);
             let mut process_memory_reservation = None;
             if error.is_none()
-                && let Some(process_memory_policy) = state.process_memory_policy.clone()
+                && let Some(process_memory_policy) = &self.inner.process_memory_policy
             {
                 match process_memory_policy.try_reserve(request.reserved_memory_bytes()) {
                     Ok(reservation) => process_memory_reservation = Some(reservation),
@@ -1175,6 +1267,9 @@ impl RuntimeGovernor {
             }
             match error {
                 Some(error) => {
+                    if error.is_retryable() && !record_retryable_rejection {
+                        return None;
+                    }
                     if matches!(
                         error.code,
                         RuntimeAdmissionCode::MemorySaturated
@@ -1192,15 +1287,17 @@ impl RuntimeGovernor {
                         && let Some(waiter) = waiter
                     {
                         remove_admission_waiter(&mut state, waiter.id);
+                        waiter.queued.store(false, Ordering::Release);
                     }
                     let next = (!error.is_retryable())
-                        .then(|| selected_admission_signal(&state, Instant::now()))
+                        .then(|| selected_admission_signal_if_waiting(&state))
                         .flatten();
                     (Err(error), next)
                 }
                 None => {
                     if let Some(waiter) = waiter {
                         remove_admission_waiter(&mut state, waiter.id);
+                        waiter.queued.store(false, Ordering::Release);
                         if waiter.rank == RuntimeWorkPriority::Foreground
                             && !waiter.interactive
                             && Instant::now().saturating_duration_since(waiter.enqueued_at)
@@ -1256,22 +1353,11 @@ impl RuntimeGovernor {
                     };
                     (
                         Ok(RuntimePermit {
-                            governor: Arc::clone(&governor),
+                            governor,
                             request,
                             executor_thread_limit,
-                            memory_target: Arc::new(memory_target::GovernorMemoryTarget::new(
-                                &governor,
-                            )),
-                            io_wave_controller: Arc::new(GovernorIoWaveController {
-                                governor,
-                                priority: request.priority,
-                                reserved_slots: request.io_slots,
-                                reservation_scope: request.io_reservation_scope,
-                                task_reservation: Arc::new(TaskIoReservation {
-                                    active_slots: Mutex::new(0),
-                                    available: Condvar::new(),
-                                }),
-                            }),
+                            memory_target: OnceLock::new(),
+                            io_wave_controller: OnceLock::new(),
                             process_memory_reservation,
                             memory_controller,
                             background_task,
@@ -1279,7 +1365,7 @@ impl RuntimeGovernor {
                         }),
                         waiter
                             .is_some()
-                            .then(|| selected_admission_signal(&state, Instant::now()))
+                            .then(|| selected_admission_signal_if_waiting(&state))
                             .flatten(),
                     )
                 }
@@ -1306,7 +1392,7 @@ impl RuntimeGovernor {
                 elapsed_micros: 0,
             }),
         }
-        result
+        Some(result)
     }
 
     /// Admits `request` for a synchronous caller, waiting in the
@@ -1357,12 +1443,26 @@ impl RuntimeGovernor {
         wait_until: Option<Instant>,
         beside: bool,
     ) -> Result<RuntimePermit, RuntimeAdmissionWaitError> {
+        if let Err(reason) = context.checkpoint() {
+            self.record_cancellation(reason);
+            return Err(RuntimeAdmissionWaitError::Stopped(reason));
+        }
+        let rank = Self::effective_queue_rank(request.priority, context);
+        if let Some(attempt) = self.try_admit_fast_for_waiting(request, rank, beside) {
+            return match attempt {
+                Ok(permit) => {
+                    context.record_admission(Duration::ZERO);
+                    Ok(permit)
+                }
+                Err(error) => Err(RuntimeAdmissionWaitError::Refused {
+                    error,
+                    waited: None,
+                }),
+            };
+        }
         let waker = Waker::from(Arc::new(ThreadUnparker(std::thread::current())));
         let mut task = std::task::Context::from_waker(&waker);
-        let mut waiter = self.admission_waiter_ranked(
-            request.priority,
-            Self::effective_queue_rank(request.priority, context),
-        );
+        let mut waiter = self.admission_waiter_ranked(request.priority, rank);
         let mut waited: Option<(Instant, RuntimeAdmissionCode)> = None;
         let started = Instant::now();
         // Records a completed wait and returns how long the caller queued.
@@ -1544,7 +1644,7 @@ impl RuntimeGovernor {
     }
 
     pub fn update_resources(&self, resources: RuntimeResourceSnapshot) -> bool {
-        let changed = {
+        let (changed, next) = {
             let mut state = mutex_lock(&self.inner.state);
             let limits = derive_limits(
                 self.inner.config,
@@ -1561,7 +1661,10 @@ impl RuntimeGovernor {
             if changed {
                 state.pressure_adjustments = state.pressure_adjustments.saturating_add(1);
             }
-            changed
+            let next = changed
+                .then(|| selected_admission_signal_if_waiting(&state))
+                .flatten();
+            (changed, next)
         };
         if changed {
             self.inner.record(RuntimeTelemetryEvent {
@@ -1572,7 +1675,9 @@ impl RuntimeGovernor {
                 retryable: None,
                 elapsed_micros: 0,
             });
-            self.inner.notify_next_admission_waiter();
+            if let Some(next) = next {
+                next.notify();
+            }
         }
         changed
     }
@@ -1627,7 +1732,7 @@ impl RuntimeGovernor {
 
     /// Returns the current state of the attached host-owned RSS policy.
     pub fn process_memory_policy_snapshot(&self) -> Option<ProcessMemoryPolicySnapshot> {
-        mutex_lock(&self.inner.state)
+        self.inner
             .process_memory_policy
             .as_ref()
             .map(ProcessMemoryPolicy::snapshot)
@@ -1657,14 +1762,39 @@ impl RuntimePermit {
             .map_or(permit_reservation, |parent_reservation| {
                 permit_reservation.intersect(parent_reservation)
             });
+        let memory_target =
+            Arc::clone(self.memory_target.get_or_init(|| {
+                Arc::new(memory_target::GovernorMemoryTarget::new(&self.governor))
+            }));
+        let io_wave_controller = if self.request.io_slots == 0 {
+            zero_slot_io_wave_controller()
+        } else {
+            Arc::clone(self.io_wave_controller.get_or_init(|| {
+                let task_reservation = (self.request.io_reservation_scope
+                    == RuntimeIoReservationScope::Task)
+                    .then(|| {
+                        Arc::new(TaskIoReservation {
+                            active_slots: Mutex::new(0),
+                            available: Condvar::new(),
+                        })
+                    });
+                Arc::new(GovernorIoWaveController {
+                    governor: Arc::clone(&self.governor),
+                    priority: self.request.priority,
+                    reserved_slots: self.request.io_slots,
+                    reservation_scope: self.request.io_reservation_scope,
+                    task_reservation,
+                })
+            }))
+        };
         let context = context
             .with_admitted_parallelism(
                 NonZeroUsize::new(self.request.cpu_slots).unwrap_or(NonZeroUsize::MIN),
             )
             .with_executor_thread_limit(self.executor_thread_limit)
             .with_memory_reservation(execution_reservation)
-            .with_memory_target(self.memory_target.clone())
-            .with_io_wave_controller(self.io_wave_controller.clone());
+            .with_memory_target(memory_target)
+            .with_io_wave_controller(io_wave_controller);
         match &self.memory_controller {
             Some(controller) => context.with_memory_controller(Arc::new(
                 working_memory::GovernorMemoryBinding(controller.clone()),
@@ -1690,7 +1820,7 @@ impl RuntimePermit {
             request.memory_bytes = 0;
             request.result_bytes = 0;
         }
-        {
+        let next = {
             let mut state = mutex_lock(&self.governor.state);
             release(&mut state, request);
             state.completions = state.completions.saturating_add(1);
@@ -1702,8 +1832,11 @@ impl RuntimePermit {
             {
                 state.active_background.swap_remove(index);
             }
+            selected_admission_signal_if_waiting(&state)
+        };
+        if let Some(next) = next {
+            next.notify();
         }
-        self.governor.notify_next_admission_waiter();
         if self.request.io_reservation_scope == RuntimeIoReservationScope::Task
             && self.request.io_slots > 0
         {
@@ -1736,13 +1869,17 @@ impl RuntimeIoWaveController for GovernorIoWaveController {
         }
         context.checkpoint().map_err(RuntimeIoWaveError::Stopped)?;
         if self.reservation_scope == RuntimeIoReservationScope::Task {
-            let mut active_slots = mutex_lock(&self.task_reservation.active_slots);
+            let task_reservation = self
+                .task_reservation
+                .as_ref()
+                .expect("task-scoped I/O controller owns a task reservation");
+            let mut active_slots = mutex_lock(&task_reservation.active_slots);
             if slots > self.reserved_slots.saturating_sub(*active_slots) {
                 return Ok(None);
             }
             *active_slots = active_slots.saturating_add(slots);
             return Ok(Some(Box::new(TaskReservedIoWavePermit {
-                reservation: Arc::clone(&self.task_reservation),
+                reservation: Arc::clone(task_reservation),
                 slots,
             })));
         }
@@ -1772,13 +1909,17 @@ impl RuntimeIoWaveController for GovernorIoWaveController {
         }
         context.checkpoint().map_err(RuntimeIoWaveError::Stopped)?;
         if self.reservation_scope == RuntimeIoReservationScope::Task {
+            let task_reservation = self
+                .task_reservation
+                .as_ref()
+                .expect("task-scoped I/O controller owns a task reservation");
             loop {
                 context.checkpoint().map_err(RuntimeIoWaveError::Stopped)?;
-                let mut active_slots = mutex_lock(&self.task_reservation.active_slots);
+                let mut active_slots = mutex_lock(&task_reservation.active_slots);
                 if slots <= self.reserved_slots.saturating_sub(*active_slots) {
                     *active_slots = active_slots.saturating_add(slots);
                     return Ok(Box::new(TaskReservedIoWavePermit {
-                        reservation: Arc::clone(&self.task_reservation),
+                        reservation: Arc::clone(task_reservation),
                         slots,
                     }));
                 }
@@ -1787,7 +1928,7 @@ impl RuntimeIoWaveController for GovernorIoWaveController {
                     .map(|remaining| remaining.min(IO_WAVE_WAIT_POLL_INTERVAL))
                     .unwrap_or(IO_WAVE_WAIT_POLL_INTERVAL);
                 drop(
-                    self.task_reservation
+                    task_reservation
                         .available
                         .wait_timeout(active_slots, wait)
                         .unwrap_or_else(|poisoned| poisoned.into_inner()),
@@ -1845,11 +1986,11 @@ impl Drop for RuntimePermit {
     }
 }
 
-fn memory_admission_critical_bit(pressure: RuntimeMemoryPressure) -> u64 {
-    if pressure == RuntimeMemoryPressure::Critical {
-        MEMORY_ADMISSION_CRITICAL
-    } else {
-        0
+fn memory_admission_pressure_bits(pressure: RuntimeMemoryPressure) -> u64 {
+    match pressure {
+        RuntimeMemoryPressure::Critical => MEMORY_ADMISSION_PRESSURE_CRITICAL,
+        RuntimeMemoryPressure::Elevated => 1,
+        RuntimeMemoryPressure::Normal | RuntimeMemoryPressure::Unknown => 0,
     }
 }
 
@@ -1858,8 +1999,17 @@ impl RuntimeGovernorInner {
     pub(super) fn memory_admission(&self) -> (bool, u64) {
         let signal = self.memory_admission.load(Ordering::Acquire);
         (
-            signal & MEMORY_ADMISSION_CRITICAL != 0,
+            (signal & MEMORY_ADMISSION_PRESSURE_MASK) == MEMORY_ADMISSION_PRESSURE_CRITICAL,
             signal / MEMORY_ADMISSION_EPOCH,
+        )
+    }
+
+    /// Lock-free memory target hint: `(pressure_shift, has_process_memory_policy)`.
+    pub(super) fn memory_target_hint(&self) -> (u32, bool) {
+        let signal = self.memory_admission.load(Ordering::Acquire);
+        (
+            (signal & MEMORY_ADMISSION_PRESSURE_MASK) as u32,
+            (signal & MEMORY_ADMISSION_HAS_POLICY) != 0,
         )
     }
 
@@ -1872,11 +2022,12 @@ impl RuntimeGovernorInner {
 
     /// A memory pressure change; called under the state lock.
     fn note_memory_pressure(&self, pressure: RuntimeMemoryPressure) {
-        let critical = memory_admission_critical_bit(pressure);
+        let pressure_bits = memory_admission_pressure_bits(pressure);
         let mut signal = self.memory_admission.load(Ordering::Acquire);
         loop {
-            let next = ((signal & !MEMORY_ADMISSION_CRITICAL).wrapping_add(MEMORY_ADMISSION_EPOCH))
-                | critical;
+            let next = ((signal & !MEMORY_ADMISSION_PRESSURE_MASK)
+                .wrapping_add(MEMORY_ADMISSION_EPOCH))
+                | pressure_bits;
             match self.memory_admission.compare_exchange_weak(
                 signal,
                 next,
@@ -1890,6 +2041,9 @@ impl RuntimeGovernorInner {
     }
 
     fn record(&self, event: RuntimeTelemetryEvent) {
+        if !self.has_telemetry.load(Ordering::Acquire) {
+            return;
+        }
         let telemetry = read_lock(&self.telemetry).clone();
         if let Some(telemetry) = telemetry {
             telemetry.record_runtime(event);
@@ -1899,7 +2053,7 @@ impl RuntimeGovernorInner {
     fn notify_next_admission_waiter(&self) {
         let signal = {
             let state = mutex_lock(&self.state);
-            selected_admission_signal(&state, Instant::now())
+            selected_admission_signal_if_waiting(&state)
         };
         if let Some(signal) = signal {
             signal.notify();
@@ -2010,13 +2164,17 @@ fn scale_memory(bytes: u64, fraction_per_million: u64) -> u64 {
 
 fn admission_queue_error(
     state: &RuntimeGovernorState,
+    process_memory_policy: Option<&ProcessMemoryPolicy>,
     waiter: Option<&RuntimeAdmissionWaiter>,
     request: RuntimeWorkRequest,
     rank: RuntimeWorkPriority,
-    now: Instant,
 ) -> Option<RuntimeAdmissionError> {
+    if state.admission_waiters.is_empty() {
+        return waiter
+            .map(|_| admission_error_value(RuntimeAdmissionCode::QueuedAhead, 1, 0, false));
+    }
     let Some((selected_index, aged_background)) =
-        selected_admission_waiter(&state.admission_waiters, now)
+        selected_admission_waiter(&state.admission_waiters, Instant::now())
     else {
         return waiter
             .map(|_| admission_error_value(RuntimeAdmissionCode::QueuedAhead, 1, 0, false));
@@ -2063,7 +2221,12 @@ fn admission_queue_error(
                 && selected.rank == RuntimeWorkPriority::Background
                 && (!aged_background || state.foreground_preempts_queued_background);
             (!foreground_preempts_background
-                && contends_with_waiter(state, selected.last_request, request))
+                && contends_with_waiter(
+                    state,
+                    process_memory_policy,
+                    selected.last_request,
+                    request,
+                ))
             .then(|| admission_error_value(RuntimeAdmissionCode::QueuedAhead, 1, 0, true))
         }
     }
@@ -2120,6 +2283,7 @@ impl ContendedResource {
 /// whatever is admitted, so no immediate request can delay it further).
 fn contends_with_waiter(
     state: &RuntimeGovernorState,
+    process_memory_policy: Option<&ProcessMemoryPolicy>,
     waiter: Option<RuntimeWorkRequest>,
     request: RuntimeWorkRequest,
 ) -> bool {
@@ -2149,7 +2313,7 @@ fn contends_with_waiter(
             0
         }
     };
-    let mut resources = vec![
+    let mut resources = [
         ContendedResource {
             active: active_tasks as u64,
             waiter: 1,
@@ -2180,22 +2344,32 @@ fn contends_with_waiter(
             request: if same_pool { task_io(&request) } else { 0 },
             limit: io_limit as u64,
         },
+        ContendedResource {
+            active: 0,
+            waiter: 0,
+            request: 0,
+            limit: 0,
+        },
     ];
-    if let Some(policy) = &state.process_memory_policy {
+    let count = if let Some(policy) = process_memory_policy {
         let snapshot = policy.snapshot();
         let available = if snapshot.admission_paused {
             None
         } else {
             snapshot.available_bytes
         };
-        resources.push(ContendedResource {
+        resources[5] = ContendedResource {
             // Unknown or paused headroom: the waiter is short of it.
             active: if available.is_none() { u64::MAX } else { 0 },
             waiter: waiter.reserved_memory_bytes(),
             request: request.reserved_memory_bytes(),
             limit: available.unwrap_or(0),
-        });
-    }
+        };
+        6
+    } else {
+        5
+    };
+    let resources = &resources[..count];
     if resources.iter().any(ContendedResource::waiter_short) {
         resources
             .iter()
@@ -2205,6 +2379,15 @@ fn contends_with_waiter(
             .iter()
             .any(ContendedResource::request_would_short_waiter)
     }
+}
+
+fn selected_admission_signal_if_waiting(
+    state: &RuntimeGovernorState,
+) -> Option<Arc<RuntimeAdmissionSignal>> {
+    if state.admission_waiters.is_empty() {
+        return None;
+    }
+    selected_admission_signal(state, Instant::now())
 }
 
 /// Selects the waiter whose turn it is.
@@ -3378,5 +3561,142 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, RuntimeAdmissionCode::MemorySaturated);
         assert!(!error.is_retryable());
+    }
+
+    #[test]
+    fn lazy_permit_skips_unbound_arcs_and_zero_slot_io_still_rejects() {
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig::shared_host(),
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(4, 1),
+        );
+        assert_eq!(
+            governor.result_budget_bytes(),
+            governor.snapshot().limits.result_budget_bytes
+        );
+
+        let permit = governor
+            .try_admit(RuntimeWorkRequest::foreground_query(64 * 1024, 0))
+            .unwrap();
+        assert!(permit.memory_target.get().is_none());
+        assert!(permit.io_wave_controller.get().is_none());
+
+        let context = permit.bind_task_context(RuntimeTaskContext::default());
+        assert!(permit.memory_target.get().is_some());
+        // Zero-slot permits reuse the singleton controller without initializing a per-permit cell.
+        assert!(permit.io_wave_controller.get().is_none());
+        let io_err = context
+            .io_wave_controller()
+            .expect("zero-slot controller still attached")
+            .try_acquire(NonZeroUsize::new(1).unwrap(), &context)
+            .unwrap_err();
+        assert_eq!(
+            io_err,
+            RuntimeIoWaveError::ReservationExceeded {
+                requested_slots: 1,
+                reserved_slots: 0,
+            }
+        );
+        drop(permit);
+    }
+
+    #[test]
+    fn admitted_waiter_drop_does_not_reacquire_governor_state_lock() {
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig::shared_host(),
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(4, 1),
+        );
+        let waiter = governor.admission_waiter(RuntimeWorkPriority::Foreground);
+        let permit = governor
+            .try_admit_waiter(&waiter, RuntimeWorkRequest::foreground_query(64 * 1024, 0))
+            .unwrap();
+        assert!(!waiter.queued.load(Ordering::Acquire));
+
+        let guard = mutex_lock(&governor.inner.state);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = scope.spawn(move || {
+                drop(waiter);
+                tx.send(()).unwrap();
+            });
+            let completed = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(guard);
+            handle.join().unwrap();
+            assert!(
+                completed,
+                "already-admitted waiter drop must not lock governor.state"
+            );
+        });
+        drop(permit);
+    }
+
+    #[test]
+    fn admit_waiting_fast_path_preserves_uncontended_counters_and_telemetry_gate() {
+        #[derive(Debug, Default)]
+        struct CountingSink {
+            events: Mutex<Vec<RuntimeTelemetryEventKind>>,
+        }
+        impl RuntimeTelemetrySink for CountingSink {
+            fn record_runtime(&self, event: RuntimeTelemetryEvent) {
+                mutex_lock(&self.events).push(event.kind);
+            }
+        }
+
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig::shared_host(),
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(4, 1),
+        );
+        assert!(!governor.inner.has_telemetry.load(Ordering::Acquire));
+        let context = RuntimeTaskContext::default();
+        let permit = governor
+            .admit_waiting(
+                RuntimeWorkRequest::foreground_query(64 * 1024, 0),
+                &context,
+                None,
+            )
+            .unwrap();
+        let snap = governor.snapshot();
+        assert_eq!(snap.admissions, 1);
+        assert_eq!(snap.retryable_admission_rejections, 0);
+        assert_eq!(snap.queued_admission_waiters, 0);
+        drop(permit);
+
+        let sink = Arc::new(CountingSink::default());
+        governor.set_telemetry_sink(Some(sink.clone()));
+        assert!(governor.inner.has_telemetry.load(Ordering::Acquire));
+        let permit = governor
+            .admit_waiting(
+                RuntimeWorkRequest::foreground_query(64 * 1024, 0),
+                &context,
+                None,
+            )
+            .unwrap();
+        drop(permit);
+        assert_eq!(
+            *mutex_lock(&sink.events),
+            vec![
+                RuntimeTelemetryEventKind::Admitted,
+                RuntimeTelemetryEventKind::Completed,
+            ]
+        );
+        governor.set_telemetry_sink(None);
+        assert!(!governor.inner.has_telemetry.load(Ordering::Acquire));
+        drop(
+            governor
+                .try_admit(RuntimeWorkRequest::foreground_query(64 * 1024, 0))
+                .unwrap(),
+        );
+        assert_eq!(mutex_lock(&sink.events).len(), 2);
     }
 }

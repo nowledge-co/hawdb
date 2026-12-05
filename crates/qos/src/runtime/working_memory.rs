@@ -380,11 +380,14 @@ impl Drop for GovernorMemoryPermit {
 impl Drop for WorkingMemoryReservation {
     fn drop(&mut self) {
         self.process_memory.take();
-        {
+        let next = {
             let mut state = mutex_lock(&self.governor.state);
             state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_sub(self.bytes);
+            selected_admission_signal_if_waiting(&state)
+        };
+        if let Some(next) = next {
+            next.notify();
         }
-        self.governor.notify_next_admission_waiter();
     }
 }
 
