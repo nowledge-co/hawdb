@@ -414,7 +414,7 @@ use wal_codec::frame::{
     encode_binary_wal_header, frame_binary_wal_record, WAL_BINARY_FILE_HEADER_BYTES,
 };
 use wal_codec::{
-    reject_corrupt_wal_record, WalCursorEvent, WalEntry, WalOp, WalOpenOutcome, WalRecordCursor,
+    reject_corrupt_wal_record, WalCursorEvent, WalOp, WalOpenOutcome, WalRecordCursor,
 };
 
 use hawdb_storage::durable_manifest::safe_reclaim_commit_epoch;
@@ -2909,7 +2909,7 @@ impl GraphStore {
         name: &str,
         definition: ProjectedGraphDefinition,
     ) -> Result<()> {
-        self.append_durable_wal_single(WalOp::ProjectGraph {
+        self.append_durable_wal_single(&WalOp::ProjectGraph {
             name: name.to_string(),
             node_labels: definition.node_labels.clone(),
             rel_types: definition.rel_types.clone(),
