@@ -58,6 +58,9 @@ enum RangeRecord<'a> {
 #[cfg(test)]
 #[path = "graph_read/ordered_range_tests.rs"]
 mod ordered_range_tests;
+#[cfg(test)]
+#[path = "graph_read/resident_index_probe_tests.rs"]
+mod resident_index_probe_tests;
 
 #[cfg(test)]
 #[path = "graph_read/retained_scan_tests.rs"]
@@ -2014,6 +2017,14 @@ impl GraphStore {
                 return Ok(graph_control);
             }
         }
+        if equality_projection.is_some() {
+            return self.visit_resident_nodes_by_property_index(
+                label_id,
+                property,
+                values,
+                |node| Ok(consumer(node.clone())),
+            );
+        }
         for node in self.nodes.values() {
             if node.labels.contains(&label_id)
                 && node
@@ -2143,19 +2154,9 @@ impl GraphStore {
                 return Ok(graph_control);
             }
         }
-        for node in self.nodes.values() {
-            if node.labels.contains(&label_id)
-                && node
-                    .properties
-                    .get(property)
-                    .is_some_and(|candidate| values.iter().any(|value| candidate == value))
-                && admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer)
-                    == GraphScanControl::Stop
-            {
-                return Ok(GraphScanControl::Stop);
-            }
-        }
-        Ok(GraphScanControl::Continue)
+        self.visit_resident_nodes_by_property_index(label_id, property, values, |node| {
+            Ok(admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer))
+        })
     }
 
     pub fn seek_nodes_by_composite_property<'a>(
@@ -2237,17 +2238,11 @@ impl GraphStore {
                 if projection_control == CanonicalScanControl::Stop {
                     return Ok(graph_control);
                 }
-                for node in self.nodes.values() {
-                    if node.labels.contains(&label_id)
-                        && predicates
-                            .iter()
-                            .all(|(property, value)| node.properties.get(property) == Some(value))
-                        && consumer(node.clone()) == GraphScanControl::Stop
-                    {
-                        return Ok(GraphScanControl::Stop);
-                    }
-                }
-                return Ok(GraphScanControl::Continue);
+                return self.visit_resident_nodes_by_composite_index(
+                    label_id,
+                    predicates,
+                    |node| Ok(consumer(node.clone())),
+                );
             }
         }
         self.visit_nodes_by_property_owned(
@@ -2368,18 +2363,9 @@ impl GraphStore {
         if projection_control == CanonicalScanControl::Stop {
             return Ok(graph_control);
         }
-        for node in self.nodes.values() {
-            if node.labels.contains(&label_id)
-                && predicates
-                    .iter()
-                    .all(|(property, value)| node.properties.get(property) == Some(value))
-                && admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer)
-                    == GraphScanControl::Stop
-            {
-                return Ok(GraphScanControl::Stop);
-            }
-        }
-        Ok(GraphScanControl::Continue)
+        self.visit_resident_nodes_by_composite_index(label_id, predicates, |node| {
+            Ok(admission.visit_live_selection(node, decode_properties.as_ref(), &mut consumer))
+        })
     }
 
     pub fn visit_nodes_by_composite_range_owned(
@@ -2443,15 +2429,9 @@ impl GraphStore {
             if projection_control == CanonicalScanControl::Stop {
                 return Ok(graph_control);
             }
-            for node in self.nodes.values() {
-                if node.labels.contains(&label_id)
-                    && node_matches_composite_range(node, seek)
-                    && consumer(node.clone()) == GraphScanControl::Stop
-                {
-                    return Ok(GraphScanControl::Stop);
-                }
-            }
-            return Ok(GraphScanControl::Continue);
+            return self.visit_resident_nodes_by_composite_range_index(label_id, seek, |node| {
+                Ok(consumer(node.clone()))
+            });
         }
 
         let (first_property, first_value) = seek
@@ -2578,17 +2558,257 @@ impl GraphStore {
         if projection_control == CanonicalScanControl::Stop {
             return Ok(graph_control);
         }
-        for node in self.nodes.values() {
-            if node.labels.contains(&label_id) && node_matches_composite_range(node, seek) {
-                let node = admission
-                    .live_selection(node, decode_properties.as_ref())
-                    .map_err(canonical_segment_error)?;
-                if consumer(node) == GraphScanControl::Stop {
+        self.visit_resident_nodes_by_composite_range_index(label_id, seek, |node| {
+            let selected = admission
+                .live_selection(node, decode_properties.as_ref())
+                .map_err(canonical_segment_error)?;
+            Ok(consumer(selected))
+        })
+    }
+
+    /// Probes the maintained resident `property_index` in `O(|values| * log N_delta + K)`
+    /// when a matching persistent property projection guarantees the index is declared
+    /// in the catalog and maintained for every resident delta node (#2019, #2040, #2202).
+    fn visit_resident_nodes_by_property_index(
+        &self,
+        label_id: LabelId,
+        property: &str,
+        values: &[Value],
+        mut consumer: impl FnMut(&NodeRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if self.nodes.is_empty() || values.is_empty() {
+            return Ok(GraphScanControl::Continue);
+        }
+        let property_owned = property.to_string();
+        let mut seen_values = (values.len() > 16).then(BTreeSet::new);
+        for (index, value) in values.iter().enumerate() {
+            if let Some(seen) = seen_values.as_mut() {
+                if !seen.insert(value) {
+                    continue;
+                }
+            } else if values[..index].contains(value) {
+                continue;
+            }
+            let key = (label_id, property_owned.clone(), value.clone());
+            let Some(node_ids) = self.property_index.get(&key) else {
+                continue;
+            };
+            for node_id in node_ids.iter() {
+                if self.node_tombstones.contains(node_id) {
+                    continue;
+                }
+                let Some(node) = self.nodes.get(node_id) else {
+                    continue;
+                };
+                if node.labels.contains(&label_id)
+                    && node.properties.get(property) == Some(value)
+                    && consumer(node)? == GraphScanControl::Stop
+                {
                     return Ok(GraphScanControl::Stop);
                 }
             }
         }
         Ok(GraphScanControl::Continue)
+    }
+
+    /// Probes the maintained resident `composite_property_index` in `O(log N_delta + K)`
+    /// when a matching persistent composite projection guarantees the index is declared
+    /// in the catalog and maintained for every resident delta node (#2019, #2040, #2202).
+    fn visit_resident_nodes_by_composite_index(
+        &self,
+        label_id: LabelId,
+        predicates: &[(String, Value)],
+        mut consumer: impl FnMut(&NodeRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if self.nodes.is_empty() {
+            return Ok(GraphScanControl::Continue);
+        }
+        let key = (label_id, predicates.to_vec());
+        let Some(node_ids) = self.composite_property_index.get(&key) else {
+            return Ok(GraphScanControl::Continue);
+        };
+        for node_id in node_ids.iter() {
+            if self.node_tombstones.contains(node_id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(node_id) else {
+                continue;
+            };
+            if node.labels.contains(&label_id)
+                && predicates
+                    .iter()
+                    .all(|(property, value)| node.properties.get(property) == Some(value))
+                && consumer(node)? == GraphScanControl::Stop
+            {
+                return Ok(GraphScanControl::Stop);
+            }
+        }
+        Ok(GraphScanControl::Continue)
+    }
+
+    /// Probes the maintained resident `composite_property_index` over tight B-tree
+    /// ranges for a full-key composite range seek (#2202).
+    fn visit_resident_nodes_by_composite_range_index(
+        &self,
+        label_id: LabelId,
+        seek: &hawdb_core::access::CompositeRangeSeek,
+        mut consumer: impl FnMut(&NodeRecord) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if self.nodes.is_empty() {
+            return Ok(GraphScanControl::Continue);
+        }
+        let make_bound = |property: String, value: Value| {
+            let mut key = Vec::with_capacity(seek.equality_prefix.len() + 1);
+            key.extend(seek.equality_prefix.iter().cloned());
+            key.push((property, value));
+            (label_id, key)
+        };
+        let mut successor_property = String::with_capacity(seek.range_property.len() + 1);
+        successor_property.push_str(&seek.range_property);
+        successor_property.push('\0');
+        let mut visit_range = |first: (LabelId, Vec<(String, Value)>),
+                               last: (LabelId, Vec<(String, Value)>)|
+         -> Result<GraphScanControl> {
+            for ((candidate_label, key), node_ids) in
+                self.composite_property_index.range(&first, &last)
+            {
+                if *candidate_label != label_id || key.len() != seek.index_properties.len() {
+                    continue;
+                }
+                for node_id in node_ids.iter() {
+                    if self.node_tombstones.contains(node_id) {
+                        continue;
+                    }
+                    let Some(node) = self.nodes.get(node_id) else {
+                        continue;
+                    };
+                    if node.labels.contains(&label_id)
+                        && node_matches_composite_range(node, seek)
+                        && consumer(node)? == GraphScanControl::Stop
+                    {
+                        return Ok(GraphScanControl::Stop);
+                    }
+                }
+            }
+            Ok(GraphScanControl::Continue)
+        };
+
+        let lower_val = seek.lower.as_ref().map(|(value, _)| value);
+        let upper_val = seek.upper.as_ref().map(|(value, _)| value);
+        match (lower_val, upper_val) {
+            (Some(Value::String(lo)), Some(Value::String(hi))) => {
+                if lo > hi {
+                    return Ok(GraphScanControl::Continue);
+                }
+                visit_range(
+                    make_bound(seek.range_property.clone(), Value::String(lo.clone())),
+                    make_bound(seek.range_property.clone(), Value::String(hi.clone())),
+                )
+            }
+            (Some(Value::String(lo)), None) => visit_range(
+                make_bound(seek.range_property.clone(), Value::String(lo.clone())),
+                make_bound(successor_property, Value::Null),
+            ),
+            (None, Some(Value::String(hi))) => visit_range(
+                make_bound(seek.range_property.clone(), Value::String(String::new())),
+                make_bound(seek.range_property.clone(), Value::String(hi.clone())),
+            ),
+            (Some(Value::Int(lo)), Some(Value::Int(hi))) => {
+                if lo > hi {
+                    return Ok(GraphScanControl::Continue);
+                }
+                if visit_range(
+                    make_bound(seek.range_property.clone(), Value::Int(*lo)),
+                    make_bound(seek.range_property.clone(), Value::Int(*hi)),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                if visit_range(
+                    make_bound(
+                        seek.range_property.clone(),
+                        Value::Float((*lo as f64).next_down()),
+                    ),
+                    make_bound(
+                        seek.range_property.clone(),
+                        Value::Float((*hi as f64).next_up()),
+                    ),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                let lo_dec =
+                    hawdb_core::Decimal::new(i128::from(*lo), 0).expect("i64 fits decimal");
+                let hi_dec =
+                    hawdb_core::Decimal::new(i128::from(*hi), 0).expect("i64 fits decimal");
+                visit_range(
+                    make_bound(seek.range_property.clone(), Value::Decimal(lo_dec)),
+                    make_bound(seek.range_property.clone(), Value::Decimal(hi_dec)),
+                )
+            }
+            (Some(Value::Int(lo)), None) => {
+                if visit_range(
+                    make_bound(seek.range_property.clone(), Value::Int(*lo)),
+                    make_bound(seek.range_property.clone(), Value::Int(i64::MAX)),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                if visit_range(
+                    make_bound(
+                        seek.range_property.clone(),
+                        Value::Float((*lo as f64).next_down()),
+                    ),
+                    make_bound(
+                        seek.range_property.clone(),
+                        Value::Float(f64::from_bits(0x7fff_ffff_ffff_ffff)),
+                    ),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                let lo_dec =
+                    hawdb_core::Decimal::new(i128::from(*lo), 0).expect("i64 fits decimal");
+                visit_range(
+                    make_bound(seek.range_property.clone(), Value::Decimal(lo_dec)),
+                    make_bound(successor_property, Value::Null),
+                )
+            }
+            (None, Some(Value::Int(hi))) => {
+                if visit_range(
+                    make_bound(seek.range_property.clone(), Value::Int(i64::MIN)),
+                    make_bound(seek.range_property.clone(), Value::Int(*hi)),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                if visit_range(
+                    make_bound(
+                        seek.range_property.clone(),
+                        Value::Float(f64::from_bits(u64::MAX)),
+                    ),
+                    make_bound(
+                        seek.range_property.clone(),
+                        Value::Float((*hi as f64).next_up()),
+                    ),
+                )? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
+                let min_dec = hawdb_core::Decimal::new(-hawdb_core::Decimal::MAX_COEFFICIENT, 0)
+                    .expect("min decimal");
+                let hi_dec =
+                    hawdb_core::Decimal::new(i128::from(*hi), 0).expect("i64 fits decimal");
+                visit_range(
+                    make_bound(seek.range_property.clone(), Value::Decimal(min_dec)),
+                    make_bound(seek.range_property.clone(), Value::Decimal(hi_dec)),
+                )
+            }
+            _ => visit_range(
+                make_bound(seek.range_property.clone(), Value::Null),
+                make_bound(successor_property, Value::Null),
+            ),
+        }
     }
 
     pub fn seek_nodes_by_property_range<'a>(
