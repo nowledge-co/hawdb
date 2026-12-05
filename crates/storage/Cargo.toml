@@ -55,3 +55,7 @@ harness = false
 [[bench]]
 name = "segment_cache_hotpath"
 harness = false
+
+[[bench]]
+name = "ooc_resident_index_probe"
+harness = false
