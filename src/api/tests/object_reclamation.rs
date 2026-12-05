@@ -277,6 +277,10 @@ fn object_kind_directory(kind: hawdb_storage::immutable_object::ObjectKind) -> &
 /// Recreates the legacy root file `name` of the bootstrap root `digest` from
 /// its bound immutable object, as if its unlink had not happened.
 fn restore_legacy_file(path: &Path, digest: &str, name: &str) {
+    assert!(
+        !path.join(name).exists(),
+        "fixture restoration must not overwrite a retained bootstrap link"
+    );
     let binding = decode_root(path, digest)
         .checkpoint_bindings
         .into_iter()
@@ -1023,7 +1027,9 @@ fn undeletable_legacy_files_are_reported_and_keep_the_bootstrap_root() {
     }
     let path = super::unique_test_dir("legacy_bootstrap_undeletable");
     write_legacy_root_layout(&path, 16);
-    drop(Database::open(&path).unwrap());
+    let database = Database::open(&path).unwrap();
+    database.commit_epoch().unwrap();
+    drop(database);
     let base = main_base_digest(&path);
     let bindings = legacy_bindings(&path, &base);
     assert!(bindings.len() > 2);
@@ -1094,7 +1100,9 @@ fn legacy_file_held_without_share_delete_is_reported_in_use() {
     const FILE_SHARE_READ: u32 = 0x1;
     let path = super::unique_test_dir("legacy_bootstrap_in_use");
     write_legacy_root_layout(&path, 16);
-    drop(Database::open(&path).unwrap());
+    let database = Database::open(&path).unwrap();
+    database.commit_epoch().unwrap();
+    drop(database);
     let base = main_base_digest(&path);
     let bindings = legacy_bindings(&path, &base);
     assert!(bindings.len() > 2);
