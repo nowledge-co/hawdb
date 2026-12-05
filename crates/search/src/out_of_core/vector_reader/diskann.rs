@@ -71,6 +71,15 @@ impl<R> GraphProjection<R> {
         self.graph.metadata().metric
     }
 
+    pub(super) fn read_embedding_by_id(
+        &self,
+        id: u64,
+        out: &mut Vec<f32>,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> hawdb_vector_projection::Result<bool> {
+        self.graph.read_embedding_by_id(id, out, task)
+    }
+
     pub(super) fn parameters(&self) -> Parameters {
         let metadata = self.graph.metadata();
         (

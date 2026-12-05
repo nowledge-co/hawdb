@@ -76,12 +76,12 @@ impl Graph {
         &self,
         query: &[f32],
         limit: usize,
-        candidates: CandidateSet<'_>,
+        candidates: Option<CandidateSet<'_>>,
         options: DiskAnnSearchOptions<'_>,
     ) -> hawdb_vector_projection::Result<DiskAnnSearchOutput> {
         match self {
-            Self::Memory(graph) => search_diskann(graph, query, limit, Some(candidates), options),
-            Self::File(graph) => search_diskann(graph, query, limit, Some(candidates), options),
+            Self::Memory(graph) => search_diskann(graph, query, limit, candidates, options),
+            Self::File(graph) => search_diskann(graph, query, limit, candidates, options),
         }
     }
 
@@ -254,20 +254,22 @@ impl ResidentDiskAnn {
         dimension: usize,
         options: crate::VectorSearchExecutionOptions<'_>,
     ) -> Result<Arc<Projection>> {
-        let mut current = self.lock(options.task_context)?;
-        if current.is_none() {
-            *current = Some(Arc::new(Projection::build(
-                &index.documents,
-                dimension,
-                index.vector_metric(),
-                options,
-            )?));
+        {
+            let current = self.lock(options.task_context)?;
+            if let Some(projection) = current.as_ref() {
+                return Ok(Arc::clone(projection));
+            }
         }
-        Ok(Arc::clone(
-            current
-                .as_ref()
-                .expect("graph initialized under the cache lock"),
-        ))
+        // Build outside the cache mutex so concurrent searchers never block
+        // or spin-sleep across full DiskANN graph construction (#2209).
+        let built = Arc::new(Projection::build(
+            &index.documents,
+            dimension,
+            index.vector_metric(),
+            options,
+        )?);
+        let mut current = self.lock(options.task_context)?;
+        Ok(Arc::clone(current.get_or_insert(built)))
     }
 
     /// Cache residency is optional for legacy, unbound SearchIndex callers.
@@ -326,30 +328,33 @@ impl ResidentDiskAnn {
         dimension: usize,
         mut options: crate::VectorSearchExecutionOptions<'_>,
     ) -> Result<Arc<Projection>> {
-        let mut current = self.lock(options.task_context)?;
-        if current.as_ref().is_some_and(|projection| projection.dirty) {
-            let previous = current.as_ref().expect("checked dirty projection");
-            if Arc::strong_count(previous) == 1 {
-                current.take();
-            } else {
-                options.max_working_bytes = options
-                    .max_working_bytes
-                    .checked_sub(previous.memory_bytes)
-                    .ok_or_else(|| {
-                        memory_error(previous.memory_bytes, options.max_working_bytes)
-                    })?;
-                let replacement =
-                    Projection::build(&index.documents, dimension, index.vector_metric(), options)?;
-                *current = Some(Arc::new(replacement));
+        {
+            let mut current = self.lock(options.task_context)?;
+            if let Some(projection) = current.as_ref() {
+                if !projection.dirty {
+                    return Ok(Arc::clone(projection));
+                }
+                if Arc::strong_count(projection) == 1 {
+                    current.take();
+                } else {
+                    options.max_working_bytes = options
+                        .max_working_bytes
+                        .checked_sub(projection.memory_bytes)
+                        .ok_or_else(|| {
+                            memory_error(projection.memory_bytes, options.max_working_bytes)
+                        })?;
+                }
             }
         }
-        if current.is_none() {
-            *current = Some(Arc::new(Projection::build(
-                &index.documents,
-                dimension,
-                index.vector_metric(),
-                options,
-            )?));
+        let replacement = Arc::new(Projection::build(
+            &index.documents,
+            dimension,
+            index.vector_metric(),
+            options,
+        )?);
+        let mut current = self.lock(options.task_context)?;
+        if current.as_ref().is_none_or(|existing| existing.dirty) {
+            *current = Some(Arc::clone(&replacement));
         }
         Ok(Arc::clone(
             current
@@ -368,13 +373,19 @@ impl ResidentDiskAnn {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()));
         }
+        let mut spins = 0u32;
         loop {
             checkpoint(task)?;
             match self.projection.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
                 Err(TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(1))
+                    if spins < 8 {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
                 }
             }
         }
@@ -408,31 +419,98 @@ impl ResidentDiskAnn {
             }
         }
         let memory = reserve(options.task_context, query_bytes)?;
-        let mut allowed = Vec::with_capacity(documents.len());
-        for document in documents {
-            checkpoint()?;
-            if document.embedding.is_some()
-                && let Ok(ordinal) = projection.ids.binary_search(&document.id)
-                && !projection.changed[ordinal]
+        let mut allowed: Vec<u64> = Vec::new();
+        let mut overlay: Vec<&SearchDocument> = Vec::new();
+        let all_graph_unfiltered = if !projection.dirty && documents.len() == projection.ids.len() {
+            let mut exact_match = true;
+            for (index_pos, (document, id)) in
+                documents.iter().zip(projection.ids.iter()).enumerate()
             {
-                allowed.push(ordinal as u64);
+                if index_pos.is_multiple_of(1024) {
+                    checkpoint()?;
+                }
+                if document.embedding.is_none() || document.id != *id {
+                    exact_match = false;
+                    break;
+                }
+            }
+            exact_match
+        } else {
+            false
+        };
+        if !all_graph_unfiltered {
+            allowed.reserve(documents.len().min(projection.ids.len()));
+            let sparse_filter = documents.len().saturating_mul(8) < projection.ids.len();
+            let mut proj_cursor = 0usize;
+            let mut sorted_unique = true;
+            let mut prev_id: Option<&str> = None;
+            for document in documents {
+                checkpoint()?;
+                if sorted_unique && prev_id.is_some_and(|prior| prior >= document.id.as_str()) {
+                    sorted_unique = false;
+                }
+                prev_id = Some(document.id.as_str());
+                if document.embedding.is_none() {
+                    continue;
+                }
+                let matched_ordinal = if sorted_unique {
+                    if sparse_filter {
+                        match projection.ids[proj_cursor..].binary_search_by(|existing| {
+                            existing.as_str().cmp(document.id.as_str())
+                        }) {
+                            Ok(offset) => {
+                                let ordinal = proj_cursor + offset;
+                                proj_cursor = ordinal + 1;
+                                Some(ordinal)
+                            }
+                            Err(offset) => {
+                                proj_cursor += offset;
+                                None
+                            }
+                        }
+                    } else {
+                        while proj_cursor < projection.ids.len()
+                            && projection.ids[proj_cursor].as_str() < document.id.as_str()
+                        {
+                            proj_cursor += 1;
+                        }
+                        if proj_cursor < projection.ids.len()
+                            && projection.ids[proj_cursor].as_str() == document.id.as_str()
+                        {
+                            let ordinal = proj_cursor;
+                            proj_cursor += 1;
+                            Some(ordinal)
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    projection.ids.binary_search(&document.id).ok()
+                };
+                if let Some(ordinal) = matched_ordinal
+                    && !projection.changed[ordinal]
+                {
+                    allowed.push(ordinal as u64);
+                } else {
+                    overlay.push(document);
+                }
+            }
+            if !sorted_unique {
+                allowed.sort_unstable();
+                allowed.dedup();
             }
         }
-        // Callers normally supply canonical ID order. Keep this private boundary
-        // independent of payload-access order without allocating another set.
-        allowed.sort_unstable();
-        allowed.dedup();
+        let candidate_set = if all_graph_unfiltered || allowed.len() == projection.graph.len() {
+            None
+        } else {
+            Some(CandidateSet {
+                ids: &allowed,
+                exact: true,
+            })
+        };
         let output = projection
             .graph
-            .search(
-                query,
-                limit,
-                CandidateSet {
-                    ids: &allowed,
-                    exact: true,
-                },
-                graph_options,
-            )
+            .search(query, limit, candidate_set, graph_options)
             .map_err(projection_error)?;
         let query_scorer =
             crate::VectorRelevanceQuery::with_work(query, index.vector_metric(), checkpoint)?
@@ -459,15 +537,8 @@ impl ResidentDiskAnn {
         }
         let mut overlay_count = 0usize;
         let mut overlay_vector_bytes = 0u64;
-        for document in documents {
+        for document in overlay {
             checkpoint()?;
-            if projection
-                .ids
-                .binary_search(&document.id)
-                .is_ok_and(|ordinal| !projection.changed[ordinal])
-            {
-                continue;
-            }
             let Some(embedding) = document.embedding.as_deref() else {
                 continue;
             };
