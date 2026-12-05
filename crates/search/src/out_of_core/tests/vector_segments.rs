@@ -1075,3 +1075,99 @@ fn segmented_graphs_share_an_euclidean_result_bound_without_losing_results() {
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn diskann_out_of_core_reuses_visibility_ids_and_skips_vector_sidecar_hydration() {
+    let documents: Vec<SearchDocument> = corpus(180);
+    let root = build_graphs("vector-diskann-visibility-no-rescore", &documents, 180);
+    let base_reader = SearchOutOfCoreReader::open(&root).unwrap();
+    // Append a delta generation updating a subset of documents so visibility is non-empty.
+    let mut delta_rows = Vec::new();
+    let mut expected_map: BTreeMap<String, SearchDocument> = documents
+        .into_iter()
+        .map(|doc| (doc.id.clone(), doc))
+        .collect();
+    for number in (0..180).step_by(9) {
+        let row = crate::SearchProjectionRow {
+            kind: crate::SearchProjectionKind::Memory,
+            external_id: format!("{number:04}"),
+            title: format!("graph note {number}"),
+            body: "updated delta body".into(),
+            embedding: Some(embedding(number + 5_000)),
+            source_id: None,
+            metadata: BTreeMap::from([
+                ("kind".to_string(), "memory".to_string()),
+                ("external_id".to_string(), format!("{number:04}")),
+                ("space_id".to_string(), "a".to_string()),
+            ]),
+        };
+        let doc = row.clone().into_document();
+        expected_map.insert(doc.id.clone(), doc);
+        delta_rows.push(row);
+    }
+    let update = SearchOutOfCoreGenerationWriter::prepare_delta(
+        &base_reader,
+        crate::SearchProjectionDelta {
+            upserts: delta_rows,
+            ..Default::default()
+        },
+        SearchOutOfCoreGenerationBuildOptions {
+            embedding_manifest: Some(SearchEmbeddingManifest {
+                model: "binary-vector-test".into(),
+                version: Some("v1".into()),
+                dimension: DIMENSION,
+            }),
+            vector_backend: Some(hawdb_core::VectorIndexBackend::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    update.finish().unwrap();
+    drop(base_reader);
+
+    let expected_docs: Vec<SearchDocument> = expected_map.into_values().collect();
+    let reader = SearchOutOfCoreReader::open(&root).unwrap();
+    assert!(
+        !reader.visibility.is_empty(),
+        "delta generation must activate non-empty visibility"
+    );
+
+    let query = embedding(4242);
+    let expected = reference(&expected_docs, &query, |_| true, 10);
+    let opts = options(10, Some(200));
+    let scores_only = reader
+        .search_with_hydration(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            opts.clone(),
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::ScoresOnly,
+        )
+        .unwrap();
+    let documents_out = reader
+        .search_with_hydration(
+            "",
+            Some(&query),
+            SearchMode::Vector,
+            opts,
+            SearchOutOfCoreExecutionContext::default(),
+            SearchHitHydration::Documents,
+        )
+        .unwrap();
+    assert_eq!(hits(&scores_only), expected);
+    assert_eq!(hits(&documents_out), expected);
+    // Hydrating Documents for SearchMode::Vector must reuse candidate.vector_score
+    // without reading any raw vector sidecar rows again (#2209).
+    assert_eq!(
+        documents_out.metrics.vector_bytes_read,
+        scores_only.metrics.vector_bytes_read
+    );
+    assert_eq!(
+        vector_report(&documents_out).backend,
+        "hawdb_diskann_out_of_core_candidate_graph"
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -207,6 +207,59 @@ impl<R> FileDiskAnn<R> {
         &self.metadata
     }
 
+    /// Read the verified raw `f32` embedding for `id` directly from the mapped
+    /// graph artifact into `out`, reusing its capacity without sidecar I/O.
+    pub fn read_embedding_by_id(
+        &self,
+        id: u64,
+        out: &mut Vec<f32>,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        checkpoint(task)?;
+        let len = self.len();
+        if len == 0 {
+            return Ok(false);
+        }
+        let ordinal = if let Ok(direct) = u32::try_from(id)
+            && (direct as usize) < len
+            && self.id(direct)? == id
+        {
+            direct
+        } else {
+            let mut low = 0usize;
+            let mut high = len;
+            let mut found = None;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let mid_id = self.id(mid as u32)?;
+                match mid_id.cmp(&id) {
+                    std::cmp::Ordering::Equal => {
+                        found = Some(mid as u32);
+                        break;
+                    }
+                    std::cmp::Ordering::Less => low = mid + 1,
+                    std::cmp::Ordering::Greater => high = mid,
+                }
+            }
+            let Some(ordinal) = found else {
+                return Ok(false);
+            };
+            ordinal
+        };
+        let dimension = self.dimension();
+        let record = self.record(ordinal)?;
+        let end = RECORD_PREFIX_BYTES + dimension * 4;
+        let bytes = record
+            .get(RECORD_PREFIX_BYTES..end)
+            .ok_or_else(|| corrupt("DiskANN record vector range exceeds record"))?;
+        out.clear();
+        out.reserve(dimension);
+        for chunk in bytes.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*chunk));
+        }
+        Ok(true)
+    }
+
     /// Diagnostic length and CRC32C of the complete artifact, captured during
     /// admitted verification. This grants no independent source authority.
     #[cfg(feature = "storage-io")]

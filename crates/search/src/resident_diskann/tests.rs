@@ -1195,3 +1195,86 @@ fn resident_graph_navigation_beam_is_per_query() {
     );
     assert_eq!(narrow.hits, sixty_four.hits);
 }
+
+#[test]
+fn resident_diskann_fast_paths_preserve_exact_parity_across_unfiltered_filtered_and_dirty_overlay()
+{
+    let mut index = SearchIndex::in_memory();
+    for id in 0..256 {
+        let angle = id as f32 * 0.13;
+        let mut doc = document(id, Some(vec![angle.cos(), angle.sin(), 0.25, 0.5]));
+        doc.metadata
+            .insert("bucket".into(), format!("b{}", id % 16));
+        index.upsert(doc).unwrap();
+    }
+    let query = [0.7_f32, 0.5, 0.25, 0.5];
+    let check_parity = |index: &SearchIndex, filter: Option<(&str, &str)>| {
+        let mut opts = SearchQueryOptions {
+            limit: 10,
+            rank_window: Some(256),
+            metadata_filters: BTreeMap::new(),
+            ..options()
+        };
+        if let Some((k, v)) = filter {
+            opts.metadata_filters.insert(k.into(), v.into());
+        }
+        let diskann = index
+            .try_search_with_options_context(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts.clone(),
+                VectorSearchExecutionOptions::bounded(
+                    std::num::NonZeroUsize::MIN,
+                    CACHE_BYTES,
+                    None,
+                ),
+            )
+            .unwrap();
+        let exact = index
+            .try_search_with_options_context(
+                "",
+                Some(&query),
+                SearchMode::Vector,
+                opts,
+                VectorSearchExecutionOptions::default().with_exact_search(),
+            )
+            .unwrap();
+        assert_eq!(
+            diskann.retrievers[0].backend,
+            "hawdb_diskann_candidate_projection"
+        );
+        assert_eq!(exact.retrievers[0].backend, "scalar_vector_scan");
+        let actual_scores: Vec<_> = diskann
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.vector_score.to_bits()))
+            .collect();
+        let expected_scores: Vec<_> = exact
+            .hits
+            .iter()
+            .map(|h| (&h.id, h.vector_score.to_bits()))
+            .collect();
+        assert_eq!(actual_scores, expected_scores);
+    };
+
+    // 1. Clean unfiltered fast path (passes candidates=None, zero overlay).
+    check_parity(&index, None);
+    // 2. Sparse metadata filter (1/16 selectivity -> galloping sorted merge).
+    check_parity(&index, Some(("bucket", "b3")));
+    // 3. Dense metadata filter (1/2 selectivity -> linear two-pointer merge).
+    check_parity(&index, Some(("group", "even")));
+
+    // 4. Dirty overlay: update an existing doc, insert a new doc, remove a doc.
+    let mut updated = document(7, Some(vec![0.71, 0.49, 0.25, 0.5]));
+    updated.metadata.insert("bucket".into(), "b3".into());
+    index.upsert(updated).unwrap();
+    let mut inserted = document(999, Some(vec![0.7, 0.5, 0.25, 0.5]));
+    inserted.metadata.insert("bucket".into(), "b3".into());
+    index.upsert(inserted).unwrap();
+    index.delete("0000");
+
+    check_parity(&index, None);
+    check_parity(&index, Some(("bucket", "b3")));
+    check_parity(&index, Some(("group", "even")));
+}

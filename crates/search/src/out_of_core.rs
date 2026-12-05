@@ -3958,12 +3958,23 @@ impl SearchOutOfCoreReader {
         let metric = self.vector_metric()?;
         // Matched spans are the only hit fields that need the stored body.
         let matches = level == SearchHitHydration::Documents && !context.query_terms.is_empty();
+        // Vector-only candidates and hybrid candidates already ranked/scored by
+        // the vector retriever already hold their exact exposed `vector_score`.
+        // Only hybrid hits with no vector score yet need stored embeddings to
+        // fill in their reported vector score.
+        let candidate_needs_embedding = |candidate: &SearchScoredCandidate| {
+            context.mode != SearchMode::Text
+                && candidate.vector_rank.is_none()
+                && candidate.vector_score == 0.0
+        };
+        let needs_any_embedding = candidates.iter().any(candidate_needs_embedding);
         let mut hydrated = if !matches {
             HydratedHits::Sidecars(hydration::sidecar::load(
                 self,
                 candidates,
                 metrics,
                 context.query,
+                context.mode,
             )?)
         } else {
             HydratedHits::Documents(hydration::query::Loaded::new(
@@ -3971,11 +3982,10 @@ impl SearchOutOfCoreReader {
                 candidates,
                 metrics,
                 context.query,
-                // Only vector and hybrid hits rescore the stored embedding.
-                context.mode != SearchMode::Text,
+                needs_any_embedding,
             )?)
         };
-        let query_scorer = if context.mode != SearchMode::Text && !candidates.is_empty() {
+        let query_scorer = if needs_any_embedding {
             context
                 .query_embedding
                 .map(|query| {
@@ -3999,8 +4009,12 @@ impl SearchOutOfCoreReader {
                 ))
             })?;
             let document: &SearchDocument = &document;
-            let vector_score = if context.mode != SearchMode::Text {
-                context
+            let vector_score = if context.mode == SearchMode::Text {
+                0.0
+            } else if !candidate_needs_embedding(candidate) {
+                candidate.vector_score
+            } else {
+                let raw_score = context
                     .query_embedding
                     .zip(document.embedding.as_deref())
                     .filter(|(query, embedding)| {
@@ -4008,9 +4022,8 @@ impl SearchOutOfCoreReader {
                     })
                     .and_then(|(_, embedding)| query_scorer.as_ref()?.score(embedding))
                     .filter(|score| *score > 0.0)
-                    .unwrap_or(0.0)
-            } else {
-                0.0
+                    .unwrap_or(0.0);
+                self.vector_scoring().exposed(raw_score)
             };
             let matched = context.output_memory.matches(
                 if matches {
@@ -4041,7 +4054,7 @@ impl SearchOutOfCoreReader {
             hits.push(SearchHit {
                 id: context.output_memory.text(&candidate.id)?,
                 score: candidate.score,
-                vector_score: self.vector_scoring().exposed(vector_score),
+                vector_score,
                 text_score: candidate.text_score,
                 rrf_score: candidate.rrf_score,
                 vector_rrf_score: candidate.vector_rrf_score,

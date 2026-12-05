@@ -54,3 +54,8 @@ vector-search = ["dep:hawdb-vector-projection", "hawdb-vector-projection/storage
 
 [dev-dependencies]
 hawdb-vector-projection = { path = "../vector-projection", version = "0.44.0" }
+
+[[bench]]
+name = "diskann_search_hotpaths"
+harness = false
+required-features = ["vector-search"]
