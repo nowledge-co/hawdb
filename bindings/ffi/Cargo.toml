@@ -41,3 +41,7 @@ cbindgen = "0.29"
 [features]
 # Local qualification only; ordinary builds keep the default allocator.
 boundary-profiling = []
+
+[[bench]]
+name = "ffi_json_hotpaths"
+harness = false
