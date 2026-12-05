@@ -63,22 +63,6 @@ function text(value, name) {
   return value;
 }
 
-function normalize(value) {
-  if (Array.isArray(value)) return value.map(normalize);
-  if (value === null || typeof value !== "object") return value;
-  const entries = Object.entries(value);
-  if (
-    entries.length === 1 &&
-    entries[0][0] === "$binary" &&
-    typeof entries[0][1] === "string"
-  ) {
-    return new Uint8Array(Buffer.from(entries[0][1], "base64"));
-  }
-  return Object.fromEntries(
-    entries.map(([key, child]) => [key, normalize(child)]),
-  );
-}
-
 // The C ABI's "counters" keys, by QueryCounters field.
 const counterKeys = {
   nodesCreated: "nodes_created",
@@ -104,19 +88,6 @@ export class QueryCounters {
   }
 }
 
-function counters(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    throw new TypeError("HawDB returned a malformed result envelope");
-  const values = {};
-  for (const [name, key] of Object.entries(counterKeys)) {
-    const count = value[key];
-    if (!(typeof count === "number" || typeof count === "bigint") || count < 0)
-      throw new TypeError("HawDB returned a malformed result envelope");
-    values[name] = count;
-  }
-  return new QueryCounters(values);
-}
-
 export class QueryResult {
   constructor(columns, rows, counters = new QueryCounters()) {
     this.columns = columns;
@@ -124,45 +95,20 @@ export class QueryResult {
     this.counters = counters;
   }
   dicts() {
-    return this.rows.map((row) =>
-      Object.fromEntries(this.columns.map((name, index) => [name, row[index]])),
-    );
+    const columns = this.columns;
+    const width = columns.length;
+    const rows = this.rows;
+    const result = new Array(rows.length);
+    for (let r = 0; r < rows.length; r += 1) {
+      const row = rows[r];
+      const dict = {};
+      for (let c = 0; c < width; c += 1) {
+        dict[columns[c]] = row[c];
+      }
+      result[r] = dict;
+    }
+    return result;
   }
-}
-
-function result(json) {
-  const parsed = parseLosslessJson(json);
-  if (
-    !parsed ||
-    !Array.isArray(parsed.columns) ||
-    !Array.isArray(parsed.rows) ||
-    !parsed.columns.every((name) => typeof name === "string") ||
-    !parsed.rows.every(
-      (row) => Array.isArray(row) && row.length === parsed.columns.length,
-    )
-  ) {
-    throw new TypeError("HawDB returned a malformed result envelope");
-  }
-  return new QueryResult(
-    parsed.columns,
-    parsed.rows.map((row) => row.map(normalize)),
-    counters(parsed.counters),
-  );
-}
-
-function parameters(values, sql) {
-  if (
-    sql
-      ? !Array.isArray(values)
-      : values === null || typeof values !== "object" || Array.isArray(values)
-  ) {
-    throw new TypeError(
-      sql
-        ? "SQL parameters must be an array"
-        : "Cypher parameters must be an object",
-    );
-  }
-  return stringifyParameters(values);
 }
 
 export class Database {
@@ -201,13 +147,24 @@ export class Database {
       );
     }
     const query = text(statement, "Statement");
-    const encoded = parameters(values, sql);
-    // Parameter getters can reenter JavaScript, including closing this handle.
-    this.#assertOpen();
-    if (token !== this.#transaction)
-      throw new HawDBError("no_transaction", "Transaction has finished");
-    return result(
-      call(() => this.#native.query(query, encoded, sql, token !== null)),
+    if (
+      sql
+        ? !Array.isArray(values)
+        : values === null || typeof values !== "object" || Array.isArray(values)
+    ) {
+      throw new TypeError(
+        sql
+          ? "SQL parameters must be an array"
+          : "Cypher parameters must be an object",
+      );
+    }
+    const raw = call(() =>
+      this.#native.queryDirect(query, values, sql, token !== null),
+    );
+    return new QueryResult(
+      raw.columns,
+      raw.rows,
+      new QueryCounters(raw.counters),
     );
   }
 

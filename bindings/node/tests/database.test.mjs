@@ -274,3 +274,26 @@ test("argument getters cannot dispatch through a handle they closed", () => {
   );
   db.close();
 });
+
+test("direct N-API query preserves tagged, nested, min-i64 values and rejects cycles", (t) => {
+  const db = openInMemory();
+  t.after(() => db.close());
+  const payload = {
+    minId: -9223372036854775808n,
+    uuid: { $uuid: "00000000-0000-0000-0000-000000000017" },
+    date: { $date: "2026-10-30" },
+    vec: { $vector: [1.5, -0.25, 0.5] },
+    nested: { list: [1, "two", new Uint8Array([9, 8, 7]), null] },
+  };
+  const res = db.query(
+    "UNWIND [1] AS s RETURN $minId AS minId, $uuid AS uuid, $date AS date, $vec AS vec, $nested AS nested",
+    payload,
+  );
+  assert.deepEqual(res.dicts(), [payload]);
+  const cyclic = {};
+  cyclic.self = cyclic;
+  assert.throws(
+    () => db.query("UNWIND [1] AS s RETURN $c AS c", { c: cyclic }),
+    /cycle/,
+  );
+});
