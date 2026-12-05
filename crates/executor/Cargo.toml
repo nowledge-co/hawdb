@@ -20,3 +20,7 @@ hawdb-storage = { path = "../storage", version = "0.44.0" }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 fs2 = "0.4.3"
+
+[[bench]]
+name = "executor_operator_hotpaths"
+harness = false

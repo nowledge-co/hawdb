@@ -150,52 +150,174 @@ pub(super) fn stream_filter_batches(
     let predicate_account = context
         .kernel_context()
         .source_account("FilterExec relationship predicate");
-    let source_memory = ExecutionMemoryConfig {
-        // Only a direct storage leaf needs to return each row's source grant
-        // before the next admission. Composite inputs keep their batching;
-        // overriding their context would also shrink every descendant's batches.
-        batch_rows: if matches!(
-            input,
-            PhysicalPlan::NodeProjectionScanExec { .. }
-                | PhysicalPlan::IndexNodeSeek { .. }
-                | PhysicalPlan::IndexNodeMultiSeek { .. }
-                | PhysicalPlan::IndexNodeUnionSeek { .. }
-                | PhysicalPlan::IndexNodeCompositeSeek { .. }
-                | PhysicalPlan::IndexNodeCompositeRangeSeek { .. }
-                | PhysicalPlan::IndexNodeRangeSeek { .. }
-                | PhysicalPlan::IndexNodeTextSeek { .. }
-        ) {
-            NonZeroUsize::MIN
-        } else {
-            context.memory.batch_rows
-        },
-        ..context.memory.clone()
+    let prepared_predicate = crate::expression::PreparedPredicate::new(predicate, context.catalog);
+    let mut eval_filter = |binding: &Binding| {
+        prepared_predicate.evaluate_with_context(
+            context.catalog,
+            context.store,
+            binding,
+            context.observer,
+            crate::store::AdjacencyReadMemory {
+                budget_bytes: context.memory.query_memory_bytes.get(),
+                account: Some(&predicate_account),
+            },
+            context.task_context,
+        )
     };
-    let mut source = PreparedTransformSource {
-        context: BatchReadContext {
-            memory: &source_memory,
-            ..context
-        },
-    };
+    // Push FilterExec predicates directly into index/projection leaf scans so
+    // rejected rows release source grants immediately while preserving full
+    // `batch_rows` batching (#2208).
+    match input {
+        PhysicalPlan::NodeProjectionScanExec {
+            variable,
+            label,
+            access,
+            required_properties,
+            predicate: scan_predicate,
+            items,
+        } => {
+            return stream_node_projection_scan_batches_filtered(
+                NodeProjectionScanSpec {
+                    variable,
+                    label,
+                    access,
+                    required_properties,
+                    predicate: scan_predicate.as_ref(),
+                    items,
+                },
+                context,
+                execution_limit,
+                Some(&mut eval_filter),
+                emit,
+            );
+        }
+        PhysicalPlan::IndexNodeSeek {
+            variable,
+            label,
+            property,
+            value,
+        } => {
+            return stream_index_node_seek_batches_filtered(
+                crate::scan::IndexNodeSeekSpec {
+                    variable,
+                    label,
+                    property,
+                    values: std::slice::from_ref(value),
+                },
+                context,
+                execution_limit,
+                &mut eval_filter,
+                emit,
+            );
+        }
+        PhysicalPlan::IndexNodeMultiSeek {
+            variable,
+            label,
+            property,
+            values,
+        } => {
+            return stream_index_node_seek_batches_filtered(
+                crate::scan::IndexNodeSeekSpec {
+                    variable,
+                    label,
+                    property,
+                    values,
+                },
+                context,
+                execution_limit,
+                &mut eval_filter,
+                emit,
+            );
+        }
+        PhysicalPlan::IndexNodeUnionSeek {
+            variable,
+            label,
+            branches,
+        } => {
+            return stream_index_node_union_seek_batches_filtered(
+                variable,
+                label,
+                branches,
+                context,
+                execution_limit,
+                &mut eval_filter,
+                emit,
+            );
+        }
+        PhysicalPlan::IndexNodeCompositeSeek {
+            variable,
+            label,
+            predicates,
+        } => {
+            return stream_composite_node_seek_batches_filtered(
+                variable,
+                label,
+                predicates,
+                context,
+                execution_limit,
+                &mut eval_filter,
+                emit,
+            );
+        }
+        PhysicalPlan::IndexNodeCompositeRangeSeek {
+            variable,
+            label,
+            seek,
+        } => {
+            return stream_composite_node_range_seek_batches_filtered(
+                variable,
+                label,
+                seek,
+                context,
+                execution_limit,
+                &mut eval_filter,
+                emit,
+            );
+        }
+        PhysicalPlan::IndexNodeRangeSeek {
+            variable,
+            label,
+            property,
+            lower,
+            upper,
+        } => {
+            return NodeRangeSeekSpec {
+                variable,
+                label,
+                property,
+                lower,
+                upper,
+            }
+            .stream_filtered(context, execution_limit, &mut eval_filter, emit);
+        }
+        PhysicalPlan::IndexNodeTextSeek {
+            variable,
+            label,
+            property,
+            query,
+        } => {
+            return stream_node_text_seek_batches_filtered(
+                NodeTextSeekSpec {
+                    variable,
+                    label,
+                    property,
+                    query,
+                },
+                context,
+                execution_limit,
+                &mut eval_filter,
+                emit,
+            );
+        }
+        _ => {}
+    }
+    let mut source = PreparedTransformSource { context };
     executor_transform::stream_filter_batches(
         input,
         &mut source,
         context.kernel_context(),
         execution_limit,
-        &mut |binding| {
-            evaluate_predicate_observed(
-                predicate,
-                context.catalog,
-                context.store,
-                binding,
-                context.observer,
-                crate::store::AdjacencyReadMemory {
-                    budget_bytes: context.memory.query_memory_bytes.get(),
-                    account: Some(&predicate_account),
-                },
-                context.task_context,
-            )
-        },
+        &mut eval_filter,
         emit,
     )
 }

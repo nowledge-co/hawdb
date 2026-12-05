@@ -20,6 +20,29 @@ struct DistinctKey {
     values: Vec<Value>,
 }
 
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type IdentityBuildHasher = BuildHasherDefault<IdentityHasher>;
+
 #[derive(Debug, Default)]
 struct DistinctSchemaInterner {
     schemas: Vec<Vec<String>>,
@@ -31,6 +54,12 @@ impl DistinctSchemaInterner {
         self.schemas
             .iter()
             .position(|schema| schema.iter().eq(binding.values.keys()))
+    }
+
+    fn matches(&self, schema_id: usize, binding: &Binding) -> bool {
+        self.schemas.get(schema_id).is_some_and(|schema| {
+            schema.len() == binding.values.len() && schema.iter().eq(binding.values.keys())
+        })
     }
 
     fn next_schema_memory_bytes(binding: &Binding) -> usize {
@@ -52,6 +81,17 @@ impl DistinctSchemaInterner {
     }
 }
 
+enum DistinctBucket {
+    Single(usize),
+    Collisions(Vec<usize>),
+}
+
+struct DistinctEntry {
+    ordinal: u64,
+    schema_id: usize,
+    binding: Binding,
+}
+
 struct DistinctOperator<'a> {
     memory: &'a ExecutionMemoryConfig,
     task_context: Option<&'a RuntimeTaskContext>,
@@ -60,7 +100,9 @@ struct DistinctOperator<'a> {
     tracker: OperatorMemoryTracker,
     spill_budget: SpillBudgetTracker,
     schemas: DistinctSchemaInterner,
-    distinct: HashMap<HashedKey<DistinctKey>, (u64, Binding)>,
+    last_schema_id: Option<usize>,
+    buckets: HashMap<u64, DistinctBucket, IdentityBuildHasher>,
+    entries: Vec<DistinctEntry>,
     key_hasher: RandomState,
     runs: Vec<spill::SpillRun>,
     input_rows: u64,
@@ -102,49 +144,111 @@ impl<'a> DistinctOperator<'a> {
                 context.memory_ledger,
             ),
             schemas: DistinctSchemaInterner::default(),
-            distinct: HashMap::new(),
+            last_schema_id: None,
+            buckets: HashMap::with_hasher(IdentityBuildHasher::default()),
+            entries: Vec::new(),
             key_hasher: RandomState::new(),
             runs: Vec::new(),
             input_rows: 0,
         }
     }
 
+    fn hash_binding(&self, schema_id: usize, binding: &Binding) -> u64 {
+        let mut hasher = self.key_hasher.build_hasher();
+        schema_id.hash(&mut hasher);
+        binding.values.len().hash(&mut hasher);
+        for value in binding.values.values() {
+            value.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn contains_binding(&self, hash: u64, schema_id: usize, binding: &Binding) -> bool {
+        let Some(bucket) = self.buckets.get(&hash) else {
+            return false;
+        };
+        let matches = |index: usize| {
+            let entry = &self.entries[index];
+            entry.schema_id == schema_id
+                && entry.binding.values.values().eq(binding.values.values())
+        };
+        match bucket {
+            DistinctBucket::Single(index) => matches(*index),
+            DistinctBucket::Collisions(indices) => indices.iter().copied().any(matches),
+        }
+    }
+
+    fn insert_bucket(&mut self, hash: u64, index: usize) {
+        match self.buckets.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(DistinctBucket::Single(index));
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                DistinctBucket::Single(existing) => {
+                    let existing = *existing;
+                    *entry.get_mut() = DistinctBucket::Collisions(vec![existing, index]);
+                }
+                DistinctBucket::Collisions(indices) => {
+                    indices.push(index);
+                }
+            },
+        }
+    }
+
     fn push(&mut self, binding: Binding) -> Result<()> {
         runtime_checkpoint(self.task_context)?;
-        let existing_schema_id = self.schemas.find(&binding);
+        let existing_schema_id = self
+            .last_schema_id
+            .filter(|&id| self.schemas.matches(id, &binding))
+            .or_else(|| {
+                let found = self.schemas.find(&binding);
+                if let Some(id) = found {
+                    self.last_schema_id = Some(id);
+                }
+                found
+            });
         let schema_id = existing_schema_id.unwrap_or(self.schemas.schemas.len());
+        let hash = self.hash_binding(schema_id, &binding);
+        if existing_schema_id.is_some() && self.contains_binding(hash, schema_id, &binding) {
+            self.input_rows = self.input_rows.saturating_add(1);
+            return Ok(());
+        }
         let schema_bytes = if existing_schema_id.is_none() {
             DistinctSchemaInterner::next_schema_memory_bytes(&binding)
         } else {
             0
         };
-        let key = HashedKey::new(distinct_binding_key(&binding, schema_id), &self.key_hasher);
         let entry_bytes = binding_memory_bytes(&binding)
-            .saturating_add(distinct_key_memory_bytes(&key.key))
+            .saturating_add(distinct_binding_key_memory_bytes(&binding))
             .saturating_add(hash_entry_overhead::<DistinctKey, (u64, Binding)>());
         let admitted_bytes = schema_bytes.saturating_add(entry_bytes);
         ensure_operator_item_fits("DistinctExec", admitted_bytes, &self.tracker)?;
-        if !self.distinct.contains_key(&key) {
-            if self.tracker.should_spill(admitted_bytes, self.task_context)
-                && !self.distinct.is_empty()
-            {
-                self.spill_current_run()?;
-            }
-            if existing_schema_id.is_none() {
-                self.tracker.try_charge(schema_bytes)?;
-                let inserted_schema_id = self.schemas.insert(&binding, schema_bytes);
-                debug_assert_eq!(inserted_schema_id, schema_id);
-            }
-            self.tracker.try_charge(entry_bytes)?;
-            self.distinct.insert(key, (self.input_rows, binding));
+        if self.tracker.should_spill(admitted_bytes, self.task_context) && !self.entries.is_empty()
+        {
+            self.spill_current_run()?;
         }
+        if existing_schema_id.is_none() {
+            self.tracker.try_charge(schema_bytes)?;
+            let inserted_schema_id = self.schemas.insert(&binding, schema_bytes);
+            self.last_schema_id = Some(inserted_schema_id);
+            debug_assert_eq!(inserted_schema_id, schema_id);
+        }
+        self.tracker.try_charge(entry_bytes)?;
+        let index = self.entries.len();
+        self.entries.push(DistinctEntry {
+            ordinal: self.input_rows,
+            schema_id,
+            binding,
+        });
+        self.insert_bucket(hash, index);
         self.input_rows = self.input_rows.saturating_add(1);
         Ok(())
     }
 
     fn spill_current_run(&mut self) -> Result<()> {
+        self.buckets.clear();
         self.runs.push(spill_distinct_run(
-            &mut self.distinct,
+            &mut self.entries,
             &mut self.spill_budget,
             self.task_context,
         )?);
@@ -164,7 +268,7 @@ impl<'a> DistinctOperator<'a> {
     ) -> Result<BatchControl> {
         runtime_checkpoint(self.task_context)?;
         if execution_limit.output_rows == Some(0)
-            || (self.runs.is_empty() && self.distinct.is_empty())
+            || (self.runs.is_empty() && self.entries.is_empty())
         {
             let spilled_rows = if self.runs.is_empty() {
                 0
@@ -176,10 +280,11 @@ impl<'a> DistinctOperator<'a> {
         }
         if self.runs.is_empty() {
             self.record_memory_report(0, self.tracker.peak_bytes);
-            let mut selected = std::mem::take(&mut self.distinct)
-                .into_values()
+            self.buckets.clear();
+            let mut selected = std::mem::take(&mut self.entries)
+                .into_iter()
+                .map(|entry| (entry.ordinal, entry.binding))
                 .collect::<Vec<_>>();
-            selected.sort_by_key(|(ordinal, _)| *ordinal);
             selected.truncate(execution_limit.output_rows.unwrap_or(usize::MAX));
             let schemas = std::mem::take(&mut self.schemas);
             drop(schemas);
@@ -229,7 +334,7 @@ impl<'a> DistinctOperator<'a> {
             runtime_checkpoint(self.task_context)?;
             return output.emit(emit);
         }
-        if !self.distinct.is_empty() {
+        if !self.entries.is_empty() {
             self.spill_current_run()?;
         }
         let peak_tracked_bytes = std::sync::atomic::AtomicUsize::new(self.tracker.peak_bytes);
@@ -295,6 +400,7 @@ impl<'a> DistinctOperator<'a> {
     }
 }
 
+#[cfg(test)]
 fn distinct_binding_key(binding: &Binding, schema_id: usize) -> DistinctKey {
     DistinctKey {
         schema_id,
@@ -303,17 +409,24 @@ fn distinct_binding_key(binding: &Binding, schema_id: usize) -> DistinctKey {
 }
 
 fn spill_distinct_run(
-    distinct: &mut HashMap<HashedKey<DistinctKey>, (u64, Binding)>,
+    entries: &mut Vec<DistinctEntry>,
     spill_budget: &mut SpillBudgetTracker,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
     runtime_checkpoint(task_context)?;
     let (run, mut writer) = spill_budget.create_run("distinct")?;
-    let mut sorted = std::mem::take(distinct).into_iter().collect::<Vec<_>>();
-    sorted.sort_unstable_by(|(left, _), (right, _)| left.key.cmp(&right.key));
-    for (_, (ordinal, binding)) in sorted {
+    let mut sorted = std::mem::take(entries);
+    sorted.sort_unstable_by(|left, right| {
+        left.schema_id.cmp(&right.schema_id).then_with(|| {
+            left.binding
+                .values
+                .values()
+                .cmp(right.binding.values.values())
+        })
+    });
+    for entry in sorted {
         runtime_checkpoint(task_context)?;
-        writer.write(ordinal, &binding, spill_budget)?;
+        writer.write(entry.ordinal, &entry.binding, spill_budget)?;
     }
     writer.finish()?;
     Ok(run)
@@ -590,9 +703,9 @@ fn emit_distinct_run(
     output.emit(emit)
 }
 
-fn distinct_key_memory_bytes(key: &DistinctKey) -> usize {
+fn distinct_binding_key_memory_bytes(binding: &Binding) -> usize {
     std::mem::size_of::<DistinctKey>().saturating_add(
-        key.values.iter().fold(0usize, |total, value| {
+        binding.values.values().fold(0usize, |total, value| {
             total.saturating_add(value_memory_bytes(value))
         }),
     )
