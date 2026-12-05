@@ -371,3 +371,7 @@ harness = false
 [[bench]]
 name = "joint_ndv_planning"
 harness = false
+
+[[bench]]
+name = "embedded_store_checkpoint_tail"
+harness = false
