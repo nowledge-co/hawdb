@@ -165,3 +165,9 @@ idempotent npm publish helper and release-mode checks: `latest` for stable,
 `dev`/`nightly` for their matching prereleases. A partial publication is retried
 only with identical tarballs. Publishing HawDB packages does not authorize
 including HawDB in stable Mem artifacts.
+
+CI builds the addon with `bazel build //bindings/node:hawdb_node` (the shared
+repository release profile for published artifacts), then runs the same installed
+npm, Node 22/24 and Electron/ASAR checks against that artifact. The N-API build
+script and its platform link flags are shared with the Cargo developer path.
+Cargo strict Clippy retains its own cache; it is not a second addon producer.

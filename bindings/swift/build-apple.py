@@ -96,7 +96,68 @@ def validate_xcframework(path):
         raise ValueError(f"unexpected XCFramework slices: {actual}")
 
 
-def build(output):
+def bazel_options(target):
+    if target not in TARGETS:
+        raise ValueError(f"unsupported iOS target: {target}")
+    return [
+        "--config=release", f"--platforms=//bindings/swift:{target}",
+        f"--ios_minimum_os={IOS_MINIMUM}",
+        f"--action_env=IPHONEOS_DEPLOYMENT_TARGET={IOS_MINIMUM}",
+        "--@rules_rust//rust/settings:rustc_output_diagnostics",
+    ]
+
+
+def compiler_link_settings(output):
+    """Read the declared diagnostic output, including restored cache artifacts."""
+    messages = []
+    for line in output.splitlines():
+        try:
+            diagnostic = json.loads(line)
+        except json.JSONDecodeError:
+            messages.append(line)
+        else:
+            if isinstance(diagnostic, dict):
+                messages.append(diagnostic.get("message", ""))
+    return link_settings("\n".join(messages))
+
+
+def one_artifact(output, suffix):
+    paths = [ROOT / line.strip() for line in output.splitlines()
+             if line.strip().endswith(suffix)]
+    if len(paths) != 1 or not paths[0].is_file() or paths[0].stat().st_size == 0:
+        raise ValueError(f"expected one nonempty {suffix} artifact: {paths}")
+    return paths[0]
+
+
+def build_bazel_slice(target, work):
+    options = bazel_options(target)
+    label = "//bindings/ffi:hawdb_ffi_static"
+    process = subprocess.run(
+        ["bazel", "build", *options, "--output_groups=+rustc_output",
+         f"--build_event_json_file={work / (target + '.bep.json')}", label],
+        cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    print(process.stdout, flush=True)
+    (work / f"{target}.log").write_text(process.stdout)
+    process.check_returncode()
+    archive = one_artifact(run("bazel", "cquery", *options, "--output=files", label,
+                               capture_output=True).stdout, ".a")
+    diagnostic_paths = run("bazel", "cquery", *options, "--output=files",
+                           "--output_groups=rustc_output", label, capture_output=True).stdout
+    diagnostics = [ROOT / line.strip() for line in diagnostic_paths.splitlines() if line.strip()]
+    if len(diagnostics) != 1 or not diagnostics[0].is_file():
+        raise ValueError(f"expected one retained compiler diagnostic: {diagnostics}")
+    output = diagnostics[0].read_text()
+    settings = compiler_link_settings(output)
+    (work / f"{target}.rustc.json").write_text(output)
+    # Copy before the next platform build; no dependency on a mutable bazel-bin link.
+    retained = work / f"{target}.a"
+    shutil.copy2(archive, retained)
+    return retained, settings
+
+
+def build(output, backend="bazel"):
+
     # Resolve both SDKs before creating output or compiling. CLT alone is insufficient.
     run("xcrun", "--find", "xcodebuild", capture_output=True)
     sdks = {
@@ -110,6 +171,12 @@ def build(output):
     libraries = {}
     settings = None
     for target, sdk in TARGETS.items():
+        if backend == "bazel":
+            libraries[target], native_settings = build_bazel_slice(target, work)
+            if settings is not None and settings != native_settings:
+                raise ValueError(f"native dependencies differ for {target}: {native_settings}")
+            settings = native_settings
+            continue
         environment = dict(os.environ, SDKROOT=sdks[sdk], IPHONEOS_DEPLOYMENT_TARGET=IOS_MINIMUM)
         command = (
             "cargo", "rustc", "--locked", "--color", "never", "--release", "-j", "2",
@@ -163,6 +230,7 @@ def build(output):
         "xcode": run("xcodebuild", "-version", capture_output=True).stdout.strip(),
         "targets": list(TARGETS),
         "profile": "release",
+        "build_backend": backend,
         "features": "default",
         "native_link_settings": settings,
         "files": {
@@ -177,4 +245,6 @@ def build(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "target/swift-apple/package")
-    build(parser.parse_args().output.resolve())
+    parser.add_argument("--backend", choices=["bazel", "cargo"], default="bazel")
+    args = parser.parse_args()
+    build(args.output.resolve(), args.backend)

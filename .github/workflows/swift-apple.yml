@@ -9,10 +9,17 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
+      - ".bazelrc"
+      - ".bazelversion"
+      - "MODULE.bazel"
+      - "BUILD.bazel"
+      - "*.bzl"
       - "bindings/ffi/**"
       - "bindings/swift/**"
       - "Package.swift"
       - ".github/workflows/swift-apple.yml"
+      - ".github/actions/native-bazel/**"
+      - ".github/actions/native-cargo-cache/**"
   push:
     branches: [main]
     paths:
@@ -22,10 +29,17 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
+      - ".bazelrc"
+      - ".bazelversion"
+      - "MODULE.bazel"
+      - "BUILD.bazel"
+      - "*.bzl"
       - "bindings/ffi/**"
       - "bindings/swift/**"
       - "Package.swift"
       - ".github/workflows/swift-apple.yml"
+      - ".github/actions/native-bazel/**"
+      - ".github/actions/native-cargo-cache/**"
   workflow_dispatch:
 
 permissions:
@@ -50,10 +64,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - uses: ./.github/actions/native-bazel
+        with:
+          scope: ios-release
+      - uses: ./.github/actions/native-cargo-cache
+        with:
+          scope: ios-clippy
+          target: target/swift-apple/cargo
       - name: Test Apple packaging contracts
         run: python3 bindings/swift/test_build_apple.py
       - name: Build the iOS XCFramework and Swift package
-        run: python3 bindings/swift/build-apple.py
+        run: python3 bindings/swift/build-apple.py --backend bazel
       - name: Strict iOS C ABI Clippy
         run: |
           export IPHONEOS_DEPLOYMENT_TARGET=15.0
@@ -97,5 +118,7 @@ jobs:
           name: hawdb-ios-evidence-${{ github.sha }}
           path: |
             target/swift-apple/package/build/*.log
+            target/swift-apple/package/build/*.bep.json
+            target/swift-apple/package/build/*.rustc.json
             ${{ runner.temp }}/hawdb-ios-tests.xcresult
           if-no-files-found: warn

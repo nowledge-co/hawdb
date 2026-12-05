@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_shared_library", "rust_static_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_static_library", "rust_test")
 
 load(":runtime_library.bzl", "rust_runtime_library")
 
@@ -38,6 +38,22 @@ rust_runtime_library(
 
 rust_static_library(
     name = "hawdb_ffi_static",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "hawdb_ffi",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    version = "0.43.1",
+    deps = _FFI_DEPS,
+    # Retained compiler diagnostics are an action output for cached iOS packaging.
+    rustc_flags = select({
+        "@rules_rust//rust/platform:ios": ["--print=native-static-libs"],
+        "//conditions:default": [],
+    }),
+)
+
+# Rust host bindings reuse this rlib and the canonical engine dependency graph.
+rust_library(
+    name = "hawdb_ffi_library",
     srcs = glob(["src/**/*.rs"]),
     crate_name = "hawdb_ffi",
     crate_root = "src/lib.rs",
