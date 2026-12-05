@@ -245,6 +245,9 @@ pub use hawdb_storage::branch_create_recovery::{
     BranchCreateRecoveryEntry, BranchCreateRecoveryLimits, BranchCreateRecoveryReport,
     BranchCreateRecoveryStatus,
 };
+pub use hawdb_storage::legacy_bootstrap::{
+    LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
+};
 use query_request::BoundScoringRequest;
 pub use query_request::{
     BudgetedReadSnapshot, HostScoringRequest, OwnedHostScoringRequest, OwnedQueryRequest,

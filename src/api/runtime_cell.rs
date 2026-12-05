@@ -65,6 +65,7 @@ pub(super) struct DeferredBranchAdmission {
 #[derive(Debug)]
 pub(super) struct BranchRuntimeCell {
     admitted: Arc<SharedBranchRuntime>,
+    pub(super) legacy_bootstrap_retirement: OnceLock<super::LegacyBootstrapRetirementReport>,
     pending: Option<DeferredBranchAdmission>,
     project: Option<CapturedProject>,
     admission: Mutex<()>,
@@ -187,6 +188,7 @@ impl BranchRuntimeCell {
         publication.attach_frontend(&admitted);
         Self {
             admitted,
+            legacy_bootstrap_retirement: OnceLock::new(),
             pending: None,
             project: None,
             admission: Mutex::new(()),
@@ -203,6 +205,7 @@ impl BranchRuntimeCell {
         publication.attach_frontend(&admitted);
         Self {
             admitted,
+            legacy_bootstrap_retirement: OnceLock::new(),
             pending: Some(pending),
             project: Some(project),
             admission: Mutex::new(()),
@@ -243,7 +246,12 @@ impl BranchRuntimeCell {
         let project = self.project.as_ref().ok_or_else(|| {
             HawDBError::StorageIntegrity("database has no captured project".into())
         })?;
-        let candidate = recover_default_branch(pending, project)?;
+        let (candidate, retirement) = recover_default_branch(pending, project)?;
+        // Admission and retirement have completed. Publish their diagnostic
+        // before the runtime becomes visible to concurrent fast-path readers.
+        if let Some(report) = retirement {
+            let _ = self.legacy_bootstrap_retirement.set(report);
+        }
         self.admitted.initialize(candidate)?;
         drop(admission);
         self.arm_automatic(
@@ -624,7 +632,10 @@ pub(super) fn record_recovery_telemetry(store: &GraphStore, telemetry: &dyn Tele
 fn recover_default_branch(
     pending: &DeferredBranchAdmission,
     project: &CapturedProject,
-) -> Result<AdmittedBranchRuntime> {
+) -> Result<(
+    AdmittedBranchRuntime,
+    Option<super::LegacyBootstrapRetirementReport>,
+)> {
     let _descriptor_operation = project
         .file_descriptors()
         .io_context()
@@ -685,28 +696,10 @@ fn recover_default_branch(
         pending.telemetry.clone(),
     );
     let admitted = candidate.runtime.into_admitted()?;
-    if !pending.config.read_only {
-        retire_admitted_legacy_bootstrap(project, branch_id);
-    }
-    Ok(admitted)
-}
-
-/// Retirement must follow successful main data admission, including format
-/// and schema checks. Metadata-only opens and refused candidates keep evidence.
-pub(super) fn retire_admitted_legacy_bootstrap(
-    project: &CapturedProject,
-    branch: hawdb_storage::branch_catalog::BranchId,
-) {
-    // Best effort: reclamation retains the bootstrap root while links remain.
-    // Recheck captured custody before touching the original project namespace.
-    let _ = project
-        .require_original_namespace()
-        .and_then(|()| project.metadata())
-        .and_then(|metadata| {
-            if metadata.main().id == branch {
-                metadata.retire_legacy_bootstrap_artifacts()
-            } else {
-                Ok(0)
-            }
-        });
+    let retirement = if pending.config.read_only {
+        None
+    } else {
+        project.retire_admitted_legacy_bootstrap_artifacts(branch_id)
+    };
+    Ok((admitted, retirement))
 }

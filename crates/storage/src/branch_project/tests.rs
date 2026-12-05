@@ -441,6 +441,23 @@ fn transferred_project_capture_rejects_same_uuid_replacement_without_recapture()
         Err(HawDBError::StorageIntegrity(message))
             if message == "captured project directory was replaced"
     ));
+    // A child never authorizes retirement, even when the namespace is gone.
+    assert_eq!(
+        capture.retire_admitted_legacy_bootstrap_artifacts(selector.project_id()),
+        None
+    );
+    let retirement = capture
+        .retire_admitted_legacy_bootstrap_artifacts(selector.main_branch_id())
+        .unwrap();
+    assert_eq!(retirement.removed_files, 0);
+    let failure = retirement.last_error.unwrap();
+    assert_eq!(
+        failure.code,
+        HawDBError::StorageIntegrity(String::new()).code()
+    );
+    assert!(failure
+        .message
+        .contains("captured project directory was replaced"));
     assert_eq!(shared.metadata().unwrap().catalog().revision, 2);
     assert_eq!(shared.locked_catalog().unwrap().revision, 2);
     assert_eq!(fixture.files.metrics().open, 1);

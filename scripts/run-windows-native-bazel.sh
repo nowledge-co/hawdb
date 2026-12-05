@@ -126,6 +126,7 @@ case "$shard" in
   consumers)
     publication_prefix="$(python3 "$recovery_selector" --publication-prefix)"
     rust_case consumer-reclamation "$root" facade_all positive 1 consumer_reclamation
+    rust_case legacy-bootstrap-retirement "$root" facade_all 1 1 api::tests::object_reclamation::legacy_file_held_without_share_delete_is_reported_in_use --exact
     rust_case consumer-vector-incremental "$root" facade_all positive 1 vector_index_incremental vector_index_canonical_completion --skip "$publication_prefix"
     rust_case consumer-stationary-create "$root" facade_all 1 1 api::search_projection_consumer::tests::windows_registered_stationary_creation_catch_up_and_reopen --exact
     rust_case consumer-stationary-recovery "$root" facade_all positive 1 registered_stationary

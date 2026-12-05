@@ -60,6 +60,20 @@ alias(
     for control in ["UnprotectedPredicate", "EarlySnapshot", "IgnoreSchema"]
 ]
 
+# Both predicate controls retain strict diagnostics in mutants/mutants.txt.
+[
+    tla_check(
+        name = "HawDBPrimaryKeyPredicate" + control + "_check",
+        module = "HawDBPrimaryKeyPredicate.tla",
+        config = "mutants/HawDBPrimaryKeyPredicate" + control + ".cfg",
+        expect = "invariant_violation",
+        tags = ["manual"],
+        timeout_seconds = 1800,
+        tlc_args = ["-cleanup", "-workers", "auto"],
+    )
+    for control in ["ExtractOr", "DropAbsent"]
+]
+
 [
     tla_check(
         name = "HawDBBlockReclamation" + control + "_check",
