@@ -213,6 +213,7 @@ pub struct RelationalPhysicalRelation {
     pub qualifier: String,
     pub access: RelationalPhysicalAccess,
     pub output_schema: RelationalPhysicalOutputSchema,
+    pub pushed_predicates: Vec<SqlPredicate>,
 }
 
 impl RelationalPhysicalRelation {
@@ -229,6 +230,7 @@ impl RelationalPhysicalRelation {
             qualifier,
             access,
             output_schema,
+            pushed_predicates: Vec::new(),
         }
     }
 
@@ -346,6 +348,134 @@ impl RelationalPhysicalJoinNode {
             Self::Join { left, right, .. } => {
                 left.apply_index_coverage(state, fields)?;
                 right.apply_index_coverage(state, fields)
+            }
+        }
+    }
+
+    pub fn push_down_single_table_predicates(
+        &mut self,
+        selection: &SqlPredicate,
+        state: &RelationalState,
+    ) {
+        self.clear_pushed_predicates();
+        let mut leaves = Vec::new();
+        self.collect_leaf_pushdown_targets(false, state, &mut leaves);
+        if leaves.len() <= 1 {
+            return;
+        }
+        let mut conjuncts = Vec::new();
+        split_conjuncts(selection, &mut conjuncts);
+        let mut pushed_by_binding =
+            std::collections::BTreeMap::<BindingId, Vec<SqlPredicate>>::new();
+        for conjunct in conjuncts {
+            if !is_pushdown_safe_predicate(conjunct) {
+                continue;
+            }
+            let mut columns = Vec::new();
+            collect_predicate_columns(conjunct, &mut columns);
+            if columns.is_empty() {
+                continue;
+            }
+            let mut target: Option<(BindingId, bool)> = None;
+            let mut valid = true;
+            for column in &columns {
+                let mut matched: Option<(BindingId, bool)> = None;
+                for leaf in &leaves {
+                    if column.qualifier.as_deref().is_some_and(|qualifier| {
+                        qualifier != leaf.qualifier && qualifier != leaf.table
+                    }) {
+                        continue;
+                    }
+                    if leaf.schema.column_position(&column.name).is_some() {
+                        if matched.is_some() {
+                            valid = false;
+                            break;
+                        }
+                        matched = Some((leaf.binding, leaf.under_left_join_right));
+                    }
+                }
+                if !valid {
+                    break;
+                }
+                let Some(found) = matched else {
+                    valid = false;
+                    break;
+                };
+                match target {
+                    None => target = Some(found),
+                    Some(existing) if existing.0 == found.0 => {}
+                    Some(_) => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid
+                && let Some((binding, under_left_join_right)) = target
+                && !under_left_join_right
+            {
+                pushed_by_binding
+                    .entry(binding)
+                    .or_default()
+                    .push(conjunct.clone());
+            }
+        }
+        if !pushed_by_binding.is_empty() {
+            self.apply_pushed_predicates(&mut pushed_by_binding);
+        }
+    }
+
+    fn clear_pushed_predicates(&mut self) {
+        match self {
+            Self::Relation(relation) => relation.pushed_predicates.clear(),
+            Self::Join { left, right, .. } => {
+                left.clear_pushed_predicates();
+                right.clear_pushed_predicates();
+            }
+        }
+    }
+
+    fn collect_leaf_pushdown_targets<'a>(
+        &'a self,
+        under_left_join_right: bool,
+        state: &'a RelationalState,
+        leaves: &mut Vec<LeafPushdownTarget<'a>>,
+    ) {
+        match self {
+            Self::Relation(relation) => {
+                if let Some(schema) = state.table_schema(&relation.table) {
+                    leaves.push(LeafPushdownTarget {
+                        binding: relation.binding,
+                        table: relation.table.as_str(),
+                        qualifier: relation.qualifier.as_str(),
+                        schema,
+                        under_left_join_right,
+                    });
+                }
+            }
+            Self::Join {
+                kind, left, right, ..
+            } => {
+                left.collect_leaf_pushdown_targets(under_left_join_right, state, leaves);
+                let right_under_left = under_left_join_right || *kind == SqlJoinKind::Left;
+                right.collect_leaf_pushdown_targets(right_under_left, state, leaves);
+            }
+        }
+    }
+
+    fn apply_pushed_predicates(
+        &mut self,
+        pushed_by_binding: &mut std::collections::BTreeMap<BindingId, Vec<SqlPredicate>>,
+    ) {
+        match self {
+            Self::Relation(relation) => {
+                if let Some(predicates) = pushed_by_binding.remove(&relation.binding) {
+                    relation.pushed_predicates = predicates;
+                }
+            }
+            Self::Join { left, right, .. } => {
+                left.apply_pushed_predicates(pushed_by_binding);
+                right.apply_pushed_predicates(pushed_by_binding);
             }
         }
     }
@@ -938,6 +1068,13 @@ impl PreparedRelationalAccessPlan {
         cost_contexts: &RelationalJoinCostContexts,
     ) -> Result<()> {
         if self.physical_join_plan.is_some() {
+            if let Some(plan) = self.physical_join_plan.as_mut()
+                && plan.root.relation_count() > 1
+                && let Some(selection) = statement.selection.as_ref()
+            {
+                plan.root
+                    .push_down_single_table_predicates(selection, state);
+            }
             return Ok(());
         }
         if matches!(
@@ -978,7 +1115,7 @@ impl PreparedRelationalAccessPlan {
                 &right,
                 &merge_keys,
             );
-            let root = RelationalPhysicalJoinNode::merge_join(
+            let mut root = RelationalPhysicalJoinNode::merge_join(
                 RelationalOperatorId::from_plan_index(1),
                 vec![join.on.clone()],
                 merge_keys,
@@ -986,6 +1123,9 @@ impl PreparedRelationalAccessPlan {
                 left,
                 right,
             )?;
+            if let Some(selection) = statement.selection.as_ref() {
+                root.push_down_single_table_predicates(selection, state);
+            }
             let cost = root.visit_costs(cost_contexts, &mut |_, _| Ok(()))?;
             self.physical_join_plan = Some(RelationalPhysicalJoinPlan::new(root, cost));
             return Ok(());
@@ -1028,7 +1168,7 @@ impl PreparedRelationalAccessPlan {
                 &right,
                 &equi_join_keys,
             );
-            let root = RelationalPhysicalJoinNode::hash_join(
+            let mut root = RelationalPhysicalJoinNode::hash_join(
                 RelationalOperatorId::from_plan_index(1),
                 join.kind,
                 vec![join.on.clone()],
@@ -1037,6 +1177,9 @@ impl PreparedRelationalAccessPlan {
                 left,
                 right,
             )?;
+            if let Some(selection) = statement.selection.as_ref() {
+                root.push_down_single_table_predicates(selection, state);
+            }
             let cost = root.visit_costs(cost_contexts, &mut |_, _| Ok(()))?;
             self.physical_join_plan = Some(RelationalPhysicalJoinPlan::new(root, cost));
             return Ok(());
@@ -1083,6 +1226,11 @@ impl PreparedRelationalAccessPlan {
                 root,
                 right,
             )?;
+        }
+        if root.relation_count() > 1
+            && let Some(selection) = statement.selection.as_ref()
+        {
+            root.push_down_single_table_predicates(selection, state);
         }
         let cost = root.visit_costs(cost_contexts, &mut |_, _| Ok(()))?;
         let cost_breakdown = selection.map_or(cost, |selection| selection.cost_breakdown);
@@ -1248,97 +1396,105 @@ impl PreparedRelationalSelect {
         &self,
         cost_contexts: &RelationalJoinCostContexts,
     ) -> Result<()> {
-        if self.statement.joins.len() != self.access_plan.join_accesses.len() {
-            return Err(HawDBError::Execution(format!(
-                "prepared relational SELECT has {} joins but {} join access paths",
-                self.statement.joins.len(),
-                self.access_plan.join_accesses.len()
-            )));
-        }
-        if !base_access_matches_descriptor(&self.access_plan.base_access) {
-            return Err(HawDBError::Execution(
-                "prepared relational SELECT has an inconsistent base access path".to_string(),
-            ));
-        }
-        if self
-            .access_plan
-            .join_accesses
-            .iter()
-            .any(|access| !join_access_matches_descriptor(access))
-        {
-            return Err(HawDBError::Execution(
-                "prepared relational SELECT has an inconsistent join access path".to_string(),
-            ));
-        }
-        let physical_plan = self.access_plan.physical_join_plan()?;
-        if physical_plan.root.relation_count() != self.statement.joins.len().saturating_add(1) {
-            return Err(HawDBError::Execution(format!(
-                "physical relational join plan has {} relations for a {}-join SELECT",
-                physical_plan.root.relation_count(),
-                self.statement.joins.len()
-            )));
-        }
-        let mut bindings = BTreeSet::new();
-        let mut duplicate = None;
-        physical_plan.root.visit_relations(&mut |relation| {
-            if !bindings.insert(relation.binding) {
-                duplicate = Some(relation.binding);
-            }
-        });
-        if let Some(binding) = duplicate {
-            return Err(HawDBError::Execution(format!(
-                "physical relational join plan repeats binding {}",
-                binding.get()
-            )));
-        }
-        physical_plan.validate()?;
-        validate_prepared_physical_join_plan_accesses(&physical_plan.root, true)?;
-        planned_tree_operator_cardinality_profiles_with_cost_contexts(
-            physical_plan,
+        validate_prepared_select_parts(
+            &self.statement,
+            &self.access_plan,
+            &self.execution,
             cost_contexts,
-        )?;
-        if let Some(selection) = &self.access_plan.join_selection {
-            if selection.join_bindings.len() != self.statement.joins.len() {
-                return Err(HawDBError::Execution(format!(
-                    "prepared relational join selection has {} bindings for {} joins",
-                    selection.join_bindings.len(),
-                    self.statement.joins.len()
-                )));
-            }
-            let mut bindings = BTreeSet::from([selection.base_binding]);
-            if selection
-                .join_bindings
-                .iter()
-                .any(|binding| !bindings.insert(*binding))
-            {
-                return Err(HawDBError::Execution(
-                    "prepared relational join selection contains duplicate bindings".to_string(),
-                ));
-            }
-            let cost = selection.cost_breakdown;
-            let component_total = PlanCostBreakdown::new(
-                cost.estimated_rows,
-                cost.cpu,
-                cost.random_io,
-                cost.sequential_io,
-                cost.output_rows,
-            )
-            .cost;
-            if cost.estimated_rows == 0 || cost.cost != component_total {
-                return Err(HawDBError::Execution(
-                    "prepared relational join selection has an invalid cost breakdown".to_string(),
-                ));
-            }
+        )
+    }
+}
+
+pub(crate) fn validate_prepared_select_parts(
+    statement: &SelectStatement,
+    access_plan: &PreparedRelationalAccessPlan,
+    execution: &PreparedRelationalExecutionDescriptor,
+    cost_contexts: &RelationalJoinCostContexts,
+) -> Result<()> {
+    if statement.joins.len() != access_plan.join_accesses.len() {
+        return Err(HawDBError::Execution(format!(
+            "prepared relational SELECT has {} joins but {} join access paths",
+            statement.joins.len(),
+            access_plan.join_accesses.len()
+        )));
+    }
+    if !base_access_matches_descriptor(&access_plan.base_access) {
+        return Err(HawDBError::Execution(
+            "prepared relational SELECT has an inconsistent base access path".to_string(),
+        ));
+    }
+    if access_plan
+        .join_accesses
+        .iter()
+        .any(|access| !join_access_matches_descriptor(access))
+    {
+        return Err(HawDBError::Execution(
+            "prepared relational SELECT has an inconsistent join access path".to_string(),
+        ));
+    }
+    let physical_plan = access_plan.physical_join_plan()?;
+    if physical_plan.root.relation_count() != statement.joins.len().saturating_add(1) {
+        return Err(HawDBError::Execution(format!(
+            "physical relational join plan has {} relations for a {}-join SELECT",
+            physical_plan.root.relation_count(),
+            statement.joins.len()
+        )));
+    }
+    let mut bindings = BTreeSet::new();
+    let mut duplicate = None;
+    physical_plan.root.visit_relations(&mut |relation| {
+        if !bindings.insert(relation.binding) {
+            duplicate = Some(relation.binding);
         }
-        if self.execution
-            != PreparedRelationalExecutionDescriptor::prepare(&self.statement, &self.access_plan)?
+    });
+    if let Some(binding) = duplicate {
+        return Err(HawDBError::Execution(format!(
+            "physical relational join plan repeats binding {}",
+            binding.get()
+        )));
+    }
+    physical_plan.validate()?;
+    validate_prepared_physical_join_plan_accesses(&physical_plan.root, true)?;
+    planned_tree_operator_cardinality_profiles_with_cost_contexts(physical_plan, cost_contexts)?;
+    if let Some(selection) = &access_plan.join_selection {
+        if selection.join_bindings.len() != statement.joins.len() {
+            return Err(HawDBError::Execution(format!(
+                "prepared relational join selection has {} bindings for {} joins",
+                selection.join_bindings.len(),
+                statement.joins.len()
+            )));
+        }
+        let mut bindings = BTreeSet::from([selection.base_binding]);
+        if selection
+            .join_bindings
+            .iter()
+            .any(|binding| !bindings.insert(*binding))
         {
             return Err(HawDBError::Execution(
-                "prepared relational SELECT has an inconsistent execution descriptor".to_string(),
+                "prepared relational join selection contains duplicate bindings".to_string(),
             ));
         }
-        Ok(())
+        let cost = selection.cost_breakdown;
+        let component_total = PlanCostBreakdown::new(
+            cost.estimated_rows,
+            cost.cpu,
+            cost.random_io,
+            cost.sequential_io,
+            cost.output_rows,
+        )
+        .cost;
+        if cost.estimated_rows == 0 || cost.cost != component_total {
+            return Err(HawDBError::Execution(
+                "prepared relational join selection has an invalid cost breakdown".to_string(),
+            ));
+        }
     }
+    if *execution != PreparedRelationalExecutionDescriptor::prepare(statement, access_plan)? {
+        return Err(HawDBError::Execution(
+            "prepared relational SELECT has an inconsistent execution descriptor".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_prepared_physical_join_plan_accesses(
@@ -1607,4 +1763,87 @@ pub fn predicate_is_covered_by_access(
                 access.range.as_ref().map(|range| range.column.as_str()),
             )
             .is_some())
+}
+
+struct LeafPushdownTarget<'a> {
+    binding: BindingId,
+    table: &'a str,
+    qualifier: &'a str,
+    schema: &'a hawdb_storage::relational::RelationalTableSchema,
+    under_left_join_right: bool,
+}
+
+fn split_conjuncts<'a>(predicate: &'a SqlPredicate, out: &mut Vec<&'a SqlPredicate>) {
+    if let hawdb_sql::ExprKind::And(left, right) = &predicate.kind {
+        split_conjuncts(left, out);
+        split_conjuncts(right, out);
+    } else {
+        out.push(predicate);
+    }
+}
+
+fn is_pushdown_safe_operand(expr: &hawdb_sql::Expr) -> bool {
+    matches!(
+        expr.kind,
+        hawdb_sql::ExprKind::Column(_) | hawdb_sql::ExprKind::Value(_)
+    )
+}
+
+fn is_pushdown_safe_predicate(predicate: &SqlPredicate) -> bool {
+    match &predicate.kind {
+        hawdb_sql::ExprKind::And(left, right) | hawdb_sql::ExprKind::Or(left, right) => {
+            is_pushdown_safe_predicate(left) && is_pushdown_safe_predicate(right)
+        }
+        hawdb_sql::ExprKind::Not(inner) => is_pushdown_safe_predicate(inner),
+        hawdb_sql::ExprKind::Compare { left, right, .. } => {
+            is_pushdown_safe_operand(left) && is_pushdown_safe_operand(right)
+        }
+        hawdb_sql::ExprKind::RowCompare { left, right, .. } => {
+            left.iter().all(is_pushdown_safe_operand) && right.iter().all(is_pushdown_safe_operand)
+        }
+        hawdb_sql::ExprKind::InList { left, values, .. } => {
+            is_pushdown_safe_operand(left) && values.iter().all(is_pushdown_safe_operand)
+        }
+        hawdb_sql::ExprKind::Like { left, pattern, .. } => {
+            is_pushdown_safe_operand(left) && is_pushdown_safe_operand(pattern)
+        }
+        hawdb_sql::ExprKind::IsNull { expression, .. } => is_pushdown_safe_operand(expression),
+        _ => false,
+    }
+}
+
+fn collect_predicate_columns<'a>(expr: &'a hawdb_sql::Expr, out: &mut Vec<&'a SqlColumnRef>) {
+    match &expr.kind {
+        hawdb_sql::ExprKind::Column(column) => out.push(column),
+        hawdb_sql::ExprKind::And(left, right) | hawdb_sql::ExprKind::Or(left, right) => {
+            collect_predicate_columns(left, out);
+            collect_predicate_columns(right, out);
+        }
+        hawdb_sql::ExprKind::Not(inner)
+        | hawdb_sql::ExprKind::IsNull {
+            expression: inner, ..
+        } => {
+            collect_predicate_columns(inner, out);
+        }
+        hawdb_sql::ExprKind::Compare { left, right, .. } => {
+            collect_predicate_columns(left, out);
+            collect_predicate_columns(right, out);
+        }
+        hawdb_sql::ExprKind::RowCompare { left, right, .. } => {
+            for item in left.iter().chain(right.iter()) {
+                collect_predicate_columns(item, out);
+            }
+        }
+        hawdb_sql::ExprKind::InList { left, values, .. } => {
+            collect_predicate_columns(left, out);
+            for item in values {
+                collect_predicate_columns(item, out);
+            }
+        }
+        hawdb_sql::ExprKind::Like { left, pattern, .. } => {
+            collect_predicate_columns(left, out);
+            collect_predicate_columns(pattern, out);
+        }
+        _ => {}
+    }
 }

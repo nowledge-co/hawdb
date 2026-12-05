@@ -1,14 +1,11 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-use super::streaming::bind_streaming_column;
 use crate::query_value::{bind_sql_value, core_value_ref, value_to_relational};
 use hawdb_core::numeric::{self, NumericBinaryOp, NumericType};
 use hawdb_core::{HawDBError, LogicalType, Result, Value};
-use hawdb_sql::{Expr, ExprKind};
-use hawdb_storage::relational::{
-    RelationalScalarType, RelationalTableSchema, RelationalValue, RelationalValueRef,
-};
+use hawdb_sql::{Expr, ExprKind, SqlColumnRef};
+use hawdb_storage::relational::{RelationalScalarType, RelationalValue, RelationalValueRef};
 
 /// Bound once; evaluation borrows leaves and keeps numeric results inline.
 pub(super) enum Scalar {
@@ -21,18 +18,14 @@ pub(super) enum Scalar {
 }
 
 impl Scalar {
-    pub(super) fn bind(
+    pub(super) fn bind_with(
         expression: &Expr,
         parameters: &[Value],
-        schema: &RelationalTableSchema,
-        table: &str,
-        qualifier: &str,
+        resolve_column: &mut impl FnMut(&SqlColumnRef) -> Result<(usize, RelationalScalarType)>,
     ) -> Result<Self> {
         Binder {
             parameters,
-            schema,
-            table,
-            qualifier,
+            resolve_column,
             remaining: 4096,
         }
         .bind(expression, 0)
@@ -127,15 +120,16 @@ impl Scalar {
     }
 }
 
-struct Binder<'a> {
+struct Binder<'a, F> {
     parameters: &'a [Value],
-    schema: &'a RelationalTableSchema,
-    table: &'a str,
-    qualifier: &'a str,
+    resolve_column: &'a mut F,
     remaining: usize,
 }
 
-impl Binder<'_> {
+impl<F> Binder<'_, F>
+where
+    F: FnMut(&SqlColumnRef) -> Result<(usize, RelationalScalarType)>,
+{
     fn bind(&mut self, expression: &Expr, depth: usize) -> Result<Scalar> {
         if depth > 64 || self.remaining == 0 {
             return Err(HawDBError::Semantic(
@@ -145,8 +139,8 @@ impl Binder<'_> {
         self.remaining -= 1;
         let value = match &expression.kind {
             ExprKind::Column(column) => {
-                let index = bind_streaming_column(column, self.schema, self.table, self.qualifier)?;
-                Scalar::Column(index, self.schema.columns[index].scalar_type)
+                let (index, scalar_type) = (self.resolve_column)(column)?;
+                Scalar::Column(index, scalar_type)
             }
             ExprKind::Value(value) => Scalar::Value(value_to_relational(bind_sql_value(
                 value,

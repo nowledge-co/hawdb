@@ -417,6 +417,7 @@ impl ConcurrentDatabaseTransaction {
                 parameters: prepared.template.parameters.clone(),
             }),
             parse_nanos: 0,
+            bound_plan: None,
         };
         let caller_limits = super::super::config::relational_query_limits_with_payload(
             &self.runtime.config,

@@ -1329,6 +1329,7 @@ fn execute_database_transaction_prepared_sql_at_clock(
                 parameters: prepared.template.parameters.clone(),
             }),
             parse_nanos: prepared.parse_nanos,
+            bound_plan: None,
         };
         let read_modes = transaction_relational_read_modes(runtime, state)?;
         let output =

@@ -32,7 +32,9 @@ pub use hawdb_expression::sql::bind_sql_value;
 pub use parameters::{prepare_postgres_sql, PostgresParameterMetadata, PreparedPostgresStatement};
 pub use parser::parse_postgres_sql;
 pub use pgq::*;
-pub use template_cache::{PreparedRelationalSql, RelationalPlanTemplateCache};
+pub use template_cache::{
+    BoundRelationalPlanSlot, PreparedRelationalSql, RelationalPlanTemplateCache,
+};
 pub use timing::RelationalSqlStageTimings;
 
 #[cfg(test)]
