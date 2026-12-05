@@ -1,8 +1,8 @@
 # Adjacency entries reference the canonical relationship (#2161)
 
-Owner: `canonical_adjacency::tests::legacy_inline_and_reference_entries_read_alike`; `store::tests::adjacency_reference_resolves_are_charged_to_adjacency_reads`; `api::tests::read_transactions::read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints`; `api::tests::read_transactions::legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints` (`test-support`)
+Owner: `canonical_adjacency::tests::legacy_inline_and_reference_entries_read_alike`; `store::tests::adjacency_reference_resolves_are_charged_to_adjacency_reads`; `store::tests::deprecated_scan_endpoint_control_across_reference_entry_checkpoint`; `api::tests::read_transactions::read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints`; `api::tests::read_transactions::legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints` (`test-support`)
 Lane: `//crates/storage:hawdb_storage_tests` (existing storage unit lane); `//:hawdb_unit_general_tests` (existing root lane); `//:hawdb_unit_test_support_tests` (existing test-support lane)
-Replay: `cargo test --locked -p hawdb-storage --lib legacy_inline_and_reference_entries_read_alike`; `cargo test --locked -p hawdb-storage --lib adjacency_reference_resolves_are_charged_to_adjacency_reads`; `cargo test --locked -p hawdb --lib read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints`; `cargo test --locked -p hawdb --features test-support --lib legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints`
+Replay: `cargo test --locked -p hawdb-storage --lib legacy_inline_and_reference_entries_read_alike`; `cargo test --locked -p hawdb-storage --lib adjacency_reference_resolves_are_charged_to_adjacency_reads`; `cargo test --locked -p hawdb-storage --lib deprecated_scan_endpoint_control_across_reference_entry_checkpoint`; `cargo test --locked -p hawdb --lib read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints`; `cargo test --locked -p hawdb --features test-support --lib legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints`
 
 Checkpointed adjacency entries no longer copy the full relationship record
 into both directions. Each entry keeps its 20 fixed bytes (direction,
@@ -61,3 +61,23 @@ control store built without the option, and requires the legacy generation
 to be larger and the rewritten generation to match the control's size. The
 option and the writer's legacy mode exist only in `test` and `test-support`
 builds; release builds always write empty payloads.
+
+Breaking since 0.44.0: the public, deprecated
+`CanonicalAdjacencyReader::scan_endpoint_control` hands its consumer only
+inline records and has no canonical reader to resolve references. On a
+generation written by the new writer it ends the scan at the first reference
+entry with `CanonicalAdjacencyError::Source`, naming the relationship id,
+`scan_endpoint_entries_control` and `CanonicalSegmentReader::get_relationship`
+(the migration path), and leaves the reader unpoisoned. Removal is planned
+for the next minor release.
+`deprecated_scan_endpoint_control_across_reference_entry_checkpoint` pins
+this. It checkpoints an out-of-core store with five property-carrying edges
+on one hub in the legacy inline shape and reopens it; the deprecated scan
+returns exactly the records `visit_adjacent_relationships_owned` returns, in
+order. Then an unrelated edge and an ordinary checkpoint rewrite the
+adjacency generation. After a reopen the deprecated scan returns that error
+and no records, the reader is not poisoned, and the migration path (entry
+scan plus canonical lookups from the same store generation) yields only
+reference entries that resolve to the same records in the same order.
+`legacy_inline_and_reference_entries_read_alike` covers the same contract on
+bare artifacts.

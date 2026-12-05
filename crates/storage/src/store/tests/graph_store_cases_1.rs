@@ -3243,6 +3243,195 @@ fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// #2161 compatibility pin for the deprecated public
+/// `CanonicalAdjacencyReader::scan_endpoint_control` (breaking since 0.44.0).
+/// A store whose adjacency was checkpointed in the legacy inline shape scans
+/// its small relationship set record by record. After an ordinary checkpoint
+/// by the new writer and a reopen, the same scan fails with a typed,
+/// non-poisoning `Source` error naming the relationship and the migration
+/// API, and that migration path (`scan_endpoint_entries_control` plus
+/// `CanonicalSegmentReader::get_relationship` from the same generation)
+/// returns the identical records in the same order.
+#[test]
+#[allow(deprecated)]
+fn deprecated_scan_endpoint_control_across_reference_entry_checkpoint() {
+    use hawdb_storage::canonical::CanonicalScanControl;
+    use hawdb_storage::canonical_adjacency::{CanonicalAdjacencyEntry, CanonicalAdjacencyError};
+
+    let path = unique_test_dir("deprecated_scan_endpoint_control_upgrade");
+    let replay_config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let open = |catalog: &mut Catalog| {
+        GraphStore::open_with_durability_and_replay_config(
+            &path,
+            catalog,
+            DurabilityPolicy::default(),
+            replay_config,
+        )
+        .unwrap()
+    };
+    let adjacency = |store: &GraphStore| {
+        store
+            .durable
+            .as_ref()
+            .and_then(|durable| durable.canonical_adjacency.clone())
+            .unwrap()
+    };
+    let scan = |reader: &hawdb_storage::canonical_adjacency::CanonicalAdjacencyReader,
+                hub: NodeId,
+                link| {
+        let mut records = Vec::new();
+        let result =
+            reader.scan_endpoint_control(hub, AdjacencyDirection::Outgoing, Some(link), |record| {
+                records.push(record);
+                Ok(CanonicalScanControl::Continue)
+            });
+        (result, records)
+    };
+
+    // Legacy shape: the first checkpoint writes inline payloads.
+    let hub = {
+        let mut catalog = Catalog::default();
+        let mut store = open(&mut catalog);
+        let hub = store
+            .create_node(&mut catalog, "Hub", BTreeMap::new())
+            .unwrap();
+        for k in 0..5i64 {
+            let leaf = store
+                .create_node(&mut catalog, "Leaf", BTreeMap::new())
+                .unwrap();
+            store
+                .create_relationship(
+                    &mut catalog,
+                    hub,
+                    leaf,
+                    "LINK",
+                    properties([
+                        ("k", Value::Int(k)),
+                        ("tag", Value::String(format!("edge-{k}"))),
+                    ]),
+                )
+                .unwrap();
+        }
+        store.set_legacy_inline_adjacency_payloads(true);
+        store.checkpoint(&catalog).unwrap();
+        hub
+    };
+
+    let (legacy_generation, legacy_records) = {
+        let mut catalog = Catalog::default();
+        let mut store = open(&mut catalog);
+        let link = catalog.rel_type_id("LINK").unwrap();
+        let reader = adjacency(&store);
+        let (result, records) = scan(&reader, hub, link);
+        let (report, control) = result.unwrap();
+        assert_eq!(control, CanonicalScanControl::Continue);
+        assert_eq!(report.records_decoded, 5);
+        assert_eq!(report.canonical_resolves, 0);
+        // The deprecated scan returns exactly the store's records.
+        let mut expected = Vec::new();
+        store
+            .visit_adjacent_relationships_owned(
+                hub,
+                Some(link),
+                AdjacencyDirection::Outgoing,
+                |relationship| {
+                    expected.push(relationship.clone());
+                    GraphScanControl::Continue
+                },
+            )
+            .unwrap();
+        assert_eq!(records, expected);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.properties["k"].clone())
+                .collect::<Vec<_>>(),
+            (0..5).map(Value::Int).collect::<Vec<_>>()
+        );
+        assert!(records.iter().all(|record| record.source == hub
+            && record.rel_type == link
+            && record.properties["tag"]
+                == Value::String(format!(
+                    "edge-{}",
+                    match record.properties["k"] {
+                        Value::Int(k) => k,
+                        _ => unreachable!(),
+                    }
+                ))));
+        // An ordinary change and checkpoint by the new writer, which rewrites
+        // the adjacency generation with reference entries; the hub's
+        // relationships are untouched.
+        let a = store
+            .create_node(&mut catalog, "Other", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Other", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(&mut catalog, a, b, "UNRELATED", BTreeMap::new())
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        (reader.generation(), records)
+    };
+
+    let mut catalog = Catalog::default();
+    let store = open(&mut catalog);
+    let link = catalog.rel_type_id("LINK").unwrap();
+    let reader = adjacency(&store);
+    assert!(reader.generation() > legacy_generation);
+    let (result, records) = scan(&reader, hub, link);
+    let error = result.unwrap_err();
+    let first = legacy_records[0].id.0;
+    match &error {
+        CanonicalAdjacencyError::Source(message) => {
+            assert!(
+                message.contains(&format!("relationship {first} ")),
+                "{message}"
+            );
+            assert!(
+                message.contains("scan_endpoint_entries_control"),
+                "{message}"
+            );
+            assert!(
+                message.contains("CanonicalSegmentReader::get_relationship"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a Source error, got {other:?}"),
+    }
+    assert!(records.is_empty());
+    assert!(!reader.is_poisoned());
+
+    // The reader keeps serving; the migration path yields the same records.
+    let canonical = store
+        .durable
+        .as_ref()
+        .and_then(|durable| durable.canonical_segments.as_ref())
+        .unwrap();
+    let mut migrated = Vec::new();
+    reader
+        .scan_endpoint_entries_control(hub, AdjacencyDirection::Outgoing, Some(link), |entry| {
+            let CanonicalAdjacencyEntry::CanonicalReference { relationship_id } = entry else {
+                panic!("the new writer wrote an inline entry: {entry:?}");
+            };
+            migrated.push(
+                canonical
+                    .get_relationship(relationship_id)
+                    .unwrap()
+                    .expect("referenced relationship exists"),
+            );
+            Ok(CanonicalScanControl::Continue)
+        })
+        .unwrap();
+    assert!(!reader.is_poisoned());
+    assert_eq!(migrated, legacy_records);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn out_of_core_checkpoint_requires_adjacency_generation_binding() {
     let path = unique_test_dir("canonical_adjacency_required");

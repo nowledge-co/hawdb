@@ -2043,16 +2043,18 @@ impl CanonicalAdjacencyReader {
 
     /// Visits the inline relationship records of an endpoint's entries.
     ///
-    /// Deprecated (#2161): checkpoints written since that change store
-    /// reference entries without an inline record, and this reader has no
-    /// canonical segment reader to resolve them. Inline entries (written by
-    /// earlier releases) are passed to `consumer` as before; the first
-    /// reference entry ends the scan with `CanonicalAdjacencyError::Source`
-    /// naming the relationship. That error does not poison the reader, unlike
-    /// the `Corrupt` error this method returned for reference entries before.
-    /// Migrate to [`Self::scan_endpoint_entries_control`] and resolve
-    /// `CanonicalAdjacencyEntry::CanonicalReference` with
-    /// `CanonicalSegmentReader::get_relationship` from the same snapshot.
+    /// Deprecated, and breaking since 0.44.0 (#2161) for generations written
+    /// by the new checkpoint writer: their entries are references without an
+    /// inline record, and this reader has no canonical segment reader to
+    /// resolve them. Inline entries (written by earlier releases) are passed
+    /// to `consumer` as before. The first reference entry ends the scan with
+    /// `CanonicalAdjacencyError::Source` naming the relationship id; that
+    /// error does not poison the reader. So a store that scanned fine before
+    /// fails here once an ordinary checkpoint rewrites its adjacency.
+    ///
+    /// Migration: call [`Self::scan_endpoint_entries_control`] and resolve
+    /// each `CanonicalAdjacencyEntry::CanonicalReference` with
+    /// `CanonicalSegmentReader::get_relationship` from the same generation.
     /// Planned removal: the next minor release.
     #[deprecated(
         since = "0.44.0",
@@ -2069,7 +2071,7 @@ impl CanonicalAdjacencyReader {
             CanonicalAdjacencyEntry::Inline(relationship) => consumer(relationship),
             CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
                 Err(CanonicalAdjacencyError::Source(format!(
-                    "canonical adjacency relationship {} is a reference entry; resolve it with CanonicalSegmentReader::get_relationship (scan_endpoint_control is deprecated, #2161)",
+                    "canonical adjacency relationship {} is a reference entry, which the deprecated scan_endpoint_control cannot return (#2161); use scan_endpoint_entries_control and resolve it with CanonicalSegmentReader::get_relationship from the same generation",
                     relationship_id.0
                 )))
             }
@@ -2993,7 +2995,7 @@ mod tests {
             } else {
                 let error = deprecated.unwrap_err();
                 assert!(
-                    matches!(&error, CanonicalAdjacencyError::Source(message) if message.contains("reference entry")),
+                    matches!(&error, CanonicalAdjacencyError::Source(message) if message.contains("reference entry") && message.contains("scan_endpoint_entries_control")),
                     "{error}"
                 );
                 assert!(records.is_empty());
