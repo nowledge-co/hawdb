@@ -30,6 +30,7 @@ pub(super) trait Decoder {
     fn string(&self, bytes: &[u8]) -> Result<String, CanonicalSegmentError>;
     fn key(&self, key: &str) -> Result<String, CanonicalSegmentError>;
     fn bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError>;
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError>;
     fn list(&self, count: usize) -> Result<Vec<Value>, CanonicalSegmentError>;
     fn insert_label(
         &self,
@@ -244,19 +245,19 @@ pub(super) fn value<D: Decoder>(
             let length = cursor.read_u32()? as usize;
             let bytes = cursor.read_exact(length)?;
             decoder.finish_unit(unit)?;
-            hawdb_core::VectorRef::from_encoded_with_work(
+            let validated = hawdb_core::VectorRef::from_encoded_with_work(
                 bytes,
                 || decoder.start_unit(),
                 |unit| decoder.finish_unit(unit),
                 |error| CanonicalSegmentError::Corrupt(error.to_string()),
             )?;
-            return hawdb_core::Vector::from_encoded_with_work(
-                decoder.bytes(bytes)?,
-                || decoder.start_unit(),
-                |unit| decoder.finish_unit(unit),
-                |error| CanonicalSegmentError::Corrupt(error.to_string()),
-            )
-            .map(Value::Vector);
+            return validated
+                .try_to_owned_with_work(
+                    |len| decoder.reserve_bytes(len),
+                    || decoder.start_unit(),
+                    |unit| decoder.finish_unit(unit),
+                )
+                .map(Value::Vector);
         }
         9 => Value::Uuid(hawdb_core::Uuid::from_bytes(
             cursor
@@ -309,6 +310,9 @@ impl Decoder for OrdinaryDecoder {
     }
     fn bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, CanonicalSegmentError> {
         Ok(bytes.to_vec())
+    }
+    fn reserve_bytes(&self, len: usize) -> Result<Vec<u8>, CanonicalSegmentError> {
+        Ok(Vec::with_capacity(len))
     }
     fn list(&self, count: usize) -> Result<Vec<Value>, CanonicalSegmentError> {
         Ok(Vec::with_capacity(count.min(1024)))

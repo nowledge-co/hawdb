@@ -2265,7 +2265,9 @@ impl RelationalIndexRecoveryReader {
             )?;
             let mut cache_admission_rejected = false;
             if let Some(cache) = &self.page_cache {
-                match cache.insert(cache_key, encoded) {
+                // `digest_encoded_delta_page` already verified CRC32C+SHA-256
+                // against `descriptor.digest` (#2204).
+                match cache.insert_prehashed(cache_key, encoded) {
                     Ok(_) => {}
                     Err(error)
                         if matches!(
