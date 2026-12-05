@@ -179,7 +179,7 @@ fn finish_case(
         }
         Ok(Err(error)) => {
             let signature = if let Some(failure) = error.downcast_ref::<RecoveryFailure>() {
-                format!("{}_{}", failure.stage, failure.cause.code())
+                failure.signature()
             } else {
                 error
                     .downcast_ref::<Violation>()
@@ -204,6 +204,15 @@ fn finish_case(
 struct RecoveryFailure {
     stage: &'static str,
     cause: hawdb::HawDBError,
+}
+
+impl RecoveryFailure {
+    fn signature(&self) -> String {
+        // A top-level error code can describe several distinct failures. Keep
+        // every diagnostic field: a changing path may prevent reduction, but
+        // must never cause a different failure to replace the original one.
+        format!("{}_{}:{:?}", self.stage, self.cause.code(), self.cause)
+    }
 }
 
 impl std::fmt::Display for RecoveryFailure {
@@ -413,11 +422,11 @@ mod tests {
             assert_eq!(report["case"]["batch_operations"], 2);
             assert_eq!(
                 report["failure_signature"],
-                format!(
-                    "{}_{}",
+                RecoveryFailure {
                     stage,
-                    hawdb::HawDBError::StorageIntegrity(String::new()).code()
-                )
+                    cause: hawdb::HawDBError::StorageIntegrity("damaged WAL".into()),
+                }
+                .signature()
             );
             assert!(report["evidence"]["detail"]
                 .as_str()
@@ -436,6 +445,54 @@ mod tests {
             .unwrap_err()
             .contains("only invariant failures")
         );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn shrinking_rejects_different_causes_with_the_same_stage_and_code() {
+        let path = std::env::temp_dir().join(format!(
+            "shiro-signature-{}-{}",
+            std::process::id(),
+            NEXT_CASE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        for variant in 0..3 {
+            let mut case = WalTailCase::generate(0);
+            case.batch_operations = 5;
+            let report = shrink_with(case, |candidate| {
+                let original_cause = candidate.batch_operations >= 3;
+                let cause = if variant != 0 {
+                    hawdb::HawDBError::WalRecoveryIo {
+                        operation: if original_cause || variant == 2 {
+                            "read"
+                        } else {
+                            "write"
+                        },
+                        kind: if original_cause || variant == 1 {
+                            std::io::ErrorKind::UnexpectedEof
+                        } else {
+                            std::io::ErrorKind::InvalidData
+                        },
+                        os_code: None,
+                        message: "synthetic failure".into(),
+                    }
+                } else {
+                    hawdb::HawDBError::StorageIntegrity(
+                        if original_cause {
+                            "bad checksum"
+                        } else {
+                            "bad header"
+                        }
+                        .into(),
+                    )
+                };
+                finish_case(&path, candidate, || {
+                    recovery_step("repair_open", Err(cause))
+                })
+            })
+            .unwrap();
+            assert_eq!(report["case"]["batch_operations"], 3);
+        }
         fs::remove_dir_all(path).unwrap();
     }
 

@@ -3135,7 +3135,8 @@ versus cache hits, cold build cost and required target inventory.
   Replay tests retain v1 payload bytes, validate v2 patterns, keep patterns during
   shrinking, and assert generator coverage of batch sizes and boundary lengths.
   `wal_tail_oracle::replay::tests` checks bounded case decoding, exact-signature
-  shrink, recovery-stage error classification, fixture I/O refusal, and mismatch/panic evidence retention; storage CLI tests cover exclusive
+  shrink, recovery-stage error classification, distinct same-code causes,
+  fixture I/O refusal, and mismatch/panic evidence retention; storage CLI tests cover exclusive
   action parsing. Replay with `cargo test --locked --manifest-path
   tools/shiro/Cargo.toml --lib wal_tail` and `--bin shiro-storage wal_actions`.
   The full matrix performs synchronized fixture I/O; first-build cost is separate

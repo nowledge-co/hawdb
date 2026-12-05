@@ -455,6 +455,9 @@ durability mode while reducing batch size, payload and cut class. Its report
 contains the reduced `case` object and original failure signature; save that
 object as a case file for replay. It refuses passing, infrastructure-error and
 panic inputs rather than calling them a minimized semantic failure. Failed
-candidates retain their own evidence. Replay exits 1 on a detected failure and
+candidates retain their own evidence. Recovery error signatures include all
+diagnostic fields; varying paths or other incidental details can prevent a
+reduction rather than allowing a different failure to replace the original.
+Replay exits 1 on a detected failure and
 2 on invalid input/infrastructure setup errors; successful shrinking exits 0.
 The tool is unpublished and all campaigns remain local/manual, outside CI.
