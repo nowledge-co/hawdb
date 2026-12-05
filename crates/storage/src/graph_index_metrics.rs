@@ -88,6 +88,17 @@ pub struct GraphIndexReadMetricsSnapshot {
     pub adjacency_records_decoded: u64,
     pub adjacency_sparse_blocks_read: u64,
     pub adjacency_dense_blocks_read: u64,
+    /// Adjacency reference entries resolved through a canonical relationship
+    /// lookup (#2161). Reported separately from the adjacency class's
+    /// `bytes_read`, `cache_hits` and `cache_misses`, which keep describing
+    /// the adjacency index itself (graph-index qualification reads them).
+    pub adjacency_canonical_resolves: u64,
+    /// Canonical segment and descriptor bytes read by those lookups.
+    pub adjacency_canonical_resolve_bytes_read: u64,
+    /// Canonical segment and descriptor cache hits of those lookups.
+    pub adjacency_canonical_resolve_cache_hits: u64,
+    /// Canonical segment and descriptor cache misses of those lookups.
+    pub adjacency_canonical_resolve_cache_misses: u64,
     /// Mutations that resolved their target nodes through a property index.
     pub mutation_target_index_seeks: u64,
     /// Mutations that resolved their target nodes by scanning a label (or all
@@ -231,6 +242,18 @@ impl GraphIndexReadMetricsSnapshot {
             adjacency_dense_blocks_read: self
                 .adjacency_dense_blocks_read
                 .saturating_sub(before.adjacency_dense_blocks_read),
+            adjacency_canonical_resolves: self
+                .adjacency_canonical_resolves
+                .saturating_sub(before.adjacency_canonical_resolves),
+            adjacency_canonical_resolve_bytes_read: self
+                .adjacency_canonical_resolve_bytes_read
+                .saturating_sub(before.adjacency_canonical_resolve_bytes_read),
+            adjacency_canonical_resolve_cache_hits: self
+                .adjacency_canonical_resolve_cache_hits
+                .saturating_sub(before.adjacency_canonical_resolve_cache_hits),
+            adjacency_canonical_resolve_cache_misses: self
+                .adjacency_canonical_resolve_cache_misses
+                .saturating_sub(before.adjacency_canonical_resolve_cache_misses),
             mutation_target_index_seeks: self
                 .mutation_target_index_seeks
                 .saturating_sub(before.mutation_target_index_seeks),
@@ -278,6 +301,10 @@ pub struct GraphIndexReadMetrics {
     adjacency_records_decoded: AtomicU64,
     adjacency_sparse_blocks_read: AtomicU64,
     adjacency_dense_blocks_read: AtomicU64,
+    adjacency_canonical_resolves: AtomicU64,
+    adjacency_canonical_resolve_bytes_read: AtomicU64,
+    adjacency_canonical_resolve_cache_hits: AtomicU64,
+    adjacency_canonical_resolve_cache_misses: AtomicU64,
     mutation_target_index_seeks: AtomicU64,
     mutation_target_label_scans: AtomicU64,
     mutation_target_index_candidates: AtomicU64,
@@ -411,6 +438,14 @@ impl GraphIndexReadMetrics {
             .fetch_add(report.sparse_blocks_read, Ordering::Relaxed);
         self.adjacency_dense_blocks_read
             .fetch_add(report.dense_blocks_read, Ordering::Relaxed);
+        self.adjacency_canonical_resolves
+            .fetch_add(report.canonical_resolves, Ordering::Relaxed);
+        self.adjacency_canonical_resolve_bytes_read
+            .fetch_add(report.canonical_resolve_bytes_read, Ordering::Relaxed);
+        self.adjacency_canonical_resolve_cache_hits
+            .fetch_add(report.canonical_resolve_cache_hits, Ordering::Relaxed);
+        self.adjacency_canonical_resolve_cache_misses
+            .fetch_add(report.canonical_resolve_cache_misses, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> GraphIndexReadMetricsSnapshot {
@@ -485,6 +520,16 @@ impl GraphIndexReadMetrics {
             adjacency_records_decoded: self.adjacency_records_decoded.load(Ordering::Relaxed),
             adjacency_sparse_blocks_read: self.adjacency_sparse_blocks_read.load(Ordering::Relaxed),
             adjacency_dense_blocks_read: self.adjacency_dense_blocks_read.load(Ordering::Relaxed),
+            adjacency_canonical_resolves: self.adjacency_canonical_resolves.load(Ordering::Relaxed),
+            adjacency_canonical_resolve_bytes_read: self
+                .adjacency_canonical_resolve_bytes_read
+                .load(Ordering::Relaxed),
+            adjacency_canonical_resolve_cache_hits: self
+                .adjacency_canonical_resolve_cache_hits
+                .load(Ordering::Relaxed),
+            adjacency_canonical_resolve_cache_misses: self
+                .adjacency_canonical_resolve_cache_misses
+                .load(Ordering::Relaxed),
             mutation_target_index_seeks: self.mutation_target_index_seeks.load(Ordering::Relaxed),
             mutation_target_label_scans: self.mutation_target_label_scans.load(Ordering::Relaxed),
             mutation_target_index_candidates: self

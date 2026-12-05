@@ -180,8 +180,13 @@ impl DurableStore {
             max_intermediate_bytes: config.max_spill_bytes,
             ..GraphDescriptorTreeBuildConfig::default()
         };
-        let output = CanonicalAdjacencyWriter::new(config)
-            .with_work_context(work.clone())
+        let writer = CanonicalAdjacencyWriter::new(config).with_work_context(work.clone());
+        #[cfg(any(test, feature = "test-support"))]
+        let writer = writer.with_legacy_inline_payloads(
+            self.legacy_inline_adjacency_payloads
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let output = writer
             .write_checkpoint_steps(
                 &artifact_path,
                 descriptor_paths,

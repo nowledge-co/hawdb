@@ -1002,3 +1002,296 @@ fn read_transaction_retains_independent_adjacency_origin_until_release() {
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// #2161: adjacency entries reference the canonical relationship instead of
+/// copying it, so a reader resolves edge properties from its own snapshot. A
+/// read transaction opened before edge updates keeps seeing the old values
+/// across later checkpoints, in the default residency (the out-of-core case is
+/// `read_transaction_retains_independent_adjacency_origin_until_release`).
+#[test]
+fn read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints() {
+    let path = unique_test_dir("read_transaction_edge_properties_snapshot");
+    let mut db = Database::open(&path).unwrap();
+    let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+    db.query("CREATE (:EdgeNote {id: 1})-[:LINK {weight: 0, label: 'old'}]->(:EdgeTarget {id: 2})")
+        .unwrap();
+    db.checkpoint().unwrap();
+    let mut reader = db.begin_read_transaction().unwrap();
+    let query = "MATCH (:EdgeNote)-[r:LINK]->(t) RETURN r.weight AS weight, r.label AS label, t.id AS target";
+    let expected = reader.query(query).unwrap().rows;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0]["weight"], Value::Int(0));
+    for weight in 1..4 {
+        db.query_with_params(
+            "MATCH ()-[r:LINK]->() SET r.weight = $weight, r.label = 'new'",
+            &BTreeMap::from([("weight".into(), Value::Int(weight))]),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(reader.query(query).unwrap().rows, expected);
+        let current = db.query(query).unwrap().rows;
+        assert_eq!(current[0]["weight"], Value::Int(weight));
+        assert_eq!(current[0]["label"], Value::String("new".into()));
+    }
+    drop(reader);
+    drop(automatic_suspension);
+}
+
+/// #2161 upgrade path: a store whose adjacency was written with inline
+/// relationship payloads (releases before the change) is opened by the new
+/// code, which adds, updates and deletes edges on the same endpoint. Reads
+/// then merge the legacy generation with the new changes. A checkpoint
+/// writes the next adjacency generation from the canonical relationships, so
+/// it holds reference entries only. Before that checkpoint and after a
+/// reopen, every edge reads exactly as in a control store built by the new
+/// code alone.
+#[cfg(feature = "test-support")]
+#[test]
+fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
+    const READS: [&str; 2] = [
+        "MATCH (:Hub {id: 0})-[r:LINK]->(l) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
+        "MATCH (l:Leaf)<-[r:LINK]-(:Hub) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
+    ];
+
+    fn read_all(db: &mut Database) -> Vec<String> {
+        READS
+            .iter()
+            .flat_map(|query| {
+                db.query(query)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|row| format!("{row:?}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Bytes of the newest checkpointed adjacency artifact.
+    fn latest_adjacency_bytes(path: &std::path::Path) -> u64 {
+        let mut latest = None;
+        for branch in std::fs::read_dir(path.join("branches")).unwrap() {
+            let data = branch.unwrap().path().join("data");
+            let Ok(entries) = std::fs::read_dir(&data) else {
+                continue;
+            };
+            for entry in entries {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                let Some(generation) = name
+                    .strip_prefix("adjacency.")
+                    .and_then(|rest| rest.strip_suffix(".hawdb"))
+                    .and_then(|generation| generation.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let bytes = entry.metadata().unwrap().len();
+                if latest.is_none_or(|(newest, _)| generation > newest) {
+                    latest = Some((generation, bytes));
+                }
+            }
+        }
+        latest.expect("a checkpointed adjacency artifact").1
+    }
+
+    struct Build {
+        before_upgrade_checkpoint: Vec<String>,
+        after_reopen: Vec<String>,
+        first_adjacency_bytes: u64,
+        second_adjacency_bytes: u64,
+    }
+
+    fn build(path: &std::path::Path, legacy_first_generation: bool) -> Build {
+        let mut db = Database::open(path).unwrap();
+        let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+        db.query("CREATE (:Hub {id: 0})").unwrap();
+        for k in 0..40 {
+            let parameters = BTreeMap::from([("k".into(), Value::Int(k))]);
+            db.query_with_params("CREATE (:Leaf {id: $k})", &parameters)
+                .unwrap();
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (l:Leaf {id: $k}) CREATE (h)-[:LINK {k: $k, w: $k, tag: 'old'}]->(l)",
+                &parameters,
+            )
+            .unwrap();
+        }
+        // Only this handle's first checkpoint writes the legacy shape.
+        let set_legacy = |db: &Database, enabled: bool| {
+            db.runtime
+                .get()
+                .unwrap()
+                .store
+                .set_legacy_inline_adjacency_payloads(enabled);
+        };
+        set_legacy(&db, legacy_first_generation);
+        let first = db.checkpoint();
+        set_legacy(&db, false);
+        first.unwrap();
+        drop(automatic_suspension);
+        drop(db);
+        let first_adjacency_bytes = latest_adjacency_bytes(path);
+
+        let mut db = Database::open(path).unwrap();
+        let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
+        for k in 40..60 {
+            let parameters = BTreeMap::from([("k".into(), Value::Int(k))]);
+            db.query_with_params("CREATE (:Leaf {id: $k})", &parameters)
+                .unwrap();
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (l:Leaf {id: $k}) CREATE (h)-[:LINK {k: $k, w: $k, tag: 'new'}]->(l)",
+                &parameters,
+            )
+            .unwrap();
+        }
+        for k in (0..60).filter(|k| k % 3 == 0) {
+            db.query_with_params(
+                "MATCH (:Hub)-[r:LINK {k: $k}]->() SET r.w = $w, r.tag = 'updated'",
+                &BTreeMap::from([
+                    ("k".into(), Value::Int(k)),
+                    ("w".into(), Value::Int(k * 100)),
+                ]),
+            )
+            .unwrap();
+        }
+        for k in (0..60).filter(|k| k % 7 == 1) {
+            db.query_with_params(
+                "MATCH (:Hub)-[r:LINK {k: $k}]->() DELETE r",
+                &BTreeMap::from([("k".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        }
+        // Before the upgrade checkpoint, reads merge the legacy generation with
+        // the uncheckpointed changes.
+        let before_upgrade_checkpoint = read_all(&mut db);
+        db.checkpoint().unwrap();
+        drop(automatic_suspension);
+        drop(db);
+        let second_adjacency_bytes = latest_adjacency_bytes(path);
+
+        let mut db = Database::open(path).unwrap();
+        Build {
+            before_upgrade_checkpoint,
+            after_reopen: read_all(&mut db),
+            first_adjacency_bytes,
+            second_adjacency_bytes,
+        }
+    }
+
+    let legacy = build(&unique_test_dir("legacy_inline_adjacency_upgrade"), true);
+    let control = build(&unique_test_dir("legacy_inline_adjacency_control"), false);
+    // The legacy generation really carries inline payloads; the upgrade
+    // checkpoint rewrites the whole adjacency generation from canonical
+    // relationships, so it ends up the same size as the control's.
+    assert!(
+        legacy.first_adjacency_bytes > control.first_adjacency_bytes,
+        "legacy {} control {}",
+        legacy.first_adjacency_bytes,
+        control.first_adjacency_bytes
+    );
+    assert_eq!(
+        legacy.second_adjacency_bytes,
+        control.second_adjacency_bytes
+    );
+    // 60 edges minus the k % 7 == 1 deletions, read in both directions.
+    assert_eq!(
+        legacy.after_reopen.len(),
+        2 * (60 - (0..60).filter(|k| k % 7 == 1).count())
+    );
+    assert_eq!(
+        legacy.before_upgrade_checkpoint,
+        control.before_upgrade_checkpoint
+    );
+    assert_eq!(legacy.after_reopen, control.after_reopen);
+    assert_eq!(legacy.before_upgrade_checkpoint, legacy.after_reopen);
+    assert!(legacy
+        .after_reopen
+        .iter()
+        .any(|row| row.contains("updated")));
+}
+
+/// #2161: relationship MERGE over checkpointed reference entries matches by
+/// key first and resolves the record only for edges to the same target. With
+/// parallel edges between one pair it resolves them and must find exactly the
+/// one whose properties match, without creating another.
+#[test]
+fn merge_resolves_parallel_reference_edges_and_matches_the_right_one() {
+    let path = unique_test_dir("merge_parallel_reference_edges");
+    let config = || DatabaseConfig {
+        storage_residency_mode: StorageResidencyMode::OutOfCore,
+        ..DatabaseConfig::default()
+    };
+    {
+        let mut db = Database::open_with_config(&path, config()).unwrap();
+        db.query("CREATE (:Hub {id: 0})").unwrap();
+        db.query("CREATE (:Target {id: 1})").unwrap();
+        db.query("CREATE (:Target {id: 2})").unwrap();
+        for k in 0..50 {
+            db.query_with_params(
+                "MATCH (h:Hub {id: 0}), (t:Target {id: 1}) CREATE (h)-[:PAR {k: $k}]->(t)",
+                &BTreeMap::from([("k".into(), Value::Int(k))]),
+            )
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+    }
+    let mut db = Database::open_with_config(&path, config()).unwrap();
+    let id_of = |db: &mut Database, k: i64| {
+        db.query_with_params(
+            "MATCH (:Hub)-[r:PAR {k: $k}]->(:Target {id: 1}) RETURN id(r) AS id",
+            &BTreeMap::from([("k".into(), Value::Int(k))]),
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>()
+    };
+    let count = |db: &mut Database| {
+        db.query("MATCH (:Hub)-[r:PAR]->() RETURN count(r) AS n")
+            .unwrap()
+            .rows[0]["n"]
+            .clone()
+    };
+    let expected = id_of(&mut db, 37);
+    assert_eq!(expected.len(), 1);
+    let resolves = |db: &Database| {
+        db.storage_residency_report()
+            .unwrap()
+            .graph_index_reads
+            .adjacency_canonical_resolves
+    };
+
+    // A parallel edge with matching properties is found, not duplicated.
+    let before = resolves(&db);
+    let merged = db
+        .query("MATCH (h:Hub {id: 0}), (t:Target {id: 1}) MERGE (h)-[r:PAR {k: 37}]->(t) RETURN id(r) AS id")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(merged, expected);
+    assert_eq!(count(&mut db), Value::Int(50));
+    assert!(resolves(&db) > before, "the parallel edges were resolved");
+
+    // The same pattern towards another target resolves nothing and creates.
+    let before = resolves(&db);
+    db.query("MATCH (h:Hub {id: 0}), (t:Target {id: 2}) MERGE (h)-[:PAR {k: 37}]->(t)")
+        .unwrap();
+    assert_eq!(
+        resolves(&db),
+        before,
+        "no edge to target 2 needs its record"
+    );
+    assert_eq!(count(&mut db), Value::Int(51));
+
+    // No parallel edge matches: every one is resolved, then one is created.
+    db.query("MATCH (h:Hub {id: 0}), (t:Target {id: 1}) MERGE (h)-[:PAR {k: 999}]->(t)")
+        .unwrap();
+    assert_eq!(count(&mut db), Value::Int(52));
+    assert_eq!(id_of(&mut db, 37), expected);
+    drop(db);
+    let mut db = Database::open_with_config(&path, config()).unwrap();
+    assert_eq!(count(&mut db), Value::Int(52));
+    assert_eq!(id_of(&mut db, 37), expected);
+}

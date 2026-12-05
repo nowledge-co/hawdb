@@ -3188,102 +3188,191 @@ impl GraphStore {
         direction: AdjacencyDirection,
         mut consumer: impl FnMut(RelRecord) -> GraphScanControl,
     ) -> Result<GraphScanControl> {
+        self.visit_adjacent_relationship_refs(node_id, rel_type, direction, |relationship| {
+            Ok(consumer(relationship.into_record()?))
+        })
+    }
+
+    /// Visits adjacent relationships by key, resolving a record only when
+    /// the consumer asks for it (#2161). Checkpointed adjacency entries carry
+    /// the relationship id, type and both endpoints but no record; a consumer
+    /// that needs only those never pays a canonical lookup.
+    pub fn visit_adjacent_relationship_refs(
+        &self,
+        node_id: NodeId,
+        rel_type: Option<RelTypeId>,
+        direction: AdjacencyDirection,
+        mut consumer: impl FnMut(AdjacentRelationship<'_>) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        let owned = |relationship: RelRecord| AdjacentRelationship::owned(relationship);
         let Some(reader) = &self.canonical_base else {
-            if let Some(rel_type) = rel_type {
-                return self.visit_live_adjacent_relationships_owned(
-                    node_id, rel_type, direction, consumer,
-                );
-            }
-            return self.visit_relationships_owned(rel_type, |relationship| {
+            return self.visit_live_adjacent_relationship_refs(
+                node_id,
+                rel_type,
+                direction,
+                &mut consumer,
+            );
+        };
+        let mut graph_control = GraphScanControl::Continue;
+        let mut consumer_error = None;
+        let canonical_control = if let Some(adjacency) = &self.canonical_adjacency {
+            let resolves = std::cell::RefCell::new(CanonicalAdjacencyReadReport::default());
+            let (mut report, control) = adjacency
+                .scan_endpoint_inputs_control(node_id, direction, rel_type, |input| {
+                    if self
+                        .relationship_tombstones
+                        .contains(&input.relationship_id)
+                        || self.relationships.contains_key(&input.relationship_id)
+                    {
+                        return Ok(CanonicalScanControl::Continue);
+                    }
+                    let (source, target) = match direction {
+                        AdjacencyDirection::Outgoing => (node_id, input.neighbor_id),
+                        AdjacencyDirection::Incoming => (input.neighbor_id, node_id),
+                    };
+                    let id = input.relationship_id;
+                    let rel_type = input.rel_type;
+                    let record = match input.into_entry()? {
+                        CanonicalAdjacencyEntry::Inline(relationship) => {
+                            AdjacentRecord::Owned(relationship)
+                        }
+                        CanonicalAdjacencyEntry::CanonicalReference { .. } => {
+                            AdjacentRecord::Reference {
+                                reader,
+                                resolves: &resolves,
+                            }
+                        }
+                    };
+                    let relationship = AdjacentRelationship {
+                        id,
+                        source,
+                        target,
+                        rel_type,
+                        record,
+                    };
+                    match consumer(relationship) {
+                        Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                        Ok(GraphScanControl::Stop) => {
+                            graph_control = GraphScanControl::Stop;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                        Err(error) => {
+                            consumer_error = Some(error);
+                            graph_control = GraphScanControl::Stop;
+                            Ok(CanonicalScanControl::Stop)
+                        }
+                    }
+                })
+                .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+            report.add_canonical_resolves(&resolves.into_inner());
+            let class = match direction {
+                AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
+                AdjacencyDirection::Incoming => PersistentGraphIndexClass::ReverseAdjacency,
+            };
+            self.graph_index_read_metrics
+                .record_adjacency(class, report);
+            control
+        } else {
+            let endpoint_direction = match direction {
+                AdjacencyDirection::Outgoing => CanonicalEndpointDirection::Source,
+                AdjacencyDirection::Incoming => CanonicalEndpointDirection::Target,
+            };
+            reader
+                .scan_relationships_for_endpoint_control(
+                    node_id,
+                    endpoint_direction,
+                    rel_type,
+                    |relationship| {
+                        if self.relationship_tombstones.contains(&relationship.id)
+                            || self.relationships.contains_key(&relationship.id)
+                        {
+                            return Ok(CanonicalScanControl::Continue);
+                        }
+                        match consumer(owned(relationship)) {
+                            Ok(GraphScanControl::Continue) => Ok(CanonicalScanControl::Continue),
+                            Ok(GraphScanControl::Stop) => {
+                                graph_control = GraphScanControl::Stop;
+                                Ok(CanonicalScanControl::Stop)
+                            }
+                            Err(error) => {
+                                consumer_error = Some(error);
+                                graph_control = GraphScanControl::Stop;
+                                Ok(CanonicalScanControl::Stop)
+                            }
+                        }
+                    },
+                )
+                .map_err(canonical_segment_error)?
+                .1
+        };
+        if let Some(error) = consumer_error {
+            return Err(error);
+        }
+        if canonical_control == CanonicalScanControl::Stop {
+            return Ok(graph_control);
+        }
+        self.visit_live_adjacent_relationship_refs(node_id, rel_type, direction, &mut consumer)
+    }
+
+    /// The uncheckpointed (live) part of [`Self::visit_adjacent_relationship_refs`].
+    fn visit_live_adjacent_relationship_refs(
+        &self,
+        node_id: NodeId,
+        rel_type: Option<RelTypeId>,
+        direction: AdjacencyDirection,
+        consumer: &mut impl FnMut(AdjacentRelationship<'_>) -> Result<GraphScanControl>,
+    ) -> Result<GraphScanControl> {
+        if let Some(rel_type) = rel_type {
+            let mut error = None;
+            let control = self.visit_live_adjacent_relationships_owned(
+                node_id,
+                rel_type,
+                direction,
+                |relationship| match consumer(AdjacentRelationship::owned(relationship)) {
+                    Ok(control) => control,
+                    Err(failure) => {
+                        error = Some(failure);
+                        GraphScanControl::Stop
+                    }
+                },
+            )?;
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(control),
+            };
+        }
+        if self.canonical_base.is_none() {
+            let mut error = None;
+            let control = self.visit_relationships_owned(None, |relationship| {
                 let adjacent = match direction {
                     AdjacencyDirection::Outgoing => relationship.source == node_id,
                     AdjacencyDirection::Incoming => relationship.target == node_id,
                 };
-                if adjacent {
-                    consumer(relationship)
-                } else {
-                    GraphScanControl::Continue
+                if !adjacent {
+                    return GraphScanControl::Continue;
                 }
-            });
-        };
-        let mut graph_control = GraphScanControl::Continue;
-        let canonical_control = {
-            let mut consume_canonical = |relationship: RelRecord| {
-                if self.relationship_tombstones.contains(&relationship.id)
-                    || self.relationships.contains_key(&relationship.id)
-                {
-                    return CanonicalScanControl::Continue;
+                match consumer(AdjacentRelationship::owned(relationship)) {
+                    Ok(control) => control,
+                    Err(failure) => {
+                        error = Some(failure);
+                        GraphScanControl::Stop
+                    }
                 }
-                if consumer(relationship) == GraphScanControl::Stop {
-                    graph_control = GraphScanControl::Stop;
-                    CanonicalScanControl::Stop
-                } else {
-                    CanonicalScanControl::Continue
-                }
+            })?;
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(control),
             };
-            if let Some(adjacency) = &self.canonical_adjacency {
-                let (report, control) = adjacency
-                    .scan_endpoint_entries_control(node_id, direction, rel_type, |entry| {
-                        let relationship = match entry {
-                            CanonicalAdjacencyEntry::Inline(relationship) => relationship,
-                            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
-                                reader
-                                    .get_relationship(relationship_id)
-                                    .map_err(|error| {
-                                        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(
-                                            error.to_string(),
-                                        )
-                                    })?
-                                    .ok_or_else(|| {
-                                        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(format!(
-                                            "canonical adjacency references missing relationship {}",
-                                            relationship_id.0
-                                        ))
-                                    })?
-                            }
-                        };
-                        Ok(consume_canonical(relationship))
-                    })
-                    .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
-                let class = match direction {
-                    AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
-                    AdjacencyDirection::Incoming => PersistentGraphIndexClass::ReverseAdjacency,
-                };
-                self.graph_index_read_metrics
-                    .record_adjacency(class, report);
-                control
-            } else {
-                let endpoint_direction = match direction {
-                    AdjacencyDirection::Outgoing => CanonicalEndpointDirection::Source,
-                    AdjacencyDirection::Incoming => CanonicalEndpointDirection::Target,
-                };
-                reader
-                    .scan_relationships_for_endpoint_control(
-                        node_id,
-                        endpoint_direction,
-                        rel_type,
-                        |relationship| Ok(consume_canonical(relationship)),
-                    )
-                    .map_err(canonical_segment_error)?
-                    .1
-            }
-        };
-        if canonical_control == CanonicalScanControl::Stop {
-            return Ok(graph_control);
-        }
-        if let Some(rel_type) = rel_type {
-            return self
-                .visit_live_adjacent_relationships_owned(node_id, rel_type, direction, consumer);
         }
         for relationship in self.relationships.values() {
-            if rel_type.is_some_and(|rel_type| relationship.rel_type != rel_type) {
-                continue;
-            }
             let adjacent = match direction {
                 AdjacencyDirection::Outgoing => relationship.source == node_id,
                 AdjacencyDirection::Incoming => relationship.target == node_id,
             };
-            if adjacent && consumer(relationship.clone()) == GraphScanControl::Stop {
+            if adjacent
+                && consumer(AdjacentRelationship::owned(relationship.clone()))?
+                    == GraphScanControl::Stop
+            {
                 return Ok(GraphScanControl::Stop);
             }
         }
@@ -3876,26 +3965,10 @@ impl GraphStore {
 
         let mut graph_control = GraphScanControl::Continue;
         let mut consumer_error = None;
-        let (report, canonical_control) = adjacency
+        let mut resolves = CanonicalAdjacencyReadReport::default();
+        let (mut report, canonical_control) = adjacency
             .scan_endpoint_entries_control(node_id, direction, Some(rel_type), |entry| {
-                let relationship = match entry {
-                    CanonicalAdjacencyEntry::Inline(relationship) => relationship,
-                    CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => reader
-                        .get_relationship(relationship_id)
-                        .map_err(|error| {
-                            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(
-                                error.to_string(),
-                            )
-                        })?
-                        .ok_or_else(|| {
-                            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(
-                                format!(
-                                    "canonical adjacency references missing relationship {}",
-                                    relationship_id.0
-                                ),
-                            )
-                        })?,
-                };
+                let relationship = resolve_canonical_adjacency_entry(reader, entry, &mut resolves)?;
                 if self.relationship_tombstones.contains(&relationship.id)
                     || self.relationships.contains_key(&relationship.id)
                 {
@@ -3933,6 +4006,7 @@ impl GraphStore {
                 }
             })
             .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+        report.add_canonical_resolves(&resolves);
         self.graph_index_read_metrics.record_adjacency(
             match direction {
                 AdjacencyDirection::Outgoing => PersistentGraphIndexClass::ForwardAdjacency,
@@ -5090,6 +5164,95 @@ fn properties_match_composite_range(
         && properties.get(&seek.range_property).is_some_and(|value| {
             range_bounds_match(value, seek.lower.as_ref(), seek.upper.as_ref())
         })
+}
+
+/// An adjacent relationship from [`GraphStore::visit_adjacent_relationship_refs`]:
+/// its key is known, its record is fetched only by [`Self::record`] (#2161).
+pub struct AdjacentRelationship<'a> {
+    pub id: RelId,
+    pub source: NodeId,
+    pub target: NodeId,
+    pub rel_type: RelTypeId,
+    record: AdjacentRecord<'a>,
+}
+
+enum AdjacentRecord<'a> {
+    Owned(RelRecord),
+    Reference {
+        reader: &'a CanonicalSegmentReader,
+        resolves: &'a std::cell::RefCell<CanonicalAdjacencyReadReport>,
+    },
+}
+
+impl AdjacentRelationship<'_> {
+    fn owned(relationship: RelRecord) -> Self {
+        Self {
+            id: relationship.id,
+            source: relationship.source,
+            target: relationship.target,
+            rel_type: relationship.rel_type,
+            record: AdjacentRecord::Owned(relationship),
+        }
+    }
+
+    /// The full record; a checkpointed reference entry is resolved through
+    /// the snapshot's canonical generation and charged to the adjacency read.
+    pub fn record(&self) -> Result<RelRecord> {
+        match &self.record {
+            AdjacentRecord::Owned(relationship) => Ok(relationship.clone()),
+            AdjacentRecord::Reference { reader, resolves } => resolve_canonical_adjacency_entry(
+                reader,
+                CanonicalAdjacencyEntry::CanonicalReference {
+                    relationship_id: self.id,
+                },
+                &mut resolves.borrow_mut(),
+            )
+            .map_err(|error| HawDBError::StorageIntegrity(error.to_string())),
+        }
+    }
+
+    /// Runs `f` on the record without cloning one the visitor already owns
+    /// (an uncheckpointed or inline entry); a reference is resolved first.
+    pub fn with_record<T>(&self, f: impl FnOnce(&RelRecord) -> T) -> Result<T> {
+        match &self.record {
+            AdjacentRecord::Owned(relationship) => Ok(f(relationship)),
+            AdjacentRecord::Reference { .. } => self.record().map(|record| f(&record)),
+        }
+    }
+
+    /// Like [`Self::record`], without cloning an owned record.
+    pub fn into_record(self) -> Result<RelRecord> {
+        match self.record {
+            AdjacentRecord::Owned(relationship) => Ok(relationship),
+            AdjacentRecord::Reference { .. } => self.record(),
+        }
+    }
+}
+
+/// Returns the relationship an adjacency entry carries, looking a
+/// `CanonicalReference` up in `reader` (#2161) and charging that lookup to
+/// `resolves` so adjacency read accounting includes it.
+fn resolve_canonical_adjacency_entry(
+    reader: &CanonicalSegmentReader,
+    entry: CanonicalAdjacencyEntry,
+    resolves: &mut CanonicalAdjacencyReadReport,
+) -> std::result::Result<RelRecord, hawdb_storage::canonical_adjacency::CanonicalAdjacencyError> {
+    let relationship_id = match entry {
+        CanonicalAdjacencyEntry::Inline(relationship) => return Ok(relationship),
+        CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => relationship_id,
+    };
+    let (relationship, read) = reader
+        .get_relationship_with_report(relationship_id)
+        .map_err(|error| {
+            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Source(error.to_string())
+        })?;
+    resolves.record_canonical_resolve(&read);
+    relationship.ok_or_else(|| {
+        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency references missing relationship {}",
+            relationship_id.0
+        ))
+    })
 }
 
 fn ordered_relationship_key(
