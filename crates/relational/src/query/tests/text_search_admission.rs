@@ -90,6 +90,7 @@ fn prepare_search_sql(sql: &str) -> Result<PreparedRelationalSql> {
     Ok(PreparedRelationalSql {
         template: Arc::new(hawdb_sql::prepare_postgres_sql(sql)?),
         parse_nanos: 0,
+        bound_plan: None,
     })
 }
 

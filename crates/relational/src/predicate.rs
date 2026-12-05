@@ -22,7 +22,7 @@ use crate::query_value::{bind_sql_value, value_to_relational_as};
 
 mod scalar;
 mod streaming;
-pub use streaming::{bind_streaming_column, BoundStreamingPredicate};
+pub use streaming::{bind_multi_streaming_column, bind_streaming_column, BoundStreamingPredicate};
 
 fn compare_value_refs(
     left: RelationalValueRef<'_>,

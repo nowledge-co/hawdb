@@ -27,6 +27,7 @@ use hawdb_storage::relational::{
 /// An internal, validated predicate plan. Row ownership remains with the caller.
 pub struct BoundStreamingPredicate {
     root: StreamingPredicate,
+    multi_slots: Option<Box<[(usize, usize)]>>,
 }
 
 impl BoundStreamingPredicate {
@@ -37,8 +38,59 @@ impl BoundStreamingPredicate {
         table: &str,
         qualifier: &str,
     ) -> Result<Self> {
-        StreamingPredicate::bind(predicate, parameters, schema, table, qualifier)
-            .map(|root| Self { root })
+        let mut resolve_column = |column: &SqlColumnRef| {
+            let ordinal = bind_streaming_column(column, schema, table, qualifier)?;
+            Ok((ordinal, schema.columns[ordinal].scalar_type))
+        };
+        let column_meta = |ordinal: usize| {
+            let col = &schema.columns[ordinal];
+            (col.name.as_str(), col.scalar_type)
+        };
+        StreamingPredicate::bind_with(predicate, parameters, &mut resolve_column, &column_meta).map(
+            |root| Self {
+                root,
+                multi_slots: None,
+            },
+        )
+    }
+
+    pub fn bind_multi(
+        predicate: &SqlPredicate,
+        parameters: &[Value],
+        relations: &[(&RelationalTableSchema, &str, &str)],
+    ) -> Result<Self> {
+        let mut slots = Vec::<(usize, usize)>::new();
+        let mut slot_meta = Vec::<(&str, RelationalScalarType)>::new();
+        let root = {
+            let mut resolve_column = |column: &SqlColumnRef| {
+                let (binding_idx, ordinal, scalar_type) =
+                    bind_multi_streaming_column(column, relations)?;
+                let slot = slots.len();
+                slots.push((binding_idx, ordinal));
+                slot_meta.push((
+                    relations[binding_idx].0.columns[ordinal].name.as_str(),
+                    scalar_type,
+                ));
+                Ok((slot, scalar_type))
+            };
+            let mut root_res =
+                StreamingPredicate::bind_with(predicate, parameters, &mut resolve_column, &|_| {
+                    ("", RelationalScalarType::BigInt)
+                });
+            // Re-validate comparison/like messages using actual multi-relation metadata if needed.
+            if root_res.is_err() {
+                slots.clear();
+                slot_meta.clear();
+                root_res = StreamingPredicate::bind_multi_exact(
+                    predicate, parameters, relations, &mut slots,
+                );
+            }
+            root_res?
+        };
+        Ok(Self {
+            root,
+            multi_slots: Some(slots.into_boxed_slice()),
+        })
     }
 
     pub fn truth_with<'a>(
@@ -46,6 +98,20 @@ impl BoundStreamingPredicate {
         resolve: &impl Fn(usize) -> Result<RelationalValueRef<'a>>,
     ) -> Result<Option<bool>> {
         self.root.truth(resolve)
+    }
+
+    pub fn truth_multi<'a>(
+        &'a self,
+        resolve: &impl Fn(usize, usize) -> Result<RelationalValueRef<'a>>,
+    ) -> Result<Option<bool>> {
+        let slots = self
+            .multi_slots
+            .as_deref()
+            .expect("truth_multi requires bind_multi");
+        self.root.truth(&|slot| {
+            let (binding_idx, ordinal) = slots[slot];
+            resolve(binding_idx, ordinal)
+        })
     }
 }
 
@@ -118,31 +184,53 @@ enum StreamingPredicate {
 }
 
 impl StreamingPredicate {
-    fn bind(
+    fn bind_with<'s>(
         predicate: &SqlPredicate,
         parameters: &[Value],
-        schema: &RelationalTableSchema,
-        table: &str,
-        qualifier: &str,
+        resolve_column: &mut impl FnMut(&SqlColumnRef) -> Result<(usize, RelationalScalarType)>,
+        column_meta: &impl Fn(usize) -> (&'s str, RelationalScalarType),
     ) -> Result<Self> {
         match &predicate.kind {
             ExprKind::And(left, right) => Ok(Self::And(
-                Box::new(Self::bind(left, parameters, schema, table, qualifier)?),
-                Box::new(Self::bind(right, parameters, schema, table, qualifier)?),
+                Box::new(Self::bind_with(
+                    left,
+                    parameters,
+                    resolve_column,
+                    column_meta,
+                )?),
+                Box::new(Self::bind_with(
+                    right,
+                    parameters,
+                    resolve_column,
+                    column_meta,
+                )?),
             )),
             ExprKind::Or(left, right) => Ok(Self::Or(
-                Box::new(Self::bind(left, parameters, schema, table, qualifier)?),
-                Box::new(Self::bind(right, parameters, schema, table, qualifier)?),
+                Box::new(Self::bind_with(
+                    left,
+                    parameters,
+                    resolve_column,
+                    column_meta,
+                )?),
+                Box::new(Self::bind_with(
+                    right,
+                    parameters,
+                    resolve_column,
+                    column_meta,
+                )?),
             )),
-            ExprKind::Not(predicate) => Ok(Self::Not(Box::new(Self::bind(
-                predicate, parameters, schema, table, qualifier,
+            ExprKind::Not(predicate) => Ok(Self::Not(Box::new(Self::bind_with(
+                predicate,
+                parameters,
+                resolve_column,
+                column_meta,
             )?))),
             ExprKind::Compare { left, op, right } => {
-                let mut left = Scalar::bind(left, parameters, schema, table, qualifier)?;
-                let mut right = Scalar::bind(right, parameters, schema, table, qualifier)?;
+                let mut left = Scalar::bind_with(left, parameters, resolve_column)?;
+                let mut right = Scalar::bind_with(right, parameters, resolve_column)?;
                 right.coerce_comparison_literal(&left)?;
                 left.coerce_comparison_literal(&right)?;
-                validate_comparison(&left, &right, schema)?;
+                validate_comparison_with(&left, &right, column_meta)?;
                 Ok(Self::Compare {
                     left,
                     op: *op,
@@ -159,11 +247,11 @@ impl StreamingPredicate {
                 let mut bound_left = Vec::with_capacity(left.len());
                 let mut bound_right = Vec::with_capacity(right.len());
                 for (left, right) in left.iter().zip(right) {
-                    let mut left = Scalar::bind(left, parameters, schema, table, qualifier)?;
-                    let mut right = Scalar::bind(right, parameters, schema, table, qualifier)?;
+                    let mut left = Scalar::bind_with(left, parameters, resolve_column)?;
+                    let mut right = Scalar::bind_with(right, parameters, resolve_column)?;
                     right.coerce_comparison_literal(&left)?;
                     left.coerce_comparison_literal(&right)?;
-                    validate_comparison(&left, &right, schema)?;
+                    validate_comparison_with(&left, &right, column_meta)?;
                     bound_left.push(left);
                     bound_right.push(right);
                 }
@@ -178,14 +266,13 @@ impl StreamingPredicate {
                 values,
                 negated,
             } => {
-                let left = Scalar::bind(left, parameters, schema, table, qualifier)?;
+                let left = Scalar::bind_with(left, parameters, resolve_column)?;
                 let values = values
                     .iter()
                     .map(|expression| {
-                        let mut value =
-                            Scalar::bind(expression, parameters, schema, table, qualifier)?;
+                        let mut value = Scalar::bind_with(expression, parameters, resolve_column)?;
                         value.coerce_comparison_literal(&left)?;
-                        validate_comparison(&left, &value, schema)?;
+                        validate_comparison_with(&left, &value, column_meta)?;
                         Ok(value)
                     })
                     .collect::<Result<Box<[_]>>>()?;
@@ -206,17 +293,18 @@ impl StreamingPredicate {
                 negated,
                 escape,
             } => {
-                let left = bind_streaming_column(left.require_column()?, schema, table, qualifier)?;
-                if schema.columns[left].scalar_type != RelationalScalarType::Text {
+                let (left_slot, scalar_type) = resolve_column(left.require_column()?)?;
+                if scalar_type != RelationalScalarType::Text {
                     return Err(HawDBError::Semantic(
                         "LIKE and ILIKE require a TEXT column".to_string(),
                     ));
                 }
                 let pattern =
                     value_to_relational(bind_sql_value(pattern.require_value()?, parameters)?)?;
-                validate_value_type(schema, left, &pattern)?;
+                let (name, _) = column_meta(left_slot);
+                validate_value_type_meta(name, scalar_type, &pattern)?;
                 Ok(Self::Like {
-                    left,
+                    left: left_slot,
                     pattern,
                     case_insensitive: *case_insensitive,
                     negated: *negated,
@@ -227,13 +315,36 @@ impl StreamingPredicate {
                 expression: column,
                 negated,
             } => Ok(Self::IsNull {
-                column: Scalar::bind(column, parameters, schema, table, qualifier)?,
+                column: Scalar::bind_with(column, parameters, resolve_column)?,
                 negated: *negated,
             }),
             _ => Err(HawDBError::Semantic(
                 "unsupported streaming predicate expression".to_owned(),
             )),
         }
+    }
+
+    fn bind_multi_exact(
+        predicate: &SqlPredicate,
+        parameters: &[Value],
+        relations: &[(&RelationalTableSchema, &str, &str)],
+        slots: &mut Vec<(usize, usize)>,
+    ) -> Result<Self> {
+        let slots_cell = std::cell::RefCell::new(slots);
+        let mut resolve_column = |column: &SqlColumnRef| {
+            let (binding_idx, ordinal, scalar_type) =
+                bind_multi_streaming_column(column, relations)?;
+            let mut guard = slots_cell.borrow_mut();
+            let slot = guard.len();
+            guard.push((binding_idx, ordinal));
+            Ok((slot, scalar_type))
+        };
+        let column_meta = |slot: usize| {
+            let (binding_idx, ordinal) = slots_cell.borrow()[slot];
+            let col = &relations[binding_idx].0.columns[ordinal];
+            (col.name.as_str(), col.scalar_type)
+        };
+        Self::bind_with(predicate, parameters, &mut resolve_column, &column_meta)
     }
 
     fn truth<'a>(
@@ -461,28 +572,54 @@ pub fn bind_streaming_column(
     })
 }
 
-fn validate_value_type(
-    schema: &RelationalTableSchema,
-    ordinal: usize,
+pub fn bind_multi_streaming_column(
+    column: &SqlColumnRef,
+    relations: &[(&RelationalTableSchema, &str, &str)],
+) -> Result<(usize, usize, RelationalScalarType)> {
+    let mut matched: Option<(usize, usize, RelationalScalarType)> = None;
+    for (binding_idx, (schema, table, qualifier)) in relations.iter().enumerate() {
+        if column
+            .qualifier
+            .as_deref()
+            .is_some_and(|candidate| candidate != *qualifier && candidate != *table)
+        {
+            continue;
+        }
+        if let Some(ordinal) = schema.column_position(&column.name) {
+            if matched.is_some() {
+                return Err(HawDBError::Semantic(format!(
+                    "column {} is unknown or ambiguous",
+                    column.name
+                )));
+            }
+            matched = Some((binding_idx, ordinal, schema.columns[ordinal].scalar_type));
+        }
+    }
+    matched.ok_or_else(|| {
+        HawDBError::Semantic(format!("column {} is unknown or ambiguous", column.name))
+    })
+}
+
+fn validate_value_type_meta(
+    name: &str,
+    scalar_type: RelationalScalarType,
     value: &RelationalValue,
 ) -> Result<()> {
-    if value.scalar_type().is_some_and(|scalar_type| {
-        !schema.columns[ordinal]
-            .scalar_type
-            .value_type_matches(Some(scalar_type))
-    }) {
+    if value
+        .scalar_type()
+        .is_some_and(|value_type| !scalar_type.value_type_matches(Some(value_type)))
+    {
         return Err(HawDBError::Semantic(format!(
-            "relational comparison on {} has an incompatible scalar type",
-            schema.columns[ordinal].name
+            "relational comparison on {name} has an incompatible scalar type"
         )));
     }
     Ok(())
 }
 
-fn validate_comparison(
+fn validate_comparison_with<'s>(
     left: &Scalar,
     right: &Scalar,
-    schema: &RelationalTableSchema,
+    column_meta: &impl Fn(usize) -> (&'s str, RelationalScalarType),
 ) -> Result<()> {
     left.validate_comparison(right).map_err(|error| {
         if !matches!(error, HawDBError::Semantic(_)) {
@@ -491,11 +628,12 @@ fn validate_comparison(
         match (left, right) {
             (Scalar::Column(left, _), Scalar::Column(right, _)) => HawDBError::Semantic(format!(
                 "relational comparison between {} and {} has incompatible scalar types",
-                schema.columns[*left].name, schema.columns[*right].name
+                column_meta(*left).0,
+                column_meta(*right).0
             )),
             (Scalar::Column(left, _), _) => HawDBError::Semantic(format!(
                 "relational comparison on {} has an incompatible scalar type",
-                schema.columns[*left].name
+                column_meta(*left).0
             )),
             _ => error,
         }

@@ -84,6 +84,7 @@ pub fn resolve_relational_order_target<'a>(
     Ok(target)
 }
 
+#[derive(Clone)]
 pub struct RelationalFieldPlan {
     scan_fields: BTreeMap<String, Arc<[usize]>>,
     scan_hydration_fields: BTreeMap<String, Arc<[usize]>>,

@@ -3105,9 +3105,15 @@ impl<'a> RelationalIndexPosting<'a> {
     }
 }
 
+fn next_relational_schema_epoch() -> u64 {
+    static NEXT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct RelationalState {
     schemas: BTreeMap<String, Arc<RelationalSchemaData>>,
+    schema_epoch: u64,
     segments: BTreeMap<String, Arc<RelationalTableSegment>>,
     overflow_segments: BTreeMap<Sha256Digest, RelationalOverflowSegment>,
     materialized_index_postings_resident: bool,
@@ -3123,6 +3129,7 @@ impl Clone for RelationalState {
     fn clone(&self) -> Self {
         Self {
             schemas: self.schemas.clone(),
+            schema_epoch: self.schema_epoch,
             segments: self.segments.clone(),
             overflow_segments: self.overflow_segments.clone(),
             materialized_index_postings_resident: self.materialized_index_postings_resident,
@@ -3140,6 +3147,7 @@ impl Default for RelationalState {
     fn default() -> Self {
         Self {
             schemas: BTreeMap::new(),
+            schema_epoch: next_relational_schema_epoch(),
             segments: BTreeMap::new(),
             overflow_segments: BTreeMap::new(),
             materialized_index_postings_resident: true,
@@ -3276,6 +3284,7 @@ impl RelationalState {
         let row_count = keyed.len();
         let name = schema.name.clone();
         self.schemas.insert(name.clone(), Arc::new(schema.into()));
+        self.bump_schema_epoch();
         self.segments.insert(
             name.clone(),
             Arc::new(RelationalTableSegment {
@@ -3378,6 +3387,7 @@ impl RelationalState {
         work.checkpoint().map_err(RelationalError::from_work)?;
         Ok(Self {
             schemas,
+            schema_epoch: self.schema_epoch,
             segments,
             overflow_segments,
             materialized_index_postings_resident: self.materialized_index_postings_resident,
@@ -3566,6 +3576,7 @@ impl RelationalState {
         }
         Ok(Self {
             schemas,
+            schema_epoch: next_relational_schema_epoch(),
             segments,
             overflow_segments: BTreeMap::new(),
             materialized_index_postings_resident: false,
@@ -5312,6 +5323,7 @@ impl RelationalState {
         Ok((
             Self {
                 schemas,
+                schema_epoch: next_relational_schema_epoch(),
                 segments,
                 overflow_segments: BTreeMap::new(),
                 materialized_index_postings_resident: false,
@@ -5593,6 +5605,14 @@ impl RelationalState {
         self.segments
             .get(table)
             .map_or(0, |segment| segment.last_row_id)
+    }
+
+    pub fn schema_epoch(&self) -> u64 {
+        self.schema_epoch
+    }
+
+    pub(crate) fn bump_schema_epoch(&mut self) {
+        self.schema_epoch = next_relational_schema_epoch();
     }
 
     pub fn table_schema(&self, table: &str) -> Option<&RelationalTableSchema> {
@@ -7584,6 +7604,7 @@ fn apply_transaction_inner(
                         let unit = context.start_unit().map_err(RelationalError::from_work)?;
                         next.segments.insert(segment_name, segment);
                         next.schemas.insert(schema_name, owned_schema);
+                        next.bump_schema_epoch();
                         unit.finish();
                     }
                     None => {
@@ -7593,6 +7614,7 @@ fn apply_transaction_inner(
                         );
                         next.schemas
                             .insert(schema.name.clone(), Arc::new(schema.into()));
+                        next.bump_schema_epoch();
                     }
                 }
             }
@@ -7607,6 +7629,7 @@ fn apply_transaction_inner(
                 }
                 next.schemas.remove(&table);
                 next.segments.remove(&table);
+                next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
                     &table,
@@ -7628,6 +7651,7 @@ fn apply_transaction_inner(
                         overflow_config,
                         context,
                     )?;
+                    next.bump_schema_epoch();
                     insert_table_name_with_allocations(
                         &mut full_index_rebuild,
                         &table,
@@ -7728,6 +7752,7 @@ fn apply_transaction_inner(
                     .ok_or_else(|| RelationalError::Schema(format!("unknown table {table}")))?;
                 Arc::make_mut(segment).rows.append_value_to_all(&fill);
                 next.schemas.insert(table.clone(), Arc::new(schema.into()));
+                next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
                     &table,
@@ -7774,6 +7799,7 @@ fn apply_transaction_inner(
                     }
                     None => Arc::make_mut(schema).indexes.push(index),
                 }
+                next.bump_schema_epoch();
                 insert_table_name_with_allocations(
                     &mut full_index_rebuild,
                     &table,
