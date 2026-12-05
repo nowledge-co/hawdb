@@ -50,4 +50,5 @@ harness = false
 
 [[bench]]
 name = "wal_write_and_apply"
+name = "segment_cache_hotpath"
 harness = false
