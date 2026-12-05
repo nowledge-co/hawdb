@@ -25,6 +25,7 @@ use super::{
     RelationalRowDeltaError, RelationalRowDeltaReader, RelationalRowPageRecoveredValue,
     RelationalRowPageRootReader,
 };
+use crate::cow::{CowPageWeight, CowSegmentedMap, CowSegmentedRange};
 use crate::relational::{
     estimated_row_change_encoding_bytes, RelationalKey, RelationalRowChange,
     RelationalRowChangeCapture, RelationalRowChangeCaptureLimits, RelationalValue,
@@ -345,109 +346,71 @@ impl std::error::Error for RelationalRowPageCheckpointError {
     }
 }
 
-struct RelationalRowPageLiveBatch {
-    commit_epoch: u64,
-    changes: Arc<[RelationalRowChange]>,
-    previous: Option<Arc<RelationalRowPageLiveBatch>>,
+impl CowPageWeight for RelationalKey {
+    fn cow_page_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .fold(
+                self.0
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RelationalValue>()),
+                |bytes, value| bytes.saturating_add(value.estimated_payload_bytes()),
+            )
+            .saturating_add(std::mem::size_of::<Self>())
+    }
 }
 
-impl RelationalRowPageLiveBatch {
-    fn overlay_value(
-        &self,
-        table: &str,
-        primary_key: &RelationalKey,
-    ) -> Option<RelationalRowPageRecoveredValue> {
-        self.changes
-            .binary_search_by(|change| {
-                change
-                    .table
-                    .as_str()
-                    .cmp(table)
-                    .then_with(|| change.primary_key.cmp(primary_key))
-            })
-            .ok()
-            .map(|index| {
-                self.changes[index]
-                    .row
-                    .clone()
-                    .map_or(RelationalRowPageRecoveredValue::Deleted, |row| {
-                        RelationalRowPageRecoveredValue::Present(row)
-                    })
+#[derive(Debug, Clone)]
+struct RelationalRowPageLiveEntry {
+    commit_epoch: u64,
+    row: Option<crate::relational::RelationalRow>,
+}
+
+impl RelationalRowPageLiveEntry {
+    fn recovered_value(&self) -> RelationalRowPageRecoveredValue {
+        self.row
+            .clone()
+            .map_or(RelationalRowPageRecoveredValue::Deleted, |row| {
+                RelationalRowPageRecoveredValue::Present(row)
             })
     }
+}
 
-    fn range_cursor(
-        &self,
-        table: &str,
-        lower: Bound<&RelationalKey>,
-        upper: Bound<&RelationalKey>,
-    ) -> Option<RelationalRowPageLiveRangeCursor<'_>> {
-        let start = self
-            .changes
-            .partition_point(|change| match change.table.as_str().cmp(table) {
-                std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Greater => false,
-                std::cmp::Ordering::Equal => key_precedes_lower(&change.primary_key, lower),
-            });
-        let width = self.changes[start..].partition_point(|change| {
-            match change.table.as_str().cmp(table) {
-                std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Greater => false,
-                std::cmp::Ordering::Equal => !key_exceeds_upper(&change.primary_key, upper),
-            }
+impl CowPageWeight for RelationalRowPageLiveEntry {
+    fn cow_page_bytes(&self) -> usize {
+        let row_bytes = self.row.as_ref().map_or(0, |row| {
+            row.values().iter().fold(
+                row.values()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RelationalValue>()),
+                |bytes, value| bytes.saturating_add(value.estimated_payload_bytes()),
+            )
         });
-        let end = start.saturating_add(width);
-        (start < end).then_some(RelationalRowPageLiveRangeCursor {
-            batch: self,
-            next: start,
-            end,
-        })
-    }
-
-    fn may_contain_prefix_at_or_after(
-        &self,
-        table: &str,
-        prefix: &RelationalKey,
-        lower: &RelationalKey,
-    ) -> bool {
-        let start = self.changes.partition_point(|change| {
-            change
-                .table
-                .as_str()
-                .cmp(table)
-                .then_with(|| change.primary_key.cmp(lower))
-                .is_lt()
-        });
-        self.changes.get(start).is_some_and(|change| {
-            change.table == table && change.primary_key.0.starts_with(prefix.0.as_slice())
-        })
+        std::mem::size_of::<Self>().saturating_add(row_bytes)
     }
 }
 
 #[derive(Debug, Clone)]
 struct RelationalRowPageLiveOverlay {
-    head: Option<Arc<RelationalRowPageLiveBatch>>,
+    /// Per-table persistent COW ordered maps storing the latest uncheckpointed
+    /// row/tombstone per primary key (#2204). Cloning shares immutable COW
+    /// segments; point lookup is `O(log T + log N)` and range scans read one
+    /// ordered live source regardless of commit count.
+    tables: BTreeMap<String, CowSegmentedMap<RelationalKey, RelationalRowPageLiveEntry>>,
+    earliest_commit_epoch: Option<u64>,
+    latest_commit_epoch: Option<u64>,
     batch_count: usize,
     entry_count: usize,
     encoded_bytes: usize,
     resident_bytes: usize,
 }
 
-impl fmt::Debug for RelationalRowPageLiveBatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RelationalRowPageLiveBatch")
-            .field("commit_epoch", &self.commit_epoch)
-            .field("changes", &self.changes.len())
-            .field("has_previous", &self.previous.is_some())
-            .finish()
-    }
-}
-
 impl RelationalRowPageLiveOverlay {
     fn empty() -> Self {
         Self {
-            head: None,
+            tables: BTreeMap::new(),
+            earliest_commit_epoch: None,
+            latest_commit_epoch: None,
             batch_count: 0,
             entry_count: 0,
             encoded_bytes: 0,
@@ -541,13 +504,21 @@ impl RelationalRowPageLiveOverlay {
         let batch_count = self.batch_count.checked_add(1).ok_or_else(|| {
             RelationalRowPageLiveError::Admission("live row batch accounting overflow".to_string())
         })?;
-        let head = Arc::new(RelationalRowPageLiveBatch {
-            commit_epoch,
-            changes: Arc::from(changes),
-            previous: self.head.as_ref().map(Arc::clone),
-        });
+        let mut tables = self.tables.clone();
+        for change in changes {
+            let table_map = tables.entry(change.table).or_default();
+            table_map.insert(
+                change.primary_key,
+                RelationalRowPageLiveEntry {
+                    commit_epoch,
+                    row: change.row,
+                },
+            );
+        }
         Ok(Self {
-            head: Some(head),
+            tables,
+            earliest_commit_epoch: Some(self.earliest_commit_epoch.unwrap_or(commit_epoch)),
+            latest_commit_epoch: Some(commit_epoch),
             batch_count,
             entry_count,
             encoded_bytes,
@@ -560,14 +531,10 @@ impl RelationalRowPageLiveOverlay {
         table: &str,
         primary_key: &RelationalKey,
     ) -> Option<RelationalRowPageRecoveredValue> {
-        let mut current = self.head.as_deref();
-        while let Some(batch) = current {
-            if let Some(value) = batch.overlay_value(table, primary_key) {
-                return Some(value);
-            }
-            current = batch.previous.as_deref();
-        }
-        None
+        self.tables
+            .get(table)?
+            .get(primary_key)
+            .map(RelationalRowPageLiveEntry::recovered_value)
     }
 
     fn overlay_value_accounted(
@@ -575,16 +542,22 @@ impl RelationalRowPageLiveOverlay {
         table: &str,
         primary_key: &RelationalKey,
     ) -> (Option<RelationalRowPageRecoveredValue>, usize) {
-        let mut current = self.head.as_deref();
-        let mut batches_examined = 0usize;
-        while let Some(batch) = current {
-            batches_examined = batches_examined.saturating_add(1);
-            if let Some(value) = batch.overlay_value(table, primary_key) {
-                return (Some(value), batches_examined);
-            }
-            current = batch.previous.as_deref();
-        }
-        (None, batches_examined)
+        let examined = usize::from(self.batch_count > 0);
+        (self.overlay_value(table, primary_key), examined)
+    }
+
+    fn range_cursor<'a>(
+        &'a self,
+        table: &str,
+        lower: Bound<&RelationalKey>,
+        upper: Bound<&RelationalKey>,
+    ) -> Option<RelationalRowPageLiveRangeCursor<'a>> {
+        let mut iter = self.tables.get(table)?.range_bounds(lower, upper);
+        let peeked = iter.next()?;
+        Some(RelationalRowPageLiveRangeCursor {
+            peeked: Some(peeked),
+            iter,
+        })
     }
 
     fn may_contain_prefix_at_or_after(
@@ -593,14 +566,14 @@ impl RelationalRowPageLiveOverlay {
         prefix: &RelationalKey,
         lower: &RelationalKey,
     ) -> bool {
-        let mut current = self.head.as_deref();
-        while let Some(batch) = current {
-            if batch.may_contain_prefix_at_or_after(table, prefix, lower) {
-                return true;
-            }
-            current = batch.previous.as_deref();
-        }
-        false
+        self.tables
+            .get(table)
+            .and_then(|table_map| {
+                table_map
+                    .range_bounds(Bound::Included(lower), Bound::Unbounded)
+                    .next()
+            })
+            .is_some_and(|(key, _)| key.0.starts_with(prefix.0.as_slice()))
     }
 }
 
@@ -616,33 +589,24 @@ pub(super) enum RelationalRowPageOverlayRangeValue {
 }
 
 struct RelationalRowPageLiveRangeCursor<'a> {
-    batch: &'a RelationalRowPageLiveBatch,
-    next: usize,
-    end: usize,
+    peeked: Option<(&'a RelationalKey, &'a RelationalRowPageLiveEntry)>,
+    iter: CowSegmentedRange<'a, RelationalKey, RelationalRowPageLiveEntry>,
 }
 
 impl RelationalRowPageLiveRangeCursor<'_> {
     fn next(&mut self) -> Option<RelationalRowPageOverlayRangeEntry> {
-        let change = self.batch.changes.get(self.next..self.end)?.first()?;
-        self.next += 1;
+        let (key, entry) = self.peeked.take().or_else(|| self.iter.next())?;
         Some(RelationalRowPageOverlayRangeEntry {
-            key: change.primary_key.clone(),
-            value: RelationalRowPageOverlayRangeValue::Recovered(
-                change
-                    .row
-                    .clone()
-                    .map_or(RelationalRowPageRecoveredValue::Deleted, |row| {
-                        RelationalRowPageRecoveredValue::Present(row)
-                    }),
-            ),
-            epoch: self.batch.commit_epoch,
+            key: key.clone(),
+            value: RelationalRowPageOverlayRangeValue::Recovered(entry.recovered_value()),
+            epoch: entry.commit_epoch,
         })
     }
 }
 
 enum RelationalRowPageOverlayRangeSource<'a> {
     Recovery(Box<RelationalRowDeltaRunRangeCursor<'a>>),
-    Live(RelationalRowPageLiveRangeCursor<'a>),
+    Live(Box<RelationalRowPageLiveRangeCursor<'a>>),
 }
 
 pub(super) struct RelationalRowPageOverlayRangeSources<'a> {
@@ -868,20 +832,17 @@ impl RelationalRowPageReadView {
                 "relational row recovery epoch exceeds the read-view epoch".to_string(),
             ));
         }
-        let mut newer_epoch = None;
-        let mut current = self.live.head.as_deref();
-        while let Some(batch) = current {
-            if batch.commit_epoch <= live_floor
-                || batch.commit_epoch > self.identity.visible_commit_epoch
-                || newer_epoch.is_some_and(|newer| batch.commit_epoch >= newer)
-            {
-                return Err(RelationalRowDeltaError::Corrupt(format!(
-                    "live row batch epoch {} is outside the ordered serving range ({live_floor}, {}]",
-                    batch.commit_epoch, self.identity.visible_commit_epoch
-                )));
-            }
-            newer_epoch = Some(batch.commit_epoch);
-            current = batch.previous.as_deref();
+        if let (Some(earliest), Some(latest)) = (
+            self.live.earliest_commit_epoch,
+            self.live.latest_commit_epoch,
+        ) && (earliest <= live_floor
+            || latest > self.identity.visible_commit_epoch
+            || earliest > latest)
+        {
+            return Err(RelationalRowDeltaError::Corrupt(format!(
+                "live row overlay epoch range [{earliest}, {latest}] is outside the ordered serving range ({live_floor}, {}]",
+                self.identity.visible_commit_epoch
+            )));
         }
         Ok(())
     }
@@ -1050,17 +1011,13 @@ impl RelationalRowPageReadView {
         max_sources: usize,
     ) -> Result<RelationalRowPageOverlayRangeSources<'_>, RelationalRowDeltaError> {
         let mut live = Vec::new();
-        let mut current = self.live.head.as_deref();
-        while let Some(batch) = current {
-            if let Some(cursor) = batch.range_cursor(table, lower, upper) {
-                if live.len() == max_sources {
-                    return Err(RelationalRowDeltaError::Admission(format!(
-                        "row snapshot range needs more than {max_sources} live merge sources"
-                    )));
-                }
-                live.push(cursor);
+        if let Some(cursor) = self.live.range_cursor(table, lower, upper) {
+            if max_sources == 0 {
+                return Err(RelationalRowDeltaError::Admission(format!(
+                    "row snapshot range needs more than {max_sources} live merge sources"
+                )));
             }
-            current = batch.previous.as_deref();
+            live.push(cursor);
         }
         let remaining_sources = max_sources.saturating_sub(live.len());
         let (recovery, recovery_report) = self.recovery_delta.as_ref().map_or_else(
@@ -1085,6 +1042,7 @@ impl RelationalRowPageReadView {
         );
         sources.extend(
             live.into_iter()
+                .map(Box::new)
                 .map(RelationalRowPageOverlayRangeSource::Live),
         );
         Ok(RelationalRowPageOverlayRangeSources {
@@ -1095,7 +1053,7 @@ impl RelationalRowPageReadView {
     }
 
     pub fn latest_live_commit_epoch(&self) -> Option<u64> {
-        self.live.head.as_ref().map(|batch| batch.commit_epoch)
+        self.live.latest_commit_epoch
     }
 
     /// Coalesces the keys changed since the pinned base into one bounded,
@@ -1180,23 +1138,18 @@ impl RelationalRowPageReadView {
             .map_or(self.identity.base_commit_epoch, |delta| {
                 delta.manifest().visible_commit_epoch
             });
-        let mut newer_live_epoch = None;
-        let mut batch = self.live.head.as_deref();
-        while let Some(current) = batch {
-            if current.commit_epoch <= live_floor
-                || current.commit_epoch > self.identity.visible_commit_epoch
-                || newer_live_epoch.is_some_and(|newer| current.commit_epoch >= newer)
-            {
-                return Err(RelationalRowPageCheckpointError::Corrupt(format!(
-                    "live batch epoch {} is outside the ordered range ({live_floor}, {}]",
-                    current.commit_epoch, self.identity.visible_commit_epoch
-                )));
+        for (table, table_map) in &self.live.tables {
+            for (primary_key, entry) in table_map.iter() {
+                if entry.commit_epoch <= live_floor
+                    || entry.commit_epoch > self.identity.visible_commit_epoch
+                {
+                    return Err(RelationalRowPageCheckpointError::Corrupt(format!(
+                        "live entry epoch {} is outside the ordered range ({live_floor}, {}]",
+                        entry.commit_epoch, self.identity.visible_commit_epoch
+                    )));
+                }
+                keys.insert(table, primary_key)?;
             }
-            for change in current.changes.iter() {
-                keys.insert(&change.table, &change.primary_key)?;
-            }
-            newer_live_epoch = Some(current.commit_epoch);
-            batch = current.previous.as_deref();
         }
 
         keys.into_capture(&mut current_row)
@@ -1223,22 +1176,6 @@ impl RelationalRowPageReadView {
                     RelationalRowPageRecoveredValue::Deleted => Ok(None),
                 },
             )
-    }
-}
-
-fn key_precedes_lower(key: &RelationalKey, lower: Bound<&RelationalKey>) -> bool {
-    match lower {
-        Bound::Unbounded => false,
-        Bound::Included(lower) => key < lower,
-        Bound::Excluded(lower) => key <= lower,
-    }
-}
-
-fn key_exceeds_upper(key: &RelationalKey, upper: Bound<&RelationalKey>) -> bool {
-    match upper {
-        Bound::Unbounded => false,
-        Bound::Included(upper) => key > upper,
-        Bound::Excluded(upper) => key >= upper,
     }
 }
 
@@ -1569,7 +1506,7 @@ fn validate_capture(
     let mut resident_bytes = if changes.is_empty() {
         0
     } else {
-        std::mem::size_of::<RelationalRowPageLiveBatch>()
+        std::mem::size_of::<RelationalRowPageLiveEntry>()
             .checked_add(4 * std::mem::size_of::<usize>())
             .ok_or_else(|| {
                 RelationalRowPageLiveError::Admission(
@@ -1927,7 +1864,7 @@ mod tests {
                 estimated_row_change_encoding_bytes(&change).unwrap()
             )
             .unwrap(),
-            overlay + std::mem::size_of::<RelationalRowPageLiveBatch>() + 32
+            overlay + std::mem::size_of::<RelationalRowPageLiveEntry>() + 32
         );
 
         // A capture shares a row resolved from the live overlay or resident

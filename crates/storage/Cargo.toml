@@ -59,3 +59,7 @@ harness = false
 [[bench]]
 name = "ooc_resident_index_probe"
 harness = false
+
+[[bench]]
+name = "storage_projection_overlay_cache"
+harness = false

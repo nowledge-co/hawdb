@@ -110,6 +110,25 @@ impl<'a> VectorRef<'a> {
         Ok(vector)
     }
 
+    /// Copies a validated `VectorRef` into an owned `Vector` using a
+    /// caller-supplied fallible buffer allocator and work-unit hooks without
+    /// re-validating every coordinate (#2204).
+    pub fn try_to_owned_with_work<T, E>(
+        self,
+        mut allocate: impl FnMut(usize) -> std::result::Result<Vec<u8>, E>,
+        mut start: impl FnMut() -> std::result::Result<T, E>,
+        mut finish: impl FnMut(T) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Vector, E> {
+        let mut encoded = allocate(self.encoded.len())?;
+        encoded.clear();
+        for chunk in self.encoded.chunks(64 * 1024) {
+            let unit = start()?;
+            encoded.extend_from_slice(chunk);
+            finish(unit)?;
+        }
+        Ok(Vector { encoded })
+    }
+
     /// Validates the length only. The result must not leave this module: its
     /// components may be non-finite until a distance kernel checks them.
     fn from_encoded_shape(encoded: &'a [u8]) -> Result<Self> {
