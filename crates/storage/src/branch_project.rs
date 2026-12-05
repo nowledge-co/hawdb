@@ -329,12 +329,28 @@ impl ProjectMetadata {
 
     /// Unlinks the legacy root-layout generation that the bootstrap adopted
     /// into `main`'s initial sealed root, once this published selector is
-    /// durable (#2162). Idempotent; returns the number of removed links.
-    /// A failed or interrupted pass is retried by the next writable open, and
+    /// durable (#2162), through the held project directory. Idempotent and
+    /// infallible: failures are recorded in the returned report (#2170). A
+    /// failed or interrupted pass is retried by the next writable open, and
     /// reclamation keeps the bootstrap root until no such file remains.
-    pub fn retire_legacy_bootstrap_artifacts(&self) -> Result<usize> {
-        let _descriptor_operation = self.files.io_context().internal_operation()?;
-        crate::legacy_bootstrap::retire_legacy_bootstrap_artifacts(self.files.root(), &self.catalog)
+    pub fn retire_legacy_bootstrap_artifacts(
+        &self,
+    ) -> crate::legacy_bootstrap::LegacyBootstrapRetirementReport {
+        let context = self.files.io_context();
+        let _descriptor_operation = match context.internal_operation() {
+            Ok(operation) => operation,
+            Err(error) => {
+                return crate::legacy_bootstrap::LegacyBootstrapRetirementReport::failed(
+                    crate::legacy_bootstrap::LegacyBootstrapRetirementError::from_io(error),
+                )
+            }
+        };
+        crate::legacy_bootstrap::retire_legacy_bootstrap_artifacts(
+            self.files.root(),
+            &self.root,
+            &context,
+            &self.catalog,
+        )
     }
 
     /// Read a new atomic catalog image through the original captured project.

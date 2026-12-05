@@ -72,6 +72,7 @@ impl Database {
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
+            legacy_bootstrap_retirement: None,
         }
     }
 
@@ -244,6 +245,7 @@ impl Database {
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
+            legacy_bootstrap_retirement: None,
         };
         if database.config.read_only {
             database.apply_engine_system_schema()?;
@@ -321,14 +323,18 @@ impl Database {
         durability: DurabilityPolicy,
         config: DatabaseConfig,
     ) -> Result<Self> {
-        let branch_create_recovery = if config.read_only {
-            None
+        let (branch_create_recovery, legacy_bootstrap_retirement) = if config.read_only {
+            (None, None)
         } else {
-            // Best effort: the legacy root files are unreachable once the
-            // selector is published. A failure leaves them for the next open
-            // and reclamation keeps the bootstrap root meanwhile (#2162).
-            let _ = metadata.retire_legacy_bootstrap_artifacts();
-            Some(metadata.recover_pending_creates(config.branch_create_recovery_limits)?)
+            // The legacy root files are unreachable once the selector is
+            // published. Retirement never fails the open: a failure is only
+            // recorded in the report, leaves the files for the next open, and
+            // reclamation keeps the bootstrap root meanwhile (#2162, #2170).
+            let retirement = metadata.retire_legacy_bootstrap_artifacts();
+            (
+                Some(metadata.recover_pending_creates(config.branch_create_recovery_limits)?),
+                Some(retirement),
+            )
         };
         let files = metadata.file_descriptors().clone();
         let project_root_path = Some(files.root().to_path_buf());
@@ -363,6 +369,7 @@ impl Database {
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery,
+            legacy_bootstrap_retirement,
         })
     }
 

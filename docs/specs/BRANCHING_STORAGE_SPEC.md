@@ -777,7 +777,11 @@ is authoritative; after it the catalog's `main` is authoritative. Preserve the
 old artifacts until the new closure and the selector are durable; afterwards
 they are not a fallback, and the adopted legacy generation files named by the
 bootstrap root's checkpoint bindings are unlinked from the project root
-(idempotently, on every writable open until none remains). This is metadata adoption,
+through its held directory handle (idempotently, on every writable open until
+none remains). A failed unlink never fails the open; it is reported by
+`Database::legacy_bootstrap_retirement_report()` and, while the files keep the
+bootstrap root, by `BranchReclamationReport::legacy_bootstrap_files_pending`
+(#2170). This is metadata adoption,
 not a requirement for a compatibility decoder or a data-copy migration. An
 unsealed adopted main may open through the existing library entrypoint, but
 cannot be a branch source until immutable object publication is implemented.

@@ -2839,6 +2839,18 @@ impl Database {
         self.branch_create_recovery.as_ref()
     }
 
+    /// Outcome of this handle's writable-open retirement of the legacy
+    /// root-layout files adopted by `main`'s bootstrap (#2162, #2170).
+    /// Retirement never fails the open; a report with pending files or a
+    /// `last_error` means one copy of the adopted generation stays on disk
+    /// (reclamation keeps `main`'s bootstrap root) until a later writable
+    /// open removes them. Read-only and in-memory opens return `None`.
+    pub fn legacy_bootstrap_retirement_report(
+        &self,
+    ) -> Option<&super::LegacyBootstrapRetirementReport> {
+        self.legacy_bootstrap_retirement.as_ref()
+    }
+
     /// Retry pending child receipts with explicit aggregate bounds, without
     /// requiring main or any healthy child runtime to close first.
     pub fn recover_pending_branch_creates(

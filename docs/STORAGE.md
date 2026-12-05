@@ -872,9 +872,19 @@ checkpoint bindings, after synchronizing the project directory so the selector
 is durable first. Only single-component, generation-numbered artifact names
 whose file length matches the bound object are removed; earlier legacy
 generations the bootstrap did not adopt, legacy WAL files and other root files
-are left alone. The removal is idempotent: a crash or failure part way leaves
-the rest for the next open, and reclamation keeps the bootstrap root (and its
-list of names) until none remains. A
+are left alone. Each file is unlinked through the held project directory
+handle (`unlinkat` on Unix, a delete-by-handle opened relative to it on
+Windows), never by pathname. The removal is idempotent: a crash or failure part
+way leaves the rest for the next open, and reclamation keeps the bootstrap root
+(and its list of names) until none remains. A failure never fails the open
+([#2170](https://github.com/nowledge-co/hawdb/issues/2170)): the pass keeps
+trying the other files and records removed, pending and failed counts plus the
+last error's stable code (for example `storage_permission_denied`, or
+`storage_file_in_use` for a Windows sharing violation) and native OS code in
+`Database::legacy_bootstrap_retirement_report()` (`None` for read-only opens);
+every reclamation report carries `legacy_bootstrap_files_pending`, the number
+of such files still keeping the bootstrap root, a full copy of the adopted
+generation, on disk. A
 writer's own pre-publication revalidation of its `Ready` record waits for the
 lock, so another owner's publication or sweep cannot fail its checkpoint as
 busy (branch admission still reports a held lock as busy).
