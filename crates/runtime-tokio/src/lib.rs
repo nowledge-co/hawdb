@@ -25,7 +25,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
@@ -142,9 +142,61 @@ pub struct TokioRuntimeAdapter {
     owned_runtime: Option<Arc<OwnedRuntime>>,
     governor: RuntimeGovernor,
     config: TokioRuntimeConfig,
-    last_resource_refresh: Arc<Mutex<Instant>>,
-    query_scheduler: Arc<Mutex<Option<Arc<Scheduler>>>>,
+    last_resource_refresh: Arc<ResourceRefreshClock>,
+    query_scheduler: Arc<LazyQueryScheduler>,
     query_scheduling: Arc<QuerySchedulingCounters>,
+}
+
+struct ResourceRefreshClock {
+    origin: Instant,
+    last_refresh_nanos: AtomicU64,
+}
+
+impl ResourceRefreshClock {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last_refresh_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn last_refresh(&self) -> Instant {
+        let nanos = self.last_refresh_nanos.load(Ordering::Acquire);
+        self.origin
+            .checked_add(Duration::from_nanos(nanos))
+            .unwrap_or(self.origin)
+    }
+
+    fn try_mark_due(&self, interval: Duration) -> bool {
+        let now_nanos = u64::try_from(
+            Instant::now()
+                .saturating_duration_since(self.origin)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
+        let interval_nanos = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+        let mut last = self.last_refresh_nanos.load(Ordering::Relaxed);
+        loop {
+            if now_nanos.saturating_sub(last) < interval_nanos {
+                return false;
+            }
+            match self.last_refresh_nanos.compare_exchange_weak(
+                last,
+                now_nanos,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => last = observed,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LazyQueryScheduler {
+    initialized: OnceLock<Arc<Scheduler>>,
+    init_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -284,13 +336,17 @@ impl<E: Error + 'static> Error for TokioTaskError<E> {
 }
 
 impl TokioRuntimeAdapter {
-    fn query_scheduler(&self) -> Result<Arc<Scheduler>, SchedulerError> {
-        let mut scheduler = self
+    fn query_scheduler(&self) -> Result<&Arc<Scheduler>, SchedulerError> {
+        if let Some(scheduler) = self.query_scheduler.initialized.get() {
+            return Ok(scheduler);
+        }
+        let _guard = self
             .query_scheduler
+            .init_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(scheduler) = scheduler.as_ref() {
-            return Ok(Arc::clone(scheduler));
+        if let Some(scheduler) = self.query_scheduler.initialized.get() {
+            return Ok(scheduler);
         }
         let host = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let workers = self
@@ -306,8 +362,12 @@ impl TokioRuntimeAdapter {
             background_workers: 1,
             ..SchedulerConfig::default()
         })?);
-        *scheduler = Some(Arc::clone(&created));
-        Ok(created)
+        let _ = self.query_scheduler.initialized.set(created);
+        Ok(self
+            .query_scheduler
+            .initialized
+            .get()
+            .expect("query scheduler was initialized"))
     }
 
     pub fn borrowed(
@@ -321,8 +381,8 @@ impl TokioRuntimeAdapter {
             owned_runtime: None,
             governor,
             config,
-            last_resource_refresh: Arc::new(Mutex::new(Instant::now())),
-            query_scheduler: Arc::new(Mutex::new(None)),
+            last_resource_refresh: Arc::new(ResourceRefreshClock::new()),
+            query_scheduler: Arc::new(LazyQueryScheduler::default()),
             query_scheduling: Arc::new(QuerySchedulingCounters::default()),
         }
     }
@@ -354,8 +414,8 @@ impl TokioRuntimeAdapter {
             })),
             governor,
             config,
-            last_resource_refresh: Arc::new(Mutex::new(Instant::now())),
-            query_scheduler: Arc::new(Mutex::new(None)),
+            last_resource_refresh: Arc::new(ResourceRefreshClock::new()),
+            query_scheduler: Arc::new(LazyQueryScheduler::default()),
             query_scheduling: Arc::new(QuerySchedulingCounters::default()),
         })
     }
@@ -573,11 +633,9 @@ impl TokioRuntimeAdapter {
         let scheduler = self.query_scheduler().map_err(|error| {
             TokioTaskError::Operation(scheduler_error(format!("query scheduler failed: {error}")))
         })?;
-        let feedback_scheduler = Arc::clone(&scheduler);
         // Admission reads feedback while holding the governor lock. Scheduler
         // workers release their queue lock before completion drops the permit.
-        let feedback: Arc<dyn Fn() -> usize + Send + Sync> =
-            Arc::new(move || feedback_scheduler.business_feedback_level(key, priority));
+        let feedback_source = (scheduler, key, priority);
         let mut state = Some(state);
         let permit = self
             .acquire_with_state_priority(
@@ -585,7 +643,7 @@ impl TokioRuntimeAdapter {
                 move |snapshot, state| request_for_snapshot(snapshot, state).with_blocking(true),
                 &context,
                 priority == SchedulingPriority::High,
-                Some(feedback),
+                Some(feedback_source),
             )
             .await?;
         let observe_cancellation = permit.request().kind != RuntimeWorkKind::Mutation;
@@ -593,11 +651,11 @@ impl TokioRuntimeAdapter {
         let work = Arc::new(Mutex::new(Some((state, permit, task_context, operation))));
         let _queued_guard = QueuedWork(Arc::clone(&work));
         let queued = Arc::clone(&work);
-        let scheduler_lifetime = Arc::clone(&scheduler);
+        let scheduler_lifetime = Arc::clone(scheduler);
         let panic_error = scheduler_error.clone();
         let (sender, mut receiver) = oneshot::channel();
-        let handle = scheduler
-            .spawn(key, priority, move || {
+        scheduler
+            .spawn_detached(key, priority, move || {
                 let _scheduler_lifetime = scheduler_lifetime;
                 let (state, permit, task_context, operation) = queued
                     .lock()
@@ -627,18 +685,15 @@ impl TokioRuntimeAdapter {
                     "query scheduler failed: {error}"
                 )))
             })?;
-        drop(handle);
         match priority {
             SchedulingPriority::High => &self.query_scheduling.high,
             SchedulingPriority::Normal | SchedulingPriority::Low => &self.query_scheduling.normal,
         }
         .fetch_add(1, Ordering::Relaxed);
-        let mut cancellation = Box::pin(context.cancellation().cancelled());
-        let mut deadline = context.deadline().map(|deadline| {
-            Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
-                deadline,
-            )))
-        });
+        let mut cancellation = std::pin::pin!(context.cancellation().cancelled());
+        let mut deadline = std::pin::pin!(context
+            .deadline()
+            .map(|deadline| tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))));
         let completed = poll_fn(|cx| {
             if let Poll::Ready(result) = std::pin::Pin::new(&mut receiver).poll(cx) {
                 return Poll::Ready(Ok(result));
@@ -650,7 +705,8 @@ impl TokioRuntimeAdapter {
             }
             if deadline
                 .as_mut()
-                .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
+                .as_pin_mut()
+                .is_some_and(|deadline| deadline.poll(cx).is_ready())
             {
                 return Poll::Ready(Err(RuntimeCancellationReason::DeadlineExceeded));
             }
@@ -729,7 +785,7 @@ impl TokioRuntimeAdapter {
         mut request_for_snapshot: R,
         context: &RuntimeTaskContext,
         interactive: bool,
-        feedback: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
+        feedback_source: Option<(&Arc<Scheduler>, TaskKey, SchedulingPriority)>,
     ) -> Result<hawdb_qos::RuntimePermit, TokioTaskError<E>>
     where
         S: Send,
@@ -738,6 +794,52 @@ impl TokioRuntimeAdapter {
         let mut wait = None;
         self.refresh_resources_if_due();
         let mut request = request_for_snapshot(self.governor.snapshot(), state.as_ref());
+        if let Err(reason) = context.checkpoint() {
+            self.governor.record_cancellation(reason);
+            return Err(TokioTaskError::Stopped(reason));
+        }
+
+        // Fast path: attempt immediate admission before allocating a
+        // `RuntimeAdmissionWaiter` or feedback callback closure.
+        let immediate_rank = RuntimeGovernor::effective_queue_rank(request.priority, context);
+        match self.governor.try_admit_ranked(request, immediate_rank) {
+            Ok(permit) => return Ok(permit),
+            Err(error)
+                if error.code == RuntimeAdmissionCode::QueuedAhead
+                    && (interactive || feedback_source.is_some()) =>
+            {
+                // Interactive or feedback-ranked waiters may be selected ahead
+                // of existing queued entries; keep any retained state until the
+                // queued admission check runs.
+            }
+            Err(_) if state.is_some() => {
+                drop(state.take());
+                request = request_for_snapshot(self.governor.snapshot(), None);
+                if let Err(reason) = context.checkpoint() {
+                    self.governor.record_cancellation(reason);
+                    return Err(TokioTaskError::Stopped(reason));
+                }
+                let rebuild_rank = RuntimeGovernor::effective_queue_rank(request.priority, context);
+                match self.governor.try_admit_ranked(request, rebuild_rank) {
+                    Ok(permit) => return Ok(permit),
+                    Err(rebuild_error) if !rebuild_error.is_retryable() => {
+                        return Err(TokioTaskError::Admission(rebuild_error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(error) if !error.is_retryable() => {
+                return Err(TokioTaskError::Admission(error));
+            }
+            Err(_) => {}
+        }
+
+        let feedback: Option<Arc<dyn Fn() -> usize + Send + Sync>> =
+            feedback_source.map(|(scheduler, key, priority)| {
+                let feedback_scheduler = Arc::clone(scheduler);
+                Arc::new(move || feedback_scheduler.business_feedback_level(key, priority))
+                    as Arc<dyn Fn() -> usize + Send + Sync>
+            });
         let make_waiter = |priority| {
             let rank = RuntimeGovernor::effective_queue_rank(priority, context);
             if interactive {
@@ -798,41 +900,36 @@ impl TokioRuntimeAdapter {
     ) -> Result<(), RuntimeCancellationReason> {
         loop {
             let priority_change_at = waiter.next_priority_change_at();
-            let mut admission = Box::pin(waiter.notified());
-            let mut cancellation = Box::pin(context.cancellation().cancelled());
-            let mut deadline = context.deadline().map(|deadline| {
-                Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    deadline,
-                )))
-            });
-            let mut priority_change = priority_change_at.map(|deadline| {
-                Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    deadline,
-                )))
-            });
-            let mut refresh = (!self.governor.snapshot().resources_pinned).then(|| {
-                let last_refresh = *self
-                    .last_resource_refresh
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let interval = self
-                    .config
-                    .resource_refresh_interval
-                    .max(Duration::from_millis(1));
-                let refresh_at = last_refresh
-                    .checked_add(interval)
-                    .unwrap_or_else(Instant::now);
-                Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    refresh_at,
-                )))
-            });
+            let mut admission = std::pin::pin!(waiter.notified());
+            let mut cancellation = std::pin::pin!(context.cancellation().cancelled());
+            let mut deadline =
+                std::pin::pin!(context.deadline().map(|deadline| tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(deadline)
+                )));
+            let mut priority_change =
+                std::pin::pin!(priority_change_at.map(|deadline| tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(deadline)
+                )));
+            let mut refresh =
+                std::pin::pin!((!self.governor.snapshot().resources_pinned).then(|| {
+                    let last_refresh = self.last_resource_refresh.last_refresh();
+                    let interval = self
+                        .config
+                        .resource_refresh_interval
+                        .max(Duration::from_millis(1));
+                    let refresh_at = last_refresh
+                        .checked_add(interval)
+                        .unwrap_or_else(Instant::now);
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(refresh_at))
+                }));
             let admission_notified = poll_fn(|task| {
                 if cancellation.as_mut().poll(task).is_ready() {
                     return Poll::Ready(context.checkpoint().map(|()| false));
                 }
                 if deadline
                     .as_mut()
-                    .is_some_and(|deadline| deadline.as_mut().poll(task).is_ready())
+                    .as_pin_mut()
+                    .is_some_and(|deadline| deadline.poll(task).is_ready())
                 {
                     return Poll::Ready(Err(RuntimeCancellationReason::DeadlineExceeded));
                 }
@@ -841,13 +938,15 @@ impl TokioRuntimeAdapter {
                 }
                 if priority_change
                     .as_mut()
-                    .is_some_and(|change| change.as_mut().poll(task).is_ready())
+                    .as_pin_mut()
+                    .is_some_and(|change| change.poll(task).is_ready())
                 {
                     return Poll::Ready(Ok(true));
                 }
                 if refresh
                     .as_mut()
-                    .is_some_and(|refresh| refresh.as_mut().poll(task).is_ready())
+                    .as_pin_mut()
+                    .is_some_and(|refresh| refresh.poll(task).is_ready())
                 {
                     return Poll::Ready(Ok(false));
                 }
@@ -889,20 +988,10 @@ impl TokioRuntimeAdapter {
     }
 
     fn refresh_resources_if_due(&self) -> bool {
-        let now = Instant::now();
-        let should_refresh = {
-            let mut last_refresh = self
-                .last_resource_refresh
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if now.duration_since(*last_refresh) < self.config.resource_refresh_interval {
-                false
-            } else {
-                *last_refresh = now;
-                true
-            }
-        };
-        if should_refresh {
+        if self
+            .last_resource_refresh
+            .try_mark_due(self.config.resource_refresh_interval)
+        {
             self.governor.refresh_from_host()
         } else {
             false
@@ -977,7 +1066,12 @@ mod tests {
             })
             .unwrap(),
         );
-        *adapter.query_scheduler.lock().unwrap() = Some(Arc::clone(&scheduler));
+        adapter
+            .query_scheduler
+            .initialized
+            .set(Arc::clone(&scheduler))
+            .ok()
+            .expect("query scheduler not initialized");
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let blocker = scheduler
@@ -1698,23 +1792,14 @@ mod tests {
                 ..TokioRuntimeConfig::default()
             },
         );
-        let initial = *adapter
-            .last_resource_refresh
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let initial = adapter.last_resource_refresh.last_refresh();
 
         adapter.refresh_resources_if_due();
-        let refreshed = *adapter
-            .last_resource_refresh
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let refreshed = adapter.last_resource_refresh.last_refresh();
         let mut clone = adapter.clone();
         clone.config.resource_refresh_interval = Duration::from_secs(60 * 60);
         clone.refresh_resources_if_due();
-        let throttled = *adapter
-            .last_resource_refresh
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let throttled = adapter.last_resource_refresh.last_refresh();
 
         assert!(refreshed >= initial);
         assert_eq!(throttled, refreshed);
@@ -2076,5 +2161,44 @@ mod tests {
             assert_eq!(error.code, hawdb_qos::RuntimeAdmissionCode::MemorySaturated);
             assert!(!error.is_retryable());
         });
+    }
+
+    #[test]
+    fn uncontended_scheduled_queries_reuse_once_lock_scheduler_and_fast_admission() {
+        let adapter =
+            TokioRuntimeAdapter::owned(governor(2), TokioRuntimeConfig::default()).unwrap();
+        let sum: usize = adapter
+            .block_on(async {
+                let mut total = 0usize;
+                for index in 0..16usize {
+                    let priority = if index % 2 == 0 {
+                        SchedulingPriority::High
+                    } else {
+                        SchedulingPriority::Normal
+                    };
+                    let value = adapter
+                        .execute_scheduled_with_reusable_state(
+                            index,
+                            |_, _| RuntimeWorkRequest::foreground_query(1, 0),
+                            RuntimeTaskContext::default(),
+                            (TaskKey::new(index as u64), priority),
+                            |message| message,
+                            |state, _| Ok(state.expect("uncontended admission retains state") * 2),
+                        )
+                        .await
+                        .unwrap();
+                    total += value;
+                }
+                total
+            })
+            .unwrap();
+        assert_eq!(sum, (0..16).map(|value| value * 2).sum::<usize>());
+        assert_eq!(
+            adapter.query_scheduling_snapshot(),
+            QuerySchedulingSnapshot { high: 8, normal: 8 }
+        );
+        let first = adapter.query_scheduler().unwrap();
+        let second = adapter.query_scheduler().unwrap();
+        assert!(Arc::ptr_eq(first, second));
     }
 }
