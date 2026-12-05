@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "wal_batch_encode"
 harness = false
+
+[[bench]]
+name = "wal_write_and_apply"
+harness = false
