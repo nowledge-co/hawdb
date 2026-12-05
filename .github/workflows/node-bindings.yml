@@ -104,6 +104,9 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
+    permissions:
+      contents: read
+      id-token: write
     name: Node and Electron (${{ matrix.platform }})
     needs: source
     runs-on: ${{ matrix.os }}
@@ -141,7 +144,6 @@ jobs:
       - uses: ./.github/actions/native-cargo-cache
         with:
           scope: node-clippy
-          target: bindings/node/target
       - name: Check binding formatting and strict Clippy
         run: |
           cargo fmt --manifest-path bindings/node/Cargo.toml -- --check

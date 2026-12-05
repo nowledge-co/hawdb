@@ -919,7 +919,7 @@ fn user_snapshot_observes_fatal_single_and_batch_wal_errors_but_allows_recoverab
             let result = if batch {
                 store.append_durable_wal_batch(std::slice::from_ref(&op))
             } else {
-                store.append_durable_wal_single(op.clone())
+                store.append_durable_wal_single(&op)
             };
             assert!(result.is_err());
             let fatal = failure != WalAppendFailure::PartialWrite;
@@ -931,7 +931,7 @@ fn user_snapshot_observes_fatal_single_and_batch_wal_errors_but_allows_recoverab
             assert_eq!(snapshot.ensure_usable().is_err(), fatal);
             assert_eq!(store.ensure_usable().is_err(), fatal);
             if !fatal {
-                store.append_durable_wal_single(op).unwrap();
+                store.append_durable_wal_single(&op).unwrap();
             }
             drop(snapshot);
             drop(store);
@@ -1600,7 +1600,7 @@ fn durable_append_evaluates_delta_and_integrity_pressure_before_wal_write() {
         properties: properties([("id", Value::Int(2))]),
     };
     let error = store
-        .append_durable_wal_single(rejected_op.clone())
+        .append_durable_wal_single(&rejected_op)
         .unwrap_err();
     assert!(
         error.to_string().contains("reasons=delta_hard_limit"),
@@ -1612,7 +1612,7 @@ fn durable_append_evaluates_delta_and_integrity_pressure_before_wal_write() {
     store
         .post_wal_apply_poisoned
         .store(true, std::sync::atomic::Ordering::Release);
-    let error = store.append_durable_wal_single(rejected_op).unwrap_err();
+    let error = store.append_durable_wal_single(&rejected_op).unwrap_err();
     assert!(
         error.to_string().contains("reasons=integrity_poisoned"),
         "{error}"

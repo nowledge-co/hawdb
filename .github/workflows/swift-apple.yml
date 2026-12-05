@@ -51,6 +51,9 @@ concurrency:
 
 jobs:
   ios:
+    permissions:
+      contents: read
+      id-token: write
     name: iOS XCFramework and simulator
     runs-on: macos-26
     timeout-minutes: 150
@@ -70,7 +73,6 @@ jobs:
       - uses: ./.github/actions/native-cargo-cache
         with:
           scope: ios-clippy
-          target: target/swift-apple/cargo
       - name: Test Apple packaging contracts
         run: python3 bindings/swift/test_build_apple.py
       - name: Build the iOS XCFramework and Swift package

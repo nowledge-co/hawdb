@@ -94,6 +94,9 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
   build:
+    permissions:
+      contents: read
+      id-token: write
     name: C ABI (${{ matrix.target }})
     needs: source
     if: needs.source.outputs.mode == 'release' || needs.source.outputs.mode == 'pull-request'

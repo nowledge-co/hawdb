@@ -516,7 +516,7 @@ fn memory_only_and_direct_single_schema_commits_obey_the_same_gap_boundary() {
         table: "Memory".into(),
         state: SchemaObjectState::DeleteOnly,
     };
-    store.append_durable_wal_single(op.clone()).unwrap();
+    store.append_durable_wal_single(&op).unwrap();
     store.apply_wal_op(&mut catalog, op).unwrap();
     store.finish_non_relational_commit();
     assert_gap(&store, before, store.commit_epoch());

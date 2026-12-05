@@ -1,11 +1,8 @@
 name: Cached native Cargo lint
-description: Cache retained Cargo checks independently from Bazel action outputs
+description: Cache Cargo downloads without archiving large lint target directories
 inputs:
   scope:
     description: Independent target/profile namespace
-    required: true
-  target:
-    description: Cargo target directory owned by this job
     required: true
 runs:
   using: composite
@@ -28,8 +25,7 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/registry/src
           ~/.cargo/git/db
-          ${{ inputs.target }}
-        key: native-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: native-cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          native-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}-
-          native-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-
+          native-cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}-
+          native-cargo-downloads-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.identity }}-${{ inputs.scope }}-

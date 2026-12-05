@@ -1,7 +1,7 @@
 name: Native Cache Main
 
-# PR-scoped caches cannot seed a different PR. Prime the expensive Intel release
-# profile on the default branch, without entering the artifact publication flow.
+# Only main-push identities may write GCS. Prime the Intel release profile
+# without entering the artifact publication flow.
 on:
   push:
     branches: [main]
@@ -29,8 +29,11 @@ concurrency:
 
 jobs:
   intel:
+    permissions:
+      contents: read
+      id-token: write
     name: Prime Intel release actions
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

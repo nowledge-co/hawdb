@@ -5626,15 +5626,19 @@ Node Bindings retains Node 22/24, installed npm and actual/ASAR Electron tests
 against `//bindings/node:hawdb_node`. Native Release retains shared/static C
 linking and Bun checks; Swift Apple retains device build and complete simulator
 XCTest against all three release-profile Bazel slices. Cargo strict Clippy
-remains independently owned and cached. Build event JSON and iOS compiler
+remains independently owned; only Cargo downloads are cached. Build event JSON and iOS compiler
 output artifacts distinguish first-build costs and cached actions; no test,
 profile, timeout or architecture was removed to obtain cache hits.
 
 `Native Cache Main` is a main-push-only Intel `--config=prebuilt` compilation
-owner that primes the default-branch cache for other PRs; it does not publish
+owner that primes the isolated GCS cache for read-only PRs; it does not publish
 artifacts, run an extra test family, or replace downstream link acceptance.
 It uses the existing 150-minute native-build ceiling, cancellation of superseded
 main builds, one runner and no added retries. Its BEP records the added first-build
-cost separately from PR execution and cache reuse. Native action cache writers
-use unique run/attempt keys with platform/Xcode prefixes; dependency and action
-roots remain disjoint. PR entries retain GitHub's branch-scoped cache isolation.
+cost separately from PR execution and cache reuse. Native action outputs use the GCS bucket described in
+[NATIVE_BUILD_CACHE.md](NATIVE_BUILD_CACHE.md). Every authenticated native job
+checks the marker read and verifies its IAM write boundary; main push may write,
+PR/release/manual identities must receive HTTP 403 on writes. Fork PRs retain
+full local build/runtime acceptance without requesting Google credentials.
+Dependency caches remain separate; large action and Cargo target archives are
+not added to GitHub's 10 GiB quota.

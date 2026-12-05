@@ -284,7 +284,8 @@ execution. No timing or remote CI speedup is claimed.
 
 The Apple builder defaults to Bazel for all three Rust slices and retains the
 compiler's native-link diagnostics as declared cacheable outputs. CI restores
-separate Bazel action and repository caches and uploads per-slice BEP evidence.
+an isolated GCS action cache and separate repository caches, and uploads per-slice
+BEP evidence. See [cache permissions](../../docs/NATIVE_BUILD_CACHE.md).
 `python3 bindings/swift/build-apple.py --backend cargo` retains the explicit
 Cargo developer path; CI does not silently fall back to it. Strict Cargo Clippy,
 Swift device compilation and complete simulator tests remain independent checks.

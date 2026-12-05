@@ -89,18 +89,14 @@ impl GraphStore {
             self.mark_columnar_node_dirty(&old_node.labels);
             self.remove_node_from_basic_statistics(&old_node);
         }
-        self.nodes.insert(
+        let node = NodeRecord {
             id,
-            NodeRecord {
-                id,
-                labels,
-                properties,
-            },
-        );
-        if let Some(node) = self.nodes.get(&id).cloned() {
-            self.add_node_to_basic_statistics(&node);
-            self.add_node_to_resident_indexes(catalog, &node);
-        }
+            labels,
+            properties,
+        };
+        self.add_node_to_basic_statistics(&node);
+        self.add_node_to_resident_indexes(catalog, &node);
+        self.nodes.insert(id, node);
     }
 
     /// Adds a node that became resident to every resident node property
@@ -184,20 +180,16 @@ impl GraphStore {
             self.remove_relationship_from_property_index(&old_relationship);
             self.remove_relationship_from_adjacency(&old_relationship);
         }
-        self.relationships.insert(
+        let relationship = RelRecord {
             id,
-            RelRecord {
-                id,
-                source,
-                target,
-                rel_type,
-                properties,
-            },
-        );
-        if let Some(relationship) = self.relationships.get(&id).cloned() {
-            self.add_relationship_to_basic_statistics(&relationship);
-            self.add_relationship_to_property_index(&relationship);
-        }
+            source,
+            target,
+            rel_type,
+            properties,
+        };
+        self.add_relationship_to_basic_statistics(&relationship);
+        self.add_relationship_to_property_index(&relationship);
+        self.relationships.insert(id, relationship);
         self.outgoing
             .entry_or_default((source, rel_type))
             .insert(OrderedAdjacencyEntry {

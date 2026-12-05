@@ -18,11 +18,12 @@ use super::{DurableStore, WalFreeSpaceProbeState, WAL_FREE_SPACE_PROBE_INTERVAL_
 use crate::error::{HawDBError, Result};
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::store::{
-    elapsed_micros, encode_binary_wal_header, encode_binary_wal_record, frame_binary_wal_record,
-    process_crash_failpoint, sync_parent_dir, wal_generation_file, wal_group_sync_failpoint,
-    WalEntry, WalOp, CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER, MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES,
+    elapsed_micros, encode_binary_wal_header, frame_binary_wal_record, process_crash_failpoint,
+    sync_parent_dir, wal_generation_file, wal_group_sync_failpoint, WalOp,
+    CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER, MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES,
     WAL_BINARY_FILE_HEADER_BYTES,
 };
+use crate::wal::binary::{encode_binary_wal_batch, encode_binary_wal_single};
 use hawdb_core::{WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError};
 use hawdb_storage::{
     config::DurabilityPolicy,
@@ -242,15 +243,17 @@ impl DurableStore {
 
     pub(in crate::store) fn append_single(
         &mut self,
-        op: WalOp,
+        op: &WalOp,
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
-        self.append_entry(op, 1, pressure_signals)
+        let payload =
+            encode_binary_wal_single(self.next_lsn, op, self.wal_commit_epoch.saturating_add(1))?;
+        self.append_encoded_entry(payload, 1, pressure_signals)
     }
 
     pub(in crate::store) fn append_batch(
         &mut self,
-        ops: Vec<WalOp>,
+        ops: &[WalOp],
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
         let operation_count = ops.len();
@@ -264,7 +267,9 @@ impl DurableStore {
                 self.max_batch_operations.unwrap_or_default(),
             ));
         }
-        self.append_entry(WalOp::Batch(ops), operation_count, pressure_signals)
+        let payload =
+            encode_binary_wal_batch(self.next_lsn, ops, self.wal_commit_epoch.saturating_add(1))?;
+        self.append_encoded_entry(payload, operation_count, pressure_signals)
     }
 
     pub(in crate::store) fn append_prepared_batch(
@@ -284,20 +289,6 @@ impl DurableStore {
             ));
         }
         let payload = prepared.bind(self.next_lsn, self.wal_commit_epoch.saturating_add(1));
-        self.append_encoded_entry(payload, operation_count, pressure_signals)
-    }
-
-    fn append_entry(
-        &mut self,
-        op: WalOp,
-        operation_count: usize,
-        pressure_signals: StoragePressureSignals,
-    ) -> Result<()> {
-        let entry = WalEntry {
-            lsn: self.next_lsn,
-            op,
-        };
-        let payload = encode_binary_wal_record(&entry, self.wal_commit_epoch.saturating_add(1))?;
         self.append_encoded_entry(payload, operation_count, pressure_signals)
     }
 
