@@ -219,7 +219,7 @@ fn aging_promotes_a_waiting_task_one_level_per_interval() {
         priority: Priority::Low,
         level: 2,
         enqueued_at: now.checked_sub(aging).unwrap(),
-        cancelled,
+        cancelled: Some(cancelled),
         task: Box::new(NoopTask),
     });
     state.queued = 1;
@@ -1040,4 +1040,142 @@ fn output_teardown_panic_does_not_retire_the_worker() {
         .expect("the second task must complete");
     assert_eq!(result, 7);
     scheduler.shutdown();
+}
+
+#[test]
+fn idle_workers_do_not_wake_periodically_when_queues_are_empty() {
+    let scheduler = Scheduler::new(SchedulerConfig {
+        business_workers: 2,
+        background_workers: 1,
+        queue_capacity: 8,
+        quantum: Duration::from_millis(5),
+        aging_interval: Duration::from_millis(5),
+    })
+    .unwrap();
+    // Run one task per pool so workers settle into their idle wait.
+    scheduler
+        .spawn(TaskKey::new(1), Priority::High, || 1)
+        .unwrap()
+        .join()
+        .unwrap();
+    scheduler
+        .spawn_background(TaskKey::new(2), Priority::Normal, || 2)
+        .unwrap()
+        .join()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(15));
+    let before_business = scheduler.business.idle_wakeups();
+    let before_background = scheduler.background.idle_wakeups();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        scheduler.business.idle_wakeups(),
+        before_business,
+        "idle business workers must park without periodic aging wakeups"
+    );
+    assert_eq!(
+        scheduler.background.idle_wakeups(),
+        before_background,
+        "idle background workers must park without periodic aging wakeups"
+    );
+    scheduler.shutdown();
+}
+
+#[test]
+fn spawn_detached_publishes_feedback_before_dropping_output_and_survives_panic() {
+    struct DropObserver {
+        scheduler: Arc<Scheduler>,
+        key: TaskKey,
+        tx: mpsc::Sender<usize>,
+    }
+
+    impl Drop for DropObserver {
+        fn drop(&mut self) {
+            let level = self
+                .scheduler
+                .business_feedback_level(self.key, Priority::High);
+            let _ = self.tx.send(level);
+        }
+    }
+
+    let scheduler = Arc::new(
+        Scheduler::new(SchedulerConfig {
+            business_workers: 1,
+            background_workers: 1,
+            queue_capacity: 8,
+            quantum: Duration::from_millis(2),
+            aging_interval: Duration::from_millis(50),
+        })
+        .unwrap(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let key = TaskKey::new(42);
+    let observer_scheduler = Arc::clone(&scheduler);
+    scheduler
+        .spawn_detached(key, Priority::High, move || {
+            std::thread::sleep(Duration::from_millis(6));
+            DropObserver {
+                scheduler: observer_scheduler,
+                key,
+                tx,
+            }
+        })
+        .unwrap();
+    let observed_level = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("detached task output must drop after feedback update");
+    assert_eq!(observed_level, 1);
+
+    scheduler
+        .spawn_detached(TaskKey::new(43), Priority::Normal, || -> () {
+            panic!("detached panic must not retire worker");
+        })
+        .unwrap();
+    let after = scheduler
+        .spawn(TaskKey::new(44), Priority::High, || 99)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(after, 99);
+    scheduler.shutdown();
+}
+
+#[test]
+fn promote_aged_promotes_only_monotonic_aged_prefix_in_fifo_order() {
+    struct NoopTask;
+
+    impl ErasedTask for NoopTask {
+        fn run(&mut self, _: &TaskContext) -> ErasedProgress {
+            ErasedProgress::Done
+        }
+
+        fn fail(&mut self, _: TaskError) {}
+
+        fn publish(&mut self) {}
+    }
+
+    let now = Instant::now();
+    let aging = Duration::from_millis(20);
+    let mut state = PoolState::new();
+    for (id, age) in [
+        (1u64, Duration::from_millis(30)),
+        (2u64, Duration::from_millis(20)),
+        (3u64, Duration::from_millis(5)),
+    ] {
+        state.levels[2].push_back(QueuedTask {
+            key: TaskKey::new(id),
+            class: TaskClass::Business,
+            priority: Priority::Low,
+            level: 2,
+            enqueued_at: now.checked_sub(age).unwrap(),
+            cancelled: None,
+            task: Box::new(NoopTask),
+        });
+        state.queued += 1;
+    }
+
+    promote_aged(&mut state, now, aging);
+    let promoted_keys: Vec<u64> = state.levels[1].iter().map(|t| t.key.get()).collect();
+    let remaining_keys: Vec<u64> = state.levels[2].iter().map(|t| t.key.get()).collect();
+    assert_eq!(promoted_keys, vec![1, 2]);
+    assert_eq!(remaining_keys, vec![3]);
 }

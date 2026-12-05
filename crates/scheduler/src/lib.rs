@@ -21,8 +21,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -169,36 +170,6 @@ pub trait Task: Send + 'static {
     type Output: Send + 'static;
 
     fn run(&mut self, context: &TaskContext) -> TaskProgress<Self::Output>;
-}
-
-struct OnceTask<F, T> {
-    operation: Option<F>,
-    output: PhantomData<fn() -> T>,
-}
-
-impl<F, T> OnceTask<F, T> {
-    fn new(operation: F) -> Self {
-        Self {
-            operation: Some(operation),
-            output: PhantomData,
-        }
-    }
-}
-
-impl<F, T> Task for OnceTask<F, T>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    type Output = T;
-
-    fn run(&mut self, _: &TaskContext) -> TaskProgress<T> {
-        let operation = self
-            .operation
-            .take()
-            .expect("a one-shot task is dispatched once");
-        TaskProgress::Done(operation())
-    }
 }
 
 /// Completion status of a task.
@@ -434,7 +405,24 @@ impl Scheduler {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.spawn_task(key, priority, OnceTask::new(operation))
+        self.business.spawn_once(key, priority, operation)
+    }
+
+    /// Submit one business closure without allocating a completion handle or channel.
+    ///
+    /// The closure's return value is retained until feedback is recorded and
+    /// then dropped outside the scheduler lock, matching [`Self::spawn`].
+    pub fn spawn_detached<T, F>(
+        &self,
+        key: TaskKey,
+        priority: Priority,
+        operation: F,
+    ) -> Result<(), SchedulerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.business.spawn_detached(key, priority, operation)
     }
 
     /// Submit one business task with explicit cooperative progress.
@@ -458,7 +446,21 @@ impl Scheduler {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.spawn_background_task(key, priority, OnceTask::new(operation))
+        self.background.spawn_once(key, priority, operation)
+    }
+
+    /// Submit one background closure without allocating a completion handle or channel.
+    pub fn spawn_background_detached<T, F>(
+        &self,
+        key: TaskKey,
+        priority: Priority,
+        operation: F,
+    ) -> Result<(), SchedulerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.background.spawn_detached(key, priority, operation)
     }
 
     /// Submit one background task with explicit cooperative progress.
@@ -552,6 +554,9 @@ impl Drop for Scheduler {
 
 trait ErasedTask: Send {
     fn run(&mut self, context: &TaskContext) -> ErasedProgress;
+    fn run_without_context(&mut self) -> Option<ErasedProgress> {
+        None
+    }
     fn fail(&mut self, error: TaskError);
     fn publish(&mut self);
 }
@@ -599,14 +604,121 @@ impl<T: Task> ErasedTask for TypedTask<T> {
     }
 }
 
+struct OnceTypedTask<F, T> {
+    operation: Option<F>,
+    sender: Sender<Result<T, TaskError>>,
+    completion: Option<Result<T, TaskError>>,
+}
+
+impl<F, T> ErasedTask for OnceTypedTask<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    fn run(&mut self, _: &TaskContext) -> ErasedProgress {
+        self.run_once()
+    }
+
+    fn run_without_context(&mut self) -> Option<ErasedProgress> {
+        Some(self.run_once())
+    }
+
+    fn fail(&mut self, error: TaskError) {
+        let _ = self.sender.send(Err(error));
+    }
+
+    fn publish(&mut self) {
+        if let Some(result) = self.completion.take() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _ = self.sender.send(result);
+            }));
+        }
+    }
+}
+
+impl<F, T> OnceTypedTask<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    fn run_once(&mut self) -> ErasedProgress {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let operation = self
+                .operation
+                .take()
+                .expect("a one-shot task is dispatched once");
+            operation()
+        }));
+        self.completion = Some(result.map_err(|_| TaskError::Panicked));
+        ErasedProgress::Done
+    }
+}
+
+struct DetachedTask<F, T> {
+    operation: Option<F>,
+    completion: Option<T>,
+}
+
+impl<F, T> ErasedTask for DetachedTask<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    fn run(&mut self, _: &TaskContext) -> ErasedProgress {
+        self.run_once()
+    }
+
+    fn run_without_context(&mut self) -> Option<ErasedProgress> {
+        Some(self.run_once())
+    }
+
+    fn fail(&mut self, _: TaskError) {}
+
+    fn publish(&mut self) {
+        if let Some(output) = self.completion.take() {
+            // Drop detached task output after feedback publication, matching
+            // `TypedTask::publish` teardown ordering and panic isolation.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(output)));
+        }
+    }
+}
+
+impl<F, T> DetachedTask<F, T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    fn run_once(&mut self) -> ErasedProgress {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let operation = self
+                .operation
+                .take()
+                .expect("a detached task is dispatched once");
+            operation()
+        }));
+        if let Ok(output) = result {
+            self.completion = Some(output);
+        }
+        ErasedProgress::Done
+    }
+}
+
 struct QueuedTask {
     key: TaskKey,
     class: TaskClass,
     priority: Priority,
     level: usize,
     enqueued_at: Instant,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Option<Arc<AtomicBool>>,
     task: Box<dyn ErasedTask>,
+}
+
+impl QueuedTask {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
 }
 
 struct PoolState {
@@ -638,6 +750,8 @@ struct Pool {
     wait_probe: Mutex<Option<Arc<WorkerWaitProbe>>>,
     #[cfg(test)]
     stop_probe: Mutex<Option<Sender<()>>>,
+    #[cfg(test)]
+    idle_wakeups: AtomicU64,
 }
 
 #[cfg(test)]
@@ -699,7 +813,14 @@ impl Pool {
             wait_probe: Mutex::new(None),
             #[cfg(test)]
             stop_probe: Mutex::new(None),
+            #[cfg(test)]
+            idle_wakeups: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn idle_wakeups(&self) -> u64 {
+        self.idle_wakeups.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -726,7 +847,7 @@ impl Pool {
             priority,
             level: priority.level(),
             enqueued_at: Instant::now(),
-            cancelled: Arc::clone(&cancelled),
+            cancelled: Some(Arc::clone(&cancelled)),
             task: Box::new(TypedTask {
                 task,
                 sender,
@@ -738,6 +859,63 @@ impl Pool {
             receiver,
             cancelled,
         })
+    }
+
+    fn spawn_once<T, F>(
+        &self,
+        key: TaskKey,
+        priority: Priority,
+        operation: F,
+    ) -> Result<TaskHandle<T>, SchedulerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let queued = QueuedTask {
+            key,
+            class: self.class,
+            priority,
+            level: priority.level(),
+            enqueued_at: Instant::now(),
+            cancelled: Some(Arc::clone(&cancelled)),
+            task: Box::new(OnceTypedTask {
+                operation: Some(operation),
+                sender,
+                completion: None,
+            }),
+        };
+        self.push(queued)?;
+        Ok(TaskHandle {
+            receiver,
+            cancelled,
+        })
+    }
+
+    fn spawn_detached<T, F>(
+        &self,
+        key: TaskKey,
+        priority: Priority,
+        operation: F,
+    ) -> Result<(), SchedulerError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let queued = QueuedTask {
+            key,
+            class: self.class,
+            priority,
+            level: priority.level(),
+            enqueued_at: Instant::now(),
+            cancelled: None,
+            task: Box::new(DetachedTask {
+                operation: Some(operation),
+                completion: None,
+            }),
+        };
+        self.push(queued)
     }
 
     fn push(&self, mut task: QueuedTask) -> Result<(), SchedulerError> {
@@ -761,6 +939,9 @@ impl Pool {
             .max(base)
             .min(LEVELS - 1);
         task.level = level;
+        // Stamp under the queue mutex so every level stays monotonic in
+        // `enqueued_at`, allowing O(k) front-only aging promotion.
+        task.enqueued_at = Instant::now();
         state.levels[level].push_back(task);
         state.queued += 1;
         self.available.notify_one();
@@ -806,19 +987,34 @@ impl Pool {
                     if self.stop.load(Ordering::Acquire) {
                         return;
                     }
-                    promote_aged(&mut state, Instant::now(), self.aging_interval);
-                    if let Some(task) = pop_locked(&mut state) {
-                        break Some(task);
+                    if state.queued > 0 {
+                        promote_aged(&mut state, Instant::now(), self.aging_interval);
+                        if let Some(task) = pop_locked(&mut state) {
+                            break Some(task);
+                        }
                     }
                     #[cfg(test)]
                     if let Some(probe) = lock(&self.wait_probe).take() {
                         probe.pause();
                     }
-                    let (next, _) = self
-                        .available
-                        .wait_timeout(state, self.aging_interval)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state = next;
+                    state = if state.queued == 0 {
+                        // When no tasks are queued, park indefinitely until a
+                        // submission or shutdown notifies `available`.
+                        self.available
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    } else {
+                        let wait_duration =
+                            next_aging_wait(&state, Instant::now(), self.aging_interval)
+                                .unwrap_or(self.aging_interval);
+                        let (next, _) = self
+                            .available
+                            .wait_timeout(state, wait_duration)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        next
+                    };
+                    #[cfg(test)]
+                    self.idle_wakeups.fetch_add(1, Ordering::Release);
                 }
             };
             let Some(mut task) = task else {
@@ -829,30 +1025,39 @@ impl Pool {
                 drop_task(task);
                 continue;
             }
-            if task.cancelled.load(Ordering::Acquire) {
+            if task.is_cancelled() {
                 task.task.fail(TaskError::Cancelled);
                 drop_task(task);
                 continue;
             }
             let started = Instant::now();
-            let context = TaskContext {
-                key: task.key,
-                class: task.class,
-                priority: task.priority,
-                level: task.level,
-                cancelled: Arc::clone(&task.cancelled),
-                shutting_down: Arc::clone(&self.stop),
-                dispatch_started: started,
-                quantum: self.quantum,
+            let outcome = match task.task.run_without_context() {
+                Some(outcome) => outcome,
+                None => {
+                    let context = TaskContext {
+                        key: task.key,
+                        class: task.class,
+                        priority: task.priority,
+                        level: task.level,
+                        cancelled: task
+                            .cancelled
+                            .as_ref()
+                            .map(Arc::clone)
+                            .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+                        shutting_down: Arc::clone(&self.stop),
+                        dispatch_started: started,
+                        quantum: self.quantum,
+                    };
+                    task.task.run(&context)
+                }
             };
-            let outcome = task.task.run(&context);
             let elapsed = started.elapsed();
             if self.stop.load(Ordering::Acquire) {
                 task.task.fail(TaskError::Shutdown);
                 drop_task(task);
                 continue;
             }
-            if task.cancelled.load(Ordering::Acquire) {
+            if task.is_cancelled() {
                 task.task.fail(TaskError::Cancelled);
                 drop_task(task);
                 continue;
@@ -881,7 +1086,7 @@ impl Pool {
                         drop_task(task);
                         continue;
                     }
-                    if task.cancelled.load(Ordering::Acquire) {
+                    if task.is_cancelled() {
                         drop(state);
                         task.task.fail(TaskError::Cancelled);
                         drop_task(task);
@@ -951,24 +1156,25 @@ fn spawn_workers(
 
 fn promote_aged(state: &mut PoolState, now: Instant, aging: Duration) {
     for level in 1..LEVELS {
-        let mut promoted = Vec::new();
+        while state.levels[level]
+            .front()
+            .is_some_and(|task| now.saturating_duration_since(task.enqueued_at) >= aging)
         {
-            let queue = &mut state.levels[level];
-            let mut index = 0;
-            while index < queue.len() {
-                if now.saturating_duration_since(queue[index].enqueued_at) >= aging {
-                    promoted.push(queue.remove(index).expect("index is inside the queue"));
-                } else {
-                    index += 1;
-                }
-            }
-        }
-        for mut task in promoted {
+            let mut task = state.levels[level]
+                .pop_front()
+                .expect("checked front task exists");
             task.level -= 1;
             task.enqueued_at = now;
             state.levels[level - 1].push_back(task);
         }
     }
+}
+
+fn next_aging_wait(state: &PoolState, now: Instant, aging: Duration) -> Option<Duration> {
+    (1..LEVELS)
+        .filter_map(|level| state.levels[level].front())
+        .map(|task| aging.saturating_sub(now.saturating_duration_since(task.enqueued_at)))
+        .min()
 }
 
 fn pop_locked(state: &mut PoolState) -> Option<QueuedTask> {
