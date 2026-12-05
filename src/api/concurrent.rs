@@ -622,6 +622,19 @@ impl ConcurrentDatabase {
             .cloned())
     }
 
+    /// Reads the legacy bootstrap retirement outcome of the writable open
+    /// (#2170); see `Database::legacy_bootstrap_retirement_report`.
+    pub fn legacy_bootstrap_retirement_report(
+        &self,
+    ) -> Result<Option<super::LegacyBootstrapRetirementReport>> {
+        Ok(self
+            .inner
+            .commits
+            .lock()?
+            .legacy_bootstrap_retirement_report()
+            .cloned())
+    }
+
     /// Retries pending child receipts under the writer coordinator. Existing
     /// data publications and reader pins are unaffected by metadata recovery.
     pub fn recover_pending_branch_creates(

@@ -245,6 +245,9 @@ pub use hawdb_storage::branch_create_recovery::{
     BranchCreateRecoveryEntry, BranchCreateRecoveryLimits, BranchCreateRecoveryReport,
     BranchCreateRecoveryStatus,
 };
+pub use hawdb_storage::legacy_bootstrap::{
+    LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
+};
 use query_request::BoundScoringRequest;
 pub use query_request::{
     BudgetedReadSnapshot, HostScoringRequest, OwnedHostScoringRequest, OwnedQueryRequest,
@@ -399,6 +402,9 @@ pub struct Database {
     runtime: runtime_cell::BranchRuntimeCell,
     project_root_path: Option<PathBuf>,
     branch_create_recovery: Option<BranchCreateRecoveryReport>,
+    /// Outcome of this writable open's legacy bootstrap file retirement
+    /// (#2170); `None` for read-only and in-memory opens.
+    legacy_bootstrap_retirement: Option<LegacyBootstrapRetirementReport>,
     durability: DurabilityPolicy,
     slow_query_log: Arc<SharedState<system_sql::SlowQueryLog>>,
     statement_summary: Arc<SharedState<system_sql::StatementSummary>>,
@@ -918,6 +924,7 @@ impl Default for Database {
             synchronous_schema_checkpoint_memory: Default::default(),
             retained_runtime: Arc::new(retained_query::RetainedRuntime::default()),
             branch_create_recovery: None,
+            legacy_bootstrap_retirement: None,
         }
     }
 }
