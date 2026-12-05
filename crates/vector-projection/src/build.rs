@@ -18,6 +18,7 @@ use crate::model::{
     InMemoryProjection, ProjectionBuildConfig, ProjectionBuildReport, ProjectionManifest,
     QuantizedSegment, SegmentDescriptor, ValidatedBuildConfig,
 };
+use crate::rabitq::RaBitQScratch;
 
 const DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -105,6 +106,7 @@ pub(crate) struct BuildState {
     pub pending: QuantizedSegment,
     pub transformed: Vec<f32>,
     pub packed: Vec<u8>,
+    pub rabitq_scratch: RaBitQScratch,
     pub last_id: Option<u64>,
     pub document_count: usize,
     pub raw_vector_bytes: u64,
@@ -117,6 +119,7 @@ impl BuildState {
             pending: QuantizedSegment::with_capacity(&config, 0),
             transformed: vec![0.0; config.dimension],
             packed: Vec::with_capacity(config.bytes_per_vector),
+            rabitq_scratch: RaBitQScratch::with_capacity(config.dimension, config.bit_width),
             last_id: None,
             document_count: 0,
             raw_vector_bytes: 0,
@@ -148,6 +151,7 @@ impl BuildState {
             self.config.bit_width,
             &mut self.transformed,
             &mut self.packed,
+            &mut self.rabitq_scratch,
         )?;
         self.pending.ids.push(id);
         self.pending
