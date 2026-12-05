@@ -14,6 +14,8 @@
 
 //! Bound single-relation qualification with caller-owned borrowed row values.
 
+use std::collections::HashSet;
+
 use super::{compare_row_fields, compare_value_refs, scalar::Scalar};
 use crate::query_value::{bind_sql_value, value_to_relational};
 use hawdb_core::{HawDBError, Result, Value};
@@ -47,6 +49,36 @@ impl BoundStreamingPredicate {
     }
 }
 
+enum ConstInSet {
+    BigInt(HashSet<i64>),
+    Text(HashSet<String>),
+    Bytea(HashSet<Vec<u8>>),
+    Other(HashSet<RelationalValue>),
+}
+
+impl ConstInSet {
+    fn contains(&self, value: RelationalValueRef<'_>) -> bool {
+        match (self, value) {
+            (Self::BigInt(set), RelationalValueRef::BigInt(v)) => set.contains(&v),
+            (Self::Text(set), RelationalValueRef::Text(s)) => set.contains(s),
+            (Self::Bytea(set), RelationalValueRef::Bytea(b)) => set.contains(b),
+            (Self::Other(set), RelationalValueRef::Boolean(v)) => {
+                set.contains(&RelationalValue::Boolean(v))
+            }
+            (Self::Other(set), RelationalValueRef::Uuid(v)) => {
+                set.contains(&RelationalValue::Uuid(v))
+            }
+            (Self::Other(set), RelationalValueRef::Timestamp(v)) => {
+                set.contains(&RelationalValue::Timestamp(v))
+            }
+            (Self::Other(set), RelationalValueRef::TimestampTz(v)) => {
+                set.contains(&RelationalValue::TimestampTz(v))
+            }
+            _ => false,
+        }
+    }
+}
+
 enum StreamingPredicate {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -64,6 +96,12 @@ enum StreamingPredicate {
     InList {
         left: Scalar,
         values: Box<[Scalar]>,
+        negated: bool,
+    },
+    InConstSet {
+        left: Scalar,
+        values: ConstInSet,
+        has_null: bool,
         negated: bool,
     },
     Like {
@@ -151,11 +189,15 @@ impl StreamingPredicate {
                         Ok(value)
                     })
                     .collect::<Result<Box<[_]>>>()?;
-                Ok(Self::InList {
-                    left,
-                    values,
-                    negated: *negated,
-                })
+                if let Some(in_set) = try_build_const_in_set(&left, &values, *negated) {
+                    Ok(in_set)
+                } else {
+                    Ok(Self::InList {
+                        left,
+                        values,
+                        negated: *negated,
+                    })
+                }
             }
             ExprKind::Like {
                 left,
@@ -246,6 +288,30 @@ impl StreamingPredicate {
                 }
                 Ok(if has_unknown { None } else { Some(*negated) })
             }
+            Self::InConstSet {
+                left,
+                values,
+                has_null,
+                negated,
+            } => {
+                let left = left.evaluate(resolve)?;
+                if matches!(left, RelationalValueRef::Overflow(_)) {
+                    return Err(HawDBError::Execution(
+                        "predicate comparison reached an overflow value without hydration"
+                            .to_string(),
+                    ));
+                }
+                if matches!(left, RelationalValueRef::Null) {
+                    return Ok(None);
+                }
+                if values.contains(left) {
+                    Ok(Some(!*negated))
+                } else if *has_null {
+                    Ok(None)
+                } else {
+                    Ok(Some(*negated))
+                }
+            }
             Self::Like {
                 left,
                 pattern,
@@ -271,6 +337,107 @@ impl StreamingPredicate {
             )),
         }
     }
+}
+
+fn try_build_const_in_set(
+    left: &Scalar,
+    values: &[Scalar],
+    negated: bool,
+) -> Option<StreamingPredicate> {
+    const IN_CONST_SET_THRESHOLD: usize = 8;
+    if values.len() <= IN_CONST_SET_THRESHOLD {
+        return None;
+    }
+    let left_kind = left.kind().ok()??;
+    // Only index exact-equality types where RelationalValue::Eq matches SQL Eq
+    // without cross-numeric coercion (e.g. BigInt vs DoublePrecision/Decimal).
+    let expected_type = match left_kind {
+        hawdb_core::LogicalType::Int64
+        | hawdb_core::LogicalType::Boolean
+        | hawdb_core::LogicalType::String
+        | hawdb_core::LogicalType::Text
+        | hawdb_core::LogicalType::Binary
+        | hawdb_core::LogicalType::Uuid
+        | hawdb_core::LogicalType::LocalDateTime
+        | hawdb_core::LogicalType::DateTime => left_kind,
+        _ => return None,
+    };
+    let mut has_null = false;
+    let const_set = match expected_type {
+        hawdb_core::LogicalType::Int64 => {
+            let mut set = HashSet::with_capacity(values.len());
+            for item in values {
+                let Scalar::Value(value) = item else {
+                    return None;
+                };
+                match value {
+                    RelationalValue::Null => has_null = true,
+                    RelationalValue::BigInt(v) => {
+                        set.insert(*v);
+                    }
+                    _ => return None,
+                }
+            }
+            ConstInSet::BigInt(set)
+        }
+        hawdb_core::LogicalType::String | hawdb_core::LogicalType::Text => {
+            let mut set = HashSet::with_capacity(values.len());
+            for item in values {
+                let Scalar::Value(value) = item else {
+                    return None;
+                };
+                match value {
+                    RelationalValue::Null => has_null = true,
+                    RelationalValue::Text(s) => {
+                        set.insert(s.clone());
+                    }
+                    _ => return None,
+                }
+            }
+            ConstInSet::Text(set)
+        }
+        hawdb_core::LogicalType::Binary => {
+            let mut set = HashSet::with_capacity(values.len());
+            for item in values {
+                let Scalar::Value(value) = item else {
+                    return None;
+                };
+                match value {
+                    RelationalValue::Null => has_null = true,
+                    RelationalValue::Bytea(b) => {
+                        set.insert(b.clone());
+                    }
+                    _ => return None,
+                }
+            }
+            ConstInSet::Bytea(set)
+        }
+        _ => {
+            let mut set = HashSet::with_capacity(values.len());
+            for item in values {
+                let Scalar::Value(value) = item else {
+                    return None;
+                };
+                match value {
+                    RelationalValue::Null => has_null = true,
+                    RelationalValue::Overflow(_) => return None,
+                    other => {
+                        if other.logical_type() != Some(expected_type) {
+                            return None;
+                        }
+                        set.insert(other.clone());
+                    }
+                }
+            }
+            ConstInSet::Other(set)
+        }
+    };
+    Some(StreamingPredicate::InConstSet {
+        left: left.clone(),
+        values: const_set,
+        has_null,
+        negated,
+    })
 }
 
 pub fn bind_streaming_column(
@@ -333,4 +500,91 @@ fn validate_comparison(
             _ => error,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hawdb_sql::SqlStatement;
+    use hawdb_storage::relational::RelationalColumnSchema;
+
+    fn test_schema() -> RelationalTableSchema {
+        RelationalTableSchema {
+            materialized_view: None,
+            name: "items".into(),
+            columns: vec![
+                RelationalColumnSchema {
+                    name: "id".into(),
+                    scalar_type: RelationalScalarType::BigInt,
+                    nullable: false,
+                    default: None,
+                },
+                RelationalColumnSchema {
+                    name: "tag".into(),
+                    scalar_type: RelationalScalarType::Text,
+                    nullable: true,
+                    default: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        }
+    }
+
+    fn parse_predicate(where_clause: &str) -> SqlPredicate {
+        let prepared =
+            hawdb_sql::prepare_postgres_sql(&format!("SELECT id FROM items WHERE {where_clause}"))
+                .unwrap();
+        let SqlStatement::Select(select) = prepared.statement else {
+            panic!("expected SELECT");
+        };
+        select.selection.expect("predicate")
+    }
+
+    #[test]
+    fn bound_in_const_set_matches_three_valued_sql_logic() {
+        let schema = test_schema();
+        let predicate =
+            parse_predicate("id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, NULL)");
+        let bound = BoundStreamingPredicate::bind(&predicate, &[], &schema, "items", "items")
+            .expect("bind IN list");
+        assert!(matches!(bound.root, StreamingPredicate::InConstSet { .. }));
+
+        assert_eq!(
+            bound
+                .truth_with(&|_| Ok(RelationalValueRef::BigInt(10)))
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            bound
+                .truth_with(&|_| Ok(RelationalValueRef::BigInt(99)))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            bound.truth_with(&|_| Ok(RelationalValueRef::Null)).unwrap(),
+            None
+        );
+
+        let negated = parse_predicate(
+            "id NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, NULL)",
+        );
+        let bound_neg = BoundStreamingPredicate::bind(&negated, &[], &schema, "items", "items")
+            .expect("bind NOT IN list");
+        assert_eq!(
+            bound_neg
+                .truth_with(&|_| Ok(RelationalValueRef::BigInt(10)))
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            bound_neg
+                .truth_with(&|_| Ok(RelationalValueRef::BigInt(99)))
+                .unwrap(),
+            None
+        );
+    }
 }

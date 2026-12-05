@@ -14,6 +14,157 @@
 
 use super::value::binding_id;
 use super::*;
+use hawdb_core::{LabelId, RelTypeId};
+use std::collections::HashSet;
+
+const PREPARED_IN_SET_THRESHOLD: usize = 8;
+
+struct PreparedInSet<'a> {
+    values: HashSet<&'a Value>,
+    has_null: bool,
+}
+
+enum ResolvedRelExists {
+    UnknownRelType,
+    Resolved {
+        rel_type_id: Option<RelTypeId>,
+        target_label_ids: Option<Vec<LabelId>>,
+    },
+}
+
+/// Pre-compiled predicate state reused across all rows in an operator (#2208).
+///
+/// Compiles large constant `IN` lists (> 8 values) into hash sets and
+/// pre-resolves relationship type / target label catalog IDs once at setup.
+pub struct PreparedPredicate<'a> {
+    predicate: &'a Predicate,
+    in_sets: Vec<(usize, PreparedInSet<'a>)>,
+    rel_exists: Vec<(usize, ResolvedRelExists)>,
+}
+
+impl<'a> PreparedPredicate<'a> {
+    pub fn new(predicate: &'a Predicate, catalog: &Catalog) -> Self {
+        let mut prepared = Self {
+            predicate,
+            in_sets: Vec::new(),
+            rel_exists: Vec::new(),
+        };
+        prepared.collect(predicate, catalog);
+        prepared
+    }
+
+    #[inline]
+    fn find_in_set(&self, predicate: &Predicate) -> Option<&PreparedInSet<'a>> {
+        let key = predicate as *const Predicate as usize;
+        self.in_sets
+            .iter()
+            .find(|(addr, _)| *addr == key)
+            .map(|(_, set)| set)
+    }
+
+    #[inline]
+    fn find_rel_exists(&self, predicate: &Predicate) -> Option<&ResolvedRelExists> {
+        let key = predicate as *const Predicate as usize;
+        self.rel_exists
+            .iter()
+            .find(|(addr, _)| *addr == key)
+            .map(|(_, resolved)| resolved)
+    }
+
+    pub fn predicate(&self) -> &'a Predicate {
+        self.predicate
+    }
+
+    fn collect(&mut self, predicate: &'a Predicate, catalog: &Catalog) {
+        match predicate {
+            Predicate::And(predicates) | Predicate::Or(predicates) => {
+                for child in predicates {
+                    self.collect(child, catalog);
+                }
+            }
+            Predicate::Not(child) => self.collect(child, catalog),
+            Predicate::PropertyIn { values, .. }
+            | Predicate::IdIn { values, .. }
+            | Predicate::ExpressionIn { values, .. } => {
+                if values.len() > PREPARED_IN_SET_THRESHOLD {
+                    let mut set = HashSet::with_capacity(values.len());
+                    let mut has_null = false;
+                    for value in values {
+                        if value == &Value::Null {
+                            has_null = true;
+                        } else {
+                            set.insert(value);
+                        }
+                    }
+                    self.in_sets.push((
+                        predicate as *const Predicate as usize,
+                        PreparedInSet {
+                            values: set,
+                            has_null,
+                        },
+                    ));
+                }
+            }
+            Predicate::RelationshipExists {
+                rel_type,
+                target_label,
+                ..
+            } => {
+                let resolved = if rel_type.is_empty() {
+                    ResolvedRelExists::Resolved {
+                        rel_type_id: None,
+                        target_label_ids: label_ids_for_pattern(catalog, target_label),
+                    }
+                } else if let Some(rel_type_id) = catalog.rel_type_id(rel_type) {
+                    ResolvedRelExists::Resolved {
+                        rel_type_id: Some(rel_type_id),
+                        target_label_ids: label_ids_for_pattern(catalog, target_label),
+                    }
+                } else {
+                    ResolvedRelExists::UnknownRelType
+                };
+                self.rel_exists
+                    .push((predicate as *const Predicate as usize, resolved));
+            }
+            Predicate::BoundRelationshipExists { rel_type, .. } => {
+                let resolved = match catalog.rel_type_id(rel_type) {
+                    Some(rel_type_id) => ResolvedRelExists::Resolved {
+                        rel_type_id: Some(rel_type_id),
+                        target_label_ids: None,
+                    },
+                    None => ResolvedRelExists::UnknownRelType,
+                };
+                self.rel_exists
+                    .push((predicate as *const Predicate as usize, resolved));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn evaluate_with_context(
+        &self,
+        catalog: &Catalog,
+        store: &dyn GraphExecutionRead,
+        binding: &Binding,
+        observer: &dyn ExecutionObserver,
+        adjacency_memory: AdjacencyReadMemory<'_>,
+        task_context: Option<&RuntimeTaskContext>,
+    ) -> Result<bool> {
+        crate::pipeline::runtime_checkpoint(task_context)?;
+        if let Some(task) = task_context {
+            task.charge_work(1)?;
+        }
+        let context = PredicateEvaluationContext {
+            catalog,
+            store,
+            observer,
+            adjacency_memory,
+            task_context,
+            prepared: Some(self),
+        };
+        Ok(evaluate_predicate_truth(self.predicate, binding, &context)?.is_true())
+    }
+}
 
 pub fn evaluate_predicate(
     predicate: &Predicate,
@@ -73,6 +224,7 @@ pub(crate) fn evaluate_predicate_with_context(
         observer,
         adjacency_memory,
         task_context,
+        prepared: None,
     };
     Ok(evaluate_predicate_truth(predicate, binding, &context)?.is_true())
 }
@@ -98,6 +250,7 @@ pub(crate) fn evaluate_conjunction_with_context(
         observer,
         adjacency_memory,
         task_context,
+        prepared: None,
     };
     let mut truth = PredicateTruth::True;
     for conjunct in conjuncts {
@@ -115,6 +268,7 @@ struct PredicateEvaluationContext<'a> {
     observer: &'a dyn ExecutionObserver,
     adjacency_memory: AdjacencyReadMemory<'a>,
     task_context: Option<&'a RuntimeTaskContext>,
+    prepared: Option<&'a PreparedPredicate<'a>>,
 }
 
 impl<'a> PredicateEvaluationContext<'a> {
@@ -215,16 +369,63 @@ fn predicate_in_truth(actual: Option<&Value>, values: &[Value]) -> PredicateTrut
     let Some(actual) = actual.filter(|actual| *actual != &Value::Null) else {
         return PredicateTruth::Unknown;
     };
-    if values
-        .iter()
-        .any(|value| value != &Value::Null && value == actual)
-    {
-        PredicateTruth::True
-    } else if values.iter().any(|value| value == &Value::Null) {
+    let mut has_null = false;
+    for value in values {
+        if value == &Value::Null {
+            has_null = true;
+        } else if value == actual {
+            return PredicateTruth::True;
+        }
+    }
+    if has_null {
         PredicateTruth::Unknown
     } else {
         PredicateTruth::False
     }
+}
+
+fn predicate_in_truth_prepared(
+    predicate: &Predicate,
+    actual: Option<&Value>,
+    values: &[Value],
+    context: &PredicateEvaluationContext<'_>,
+) -> PredicateTruth {
+    if let Some(prepared) = context.prepared
+        && !prepared.in_sets.is_empty()
+        && let Some(set) = prepared.find_in_set(predicate)
+    {
+        let Some(actual) = actual.filter(|actual| *actual != &Value::Null) else {
+            return PredicateTruth::Unknown;
+        };
+        return if set.values.contains(actual) {
+            PredicateTruth::True
+        } else if set.has_null {
+            PredicateTruth::Unknown
+        } else {
+            PredicateTruth::False
+        };
+    }
+    predicate_in_truth(actual, values)
+}
+
+fn contains_lowercase_needle(haystack: &str, lower_needle: &str) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && lower_needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = lower_needle.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|window| {
+            window
+                .iter()
+                .zip(n)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        });
+    }
+    haystack.to_lowercase().contains(lower_needle)
 }
 
 fn evaluate_predicate_truth(
@@ -272,6 +473,7 @@ fn evaluate_predicate_truth(
             direction,
             target_label,
         } => PredicateTruth::from_bool(relationship_exists(
+            predicate,
             context,
             binding,
             variable,
@@ -285,6 +487,7 @@ fn evaluate_predicate_truth(
             direction,
             target_variable,
         } => PredicateTruth::from_bool(bound_relationship_exists(
+            predicate,
             context,
             binding,
             source_variable,
@@ -314,7 +517,7 @@ fn evaluate_predicate_truth(
         }
         Predicate::IdIn { variable, values } => {
             let actual = binding_id(binding, variable);
-            predicate_in_truth(actual.as_ref(), values)
+            predicate_in_truth_prepared(predicate, actual.as_ref(), values, context)
         }
         Predicate::PropertyEq {
             variable,
@@ -395,7 +598,7 @@ fn evaluate_predicate_truth(
         }
         Predicate::ExpressionIn { expression, values } => {
             let actual = evaluate(expression)?;
-            predicate_in_truth(Some(actual.as_ref()), values)
+            predicate_in_truth_prepared(predicate, Some(actual.as_ref()), values, context)
         }
         Predicate::PropertyListContains {
             variable,
@@ -416,7 +619,7 @@ fn evaluate_predicate_truth(
             None | Some(Value::Null) => PredicateTruth::Unknown,
             Some(Value::List(values)) => {
                 PredicateTruth::from_bool(values.iter().any(|actual| match actual {
-                    Value::String(actual) => actual.to_lowercase().contains(value),
+                    Value::String(actual) => contains_lowercase_needle(actual, value),
                     _ => false,
                 }))
             }
@@ -472,11 +675,17 @@ fn evaluate_predicate_truth(
             variable,
             property,
             values,
-        } => predicate_in_truth(binding_property(binding, variable, property), values),
+        } => predicate_in_truth_prepared(
+            predicate,
+            binding_property(binding, variable, property),
+            values,
+            context,
+        ),
     })
 }
 
 fn relationship_exists(
+    predicate: &Predicate,
     context: &PredicateEvaluationContext<'_>,
     binding: &Binding,
     variable: &str,
@@ -489,22 +698,40 @@ fn relationship_exists(
     let Some(source) = binding.nodes.get(variable) else {
         return Ok(false);
     };
-    let rel_type_id = if rel_type.is_empty() {
-        None
+    let (rel_type_id, owned_label_ids, borrowed_label_ids) = if let Some(prepared) =
+        context.prepared
+        && let Some(resolved) = prepared.find_rel_exists(predicate)
+    {
+        match resolved {
+            ResolvedRelExists::UnknownRelType => return Ok(false),
+            ResolvedRelExists::Resolved {
+                rel_type_id,
+                target_label_ids,
+            } => (*rel_type_id, None, target_label_ids.as_deref()),
+        }
     } else {
-        let Some(rel_type_id) = catalog.rel_type_id(rel_type) else {
-            return Ok(false);
+        let rel_type_id = if rel_type.is_empty() {
+            None
+        } else {
+            let Some(rel_type_id) = catalog.rel_type_id(rel_type) else {
+                return Ok(false);
+            };
+            Some(rel_type_id)
         };
-        Some(rel_type_id)
+        (
+            rel_type_id,
+            label_ids_for_pattern(catalog, target_label),
+            None,
+        )
     };
-    let target_label_ids = label_ids_for_pattern(catalog, target_label);
+    let target_label_ids = borrowed_label_ids.or(owned_label_ids.as_deref());
     let mut found = false;
     visit_one_hop_relationships_with_context(
         store,
         OneHopRelationshipSpec {
             source: source.id,
             rel_type_id,
-            target_label_ids: target_label_ids.as_deref(),
+            target_label_ids,
             rel_properties: &BTreeMap::new(),
             relationship_scan_filter: None,
             direction,
@@ -521,6 +748,7 @@ fn relationship_exists(
 }
 
 fn bound_relationship_exists(
+    predicate: &Predicate,
     context: &PredicateEvaluationContext<'_>,
     binding: &Binding,
     source_variable: &str,
@@ -536,8 +764,24 @@ fn bound_relationship_exists(
     ) else {
         return Ok(false);
     };
-    let Some(rel_type_id) = catalog.rel_type_id(rel_type) else {
-        return Ok(false);
+    let rel_type_id = if let Some(prepared) = context.prepared
+        && let Some(resolved) = prepared.find_rel_exists(predicate)
+    {
+        match resolved {
+            ResolvedRelExists::UnknownRelType => return Ok(false),
+            ResolvedRelExists::Resolved {
+                rel_type_id: Some(id),
+                ..
+            } => *id,
+            ResolvedRelExists::Resolved {
+                rel_type_id: None, ..
+            } => return Ok(false),
+        }
+    } else {
+        let Some(rel_type_id) = catalog.rel_type_id(rel_type) else {
+            return Ok(false);
+        };
+        rel_type_id
     };
     crate::scan::adjacency_exists_with_memory(
         store,

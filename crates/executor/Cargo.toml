@@ -24,3 +24,7 @@ fs2 = "0.4.3"
 [[bench]]
 name = "binding_batch_growth"
 harness = false
+
+[[bench]]
+name = "executor_operator_hotpaths"
+harness = false

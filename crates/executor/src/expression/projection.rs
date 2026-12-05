@@ -11,7 +11,10 @@ use hawdb_core::{Result, Value};
 use hawdb_plan_cypher::{Projection, ProjectionExpression};
 use std::collections::BTreeMap;
 
-fn projection_preparation_bytes(items: &[Projection], annotations: Option<&Binding>) -> usize {
+pub(crate) fn projection_preparation_bytes(
+    items: &[Projection],
+    annotations: Option<&Binding>,
+) -> usize {
     let count = items.len().saturating_add(2);
     let suffix_bytes = count.ilog10() as usize + 2;
     let key_bytes = items.iter().fold(0usize, |total, item| {
