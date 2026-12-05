@@ -2043,7 +2043,7 @@ impl CanonicalAdjacencyReader {
 
     /// Visits the inline relationship records of an endpoint's entries.
     ///
-    /// Deprecated, and breaking since 0.44.0 (#2161) for generations written
+    /// Deprecated, and breaking since 0.45.0 (#2161) for generations written
     /// by the new checkpoint writer: their entries are references without an
     /// inline record, and this reader has no canonical segment reader to
     /// resolve them. Inline entries (written by earlier releases) are passed
@@ -2057,7 +2057,7 @@ impl CanonicalAdjacencyReader {
     /// `CanonicalSegmentReader::get_relationship` from the same generation.
     /// Planned removal: the next minor release.
     #[deprecated(
-        since = "0.44.0",
+        since = "0.45.0",
         note = "reference entries need canonical resolution; use scan_endpoint_entries_control and CanonicalSegmentReader::get_relationship (#2161)"
     )]
     pub fn scan_endpoint_control(

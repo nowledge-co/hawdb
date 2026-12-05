@@ -62,7 +62,7 @@ to be larger and the rewritten generation to match the control's size. The
 option and the writer's legacy mode exist only in `test` and `test-support`
 builds; release builds always write empty payloads.
 
-Breaking since 0.44.0: the public, deprecated
+Breaking since 0.45.0: the public, deprecated
 `CanonicalAdjacencyReader::scan_endpoint_control` hands its consumer only
 inline records and has no canonical reader to resolve references. On a
 generation written by the new writer it ends the scan at the first reference

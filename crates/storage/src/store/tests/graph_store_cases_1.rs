@@ -3244,7 +3244,7 @@ fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
 }
 
 /// #2161 compatibility pin for the deprecated public
-/// `CanonicalAdjacencyReader::scan_endpoint_control` (breaking since 0.44.0).
+/// `CanonicalAdjacencyReader::scan_endpoint_control` (breaking since 0.45.0).
 /// A store whose adjacency was checkpointed in the legacy inline shape scans
 /// its small relationship set record by record. After an ordinary checkpoint
 /// by the new writer and a reopen, the same scan fails with a typed,
