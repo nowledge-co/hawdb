@@ -287,3 +287,95 @@ fn errors_and_work_boundaries_preserve_scalar_precedence() {
         0.0
     );
 }
+
+#[test]
+fn batched_four_kernel_matches_ordered_scalar_across_tails_extremes_and_unaligned_bytes() {
+    for dimension in [
+        1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 65, 384, 768, 1536, 3275, 3276, 3277, 8193,
+    ] {
+        let mut left = (0..dimension)
+            .map(|i| ((i * 173 + 19) as f32).sin())
+            .collect::<Vec<_>>();
+        let rows: [Vec<f32>; 4] = std::array::from_fn(|lane| {
+            (0..dimension)
+                .map(|i| ((i * (97 + lane * 13) + 3 + lane * 7) as f32).cos())
+                .collect()
+        });
+        for extreme in [0.0, -0.0, f32::MAX, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            left[dimension / 2] = extreme;
+            let unaligned: [Vec<u8>; 4] = std::array::from_fn(|lane| {
+                let mut bytes = vec![0x5au8; lane];
+                bytes.extend(rows[lane].iter().flat_map(|v| v.to_le_bytes()));
+                bytes
+            });
+            for mode in [Mode::PreparedCosine, Mode::Euclidean] {
+                let expected: [Sums; 4] = std::array::from_fn(|lane| {
+                    Kernel(scalar, "scalar")
+                        .calculate(Input::Slice(&left), Input::Slice(&rows[lane]), mode, || {
+                            Ok(())
+                        })
+                        .unwrap()
+                });
+                let inputs: [Input<'_>; 4] =
+                    std::array::from_fn(|lane| Input::Encoded(&unaligned[lane][lane..]));
+                let batched = calculate_four(&left, inputs, mode, &mut || Ok(())).unwrap();
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                if dimension >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+                    assert!(
+                        batched.is_some(),
+                        "expected NEON calculate_four for dimension={dimension}"
+                    );
+                }
+                if let Some(actual) = batched {
+                    for lane in 0..4 {
+                        assert_eq!(
+                            bits(&actual[lane]),
+                            bits(&expected[lane]),
+                            "dimension={dimension} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batched_four_rejects_nonfinite_in_any_lane_and_falls_back_cleanly() {
+    for dimension in [16, 17, 3277] {
+        let left = vec![1.0f32; dimension];
+        let prepared = PreparedVectorQuery::new(&left).unwrap();
+        for bad_lane in 0..4 {
+            for position in [0, dimension / 2, dimension - 1] {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let mut rows: [Vec<f32>; 4] = std::array::from_fn(|lane| {
+                        (0..dimension)
+                            .map(|i| ((i + lane + 1) as f32) * 0.25)
+                            .collect()
+                    });
+                    rows[bad_lane][position] = bad;
+                    let encoded_vecs: [Vec<u8>; 4] = std::array::from_fn(|lane| {
+                        let mut bytes = (dimension as u32).to_le_bytes().to_vec();
+                        bytes.extend(rows[lane].iter().flat_map(|v| v.to_le_bytes()));
+                        bytes
+                    });
+                    let slice_refs: [&[u8]; 4] =
+                        std::array::from_fn(|lane| encoded_vecs[lane].as_slice());
+                    for metric in [VectorDistance::Cosine, VectorDistance::Euclidean] {
+                        let mode = match metric {
+                            VectorDistance::Cosine => Mode::PreparedCosine,
+                            VectorDistance::Euclidean => Mode::Euclidean,
+                        };
+                        let inputs = slice_refs.map(|bytes| Input::Encoded(&bytes[4..]));
+                        assert!(calculate_four(&left, inputs, mode, &mut || Ok(()))
+                            .unwrap()
+                            .is_none());
+                        assert!(prepared
+                            .distances_to_encoded_with_work(metric, slice_refs, || Ok(()))
+                            .is_err());
+                    }
+                }
+            }
+        }
+    }
+}
