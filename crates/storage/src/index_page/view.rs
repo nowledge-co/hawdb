@@ -433,12 +433,8 @@ impl<'a> IndexLeafPostingView<'a> {
         match self {
             Self::Inline { count, data } => {
                 let mut row_ids = Vec::with_capacity(count);
-                let mut offset = 0usize;
-                for _ in 0..count {
-                    let len = read_u32(&data[offset..offset + 4]) as usize;
-                    offset += 4;
-                    row_ids.push(IndexRowId::new(data[offset..offset + len].to_vec()));
-                    offset += len;
+                for row_id in InlineRowIdIter::new(count, data) {
+                    row_ids.push(IndexRowId::new(row_id.to_vec()));
                 }
                 IndexLeafPosting::Inline(row_ids)
             }
