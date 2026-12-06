@@ -12,6 +12,12 @@ artifact writes, and single-pass DiskANN open validation:
   accumulation and horizontal reduction order, producing bit-identical `f32`
   scores across 1-bit and 4-bit widths, tail dimensions, unaligned offsets, and
   negative-zero/cancellation inputs.
+- Explicitly qualifies the numerical disposition between legacy left-to-right
+  dimension-order `f32` summation and the new 8-lane tree reduction
+  (`qualify_old_left_to_right_vs_new_eight_lane_scores_and_topk`), testing the
+  catastrophic-cancellation witness, high-dimensional cancellation stress,
+  realistic normalized embedding top-k differentials, and adversarial near-tie
+  top-k boundary cases separately from within-new-version cross-kernel parity.
 - Verifies `KernelPreference::Auto` selects `ScanKernel::Neon` on AArch64 when
   NEON is detected, while preserving identical filtered/unfiltered and parallel
   memory/file scan parity against `KernelPreference::Scalar`.

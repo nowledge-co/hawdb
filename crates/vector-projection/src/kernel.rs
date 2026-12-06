@@ -94,6 +94,14 @@ fn select_neon() -> Result<ScanKernel> {
 
 /// Deterministic 8-lane horizontal reduction shared by Scalar, AVX2, and NEON
 /// so all kernels produce bit-identical IEEE-754 sums across platforms.
+///
+/// Numerical contract: accumulating in 8 independent lanes and reducing with a
+/// balanced tree intentionally changes `f32` rounding order relative to naive
+/// left-to-right dimension-order summation (which can differ under catastrophic
+/// cancellation or sub-ULP near-ties). RaBitQ scores are approximate quantized
+/// candidate estimates used for shortlisting ahead of exact raw-embedding
+/// reranking; cross-kernel determinism within this contract is guaranteed across
+/// Scalar, AVX2, and NEON.
 #[inline(always)]
 pub(super) fn reduce_8_lanes(lanes: [f32; 8]) -> f32 {
     ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
