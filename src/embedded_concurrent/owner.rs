@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 #[derive(Debug)]
 pub(crate) struct EmbeddedOwner {
     state: Mutex<HawDBEmbedded>,
-    metadata: Mutex<Arc<crate::api::RuntimeSqlPlanningSnapshot>>,
+    metadata: RwLock<Arc<crate::api::RuntimeSqlPlanningSnapshot>>,
     runtime_binding: crate::api::EmbeddedRuntimeBinding,
-    published: Mutex<Option<Arc<PublishedConcurrentRead>>>,
+    published: RwLock<Option<Arc<PublishedConcurrentRead>>>,
     failed: AtomicBool,
     user_transaction: AtomicBool,
     // Ordinary writers share this gate. Direct host mutation/context replacement
@@ -34,12 +34,12 @@ impl EmbeddedOwner {
         embedded.bind_runtime(&runtime_binding);
         let user_transaction = embedded.transaction_active();
         Self {
-            metadata: Mutex::new(Arc::new(
+            metadata: RwLock::new(Arc::new(
                 embedded.database().runtime_sql_planning_snapshot(),
             )),
             runtime_binding,
             state: Mutex::new(embedded),
-            published: Mutex::new(None),
+            published: RwLock::new(None),
             failed: AtomicBool::new(false),
             user_transaction: AtomicBool::new(user_transaction),
             administration: RwLock::new(()),
@@ -106,7 +106,7 @@ impl EmbeddedOwner {
 
     pub(crate) fn sql_planning(&self) -> Result<Arc<crate::api::RuntimeSqlPlanningSnapshot>> {
         self.ensure_usable()?;
-        Ok(self.metadata.lock().map_err(|_| poisoned())?.clone())
+        Ok(self.metadata.read().map_err(|_| poisoned())?.clone())
     }
 
     pub(crate) fn view(&self) -> Result<Arc<PublishedConcurrentRead>> {
@@ -127,7 +127,7 @@ impl EmbeddedOwner {
     pub(crate) fn finish_read<T>(&self, result: Result<T>) -> Result<T> {
         if result.is_ok() {
             self.ensure_usable()?;
-            let view = self.published.lock().map_err(|_| poisoned())?.clone();
+            let view = self.published.read().map_err(|_| poisoned())?.clone();
             if let Some(view) = view {
                 view.needs_checkpoint_handoff()?;
                 view.snapshot.ensure_usable()?;
@@ -180,27 +180,29 @@ impl SharedDatabaseOwner for EmbeddedOwner {
     fn is_poisoned(&self) -> bool {
         self.failed.load(Ordering::Acquire)
             || self.state.is_poisoned()
+            || self.metadata.is_poisoned()
+            || self.published.is_poisoned()
             || self.administration.is_poisoned()
     }
 
     fn read_view(&self) -> Result<Arc<PublishedConcurrentRead>> {
         self.ensure_usable()?;
-        if let Some(view) = self.published.lock().map_err(|_| poisoned())?.as_ref() {
+        if let Some(view) = self.published.read().map_err(|_| poisoned())?.as_ref() {
             view.snapshot.ensure_usable()?;
             return Ok(Arc::clone(view));
         }
         let state = self.autocommit()?;
-        if let Some(view) = self.published.lock().map_err(|_| poisoned())?.as_ref() {
+        if let Some(view) = self.published.read().map_err(|_| poisoned())?.as_ref() {
             view.snapshot.ensure_usable()?;
             return Ok(Arc::clone(view));
         }
         // Keep state -> publication lock order, and never retain the publication
-        // mutex across runtime admission/recovery callbacks during cold capture.
+        // lock across runtime admission/recovery callbacks during cold capture.
         let view = Arc::new(PublishedConcurrentRead::capture(state.database())?);
         // Deferred persistent opens have no branch template cache until capture
         // admits the runtime. Subsequent SQL preparation must use that cache.
-        *self.metadata.lock().map_err(|_| poisoned())? = Arc::new(view.sql_planning.clone());
-        *self.published.lock().map_err(|_| poisoned())? = Some(Arc::clone(&view));
+        *self.metadata.write().map_err(|_| poisoned())? = Arc::new(view.sql_planning.clone());
+        *self.published.write().map_err(|_| poisoned())? = Some(Arc::clone(&view));
         Ok(view)
     }
 }
@@ -249,7 +251,7 @@ impl Drop for EmbeddedGuard<'_> {
         *self
             .owner
             .metadata
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner()) =
             Arc::new(self.state.database().runtime_sql_planning_snapshot());
         let next = if self.refresh {
@@ -268,7 +270,7 @@ impl Drop for EmbeddedGuard<'_> {
         let mut published = self
             .owner
             .published
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner());
         self.retired = std::mem::replace(&mut *published, next);
     }

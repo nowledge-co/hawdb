@@ -332,3 +332,59 @@ fn textual_and_typed_uuid_predicates_lock_the_same_primary_key() {
         Value::Int(1)
     );
 }
+
+#[test]
+fn concurrent_sql_reads_reuse_cached_view_and_interleave_with_writes() {
+    let database = Database::new().into_concurrent();
+    database
+        .query_sql("CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
+        .unwrap();
+    for id in 1..=16_i64 {
+        database
+            .query_sql_with_params(
+                "INSERT INTO kv (id, val) VALUES ($1, $2)",
+                &[Value::Int(id), Value::Int(id * 3)],
+            )
+            .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for worker in 0..4_usize {
+        let db = database.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..40_i64 {
+                let id = ((worker as i64 + iter) % 16) + 1;
+                let out = db
+                    .query_sql_with_params("SELECT val FROM kv WHERE id = $1", &[Value::Int(id)])
+                    .unwrap();
+                assert_eq!(out.rows.len(), 1);
+                let val = match out.rows[0]["val"] {
+                    Value::Int(v) => v,
+                    ref other => panic!("unexpected value {other:?}"),
+                };
+                assert!(val >= id * 3);
+            }
+        }));
+    }
+    let writer_db = database.clone();
+    let writer_barrier = Arc::clone(&barrier);
+    let writer = thread::spawn(move || {
+        writer_barrier.wait();
+        for step in 1..=8_i64 {
+            writer_db
+                .query_sql_with_params(
+                    "UPDATE kv SET val = val + 1 WHERE id = $1",
+                    &[Value::Int((step % 16) + 1)],
+                )
+                .unwrap();
+        }
+    });
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    writer.join().unwrap();
+}

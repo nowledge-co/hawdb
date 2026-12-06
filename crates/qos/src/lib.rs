@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 
 mod device;
+mod host_memory;
 mod process_memory;
 mod refusal;
 mod resource;
