@@ -103,7 +103,17 @@ export class QueryResult {
       const row = rows[r];
       const dict = {};
       for (let c = 0; c < width; c += 1) {
-        dict[columns[c]] = row[c];
+        const name = columns[c];
+        if (name in dict) {
+          Object.defineProperty(dict, name, {
+            value: row[c],
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          dict[name] = row[c];
+        }
       }
       result[r] = dict;
     }

@@ -592,11 +592,37 @@ fn value_to_js<'env>(env: &'env Env, value: &DirectValue) -> Result<Unknown<'env
         DirectValue::Map(items) => {
             let mut obj = Object::new(env)?;
             for (key, item) in items {
-                obj.set_named_property(key, value_to_js(env, item)?)?;
+                define_own_data_property(env, &mut obj, key, value_to_js(env, item)?)?;
             }
             Ok(obj.to_unknown())
         }
     }
+}
+
+fn define_own_data_property<'env>(
+    env: &'env Env,
+    obj: &mut Object<'env>,
+    key: &str,
+    value: Unknown<'env>,
+) -> Result<()> {
+    let key_js = env.create_string(key)?;
+    let descriptor = sys::napi_property_descriptor {
+        utf8name: std::ptr::null(),
+        name: key_js.raw(),
+        method: None,
+        getter: None,
+        setter: None,
+        value: value.raw(),
+        attributes: sys::PropertyAttributes::writable
+            | sys::PropertyAttributes::enumerable
+            | sys::PropertyAttributes::configurable,
+        data: std::ptr::null_mut(),
+    };
+    let status = unsafe { sys::napi_define_properties(env.raw(), obj.raw(), 1, &descriptor) };
+    if status != sys::Status::napi_ok {
+        return Err(Error::from_status(napi::Status::from(status)));
+    }
+    Ok(())
 }
 
 fn counters_to_js<'env>(env: &'env Env, counters: &QueryCounters) -> Result<Object<'env>> {

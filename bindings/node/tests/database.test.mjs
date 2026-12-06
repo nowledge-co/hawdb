@@ -13,6 +13,7 @@ import {
   openInMemory,
   version,
   formatVersion,
+  QueryResult,
   restore,
   importDump,
   verifyDump,
@@ -296,4 +297,66 @@ test("direct N-API query preserves tagged, nested, min-i64 values and rejects cy
     () => db.query("UNWIND [1] AS s RETURN $c AS c", { c: cyclic }),
     /cycle/,
   );
+});
+
+test("__proto__ columns and nested map keys stay own data properties", (t) => {
+  const scalar = 42;
+  const objVal = { polluted: true };
+
+  // 1. Direct QueryResult.dicts() with __proto__ column (scalar & object).
+  for (const val of [scalar, objVal]) {
+    const [dict] = new QueryResult(["__proto__"], [[val]]).dicts();
+    assert.equal(Object.getPrototypeOf(dict), Object.prototype);
+    assert.equal(Object.hasOwn(dict, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(dict, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in dict, false);
+  }
+
+  // 2. Real query returning nested map with own __proto__ key and __proto__ column alias.
+  const db = openInMemory();
+  t.after(() => db.close());
+  for (const val of [scalar, objVal]) {
+    const nestedInput = Object.defineProperty({}, "__proto__", {
+      value: val,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    const res = db.query(
+      "UNWIND [1] AS s RETURN $nested AS nested, $raw AS __proto__",
+      { nested: nestedInput, raw: val },
+    );
+
+    // Check positional row value before dicts() is called.
+    const nestedPositional = res.rows[0][0];
+    assert.equal(Object.getPrototypeOf(nestedPositional), Object.prototype);
+    assert.equal(Object.hasOwn(nestedPositional, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(nestedPositional, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in nestedPositional, false);
+
+    // Check dicts() row and nested map.
+    const [dict] = res.dicts();
+    assert.equal(Object.getPrototypeOf(dict), Object.prototype);
+    assert.equal(Object.hasOwn(dict, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(dict, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in dict, false);
+
+    const nestedDict = dict.nested;
+    assert.equal(Object.getPrototypeOf(nestedDict), Object.prototype);
+    assert.equal(Object.hasOwn(nestedDict, "__proto__"), true);
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(nestedDict, "__proto__").value,
+      val,
+    );
+    assert.equal("polluted" in nestedDict, false);
+  }
 });
