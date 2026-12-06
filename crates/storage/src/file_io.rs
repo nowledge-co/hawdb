@@ -807,6 +807,52 @@ pub(crate) fn open_windows_attributes_only(
     Ok((file, permit))
 }
 
+/// Opens an existing file read-only for concurrent positioned reads under the
+/// caller path's managed descriptor budget.
+///
+/// Acquires a [`DescriptorKind::Transient`] permit before opening the native
+/// descriptor and returns it alongside the file so the caller retains custody
+/// until the handle closes. On Windows, opens with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` and
+/// `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` without detaching
+/// immutable bindings.
+pub(crate) fn open_overlapped_read(path: &Path) -> io::Result<(std::fs::File, DescriptorPermit)> {
+    let context = context_for_path(path)?;
+    let permit = context.acquire(DescriptorKind::Transient)?;
+    let open_native = |target: &Path| -> io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+            const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+
+            options
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS);
+        }
+        options.open(target).map_err(|error| {
+            hawdb_core::error::with_permission_denied_path(context.map_open_error(error), target)
+        })
+    };
+    let file = match open_native(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match bound_immutable_object_path(path)? {
+                Some(object) => open_native(&object)?,
+                None => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((file, permit))
+}
+
 /// Compares whether two paths resolve to the same native filesystem object.
 ///
 /// On Unix this compares `(dev, ino)` from metadata. On Windows this opens

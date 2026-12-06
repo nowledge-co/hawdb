@@ -181,37 +181,24 @@ fn read_exact_at_fallback(file: &File, buffer: &mut [u8], offset: u64) -> io::Re
 /// parallel in the kernel.
 ///
 /// On Unix, `pread` (`FileExt::read_at`) is already lockless across threads, so
-/// this is a zero-overhead wrapper over `std::fs::File`.
+/// this wraps a managed native `std::fs::File`.
+///
+/// Opens are admitted through `file_io` / `FileOpenContext` before acquiring a
+/// native descriptor, and the [`crate::file_descriptors::DescriptorPermit`] is
+/// retained until after the handle closes on drop.
 #[derive(Debug)]
 pub struct OverlappedReadFile {
+    // Declaration order closes the native handle before returning its capacity.
     file: File,
+    _permit: crate::file_descriptors::DescriptorPermit,
 }
 
 impl OverlappedReadFile {
-    /// Opens an existing file read-only for concurrent positioned reads.
+    /// Opens an existing file read-only for concurrent positioned reads under
+    /// the path's configured descriptor budget.
     pub fn open(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-
-            const FILE_SHARE_READ: u32 = 0x0000_0001;
-            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-            const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-            const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
-
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS)
-                .open(path)?;
-            Ok(Self { file })
-        }
-        #[cfg(not(windows))]
-        {
-            let file = File::open(path)?;
-            Ok(Self { file })
-        }
+        let (file, _permit) = crate::file_io::open_overlapped_read(path.as_ref())?;
+        Ok(Self { file, _permit })
     }
 
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
