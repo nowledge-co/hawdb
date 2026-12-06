@@ -117,6 +117,7 @@ pub(crate) mod opt_sha256_hex {
 }
 
 impl ObjectReference {
+    #[inline]
     pub fn for_bytes(kind: ObjectKind, format_version: u16, bytes: &[u8]) -> Self {
         Self {
             kind,
@@ -131,6 +132,7 @@ impl ObjectReference {
     }
 }
 
+#[inline]
 pub fn identity_hasher(kind: ObjectKind, format_version: u16, byte_length: u64) -> IntegrityHasher {
     let mut hasher = IntegrityHasher::new();
     hasher.update(IDENTITY_DOMAIN);
@@ -140,6 +142,7 @@ pub fn identity_hasher(kind: ObjectKind, format_version: u16, byte_length: u64) 
     hasher
 }
 
+#[inline]
 pub fn identity_digest(kind: ObjectKind, format_version: u16, bytes: &[u8]) -> Sha256Digest {
     let mut hasher = identity_hasher(kind, format_version, bytes.len() as u64);
     hasher.update(bytes);

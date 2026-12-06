@@ -66,6 +66,14 @@ struct GroupExpr {
     children: Vec<GroupId>,
 }
 
+/// Result of a [`PhysicalPlanPostProcessor`] pass without cloning or
+/// structurally re-comparing the plan tree when unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PostProcessOutcome {
+    Unchanged(PhysicalPlan),
+    Rewritten(PhysicalPlan),
+}
+
 /// Post-physical rewrite extension hook for deployment-specific distribution
 /// or access-path lowering (e.g., HawDB Cloud `TableGroup` partition pruning,
 /// exchange insertion, or graph frontier batching) without modifying Cascades
@@ -79,26 +87,47 @@ pub trait PhysicalPlanPostProcessor {
         catalog: &OptimizerCatalog,
         context: &OptimizerContext,
         trace: &mut OptimizerTrace,
-    ) -> PhysicalPlan;
+    ) -> PostProcessOutcome;
+}
+
+impl<T: PhysicalPlanPostProcessor + ?Sized> PhysicalPlanPostProcessor for &T {
+    #[inline]
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    #[inline]
+    fn rewrite(
+        &self,
+        plan: PhysicalPlan,
+        catalog: &OptimizerCatalog,
+        context: &OptimizerContext,
+        trace: &mut OptimizerTrace,
+    ) -> PostProcessOutcome {
+        (**self).rewrite(plan, catalog, context, trace)
+    }
 }
 
 /// Default no-op post-processor used by embedded single-node planning.
+/// Monomorphizes to a zero-cost pass-through with no allocations or tree walks.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopPhysicalPlanPostProcessor;
 
 impl PhysicalPlanPostProcessor for NoopPhysicalPlanPostProcessor {
+    #[inline]
     fn name(&self) -> &'static str {
         "noop"
     }
 
+    #[inline]
     fn rewrite(
         &self,
         plan: PhysicalPlan,
         _catalog: &OptimizerCatalog,
         _context: &OptimizerContext,
         _trace: &mut OptimizerTrace,
-    ) -> PhysicalPlan {
-        plan
+    ) -> PostProcessOutcome {
+        PostProcessOutcome::Unchanged(plan)
     }
 }
 
@@ -174,25 +203,29 @@ impl CascadesOptimizer {
         .expect("automatic optimizer search cannot reject its directive")
     }
 
-    /// Run Cascades optimization followed by an optional deployment-specific
-    /// [`PhysicalPlanPostProcessor`]. When the hook rewrites the selected
-    /// physical plan, trace diagnostics and fingerprints are refreshed
-    /// automatically.
-    pub fn optimize_root_with_post_processor(
+    /// Run Cascades optimization followed by a deployment-specific
+    /// [`PhysicalPlanPostProcessor`]. Uses static dispatch and avoids cloning
+    /// or re-walking the plan tree when the hook returns
+    /// [`PostProcessOutcome::Unchanged`].
+    #[inline]
+    pub fn optimize_root_with_post_processor<P: PhysicalPlanPostProcessor + ?Sized>(
         &self,
         root: &LogicalPlanRoot,
         catalog: &OptimizerCatalog,
-        post_processor: &dyn PhysicalPlanPostProcessor,
+        post_processor: &P,
     ) -> PhysicalPlanRoot {
         let (plan, mut trace) = self.optimize_root_with_catalog(root, catalog).into_parts();
-        let rewritten = post_processor.rewrite(plan.clone(), catalog, &self.context, &mut trace);
-        if rewritten != plan {
-            trace
-                .decisions
-                .push(format!("post-physical rewrite: {}", post_processor.name()));
-            self.refresh_trace_for_physical_plan(&mut trace, &rewritten, catalog);
-        }
-        PhysicalPlanRoot::new(rewritten, trace)
+        let final_plan = match post_processor.rewrite(plan, catalog, &self.context, &mut trace) {
+            PostProcessOutcome::Unchanged(plan) => plan,
+            PostProcessOutcome::Rewritten(rewritten) => {
+                trace
+                    .decisions
+                    .push(format!("post-physical rewrite: {}", post_processor.name()));
+                self.refresh_trace_for_physical_plan(&mut trace, &rewritten, catalog);
+                rewritten
+            }
+        };
+        PhysicalPlanRoot::new(final_plan, trace)
     }
 
     pub fn optimize_lowering_ready_root_with_catalog(

@@ -39,7 +39,9 @@ pub use catalog::{
     OptimizerCatalogStatistics, OptimizerIndexStatistics,
 };
 pub use costing::{node_equality_index_seek_is_cheaper, NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD};
-pub use lowering::{CascadesOptimizer, NoopPhysicalPlanPostProcessor, PhysicalPlanPostProcessor};
+pub use lowering::{
+    CascadesOptimizer, NoopPhysicalPlanPostProcessor, PhysicalPlanPostProcessor, PostProcessOutcome,
+};
 pub use roots::{
     FastPathPhysicalPhase, FastPathPhysicalPlanRoot, LogicalPhase, LogicalPlanRoot,
     LoweringReadyLogicalPlanRoot, LoweringReadyPhase, PhysicalPhase, PhysicalPlanRoot, PlanPhase,

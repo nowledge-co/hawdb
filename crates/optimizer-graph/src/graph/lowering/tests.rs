@@ -225,12 +225,12 @@ fn post_physical_rewrite_hook_preserves_noop_and_refreshes_trace_on_rewrite() {
             _catalog: &OptimizerCatalog,
             _context: &OptimizerContext,
             _trace: &mut OptimizerTrace,
-        ) -> PhysicalPlan {
-            PhysicalPlan::LimitExec {
+        ) -> PostProcessOutcome {
+            PostProcessOutcome::Rewritten(PhysicalPlan::LimitExec {
                 offset: 0,
                 limit: Some(5),
                 input: Box::new(plan),
-            }
+            })
         }
     }
 

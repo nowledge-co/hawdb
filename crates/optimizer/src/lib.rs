@@ -35,7 +35,7 @@ pub use graph::{
     LogicalPlanRoot, LoweringReadyLogicalPlanRoot, LoweringReadyPhase,
     NoopPhysicalPlanPostProcessor, OptimizerCatalog, OptimizerCatalogIndexes,
     OptimizerCatalogStatistics, OptimizerIndexStatistics, PhysicalPhase, PhysicalPlanPostProcessor,
-    PhysicalPlanRoot, PlanPhase, PlanPhaseKind,
+    PhysicalPlanRoot, PlanPhase, PlanPhaseKind, PostProcessOutcome,
 };
 pub use hawdb_optimizer_graph::PhysicalPlanNode as PlanNode;
 pub use hawdb_optimizer_graph::{
