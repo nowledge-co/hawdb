@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
-#[cfg(any(unix, windows))]
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    windows
+))]
 use std::io;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,9 +19,25 @@ pub(crate) struct HostMemorySample {
 
 #[derive(Debug)]
 pub(crate) enum HostMemoryError {
-    #[cfg(any(test, not(any(target_os = "linux", target_vendor = "apple", windows))))]
+    #[cfg(any(
+        test,
+        not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            windows
+        ))
+    ))]
     Unsupported,
-    #[cfg(any(test, unix, windows))]
+    #[cfg(any(
+        test,
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        windows
+    ))]
     Io(std::io::Error),
     #[cfg(test)]
     Other(String),
@@ -24,9 +46,25 @@ pub(crate) enum HostMemoryError {
 impl fmt::Display for HostMemoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(any(test, not(any(target_os = "linux", target_vendor = "apple", windows))))]
+            #[cfg(any(
+                test,
+                not(any(
+                    target_vendor = "apple",
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    windows
+                ))
+            ))]
             Self::Unsupported => formatter.write_str("host memory detection is unsupported"),
-            #[cfg(any(test, unix, windows))]
+            #[cfg(any(
+                test,
+                target_vendor = "apple",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Io(error) => write!(formatter, "host memory detection failed: {error}"),
             #[cfg(test)]
             Self::Other(message) => formatter.write_str(message),
@@ -42,9 +80,7 @@ pub(crate) struct HostMemoryDetector {
     host_port: libc::mach_port_t,
     #[cfg(target_vendor = "apple")]
     total_bytes: u64,
-    #[cfg(target_vendor = "apple")]
-    page_size_bytes: u64,
-    #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     page_size_bytes: u64,
 }
 
@@ -62,7 +98,7 @@ impl HostMemoryDetector {
             })
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             Ok(Self {})
         }
@@ -72,13 +108,19 @@ impl HostMemoryDetector {
             Ok(Self {})
         }
 
-        #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+        #[cfg(target_os = "freebsd")]
         {
-            let page_size_bytes = unix_page_size_bytes()?;
+            let page_size_bytes = freebsd_page_size_bytes()?;
             Ok(Self { page_size_bytes })
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            windows
+        )))]
         {
             Err(HostMemoryError::Unsupported)
         }
@@ -90,7 +132,7 @@ impl HostMemoryDetector {
             apple_sample_memory(self.host_port, self.total_bytes, self.page_size_bytes)
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             linux_sample_memory()
         }
@@ -100,12 +142,18 @@ impl HostMemoryDetector {
             windows_sample_memory()
         }
 
-        #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+        #[cfg(target_os = "freebsd")]
         {
-            unix_sample_memory(self.page_size_bytes)
+            freebsd_sample_memory(self.page_size_bytes)
         }
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            windows
+        )))]
         {
             Err(HostMemoryError::Unsupported)
         }
@@ -224,7 +272,7 @@ fn apple_sample_memory(
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn parse_linux_meminfo(contents: &str) -> Option<HostMemorySample> {
     let mut mem_total_kib: Option<u64> = None;
     let mut mem_available_kib: Option<u64> = None;
@@ -277,7 +325,7 @@ pub(crate) fn parse_linux_meminfo(contents: &str) -> Option<HostMemorySample> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_linux_meminfo() -> io::Result<Option<HostMemorySample>> {
     use std::io::Read;
 
@@ -296,7 +344,7 @@ fn read_linux_meminfo() -> io::Result<Option<HostMemorySample>> {
     Ok(parse_linux_meminfo(&full))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code, reason = "Linux sysinfo fallback FFI")]
 fn linux_sample_memory() -> Result<HostMemorySample, HostMemoryError> {
     if let Ok(Some(sample)) = read_linux_meminfo() {
@@ -344,38 +392,68 @@ fn windows_sample_memory() -> Result<HostMemorySample, HostMemoryError> {
     })
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
-#[allow(unsafe_code, reason = "POSIX sysconf page-size FFI")]
-fn unix_page_size_bytes() -> Result<u64, HostMemoryError> {
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code, reason = "FreeBSD sysconf page-size FFI")]
+fn freebsd_page_size_bytes() -> Result<u64, HostMemoryError> {
     // SAFETY: sysconf(_SC_PAGESIZE) is side-effect free.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page_size <= 0 {
         return Err(HostMemoryError::Io(io::Error::last_os_error()));
     }
-    u64::try_from(page_size).map_err(|_| HostMemoryError::Unsupported)
+    u64::try_from(page_size).map_err(|_| HostMemoryError::Io(io::Error::other("invalid page size")))
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
-#[allow(unsafe_code, reason = "POSIX sysconf physical memory FFI")]
-fn unix_sample_memory(page_size_bytes: u64) -> Result<HostMemorySample, HostMemoryError> {
-    // SAFETY: sysconf(_SC_PHYS_PAGES) is side-effect free.
-    let total_pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    if total_pages <= 0 {
-        return Err(HostMemoryError::Unsupported);
-    }
-    let total_bytes = u64::try_from(total_pages)
-        .unwrap_or(0)
-        .saturating_mul(page_size_bytes);
-    // SAFETY: sysconf(_SC_AVPHYS_PAGES) is side-effect free.
-    let available_pages = unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) };
-    let available_bytes = if available_pages > 0 {
-        u64::try_from(available_pages)
-            .unwrap_or(0)
-            .saturating_mul(page_size_bytes)
-            .min(total_bytes)
-    } else {
-        0
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code, reason = "FreeBSD sysctlbyname memory counters FFI")]
+fn freebsd_sysctl<T: Copy>(name: &std::ffi::CStr, out: &mut T) -> bool {
+    let mut size = std::mem::size_of::<T>();
+    // SAFETY: name is a valid NUL-terminated C string and out points to a writable T of size bytes.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::from_mut(out).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
     };
+    status == 0 && size == std::mem::size_of::<T>()
+}
+
+#[cfg(target_os = "freebsd")]
+fn freebsd_sample_memory(page_size_bytes: u64) -> Result<HostMemorySample, HostMemoryError> {
+    let mut total_pages: libc::c_uint = 0;
+    let total_bytes = if freebsd_sysctl(c"vm.stats.vm.v_page_count", &mut total_pages) {
+        u64::from(total_pages).saturating_mul(page_size_bytes)
+    } else {
+        let mut phys_mem: libc::c_ulong = 0;
+        if !freebsd_sysctl(c"hw.physmem", &mut phys_mem) {
+            return Err(HostMemoryError::Io(io::Error::last_os_error()));
+        }
+        u128::from(phys_mem).min(u128::from(u64::MAX)) as u64
+    };
+    if total_bytes == 0 {
+        return Err(HostMemoryError::Io(io::Error::other(
+            "FreeBSD host memory reported zero bytes",
+        )));
+    }
+
+    let mut buf_space: libc::c_long = 0;
+    let mut inactive_pages: libc::c_uint = 0;
+    let mut cache_pages: libc::c_uint = 0;
+    let mut free_pages: libc::c_uint = 0;
+    let _ = freebsd_sysctl(c"vfs.bufspace", &mut buf_space);
+    let _ = freebsd_sysctl(c"vm.stats.vm.v_inactive_count", &mut inactive_pages);
+    let _ = freebsd_sysctl(c"vm.stats.vm.v_cache_count", &mut cache_pages);
+    let _ = freebsd_sysctl(c"vm.stats.vm.v_free_count", &mut free_pages);
+
+    let available_bytes = u64::try_from(buf_space)
+        .unwrap_or(0)
+        .saturating_add(u64::from(inactive_pages).saturating_mul(page_size_bytes))
+        .saturating_add(u64::from(cache_pages).saturating_mul(page_size_bytes))
+        .saturating_add(u64::from(free_pages).saturating_mul(page_size_bytes))
+        .min(total_bytes);
+
     Ok(HostMemorySample {
         total_bytes,
         available_bytes,

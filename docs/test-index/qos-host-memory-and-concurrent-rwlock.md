@@ -6,7 +6,7 @@ Replay: `cargo test --locked -p hawdb-qos --lib host_memory && cargo test --lock
 
 ## Purpose and Failure Modes
 
-- Verifies native host memory detection in `hawdb-qos` without the `sysinfo` dependency (Linux `/proc/meminfo` parsing and `MemAvailable` fallback, Apple `sysctl` + `host_statistics64`, Windows `GlobalMemoryStatusEx`, POSIX `sysconf`, and fail-closed unsupported target handling).
+- Verifies native host memory detection in `hawdb-qos` without the `sysinfo` dependency (Linux/Android `/proc/meminfo` parsing and `MemAvailable` fallback, Apple `sysctl` + `host_statistics64`, FreeBSD `sysctlbyname`, Windows `GlobalMemoryStatusEx`, and fail-closed unsupported target handling for NetBSD/other Unix and WASM without referencing absent platform constants).
 - Verifies shared `RwLock` read-view publication on `EmbeddedOwner` and `CommitSequencer` under multi-threaded SQL/Cypher reads and interleaved writes, including single-lookup SQL view reuse across prepare and execute.
 - Verifies `OpenTelemetryMetrics` static label resolution preserves known SQL/Cypher operation names, query languages, and `retryable` flags without heap allocations on common paths while retaining fallback fidelity for custom labels.
 
