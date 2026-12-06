@@ -15,7 +15,7 @@
 //! Bounded, generation-reframed post-snapshot WAL preparation.
 
 use super::{DurableStore, PreparedCheckpoint};
-use crate::durability::durable_replace_file;
+use crate::durability::durable_replace_file_retrying;
 use crate::error::{HawDBError, Result};
 use crate::file_io::{self as fs, File};
 use crate::store::{
@@ -136,7 +136,7 @@ impl DurableStore {
             // suffix bytes become durable before any future selector change.
             output.sync_all()?;
             drop(output);
-            durable_replace_file(&temporary, &path)?;
+            durable_replace_file_retrying(&temporary, &path)?;
             Ok(CheckpointWalTail {
                 captured_commit_epoch: commit_epoch,
                 captured_next_lsn: self.next_lsn,

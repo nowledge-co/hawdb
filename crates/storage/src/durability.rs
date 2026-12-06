@@ -168,6 +168,102 @@ fn candidate_name_taken(error: &io::Error, exists: impl FnOnce() -> bool) -> boo
     }
 }
 
+/// Maximum transient Windows file-obstruction retries for bounded scanners
+/// (e.g. antivirus, search indexers, or backup tools briefly holding a file
+/// without `FILE_SHARE_DELETE`/`FILE_SHARE_WRITE`).
+const WINDOWS_TRANSIENT_IO_MAX_RETRIES: u32 = 24;
+const WINDOWS_TRANSIENT_IO_BASE_DELAY_MS: u64 = 2;
+const WINDOWS_TRANSIENT_IO_MAX_DELAY_MS: u64 = 20;
+
+/// Whether a native Windows OS error code indicates a transient file
+/// obstruction (`ERROR_ACCESS_DENIED` = 5, `ERROR_SHARING_VIOLATION` = 32,
+/// `ERROR_LOCK_VIOLATION` = 33).
+pub(crate) const fn is_windows_transient_obstruction_code(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 32 | 33))
+}
+
+/// Whether `error` is a transient Windows sharing/access obstruction that can
+/// clear once an external reader or scanner closes its handle.
+///
+/// Always inspects through `hawdb_core::error::native_os_error` so path-labelled
+/// storage errors retain their native Windows error code (#2220). Descriptor
+/// budget errors and synthetic test errors have no matching native code and
+/// return `false`.
+pub(crate) fn is_transient_windows_file_obstruction(error: &io::Error) -> bool {
+    cfg!(windows)
+        && error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<DirectorySyncError>())
+            .is_none()
+        && is_windows_transient_obstruction_code(hawdb_core::error::native_os_error(error))
+}
+
+fn windows_transient_retry_delay(attempt: u32) -> std::time::Duration {
+    let shift = attempt.min(4);
+    let millis = WINDOWS_TRANSIENT_IO_BASE_DELAY_MS
+        .saturating_mul(1u64 << shift)
+        .min(WINDOWS_TRANSIENT_IO_MAX_DELAY_MS);
+    std::time::Duration::from_millis(millis)
+}
+
+fn retry_transient_io_with<T>(
+    max_retries: u32,
+    mut should_retry: impl FnMut(&io::Error) -> bool,
+    mut wait: impl FnMut(u32),
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < max_retries && should_retry(&error) => {
+                wait(attempt);
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Retries a Windows filesystem operation across bounded transient sharing or
+/// access-denied obstructions. On non-Windows platforms this executes once.
+pub(crate) fn retry_windows_transient_io<T>(
+    operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    if !cfg!(windows) {
+        let mut operation = operation;
+        return operation();
+    }
+    retry_transient_io_with(
+        WINDOWS_TRANSIENT_IO_MAX_RETRIES,
+        is_transient_windows_file_obstruction,
+        |attempt| std::thread::sleep(windows_transient_retry_delay(attempt)),
+        operation,
+    )
+}
+
+/// Atomically publishes a file whose contents have already been synchronized,
+/// retrying bounded transient Windows sharing/access obstructions while the
+/// source candidate is still present on disk.
+///
+/// If the rename already committed (so `source` no longer exists) or a
+/// directory durability barrier failed afterward, the error is returned
+/// immediately without retrying.
+pub(crate) fn durable_replace_file_retrying(source: &Path, destination: &Path) -> io::Result<()> {
+    if !cfg!(windows) {
+        return durable_replace_file(source, destination);
+    }
+    retry_transient_io_with(
+        WINDOWS_TRANSIENT_IO_MAX_RETRIES,
+        |error| {
+            is_transient_windows_file_obstruction(error)
+                && std::fs::symlink_metadata(source).is_ok()
+        },
+        |attempt| std::thread::sleep(windows_transient_retry_delay(attempt)),
+        || durable_replace_file(source, destination),
+    )
+}
+
 /// Atomically publishes a file whose contents have already been synchronized.
 ///
 /// Unix persists the directory entry after rename. Windows retains a counted,
@@ -772,5 +868,128 @@ mod tests {
             std::process::id(),
             TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn windows_transient_obstruction_code_classifies_access_sharing_and_lock_only() {
+        for code in [5, 32, 33] {
+            assert!(is_windows_transient_obstruction_code(Some(code)));
+        }
+        for code in [
+            None,
+            Some(0),
+            Some(2),
+            Some(3),
+            Some(13),
+            Some(80),
+            Some(183),
+        ] {
+            assert!(!is_windows_transient_obstruction_code(code));
+        }
+        assert_eq!(
+            windows_transient_retry_delay(0),
+            std::time::Duration::from_millis(2)
+        );
+        assert_eq!(
+            windows_transient_retry_delay(1),
+            std::time::Duration::from_millis(4)
+        );
+        assert_eq!(
+            windows_transient_retry_delay(2),
+            std::time::Duration::from_millis(8)
+        );
+        assert_eq!(
+            windows_transient_retry_delay(3),
+            std::time::Duration::from_millis(16)
+        );
+        assert_eq!(
+            windows_transient_retry_delay(4),
+            std::time::Duration::from_millis(20)
+        );
+        assert_eq!(
+            windows_transient_retry_delay(30),
+            std::time::Duration::from_millis(20)
+        );
+    }
+
+    #[test]
+    fn retry_transient_io_recovers_within_limit_and_stops_immediately_on_permanent_errors() {
+        let mut attempts = 0u32;
+        let mut waits = Vec::new();
+        let value = retry_transient_io_with(
+            5,
+            |error| error.kind() == io::ErrorKind::PermissionDenied,
+            |attempt| waits.push(attempt),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(42usize)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+        assert_eq!(waits, vec![0, 1]);
+
+        let mut permanent_attempts = 0u32;
+        let error = retry_transient_io_with(
+            5,
+            |error| error.kind() == io::ErrorKind::PermissionDenied,
+            |_| panic!("non-transient error must not sleep"),
+            || -> io::Result<()> {
+                permanent_attempts += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(permanent_attempts, 1);
+
+        let mut exhausted_attempts = 0u32;
+        let error = retry_transient_io_with(
+            3,
+            |_| true,
+            |_| {},
+            || -> io::Result<()> {
+                exhausted_attempts += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(exhausted_attempts, 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn durable_replace_file_retrying_recovers_from_transient_share_read_holder() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        let root = unique_test_dir();
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("sidecar.hawdb");
+        let candidate = root.join("sidecar.hawdb.tmp");
+        write_synced(&destination, b"old");
+        write_synced(&candidate, b"new");
+
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&destination)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(holder);
+        });
+
+        durable_replace_file_retrying(&candidate, &destination).unwrap();
+        releaser.join().unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(!candidate.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

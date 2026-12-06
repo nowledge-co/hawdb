@@ -14,7 +14,7 @@
 
 //! Versioned branch-head selector and generation-checked publication.
 
-use crate::durability::durable_replace_file;
+use crate::durability::durable_replace_file_retrying;
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::immutable_object::{
     ImmutableObjectError, ImmutableObjectStore, ObjectKind, ObjectReference,
@@ -725,7 +725,7 @@ pub fn publish_branch_head(
             operation: "sync branch head candidate",
             source,
         })?;
-        durable_replace_file(&candidate, path)
+        durable_replace_file_retrying(&candidate, path)
             .map_err(|source| BranchHeadError::CandidatePublicationUncertain { source })
     })();
     if result.is_err() {

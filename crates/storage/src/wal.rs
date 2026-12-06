@@ -114,7 +114,7 @@ fn wal_file_identity(path: &Path) -> Result<(u64, Sha256Digest)> {
     let mut file = File::open(path)?;
     let mut integrity = IntegrityHasher::new();
     let mut encoded_len = 0u64;
-    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -178,7 +178,7 @@ fn copy_wal_exclusive(
         let mut destination_file = destination_file;
         let mut integrity = IntegrityHasher::new();
         let mut encoded_len = 0u64;
-        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut buffer = vec![0u8; 64 * 1024];
         loop {
             let read = source.read(&mut buffer)?;
             if read == 0 {

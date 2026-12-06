@@ -34,7 +34,7 @@ use crate::store::{
 use hawdb_storage::{
     cache::ManifestGeneration,
     config::{DurableCompression, WalReplayConfig},
-    durability::durable_replace_file,
+    durability::durable_replace_file_retrying,
     projection::SearchProjectionGraphChange,
     relational::{
         encode_relational_checkpoint_with_work_context, CheckpointOutputIo, RelationalDecodeLimits,
@@ -168,7 +168,7 @@ impl DurableStore {
         {
             let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
             let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-            durable_replace_file(&tmp_path, &path)?;
+            durable_replace_file_retrying(&tmp_path, &path)?;
             temporary.0 = None;
             unit.finish();
         }
@@ -258,7 +258,7 @@ impl DurableStore {
         source_scan_publication: Option<source_scan::SourceScanPublication>,
     ) -> Result<()> {
         if publish_projected_graph_artifacts {
-            durable_replace_file(
+            durable_replace_file_retrying(
                 &staging_path.join(PROJECTED_GRAPHS_FILE),
                 &self.projected_graphs_path,
             )?;
@@ -272,7 +272,10 @@ impl DurableStore {
                 source_scan::SOURCE_SCAN_PAYLOAD_FILE,
                 source_scan::SOURCE_SCAN_DESCRIPTOR_FILE,
             ] {
-                durable_replace_file(&staging_path.join(file), &self.root_path.join(file))?;
+                durable_replace_file_retrying(
+                    &staging_path.join(file),
+                    &self.root_path.join(file),
+                )?;
             }
         } else {
             remove_source_scan_artifacts(&self.root_path)?;

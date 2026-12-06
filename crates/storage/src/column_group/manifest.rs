@@ -1078,14 +1078,7 @@ fn replace_published_file(candidate: &Path, path: &Path) -> Result<(), ColumnGro
 }
 
 fn is_transient_windows_sharing_violation(error: &std::io::Error) -> bool {
-    // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32). The file layer
-    // labels both refusals with their path, which hides the code from
-    // `raw_os_error()`; 5 was never retried from #2054 until #2220.
-    cfg!(windows)
-        && matches!(
-            hawdb_core::error::native_os_error(error),
-            Some(5) | Some(32)
-        )
+    crate::durability::is_transient_windows_file_obstruction(error)
 }
 
 fn candidate_path(path: &Path) -> PathBuf {

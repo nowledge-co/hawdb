@@ -280,7 +280,8 @@ impl File {
     /// Follows symlinks; it does not reserve that path or prove logical identity.
     /// For native Unix handles, path lookup uses metadata without opening and closing another descriptor
     /// for the same inode, which can release process-owned POSIX record locks.
-    /// Windows uses a counted validation handle and the full 128-bit file ID.
+    /// Windows uses a counted attribute-only validation handle (`FILE_READ_ATTRIBUTES`,
+    /// no data-read access) and the full 128-bit file ID.
     pub fn matches_native_path(&self, path: impl AsRef<Path>) -> io::Result<bool> {
         let identity = self.with_native(crate::native_file_identity::of_file)?;
         let path = path.as_ref();
@@ -290,8 +291,9 @@ impl File {
         }
         #[cfg(windows)]
         {
-            let named = Self::open(path)?;
-            Ok(identity == named.with_native(crate::native_file_identity::of_file)?)
+            let context = context_for_path(path)?;
+            let (named, _permit) = open_windows_attributes_only(path, &context)?;
+            Ok(identity == crate::native_file_identity::of_file(&named)?)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -741,10 +743,15 @@ impl std::os::windows::fs::OpenOptionsExt for OpenOptions {
         #[cfg(any(test, feature = "test-support"))]
         {
             // BACKUP_SEMANTICS permits the production directory-barrier open;
-            // it does not alter the captured byte/cursor/namespace operations.
+            // SEQUENTIAL_SCAN and RANDOM_ACCESS are pure Cache Manager hints.
+            // None of these alter captured byte/cursor/namespace operations.
             // Any opaque option remains opaque even if later flags are known.
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-            self.capture_opaque_options |= flags & !FILE_FLAG_BACKUP_SEMANTICS != 0;
+            const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+            const KNOWN_NON_OPAQUE_FLAGS: u32 =
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_RANDOM_ACCESS;
+            self.capture_opaque_options |= flags & !KNOWN_NON_OPAQUE_FLAGS != 0;
         }
         self.inner.custom_flags(flags);
         self
@@ -766,6 +773,79 @@ impl std::os::windows::fs::OpenOptionsExt for OpenOptions {
         }
         self.inner.security_qos_flags(flags);
         self
+    }
+}
+
+/// Opens a Windows path with `FILE_READ_ATTRIBUTES` only (no data-read access)
+/// and full sharing (`READ | WRITE | DELETE`) for identity queries.
+///
+/// Follows symlinks and supports both regular files and directories
+/// (`FILE_FLAG_BACKUP_SEMANTICS`). Properly charged to `context`'s transient
+/// descriptor budget without detaching immutable bindings.
+#[cfg(windows)]
+pub(crate) fn open_windows_attributes_only(
+    path: &Path,
+    context: &FileOpenContext,
+) -> io::Result<(std::fs::File, crate::file_descriptors::DescriptorPermit)> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let permit = context.acquire(DescriptorKind::Transient)?;
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    let file = options.open(path).map_err(|error| {
+        hawdb_core::error::with_permission_denied_path(context.map_open_error(error), path)
+    })?;
+    Ok((file, permit))
+}
+
+/// Compares whether two paths resolve to the same native filesystem object.
+///
+/// On Unix this compares `(dev, ino)` from metadata. On Windows this opens
+/// counted attribute-only handles (`FILE_READ_ATTRIBUTES`, no `GENERIC_READ`)
+/// so external read-only holders and AV filters are not obstructed.
+pub fn same_native_file(left: impl AsRef<Path>, right: impl AsRef<Path>) -> io::Result<bool> {
+    let left = left.as_ref();
+    let right = right.as_ref();
+    #[cfg(unix)]
+    {
+        let left_id = crate::native_file_identity::of_metadata(&metadata(left)?);
+        let right_id = match metadata(right) {
+            Ok(meta) => crate::native_file_identity::of_metadata(&meta),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(left_id == right_id)
+    }
+    #[cfg(windows)]
+    {
+        let left_ctx = context_for_path(left)?;
+        let (left_file, _left_permit) = open_windows_attributes_only(left, &left_ctx)?;
+        let left_id = crate::native_file_identity::of_file(&left_file)?;
+        let right_ctx = context_for_path(right)?;
+        let (right_file, _right_permit) = match open_windows_attributes_only(right, &right_ctx) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let right_id = crate::native_file_identity::of_file(&right_file)?;
+        Ok(left_id == right_id)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (left, right);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native path identity requires Unix or Windows",
+        ))
     }
 }
 
