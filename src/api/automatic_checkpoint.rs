@@ -54,8 +54,8 @@ const CHECKPOINT_ADMISSION_WAIT: Duration = Duration::from_secs(5);
 /// The automatic owner's label in `RuntimeGovernor::active_background_tasks`.
 const AUTOMATIC_CHECKPOINT_LABEL: &str = "automatic_checkpoint";
 
-fn checkpoint_admission_until() -> Option<Instant> {
-    Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
+fn checkpoint_admission_until() -> Option<hawdb_core::time::Instant> {
+    hawdb_core::time::Instant::now().checked_add(CHECKPOINT_ADMISSION_WAIT)
 }
 // A round refused memory, in preparation or a prepared candidate's catch-up,
 // releases all of its working memory and starts again from scratch. The retry delay doubles from RETRY_DELAY up to

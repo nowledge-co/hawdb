@@ -69,15 +69,29 @@ Worker across submissions. Initialization and queries share one serial queue;
 the page disables Run while a request is pending. Reloading creates an empty
 database. Invalid queries display a structured error and allow another query.
 The page inserts result text through `textContent`.
-The page and smoke use the same Worker client. A WASM trap or unexpected bridge
-exception permanently stops that Worker, rejects pending requests, and disables
-Run. It never silently creates a replacement database. Reload is required and
-clears the in-memory data; a query interrupted by a trap has an uncertain outcome.
-Ordinary structured parse, query, and limit errors remain recoverable.
+The page and smoke use the same Worker client (`examples/wasm-playground/client.js`),
+which attaches to browser `Worker`s via `addEventListener` and also supports
+Node.js `worker_threads` for protocol testing.
 
-The Worker accepts `{id, type: "initialize"}` or
+`examples/wasm-playground/wasm-loader.js` fetches `pkg/wasm_playground_bg.wasm`
+and uses `WebAssembly.compileStreaming` only when the response `Content-Type`
+is `application/wasm`, falling back to `arrayBuffer()` + `WebAssembly.compile`
+for static servers that omit the WASM MIME type. The compiled
+`WebAssembly.Module` is returned on the `ready` message and cached in the page
+keyed by its resolved WASM URL.
+
+A WASM trap or unexpected bridge exception permanently stops that Worker,
+rejects pending requests, and disables Run. It never silently creates a
+replacement database. Choosing **New instance** (or reloading the page)
+explicitly discards the old Worker and opens a fresh empty database; **New
+instance** passes the cached `WebAssembly.Module` to the new Worker so it
+instantiates without redownloading or recompiling the `.wasm` binary. A query
+interrupted by a trap still has an uncertain outcome. Ordinary structured
+parse, query, and limit errors remain recoverable.
+
+The Worker accepts `{id, type: "initialize", compiledModule?}` or
 `{id, type: "execute", query: "..."}`. Initialization returns
-`{id, status: "ready"}`. Execution returns either
+`{id, status: "ready", compiledModule?}`. Execution returns either
 `{id, status: "ok", columns: [...], rows: [[...]]}` or
 `{id, status: "error", error: {kind, message}}`. Rows retain the facade's
 column order and write outcomes. Every value uses `{type, value}`:
@@ -104,6 +118,40 @@ Limit failures return errors without partial rows. Successful writes remain
 committed even if their response cannot fit the display limit. These controls
 are not a whole-process heap bound or preemptive cancellation guarantee.
 
+### Static release packaging and preview
+
+After running `bash scripts/build-wasm-playground.sh`, package the built
+directory into a content-addressed static release with precompressed `.gz`
+(level 6, deterministic mtime) and optional `.br` (quality 5, requires `brotli`
+on `PATH`) representations and a SHA-256 `manifest.json`:
+
+```sh
+python3 scripts/package-wasm-playground.py package build-wasm-release \
+  --build-dir examples/wasm-playground
+python3 scripts/package-wasm-playground.py verify build-wasm-release
+python3 scripts/package-wasm-playground.py serve build-wasm-release --port 0
+```
+
+The output directory must be new. Root `index.html` points its module entry at
+`./releases/<build-hash>/app.js`, where `<build-hash>` hashes every packaged
+input including HTML, JavaScript, and the compiled `.wasm`. The preview server
+validates every SHA-256 and byte length in `manifest.json` before listening,
+serves only listed assets, and negotiates `Accept-Encoding` (returning `406 Not
+Acceptable` when all available codings are excluded), `HEAD`, and
+encoding-specific `ETag` / `If-None-Match` (`304 Not Modified` without a
+misleading `Content-Length: 0`).
+
+For a static host or CDN:
+
+| Response | Recommended headers |
+| --- | --- |
+| Root `index.html` | `Cache-Control: no-cache`, `Vary: Accept-Encoding` |
+| `releases/<build-hash>/*` | `Cache-Control: public, max-age=31536000, immutable`, `Vary: Accept-Encoding` |
+| Precompressed `.gz` / `.br` served at the asset URL | `Content-Encoding: gzip` or `br`, preserving original `Content-Type` (`application/wasm`, `text/javascript; charset=utf-8`, `text/html; charset=utf-8`) |
+
+HawDB's browser build is single-threaded (`wasm32-unknown-unknown`) and does
+not require `SharedArrayBuffer` or COOP/COEP headers.
+
 ### Repeatable playground smoke
 
 After building and serving the page, run in the browser's developer console:
@@ -114,30 +162,33 @@ await (await import("./smoke.js")).runSmoke()
 
 This creates a separate real Worker and in-memory database, submits requests
 before initialization completes, and checks serial write/read ordering,
+compiled `WebAssembly.Module` reuse and isolation across a fresh Worker,
 relationship traversal, int64 precision, scalar/null/graph values,
 parse/protocol error recovery, input admission, and result-limit failure with
 subsequent recovery. It terminates its Worker afterward and returns the
 browser user agent and request count. To check the page itself, submit the
-three examples, an invalid query followed by a valid query, and then reload
-and read again to confirm empty rows.
+three examples, an invalid query followed by a valid query, and then choose
+**New instance** or reload and read again to confirm empty rows.
 
 On 2026-10-02, the initial playground (`d320f426`) was exercised in Chrome
-155 on macOS ARM64: the Worker smoke returned `passed` for 267 requests. The
-page's write/read/traversal/error loop disabled Run during each submission;
-the maximum int64 remained `9223372036854775807`. Reloading the page and reading
-the prior fixture returned zero rows. The review follow-up artifact was also
-exercised through the actual page: write/read/traversal, parse recovery, an
-engine-admitted nested result exceeding the display budget, smaller-read recovery,
-and reload-to-empty all passed. Seven JavaScript regressions use the same client
-and queue implementation, injecting a `WebAssembly.RuntimeError` to check stopped
-instances, pending-request rejection and initialization/transport failures. This
-injection is not qualification of an actual engine panic. Native bridge and
-JavaScript regressions (Node.js 22 or newer) are available with:
+155 on macOS ARM64: the Worker smoke returned `passed` for 267 requests. On
+2026-12-06, the updated playground built with `scripts/build-wasm-playground.sh`
+(`wasm-bindgen 0.2.130`) was exercised in headless Chrome `158.0.8127.108` on
+macOS ARM64 across both the packaged preview server (`application/wasm` + `gzip`)
+and a `no-store` `application/octet-stream` MIME-fallback server: first
+initialization, create/read (`9223372036854775807`), explicit **New instance**
+reset reusing the cached `WebAssembly.Module` with zero extra `.wasm` fetches
+and empty post-reset reads, and `runSmoke()` (267 requests including cached
+module reuse/isolation across a second Worker) all passed. JavaScript
+regressions (Node.js 22 or newer, owned by `.github/workflows/wasm-playground.yml`)
+and packager regressions (owned by `//:wasm_playground_package_script_test` in
+`//:hawdb_unit_tests`) are available with:
 
 ```sh
 cargo test --locked -p hawdb --no-default-features --example wasm_playground
-bazel test //:hawdb_wasm_playground_bridge_tests //:hawdb_in_memory_portable_tests
+bazel test //:hawdb_wasm_playground_bridge_tests //:hawdb_in_memory_portable_tests //:wasm_playground_package_script_test
 node --test examples/wasm-playground/worker.test.js
+python3 scripts/package-wasm-playground.test.py -v
 ```
 
 ## SIMD enabled by default
