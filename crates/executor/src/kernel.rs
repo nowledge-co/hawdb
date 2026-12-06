@@ -173,6 +173,30 @@ impl OperatorMemoryTracker {
         Ok(())
     }
 
+    pub(crate) fn try_charge_up_to_units(
+        &mut self,
+        max_units: usize,
+        unit_bytes: usize,
+        reserve_headroom_bytes: usize,
+    ) -> usize {
+        if max_units == 0 || unit_bytes == 0 {
+            return 0;
+        }
+        let tracker_avail = self.budget_bytes.saturating_sub(self.used_bytes);
+        let max_units = max_units.min(tracker_avail / unit_bytes);
+        if max_units == 0 {
+            return 0;
+        }
+        let granted = match self.lease.as_mut() {
+            Some(lease) => lease.grow_up_to_units(max_units, unit_bytes, reserve_headroom_bytes),
+            None => max_units,
+        };
+        let bytes = granted.saturating_mul(unit_bytes);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.used_bytes);
+        granted
+    }
+
     pub(crate) fn try_charge_from(
         &mut self,
         source: &mut QueryMemoryLease,
