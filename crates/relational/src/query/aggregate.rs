@@ -544,8 +544,9 @@ pub(super) fn execute_grouped_aggregate<'a>(
         let mut output = Vec::new();
         let mut payload_bytes = 0usize;
         for entry in entries {
+            let states = entry.state?;
             if !emit_aggregate_group(
-                entry.states,
+                states,
                 &mut offset,
                 requested,
                 detection_limit,
@@ -776,7 +777,17 @@ enum GroupBucket {
 
 struct GroupEntry {
     key: Vec<RelationalValue>,
-    states: Vec<AggregateProjectionState>,
+    state: Result<Vec<AggregateProjectionState>>,
+}
+
+fn is_immediate_aggregate_error(error: &HawDBError) -> bool {
+    matches!(
+        error,
+        HawDBError::RuntimeTaskStopped(_)
+            | HawDBError::ResourceBudgetExceeded(_)
+            | HawDBError::StorageIntegrity(_)
+            | HawDBError::FileDescriptors(_)
+    )
 }
 
 enum GroupKeyRefs<'a> {
@@ -933,22 +944,37 @@ impl InMemoryHashAggregate {
             let index = self.entries.len();
             self.entries.push(GroupEntry {
                 key: owned_key,
-                states: projection_template.to_vec(),
+                state: Ok(projection_template.to_vec()),
             });
             self.insert_bucket(hash, index);
             index
         };
         let single_group = self.entries.len() == 1;
-        let group = &mut self.entries[entry_index].states;
+        let entry = &mut self.entries[entry_index];
+        let Ok(group) = entry.state.as_mut() else {
+            return Ok(true);
+        };
         for projection in group {
-            let delta =
-                projection.update(&|column| resolve_column_with_type(row, column), parameters)?;
-            self.tracker.release(delta.released_bytes);
-            if delta.added_bytes > 0 {
-                if single_group {
-                    charge_aggregate_memory(delta.added_bytes, &mut self.tracker)?;
-                } else if self.tracker.try_charge(delta.added_bytes).is_err() {
-                    return Ok(false);
+            match projection.update(&|column| resolve_column_with_type(row, column), parameters) {
+                Ok(delta) => {
+                    self.tracker.release(delta.released_bytes);
+                    if delta.added_bytes > 0 {
+                        if single_group {
+                            charge_aggregate_memory(delta.added_bytes, &mut self.tracker)?;
+                        } else if self.tracker.try_charge(delta.added_bytes).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if is_immediate_aggregate_error(&error) {
+                        return Err(error);
+                    }
+                    // Defer per-group evaluation errors (such as numeric overflow
+                    // or filtered aggregate errors) until this group is reached in
+                    // ascending key order so LIMIT/OFFSET/HAVING match the sort path.
+                    entry.state = Err(error);
+                    break;
                 }
             }
         }

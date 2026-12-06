@@ -352,3 +352,203 @@ fn in_memory_hash_aggregate_preserves_single_group_memory_refusal() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn in_memory_hash_aggregate_matches_spill_limit_offset_having_error_boundaries() {
+    let state = RelationalState::default();
+    let schema = RelationalTableSchema {
+        materialized_view: None,
+        name: "err_groups".to_string(),
+        columns: vec![
+            RelationalColumnSchema {
+                name: "id".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "g".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "v".to_string(),
+                scalar_type: RelationalScalarType::BigInt,
+                nullable: false,
+                default: None,
+            },
+            RelationalColumnSchema {
+                name: "active".to_string(),
+                scalar_type: RelationalScalarType::Boolean,
+                nullable: false,
+                default: None,
+            },
+        ],
+        primary_key: vec!["id".to_string()],
+        unique_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        indexes: Vec::new(),
+    };
+    // Insert rows with group 3 first so hash insertion encounters the erroring
+    // group before groups 1 and 2:
+    // - group 1: valid sum = 10 (COUNT(*) = 1)
+    // - group 2: valid sum = 30 (COUNT(*) = 2)
+    // - group 3: overflows BIGINT sum (i64::MAX + 1)
+    let mut rows = vec![
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(1),
+            RelationalValue::BigInt(3),
+            RelationalValue::BigInt(i64::MAX),
+            RelationalValue::Boolean(true),
+        ]),
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(2),
+            RelationalValue::BigInt(3),
+            RelationalValue::BigInt(1),
+            RelationalValue::Boolean(true),
+        ]),
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(3),
+            RelationalValue::BigInt(2),
+            RelationalValue::BigInt(12),
+            RelationalValue::Boolean(true),
+        ]),
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(4),
+            RelationalValue::BigInt(2),
+            RelationalValue::BigInt(18),
+            RelationalValue::Boolean(true),
+        ]),
+        RelationalRow::new(vec![
+            RelationalValue::BigInt(5),
+            RelationalValue::BigInt(1),
+            RelationalValue::BigInt(10),
+            RelationalValue::Boolean(true),
+        ]),
+    ];
+    // Add enough higher-key filler groups so the 8 KiB spill budget forces the
+    // hash path to fall back to SortExec while still fitting a single group in
+    // the sort-based RelationalAggregateExec.
+    for extra in 0_i64..16 {
+        rows.push(RelationalRow::new(vec![
+            RelationalValue::BigInt(100 + extra),
+            RelationalValue::BigInt(10 + extra),
+            RelationalValue::BigInt(1),
+            RelationalValue::Boolean(true),
+        ]));
+    }
+    let state = state
+        .stage_transaction(
+            RelationalTransaction {
+                writes: vec![
+                    RelationalWrite::CreateTable(schema),
+                    RelationalWrite::Insert {
+                        table: "err_groups".to_string(),
+                        rows,
+                        mode: RelationalInsertMode::Error,
+                    },
+                ],
+            },
+            RelationalMutationLimits::default(),
+            RelationalOverflowConfig::default(),
+        )
+        .expect("seed err_groups fixture");
+
+    let in_memory_cfg = ExecutionMemoryConfig::default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let spill_dir = std::env::temp_dir().join(format!(
+        "hawdb-hash-agg-err-boundary-{}-{nanos}",
+        std::process::id()
+    ));
+    let spilled_cfg = ExecutionMemoryConfig {
+        blocking_operator_bytes: NonZeroUsize::new(8 * 1024).unwrap(),
+        min_spill_free_bytes: std::num::NonZeroU64::MIN,
+        spill_directory: spill_dir.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+
+    let run = |sql: &str, cfg: &ExecutionMemoryConfig| {
+        execute_relational_query_sql_with_runtime(
+            sql,
+            &[],
+            &state,
+            RelationalQueryReadModes::new(
+                RelationalIndexReadMode::Materialized,
+                RelationalRowReadMode::CanonicalMemory,
+            ),
+            wide_limits(),
+            cfg,
+            None,
+        )
+    };
+
+    // Cases that stop before reaching group 3 must succeed identically on both paths.
+    for (sql, expected_group, expected_sum) in [
+        (
+            "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g LIMIT 1",
+            1_i64,
+            10_i64,
+        ),
+        (
+            "SELECT g, SUM(v) FILTER (WHERE active = TRUE) AS total FROM err_groups GROUP BY g LIMIT 1",
+            1_i64,
+            10_i64,
+        ),
+        (
+            "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g HAVING COUNT(*) >= 2 LIMIT 1",
+            2_i64,
+            30_i64,
+        ),
+        (
+            "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g LIMIT 1 OFFSET 1",
+            2_i64,
+            30_i64,
+        ),
+    ] {
+        let fast = run(sql, &in_memory_cfg).expect("hash path must succeed before erroring group");
+        let spill = run(sql, &spilled_cfg).expect("spill path must succeed before erroring group");
+        assert!(fast
+            .blocking_operator_memory_reports
+            .iter()
+            .all(|report| report.operator != "SortExec"));
+        assert!(spill
+            .blocking_operator_memory_reports
+            .iter()
+            .any(|report| report.operator == "SortExec"));
+        assert_eq!(fast.rows.as_slice(), spill.rows.as_slice(), "{sql}");
+        assert_eq!(fast.rows.len(), 1);
+        assert_eq!(fast.rows[0]["g"], Value::Int(expected_group));
+        assert_eq!(fast.rows[0]["total"], Value::Int(expected_sum));
+    }
+
+    // LIMIT 0 stops at group 1 before group 3 on both paths.
+    let fast_zero = run(
+        "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g LIMIT 0",
+        &in_memory_cfg,
+    )
+    .expect("hash path LIMIT 0 must succeed when first group succeeds");
+    let spill_zero = run(
+        "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g LIMIT 0",
+        &spilled_cfg,
+    )
+    .expect("spill path LIMIT 0 must succeed when first group succeeds");
+    assert!(fast_zero.rows.is_empty());
+    assert!(spill_zero.rows.is_empty());
+
+    // Cases that reach group 3 (unbounded or OFFSET 2 LIMIT 1) must fail identically on both paths.
+    for sql in [
+        "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g",
+        "SELECT g, SUM(v) AS total FROM err_groups GROUP BY g LIMIT 1 OFFSET 2",
+        "SELECT g, SUM(v) FILTER (WHERE active = TRUE) AS total FROM err_groups GROUP BY g LIMIT 1 OFFSET 2",
+    ] {
+        let fast_err = run(sql, &in_memory_cfg).expect_err("hash path must error at group 3");
+        let spill_err = run(sql, &spilled_cfg).expect_err("spill path must error at group 3");
+        assert_eq!(fast_err.to_string(), spill_err.to_string(), "{sql}");
+    }
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
