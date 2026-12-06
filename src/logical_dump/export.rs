@@ -56,6 +56,32 @@ fn unsupported(kind: &str, detail: impl std::fmt::Display) -> HawDBError {
     ))
 }
 
+enum ExportSink<'a> {
+    Directory(&'a Path),
+    Memory(&'a mut BTreeMap<String, Vec<u8>>),
+}
+
+impl ExportSink<'_> {
+    fn create_writer(&self, relative: String) -> Result<HashedWriter> {
+        match self {
+            Self::Directory(root) => HashedWriter::create(root, relative),
+            Self::Memory(_) => Ok(HashedWriter::create_in_memory(relative)),
+        }
+    }
+
+    fn finish_writer(
+        &mut self,
+        writer: HashedWriter,
+        kind: FileKind,
+        table: Option<String>,
+    ) -> Result<FileEntry> {
+        match self {
+            Self::Directory(_) => writer.finish(kind, table),
+            Self::Memory(files) => writer.finish_into(Some(files), kind, table),
+        }
+    }
+}
+
 pub(super) fn export(
     source: &DatabaseReadTransaction,
     destination: &Path,
@@ -71,34 +97,62 @@ pub(super) fn export(
     let data = stage.path().join(DATA_DIR);
     fs::create_dir(&data).map_err(|error| io_error("create", &data, error))?;
 
+    let mut sink = ExportSink::Directory(stage.path());
+    let report = export_into(source, tables, graph, &mut sink, Some(&data), options)?;
+    stage.publish()?;
+    Ok(report)
+}
+
+pub(super) fn export_archive(
+    source: &DatabaseReadTransaction,
+    options: &LogicalDumpOptions,
+) -> Result<(Vec<u8>, LogicalDumpExportReport)> {
+    let (catalog, store) = source.logical_dump_source();
+    store.ensure_usable()?;
+    refuse_unrepresentable(store)?;
+    let tables = relational_tables(store)?;
+    let graph = graph_schema(catalog)?;
+
+    let mut archive_files = BTreeMap::new();
+    let mut sink = ExportSink::Memory(&mut archive_files);
+    let report = export_into(source, tables, graph, &mut sink, None, options)?;
+    let bytes = super::archive::encode_archive(&archive_files)?;
+    Ok((bytes, report))
+}
+
+fn export_into(
+    source: &DatabaseReadTransaction,
+    tables: Vec<(RelationalTableSchema, Table)>,
+    graph: GraphSchema,
+    sink: &mut ExportSink<'_>,
+    data_dir: Option<&Path>,
+    options: &LogicalDumpOptions,
+) -> Result<LogicalDumpExportReport> {
+    let (catalog, store) = source.logical_dump_source();
+
     let mut files = Vec::new();
     let mut counts = Counts {
         tables: tables.len() as u64,
         ..Counts::default()
     };
     for (ordinal, (schema, table)) in tables.iter().enumerate() {
-        counts.table_rows += export_table_rows(
-            source,
-            schema,
-            table,
-            ordinal,
-            stage.path(),
-            options,
-            &mut files,
-        )?;
+        counts.table_rows +=
+            export_table_rows(source, schema, table, ordinal, sink, options, &mut files)?;
     }
-    let (nodes, relationships) = export_graph(catalog, store, stage.path(), options, &mut files)?;
+    let (nodes, relationships) = export_graph(catalog, store, sink, options, &mut files)?;
     counts.nodes = nodes;
     counts.relationships = relationships;
-    sync_directory(&data)?;
+    if let Some(data) = data_dir {
+        sync_directory(data)?;
+    }
 
     let schema_document = super::model::Schema {
         tables: tables.into_iter().map(|(_, table)| table).collect(),
         graph,
     };
-    let mut schema_writer = HashedWriter::create(stage.path(), SCHEMA_FILE.to_string())?;
+    let mut schema_writer = sink.create_writer(SCHEMA_FILE.to_string())?;
     schema_writer.write_document(&schema_document)?;
-    let schema = schema_writer.finish(FileKind::Schema, None)?;
+    let schema = sink.finish_writer(schema_writer, FileKind::Schema, None)?;
 
     let manifest = Manifest {
         format: FORMAT_NAME.to_string(),
@@ -115,10 +169,9 @@ pub(super) fn export(
         files,
         counts,
     };
-    let mut manifest_writer = HashedWriter::create(stage.path(), MANIFEST_FILE.to_string())?;
+    let mut manifest_writer = sink.create_writer(MANIFEST_FILE.to_string())?;
     manifest_writer.write_document(&manifest)?;
-    let manifest_entry = manifest_writer.finish(FileKind::Schema, None)?;
-    stage.publish()?;
+    let manifest_entry = sink.finish_writer(manifest_writer, FileKind::Schema, None)?;
 
     Ok(LogicalDumpExportReport {
         dump_format_version: LOGICAL_DUMP_FORMAT_VERSION,
@@ -416,8 +469,8 @@ fn data_file_name(prefix: &str, ordinal: usize, part: usize) -> String {
 }
 
 /// Rotates data files at `file_records` records.
-struct DataFiles<'a> {
-    root: &'a Path,
+struct DataFiles<'a, 'b> {
+    sink: &'a mut ExportSink<'b>,
     prefix: &'static str,
     ordinal: usize,
     kind: FileKind,
@@ -428,9 +481,9 @@ struct DataFiles<'a> {
     files: &'a mut Vec<FileEntry>,
 }
 
-impl<'a> DataFiles<'a> {
+impl<'a, 'b> DataFiles<'a, 'b> {
     fn new(
-        root: &'a Path,
+        sink: &'a mut ExportSink<'b>,
         prefix: &'static str,
         ordinal: usize,
         kind: FileKind,
@@ -439,7 +492,7 @@ impl<'a> DataFiles<'a> {
         files: &'a mut Vec<FileEntry>,
     ) -> Self {
         Self {
-            root,
+            sink,
             prefix,
             ordinal,
             kind,
@@ -460,10 +513,11 @@ impl<'a> DataFiles<'a> {
             self.rotate()?;
         }
         if self.current.is_none() {
-            self.current = Some(HashedWriter::create(
-                self.root,
-                data_file_name(self.prefix, self.ordinal, self.part),
-            )?);
+            self.current = Some(self.sink.create_writer(data_file_name(
+                self.prefix,
+                self.ordinal,
+                self.part,
+            ))?);
             self.part += 1;
         }
         self.current
@@ -474,8 +528,10 @@ impl<'a> DataFiles<'a> {
 
     fn rotate(&mut self) -> Result<()> {
         if let Some(writer) = self.current.take() {
-            self.files
-                .push(writer.finish(self.kind, self.table.clone())?);
+            self.files.push(
+                self.sink
+                    .finish_writer(writer, self.kind, self.table.clone())?,
+            );
         }
         Ok(())
     }
@@ -499,7 +555,7 @@ fn export_table_rows(
     schema: &RelationalTableSchema,
     table: &Table,
     ordinal: usize,
-    root: &Path,
+    sink: &mut ExportSink<'_>,
     options: &LogicalDumpOptions,
     files: &mut Vec<FileEntry>,
 ) -> Result<u64> {
@@ -534,7 +590,7 @@ fn export_table_rows(
         .join(", ");
     let max_payload_bytes = source.logical_dump_payload_budget();
     let mut writer = DataFiles::new(
-        root,
+        sink,
         "table",
         ordinal,
         FileKind::TableRows,
@@ -844,13 +900,13 @@ fn graph_schema(catalog: &Catalog) -> Result<GraphSchema> {
 fn export_graph(
     catalog: &Catalog,
     store: &GraphStore,
-    root: &Path,
+    sink: &mut ExportSink<'_>,
     options: &LogicalDumpOptions,
     files: &mut Vec<FileEntry>,
 ) -> Result<(u64, u64)> {
     let mut nodes = 0u64;
     {
-        let mut writer = DataFiles::new(root, "nodes", 0, FileKind::Nodes, None, options, files);
+        let mut writer = DataFiles::new(sink, "nodes", 0, FileKind::Nodes, None, options, files);
         for node in store.node_records_owned() {
             let node = node?;
             let mut labels = node.labels.iter();
@@ -878,7 +934,7 @@ fn export_graph(
     let mut relationships = 0u64;
     {
         let mut writer = DataFiles::new(
-            root,
+            sink,
             "relationships",
             0,
             FileKind::Relationships,

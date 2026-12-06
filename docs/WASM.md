@@ -64,14 +64,17 @@ overrides remain available. Generated files are local build output, not a
 public deployment or a release artifact.
 
 Use **Create graph**, then **Read nodes** or **Traverse**, and press **Run
-query** after selecting each example. One in-memory `Database` remains in one
-Worker across submissions. Initialization and queries share one serial queue;
-the page disables Run while a request is pending. Reloading creates an empty
-database. Invalid queries display a structured error and allow another query.
-The page inserts result text through `textContent`.
-The page and smoke use the same Worker client (`examples/wasm-playground/client.js`),
-which attaches to browser `Worker`s via `addEventListener` and also supports
-Node.js `worker_threads` for protocol testing.
+query** after selecting each example. One `Database` remains in one Worker
+across submissions. Initialization and queries share one serial queue; the page
+disables Run while a request is pending. Default storage mode is **Memory
+(ephemeral)** where reloading creates an empty database; optional **OPFS
+(persistent on this origin)** mode persists checksummed snapshots across
+reloads under a single-writer Web Lock. Invalid queries display a structured
+error and allow another query. The page inserts result text through
+`textContent`. The page and smoke use the same Worker client
+(`examples/wasm-playground/client.js`), which attaches to browser `Worker`s via
+`addEventListener` and also supports Node.js `worker_threads` for protocol
+testing.
 
 `examples/wasm-playground/wasm-loader.js` fetches `pkg/wasm_playground_bg.wasm`
 and uses `WebAssembly.compileStreaming` only when the response `Content-Type`
@@ -83,18 +86,22 @@ keyed by its resolved WASM URL.
 A WASM trap or unexpected bridge exception permanently stops that Worker,
 rejects pending requests, and disables Run. It never silently creates a
 replacement database. Choosing **New instance** (or reloading the page)
-explicitly discards the old Worker and opens a fresh empty database; **New
-instance** passes the cached `WebAssembly.Module` to the new Worker so it
-instantiates without redownloading or recompiling the `.wasm` binary. A query
-interrupted by a trap still has an uncertain outcome. Ordinary structured
-parse, query, and limit errors remain recoverable.
+explicitly discards the old Worker and opens a fresh in-memory database (or
+reopens the persisted OPFS database in OPFS mode); **New instance** passes the
+cached `WebAssembly.Module` to the new Worker so it instantiates without
+redownloading or recompiling the `.wasm` binary. A query interrupted by a trap
+still has an uncertain outcome. Ordinary structured parse, query, and limit
+errors remain recoverable.
 
-The Worker accepts `{id, type: "initialize", compiledModule?}` or
-`{id, type: "execute", query: "..."}`. Initialization returns
-`{id, status: "ready", compiledModule?}`. Execution returns either
-`{id, status: "ok", columns: [...], rows: [[...]]}` or
-`{id, status: "error", error: {kind, message}}`. Rows retain the facade's
-column order and write outcomes. Every value uses `{type, value}`:
+The Worker accepts `{id, type: "initialize", storage?, directory?, compiledModule?}`,
+`{id, type: "execute", query: "..."}`, or `{id, type: "close"}`. Initialization
+returns `{id, status: "ready", storage, restored, generation?, compiledModule?}`.
+Execution returns either
+`{id, status: "ok", columns: [...], rows: [[...]], persisted?: {generation, bytes}}`
+or `{id, status: "error", error: {kind, message}}`. Closing returns
+`{id, status: "closed"}` after flushing and closing any open OPFS sync access
+handles. Rows retain the facade's column order and write outcomes. Every value
+uses `{type, value}`:
 
 - `int64` and `float64` carry decimal strings; integers never pass through a
   JavaScript Number. Non-finite floats retain their string representation.
@@ -117,6 +124,49 @@ a five-second cooperative query deadline through the existing runtime.
 Limit failures return errors without partial rows. Successful writes remain
 committed even if their response cannot fit the display limit. These controls
 are not a whole-process heap bound or preemptive cancellation guarantee.
+
+### Optional OPFS snapshot persistence
+
+When the host selects `storage: "opfs"` (via `examples/wasm-playground/opfs-session.js`
+and `examples/wasm-playground/opfs-storage.js`), the Dedicated Worker persists
+the database into an isolated OPFS subdirectory (`hawdb-playground/`) using
+synchronous `FileSystemSyncAccessHandle` I/O — without requiring `SharedArrayBuffer`
+or COOP/COEP headers:
+
+- **Portable snapshot format**: `Database::export_logical_dump_archive`,
+  `verify_logical_dump_archive`, and `Database::import_logical_dump_archive_with_config`
+  encode and restore HawDB's format-1 logical dump inside a single CRC32C-checksummed
+  `HWDUMP01` buffer (`QueryBridge.exportSnapshot()` / `QueryBridge.fromSnapshot()`).
+  Native `Database::open` still rejects disk paths on `wasm32-unknown-unknown`.
+- **Dual-slot atomic publication**: `opfs-storage.js` maintains `slot-a.hawdb`,
+  `slot-b.hawdb`, and a 64-byte dual-record `manifest.hawdb` (two alternating
+  32-byte `HWOPFS01` records holding generation, active slot, payload length,
+  payload CRC32, and header CRC32). Mutations only export and commit when
+  `QueryBridge.commitEpoch()` advances; read-only queries write zero bytes.
+  Each commit writes and flushes the inactive slot before flushing the next
+  alternating manifest slot. On reopen, recovery selects the highest-generation
+  valid slot, falls back to the previous generation if the newer slot or record
+  was torn, and **fails closed** (never wiping data) if a non-empty manifest
+  has no recoverable slot.
+- **Single-writer Web Locks exclusion**: `opfs-session.js` acquires a
+  non-blocking exclusive Web Lock (`navigator.locks.request("hawdb-wasm-opfs-playground", { ifAvailable: true })`)
+  before starting an OPFS Worker or running cleanup. A second tab, window, or
+  session on the same origin is refused immediately (`OPFS_LOCK_HELD`).
+- **Independent Cleanup Worker and browser lock retries**: Chrome throws
+  `NoModificationAllowedError` and Safari throws `InvalidStateError` while a
+  closing Worker is still releasing `FileSystemSyncAccessHandle` locks. Opening
+  and cleanup retry both errors with bounded deadlines (3 s on open, 15 s on
+  cleanup, 100 ms interval) and preserve the browser error on timeout. Clean
+  `close()` closes every sync handle inside the Worker before terminating and
+  releasing the Web Lock while keeping OPFS data. Destructive `discard()`
+  (**Clear OPFS**) terminates the main Worker **while keeping the Web Lock
+  held**, spawns `examples/wasm-playground/storage-cleanup-worker.js` to probe
+  every file under `hawdb-playground/` until unlocked, recursively deletes only
+  that subdirectory, verifies `NotFoundError`, and only then releases the Web
+  Lock so sibling OPFS root files remain untouched.
+- **Durability boundary**: OPFS snapshot persistence survives browser reloads
+  on the same origin for a single writer tab. It is an experimental browser
+  playground capability, not a native power-loss-qualified storage engine.
 
 ### Static release packaging and preview
 
@@ -158,17 +208,20 @@ After building and serving the page, run in the browser's developer console:
 
 ```js
 await (await import("./smoke.js")).runSmoke()
+await (await import("./smoke.js")).runOpfsSmoke()
 ```
 
-This creates a separate real Worker and in-memory database, submits requests
-before initialization completes, and checks serial write/read ordering,
+`runSmoke()` creates a separate real Worker and in-memory database, submits
+requests before initialization completes, and checks serial write/read ordering,
 compiled `WebAssembly.Module` reuse and isolation across a fresh Worker,
 relationship traversal, int64 precision, scalar/null/graph values,
 parse/protocol error recovery, input admission, and result-limit failure with
-subsequent recovery. It terminates its Worker afterward and returns the
-browser user agent and request count. To check the page itself, submit the
-three examples, an invalid query followed by a valid query, and then choose
-**New instance** or reload and read again to confirm empty rows.
+subsequent recovery. `runOpfsSmoke()` exercises an isolated OPFS smoke
+directory, verifying dual-slot snapshot persistence on writes, zero OPFS writes
+on read-only queries, Web Locks single-writer exclusion on concurrent open and
+cleanup, `close()` + reopen recovery of graph and `int64` precision,
+`discard()` cleanup via `storage-cleanup-worker.js`, and preservation of
+sibling OPFS root files.
 
 On 2026-10-02, the initial playground (`d320f426`) was exercised in Chrome
 155 on macOS ARM64: the Worker smoke returned `passed` for 267 requests. On
@@ -179,12 +232,20 @@ and a `no-store` `application/octet-stream` MIME-fallback server: first
 initialization, create/read (`9223372036854775807`), explicit **New instance**
 reset reusing the cached `WebAssembly.Module` with zero extra `.wasm` fetches
 and empty post-reset reads, and `runSmoke()` (267 requests including cached
-module reuse/isolation across a second Worker) all passed. JavaScript
-regressions (Node.js 22 or newer, owned by `.github/workflows/wasm-playground.yml`)
-and packager regressions (owned by `//:wasm_playground_package_script_test` in
-`//:hawdb_unit_tests`) are available with:
+module reuse/isolation across a second Worker) all passed. On 2026-12-07, the
+OPFS-enabled playground packaged with `package-wasm-playground.py` (12 assets)
+was exercised in headless Chrome `158.0.8127.108` on macOS ARM64: `runSmoke()`
+(267 requests), `runOpfsSmoke()`, real page UI OPFS write (`gen 1`, 1531 B) ->
+second-tab Web Lock refusal (`already open in another tab`) -> full page reload
+recovery (`9223372036854775807` intact, read-only query skipping OPFS write) ->
+**Clear OPFS** via Cleanup Worker returning empty rows all passed with zero
+console errors. JavaScript regressions (Node.js 22 or newer, owned by
+`.github/workflows/wasm-playground.yml`) and packager regressions (owned by
+`//:wasm_playground_package_script_test` in `//:hawdb_unit_tests`) are
+available with:
 
 ```sh
+cargo test --locked -p hawdb --no-default-features --lib logical_dump::
 cargo test --locked -p hawdb --no-default-features --example wasm_playground
 bazel test //:hawdb_wasm_playground_bridge_tests //:hawdb_in_memory_portable_tests //:wasm_playground_package_script_test
 node --test examples/wasm-playground/worker.test.js
@@ -324,9 +385,12 @@ native regression or recovery coverage.
 - Memory/result limits remain enforced. Disk spill returns an explicit error,
   so queries that cannot complete within memory do not return partial success.
   In-memory mode does not promise every query will fit within the configured budget.
-- Persistent storage, OPFS/IndexedDB, snapshots, full-text/vector search,
-  background maintenance, Tokio, and multi-tab access are outside this initial
-  target. Use `--no-default-features`; native defaults remain unchanged.
+- Native disk `Database::open*` storage, IndexedDB, full-text/vector search,
+  background maintenance, Tokio, and multi-tab writers are outside this target.
+  The playground's optional OPFS mode persists portable `HWDUMP01` logical-dump
+  snapshots across reloads for a single writer tab via Web Locks and is not a
+  native power-loss durability guarantee. Use `--no-default-features`; native
+  defaults remain unchanged.
 - Panic recovery, bundle-size targets, native performance parity, and production
   compatibility are not promised. This work does not authorize HawDB in stable
   Mem release artifacts.

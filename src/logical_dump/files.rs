@@ -244,10 +244,17 @@ pub(super) fn sync_directory(path: &Path) -> Result<()> {
 
 /// A JSON Lines (or single JSON document) file being written into a stage,
 /// hashed as it is written.
+enum WriterBackend {
+    File {
+        path: PathBuf,
+        writer: BufWriter<File>,
+    },
+    Memory(Vec<u8>),
+}
+
 pub(super) struct HashedWriter {
     relative: String,
-    path: PathBuf,
-    writer: BufWriter<File>,
+    backend: WriterBackend,
     hasher: IntegrityHasher,
     bytes: u64,
     records: u64,
@@ -263,12 +270,24 @@ impl HashedWriter {
             .map_err(|error| io_error("create", &path, error))?;
         Ok(Self {
             relative,
-            path,
-            writer: BufWriter::with_capacity(1 << 16, file),
+            backend: WriterBackend::File {
+                path,
+                writer: BufWriter::with_capacity(1 << 16, file),
+            },
             hasher: IntegrityHasher::new(),
             bytes: 0,
             records: 0,
         })
+    }
+
+    pub(super) fn create_in_memory(relative: String) -> Self {
+        Self {
+            relative,
+            backend: WriterBackend::Memory(Vec::new()),
+            hasher: IntegrityHasher::new(),
+            bytes: 0,
+            records: 0,
+        }
     }
 
     pub(super) fn records(&self) -> u64 {
@@ -276,9 +295,16 @@ impl HashedWriter {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .write_all(bytes)
-            .map_err(|error| io_error("write", &self.path, error))?;
+        match &mut self.backend {
+            WriterBackend::File { path, writer } => {
+                writer
+                    .write_all(bytes)
+                    .map_err(|error| io_error("write", path, error))?;
+            }
+            WriterBackend::Memory(buffer) => {
+                buffer.extend_from_slice(bytes);
+            }
+        }
         self.hasher.update(bytes);
         self.bytes += bytes.len() as u64;
         Ok(())
@@ -313,14 +339,28 @@ impl HashedWriter {
         self.write_bytes(&bytes)
     }
 
-    /// Flushes and synchronizes the file and returns its manifest entry.
-    pub(super) fn finish(self, kind: FileKind, table: Option<String>) -> Result<FileEntry> {
-        let file = self
-            .writer
-            .into_inner()
-            .map_err(|error| io_error("flush", &self.path, error.into_error()))?;
-        file.sync_all()
-            .map_err(|error| io_error("synchronize", &self.path, error))?;
+    /// Flushes and synchronizes the file (or stores it into an in-memory map)
+    /// and returns its manifest entry.
+    pub(super) fn finish_into(
+        self,
+        memory_sink: Option<&mut std::collections::BTreeMap<String, Vec<u8>>>,
+        kind: FileKind,
+        table: Option<String>,
+    ) -> Result<FileEntry> {
+        match self.backend {
+            WriterBackend::File { path, writer } => {
+                let file = writer
+                    .into_inner()
+                    .map_err(|error| io_error("flush", &path, error.into_error()))?;
+                file.sync_all()
+                    .map_err(|error| io_error("synchronize", &path, error))?;
+            }
+            WriterBackend::Memory(buffer) => {
+                if let Some(sink) = memory_sink {
+                    sink.insert(self.relative.clone(), buffer);
+                }
+            }
+        }
         Ok(FileEntry {
             path: self.relative,
             kind,
@@ -334,11 +374,15 @@ impl HashedWriter {
             sha256: self.hasher.finish().sha256.to_string(),
         })
     }
+
+    pub(super) fn finish(self, kind: FileKind, table: Option<String>) -> Result<FileEntry> {
+        self.finish_into(None, kind, table)
+    }
 }
 
-/// A dump-relative path from the manifest, accepted only in the shapes this
-/// format writes: `schema.json` or `data/<name>` with a plain file name.
-pub(super) fn resolve_entry_path(root: &Path, relative: &str) -> Result<PathBuf> {
+/// Validates a dump-relative path accepted by format 1: `manifest.json`,
+/// `schema.json`, or `data/<name>` with a plain file name.
+pub(super) fn validate_entry_path(relative: &str) -> Result<()> {
     let valid_name = |name: &str| {
         !name.is_empty()
             && name != "."
@@ -357,7 +401,20 @@ pub(super) fn resolve_entry_path(root: &Path, relative: &str) -> Result<PathBuf>
             "manifest file path {relative:?} is not a dump-relative file name"
         )));
     }
+    Ok(())
+}
+
+/// A dump-relative path from the manifest, accepted only in the shapes this
+/// format writes: `schema.json` or `data/<name>` with a plain file name.
+pub(super) fn resolve_entry_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    validate_entry_path(relative)?;
     Ok(root.join(relative))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DumpSource<'a> {
+    Directory(&'a Path),
+    Memory(&'a std::collections::BTreeMap<String, Vec<u8>>),
 }
 
 /// Reads a whole metadata document, refusing oversized files.
@@ -374,6 +431,24 @@ pub(super) fn read_metadata(path: &Path) -> Result<Vec<u8>> {
         )));
     }
     Ok(bytes)
+}
+
+pub(super) fn read_source_metadata(source: DumpSource<'_>, relative: &str) -> Result<Vec<u8>> {
+    validate_entry_path(relative)?;
+    match source {
+        DumpSource::Directory(root) => read_metadata(&root.join(relative)),
+        DumpSource::Memory(files) => {
+            let bytes = files.get(relative).ok_or_else(|| {
+                malformed(format!("logical dump archive is missing {relative:?}"))
+            })?;
+            if bytes.len() as u64 > MAX_METADATA_BYTES {
+                return Err(malformed(format!(
+                    "{relative} exceeds the {MAX_METADATA_BYTES}-byte metadata limit"
+                )));
+            }
+            Ok(bytes.clone())
+        }
+    }
 }
 
 /// Verifies a whole-file entry (length and SHA-256) before it is used.
@@ -394,14 +469,24 @@ fn checksum_mismatch(entry: &FileEntry) -> HawDBError {
     ))
 }
 
+enum ReaderBackend<'a> {
+    File {
+        path: PathBuf,
+        reader: BufReader<File>,
+    },
+    Memory {
+        label: &'a str,
+        reader: std::io::Cursor<&'a [u8]>,
+    },
+}
+
 /// Streams the records of one data file. The caller must call
 /// [`RecordReader::finish`] after the last record: the file's length, record
 /// count and SHA-256 are only known to match at the end, and the import is
 /// published only after every file finished.
 pub(super) struct RecordReader<'a> {
     entry: &'a FileEntry,
-    path: PathBuf,
-    reader: BufReader<File>,
+    backend: ReaderBackend<'a>,
     hasher: IntegrityHasher,
     bytes: u64,
     records: u64,
@@ -409,13 +494,30 @@ pub(super) struct RecordReader<'a> {
 }
 
 impl<'a> RecordReader<'a> {
-    pub(super) fn open(root: &Path, entry: &'a FileEntry) -> Result<Self> {
-        let path = resolve_entry_path(root, &entry.path)?;
-        let file = File::open(&path).map_err(|error| io_error("open", &path, error))?;
+    pub(super) fn open_source(source: DumpSource<'a>, entry: &'a FileEntry) -> Result<Self> {
+        validate_entry_path(&entry.path)?;
+        let backend = match source {
+            DumpSource::Directory(root) => {
+                let path = resolve_entry_path(root, &entry.path)?;
+                let file = File::open(&path).map_err(|error| io_error("open", &path, error))?;
+                ReaderBackend::File {
+                    path,
+                    reader: BufReader::with_capacity(1 << 16, file),
+                }
+            }
+            DumpSource::Memory(files) => {
+                let bytes = files.get(&entry.path).ok_or_else(|| {
+                    malformed(format!("logical dump archive is missing {:?}", entry.path))
+                })?;
+                ReaderBackend::Memory {
+                    label: entry.path.as_str(),
+                    reader: std::io::Cursor::new(bytes.as_slice()),
+                }
+            }
+        };
         Ok(Self {
             entry,
-            path,
-            reader: BufReader::with_capacity(1 << 16, file),
+            backend,
             hasher: IntegrityHasher::new(),
             bytes: 0,
             records: 0,
@@ -425,10 +527,16 @@ impl<'a> RecordReader<'a> {
 
     pub(super) fn next_record(&mut self) -> Result<Option<serde_json::Value>> {
         self.line.clear();
-        let read = (&mut self.reader)
-            .take(MAX_RECORD_BYTES + 1)
-            .read_until(b'\n', &mut self.line)
-            .map_err(|error| io_error("read", &self.path, error))?;
+        let read = match &mut self.backend {
+            ReaderBackend::File { path, reader } => reader
+                .take(MAX_RECORD_BYTES + 1)
+                .read_until(b'\n', &mut self.line)
+                .map_err(|error| io_error("read", path, error))?,
+            ReaderBackend::Memory { label, reader } => reader
+                .take(MAX_RECORD_BYTES + 1)
+                .read_until(b'\n', &mut self.line)
+                .map_err(|error| io_error("read", Path::new(label), error))?,
+        };
         if read == 0 {
             return Ok(None);
         }

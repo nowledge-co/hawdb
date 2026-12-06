@@ -19,6 +19,21 @@ import test from "node:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { createWorkerClient } from "./client.js";
 import {
+  clearPersistentStorage,
+  openPlaygroundSession,
+  persistentStorageAvailable,
+} from "./opfs-session.js";
+import {
+  clearOpfsDirectory,
+  crc32,
+  decodeManifestSlot,
+  encodeManifestSlot,
+  MANIFEST_FILENAME,
+  MANIFEST_RECORD_BYTES,
+  openOpfsStore,
+  SLOT_FILENAMES,
+} from "./opfs-storage.js";
+import {
   compileWasmModule,
   createModuleCache,
   hasWasmContentType,
@@ -383,4 +398,457 @@ test("the shared client runs the real wire protocol over Node worker_threads", a
     client.close();
     await worker.terminate();
   }
+});
+
+function domError(name, message = name) {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+function createFakeOpfsRoot() {
+  function makeFileNode() {
+    return {
+      kind: "file",
+      bytes: new Uint8Array(0),
+      locked: false,
+      transientLockErrors: [],
+    };
+  }
+  function makeDirNode() {
+    return {
+      kind: "directory",
+      children: new Map(),
+    };
+  }
+
+  function wrapFile(node) {
+    return {
+      kind: "file",
+      async createSyncAccessHandle() {
+        if (node.transientLockErrors.length > 0) {
+          throw domError(node.transientLockErrors.shift(), "Simulated browser lock contention.");
+        }
+        if (node.locked) {
+          throw domError("NoModificationAllowedError", "File handle is already open.");
+        }
+        node.locked = true;
+        let closed = false;
+        const ensureOpen = () => { if (closed) throw domError("InvalidStateError", "Handle closed."); };
+        return {
+          getSize() {
+            ensureOpen();
+            return node.bytes.byteLength;
+          },
+          read(target, { at = 0 } = {}) {
+            ensureOpen();
+            const available = Math.max(0, Math.min(target.byteLength, node.bytes.byteLength - at));
+            target.set(node.bytes.subarray(at, at + available), 0);
+            return available;
+          },
+          write(source, { at = 0 } = {}) {
+            ensureOpen();
+            const end = at + source.byteLength;
+            if (end > node.bytes.byteLength) {
+              const resized = new Uint8Array(end);
+              resized.set(node.bytes, 0);
+              node.bytes = resized;
+            }
+            node.bytes.set(source, at);
+            return source.byteLength;
+          },
+          truncate(size) {
+            ensureOpen();
+            const resized = new Uint8Array(size);
+            resized.set(node.bytes.subarray(0, Math.min(size, node.bytes.byteLength)), 0);
+            node.bytes = resized;
+          },
+          flush() {
+            ensureOpen();
+          },
+          close() {
+            if (closed) return;
+            closed = true;
+            node.locked = false;
+          },
+        };
+      },
+    };
+  }
+
+  function wrapDir(node) {
+    return {
+      kind: "directory",
+      _node: node,
+      async getDirectoryHandle(name, { create = false } = {}) {
+        let child = node.children.get(name);
+        if (!child) {
+          if (!create) throw domError("NotFoundError", `Missing directory ${name}`);
+          child = makeDirNode();
+          node.children.set(name, child);
+        }
+        if (child.kind !== "directory") throw domError("TypeMismatchError");
+        return wrapDir(child);
+      },
+      async getFileHandle(name, { create = false } = {}) {
+        let child = node.children.get(name);
+        if (!child) {
+          if (!create) throw domError("NotFoundError", `Missing file ${name}`);
+          child = makeFileNode();
+          node.children.set(name, child);
+        }
+        if (child.kind !== "file") throw domError("TypeMismatchError");
+        return wrapFile(child);
+      },
+      async *entries() {
+        for (const [name, child] of node.children.entries()) {
+          yield [name, child.kind === "directory" ? wrapDir(child) : wrapFile(child)];
+        }
+      },
+      async removeEntry(name, { recursive = false } = {}) {
+        const child = node.children.get(name);
+        if (!child) throw domError("NotFoundError", `Missing entry ${name}`);
+        if (child.kind === "directory" && child.children.size > 0 && !recursive) {
+          throw domError("InvalidModificationError");
+        }
+        node.children.delete(name);
+      },
+    };
+  }
+
+  const rootNode = makeDirNode();
+  return { rootNode, root: wrapDir(rootNode) };
+}
+
+function createFakeLocks() {
+  const held = new Set();
+  return {
+    held,
+    async request(name, options, callback) {
+      if (held.has(name)) {
+        if (options?.ifAvailable) return callback(null);
+        throw new Error("Blocking lock wait not expected in tests.");
+      }
+      held.add(name);
+      try {
+        return await callback({ name, mode: options?.mode ?? "exclusive" });
+      } finally {
+        held.delete(name);
+      }
+    },
+  };
+}
+
+test("OPFS dual-slot store commits atomically, recovers from torn newer slot, and fails closed on total corruption", async () => {
+  const { rootNode, root } = createFakeOpfsRoot();
+
+  // Manifest slot codec rejects header corruption and invalid slots.
+  const encoded = encodeManifestSlot({
+    generation: 3n,
+    activeSlot: 1,
+    payloadLength: 10,
+    payloadCrc32: 0x12345678,
+  });
+  assert.deepEqual(decodeManifestSlot(encoded), {
+    generation: 3n,
+    activeSlot: 1,
+    payloadLength: 10,
+    payloadCrc32: 0x12345678,
+  });
+  const corruptedHeader = encoded.slice();
+  corruptedHeader[10] ^= 0x01;
+  assert.equal(decodeManifestSlot(corruptedHeader), null);
+
+  const store1 = await openOpfsStore({ rootDirectory: root });
+  assert.deepEqual(store1.load(), { snapshot: null, generation: 0n, activeSlot: null });
+  const snap1 = new TextEncoder().encode("HWDUMP01-gen1");
+  const snap2 = new TextEncoder().encode("HWDUMP01-gen2-longer");
+  const commit1 = store1.commit(snap1);
+  assert.equal(commit1.generation, 1n);
+  assert.equal(commit1.activeSlot, 0);
+  const commit2 = store1.commit(snap2);
+  assert.equal(commit2.generation, 2n);
+  assert.equal(commit2.activeSlot, 1);
+  store1.close();
+
+  // Clean reopen loads generation 2.
+  const store2 = await openOpfsStore({ rootDirectory: root });
+  const loaded2 = store2.load();
+  assert.equal(loaded2.generation, 2n);
+  assert.equal(loaded2.activeSlot, 1);
+  assert.deepEqual(loaded2.snapshot, snap2);
+  store2.close();
+
+  // Simulate a torn newer payload (gen 2 slot 1 corrupted): must fall back to gen 1!
+  const dirNode = rootNode.children.get("hawdb-playground");
+  const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
+  const savedSlotB = slotBNode.bytes.slice();
+  slotBNode.bytes[0] ^= 0xff;
+  const storeFallback = await openOpfsStore({ rootDirectory: root });
+  const recovered = storeFallback.load();
+  assert.equal(recovered.generation, 1n);
+  assert.equal(recovered.activeSlot, 0);
+  assert.deepEqual(recovered.snapshot, snap1);
+  storeFallback.close();
+
+  // Simulate torn newer manifest record (offset 0 = gen 2): still falls back to gen 1 at offset 32.
+  slotBNode.bytes = savedSlotB;
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  manifestNode.bytes[0] ^= 0xff;
+  const storeManifestFallback = await openOpfsStore({ rootDirectory: root });
+  assert.equal(storeManifestFallback.load().generation, 1n);
+  storeManifestFallback.close();
+
+  // Corrupt BOTH manifest slots: must fail closed and NOT wipe or return empty.
+  manifestNode.bytes[MANIFEST_RECORD_BYTES] ^= 0xff;
+  const storeCorrupt = await openOpfsStore({ rootDirectory: root });
+  assert.throws(() => storeCorrupt.load(), /no valid snapshot slot could be recovered/);
+  storeCorrupt.close();
+});
+
+test("OPFS open and cleanup retry Chrome NoModificationAllowedError and Safari InvalidStateError and preserve sibling files", async () => {
+  const { rootNode, root } = createFakeOpfsRoot();
+  const sibling = await root.getFileHandle("other-app.txt", { create: true });
+  const siblingHandle = await sibling.createSyncAccessHandle();
+  siblingHandle.write(new TextEncoder().encode("keep-me"), { at: 0 });
+  siblingHandle.close();
+
+  // Seed playground files.
+  const seeded = await openOpfsStore({ rootDirectory: root });
+  seeded.commit(new TextEncoder().encode("payload"));
+  seeded.close();
+
+  // Inject Chrome + Safari transient lock errors on manifest and slot-a.
+  const dirNode = rootNode.children.get("hawdb-playground");
+  dirNode.children.get(MANIFEST_FILENAME).transientLockErrors.push("NoModificationAllowedError");
+  dirNode.children.get(SLOT_FILENAMES[0]).transientLockErrors.push("InvalidStateError");
+
+  let clock = 0;
+  const sleeps = [];
+  const reopened = await openOpfsStore({
+    rootDirectory: root,
+    lockWaitMs: 500,
+    intervalMs: 50,
+    now: () => clock,
+    sleep: async (ms) => { sleeps.push(ms); clock += ms; },
+  });
+  assert.equal(reopened.load().generation, 1n);
+  assert.deepEqual(sleeps, [50, 50]);
+  reopened.close();
+
+  // Verify timeout preserves the original browser lock error name.
+  dirNode.children.get(MANIFEST_FILENAME).transientLockErrors.push(
+    "InvalidStateError",
+    "InvalidStateError",
+    "InvalidStateError",
+  );
+  let timeoutClock = 0;
+  await assert.rejects(
+    openOpfsStore({
+      rootDirectory: root,
+      lockWaitMs: 60,
+      intervalMs: 40,
+      now: () => timeoutClock,
+      sleep: async (ms) => { timeoutClock += ms; },
+    }),
+    (error) => error.name === "InvalidStateError",
+  );
+  dirNode.children.get(MANIFEST_FILENAME).transientLockErrors.length = 0;
+
+  // Cleanup probes all files with Chrome/Safari retry, deletes only hawdb-playground, preserves sibling.
+  dirNode.children.get(SLOT_FILENAMES[1]).transientLockErrors.push(
+    "NoModificationAllowedError",
+    "InvalidStateError",
+  );
+  let cleanupClock = 0;
+  const report = await clearOpfsDirectory({
+    rootDirectory: root,
+    lockWaitMs: 1000,
+    intervalMs: 50,
+    now: () => cleanupClock,
+    sleep: async (ms) => { cleanupClock += ms; },
+  });
+  assert.deepEqual(report, { removed: true, probedFiles: 3 });
+  assert.equal(rootNode.children.has("hawdb-playground"), false);
+  assert.equal(rootNode.children.has("other-app.txt"), true);
+
+  // Idempotent when directory is already absent.
+  const secondClear = await clearOpfsDirectory({ rootDirectory: root });
+  assert.deepEqual(secondClear, { removed: false, probedFiles: 0 });
+
+  // Rejects invalid directory names.
+  await assert.rejects(clearOpfsDirectory({ rootDirectory: root, directoryName: "../escape" }), /Invalid OPFS directory/);
+});
+
+test("opfs-session enforces single-writer Web Lock, clean close, and lock-held Cleanup Worker discard", async () => {
+  const locks = createFakeLocks();
+  assert.equal(persistentStorageAvailable({ nav: { storage: { getDirectory() {} }, locks } }), true);
+  assert.equal(persistentStorageAvailable({ nav: { storage: {} } }), false);
+
+  const events = [];
+  function createInProcessWorker() {
+    const worker = {
+      terminated: false,
+      onmessage: null,
+      postMessage(message) {
+        events.push(`main:${message.type}`);
+        queueMicrotask(() => {
+          if (message.type === "initialize") {
+            worker.onmessage?.({
+              data: { id: message.id, status: "ready", storage: message.storage, restored: false, generation: "0" },
+            });
+          } else if (message.type === "close") {
+            worker.onmessage?.({ data: { id: message.id, status: "closed" } });
+          } else {
+            worker.onmessage?.({ data: { id: message.id, status: "ok", columns: [], rows: [] } });
+          }
+        });
+      },
+      terminate() {
+        this.terminated = true;
+        events.push("main:terminate");
+      },
+    };
+    return worker;
+  }
+
+  function createInProcessCleanupWorker() {
+    const worker = {
+      terminated: false,
+      onmessage: null,
+      postMessage(message) {
+        events.push(`cleanup:${message.op}:lockHeld=${locks.held.has("test-lock")}`);
+        queueMicrotask(() => {
+          worker.onmessage?.({ data: { ok: true, removed: true, probedFiles: 3 } });
+        });
+      },
+      terminate() {
+        this.terminated = true;
+        events.push("cleanup:terminate");
+      },
+    };
+    return worker;
+  }
+
+  const session = await openPlaygroundSession({
+    storage: "opfs",
+    lockName: "test-lock",
+    locks,
+    createWorker: createInProcessWorker,
+    createCleanupWorker: createInProcessCleanupWorker,
+  });
+  assert.equal(locks.held.has("test-lock"), true);
+
+  // Second concurrent open and concurrent clear must both be refused.
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      lockName: "test-lock",
+      locks,
+      createWorker: createInProcessWorker,
+    }),
+    (error) => error.code === "OPFS_LOCK_HELD",
+  );
+  await assert.rejects(
+    clearPersistentStorage({
+      lockName: "test-lock",
+      locks,
+      createCleanupWorker: createInProcessCleanupWorker,
+    }),
+    (error) => error.code === "OPFS_LOCK_HELD",
+  );
+
+  // Clean close sends close to Worker, terminates, releases Web Lock without calling cleanup.
+  await session.close();
+  assert.equal(locks.held.has("test-lock"), false);
+  assert.deepEqual(events, ["main:initialize", "main:close", "main:terminate"]);
+
+  // Reopen and discard: must terminate main Worker and run Cleanup Worker WHILE Web Lock stays held!
+  events.length = 0;
+  const session2 = await openPlaygroundSession({
+    storage: "opfs",
+    lockName: "test-lock",
+    locks,
+    createWorker: createInProcessWorker,
+    createCleanupWorker: createInProcessCleanupWorker,
+  });
+  const cleanupReport = await session2.discard();
+  assert.deepEqual(cleanupReport, { removed: true, probedFiles: 3 });
+  assert.equal(locks.held.has("test-lock"), false);
+  assert.deepEqual(events, [
+    "main:initialize",
+    "main:terminate",
+    "cleanup:clear:lockHeld=true",
+    "cleanup:terminate",
+  ]);
+});
+
+test("worker-runtime persists OPFS snapshots only when commitEpoch advances and closes handles on close/failure", async () => {
+  const { root } = createFakeOpfsRoot();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function makeFakeBridge(initialItems = []) {
+    const items = [...initialItems];
+    let epoch = BigInt(items.length);
+    return {
+      commitEpoch: () => epoch,
+      exportSnapshot: () => encoder.encode(JSON.stringify(items)),
+      execute(query) {
+        if (query.startsWith("WRITE:")) {
+          items.push(query.slice(6));
+          epoch += 1n;
+          return JSON.stringify({ status: "ok", columns: [], rows: [] });
+        }
+        return JSON.stringify({ status: "ok", columns: ["items"], rows: [[items]] });
+      },
+    };
+  }
+
+  let openedStore;
+  const out1 = [];
+  const handle1 = createQueryHandler({
+    initialize: () => {},
+    createBridge: () => makeFakeBridge(),
+    createBridgeFromSnapshot: (bytes) => makeFakeBridge(JSON.parse(decoder.decode(bytes))),
+    openStore: async ({ directory }) => {
+      openedStore = await openOpfsStore({ rootDirectory: root, directoryName: directory });
+      return openedStore;
+    },
+    postMessage: (msg) => out1.push(msg),
+  });
+
+  await handle1({ data: { id: 1, type: "initialize", storage: "opfs", directory: "hawdb-playground" } });
+  await handle1({ data: { id: 2, type: "execute", query: "READ" } });
+  await handle1({ data: { id: 3, type: "execute", query: "WRITE:alpha" } });
+  await handle1({ data: { id: 4, type: "execute", query: "READ" } });
+  await handle1({ data: { id: 5, type: "close" } });
+
+  assert.equal(out1[0].status, "ready");
+  assert.equal(out1[0].restored, false);
+  assert.equal(out1[1].persisted, undefined);
+  assert.equal(out1[2].persisted.generation, "1");
+  assert.equal(out1[3].persisted, undefined);
+  assert.equal(out1[4].status, "closed");
+  assert.equal(openedStore.closed, true);
+
+  // Reopen in a second Worker handler and verify snapshot recovery.
+  const out2 = [];
+  const handle2 = createQueryHandler({
+    initialize: () => {},
+    createBridge: () => assert.fail("Expected restore from OPFS snapshot."),
+    createBridgeFromSnapshot: (bytes) => makeFakeBridge(JSON.parse(decoder.decode(bytes))),
+    openStore: ({ directory }) => openOpfsStore({ rootDirectory: root, directoryName: directory }),
+    postMessage: (msg) => out2.push(msg),
+  });
+  await handle2({ data: { id: 1, type: "initialize", storage: "opfs", directory: "hawdb-playground" } });
+  await handle2({ data: { id: 2, type: "execute", query: "READ" } });
+  await handle2({ data: { id: 3, type: "close" } });
+
+  assert.equal(out2[0].status, "ready");
+  assert.equal(out2[0].restored, true);
+  assert.equal(out2[0].generation, "1");
+  assert.deepEqual(out2[1].rows, [[["alpha"]]]);
+  assert.equal(out2[2].status, "closed");
+  assert.equal(crc32(encoder.encode("123456789")), 0xcbf43926);
 });
