@@ -59,3 +59,8 @@ hawdb-vector-projection = { path = "../vector-projection", version = "0.44.0" }
 name = "diskann_search_hotpaths"
 harness = false
 required-features = ["vector-search"]
+
+[[bench]]
+name = "lexical_bm25_hotpaths"
+harness = false
+required-features = ["full-text-search"]
