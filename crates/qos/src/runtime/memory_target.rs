@@ -10,11 +10,26 @@ use std::sync::Weak;
 
 const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
+type TargetHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+struct AfterRecoveryUnlockHook(Mutex<Option<TargetHook>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for AfterRecoveryUnlockHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AfterRecoveryUnlockHook(..)")
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct GovernorMemoryTarget {
     governor: Weak<RuntimeGovernorInner>,
     current_shift: AtomicU8,
     recovery: Mutex<Recovery>,
+    #[cfg(test)]
+    after_recovery_unlock: AfterRecoveryUnlockHook,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +60,8 @@ impl GovernorMemoryTarget {
             governor: Arc::downgrade(governor),
             current_shift: AtomicU8::new(0),
             recovery: Mutex::new(Recovery::default()),
+            #[cfg(test)]
+            after_recovery_unlock: AfterRecoveryUnlockHook(Mutex::new(None)),
         }
     }
 }
@@ -70,8 +87,21 @@ impl RuntimeMemoryTarget for GovernorMemoryTarget {
                 0
             });
         }
-        let shift = mutex_lock(&self.recovery).observe(shift, Instant::now());
-        self.current_shift.store(shift as u8, Ordering::Release);
+        let shift = {
+            let mut recovery = mutex_lock(&self.recovery);
+            let shift = recovery.observe(shift, Instant::now());
+            // Publish the cached shift before releasing `recovery` so an older
+            // observation can never overwrite a newer transition out of order.
+            self.current_shift.store(shift as u8, Ordering::Release);
+            shift
+        };
+        #[cfg(test)]
+        {
+            let hook = mutex_lock(&self.after_recovery_unlock.0).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         hard_limit >> shift
     }
 }
@@ -239,5 +269,67 @@ mod tests {
                 4096
             );
         });
+    }
+
+    #[test]
+    fn concurrent_normal_relief_cannot_overwrite_newer_elevated_shift() {
+        let normal_resources = RuntimeResourceSnapshot::from_parts(
+            crate::RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+            crate::RuntimeMemorySnapshot::from_limits(
+                Some(1 << 30),
+                Some(1 << 30),
+                None,
+                None,
+                None,
+            ),
+        );
+        let mut elevated_resources = normal_resources;
+        elevated_resources.memory.pressure = RuntimeMemoryPressure::Elevated;
+
+        let governor = RuntimeGovernor::new(
+            RuntimeGovernorConfig::shared_host(),
+            normal_resources,
+            IoConcurrencyBudget::new(4, 1),
+        );
+        let target = Arc::new(GovernorMemoryTarget::new(&governor.inner));
+
+        // Drive the target into Elevated (shift 1) and age its relief timestamp
+        // so the next Normal observation relieves back to shift 0.
+        governor.update_resources(elevated_resources);
+        assert_eq!(target.target_bytes(4096), 2048);
+        governor.update_resources(normal_resources);
+        {
+            let mut recovery = mutex_lock(&target.recovery);
+            recovery.relief_since =
+                Some(Instant::now() - RECOVERY_DELAY - Duration::from_millis(1));
+        }
+
+        // Thread A relieves Normal -> shift 0 and pauses immediately after
+        // releasing `recovery`. While A is paused, Thread B observes Elevated
+        // (shift 1) and pressure returns to Normal. Because A already published
+        // shift 0 inside the `recovery` critical section, resuming A must not
+        // clobber B's newer shift 1.
+        let (a_unlocked_tx, a_unlocked_rx) = std::sync::mpsc::channel::<()>();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<()>();
+        *mutex_lock(&target.after_recovery_unlock.0) = Some(Box::new(move || {
+            a_unlocked_tx.send(()).unwrap();
+            b_done_rx.recv().unwrap();
+        }));
+
+        let target_a = Arc::clone(&target);
+        let thread_a = std::thread::spawn(move || target_a.target_bytes(4096));
+
+        a_unlocked_rx.recv().unwrap();
+        governor.update_resources(elevated_resources);
+        assert_eq!(target.target_bytes(4096), 2048);
+        governor.update_resources(normal_resources);
+        b_done_tx.send(()).unwrap();
+
+        assert_eq!(thread_a.join().unwrap(), 4096);
+
+        // Hysteresis must still hold on the next Normal call: current_shift is 1
+        // and the new relief interval has not elapsed.
+        assert_eq!(target.current_shift.load(Ordering::Acquire), 1);
+        assert_eq!(target.target_bytes(4096), 2048);
     }
 }
