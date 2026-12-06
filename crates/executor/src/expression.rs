@@ -49,7 +49,8 @@ pub(crate) use key::{
 };
 pub use predicate::*;
 pub(crate) use projection::{
-    prepare_borrowed_projection, push_borrowed_projection, SmallBorrowedProjection,
+    prepare_borrowed_projection, projection_preparation_bytes, push_borrowed_projection,
+    SmallBorrowedProjection,
 };
 pub(crate) use simple_case::PreparedProjectionExpressions;
 pub use value::*;

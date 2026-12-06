@@ -34,9 +34,11 @@ pub(super) fn stream_node_scan_batches(
         "NodeScanExec output",
         context.memory.batch_payload_bytes,
     );
-    let mut predicate = |binding: &Binding| match filter {
-        Some((predicate, _)) => evaluate_predicate_observed(
-            predicate,
+    let prepared_predicate = filter.map(|(predicate, _)| {
+        crate::expression::PreparedPredicate::new(predicate, context.catalog)
+    });
+    let mut predicate = |binding: &Binding| match prepared_predicate.as_ref() {
+        Some(predicate) => predicate.evaluate_with_context(
             context.catalog,
             context.store,
             binding,
@@ -78,6 +80,16 @@ pub(super) fn stream_node_projection_scan_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_node_projection_scan_batches_filtered(spec, context, execution_limit, None, emit)
+}
+
+pub(super) fn stream_node_projection_scan_batches_filtered(
+    spec: NodeProjectionScanSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    post_filter: Option<crate::scan::BindingPredicate<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context
         .kernel_context()
         .source_account("NodeProjectionScanExec");
@@ -86,7 +98,7 @@ pub(super) fn stream_node_projection_scan_batches(
         "NodeProjectionScanExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_node_projection_scan_batches(
+    crate::scan::stream_node_projection_scan_batches_filtered(
         spec,
         NodeScanContext {
             catalog: context.catalog,
@@ -100,6 +112,7 @@ pub(super) fn stream_node_projection_scan_batches(
             task_context: context.task_context,
         },
         context.observer,
+        post_filter,
         emit,
     )
 }
@@ -113,17 +126,35 @@ pub(super) fn stream_index_node_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_seek_batches_filtered(
+        crate::scan::IndexNodeSeekSpec {
+            variable,
+            label,
+            property,
+            values,
+        },
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_index_node_seek_batches_filtered(
+    spec: crate::scan::IndexNodeSeekSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context.kernel_context().source_account("IndexNodeSeekExec");
     let batch_memory_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "IndexNodeSeekExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_index_node_seek_batches(
-        variable,
-        label,
-        property,
-        values,
+    crate::scan::stream_index_node_seek_batches_filtered(
+        spec,
         NodeScanContext {
             catalog: context.catalog,
             store: context.store,
@@ -136,6 +167,7 @@ pub(super) fn stream_index_node_seek_batches(
             task_context: context.task_context,
         },
         context.observer,
+        predicate,
         emit,
     )
 }
@@ -148,6 +180,26 @@ pub(super) fn stream_index_node_union_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_union_seek_batches_filtered(
+        variable,
+        label,
+        branches,
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_index_node_union_seek_batches_filtered(
+    variable: &str,
+    label: &str,
+    branches: &[hawdb_plan_cypher::ExactPropertySeekBranch],
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context
         .kernel_context()
         .source_account("IndexNodeUnionSeekExec");
@@ -156,7 +208,7 @@ pub(super) fn stream_index_node_union_seek_batches(
         "IndexNodeUnionSeekExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_index_node_union_seek_batches(
+    crate::scan::stream_index_node_union_seek_batches_filtered(
         variable,
         label,
         branches,
@@ -172,16 +224,18 @@ pub(super) fn stream_index_node_union_seek_batches(
             task_context: context.task_context,
         },
         context.observer,
+        predicate,
         emit,
     )
 }
 
-pub(super) fn stream_node_access_batches(
+pub(super) fn stream_node_access_batches_filtered(
     variable: &str,
     label: &str,
     access: &hawdb_plan_cypher::NodeProjectionAccess,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let memory_account = context.kernel_context().source_account("IndexNodeScanExec");
@@ -190,7 +244,7 @@ pub(super) fn stream_node_access_batches(
         "IndexNodeScanExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_node_access_batches(
+    crate::scan::stream_node_access_batches_filtered(
         variable,
         label,
         access,
@@ -205,6 +259,7 @@ pub(super) fn stream_node_access_batches(
             batch_rows: context.memory.batch_rows.get(),
             task_context: context.task_context,
         },
+        predicate,
         emit,
     )
 }
