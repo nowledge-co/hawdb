@@ -5,7 +5,7 @@
 
 use super::{insert_projected_value, ProjectedValue};
 use crate::binding::{binding_memory_bytes_with_values, Binding};
-use crate::pipeline::{AccountedBindingBatch, BatchControl, BindingBatch};
+use crate::pipeline::{AccountedBindingBatch, BatchControl, BindingBatch, FilteredBatchControl};
 use crate::{QueryMemoryAccount, QueryMemoryLease};
 use hawdb_core::{Result, Value};
 use hawdb_plan_cypher::{Projection, ProjectionExpression};
@@ -86,6 +86,35 @@ pub(crate) fn push_borrowed_projection<'a>(
             )
         },
         |values, layout| Binding::values(own_projection_values(values, layout)),
+        task_context,
+        emit,
+    )
+}
+
+/// Filtered variant of [`push_borrowed_projection`] that preserves borrowed
+/// size estimation, pre-materialization admission, and consumer-boundary
+/// release ordering before evaluating `filter` on the owned projected row.
+pub(crate) fn push_borrowed_projection_filtered<'a>(
+    output: &mut AccountedBindingBatch,
+    prepare: impl FnMut() -> Result<(BTreeMap<String, ProjectedValue<'a>>, QueryMemoryLease)>,
+    filter: &mut dyn FnMut(&Binding) -> Result<bool>,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<FilteredBatchControl> {
+    let empty = Binding::values(BTreeMap::new());
+    push_prepared_projection_filtered(
+        output,
+        prepare,
+        |values| {
+            binding_memory_bytes_with_values(
+                &empty,
+                values
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_ref())),
+            )
+        },
+        |values, layout| Binding::values(own_projection_values(values, layout)),
+        filter,
         task_context,
         emit,
     )
@@ -179,6 +208,50 @@ impl<'plan> SmallBorrowedProjection<'plan> {
             emit,
         )
     }
+
+    pub(crate) fn push_filtered<'a>(
+        &'a self,
+        output: &mut AccountedBindingBatch,
+        working: &QueryMemoryAccount,
+        mut evaluate: impl FnMut(&'a ProjectionExpression) -> Result<ProjectedValue<'a>>,
+        filter: &mut dyn FnMut(&Binding) -> Result<bool>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<FilteredBatchControl> {
+        let empty = Binding::values(BTreeMap::new());
+        push_prepared_projection_filtered(
+            output,
+            || {
+                let layout = working.reserve(self.preparation_bytes)?;
+                let mut values: SmallProjectionValues<'a> = Vec::with_capacity(self.items.len());
+                for item in self.items {
+                    values.push(evaluate(&item.expression)?);
+                }
+                Ok((values, layout))
+            },
+            |values| {
+                binding_memory_bytes_with_values(
+                    &empty,
+                    self.items
+                        .iter()
+                        .zip(values)
+                        .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                )
+            },
+            |values, layout| {
+                let owned = values
+                    .into_iter()
+                    .zip(self.items)
+                    .map(|(value, item)| (item.name.clone(), value.into_owned()))
+                    .collect();
+                drop(layout);
+                Binding::values(owned)
+            },
+            filter,
+            task_context,
+            emit,
+        )
+    }
 }
 
 fn push_prepared_projection<T>(
@@ -206,6 +279,38 @@ fn push_prepared_projection<T>(
     crate::pipeline::runtime_checkpoint(task_context)?;
     let control = output.push_generated(bytes, || own(values, layout), emit)?;
     if control == BatchControl::Continue {
+        crate::pipeline::runtime_checkpoint(task_context)?;
+    }
+    Ok(control)
+}
+
+fn push_prepared_projection_filtered<T>(
+    output: &mut AccountedBindingBatch,
+    mut prepare: impl FnMut() -> Result<(T, QueryMemoryLease)>,
+    estimate: impl Fn(&T) -> usize,
+    own: impl FnOnce(T, QueryMemoryLease) -> Binding,
+    filter: &mut dyn FnMut(&Binding) -> Result<bool>,
+    task_context: Option<&hawdb_core::RuntimeTaskContext>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<FilteredBatchControl> {
+    crate::pipeline::runtime_checkpoint(task_context)?;
+    let (mut values, mut layout) = prepare()?;
+    let mut bytes = estimate(&values);
+    output.check_row_size(bytes)?;
+    if !output.is_empty() && output.would_exceed_payload(bytes) {
+        drop(values);
+        drop(layout);
+        if output.emit(emit)? == BatchControl::Stop {
+            return Ok(FilteredBatchControl::Stop);
+        }
+        crate::pipeline::runtime_checkpoint(task_context)?;
+        (values, layout) = prepare()?;
+        bytes = estimate(&values);
+        output.check_row_size(bytes)?;
+    }
+    crate::pipeline::runtime_checkpoint(task_context)?;
+    let control = output.push_generated_if(bytes, || own(values, layout), filter, emit)?;
+    if control != FilteredBatchControl::Stop {
         crate::pipeline::runtime_checkpoint(task_context)?;
     }
     Ok(control)

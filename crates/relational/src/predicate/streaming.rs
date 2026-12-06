@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use super::{compare_row_fields, compare_value_refs, scalar::Scalar};
 use crate::query_value::{bind_sql_value, value_to_relational};
 use hawdb_core::{HawDBError, Result, Value};
+use hawdb_executor::{QueryMemoryAccount, QueryMemoryLease};
 use hawdb_sql::{ExprKind, SqlColumnRef, SqlComparisonOp, SqlLikeEscape, SqlPredicate};
 use hawdb_storage::relational::{
     RelationalScalarType, RelationalTableSchema, RelationalValue, RelationalValueRef,
@@ -30,6 +31,10 @@ pub struct BoundStreamingPredicate {
 }
 
 impl BoundStreamingPredicate {
+    /// Binds a streaming predicate without a memory account.
+    ///
+    /// Constant `IN` hash-set compilation is declined when no memory account is
+    /// provided so validation-only callers do not allocate unaccounted sets.
     pub fn bind(
         predicate: &SqlPredicate,
         parameters: &[Value],
@@ -37,8 +42,30 @@ impl BoundStreamingPredicate {
         table: &str,
         qualifier: &str,
     ) -> Result<Self> {
-        StreamingPredicate::bind(predicate, parameters, schema, table, qualifier)
-            .map(|root| Self { root })
+        Self::bind_with_memory_account(predicate, parameters, schema, table, qualifier, None)
+    }
+
+    /// Binds a streaming predicate, charging compiled constant `IN` hash sets
+    /// (table capacity and retained payloads) to `memory_account` before
+    /// allocation, or falling back to linear `IN` evaluation when admission is
+    /// unavailable or refused.
+    pub fn bind_with_memory_account(
+        predicate: &SqlPredicate,
+        parameters: &[Value],
+        schema: &RelationalTableSchema,
+        table: &str,
+        qualifier: &str,
+        memory_account: Option<&QueryMemoryAccount>,
+    ) -> Result<Self> {
+        StreamingPredicate::bind(
+            predicate,
+            parameters,
+            schema,
+            table,
+            qualifier,
+            memory_account,
+        )
+        .map(|root| Self { root })
     }
 
     pub fn truth_with<'a>(
@@ -103,6 +130,7 @@ enum StreamingPredicate {
         values: ConstInSet,
         has_null: bool,
         negated: bool,
+        _memory: QueryMemoryLease,
     },
     Like {
         left: usize,
@@ -124,18 +152,52 @@ impl StreamingPredicate {
         schema: &RelationalTableSchema,
         table: &str,
         qualifier: &str,
+        memory_account: Option<&QueryMemoryAccount>,
     ) -> Result<Self> {
         match &predicate.kind {
             ExprKind::And(left, right) => Ok(Self::And(
-                Box::new(Self::bind(left, parameters, schema, table, qualifier)?),
-                Box::new(Self::bind(right, parameters, schema, table, qualifier)?),
+                Box::new(Self::bind(
+                    left,
+                    parameters,
+                    schema,
+                    table,
+                    qualifier,
+                    memory_account,
+                )?),
+                Box::new(Self::bind(
+                    right,
+                    parameters,
+                    schema,
+                    table,
+                    qualifier,
+                    memory_account,
+                )?),
             )),
             ExprKind::Or(left, right) => Ok(Self::Or(
-                Box::new(Self::bind(left, parameters, schema, table, qualifier)?),
-                Box::new(Self::bind(right, parameters, schema, table, qualifier)?),
+                Box::new(Self::bind(
+                    left,
+                    parameters,
+                    schema,
+                    table,
+                    qualifier,
+                    memory_account,
+                )?),
+                Box::new(Self::bind(
+                    right,
+                    parameters,
+                    schema,
+                    table,
+                    qualifier,
+                    memory_account,
+                )?),
             )),
             ExprKind::Not(predicate) => Ok(Self::Not(Box::new(Self::bind(
-                predicate, parameters, schema, table, qualifier,
+                predicate,
+                parameters,
+                schema,
+                table,
+                qualifier,
+                memory_account,
             )?))),
             ExprKind::Compare { left, op, right } => {
                 let mut left = Scalar::bind(left, parameters, schema, table, qualifier)?;
@@ -179,7 +241,7 @@ impl StreamingPredicate {
                 negated,
             } => {
                 let left = Scalar::bind(left, parameters, schema, table, qualifier)?;
-                let values = values
+                let mut values = values
                     .iter()
                     .map(|expression| {
                         let mut value =
@@ -189,7 +251,9 @@ impl StreamingPredicate {
                         Ok(value)
                     })
                     .collect::<Result<Box<[_]>>>()?;
-                if let Some(in_set) = try_build_const_in_set(&left, &values, *negated) {
+                if let Some(in_set) =
+                    try_build_const_in_set(&left, &mut values, *negated, memory_account)
+                {
                     Ok(in_set)
                 } else {
                     Ok(Self::InList {
@@ -293,6 +357,7 @@ impl StreamingPredicate {
                 values,
                 has_null,
                 negated,
+                _memory: _,
             } => {
                 let left = left.evaluate(resolve)?;
                 if matches!(left, RelationalValueRef::Overflow(_)) {
@@ -339,12 +404,30 @@ impl StreamingPredicate {
     }
 }
 
+fn hash_set_table_bytes<T>(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(std::mem::size_of::<HashSet<T>>());
+    }
+    let buckets = len
+        .checked_mul(8)?
+        .div_ceil(7)
+        .max(4)
+        .checked_next_power_of_two()?;
+    let item_bytes = buckets.checked_mul(std::mem::size_of::<T>())?;
+    let ctrl_bytes = buckets.checked_add(16)?;
+    std::mem::size_of::<HashSet<T>>()
+        .checked_add(item_bytes)?
+        .checked_add(ctrl_bytes)
+}
+
 fn try_build_const_in_set(
     left: &Scalar,
-    values: &[Scalar],
+    values: &mut [Scalar],
     negated: bool,
+    memory_account: Option<&QueryMemoryAccount>,
 ) -> Option<StreamingPredicate> {
     const IN_CONST_SET_THRESHOLD: usize = 8;
+    let account = memory_account?;
     if values.len() <= IN_CONST_SET_THRESHOLD {
         return None;
     }
@@ -363,70 +446,91 @@ fn try_build_const_in_set(
         _ => return None,
     };
     let mut has_null = false;
+    let mut non_null_count = 0usize;
+    let mut payload_bytes = 0usize;
+    for item in values.iter() {
+        let Scalar::Value(value) = item else {
+            return None;
+        };
+        match (expected_type, value) {
+            (_, RelationalValue::Null) => has_null = true,
+            (hawdb_core::LogicalType::Int64, RelationalValue::BigInt(_)) => {
+                non_null_count = non_null_count.checked_add(1)?;
+            }
+            (
+                hawdb_core::LogicalType::String | hawdb_core::LogicalType::Text,
+                RelationalValue::Text(s),
+            ) => {
+                non_null_count = non_null_count.checked_add(1)?;
+                payload_bytes = payload_bytes.checked_add(s.len())?;
+            }
+            (hawdb_core::LogicalType::Binary, RelationalValue::Bytea(b)) => {
+                non_null_count = non_null_count.checked_add(1)?;
+                payload_bytes = payload_bytes.checked_add(b.len())?;
+            }
+            (
+                hawdb_core::LogicalType::Boolean
+                | hawdb_core::LogicalType::Uuid
+                | hawdb_core::LogicalType::LocalDateTime
+                | hawdb_core::LogicalType::DateTime,
+                other,
+            ) => {
+                if matches!(other, RelationalValue::Overflow(_))
+                    || other.logical_type() != Some(expected_type)
+                {
+                    return None;
+                }
+                non_null_count = non_null_count.checked_add(1)?;
+                payload_bytes = payload_bytes.checked_add(other.estimated_payload_bytes())?;
+            }
+            _ => return None,
+        }
+    }
+    let table_bytes = match expected_type {
+        hawdb_core::LogicalType::Int64 => hash_set_table_bytes::<i64>(non_null_count)?,
+        hawdb_core::LogicalType::String | hawdb_core::LogicalType::Text => {
+            hash_set_table_bytes::<String>(non_null_count)?
+        }
+        hawdb_core::LogicalType::Binary => hash_set_table_bytes::<Vec<u8>>(non_null_count)?,
+        _ => hash_set_table_bytes::<RelationalValue>(non_null_count)?,
+    };
+    let total_bytes = table_bytes.checked_add(payload_bytes)?;
+    let memory = account.reserve(total_bytes).ok()?;
     let const_set = match expected_type {
         hawdb_core::LogicalType::Int64 => {
-            let mut set = HashSet::with_capacity(values.len());
-            for item in values {
-                let Scalar::Value(value) = item else {
-                    return None;
-                };
-                match value {
-                    RelationalValue::Null => has_null = true,
-                    RelationalValue::BigInt(v) => {
-                        set.insert(*v);
-                    }
-                    _ => return None,
+            let mut set = HashSet::with_capacity(non_null_count);
+            for item in values.iter() {
+                if let Scalar::Value(RelationalValue::BigInt(v)) = item {
+                    set.insert(*v);
                 }
             }
             ConstInSet::BigInt(set)
         }
         hawdb_core::LogicalType::String | hawdb_core::LogicalType::Text => {
-            let mut set = HashSet::with_capacity(values.len());
-            for item in values {
-                let Scalar::Value(value) = item else {
-                    return None;
-                };
-                match value {
-                    RelationalValue::Null => has_null = true,
-                    RelationalValue::Text(s) => {
-                        set.insert(s.clone());
-                    }
-                    _ => return None,
+            let mut set = HashSet::with_capacity(non_null_count);
+            for item in values.iter_mut() {
+                if let Scalar::Value(RelationalValue::Text(s)) = item {
+                    set.insert(std::mem::take(s));
                 }
             }
             ConstInSet::Text(set)
         }
         hawdb_core::LogicalType::Binary => {
-            let mut set = HashSet::with_capacity(values.len());
-            for item in values {
-                let Scalar::Value(value) = item else {
-                    return None;
-                };
-                match value {
-                    RelationalValue::Null => has_null = true,
-                    RelationalValue::Bytea(b) => {
-                        set.insert(b.clone());
-                    }
-                    _ => return None,
+            let mut set = HashSet::with_capacity(non_null_count);
+            for item in values.iter_mut() {
+                if let Scalar::Value(RelationalValue::Bytea(b)) = item {
+                    set.insert(std::mem::take(b));
                 }
             }
             ConstInSet::Bytea(set)
         }
         _ => {
-            let mut set = HashSet::with_capacity(values.len());
-            for item in values {
-                let Scalar::Value(value) = item else {
-                    return None;
-                };
-                match value {
-                    RelationalValue::Null => has_null = true,
-                    RelationalValue::Overflow(_) => return None,
-                    other => {
-                        if other.logical_type() != Some(expected_type) {
-                            return None;
-                        }
-                        set.insert(other.clone());
-                    }
+            let mut set = HashSet::with_capacity(non_null_count);
+            for item in values.iter_mut() {
+                if let Scalar::Value(other) = item
+                    && !matches!(other, RelationalValue::Null)
+                {
+                    set.insert(std::mem::replace(other, RelationalValue::Null));
                 }
             }
             ConstInSet::Other(set)
@@ -437,6 +541,7 @@ fn try_build_const_in_set(
         values: const_set,
         has_null,
         negated,
+        _memory: memory,
     })
 }
 
@@ -525,6 +630,12 @@ mod tests {
                     nullable: true,
                     default: None,
                 },
+                RelationalColumnSchema {
+                    name: "blob".into(),
+                    scalar_type: RelationalScalarType::Bytea,
+                    nullable: true,
+                    default: None,
+                },
             ],
             primary_key: vec!["id".into()],
             unique_constraints: Vec::new(),
@@ -545,12 +656,27 @@ mod tests {
 
     #[test]
     fn bound_in_const_set_matches_three_valued_sql_logic() {
+        use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+        use std::num::NonZeroUsize;
+
         let schema = test_schema();
+        let budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::BlockingState, "const in set", budget);
+
         let predicate =
             parse_predicate("id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, NULL)");
-        let bound = BoundStreamingPredicate::bind(&predicate, &[], &schema, "items", "items")
-            .expect("bind IN list");
+        let bound = BoundStreamingPredicate::bind_with_memory_account(
+            &predicate,
+            &[],
+            &schema,
+            "items",
+            "items",
+            Some(&account),
+        )
+        .expect("bind IN list");
         assert!(matches!(bound.root, StreamingPredicate::InConstSet { .. }));
+        assert!(ledger.snapshot().used_bytes > 0);
 
         assert_eq!(
             bound
@@ -568,12 +694,25 @@ mod tests {
             bound.truth_with(&|_| Ok(RelationalValueRef::Null)).unwrap(),
             None
         );
+        drop(bound);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
 
         let negated = parse_predicate(
             "id NOT IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, NULL)",
         );
-        let bound_neg = BoundStreamingPredicate::bind(&negated, &[], &schema, "items", "items")
-            .expect("bind NOT IN list");
+        let bound_neg = BoundStreamingPredicate::bind_with_memory_account(
+            &negated,
+            &[],
+            &schema,
+            "items",
+            "items",
+            Some(&account),
+        )
+        .expect("bind NOT IN list");
+        assert!(matches!(
+            bound_neg.root,
+            StreamingPredicate::InConstSet { .. }
+        ));
         assert_eq!(
             bound_neg
                 .truth_with(&|_| Ok(RelationalValueRef::BigInt(10)))
@@ -586,5 +725,239 @@ mod tests {
                 .unwrap(),
             None
         );
+        drop(bound_neg);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn bound_in_const_set_declines_without_account_or_under_small_budget_for_variable_width_lists()
+    {
+        use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+        use std::num::NonZeroUsize;
+
+        let schema = test_schema();
+        let text_params: Vec<Value> = (0..16)
+            .map(|i| Value::String(format!("tag-{i:02}-{}", "a".repeat(256))))
+            .collect();
+        let bytea_params: Vec<Value> = (0..16)
+            .map(|i| Value::Binary(vec![(i as u8).wrapping_add(1); 256]))
+            .collect();
+        let placeholders = (1..=16)
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text_in = parse_predicate(&format!("tag IN ({placeholders}, NULL)"));
+        let text_not_in = parse_predicate(&format!("tag NOT IN ({placeholders}, NULL)"));
+        let text_not_in_no_null = parse_predicate(&format!("tag NOT IN ({placeholders})"));
+        let bytea_in = parse_predicate(&format!("blob IN ({placeholders}, NULL)"));
+        let bytea_not_in = parse_predicate(&format!("blob NOT IN ({placeholders}, NULL)"));
+        let bytea_not_in_no_null = parse_predicate(&format!("blob NOT IN ({placeholders})"));
+
+        let small_budget = NonZeroUsize::new(512).unwrap();
+        let ample_budget = NonZeroUsize::new(64 * 1024).unwrap();
+
+        // Text variable-width list: unbudgeted, small-budget fallback, and admitted set.
+        let hit_text = format!("tag-05-{}", "a".repeat(256));
+        let miss_text = format!("miss-{}", "b".repeat(256));
+        for (mode, use_small) in [("none", false), ("small", true), ("ample", false)] {
+            let ledger = QueryMemoryLedger::new(if use_small {
+                small_budget
+            } else {
+                ample_budget
+            });
+            let account = (mode != "none").then(|| {
+                ledger.account(
+                    QueryMemoryClass::BlockingState,
+                    "text in",
+                    if use_small {
+                        small_budget
+                    } else {
+                        ample_budget
+                    },
+                )
+            });
+            let bound_in = BoundStreamingPredicate::bind_with_memory_account(
+                &text_in,
+                &text_params,
+                &schema,
+                "items",
+                "items",
+                account.as_ref(),
+            )
+            .unwrap();
+            let bound_not_in = BoundStreamingPredicate::bind_with_memory_account(
+                &text_not_in,
+                &text_params,
+                &schema,
+                "items",
+                "items",
+                account.as_ref(),
+            )
+            .unwrap();
+            let bound_not_in_no_null = BoundStreamingPredicate::bind_with_memory_account(
+                &text_not_in_no_null,
+                &text_params,
+                &schema,
+                "items",
+                "items",
+                account.as_ref(),
+            )
+            .unwrap();
+            if mode == "ample" {
+                assert!(matches!(
+                    bound_in.root,
+                    StreamingPredicate::InConstSet { .. }
+                ));
+                assert!(ledger.snapshot().used_bytes >= 16 * 256);
+            } else {
+                assert!(matches!(bound_in.root, StreamingPredicate::InList { .. }));
+                assert!(matches!(
+                    bound_not_in.root,
+                    StreamingPredicate::InList { .. }
+                ));
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+                assert_eq!(ledger.snapshot().peak_bytes, 0);
+            }
+            assert_eq!(
+                bound_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Text(&hit_text)))
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(
+                bound_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Text(&miss_text)))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                bound_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Null))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                bound_not_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Text(&hit_text)))
+                    .unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                bound_not_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Text(&miss_text)))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                bound_not_in_no_null
+                    .truth_with(&|_| Ok(RelationalValueRef::Text(&miss_text)))
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(
+                bound_not_in_no_null
+                    .truth_with(&|_| Ok(RelationalValueRef::Null))
+                    .unwrap(),
+                None
+            );
+            drop(bound_in);
+            drop(bound_not_in);
+            drop(bound_not_in_no_null);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+
+        // Bytea variable-width list: unbudgeted, small-budget fallback, and admitted set.
+        let hit_bytea = vec![6u8; 256];
+        let miss_bytea = vec![250u8; 256];
+        for (mode, use_small) in [("none", false), ("small", true), ("ample", false)] {
+            let ledger = QueryMemoryLedger::new(if use_small {
+                small_budget
+            } else {
+                ample_budget
+            });
+            let account = (mode != "none").then(|| {
+                ledger.account(
+                    QueryMemoryClass::BlockingState,
+                    "bytea in",
+                    if use_small {
+                        small_budget
+                    } else {
+                        ample_budget
+                    },
+                )
+            });
+            let bound_in = BoundStreamingPredicate::bind_with_memory_account(
+                &bytea_in,
+                &bytea_params,
+                &schema,
+                "items",
+                "items",
+                account.as_ref(),
+            )
+            .unwrap();
+            let bound_not_in = BoundStreamingPredicate::bind_with_memory_account(
+                &bytea_not_in,
+                &bytea_params,
+                &schema,
+                "items",
+                "items",
+                account.as_ref(),
+            )
+            .unwrap();
+            let bound_not_in_no_null = BoundStreamingPredicate::bind_with_memory_account(
+                &bytea_not_in_no_null,
+                &bytea_params,
+                &schema,
+                "items",
+                "items",
+                account.as_ref(),
+            )
+            .unwrap();
+            if mode == "ample" {
+                assert!(matches!(
+                    bound_in.root,
+                    StreamingPredicate::InConstSet { .. }
+                ));
+                assert!(ledger.snapshot().used_bytes >= 16 * 256);
+            } else {
+                assert!(matches!(bound_in.root, StreamingPredicate::InList { .. }));
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+                assert_eq!(ledger.snapshot().peak_bytes, 0);
+            }
+            assert_eq!(
+                bound_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Bytea(&hit_bytea)))
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(
+                bound_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Bytea(&miss_bytea)))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                bound_not_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Bytea(&hit_bytea)))
+                    .unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                bound_not_in
+                    .truth_with(&|_| Ok(RelationalValueRef::Bytea(&miss_bytea)))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                bound_not_in_no_null
+                    .truth_with(&|_| Ok(RelationalValueRef::Bytea(&miss_bytea)))
+                    .unwrap(),
+                Some(true)
+            );
+            drop(bound_in);
+            drop(bound_not_in);
+            drop(bound_not_in_no_null);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
     }
 }
