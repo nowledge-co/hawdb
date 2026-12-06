@@ -268,7 +268,7 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
                 }
                 // Reserve and check the final footprint before creating the
                 // score column. The scalar evaluator allocates no report.
-                output.reserve_before_allocation()?;
+                output.reserve_before_allocation_for_row(bytes)?;
                 binding
                     .values
                     .insert(SCORING_RERANK_SCORE_COLUMN.to_string(), Value::Float(score));

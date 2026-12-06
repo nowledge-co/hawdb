@@ -308,7 +308,7 @@ impl BindingBatchSource for ScoredHostCohort<'_> {
                 }
                 output_bytes = 0;
             }
-            output.reserve_before_allocation()?;
+            output.reserve_before_allocation_for_row(bytes)?;
             binding
                 .values
                 .insert(SCORING_RERANK_SCORE_COLUMN.into(), Value::Float(*score));

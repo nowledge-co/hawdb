@@ -318,12 +318,21 @@ impl TransformBatchBuilder {
             .saturating_mul(BINDING_SLOT_BYTES)
     }
 
-    /// Must be called before allocating data for the next output row.
+    /// Must be called before allocating data for the next output row when the
+    /// row's footprint is not yet known.
     pub fn reserve_before_allocation(&mut self) -> Result<()> {
-        self.reserve_before_allocation_for_row(None)
+        self.reserve_before_allocation_with_hint(None)
     }
 
-    fn reserve_before_allocation_for_row(&mut self, next_row_bytes: Option<usize>) -> Result<()> {
+    /// Must be called before allocating data for a next output row whose exact
+    /// (or upper-bound) payload footprint is already known, so geometric slot
+    /// growth never allocates spare slots that push row payloads plus spare
+    /// capacity above `payload_bytes`.
+    pub fn reserve_before_allocation_for_row(&mut self, next_row_bytes: usize) -> Result<()> {
+        self.reserve_before_allocation_with_hint(Some(next_row_bytes))
+    }
+
+    fn reserve_before_allocation_with_hint(&mut self, next_row_bytes: Option<usize>) -> Result<()> {
         if self.reservation.bytes() == 0 {
             self.reservation.grow(self.payload_bytes)?;
         }
@@ -378,7 +387,7 @@ impl TransformBatchBuilder {
         {
             return Ok(BatchControl::Stop);
         }
-        self.reserve_before_allocation_for_row(Some(bytes))?;
+        self.reserve_before_allocation_for_row(bytes)?;
         Ok(BatchControl::Continue)
     }
 
@@ -395,8 +404,15 @@ impl TransformBatchBuilder {
         debug_assert_eq!(binding_memory_bytes(&binding), bytes);
         debug_assert!(self.reservation.bytes() >= self.payload_bytes);
         self.used_payload_bytes = self.used_payload_bytes.saturating_add(bytes);
-        debug_assert!(self.used_payload_bytes <= self.payload_bytes);
         self.bindings.push(binding);
+        let spare_slot_bytes = self
+            .bindings
+            .capacity()
+            .saturating_sub(self.bindings.len())
+            .saturating_mul(BINDING_SLOT_BYTES);
+        debug_assert!(
+            self.used_payload_bytes.saturating_add(spare_slot_bytes) <= self.payload_bytes
+        );
     }
 
     pub fn push(&mut self, binding: Binding) {
@@ -404,8 +420,15 @@ impl TransformBatchBuilder {
         self.used_payload_bytes = self
             .used_payload_bytes
             .saturating_add(binding_memory_bytes(&binding));
-        debug_assert!(self.used_payload_bytes <= self.payload_bytes);
         self.bindings.push(binding);
+        let spare_slot_bytes = self
+            .bindings
+            .capacity()
+            .saturating_sub(self.bindings.len())
+            .saturating_mul(BINDING_SLOT_BYTES);
+        debug_assert!(
+            self.used_payload_bytes.saturating_add(spare_slot_bytes) <= self.payload_bytes
+        );
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1183,5 +1206,57 @@ mod tests {
             "expected <= 6 prepaid growths, got {prepaid_growths}"
         );
         assert_eq!(prepaid.capacity(), 256);
+    }
+
+    #[test]
+    fn transform_batch_builder_variable_size_large_final_row_respects_budget_including_spare_slots()
+    {
+        let small = binding(1);
+        let small_bytes = binding_memory_bytes(&small);
+        let large = Binding::values(BTreeMap::from([(
+            "payload".into(),
+            hawdb_core::Value::String("x".repeat(4096)),
+        )]));
+        let large_bytes = binding_memory_bytes(&large);
+        let budget = NonZeroUsize::new(small_bytes + large_bytes).unwrap();
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(budget.get() * 4).unwrap());
+        let mut builder = TransformBatchBuilder::new("test", 32, budget, &ledger).unwrap();
+
+        // First row fills the initial 1-slot capacity.
+        assert!(!builder.would_exceed_payload(small_bytes));
+        builder
+            .reserve_before_allocation_for_row(small_bytes)
+            .unwrap();
+        builder.push(small);
+        assert_eq!(builder.bindings.len(), 1);
+        assert_eq!(builder.bindings.capacity(), 1);
+
+        // Second row fills the exact remaining payload budget; knowing its size
+        // prevents average-based geometric growth from allocating spare slots.
+        assert!(!builder.would_exceed_payload(large_bytes));
+        builder
+            .reserve_before_allocation_for_row(large_bytes)
+            .unwrap();
+        builder.push(large);
+        let spare_bytes = (builder.bindings.capacity() - builder.bindings.len())
+            .saturating_mul(BINDING_SLOT_BYTES);
+        assert_eq!(spare_bytes, 0);
+        assert!(builder.used_payload_bytes + spare_bytes <= budget.get());
+        assert_eq!(builder.bindings.capacity(), 2);
+
+        let mut emitted = Vec::new();
+        let control = builder
+            .emit(&mut |batch| {
+                let footprint = batch.iter().map(binding_memory_bytes).sum::<usize>()
+                    + (batch.capacity() - batch.len()) * BINDING_SLOT_BYTES;
+                assert!(footprint <= budget.get());
+                emitted.push(batch);
+                Ok(BatchControl::Stop)
+            })
+            .unwrap();
+        assert_eq!(control, BatchControl::Stop);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].len(), 2);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
