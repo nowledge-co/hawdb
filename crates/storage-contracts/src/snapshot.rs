@@ -96,6 +96,27 @@ impl SnapshotIdentity {
         }
     }
 
+    /// Set both `committed_lsn` and `s3_durable_lsn` for a tiered
+    /// `SSD_QUORUM_ASYNC_S3` snapshot, returning `None` if
+    /// `committed_lsn < s3_durable_lsn`.
+    pub const fn with_lsn_bounds(
+        mut self,
+        committed_lsn: u64,
+        s3_durable_lsn: u64,
+    ) -> Option<Self> {
+        if committed_lsn < s3_durable_lsn {
+            return None;
+        }
+        self.committed_lsn = committed_lsn;
+        self.s3_durable_lsn = s3_durable_lsn;
+        Some(self)
+    }
+
+    /// Returns `true` iff `s3_durable_lsn <= committed_lsn`.
+    pub const fn has_valid_lsn_bounds(&self) -> bool {
+        self.s3_durable_lsn <= self.committed_lsn
+    }
+
     /// Advance `committed_lsn` ahead of `s3_durable_lsn` for tiered
     /// `SSD_QUORUM_ASYNC_S3` snapshots. Returns `None` if
     /// `committed_lsn < self.s3_durable_lsn`.
@@ -162,5 +183,27 @@ mod tests {
                 .with_committed_lsn(10)
                 .is_none()
         );
+        assert!(strict.with_lsn_bounds(10, 11).is_none());
+
+        let digest = crate::object::identity_digest(
+            crate::object::ObjectKind::DurableManifest,
+            1,
+            b"manifest-payload",
+        );
+        let with_digest =
+            SnapshotIdentity::s3_strict(TenantId(1), DatabaseId(2), 15, 3, 10, 4, Some(digest))
+                .with_lsn_bounds(15, 10)
+                .expect("valid tiered snapshot");
+        assert!(with_digest.has_valid_lsn_bounds());
+        let json = serde_json::to_string(&with_digest).expect("serialize snapshot with digest");
+        let parsed: SnapshotIdentity =
+            serde_json::from_str(&json).expect("deserialize snapshot with digest");
+        assert_eq!(parsed, with_digest);
+
+        let strict_json =
+            serde_json::to_string(&strict).expect("serialize snapshot without digest");
+        let parsed_strict: SnapshotIdentity =
+            serde_json::from_str(&strict_json).expect("deserialize snapshot without digest");
+        assert_eq!(parsed_strict, strict);
     }
 }

@@ -158,7 +158,7 @@ pub struct CausalRowClock<V> {
     row_delete_hlc: Hlc,
 }
 
-impl<V: Clone> CausalRowClock<V> {
+impl<V> CausalRowClock<V> {
     pub fn new() -> Self {
         Self {
             columns: BTreeMap::new(),
@@ -171,9 +171,13 @@ impl<V: Clone> CausalRowClock<V> {
     }
 
     /// Merge a column write under the database's `tombstone_gc_hlc` floor.
-    /// Returns `true` if the incoming write superseded the stored column state.
+    ///
+    /// Writes shadowed by either `gc_floor` or an existing `row_delete_hlc`
+    /// are rejected without mutating stored state. Returns `true` if the
+    /// incoming write superseded the stored column state.
     pub fn apply_put_column(&mut self, column_id: u32, value: V, ts: Hlc, gc_floor: Hlc) -> bool {
-        if ts <= gc_floor {
+        let floor = self.row_delete_hlc.max(gc_floor);
+        if ts <= floor {
             return false;
         }
         let supersedes = self
@@ -189,11 +193,13 @@ impl<V: Clone> CausalRowClock<V> {
         }
     }
 
-    /// Merge a row deletion tombstone.
+    /// Merge a row deletion tombstone and drop any columns shadowed by it so
+    /// the in-memory representation remains canonical under any delivery order.
     pub fn apply_delete_row(&mut self, ts: Hlc, gc_floor: Hlc) -> bool {
         let effective = self.row_delete_hlc.max(gc_floor);
         if ts > effective {
             self.row_delete_hlc = ts;
+            self.columns.retain(|_, state| state.hlc > ts);
             true
         } else {
             false
@@ -215,12 +221,36 @@ impl<V: Clone> CausalRowClock<V> {
         self.columns.values().any(|state| state.hlc > floor)
     }
 
-    /// Physically compact dead columns and tombstones `<= new_gc_floor`.
+    /// Physically compact dead columns and tombstones `<= new_gc_floor`, as well
+    /// as columns already shadowed by a surviving `row_delete_hlc`.
     pub fn compact_tombstones(&mut self, new_gc_floor: Hlc) {
+        let effective_floor = self.row_delete_hlc.max(new_gc_floor);
         if self.row_delete_hlc <= new_gc_floor {
             self.row_delete_hlc = Hlc::ZERO;
         }
-        self.columns.retain(|_, state| state.hlc > new_gc_floor);
+        self.columns.retain(|_, state| state.hlc > effective_floor);
+    }
+
+    /// State-based ACI merge combining `other` into `self` under `gc_floor`.
+    pub fn merge(&mut self, other: Self, gc_floor: Hlc) {
+        let combined_delete = self.row_delete_hlc.max(other.row_delete_hlc);
+        let effective_floor = combined_delete.max(gc_floor);
+        self.row_delete_hlc = if combined_delete > gc_floor {
+            combined_delete
+        } else {
+            Hlc::ZERO
+        };
+        self.columns.retain(|_, state| state.hlc > effective_floor);
+        for (column_id, state) in other.columns {
+            self.apply_put_column(column_id, state.value, state.hlc, gc_floor);
+        }
+    }
+}
+
+impl<V: Clone> CausalRowClock<V> {
+    /// Borrowed variant of [`Self::merge`] for callers retaining `other`.
+    pub fn merge_from(&mut self, other: &Self, gc_floor: Hlc) {
+        self.merge(other.clone(), gc_floor);
     }
 }
 
@@ -337,5 +367,62 @@ mod tests {
             edge_created_later,
             Hlc::ZERO,
         ));
+    }
+
+    #[test]
+    fn causal_row_clock_merge_is_aci_and_prunes_shadowed_columns_in_all_orders() {
+        let t_old = Hlc::new(15, 0, SiteId(1));
+        let t_del = Hlc::new(20, 0, SiteId(2));
+        let t_new = Hlc::new(25, 0, SiteId(3));
+
+        // Put before delete vs delete before put produce identical canonical state.
+        let mut put_then_del = CausalRowClock::new();
+        assert!(put_then_del.apply_put_column(1, "old", t_old, Hlc::ZERO));
+        assert!(put_then_del.apply_delete_row(t_del, Hlc::ZERO));
+        assert!(put_then_del.apply_put_column(1, "new", t_new, Hlc::ZERO));
+
+        let mut del_then_put = CausalRowClock::new();
+        assert!(del_then_put.apply_delete_row(t_del, Hlc::ZERO));
+        assert!(!del_then_put.apply_put_column(1, "old", t_old, Hlc::ZERO));
+        assert!(del_then_put.apply_put_column(1, "new", t_new, Hlc::ZERO));
+        assert_eq!(put_then_del, del_then_put);
+
+        // State-based merge satisfies commutativity, associativity, and idempotence.
+        let mut a = CausalRowClock::new();
+        a.apply_put_column(1, "a1", Hlc::new(10, 0, SiteId(1)), Hlc::ZERO);
+        a.apply_delete_row(Hlc::new(12, 0, SiteId(1)), Hlc::ZERO);
+
+        let mut b = CausalRowClock::new();
+        b.apply_put_column(1, "b1", Hlc::new(14, 0, SiteId(2)), Hlc::ZERO);
+        b.apply_put_column(2, "b2", Hlc::new(11, 0, SiteId(2)), Hlc::ZERO);
+
+        let mut c = CausalRowClock::new();
+        c.apply_put_column(2, "c2", Hlc::new(16, 0, SiteId(3)), Hlc::ZERO);
+
+        let gc = Hlc::new(12, 0, SiteId(1));
+
+        // Commutativity: merge(a, b) == merge(b, a)
+        let mut ab = a.clone();
+        ab.merge_from(&b, gc);
+        let mut ba = b.clone();
+        ba.merge_from(&a, gc);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.row_delete_hlc(), Hlc::ZERO);
+        assert_eq!(ab.visible_column(1, gc), Some(&"b1"));
+        assert_eq!(ab.visible_column(2, gc), None);
+
+        // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c))
+        let mut ab_c = ab.clone();
+        ab_c.merge_from(&c, gc);
+        let mut bc = b.clone();
+        bc.merge_from(&c, gc);
+        let mut a_bc = a.clone();
+        a_bc.merge_from(&bc, gc);
+        assert_eq!(ab_c, a_bc);
+
+        // Idempotence: merge(ab_c, ab_c) == ab_c
+        let mut idem = ab_c.clone();
+        idem.merge_from(&ab_c, gc);
+        assert_eq!(idem, ab_c);
     }
 }

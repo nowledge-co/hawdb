@@ -161,6 +161,22 @@ pub struct BlockRequest {
     pub expected_block_digest: Sha256Digest,
 }
 
+impl BlockRequest {
+    /// Exclusive end byte offset within the target object, or `None` on overflow.
+    pub const fn end_offset(&self) -> Option<u64> {
+        self.byte_offset.checked_add(self.byte_length as u64)
+    }
+
+    /// Returns `true` iff `[byte_offset, byte_offset + byte_length)` fits within
+    /// `self.object.byte_length` without arithmetic overflow.
+    pub const fn is_within_object_bounds(&self) -> bool {
+        match self.end_offset() {
+            Some(end) => end <= self.object.byte_length,
+            None => false,
+        }
+    }
+}
+
 /// Integrity-verified block payload returned by a [`BlockReader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBlock {
@@ -203,6 +219,30 @@ pub struct BlockIoBudget {
     pub max_concurrency: usize,
 }
 
+impl BlockIoBudget {
+    /// Validate that `requests` fits within both `max_requests` and `max_bytes`,
+    /// returning the total requested byte count on success.
+    pub fn validate_batch(&self, requests: &[BlockRequest]) -> Result<u64, BlockReaderError> {
+        if requests.len() > self.max_requests {
+            return Err(BlockReaderError::RequestCountExceeded {
+                requested: requests.len(),
+                max: self.max_requests,
+            });
+        }
+        let mut total_bytes = 0u64;
+        for request in requests {
+            total_bytes = total_bytes.saturating_add(u64::from(request.byte_length));
+            if total_bytes > self.max_bytes {
+                return Err(BlockReaderError::BudgetExceeded {
+                    requested_bytes: total_bytes,
+                    max_bytes: self.max_bytes,
+                });
+            }
+        }
+        Ok(total_bytes)
+    }
+}
+
 impl Default for BlockIoBudget {
     fn default() -> Self {
         Self {
@@ -219,6 +259,10 @@ pub enum BlockReaderError {
     BudgetExceeded {
         requested_bytes: u64,
         max_bytes: u64,
+    },
+    RequestCountExceeded {
+        requested: usize,
+        max: usize,
     },
     LengthMismatch {
         expected: usize,
@@ -242,6 +286,10 @@ impl Display for BlockReaderError {
             } => write!(
                 formatter,
                 "block read budget exceeded: requested {requested_bytes} bytes > limit {max_bytes}"
+            ),
+            Self::RequestCountExceeded { requested, max } => write!(
+                formatter,
+                "block read request count exceeded: requested {requested} > limit {max}"
             ),
             Self::LengthMismatch { expected, actual } => write!(
                 formatter,
@@ -381,6 +429,61 @@ mod tests {
         assert!(matches!(
             VerifiedBlock::verify_for_request(&req, vec![1, 2, 3], false),
             Err(BlockReaderError::LengthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn block_request_bounds_budget_and_object_reference_serde_roundtrip() {
+        let payload = b"0123456789abcdef";
+        let obj = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, payload);
+        let json = serde_json::to_string(&obj).expect("serialize ObjectReference");
+        let parsed: ObjectReference =
+            serde_json::from_str(&json).expect("deserialize ObjectReference");
+        assert_eq!(parsed, obj);
+
+        let req = BlockRequest {
+            tenant_id: TenantId(1),
+            object: obj,
+            byte_offset: 8,
+            byte_length: 8,
+            codec_version: 1,
+            expected_block_digest: obj.sha256,
+        };
+        assert_eq!(req.end_offset(), Some(16));
+        assert!(req.is_within_object_bounds());
+
+        let out_of_bounds = BlockRequest {
+            byte_offset: 12,
+            byte_length: 8,
+            ..req.clone()
+        };
+        assert!(!out_of_bounds.is_within_object_bounds());
+
+        let budget = BlockIoBudget {
+            max_bytes: 12,
+            max_requests: 1,
+            max_concurrency: 1,
+        };
+        assert_eq!(budget.validate_batch(std::slice::from_ref(&req)), Ok(8));
+        assert!(matches!(
+            budget.validate_batch(&[req.clone(), req.clone()]),
+            Err(BlockReaderError::RequestCountExceeded {
+                requested: 2,
+                max: 1
+            })
+        ));
+
+        let byte_limited = BlockIoBudget {
+            max_bytes: 7,
+            max_requests: 4,
+            max_concurrency: 1,
+        };
+        assert!(matches!(
+            byte_limited.validate_batch(&[req]),
+            Err(BlockReaderError::BudgetExceeded {
+                requested_bytes: 8,
+                max_bytes: 7
+            })
         ));
     }
 }

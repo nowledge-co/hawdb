@@ -12,3 +12,6 @@ homepage.workspace = true
 hawdb-core = { path = "../core", version = "0.45.0" }
 hawdb-integrity = { path = "../integrity", version = "0.45.0" }
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

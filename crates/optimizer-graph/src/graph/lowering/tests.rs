@@ -266,4 +266,27 @@ fn post_physical_rewrite_hook_preserves_noop_and_refreshes_trace_on_rewrite() {
         .decisions
         .iter()
         .any(|d| d == "post-physical rewrite: test-cloud-distribution"));
+
+    let directive_base = optimizer
+        .optimize_root_with_catalog_and_directive(
+            &root,
+            &catalog,
+            OptimizerSearchDirective::DirectFallback,
+        )
+        .expect("direct fallback succeeds");
+    let directive_rewritten =
+        optimizer.apply_post_processor(directive_base, &catalog, &WrapWithLimitPostProcessor);
+    assert!(matches!(
+        directive_rewritten.plan(),
+        PhysicalPlan::LimitExec {
+            offset: 0,
+            limit: Some(5),
+            ..
+        }
+    ));
+    assert!(directive_rewritten
+        .trace()
+        .decisions
+        .iter()
+        .any(|d| d == "post-physical rewrite: test-cloud-distribution"));
 }

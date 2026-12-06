@@ -203,18 +203,18 @@ impl CascadesOptimizer {
         .expect("automatic optimizer search cannot reject its directive")
     }
 
-    /// Run Cascades optimization followed by a deployment-specific
-    /// [`PhysicalPlanPostProcessor`]. Uses static dispatch and avoids cloning
+    /// Apply a deployment-specific [`PhysicalPlanPostProcessor`] to an already
+    /// optimized [`PhysicalPlanRoot`]. Uses static dispatch and avoids cloning
     /// or re-walking the plan tree when the hook returns
     /// [`PostProcessOutcome::Unchanged`].
     #[inline]
-    pub fn optimize_root_with_post_processor<P: PhysicalPlanPostProcessor + ?Sized>(
+    pub fn apply_post_processor<P: PhysicalPlanPostProcessor + ?Sized>(
         &self,
-        root: &LogicalPlanRoot,
+        physical: PhysicalPlanRoot,
         catalog: &OptimizerCatalog,
         post_processor: &P,
     ) -> PhysicalPlanRoot {
-        let (plan, mut trace) = self.optimize_root_with_catalog(root, catalog).into_parts();
+        let (plan, mut trace) = physical.into_parts();
         let final_plan = match post_processor.rewrite(plan, catalog, &self.context, &mut trace) {
             PostProcessOutcome::Unchanged(plan) => plan,
             PostProcessOutcome::Rewritten(rewritten) => {
@@ -226,6 +226,24 @@ impl CascadesOptimizer {
             }
         };
         PhysicalPlanRoot::new(final_plan, trace)
+    }
+
+    /// Run Cascades optimization followed by a deployment-specific
+    /// [`PhysicalPlanPostProcessor`]. Uses static dispatch and avoids cloning
+    /// or re-walking the plan tree when the hook returns
+    /// [`PostProcessOutcome::Unchanged`].
+    #[inline]
+    pub fn optimize_root_with_post_processor<P: PhysicalPlanPostProcessor + ?Sized>(
+        &self,
+        root: &LogicalPlanRoot,
+        catalog: &OptimizerCatalog,
+        post_processor: &P,
+    ) -> PhysicalPlanRoot {
+        self.apply_post_processor(
+            self.optimize_root_with_catalog(root, catalog),
+            catalog,
+            post_processor,
+        )
     }
 
     pub fn optimize_lowering_ready_root_with_catalog(

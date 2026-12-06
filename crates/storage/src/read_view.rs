@@ -639,4 +639,41 @@ mod generation_identity_tests {
             vec![0, 2]
         );
     }
+
+    #[test]
+    fn to_snapshot_identity_projects_epoch_generation_and_absent_generation() {
+        let digest = hawdb_storage_contracts::identity_digest(
+            hawdb_storage_contracts::ObjectKind::DurableManifest,
+            1,
+            b"manifest",
+        );
+        let with_gen = PublishedReadView::new(12, Some(10), Some(ManifestGeneration(4)));
+        let projected = with_gen.to_snapshot_identity(
+            hawdb_storage_contracts::TenantId(3),
+            hawdb_storage_contracts::DatabaseId(7),
+            5,
+            Some(digest),
+        );
+        assert_eq!(projected.tenant_id, hawdb_storage_contracts::TenantId(3));
+        assert_eq!(
+            projected.database_id,
+            hawdb_storage_contracts::DatabaseId(7)
+        );
+        assert_eq!(projected.graph_commit_epoch, 12);
+        assert_eq!(projected.schema_version, 5);
+        assert_eq!(projected.committed_lsn, 12);
+        assert_eq!(projected.s3_durable_lsn, 12);
+        assert_eq!(projected.manifest_version, 4);
+        assert_eq!(projected.manifest_digest, Some(digest));
+        assert!(projected.is_fully_durable_in_object_store());
+
+        let without_gen = PublishedReadView::new(0, None, None).to_snapshot_identity(
+            hawdb_storage_contracts::TenantId::default(),
+            hawdb_storage_contracts::DatabaseId::default(),
+            0,
+            None,
+        );
+        assert_eq!(without_gen.manifest_version, 0);
+        assert_eq!(without_gen.manifest_digest, None);
+    }
 }
