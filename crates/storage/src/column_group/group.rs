@@ -31,8 +31,8 @@
 
 use super::deletion::DeletionVector;
 use super::encoding::{
-    bits_for, decode_byte_chunk, decode_chunk, encode_byte_chunk, encode_chunk_auto, pack_values,
-    unpack_values, ChunkEncoding, Cursor,
+    bits_for, decode_byte_chunk, decode_chunk, encode_byte_chunk_with_encoder,
+    encode_chunk_auto_with_encoder, pack_values, unpack_values, ChunkEncoding, Cursor,
 };
 use super::zone::{ChunkZoneMap, ZONE_MAP_RECORD_BYTES};
 #[cfg(test)]
@@ -481,10 +481,15 @@ impl ColumnGroupWriter {
             .collect::<Vec<_>>();
         sorted.sort_by_key(|(property_id, _)| property_id.0);
         let mut descriptors = Vec::with_capacity(sorted.len());
+        let mut frame_encoder = None;
         for (property_id, payload) in sorted {
             let (chunk, zone_map) = match payload {
                 ColumnPayload::Values(values) => (
-                    encode_chunk_auto(values, self.config.compress)?,
+                    encode_chunk_auto_with_encoder(
+                        values,
+                        self.config.compress,
+                        Some(&mut frame_encoder),
+                    )?,
                     ChunkZoneMap::build(values),
                 ),
                 ColumnPayload::Bytes(rows) => {
@@ -499,7 +504,11 @@ impl ColumnGroupWriter {
                         })
                         .collect::<Vec<_>>();
                     (
-                        encode_byte_chunk(rows, self.config.compress)?,
+                        encode_byte_chunk_with_encoder(
+                            rows,
+                            self.config.compress,
+                            Some(&mut frame_encoder),
+                        )?,
                         ChunkZoneMap::build(&presence),
                     )
                 }

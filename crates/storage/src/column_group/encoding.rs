@@ -23,8 +23,10 @@
 //! group state is needed beyond the encoding id and compression flag.
 
 use super::{corrupt, unsupported, ColumnGroupError};
+use crate::compression::FrameEncoder;
 use hawdb_core::Value;
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{Read, Write};
 
 /// Hard ceiling on rows in one chunk, defending decode-time allocations.
 pub const MAX_CHUNK_ROWS: u32 = 1 << 24;
@@ -57,6 +59,19 @@ pub enum ChunkEncoding {
     /// chunks encode through [`encode_byte_chunk`] and decode through
     /// [`decode_byte_chunk`]; they never travel through the `Value` codecs.
     ByteTable,
+    /// Single constant scalar value shared by every non-null row.
+    Const,
+    /// UTF-8 strings whose distinct byte alphabet has at most 16 bytes,
+    /// 4-bit nibble packed after cumulative `u32` original-byte offsets.
+    HexString,
+    /// Fixed-length UTF-8 strings sharing constant byte positions, storing
+    /// common template bytes plus per-row differing bytes (optionally 4-bit
+    /// nibble packed when the differing alphabet has at most 16 bytes).
+    StringDiff,
+    /// Variable-length UTF-8 strings sharing a common reference prefix,
+    /// storing per-row prefix lengths and suffixes (optionally 4-bit nibble
+    /// packed when the suffix alphabet has at most 16 bytes).
+    StringPrefix,
 }
 
 impl ChunkEncoding {
@@ -73,6 +88,10 @@ impl ChunkEncoding {
             Self::BitPackedInt => 6,
             Self::StringTable => 7,
             Self::ByteTable => 9,
+            Self::Const => 10,
+            Self::HexString => 11,
+            Self::StringDiff => 12,
+            Self::StringPrefix => 13,
         }
     }
 
@@ -86,6 +105,10 @@ impl ChunkEncoding {
             6 => Ok(Self::BitPackedInt),
             7 => Ok(Self::StringTable),
             9 => Ok(Self::ByteTable),
+            10 => Ok(Self::Const),
+            11 => Ok(Self::HexString),
+            12 => Ok(Self::StringDiff),
+            13 => Ok(Self::StringPrefix),
             _ => Err(corrupt(format!("unknown chunk encoding id {id}"))),
         }
     }
@@ -129,7 +152,25 @@ pub fn encode_chunk_body(
         ChunkEncoding::BitPackedInt => encode_bit_packed_int(&dense)?,
         ChunkEncoding::StringTable => encode_string_table(&dense)?,
         ChunkEncoding::ByteTable => encode_binary_table(&dense)?,
+        ChunkEncoding::Const => encode_const(&dense)?,
+        ChunkEncoding::HexString => encode_hex_string(&dense)?,
+        ChunkEncoding::StringDiff => encode_string_diff(&dense)?,
+        ChunkEncoding::StringPrefix => encode_string_prefix(&dense)?,
     };
+    Ok(assemble_chunk_body(
+        values,
+        row_count,
+        value_count,
+        &payload,
+    ))
+}
+
+fn assemble_chunk_body(
+    values: &[Value],
+    row_count: u32,
+    value_count: u32,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(8 + validity_bytes(row_count) + payload.len());
     body.extend(row_count.to_le_bytes());
     body.extend(value_count.to_le_bytes());
@@ -141,7 +182,7 @@ pub fn encode_chunk_body(
     }
     body.extend(validity);
     body.extend(payload);
-    Ok(body)
+    body
 }
 
 /// Encodes with one specific encoding and optionally compresses the body.
@@ -151,7 +192,7 @@ pub fn encode_chunk_with(
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
     let body = encode_chunk_body(values, encoding)?;
-    finish_chunk(encoding, body, compress)
+    finish_chunk(encoding, body, compress, None)
 }
 
 /// Picks the smallest valid physical encoding for `values`, optionally
@@ -160,24 +201,33 @@ pub fn encode_chunk_auto(
     values: &[Value],
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
-    let mut best: Option<(ChunkEncoding, Vec<u8>)> = None;
-    for encoding in candidate_encodings(values) {
-        let body = encode_chunk_body(values, encoding)?;
-        if best
-            .as_ref()
-            .is_none_or(|(_, current)| body.len() < current.len())
-        {
-            best = Some((encoding, body));
-        }
+    encode_chunk_auto_with_encoder(values, compress, None)
+}
+
+pub(super) fn encode_chunk_auto_with_encoder(
+    values: &[Value],
+    compress: bool,
+    encoder: Option<&mut Option<FrameEncoder>>,
+) -> Result<EncodedChunk, ColumnGroupError> {
+    let row_count = u32::try_from(values.len())
+        .ok()
+        .filter(|count| *count <= MAX_CHUNK_ROWS)
+        .ok_or_else(|| {
+            unsupported(format!(
+                "chunk row count {} exceeds the {MAX_CHUNK_ROWS} row limit",
+                values.len()
+            ))
+        })?;
+    let stats = ColumnProfile::scan(values)?;
+    if stats.dense.is_empty() {
+        let body = assemble_chunk_body(values, row_count, 0, &[]);
+        return finish_chunk(ChunkEncoding::PlainInt, body, compress, encoder);
     }
-    let (encoding, body) = best.ok_or_else(|| {
-        unsupported(
-            "no physical encoding accepts this column; list and map values \
-             belong to the residual column"
-                .to_string(),
-        )
-    })?;
-    finish_chunk(encoding, body, compress)
+    let dense = &stats.dense;
+    let value_count = dense.len() as u32;
+    let (encoding, payload) = select_and_encode(dense, &stats)?;
+    let body = assemble_chunk_body(values, row_count, value_count, &payload);
+    finish_chunk(encoding, body, compress, encoder)
 }
 
 /// Decodes a stored chunk back to one `Value` per row, with `Value::Null`
@@ -206,6 +256,10 @@ pub fn decode_chunk(
         ChunkEncoding::BitPackedInt => decode_bit_packed_int(&mut cursor, value_count)?,
         ChunkEncoding::StringTable => decode_string_table(&mut cursor, value_count)?,
         ChunkEncoding::ByteTable => decode_binary_table(&mut cursor, value_count)?,
+        ChunkEncoding::Const => decode_const(&mut cursor, value_count)?,
+        ChunkEncoding::HexString => decode_hex_string(&mut cursor, value_count)?,
+        ChunkEncoding::StringDiff => decode_string_diff(&mut cursor, value_count)?,
+        ChunkEncoding::StringPrefix => decode_string_prefix(&mut cursor, value_count)?,
     };
     cursor.expect_exhausted("chunk payload")?;
     debug_assert_eq!(dense.len(), value_count as usize);
@@ -228,27 +282,55 @@ fn finish_chunk(
     encoding: ChunkEncoding,
     body: Vec<u8>,
     compress: bool,
+    encoder: Option<&mut Option<FrameEncoder>>,
 ) -> Result<EncodedChunk, ColumnGroupError> {
     // The limit describes the logical, uncompressed body. Enforce it before
     // compression so the writer can never publish a compact zstd frame that
     // the bounded reader must reject after decompression.
     validate_writable_chunk_body_len(body.len())?;
-    if compress
-        && body.len() >= MIN_COMPRESS_BYTES
-        && let Ok(packed) = crate::compression::encode_all(body.as_slice(), ZSTD_LEVEL)
-        && packed.len() < body.len()
-    {
-        return Ok(EncodedChunk {
-            encoding,
-            compressed: true,
-            bytes: packed,
-        });
+    if compress && body.len() >= MIN_COMPRESS_BYTES {
+        let packed = compress_chunk_body(body.as_slice(), encoder);
+        if let Ok(packed) = packed
+            && packed.len() < body.len()
+        {
+            return Ok(EncodedChunk {
+                encoding,
+                compressed: true,
+                bytes: packed,
+            });
+        }
     }
     Ok(EncodedChunk {
         encoding,
         compressed: false,
         bytes: body,
     })
+}
+
+fn compress_chunk_body(
+    body: &[u8],
+    encoder: Option<&mut Option<FrameEncoder>>,
+) -> std::io::Result<Vec<u8>> {
+    if let Some(slot) = encoder {
+        if slot.is_none() {
+            *slot = Some(FrameEncoder::new(ZSTD_LEVEL)?);
+        }
+        let Some(frame_encoder) = slot.as_mut() else {
+            unreachable!("initialized above");
+        };
+        let result = (|| {
+            let mut writer = frame_encoder.frame(Some(body.len() as u64), Vec::new())?;
+            writer.write_all(body)?;
+            writer.finish()
+        })();
+        if result.is_err() {
+            // A failed frame leaves the encoder unusable; drop it so the next
+            // chunk allocates a fresh context.
+            *slot = None;
+        }
+        return result;
+    }
+    crate::compression::encode_slice(body, ZSTD_LEVEL)
 }
 
 fn chunk_body_len_u64(body_len: usize) -> u64 {
@@ -323,6 +405,14 @@ pub fn encode_byte_chunk(
     rows: &[Option<Vec<u8>>],
     compress: bool,
 ) -> Result<EncodedChunk, ColumnGroupError> {
+    encode_byte_chunk_with_encoder(rows, compress, None)
+}
+
+pub(super) fn encode_byte_chunk_with_encoder(
+    rows: &[Option<Vec<u8>>],
+    compress: bool,
+    encoder: Option<&mut Option<FrameEncoder>>,
+) -> Result<EncodedChunk, ColumnGroupError> {
     let row_count = u32::try_from(rows.len())
         .ok()
         .filter(|count| *count <= MAX_CHUNK_ROWS)
@@ -361,7 +451,7 @@ pub fn encode_byte_chunk(
     for blob in dense {
         body.extend(blob);
     }
-    finish_chunk(ChunkEncoding::ByteTable, body, compress)
+    finish_chunk(ChunkEncoding::ByteTable, body, compress, encoder)
 }
 
 /// Decodes a byte-table chunk back to one optional blob per row, `None` at
@@ -432,100 +522,309 @@ fn decompress_body(bytes: &[u8]) -> Result<Vec<u8>, ColumnGroupError> {
     Ok(body)
 }
 
-fn candidate_encodings(values: &[Value]) -> Vec<ChunkEncoding> {
-    let mut all_int = true;
-    let mut all_float = true;
-    let mut all_bool = true;
-    let mut all_string = true;
-    let mut all_binary = true;
-    let mut all_scalar = true;
-    let mut any = false;
-    for value in values {
-        match value {
-            Value::Null => continue,
-            Value::Int(_) => {
-                all_float = false;
-                all_bool = false;
-                all_string = false;
-                all_binary = false;
+struct ColumnProfile<'a> {
+    dense: Vec<&'a Value>,
+    all_int: bool,
+    all_float: bool,
+    all_bool: bool,
+    all_string: bool,
+    all_binary: bool,
+    all_equal: bool,
+    min_int: i64,
+    max_int: i64,
+    total_string_bytes: usize,
+    total_binary_bytes: usize,
+    run_count: usize,
+    run_scalar_bytes: usize,
+}
+
+impl<'a> ColumnProfile<'a> {
+    fn scan(values: &'a [Value]) -> Result<Self, ColumnGroupError> {
+        let mut dense = Vec::with_capacity(values.len());
+        let mut all_int = true;
+        let mut all_float = true;
+        let mut all_bool = true;
+        let mut all_string = true;
+        let mut all_binary = true;
+        let mut all_equal = true;
+        let mut min_int = i64::MAX;
+        let mut max_int = i64::MIN;
+        let mut total_string_bytes = 0usize;
+        let mut total_binary_bytes = 0usize;
+        let mut run_count = 0usize;
+        let mut run_scalar_bytes = 0usize;
+        let mut first: Option<&Value> = None;
+        let mut previous: Option<&Value> = None;
+        let mut current_run_len = 0u32;
+
+        for value in values {
+            match value {
+                Value::Null => continue,
+                Value::Int(v) => {
+                    all_float = false;
+                    all_bool = false;
+                    all_string = false;
+                    all_binary = false;
+                    min_int = min_int.min(*v);
+                    max_int = max_int.max(*v);
+                }
+                Value::Float(_) => {
+                    all_int = false;
+                    all_bool = false;
+                    all_string = false;
+                    all_binary = false;
+                }
+                Value::Bool(_) => {
+                    all_int = false;
+                    all_float = false;
+                    all_string = false;
+                    all_binary = false;
+                }
+                Value::String(s) => {
+                    all_int = false;
+                    all_float = false;
+                    all_bool = false;
+                    all_binary = false;
+                    total_string_bytes = total_string_bytes.saturating_add(s.len());
+                }
+                Value::Binary(b) => {
+                    all_int = false;
+                    all_float = false;
+                    all_bool = false;
+                    all_string = false;
+                    total_binary_bytes = total_binary_bytes.saturating_add(b.len());
+                }
+                Value::Uuid(_) => {
+                    all_int = false;
+                    all_float = false;
+                    all_bool = false;
+                    all_string = false;
+                    all_binary = false;
+                }
+                // Decimal and temporal values live in the residual column: no chunk encoding or
+                // zone-map format knows them, so older readers never see them here.
+                Value::Decimal(_)
+                | Value::Vector(_)
+                | Value::List(_)
+                | Value::Map(_)
+                | Value::Date(_)
+                | Value::LocalTime(_)
+                | Value::LocalDateTime(_)
+                | Value::DateTime(_)
+                | Value::Duration(_) => {
+                    return Err(unsupported(
+                        "no physical encoding accepts this column; list and map values \
+                         belong to the residual column"
+                            .to_string(),
+                    ));
+                }
             }
-            Value::Float(_) => {
-                all_int = false;
-                all_bool = false;
-                all_string = false;
-                all_binary = false;
+            if let Some(first_value) = first {
+                if all_equal && !scalar_eq_exact(first_value, value) {
+                    all_equal = false;
+                }
+            } else {
+                first = Some(value);
             }
-            Value::Bool(_) => {
-                all_int = false;
-                all_float = false;
-                all_string = false;
-                all_binary = false;
+            let same_run = previous
+                .is_some_and(|prev| scalar_eq_exact(prev, value) && current_run_len < u32::MAX);
+            if same_run {
+                current_run_len += 1;
+            } else {
+                run_count += 1;
+                run_scalar_bytes = run_scalar_bytes.saturating_add(scalar_encoded_len(value)?);
+                current_run_len = 1;
+                previous = Some(value);
             }
-            Value::String(_) => {
-                all_int = false;
-                all_float = false;
-                all_bool = false;
-                all_binary = false;
-            }
-            Value::Binary(_) => {
-                all_int = false;
-                all_float = false;
-                all_bool = false;
-                all_string = false;
-            }
-            Value::Uuid(_) => {
-                all_int = false;
-                all_float = false;
-                all_bool = false;
-                all_string = false;
-                all_binary = false;
-            }
-            // Decimal and temporal values live in the residual column: no chunk encoding or
-            // zone-map format knows them, so older readers never see them here.
-            Value::Decimal(_)
-            | Value::Vector(_)
-            | Value::List(_)
-            | Value::Map(_)
-            | Value::Date(_)
-            | Value::LocalTime(_)
-            | Value::LocalDateTime(_)
-            | Value::DateTime(_)
-            | Value::Duration(_) => {
-                all_int = false;
-                all_float = false;
-                all_bool = false;
-                all_string = false;
-                all_binary = false;
-                all_scalar = false;
-            }
+            dense.push(value);
         }
-        any = true;
+
+        Ok(Self {
+            dense,
+            all_int,
+            all_float,
+            all_bool,
+            all_string,
+            all_binary,
+            all_equal,
+            min_int,
+            max_int,
+            total_string_bytes,
+            total_binary_bytes,
+            run_count,
+            run_scalar_bytes,
+        })
     }
-    if !all_scalar {
-        return Vec::new();
+}
+
+enum SelectedPlan {
+    Encoding(ChunkEncoding),
+    Dictionary(DictPlan),
+    HexString(HexStringPlan),
+    StringDiff(StringDiffPlan),
+    StringPrefix(StringPrefixPlan),
+}
+
+fn select_and_encode(
+    dense: &[&Value],
+    stats: &ColumnProfile<'_>,
+) -> Result<(ChunkEncoding, Vec<u8>), ColumnGroupError> {
+    let mut best_size = usize::MAX;
+    let mut best_plan: Option<SelectedPlan> = None;
+
+    // 1. Const is optimal whenever all non-null values are identical.
+    if stats.all_equal {
+        let const_size = scalar_encoded_len(dense[0])?;
+        best_size = const_size;
+        best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::Const));
     }
-    if !any {
-        // Empty or all-null: every payload is empty; plain int is canonical.
-        return vec![ChunkEncoding::PlainInt];
+
+    // 2. Typed direct codecs (O(1) analytical size).
+    if stats.all_int {
+        let plain_size = dense.len() * 8;
+        if plain_size < best_size {
+            best_size = plain_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::PlainInt));
+        }
+        let width = bits_for(stats.max_int.wrapping_sub(stats.min_int) as u64);
+        let bit_packed_size = 9 + (dense.len() * usize::from(width)).div_ceil(8);
+        if bit_packed_size < best_size {
+            best_size = bit_packed_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::BitPackedInt));
+        }
     }
-    let mut candidates = vec![ChunkEncoding::Dictionary, ChunkEncoding::RunLength];
-    if all_int {
-        candidates.push(ChunkEncoding::PlainInt);
-        candidates.push(ChunkEncoding::BitPackedInt);
+    if stats.all_float {
+        let plain_size = dense.len() * 8;
+        if plain_size < best_size {
+            best_size = plain_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::PlainFloat));
+        }
     }
-    if all_float {
-        candidates.push(ChunkEncoding::PlainFloat);
+    if stats.all_bool {
+        let bool_size = dense.len().div_ceil(8);
+        if bool_size < best_size {
+            best_size = bool_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::BoolBitmap));
+        }
     }
-    if all_bool {
-        candidates.push(ChunkEncoding::BoolBitmap);
+    if stats.all_string && u32::try_from(stats.total_string_bytes).is_ok() {
+        let str_size = 4 * (dense.len() + 1) + stats.total_string_bytes;
+        if str_size < best_size {
+            best_size = str_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::StringTable));
+        }
     }
-    if all_string {
-        candidates.push(ChunkEncoding::StringTable);
+    if stats.all_binary && u32::try_from(stats.total_binary_bytes).is_ok() {
+        let bin_size = 4 * (dense.len() + 1) + stats.total_binary_bytes;
+        if bin_size < best_size {
+            best_size = bin_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::ByteTable));
+        }
     }
-    if all_binary {
-        candidates.push(ChunkEncoding::ByteTable);
+
+    // 3. Run-length (O(1) analytical size from scan pass).
+    if u32::try_from(stats.run_count).is_ok() {
+        let rle_size = 4 + stats.run_count * 4 + stats.run_scalar_bytes;
+        if rle_size < best_size {
+            best_size = rle_size;
+            best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::RunLength));
+        }
     }
-    candidates
+
+    // 4. Dictionary: skip building when best_size already beats minimum
+    //    possible dictionary overhead (e.g. Const or small BoolBitmap).
+    if best_size > 5 && !stats.all_equal {
+        let dict_plan = DictPlan::build(dense)?;
+        let dict_size = dict_plan.payload_len();
+        if dict_size < best_size {
+            best_size = dict_size;
+            best_plan = Some(SelectedPlan::Dictionary(dict_plan));
+        }
+    }
+
+    // 5. Specialized UTF-8 string encodings: HexString, StringDiff, StringPrefix.
+    if stats.all_string && !stats.all_equal {
+        if let Some(hex_plan) = HexStringPlan::build(dense)?
+            && hex_plan.payload_len() < best_size
+        {
+            best_size = hex_plan.payload_len();
+            best_plan = Some(SelectedPlan::HexString(hex_plan));
+        }
+        if let Some(diff_plan) = StringDiffPlan::build(dense)
+            && diff_plan.payload_len() < best_size
+        {
+            best_size = diff_plan.payload_len();
+            best_plan = Some(SelectedPlan::StringDiff(diff_plan));
+        }
+        if let Some(prefix_plan) = StringPrefixPlan::build(dense)?
+            && prefix_plan.payload_len() < best_size
+        {
+            best_plan = Some(SelectedPlan::StringPrefix(prefix_plan));
+        }
+    }
+
+    match best_plan.ok_or_else(|| {
+        unsupported(
+            "no physical encoding accepts this column; list and map values \
+             belong to the residual column"
+                .to_string(),
+        )
+    })? {
+        SelectedPlan::Encoding(encoding) => {
+            let payload = match encoding {
+                ChunkEncoding::PlainInt => encode_plain_int(dense)?,
+                ChunkEncoding::PlainFloat => encode_plain_float(dense)?,
+                ChunkEncoding::BoolBitmap => encode_bool_bitmap(dense)?,
+                ChunkEncoding::Dictionary => encode_dictionary(dense)?,
+                ChunkEncoding::RunLength => encode_run_length(dense)?,
+                ChunkEncoding::BitPackedInt => encode_bit_packed_int(dense)?,
+                ChunkEncoding::StringTable => encode_string_table(dense)?,
+                ChunkEncoding::ByteTable => encode_binary_table(dense)?,
+                ChunkEncoding::Const => encode_const(dense)?,
+                ChunkEncoding::HexString => encode_hex_string(dense)?,
+                ChunkEncoding::StringDiff => encode_string_diff(dense)?,
+                ChunkEncoding::StringPrefix => encode_string_prefix(dense)?,
+            };
+            Ok((encoding, payload))
+        }
+        SelectedPlan::Dictionary(plan) => Ok((ChunkEncoding::Dictionary, plan.encode()?)),
+        SelectedPlan::HexString(plan) => Ok((ChunkEncoding::HexString, plan.encode(dense))),
+        SelectedPlan::StringDiff(plan) => Ok((ChunkEncoding::StringDiff, plan.encode(dense))),
+        SelectedPlan::StringPrefix(plan) => Ok((ChunkEncoding::StringPrefix, plan.encode(dense))),
+    }
+}
+
+fn scalar_eq_exact(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Binary(a), Value::Binary(b)) => a == b,
+        (Value::Uuid(a), Value::Uuid(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn scalar_encoded_len(value: &Value) -> Result<usize, ColumnGroupError> {
+    match value {
+        Value::Bool(_) => Ok(2),
+        Value::Int(_) | Value::Float(_) => Ok(9),
+        Value::String(s) => {
+            let _ = u32::try_from(s.len())
+                .map_err(|_| unsupported("scalar string exceeds u32 bytes".to_string()))?;
+            Ok(5 + s.len())
+        }
+        Value::Binary(b) => {
+            let _ = u32::try_from(b.len())
+                .map_err(|_| unsupported("scalar binary exceeds u32 bytes".to_string()))?;
+            Ok(5 + b.len())
+        }
+        Value::Uuid(_) => Ok(17),
+        other => Err(unsupported(format!(
+            "scalar encoding cannot hold {other:?}"
+        ))),
+    }
 }
 
 fn validity_bytes(row_count: u32) -> usize {
@@ -608,36 +907,84 @@ fn decode_bool_bitmap(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>,
         .collect())
 }
 
-fn encode_dictionary(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
-    let mut encoded_values = Vec::with_capacity(dense.len());
-    for value in dense {
-        let mut encoded = Vec::new();
-        encode_scalar(value, &mut encoded)?;
-        encoded_values.push(encoded);
-    }
-    // The table is sorted by encoded bytes, making the layout deterministic.
-    let mut table = encoded_values.clone();
-    table.sort_unstable();
-    table.dedup();
-    let codes = encoded_values
-        .iter()
-        .map(|encoded| {
-            table
-                .binary_search(encoded)
-                .expect("every value is in the deduplicated table") as u64
+struct DictPlan {
+    slab: Vec<u8>,
+    entries: Vec<(usize, usize)>,
+    raw_codes: Vec<u32>,
+}
+
+impl DictPlan {
+    fn build(dense: &[&Value]) -> Result<Self, ColumnGroupError> {
+        let mut slab = Vec::new();
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        let mut raw_codes = Vec::with_capacity(dense.len());
+        let mut index_by_bytes: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut scratch = Vec::new();
+
+        for value in dense {
+            scratch.clear();
+            encode_scalar(value, &mut scratch)?;
+            if let Some(&code) = index_by_bytes.get(scratch.as_slice()) {
+                raw_codes.push(code);
+            } else {
+                let code = u32::try_from(entries.len())
+                    .map_err(|_| unsupported("dictionary table exceeds u32 entries".to_string()))?;
+                let start = slab.len();
+                slab.extend_from_slice(&scratch);
+                entries.push((start, slab.len()));
+                index_by_bytes.insert(scratch.clone(), code);
+                raw_codes.push(code);
+            }
+        }
+        Ok(Self {
+            slab,
+            entries,
+            raw_codes,
         })
-        .collect::<Vec<_>>();
-    let table_len = u32::try_from(table.len())
-        .map_err(|_| unsupported("dictionary table exceeds u32 entries".to_string()))?;
-    let width = bits_for(u64::from(table_len.saturating_sub(1)));
-    let mut payload = Vec::new();
-    payload.extend(table_len.to_le_bytes());
-    for entry in &table {
-        payload.extend(entry);
     }
-    payload.push(width);
-    payload.extend(pack_values(&codes, width));
-    Ok(payload)
+
+    fn payload_len(&self) -> usize {
+        let width = bits_for(self.entries.len().saturating_sub(1) as u64);
+        let packed_bytes = (self.raw_codes.len() * usize::from(width)).div_ceil(8);
+        4 + self.slab.len() + 1 + packed_bytes
+    }
+
+    fn encode(self) -> Result<Vec<u8>, ColumnGroupError> {
+        let table_len = u32::try_from(self.entries.len())
+            .map_err(|_| unsupported("dictionary table exceeds u32 entries".to_string()))?;
+        // Sort only the distinct entries by encoded bytes so the wire layout
+        // stays deterministic while avoiding O(N) clones and binary searches.
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let (sa, ea) = self.entries[a];
+            let (sb, eb) = self.entries[b];
+            self.slab[sa..ea].cmp(&self.slab[sb..eb])
+        });
+        let mut remap = vec![0u64; self.entries.len()];
+        for (sorted_code, &original_idx) in order.iter().enumerate() {
+            remap[original_idx] = sorted_code as u64;
+        }
+        let codes = self
+            .raw_codes
+            .iter()
+            .map(|&raw| remap[raw as usize])
+            .collect::<Vec<_>>();
+        let width = bits_for(u64::from(table_len.saturating_sub(1)));
+        let packed = pack_values(&codes, width);
+        let mut payload = Vec::with_capacity(4 + self.slab.len() + 1 + packed.len());
+        payload.extend(table_len.to_le_bytes());
+        for &original_idx in &order {
+            let (start, end) = self.entries[original_idx];
+            payload.extend_from_slice(&self.slab[start..end]);
+        }
+        payload.push(width);
+        payload.extend_from_slice(&packed);
+        Ok(payload)
+    }
+}
+
+fn encode_dictionary(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
+    DictPlan::build(dense)?.encode()
 }
 
 fn decode_dictionary(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
@@ -665,25 +1012,27 @@ fn decode_dictionary(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
 }
 
 fn encode_run_length(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
-    let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
-    for value in dense {
-        let mut encoded = Vec::new();
-        encode_scalar(value, &mut encoded)?;
-        match runs.last_mut() {
-            Some((length, current)) if *current == encoded && *length < u32::MAX => {
-                *length += 1;
-            }
-            _ => runs.push((1, encoded)),
-        }
-    }
-    let run_count = u32::try_from(runs.len())
-        .map_err(|_| unsupported("run-length chunk exceeds u32 runs".to_string()))?;
     let mut payload = Vec::new();
-    payload.extend(run_count.to_le_bytes());
-    for (length, encoded) in runs {
+    payload.extend(0u32.to_le_bytes());
+    let mut run_count = 0u32;
+    let mut index = 0usize;
+    while index < dense.len() {
+        let value = dense[index];
+        let mut length = 1u32;
+        while index + (length as usize) < dense.len()
+            && length < u32::MAX
+            && scalar_eq_exact(value, dense[index + (length as usize)])
+        {
+            length += 1;
+        }
+        run_count = run_count
+            .checked_add(1)
+            .ok_or_else(|| unsupported("run-length chunk exceeds u32 runs".to_string()))?;
         payload.extend(length.to_le_bytes());
-        payload.extend(encoded);
+        encode_scalar(value, &mut payload)?;
+        index += length as usize;
     }
+    payload[0..4].copy_from_slice(&run_count.to_le_bytes());
     Ok(payload)
 }
 
@@ -868,6 +1217,738 @@ fn decode_binary_table(
         .collect()
 }
 
+// --- const and specialized string codecs ------------------------------------
+
+fn encode_const(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
+    if dense.is_empty() {
+        return Ok(Vec::new());
+    }
+    let first = dense[0];
+    for value in dense.iter().skip(1) {
+        if !scalar_eq_exact(first, value) {
+            return Err(unsupported(
+                "const encoding requires all non-null values to match".to_string(),
+            ));
+        }
+    }
+    let mut payload = Vec::with_capacity(scalar_encoded_len(first)?);
+    encode_scalar(first, &mut payload)?;
+    Ok(payload)
+}
+
+fn decode_const(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let value = decode_scalar(cursor)?;
+    Ok(vec![value; count as usize])
+}
+
+fn expect_str<'a>(value: &'a Value, encoding_name: &str) -> Result<&'a str, ColumnGroupError> {
+    match value {
+        Value::String(s) => Ok(s.as_str()),
+        other => Err(unsupported(format!(
+            "{encoding_name} encoding cannot hold {other:?}"
+        ))),
+    }
+}
+
+struct NibbleWriter {
+    bytes: Vec<u8>,
+    pending_low: Option<u8>,
+}
+
+impl NibbleWriter {
+    fn with_capacity(total_nibbles: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(total_nibbles.div_ceil(2)),
+            pending_low: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, nibble: u8) {
+        debug_assert!(nibble < 16);
+        if let Some(low) = self.pending_low.take() {
+            self.bytes.push(low | (nibble << 4));
+        } else {
+            self.pending_low = Some(nibble);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if let Some(low) = self.pending_low.take() {
+            self.bytes.push(low);
+        }
+        self.bytes
+    }
+}
+
+fn decode_nibbles(
+    packed: &[u8],
+    total_nibbles: usize,
+    alphabet: &[u8],
+    what: &str,
+) -> Result<Vec<u8>, ColumnGroupError> {
+    let expected_bytes = total_nibbles.div_ceil(2);
+    if packed.len() != expected_bytes {
+        return Err(corrupt(format!(
+            "{what} packed length {} does not match expected {expected_bytes}",
+            packed.len()
+        )));
+    }
+    if alphabet.is_empty() {
+        return if total_nibbles == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(corrupt(format!(
+                "{what} declares an empty alphabet for {total_nibbles} symbols"
+            )))
+        };
+    }
+    let mut out = Vec::with_capacity(total_nibbles);
+    let full_pairs = total_nibbles / 2;
+    for &byte in &packed[..full_pairs] {
+        let lo = usize::from(byte & 0x0f);
+        let hi = usize::from(byte >> 4);
+        let (&b0, &b1) = (
+            alphabet
+                .get(lo)
+                .ok_or_else(|| corrupt(format!("{what} nibble {lo} out of alphabet range")))?,
+            alphabet
+                .get(hi)
+                .ok_or_else(|| corrupt(format!("{what} nibble {hi} out of alphabet range")))?,
+        );
+        out.push(b0);
+        out.push(b1);
+    }
+    if total_nibbles % 2 == 1 {
+        let byte = packed[full_pairs];
+        let lo = usize::from(byte & 0x0f);
+        if byte >> 4 != 0 {
+            return Err(corrupt(format!(
+                "{what} sets non-zero trailing padding nibble"
+            )));
+        }
+        let &b0 = alphabet
+            .get(lo)
+            .ok_or_else(|| corrupt(format!("{what} nibble {lo} out of alphabet range")))?;
+        out.push(b0);
+    }
+    Ok(out)
+}
+
+struct HexStringPlan {
+    alphabet: Vec<u8>,
+    indexes: [u8; 256],
+    total_bytes: usize,
+    value_count: usize,
+}
+
+impl HexStringPlan {
+    fn build(dense: &[&Value]) -> Result<Option<Self>, ColumnGroupError> {
+        let mut seen = [false; 256];
+        let mut indexes = [0u8; 256];
+        let mut alphabet = Vec::with_capacity(16);
+        let mut total_bytes = 0usize;
+        for value in dense {
+            let s = expect_str(value, "hex string")?;
+            total_bytes = total_bytes
+                .checked_add(s.len())
+                .filter(|total| u32::try_from(*total).is_ok())
+                .ok_or_else(|| unsupported("hex string chunk exceeds u32 bytes".to_string()))?;
+            for &byte in s.as_bytes() {
+                if !seen[usize::from(byte)] {
+                    if alphabet.len() == 16 {
+                        return Ok(None);
+                    }
+                    seen[usize::from(byte)] = true;
+                    indexes[usize::from(byte)] = alphabet.len() as u8;
+                    alphabet.push(byte);
+                }
+            }
+        }
+        Ok(Some(Self {
+            alphabet,
+            indexes,
+            total_bytes,
+            value_count: dense.len(),
+        }))
+    }
+
+    fn payload_len(&self) -> usize {
+        if self.value_count == 0 {
+            return 0;
+        }
+        1 + self.alphabet.len() + 4 * (self.value_count + 1) + self.total_bytes.div_ceil(2)
+    }
+
+    fn encode(self, dense: &[&Value]) -> Vec<u8> {
+        if dense.is_empty() {
+            return Vec::new();
+        }
+        let mut payload = Vec::with_capacity(self.payload_len());
+        payload.push(self.alphabet.len() as u8);
+        payload.extend_from_slice(&self.alphabet);
+        let mut offset = 0u32;
+        payload.extend_from_slice(&offset.to_le_bytes());
+        let mut nibbles = NibbleWriter::with_capacity(self.total_bytes);
+        for value in dense {
+            let Value::String(s) = value else {
+                unreachable!("validated as strings");
+            };
+            offset += s.len() as u32;
+            payload.extend_from_slice(&offset.to_le_bytes());
+            for &byte in s.as_bytes() {
+                nibbles.push(self.indexes[usize::from(byte)]);
+            }
+        }
+        payload.extend_from_slice(&nibbles.finish());
+        payload
+    }
+}
+
+fn encode_hex_string(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
+    if dense.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plan = HexStringPlan::build(dense)?.ok_or_else(|| {
+        unsupported("hex string encoding requires at most 16 distinct bytes".to_string())
+    })?;
+    Ok(plan.encode(dense))
+}
+
+fn decode_hex_string(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let alphabet_len = usize::from(cursor.read_u8("hex string alphabet length")?);
+    if alphabet_len > 16 {
+        return Err(corrupt(format!(
+            "hex string alphabet length {alphabet_len} exceeds 16"
+        )));
+    }
+    let alphabet = cursor.read_bytes(alphabet_len, "hex string alphabet")?;
+    let mut offsets = Vec::with_capacity(count as usize + 1);
+    for _ in 0..=count {
+        offsets.push(cursor.read_u32("hex string offset")?);
+    }
+    let total = *offsets.last().expect("offsets holds count + 1 entries") as usize;
+    let packed = cursor.read_bytes(total.div_ceil(2), "hex string nibbles")?;
+    let bytes = decode_nibbles(packed, total, alphabet, "hex string")?;
+    offsets
+        .windows(2)
+        .map(|window| {
+            let (start, end) = (window[0] as usize, window[1] as usize);
+            if window[0] > window[1] || end > bytes.len() {
+                return Err(corrupt(
+                    "hex string offsets are not monotonically increasing".to_string(),
+                ));
+            }
+            String::from_utf8(bytes[start..end].to_vec())
+                .map(Value::String)
+                .map_err(|_| corrupt("hex string bytes are not valid UTF-8".to_string()))
+        })
+        .collect()
+}
+
+struct StringDiffPlan {
+    string_len: usize,
+    descriptors: Vec<u8>,
+    common: Vec<u8>,
+    diff_positions: Vec<bool>,
+    diff_len: usize,
+    alphabet: Vec<u8>,
+    indexes: [u8; 256],
+    value_count: usize,
+}
+
+impl StringDiffPlan {
+    fn build(dense: &[&Value]) -> Option<Self> {
+        if dense.len() < 2 {
+            return None;
+        }
+        let Value::String(first) = dense[0] else {
+            return None;
+        };
+        let first_bytes = first.as_bytes();
+        let string_len = first_bytes.len();
+        if string_len == 0 || string_len > usize::from(u16::MAX) {
+            return None;
+        }
+        let mut diff_positions = vec![false; string_len];
+        let mut common_remaining = string_len;
+        for value in dense.iter().skip(1) {
+            let Value::String(s) = value else {
+                return None;
+            };
+            let bytes = s.as_bytes();
+            if bytes.len() != string_len {
+                return None;
+            }
+            for (pos, diff) in diff_positions.iter_mut().enumerate() {
+                if !*diff && bytes[pos] != first_bytes[pos] {
+                    *diff = true;
+                    common_remaining -= 1;
+                    if common_remaining == 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let diff_len = string_len - common_remaining;
+        if diff_len == 0 {
+            return None;
+        }
+        let mut descriptors = Vec::new();
+        let mut pos = 0usize;
+        while pos < string_len {
+            let is_diff = diff_positions[pos];
+            let mut end = pos + 1;
+            while end < string_len && diff_positions[end] == is_diff && end - pos < 127 {
+                end += 1;
+            }
+            if descriptors.len() == usize::from(u8::MAX) {
+                return None;
+            }
+            descriptors.push((((end - pos) as u8) << 1) | u8::from(is_diff));
+            pos = end;
+        }
+        let mut common = Vec::with_capacity(common_remaining);
+        for (idx, &is_diff) in diff_positions.iter().enumerate() {
+            if !is_diff {
+                common.push(first_bytes[idx]);
+            }
+        }
+        let total_diff = dense.len().checked_mul(diff_len)?;
+        // Check if differing bytes fit in a <= 16 byte alphabet for 4-bit packing.
+        let mut seen = [false; 256];
+        let mut indexes = [0u8; 256];
+        let mut alphabet = Vec::with_capacity(16);
+        let mut hex_ok = diff_len > 1 && total_diff.div_ceil(2) + 16 < total_diff;
+        if hex_ok {
+            'outer: for value in dense {
+                let Value::String(s) = value else {
+                    return None;
+                };
+                let bytes = s.as_bytes();
+                for (idx, &is_diff) in diff_positions.iter().enumerate() {
+                    if is_diff {
+                        let byte = bytes[idx];
+                        if !seen[usize::from(byte)] {
+                            if alphabet.len() == 16 {
+                                hex_ok = false;
+                                break 'outer;
+                            }
+                            seen[usize::from(byte)] = true;
+                            indexes[usize::from(byte)] = alphabet.len() as u8;
+                            alphabet.push(byte);
+                        }
+                    }
+                }
+            }
+        }
+        if !hex_ok {
+            alphabet.clear();
+            indexes = [0u8; 256];
+        }
+        Some(Self {
+            string_len,
+            descriptors,
+            common,
+            diff_positions,
+            diff_len,
+            alphabet,
+            indexes,
+            value_count: dense.len(),
+        })
+    }
+
+    fn payload_len(&self) -> usize {
+        let total_diff = self.value_count * self.diff_len;
+        let diff_bytes = if self.alphabet.is_empty() {
+            total_diff
+        } else {
+            total_diff.div_ceil(2)
+        };
+        2 + 1 + self.descriptors.len() + self.common.len() + 1 + self.alphabet.len() + diff_bytes
+    }
+
+    fn encode(self, dense: &[&Value]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(self.payload_len());
+        payload.extend_from_slice(&(self.string_len as u16).to_le_bytes());
+        payload.push(self.descriptors.len() as u8);
+        payload.extend_from_slice(&self.descriptors);
+        payload.extend_from_slice(&self.common);
+        payload.push(self.alphabet.len() as u8);
+        payload.extend_from_slice(&self.alphabet);
+        if self.alphabet.is_empty() {
+            for value in dense {
+                let Value::String(s) = value else {
+                    unreachable!("validated as strings");
+                };
+                let bytes = s.as_bytes();
+                for (idx, &is_diff) in self.diff_positions.iter().enumerate() {
+                    if is_diff {
+                        payload.push(bytes[idx]);
+                    }
+                }
+            }
+        } else {
+            let mut nibbles = NibbleWriter::with_capacity(self.value_count * self.diff_len);
+            for value in dense {
+                let Value::String(s) = value else {
+                    unreachable!("validated as strings");
+                };
+                let bytes = s.as_bytes();
+                for (idx, &is_diff) in self.diff_positions.iter().enumerate() {
+                    if is_diff {
+                        nibbles.push(self.indexes[usize::from(bytes[idx])]);
+                    }
+                }
+            }
+            payload.extend_from_slice(&nibbles.finish());
+        }
+        payload
+    }
+}
+
+fn encode_string_diff(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
+    if dense.is_empty() {
+        return Ok(Vec::new());
+    }
+    for value in dense {
+        let _ = expect_str(value, "string diff")?;
+    }
+    let plan = StringDiffPlan::build(dense).ok_or_else(|| {
+        unsupported(
+            "string diff encoding requires >= 2 fixed-length strings sharing common bytes"
+                .to_string(),
+        )
+    })?;
+    Ok(plan.encode(dense))
+}
+
+fn decode_string_diff(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let string_len = usize::from(cursor.read_u16("string diff length")?);
+    if string_len == 0 {
+        return Err(corrupt(
+            "string diff length must be greater than zero".to_string(),
+        ));
+    }
+    let descriptor_count = usize::from(cursor.read_u8("string diff descriptor count")?);
+    let descriptors = cursor.read_bytes(descriptor_count, "string diff descriptors")?;
+    let mut total_len = 0usize;
+    let mut common_len = 0usize;
+    let mut diff_len = 0usize;
+    for &desc in descriptors {
+        let run_len = usize::from(desc >> 1);
+        if run_len == 0 {
+            return Err(corrupt(
+                "string diff descriptor contains an empty run".to_string(),
+            ));
+        }
+        total_len = total_len
+            .checked_add(run_len)
+            .ok_or_else(|| corrupt("string diff run length overflows".to_string()))?;
+        if desc & 1 != 0 {
+            diff_len += run_len;
+        } else {
+            common_len += run_len;
+        }
+    }
+    if total_len != string_len || diff_len == 0 {
+        return Err(corrupt(
+            "string diff descriptors do not match declared string length".to_string(),
+        ));
+    }
+    let common = cursor.read_bytes(common_len, "string diff common bytes")?;
+    let alphabet_len = usize::from(cursor.read_u8("string diff alphabet length")?);
+    if alphabet_len > 16 {
+        return Err(corrupt(format!(
+            "string diff alphabet length {alphabet_len} exceeds 16"
+        )));
+    }
+    let alphabet = cursor.read_bytes(alphabet_len, "string diff alphabet")?;
+    let total_diff = (count as usize)
+        .checked_mul(diff_len)
+        .ok_or_else(|| corrupt("string diff payload overflows".to_string()))?;
+    let decoded_diff;
+    let diff_bytes: &[u8] = if alphabet_len == 0 {
+        cursor.read_bytes(total_diff, "string diff raw bytes")?
+    } else {
+        let packed = cursor.read_bytes(total_diff.div_ceil(2), "string diff nibbles")?;
+        decoded_diff = decode_nibbles(packed, total_diff, alphabet, "string diff")?;
+        decoded_diff.as_slice()
+    };
+
+    // Build reusable template pre-populated with common bytes.
+    let mut template = vec![0u8; string_len];
+    let mut pos = 0usize;
+    let mut common_pos = 0usize;
+    for &desc in descriptors {
+        let run_len = usize::from(desc >> 1);
+        if desc & 1 == 0 {
+            template[pos..pos + run_len].copy_from_slice(&common[common_pos..common_pos + run_len]);
+            common_pos += run_len;
+        }
+        pos += run_len;
+    }
+
+    let mut out = Vec::with_capacity(count as usize);
+    for row in 0..count as usize {
+        let mut buf = template.clone();
+        let row_diff = &diff_bytes[row * diff_len..(row + 1) * diff_len];
+        let mut dst = 0usize;
+        let mut src = 0usize;
+        for &desc in descriptors {
+            let run_len = usize::from(desc >> 1);
+            if desc & 1 != 0 {
+                buf[dst..dst + run_len].copy_from_slice(&row_diff[src..src + run_len]);
+                src += run_len;
+            }
+            dst += run_len;
+        }
+        let s = String::from_utf8(buf)
+            .map_err(|_| corrupt("string diff bytes are not valid UTF-8".to_string()))?;
+        out.push(Value::String(s));
+    }
+    Ok(out)
+}
+
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= limit {
+        let wa = u64::from_ne_bytes(a[i..i + 8].try_into().expect("8 bytes"));
+        let wb = u64::from_ne_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+        let diff = wa ^ wb;
+        if diff != 0 {
+            let matching = if cfg!(target_endian = "little") {
+                (diff.trailing_zeros() / 8) as usize
+            } else {
+                (diff.leading_zeros() / 8) as usize
+            };
+            return i + matching;
+        }
+        i += 8;
+    }
+    while i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+struct StringPrefixPlan {
+    prefix: Vec<u8>,
+    alphabet: Vec<u8>,
+    indexes: [u8; 256],
+    total_suffix_bytes: usize,
+    value_count: usize,
+}
+
+impl StringPrefixPlan {
+    fn build(dense: &[&Value]) -> Result<Option<Self>, ColumnGroupError> {
+        if dense.len() < 2 {
+            return Ok(None);
+        }
+        let first = expect_str(dense[0], "string prefix")?;
+        if first.is_empty() {
+            return Ok(None);
+        }
+        let prefix_cap = first.len().min(usize::from(u16::MAX));
+        let prefix = &first.as_bytes()[..prefix_cap];
+        let mut total_common = 0usize;
+        let mut total_suffix_bytes = 0usize;
+        for value in dense {
+            let s = expect_str(value, "string prefix")?;
+            let common = common_prefix_len(prefix, s.as_bytes());
+            total_common = total_common.saturating_add(common);
+            total_suffix_bytes = total_suffix_bytes
+                .checked_add(s.len() - common)
+                .filter(|total| u32::try_from(*total).is_ok())
+                .ok_or_else(|| unsupported("string prefix chunk exceeds u32 bytes".to_string()))?;
+        }
+        if total_common == 0 {
+            return Ok(None);
+        }
+        // Check whether suffix bytes fit in a <= 16 byte alphabet.
+        let mut seen = [false; 256];
+        let mut indexes = [0u8; 256];
+        let mut alphabet = Vec::with_capacity(16);
+        let mut hex_ok = total_suffix_bytes.div_ceil(2) + 16 < total_suffix_bytes;
+        if hex_ok {
+            'outer: for value in dense {
+                let Value::String(s) = value else {
+                    unreachable!("validated above");
+                };
+                let common = common_prefix_len(prefix, s.as_bytes());
+                for &byte in &s.as_bytes()[common..] {
+                    if !seen[usize::from(byte)] {
+                        if alphabet.len() == 16 {
+                            hex_ok = false;
+                            break 'outer;
+                        }
+                        seen[usize::from(byte)] = true;
+                        indexes[usize::from(byte)] = alphabet.len() as u8;
+                        alphabet.push(byte);
+                    }
+                }
+            }
+        }
+        if !hex_ok {
+            alphabet.clear();
+            indexes = [0u8; 256];
+        }
+        Ok(Some(Self {
+            prefix: prefix.to_vec(),
+            alphabet,
+            indexes,
+            total_suffix_bytes,
+            value_count: dense.len(),
+        }))
+    }
+
+    fn payload_len(&self) -> usize {
+        let suffix_payload = if self.alphabet.is_empty() {
+            self.total_suffix_bytes
+        } else {
+            self.total_suffix_bytes.div_ceil(2)
+        };
+        2 + self.prefix.len()
+            + 1
+            + self.alphabet.len()
+            + 2 * self.value_count
+            + 4 * (self.value_count + 1)
+            + suffix_payload
+    }
+
+    fn encode(self, dense: &[&Value]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(self.payload_len());
+        payload.extend_from_slice(&(self.prefix.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&self.prefix);
+        payload.push(self.alphabet.len() as u8);
+        payload.extend_from_slice(&self.alphabet);
+
+        let mut common_lens = Vec::with_capacity(dense.len());
+        let mut offset = 0u32;
+        let mut suffix_offsets = Vec::with_capacity(dense.len() + 1);
+        suffix_offsets.push(0u32);
+        for value in dense {
+            let Value::String(s) = value else {
+                unreachable!("validated as strings");
+            };
+            let common = common_prefix_len(&self.prefix, s.as_bytes());
+            common_lens.push(common as u16);
+            offset += (s.len() - common) as u32;
+            suffix_offsets.push(offset);
+        }
+        for len in &common_lens {
+            payload.extend_from_slice(&len.to_le_bytes());
+        }
+        for off in suffix_offsets {
+            payload.extend_from_slice(&off.to_le_bytes());
+        }
+        if self.alphabet.is_empty() {
+            for (value, &common) in dense.iter().zip(&common_lens) {
+                let Value::String(s) = value else {
+                    unreachable!("validated as strings");
+                };
+                payload.extend_from_slice(&s.as_bytes()[usize::from(common)..]);
+            }
+        } else {
+            let mut nibbles = NibbleWriter::with_capacity(self.total_suffix_bytes);
+            for (value, &common) in dense.iter().zip(&common_lens) {
+                let Value::String(s) = value else {
+                    unreachable!("validated as strings");
+                };
+                for &byte in &s.as_bytes()[usize::from(common)..] {
+                    nibbles.push(self.indexes[usize::from(byte)]);
+                }
+            }
+            payload.extend_from_slice(&nibbles.finish());
+        }
+        payload
+    }
+}
+
+fn encode_string_prefix(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
+    if dense.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plan = StringPrefixPlan::build(dense)?.ok_or_else(|| {
+        unsupported("string prefix encoding requires >= 2 strings sharing a prefix".to_string())
+    })?;
+    Ok(plan.encode(dense))
+}
+
+fn decode_string_prefix(
+    cursor: &mut Cursor<'_>,
+    count: u32,
+) -> Result<Vec<Value>, ColumnGroupError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let prefix_len = usize::from(cursor.read_u16("string prefix length")?);
+    if prefix_len == 0 {
+        return Err(corrupt(
+            "string prefix length must be greater than zero".to_string(),
+        ));
+    }
+    let prefix = cursor.read_bytes(prefix_len, "string prefix bytes")?;
+    let alphabet_len = usize::from(cursor.read_u8("string prefix alphabet length")?);
+    if alphabet_len > 16 {
+        return Err(corrupt(format!(
+            "string prefix alphabet length {alphabet_len} exceeds 16"
+        )));
+    }
+    let alphabet = cursor.read_bytes(alphabet_len, "string prefix alphabet")?;
+    let mut common_lens = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let len = usize::from(cursor.read_u16("string prefix common length")?);
+        if len > prefix_len {
+            return Err(corrupt(format!(
+                "string prefix common length {len} exceeds prefix length {prefix_len}"
+            )));
+        }
+        common_lens.push(len);
+    }
+    let mut offsets = Vec::with_capacity(count as usize + 1);
+    for _ in 0..=count {
+        offsets.push(cursor.read_u32("string prefix suffix offset")?);
+    }
+    let total_suffix = *offsets.last().expect("offsets holds count + 1 entries") as usize;
+    let decoded_suffix;
+    let suffix_bytes: &[u8] = if alphabet_len == 0 {
+        cursor.read_bytes(total_suffix, "string prefix suffix bytes")?
+    } else {
+        let packed = cursor.read_bytes(total_suffix.div_ceil(2), "string prefix suffix nibbles")?;
+        decoded_suffix = decode_nibbles(packed, total_suffix, alphabet, "string prefix")?;
+        decoded_suffix.as_slice()
+    };
+
+    let mut out = Vec::with_capacity(count as usize);
+    for (row, window) in offsets.windows(2).enumerate() {
+        let (start, end) = (window[0] as usize, window[1] as usize);
+        if window[0] > window[1] || end > suffix_bytes.len() {
+            return Err(corrupt(
+                "string prefix suffix offsets are not monotonically increasing".to_string(),
+            ));
+        }
+        let common = common_lens[row];
+        let mut buf = Vec::with_capacity(common + (end - start));
+        buf.extend_from_slice(&prefix[..common]);
+        buf.extend_from_slice(&suffix_bytes[start..end]);
+        let s = String::from_utf8(buf)
+            .map_err(|_| corrupt("string prefix bytes are not valid UTF-8".to_string()))?;
+        out.push(Value::String(s));
+    }
+    Ok(out)
+}
+
 // --- tagged scalar codec ----------------------------------------------------
 
 const SCALAR_BOOL: u8 = 1;
@@ -961,21 +2042,52 @@ pub(super) fn bits_for(value: u64) -> u8 {
 /// bit stream. A width of zero packs to no bytes (all values are zero).
 pub(super) fn pack_values(values: &[u64], width: u8) -> Vec<u8> {
     debug_assert!(width <= 64);
-    if width == 0 {
+    if width == 0 || values.is_empty() {
         return Vec::new();
     }
     let total_bits = values.len() * usize::from(width);
-    let mut bytes = vec![0u8; total_bits.div_ceil(8)];
-    let mut bit = 0usize;
-    for value in values {
-        debug_assert!(width == 64 || *value < 1u64 << width);
-        for offset in 0..usize::from(width) {
-            if value >> offset & 1 != 0 {
-                bytes[(bit + offset) / 8] |= 1 << ((bit + offset) % 8);
+    let total_bytes = total_bits.div_ceil(8);
+    let mut bytes = Vec::with_capacity(total_bytes);
+    match width {
+        8 => {
+            bytes.extend(values.iter().map(|&v| v as u8));
+        }
+        16 => {
+            for &v in values {
+                bytes.extend_from_slice(&(v as u16).to_le_bytes());
             }
         }
-        bit += usize::from(width);
+        32 => {
+            for &v in values {
+                bytes.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+        }
+        64 => {
+            for &v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        _ => {
+            let w = u32::from(width);
+            let mut acc: u128 = 0;
+            let mut acc_bits: u32 = 0;
+            for &value in values {
+                debug_assert!(value < (1u64 << width));
+                acc |= u128::from(value) << acc_bits;
+                acc_bits += w;
+                if acc_bits >= 64 {
+                    bytes.extend_from_slice(&(acc as u64).to_le_bytes());
+                    acc >>= 64;
+                    acc_bits -= 64;
+                }
+            }
+            let rem_bytes = (acc_bits as usize).div_ceil(8);
+            if rem_bytes > 0 {
+                bytes.extend_from_slice(&(acc as u64).to_le_bytes()[..rem_bytes]);
+            }
+        }
     }
+    debug_assert_eq!(bytes.len(), total_bytes);
     bytes
 }
 
@@ -996,16 +2108,54 @@ pub(super) fn unpack_values(
         .ok_or_else(|| corrupt(format!("{what} overflow the addressable bit range")))?;
     let bytes = cursor.read_bytes(total_bits.div_ceil(8), what)?;
     let mut values = Vec::with_capacity(count);
-    let mut bit = 0usize;
-    for _ in 0..count {
-        let mut value = 0u64;
-        for offset in 0..usize::from(width) {
-            if bytes[(bit + offset) / 8] & (1 << ((bit + offset) % 8)) != 0 {
-                value |= 1u64 << offset;
+    match width {
+        8 => {
+            values.extend(bytes.iter().map(|&b| u64::from(b)));
+        }
+        16 => {
+            for chunk in bytes.as_chunks::<2>().0 {
+                values.push(u64::from(u16::from_le_bytes(*chunk)));
             }
         }
-        values.push(value);
-        bit += usize::from(width);
+        32 => {
+            for chunk in bytes.as_chunks::<4>().0 {
+                values.push(u64::from(u32::from_le_bytes(*chunk)));
+            }
+        }
+        64 => {
+            for chunk in bytes.as_chunks::<8>().0 {
+                values.push(u64::from_le_bytes(*chunk));
+            }
+        }
+        _ => {
+            let w = u32::from(width);
+            let mask = (1u64 << width) - 1;
+            let mut acc: u128 = 0;
+            let mut acc_bits: u32 = 0;
+            let mut pos = 0usize;
+            for _ in 0..count {
+                if acc_bits < w {
+                    let remaining = bytes.len() - pos;
+                    if remaining >= 8 {
+                        let word =
+                            u64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8 bytes"));
+                        acc |= u128::from(word) << acc_bits;
+                        acc_bits += 64;
+                        pos += 8;
+                    } else if remaining > 0 {
+                        let mut tail = [0u8; 8];
+                        tail[..remaining].copy_from_slice(&bytes[pos..]);
+                        let word = u64::from_le_bytes(tail);
+                        acc |= u128::from(word) << acc_bits;
+                        acc_bits += (remaining * 8) as u32;
+                        pos = bytes.len();
+                    }
+                }
+                values.push((acc as u64) & mask);
+                acc >>= w;
+                acc_bits -= w;
+            }
+        }
     }
     Ok(values)
 }
@@ -1039,6 +2189,11 @@ impl<'a> Cursor<'a> {
 
     pub(super) fn read_u8(&mut self, what: &str) -> Result<u8, ColumnGroupError> {
         Ok(self.read_bytes(1, what)?[0])
+    }
+
+    pub(super) fn read_u16(&mut self, what: &str) -> Result<u16, ColumnGroupError> {
+        let bytes = self.read_bytes(2, what)?;
+        Ok(u16::from_le_bytes(bytes.try_into().expect("2 bytes")))
     }
 
     pub(super) fn read_u32(&mut self, what: &str) -> Result<u32, ColumnGroupError> {
@@ -1404,22 +2559,299 @@ mod tests {
 
     #[test]
     fn bit_packing_round_trips_across_widths() {
-        for width in [0u8, 1, 3, 7, 13, 31, 33, 63, 64] {
-            let values = (0..17u64)
-                .map(|index| {
-                    if width == 64 {
-                        u64::MAX - index
-                    } else if width == 0 {
-                        0
-                    } else {
-                        (index * 0x9e37_79b9) & ((1u64 << width) - 1)
+        fn reference_pack_bit_by_bit(values: &[u64], width: u8) -> Vec<u8> {
+            if width == 0 {
+                return Vec::new();
+            }
+            let total_bits = values.len() * usize::from(width);
+            let mut bytes = vec![0u8; total_bits.div_ceil(8)];
+            let mut bit = 0usize;
+            for value in values {
+                for offset in 0..usize::from(width) {
+                    if value >> offset & 1 != 0 {
+                        bytes[(bit + offset) / 8] |= 1 << ((bit + offset) % 8);
                     }
-                })
-                .collect::<Vec<_>>();
-            let packed = pack_values(&values, width);
-            let mut cursor = Cursor::new(&packed);
-            let unpacked = unpack_values(&mut cursor, width, values.len(), "test").unwrap();
-            assert_eq!(unpacked, values, "width {width}");
+                }
+                bit += usize::from(width);
+            }
+            bytes
         }
+
+        for width in 0u8..=64 {
+            for count in [0usize, 1, 2, 7, 8, 9, 17, 65] {
+                let values = (0..count as u64)
+                    .map(|index| {
+                        if width == 64 {
+                            u64::MAX.wrapping_sub(index.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                        } else if width == 0 {
+                            0
+                        } else {
+                            (index.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & ((1u64 << width) - 1)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let packed = pack_values(&values, width);
+                assert_eq!(
+                    packed,
+                    reference_pack_bit_by_bit(&values, width),
+                    "wire parity mismatch for width={width} count={count}"
+                );
+                let mut cursor = Cursor::new(&packed);
+                let unpacked = unpack_values(&mut cursor, width, values.len(), "test").unwrap();
+                assert_eq!(unpacked, values, "width={width} count={count}");
+                cursor.expect_exhausted("packed values").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn const_encoding_round_trips_and_preserves_float_bits() {
+        let const_str = vec![
+            Value::String("active".to_string()),
+            Value::Null,
+            Value::String("active".to_string()),
+            Value::String("active".to_string()),
+        ];
+        every_flag(&const_str, ChunkEncoding::Const);
+        let auto = encode_chunk_auto(&const_str, false).unwrap();
+        assert_eq!(auto.encoding, ChunkEncoding::Const);
+        assert_eq!(
+            decode_chunk(&auto.bytes, auto.encoding, false).unwrap(),
+            const_str
+        );
+
+        // -0.0 and +0.0 have distinct IEEE-754 bits and must not collapse to Const.
+        let signed_zeros = vec![Value::Float(0.0), Value::Float(-0.0)];
+        assert!(matches!(
+            encode_chunk_with(&signed_zeros, ChunkEncoding::Const, false),
+            Err(ColumnGroupError::Unsupported(_))
+        ));
+        let auto_zeros = encode_chunk_auto(&signed_zeros, false).unwrap();
+        let decoded = decode_chunk(&auto_zeros.bytes, auto_zeros.encoding, false).unwrap();
+        match (&decoded[0], &decoded[1]) {
+            (Value::Float(a), Value::Float(b)) => {
+                assert_eq!(a.to_bits(), 0.0f64.to_bits());
+                assert_eq!(b.to_bits(), (-0.0f64).to_bits());
+            }
+            other => panic!("unexpected decoded values: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn specialized_string_codecs_compress_uuids_timestamps_hex_and_paths() {
+        // 1. UUIDs -> StringDiff with 4-bit hex packing of differing nibbles.
+        let uuids = (0..256u32)
+            .map(|i| {
+                if i % 19 == 0 {
+                    Value::Null
+                } else {
+                    Value::String(format!(
+                        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                        i.wrapping_mul(0x9e37_79b9),
+                        (i * 13) & 0xffff,
+                        (i * 7) & 0x0fff,
+                        (i * 29) & 0x0fff,
+                        u64::from(i).wrapping_mul(0x1000_0000_01b3) & 0xffff_ffff_ffff
+                    ))
+                }
+            })
+            .collect::<Vec<_>>();
+        every_flag(&uuids, ChunkEncoding::StringDiff);
+        let uuid_auto = encode_chunk_auto(&uuids, false).unwrap();
+        let uuid_plain = encode_chunk_with(&uuids, ChunkEncoding::StringTable, false).unwrap();
+        assert_eq!(uuid_auto.encoding, ChunkEncoding::StringDiff);
+        assert!(uuid_auto.bytes.len() * 2 < uuid_plain.bytes.len());
+        assert_eq!(
+            decode_chunk(&uuid_auto.bytes, uuid_auto.encoding, false).unwrap(),
+            uuids
+        );
+
+        // 2. ISO-8601 timestamps -> StringDiff with tiny diff window.
+        let timestamps = (0..256u32)
+            .map(|i| {
+                Value::String(format!(
+                    "2026-12-06T22:{:02}:{:02}.{:03}Z",
+                    (i / 60) % 60,
+                    i % 60,
+                    (i * 37) % 1000
+                ))
+            })
+            .collect::<Vec<_>>();
+        every_flag(&timestamps, ChunkEncoding::StringDiff);
+        let ts_auto = encode_chunk_auto(&timestamps, false).unwrap();
+        let ts_plain = encode_chunk_with(&timestamps, ChunkEncoding::StringTable, false).unwrap();
+        assert_eq!(ts_auto.encoding, ChunkEncoding::StringDiff);
+        assert!(ts_auto.bytes.len() * 5 < ts_plain.bytes.len());
+        assert_eq!(
+            decode_chunk(&ts_auto.bytes, ts_auto.encoding, false).unwrap(),
+            timestamps
+        );
+
+        // 3. Variable-length hex strings -> HexString.
+        let hexes = (0..128u32)
+            .map(|i| {
+                let len = 8 + (i as usize % 9);
+                let mut s = format!("{:016x}", u64::from(i).wrapping_mul(0x517c_c1b7_2722_0a95));
+                s.truncate(len);
+                Value::String(s)
+            })
+            .collect::<Vec<_>>();
+        every_flag(&hexes, ChunkEncoding::HexString);
+        let hex_auto = encode_chunk_auto(&hexes, false).unwrap();
+        let hex_plain = encode_chunk_with(&hexes, ChunkEncoding::StringTable, false).unwrap();
+        assert!(hex_auto.bytes.len() < hex_plain.bytes.len());
+        assert_eq!(
+            decode_chunk(&hex_auto.bytes, hex_auto.encoding, false).unwrap(),
+            hexes
+        );
+
+        // 4. Shared-prefix variable-length paths -> StringPrefix.
+        let paths = (0..256u32)
+            .map(|i| {
+                Value::String(format!(
+                    "/nowledge/workspaces/default/memories/note_{i}_slug_{}",
+                    "x".repeat((i % 7) as usize)
+                ))
+            })
+            .collect::<Vec<_>>();
+        every_flag(&paths, ChunkEncoding::StringPrefix);
+        let path_auto = encode_chunk_auto(&paths, false).unwrap();
+        let path_plain = encode_chunk_with(&paths, ChunkEncoding::StringTable, false).unwrap();
+        assert_eq!(path_auto.encoding, ChunkEncoding::StringPrefix);
+        assert!(path_auto.bytes.len() * 2 < path_plain.bytes.len());
+        assert_eq!(
+            decode_chunk(&path_auto.bytes, path_auto.encoding, false).unwrap(),
+            paths
+        );
+    }
+
+    #[test]
+    fn specialized_string_codecs_reject_corruption_and_truncation() {
+        let hexes = vec![
+            Value::String("012345".to_string()),
+            Value::String("abcdef0".to_string()),
+        ];
+        let hex_chunk = encode_chunk_with(&hexes, ChunkEncoding::HexString, false).unwrap();
+        for cut in [0, 8, hex_chunk.bytes.len() - 1] {
+            assert!(matches!(
+                decode_chunk(&hex_chunk.bytes[..cut], ChunkEncoding::HexString, false),
+                Err(ColumnGroupError::Corrupt(_))
+            ));
+        }
+        // Corrupt trailing padding nibble (total_bytes = 13 -> odd).
+        let mut bad_pad = hex_chunk.bytes.clone();
+        let last = bad_pad.len() - 1;
+        bad_pad[last] |= 0xf0;
+        assert!(matches!(
+            decode_chunk(&bad_pad, ChunkEncoding::HexString, false),
+            Err(ColumnGroupError::Corrupt(_))
+        ));
+
+        let diffs = vec![
+            Value::String("2026-12-06T10:00:01Z".to_string()),
+            Value::String("2026-12-06T10:00:02Z".to_string()),
+        ];
+        let diff_chunk = encode_chunk_with(&diffs, ChunkEncoding::StringDiff, false).unwrap();
+        for cut in [0, 9, diff_chunk.bytes.len() - 1] {
+            assert!(matches!(
+                decode_chunk(&diff_chunk.bytes[..cut], ChunkEncoding::StringDiff, false),
+                Err(ColumnGroupError::Corrupt(_))
+            ));
+        }
+
+        let prefixes = vec![
+            Value::String("/shared/prefix/alpha".to_string()),
+            Value::String("/shared/prefix/beta2".to_string()),
+        ];
+        let prefix_chunk =
+            encode_chunk_with(&prefixes, ChunkEncoding::StringPrefix, false).unwrap();
+        for cut in [0, 9, prefix_chunk.bytes.len() - 1] {
+            assert!(matches!(
+                decode_chunk(
+                    &prefix_chunk.bytes[..cut],
+                    ChunkEncoding::StringPrefix,
+                    false
+                ),
+                Err(ColumnGroupError::Corrupt(_))
+            ));
+        }
+
+        // Empty and all-null round trips for new encodings too.
+        for encoding in [
+            ChunkEncoding::Const,
+            ChunkEncoding::HexString,
+            ChunkEncoding::StringDiff,
+            ChunkEncoding::StringPrefix,
+        ] {
+            every_flag(&[], encoding);
+            every_flag(&[Value::Null, Value::Null], encoding);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release encoding/bit-packing benchmark"]
+    fn column_group_encoding_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let n = 65_536usize;
+        let bit_vals: Vec<u64> = (0..n as u64).map(|i| (i * 37) & 0x1fff).collect();
+        let t0 = Instant::now();
+        let mut packed = Vec::new();
+        for _ in 0..20 {
+            packed = pack_values(black_box(&bit_vals), 13);
+        }
+        let pack_us = t0.elapsed().as_micros() / 20;
+        let t1 = Instant::now();
+        for _ in 0..20 {
+            let mut cur = Cursor::new(black_box(&packed));
+            let out = unpack_values(&mut cur, 13, n, "bench").unwrap();
+            black_box(out);
+        }
+        let unpack_us = t1.elapsed().as_micros() / 20;
+        println!("BITPACK_65K_13B pack_us={pack_us} unpack_us={unpack_us}");
+
+        let uuids: Vec<Value> = (0..4096u32)
+            .map(|i| {
+                Value::String(format!(
+                    "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                    i.wrapping_mul(0x9e37_79b9),
+                    (i * 13) & 0xffff,
+                    (i * 7) & 0x0fff,
+                    (i * 29) & 0x0fff,
+                    u64::from(i).wrapping_mul(0x1000_0000_01b3) & 0xffff_ffff_ffff
+                ))
+            })
+            .collect();
+        let plain_u = encode_chunk_with(&uuids, ChunkEncoding::StringTable, false).unwrap();
+        let plain_uz = encode_chunk_with(&uuids, ChunkEncoding::StringTable, true).unwrap();
+        let t2 = Instant::now();
+        let auto_u = encode_chunk_auto(&uuids, false).unwrap();
+        let auto_u_us = t2.elapsed().as_micros();
+        let auto_uz = encode_chunk_auto(&uuids, true).unwrap();
+        println!(
+            "UUID_4K plain={}B plain_zstd={}B auto={:?} raw={}B zstd={}B auto_encode_us={auto_u_us}",
+            plain_u.bytes.len(),
+            plain_uz.bytes.len(),
+            auto_u.encoding,
+            auto_u.bytes.len(),
+            auto_uz.bytes.len(),
+        );
+
+        let paths: Vec<Value> = (0..4096u32)
+            .map(|i| Value::String(format!("/nowledge/workspaces/default/memories/item_{i:06}")))
+            .collect();
+        let plain_p = encode_chunk_with(&paths, ChunkEncoding::StringTable, false).unwrap();
+        let plain_pz = encode_chunk_with(&paths, ChunkEncoding::StringTable, true).unwrap();
+        let auto_p = encode_chunk_auto(&paths, false).unwrap();
+        let auto_pz = encode_chunk_auto(&paths, true).unwrap();
+        println!(
+            "PATH_4K plain={}B plain_zstd={}B auto={:?} raw={}B zstd={}B",
+            plain_p.bytes.len(),
+            plain_pz.bytes.len(),
+            auto_p.encoding,
+            auto_p.bytes.len(),
+            auto_pz.bytes.len(),
+        );
     }
 }
