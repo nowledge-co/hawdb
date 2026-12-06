@@ -110,6 +110,29 @@ impl RelationalReadRow {
         &self.row.primary_key
     }
 
+    pub(crate) fn estimated_memory_bytes(&self) -> usize {
+        let key_bytes = self.row.primary_key.0.iter().fold(
+            self.row
+                .primary_key
+                .0
+                .len()
+                .saturating_mul(std::mem::size_of::<
+                    hawdb_storage::relational::RelationalValue,
+                >()),
+            |acc, value| acc.saturating_add(value.estimated_payload_bytes()),
+        );
+        let fields_bytes = self.row.fields.iter().fold(
+            self.row
+                .fields
+                .len()
+                .saturating_mul(std::mem::size_of::<RelationalProjectedField>()),
+            |acc, field| acc.saturating_add(field.value.estimated_payload_bytes()),
+        );
+        std::mem::size_of::<RelationalProjectedRow>()
+            .saturating_add(key_bytes)
+            .saturating_add(fields_bytes)
+    }
+
     pub fn value(&self, ordinal: usize) -> Result<&hawdb_storage::relational::RelationalValue> {
         let field = self
             .row
