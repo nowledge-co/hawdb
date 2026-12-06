@@ -97,6 +97,7 @@ mod identity_group_keys;
 pub(super) mod immutable_retirement_reads;
 mod index_twin_differential;
 mod induced_edge_reads;
+mod join_sampling;
 mod joint_ndv_statistics;
 mod knowledge_community_entity_visibility;
 mod knowledge_community_memories;
