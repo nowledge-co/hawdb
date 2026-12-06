@@ -8,9 +8,10 @@ Replay: `cargo test --locked -p hawdb-search --lib lexical_projection`
 
 Verifies the out-of-core lexical BM25 hot-path optimizations for `#2210`:
 
-- `TermPostingStream` lazily decodes 128-posting `LXP1` frames on demand instead of decoding every frame in a 1 MiB posting block upfront, exposing per-frame `(last, max_tf)` bounds to Block-Max WAND so individual frames inside a single posting block are skipped without decoding their payloads.
-- The WAND pivot loop uses cached per-frame BM25 upper bounds in a single `O(m)` prefix scan with an IEEE 754 epsilon boundary guard that falls back to exact term-order summation near `floor`, preventing any false pruning on floating-point ties.
-- `PostingBlockCache::prepare_scoring` keeps bounded multi-slot FIFO caching active during scoring within remaining headroom (`budget - workspace`), while `reclaim_on_refusal` still clears the cache if memory tightens.
+- `TermPostingStream` preserves fail-closed structural validation of every `LXP1` frame in any selected posting block up-front (`decode_term_frames_with_spans`), while recording per-128-posting-frame `(last, max_tf)` spans (`FrameSpans`, zero heap allocation for single-frame blocks) so Block-Max WAND prunes at frame granularity and skips document lookups/scoring for pruned frames. Whole blocks whose header bound falls below `target` are still skipped without decoding.
+- `pruned_query_fails_closed_on_corrupt_later_or_skipped_frame_with_valid_block_checksum` verifies that a multi-frame posting block with a valid recomputed outer physical checksum and a malformed later frame (skipped by WAND) or leading frame (skipped by `skip_to`) still fails closed instead of returning partial top-k results.
+- The WAND pivot loop uses cached per-frame BM25 upper bounds in a single `O(m)` prefix scan with an IEEE 754 epsilon boundary guard that falls back to exact term-order summation near `floor`, plus a specialized single-stream scoring loop avoiding `order`/`group` overhead on 1-term queries.
+- `PostingBlockCache::prepare_scoring` keeps bounded multi-slot FIFO caching active during scoring within remaining headroom (`budget - workspace`) using a fast non-cryptographic key hasher, while `reclaim_on_refusal` still clears the cache if memory tightens.
 - `posting_codec::{pack, unpack}` uses a safe `#[cfg(target_endian = "little")]` fast path avoiding the 512-byte stack buffer zero-fill and per-word byte copy under `#![forbid(unsafe_code)]`.
 
 ## Scope

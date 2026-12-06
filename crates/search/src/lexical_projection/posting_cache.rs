@@ -5,9 +5,49 @@
 
 use super::*;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 
 type Key = (usize, u64, u64, u64);
 type Dictionary = fst::Map<PostingDictionaryBytes>;
+
+#[derive(Default, Clone, Copy)]
+struct FastKeyHasher(u64);
+
+impl Hasher for FastKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FastKeyBuildHasher;
+
+impl BuildHasher for FastKeyBuildHasher {
+    type Hasher = FastKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastKeyHasher(0)
+    }
+}
 
 pub(super) enum DictionaryStorage {
     Owned(Dictionary),
@@ -33,13 +73,6 @@ impl DictionaryStorage {
         };
         Some(dictionary.into_fst().into_inner().bytes)
     }
-
-    pub(super) fn shared(&self) -> Option<Arc<Dictionary>> {
-        match self {
-            Self::Owned(_) => None,
-            Self::Shared(dictionary) => Some(Arc::clone(dictionary)),
-        }
-    }
 }
 
 struct Entry {
@@ -50,7 +83,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Entries {
-    values: HashMap<Key, Entry>,
+    values: HashMap<Key, Entry, FastKeyBuildHasher>,
     order: VecDeque<Key>,
     bytes: usize,
 }
