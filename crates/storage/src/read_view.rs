@@ -548,6 +548,30 @@ impl PublishedReadView {
             Some(checkpoint_commit_epoch) if checkpoint_commit_epoch < self.visible_commit_epoch
         )
     }
+
+    /// Project this compact embedded pin into a storage-neutral
+    /// [`hawdb_storage_contracts::SnapshotIdentity`] without growing
+    /// `PublishedReadView` beyond its 56-byte size bound.
+    pub const fn to_snapshot_identity(
+        self,
+        tenant_id: hawdb_storage_contracts::TenantId,
+        database_id: hawdb_storage_contracts::DatabaseId,
+        schema_version: u64,
+        manifest_digest: Option<hawdb_integrity::Sha256Digest>,
+    ) -> hawdb_storage_contracts::SnapshotIdentity {
+        hawdb_storage_contracts::SnapshotIdentity::s3_strict(
+            tenant_id,
+            database_id,
+            self.visible_commit_epoch,
+            schema_version,
+            self.visible_commit_epoch,
+            match self.physical_generation {
+                Some(generation) => generation.0,
+                None => 0,
+            },
+            manifest_digest,
+        )
+    }
 }
 
 // The extra family must not grow the original pin on 64-bit targets.

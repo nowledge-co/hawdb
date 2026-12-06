@@ -61,6 +61,7 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/sql",
     "crates/sql-syntax",
     "crates/storage",
+    "crates/storage-contracts",
     "crates/system-sql",
     "crates/telemetry",
     "crates/util",
@@ -983,6 +984,7 @@ rust_test(
         deps = [
             facade,
             "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
         ],
     )
     for suffix, facade in [
@@ -1176,6 +1178,7 @@ rust_test(
     deps = [
         ":hawdb",
         "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
     ],
 )
 
@@ -1407,6 +1410,7 @@ rust_binary(
         "//crates/qos:hawdb_qos",
         "//crates/runtime-tokio:hawdb_runtime_tokio",
         "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
     ],
     proc_macro_deps = all_crate_deps(
         proc_macro = True,

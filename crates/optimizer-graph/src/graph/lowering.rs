@@ -66,6 +66,42 @@ struct GroupExpr {
     children: Vec<GroupId>,
 }
 
+/// Post-physical rewrite extension hook for deployment-specific distribution
+/// or access-path lowering (e.g., HawDB Cloud `TableGroup` partition pruning,
+/// exchange insertion, or graph frontier batching) without modifying Cascades
+/// logical rules or embedded local physical planning.
+pub trait PhysicalPlanPostProcessor {
+    fn name(&self) -> &'static str;
+
+    fn rewrite(
+        &self,
+        plan: PhysicalPlan,
+        catalog: &OptimizerCatalog,
+        context: &OptimizerContext,
+        trace: &mut OptimizerTrace,
+    ) -> PhysicalPlan;
+}
+
+/// Default no-op post-processor used by embedded single-node planning.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopPhysicalPlanPostProcessor;
+
+impl PhysicalPlanPostProcessor for NoopPhysicalPlanPostProcessor {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn rewrite(
+        &self,
+        plan: PhysicalPlan,
+        _catalog: &OptimizerCatalog,
+        _context: &OptimizerContext,
+        _trace: &mut OptimizerTrace,
+    ) -> PhysicalPlan {
+        plan
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CascadesOptimizer {
     context: OptimizerContext,
@@ -136,6 +172,27 @@ impl CascadesOptimizer {
             OptimizerSearchDirective::Auto,
         )
         .expect("automatic optimizer search cannot reject its directive")
+    }
+
+    /// Run Cascades optimization followed by an optional deployment-specific
+    /// [`PhysicalPlanPostProcessor`]. When the hook rewrites the selected
+    /// physical plan, trace diagnostics and fingerprints are refreshed
+    /// automatically.
+    pub fn optimize_root_with_post_processor(
+        &self,
+        root: &LogicalPlanRoot,
+        catalog: &OptimizerCatalog,
+        post_processor: &dyn PhysicalPlanPostProcessor,
+    ) -> PhysicalPlanRoot {
+        let (plan, mut trace) = self.optimize_root_with_catalog(root, catalog).into_parts();
+        let rewritten = post_processor.rewrite(plan.clone(), catalog, &self.context, &mut trace);
+        if rewritten != plan {
+            trace
+                .decisions
+                .push(format!("post-physical rewrite: {}", post_processor.name()));
+            self.refresh_trace_for_physical_plan(&mut trace, &rewritten, catalog);
+        }
+        PhysicalPlanRoot::new(rewritten, trace)
     }
 
     pub fn optimize_lowering_ready_root_with_catalog(

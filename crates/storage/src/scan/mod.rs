@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::{NodeRecord, RelRecord};
-use hawdb_core::{LabelId, RelTypeId};
 
 mod cursor;
 mod manifest;
@@ -23,6 +22,9 @@ mod scheduler;
 mod summary;
 
 pub use cursor::CandidateCursor;
+pub use hawdb_storage_contracts::{
+    GraphScanControl, ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind,
+};
 pub use manifest::{
     PersistedScanSegment, PlannedScanSegment, ReadySegmentScan, ScanSegmentAccessPlan,
     ScanSegmentFallback, ScanSegmentManifest, ScanSegmentManifestError, SegmentPayloadRange,
@@ -40,85 +42,6 @@ pub use summary::{
     NumericMinMax, ScanScalar, SegmentSummary,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScanPruningStrategy {
-    FullLabelScan,
-    ExactCount,
-    Empty,
-    IdEq,
-    IdIn,
-    IdRange,
-    PropertyEq {
-        property: String,
-    },
-    PropertyNotEq {
-        property: String,
-    },
-    PropertyMissingOrNull {
-        property: String,
-    },
-    PropertyExists {
-        property: String,
-    },
-    PropertyDefaultIfNullEq {
-        property: String,
-    },
-    PropertyDefaultIfNullNotEq {
-        property: String,
-    },
-    PropertyIn {
-        property: String,
-    },
-    CompositePropertyEq {
-        properties: Vec<String>,
-    },
-    CompositePropertyRange {
-        properties: Vec<String>,
-    },
-    CompositePropertyOrdered {
-        properties: Vec<String>,
-        descending: bool,
-        continuation: bool,
-    },
-    PropertyRange {
-        property: String,
-    },
-    FullText {
-        property: String,
-    },
-    OrUnion,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanPruningTargetKind {
-    Node,
-    Relationship,
-}
-
-impl ScanPruningTargetKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Relationship => "relationship",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanPruningReport {
-    pub target_kind: ScanPruningTargetKind,
-    pub label_id: Option<LabelId>,
-    pub rel_type_id: Option<RelTypeId>,
-    pub strategy: ScanPruningStrategy,
-    pub pruned: bool,
-    pub exact_empty: bool,
-    pub candidate_count_before_pruning: usize,
-    pub pruned_candidate_count: usize,
-    pub candidate_count_before_filter: usize,
-    pub output_count: usize,
-    pub filtered_out_count: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct ScanPrunedNodeScan<'a> {
     pub nodes: Vec<&'a NodeRecord>,
@@ -129,13 +52,6 @@ pub struct ScanPrunedNodeScan<'a> {
 pub struct ScanPrunedRelationshipScan<'a> {
     pub relationships: Vec<&'a RelRecord>,
     pub report: ScanPruningReport,
-}
-
-/// Control flow a bounded graph scan visitor returns to the scan driver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphScanControl {
-    Continue,
-    Stop,
 }
 
 #[cfg(test)]

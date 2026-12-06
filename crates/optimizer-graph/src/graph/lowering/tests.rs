@@ -209,3 +209,61 @@ fn generated_plan(seed: u64, depth: usize) -> LogicalPlan {
         },
     }
 }
+
+#[test]
+fn post_physical_rewrite_hook_preserves_noop_and_refreshes_trace_on_rewrite() {
+    struct WrapWithLimitPostProcessor;
+
+    impl PhysicalPlanPostProcessor for WrapWithLimitPostProcessor {
+        fn name(&self) -> &'static str {
+            "test-cloud-distribution"
+        }
+
+        fn rewrite(
+            &self,
+            plan: PhysicalPlan,
+            _catalog: &OptimizerCatalog,
+            _context: &OptimizerContext,
+            _trace: &mut OptimizerTrace,
+        ) -> PhysicalPlan {
+            PhysicalPlan::LimitExec {
+                offset: 0,
+                limit: Some(5),
+                input: Box::new(plan),
+            }
+        }
+    }
+
+    let optimizer = CascadesOptimizer::default();
+    let catalog = OptimizerCatalog::optimistic();
+    let root = LogicalPlanRoot::new(scan("n"));
+
+    let baseline = optimizer.optimize_root_with_catalog(&root, &catalog);
+    let noop = optimizer.optimize_root_with_post_processor(
+        &root,
+        &catalog,
+        &NoopPhysicalPlanPostProcessor,
+    );
+    assert_eq!(baseline.plan(), noop.plan());
+    assert_eq!(baseline.trace(), noop.trace());
+
+    let rewritten =
+        optimizer.optimize_root_with_post_processor(&root, &catalog, &WrapWithLimitPostProcessor);
+    assert!(matches!(
+        rewritten.plan(),
+        PhysicalPlan::LimitExec {
+            offset: 0,
+            limit: Some(5),
+            ..
+        }
+    ));
+    assert_ne!(
+        baseline.trace().selected_plan_fingerprint,
+        rewritten.trace().selected_plan_fingerprint
+    );
+    assert!(rewritten
+        .trace()
+        .decisions
+        .iter()
+        .any(|d| d == "post-physical rewrite: test-cloud-distribution"));
+}

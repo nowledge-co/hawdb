@@ -21,7 +21,7 @@ rust_library(
         "//crates/plan-cypher:hawdb_plan_cypher",
         "//crates/plan-cache:hawdb_plan_cache",
         "//crates/qos:hawdb_qos",
-        "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
     ],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )

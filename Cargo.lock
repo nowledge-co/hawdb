@@ -295,6 +295,7 @@ dependencies = [
  "hawdb-search",
  "hawdb-sql",
  "hawdb-storage",
+ "hawdb-storage-contracts",
  "hawdb-system-sql",
  "hawdb-telemetry",
  "hawdb-vector-projection",
@@ -420,7 +421,7 @@ dependencies = [
  "hawdb-plan-cache",
  "hawdb-plan-cypher",
  "hawdb-qos",
- "hawdb-storage",
+ "hawdb-storage-contracts",
  "unicode-width",
 ]
 
@@ -671,6 +672,7 @@ dependencies = [
  "hawdb-core",
  "hawdb-integrity",
  "hawdb-qos",
+ "hawdb-storage-contracts",
  "hawdb-telemetry",
  "libc",
  "memmap2",
@@ -679,6 +681,15 @@ dependencies = [
  "serde",
  "serde_json",
  "zstd",
+]
+
+[[package]]
+name = "hawdb-storage-contracts"
+version = "0.45.0"
+dependencies = [
+ "hawdb-core",
+ "hawdb-integrity",
+ "serde",
 ]
 
 [[package]]
