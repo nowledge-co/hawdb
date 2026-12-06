@@ -182,41 +182,39 @@ enum Object {
         index: usize,
     },
 }
-struct HandleRecord {
-    id: u64,
-    object: Arc<Object>,
-    next: Option<Box<HandleRecord>>,
-}
-#[derive(Default)]
 struct Registry {
-    head: Option<Box<HandleRecord>>,
+    entries: Option<std::collections::HashMap<u64, Arc<Object>>>,
 }
 impl Registry {
+    const fn new() -> Self {
+        Self { entries: None }
+    }
+    fn insert(&mut self, id: u64, object: Arc<Object>) {
+        self.entries
+            .get_or_insert_with(Default::default)
+            .insert(id, object);
+    }
     fn get(&self, id: u64) -> Result<Arc<Object>> {
-        let mut next = self.head.as_deref();
-        while let Some(record) = next {
-            if record.id == id {
-                return Ok(Arc::clone(&record.object));
-            }
-            next = record.next.as_deref();
-        }
-        Err(HAWDB_RETAINED_INVALID_HANDLE)
+        self.entries
+            .as_ref()
+            .and_then(|entries| entries.get(&id))
+            .map(Arc::clone)
+            .ok_or(HAWDB_RETAINED_INVALID_HANDLE)
     }
     fn remove(&mut self, id: u64) -> Result<Arc<Object>> {
-        let mut next = &mut self.head;
-        loop {
-            if next.as_ref().is_some_and(|record| record.id == id) {
-                let mut record = next.take().expect("matched record");
-                *next = record.next.take();
-                return Ok(record.object);
-            }
-            next = &mut next.as_mut().ok_or(HAWDB_RETAINED_INVALID_HANDLE)?.next;
+        let entries = self.entries.as_mut().ok_or(HAWDB_RETAINED_INVALID_HANDLE)?;
+        let object = entries.remove(&id).ok_or(HAWDB_RETAINED_INVALID_HANDLE)?;
+        if entries.is_empty() {
+            // Drop the backing table once empty so idle retained registries
+            // keep zero unused heap capacity.
+            self.entries = None;
         }
+        Ok(object)
     }
 }
-// Registry nodes have no unused vector/tree capacity. Each node and Arc object
-// is prepaid by its originating root owner before allocation.
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry { head: None });
+// Each handle entry and Arc object is prepaid by its originating root owner
+// before allocation; the table is released completely once empty.
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
 #[cfg(test)]
 std::thread_local! {
@@ -232,7 +230,7 @@ fn next_id() -> Result<u64> {
         .map_err(|_| HAWDB_RETAINED_SIZE_OVERFLOW)
 }
 fn metadata_bytes(descriptor_bytes: usize) -> usize {
-    std::mem::size_of::<HandleRecord>()
+    std::mem::size_of::<(u64, Arc<Object>)>() * 2
         + std::mem::size_of::<Object>()
         + 2 * std::mem::size_of::<usize>()
         + descriptor_bytes
@@ -263,16 +261,11 @@ fn register(id: u64, object: Object) {
             assert!(!flag.replace(false), "injected batch registration panic");
         });
     }
-    let mut record = Box::new(HandleRecord {
-        id,
-        object: Arc::new(object),
-        next: None,
-    });
+    let object = Arc::new(object);
     let mut registry = REGISTRY
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    record.next = registry.head.take();
-    registry.head = Some(record);
+    registry.insert(id, object);
 }
 fn error_code(error: &RetainedQueryError) -> u32 {
     if error.is_retryable() {
