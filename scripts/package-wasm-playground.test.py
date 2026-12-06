@@ -142,17 +142,22 @@ class PackageWasmPlaygroundTests(unittest.TestCase):
                     self.assertTrue(gzip_etag.endswith('-gzip"'))
                     self.assertIn(prefix, gzip.decompress(body).decode("utf-8"))
 
-                    # Conditional GET with matching ETag returns 304.
-                    conn.request(
-                        "GET",
-                        "/",
-                        headers={"Accept-Encoding": "gzip", "If-None-Match": gzip_etag},
-                    )
-                    resp304 = conn.getresponse()
-                    self.assertEqual(resp304.read(), b"")
-                    self.assertEqual(resp304.status, 304)
+                    # Conditional GET and HEAD with matching gzip ETag return 304 without Content-Length.
+                    for method in ("GET", "HEAD"):
+                        conn.request(
+                            method,
+                            "/",
+                            headers={"Accept-Encoding": "gzip", "If-None-Match": gzip_etag},
+                        )
+                        resp304 = conn.getresponse()
+                        self.assertEqual(resp304.read(), b"")
+                        self.assertEqual(resp304.status, 304)
+                        self.assertIsNone(resp304.getheader("Content-Length"))
+                        self.assertEqual(resp304.getheader("ETag"), gzip_etag)
+                        self.assertEqual(resp304.getheader("Content-Encoding"), "gzip")
+                        self.assertEqual(resp304.getheader("Vary"), "Accept-Encoding")
 
-                    # Identity request gets a different ETag and uncompressed WASM MIME.
+                    # Identity GET, HEAD, and conditional 304 on WASM asset.
                     wasm_url = f"/{prefix}/pkg/wasm_playground_bg.wasm"
                     conn.request("GET", wasm_url, headers={"Accept-Encoding": "identity"})
                     wasm_resp = conn.getresponse()
@@ -162,14 +167,54 @@ class PackageWasmPlaygroundTests(unittest.TestCase):
                     self.assertEqual(wasm_resp.getheader("Cache-Control"), MOD.CACHE_IMMUTABLE)
                     self.assertIsNone(wasm_resp.getheader("Content-Encoding"))
                     self.assertEqual(wasm_body, b"\x00asm\x01\x00\x00\x00")
+                    identity_etag = wasm_resp.getheader("ETag")
+                    assert identity_etag is not None
+                    self.assertTrue(identity_etag.endswith('-identity"'))
 
-                    # HEAD returns headers and Content-Length with empty body.
+                    conn.request("HEAD", wasm_url, headers={"Accept-Encoding": "identity"})
+                    id_head = conn.getresponse()
+                    self.assertEqual(id_head.read(), b"")
+                    self.assertEqual(id_head.status, 200)
+                    self.assertIsNone(id_head.getheader("Content-Encoding"))
+                    self.assertEqual(int(id_head.getheader("Content-Length") or "0"), len(wasm_body))
+
+                    for method in ("GET", "HEAD"):
+                        conn.request(
+                            method,
+                            wasm_url,
+                            headers={"Accept-Encoding": "identity", "If-None-Match": identity_etag},
+                        )
+                        id_304 = conn.getresponse()
+                        self.assertEqual(id_304.read(), b"")
+                        self.assertEqual(id_304.status, 304)
+                        self.assertIsNone(id_304.getheader("Content-Length"))
+                        self.assertIsNone(id_304.getheader("Content-Encoding"))
+                        self.assertEqual(id_304.getheader("ETag"), identity_etag)
+
+                    # HEAD with gzip returns headers and compressed Content-Length with empty body.
                     conn.request("HEAD", wasm_url, headers={"Accept-Encoding": "gzip"})
                     head_resp = conn.getresponse()
                     self.assertEqual(head_resp.read(), b"")
                     self.assertEqual(head_resp.status, 200)
                     self.assertEqual(head_resp.getheader("Content-Encoding"), "gzip")
                     self.assertGreater(int(head_resp.getheader("Content-Length") or "0"), 0)
+
+                    # Explicitly excluding every available coding returns 406 on both GET and HEAD.
+                    for method in ("GET", "HEAD"):
+                        conn.request(
+                            method,
+                            wasm_url,
+                            headers={"Accept-Encoding": "identity;q=0, *;q=0"},
+                        )
+                        r406 = conn.getresponse()
+                        r406_body = r406.read()
+                        self.assertEqual(r406.status, 406)
+                        self.assertEqual(r406.getheader("Vary"), "Accept-Encoding")
+                        self.assertIsNone(r406.getheader("Content-Encoding"))
+                        if method == "GET":
+                            self.assertGreater(len(r406_body), 0)
+                        else:
+                            self.assertEqual(r406_body, b"")
 
                     # Unlisted files (including manifest.json and direct .gz URLs) return 404.
                     for forbidden in ("/manifest.json", f"{wasm_url}.gz", "/../manifest.json"):
@@ -190,10 +235,35 @@ class PackageWasmPlaygroundTests(unittest.TestCase):
 
     def test_negotiate_encoding_respects_q_values(self) -> None:
         available = {"identity": {}, "gzip": {}, "br": {}}
+        self.assertEqual(MOD.negotiate_encoding(None, available), "identity")
+        self.assertEqual(MOD.negotiate_encoding("", available), "identity")
         self.assertEqual(MOD.negotiate_encoding("gzip, br", available), "br")
         self.assertEqual(MOD.negotiate_encoding("br;q=0, gzip;q=0.8", available), "gzip")
         self.assertEqual(MOD.negotiate_encoding("br;q=0, gzip;q=0", available), "identity")
         self.assertEqual(MOD.negotiate_encoding("gzip;q=0.9, br;q=0.4", available), "gzip")
+        self.assertEqual(MOD.negotiate_encoding("identity;q=0, gzip", available), "gzip")
+        self.assertIsNone(MOD.negotiate_encoding("identity;q=0, *;q=0", available))
+        self.assertIsNone(MOD.negotiate_encoding("*;q=0", available))
+        self.assertIsNone(MOD.negotiate_encoding("br;q=0, gzip;q=0, identity;q=0", available))
+
+    def test_packages_real_playground_sources(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        playground_src = repo_root / "examples" / "wasm-playground"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_dir = root / "playground"
+            build_dir.mkdir()
+            for name in ("index.html", *MOD.REQUIRED_STATIC_FILES):
+                shutil.copy2(playground_src / name, build_dir / name)
+            pkg_dir = build_dir / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "wasm_playground.js").write_text("export default function init() {}\n", encoding="utf-8")
+            (pkg_dir / "wasm_playground_bg.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+
+            out = root / "release"
+            manifest = MOD.package_release(build_dir, out)
+            self.assertEqual(MOD.verify_release(out), manifest)
+            self.assertIn(f"/{manifest['release_prefix']}/wasm-loader.js", manifest["assets"])
 
 
 if __name__ == "__main__":

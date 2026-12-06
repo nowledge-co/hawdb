@@ -136,8 +136,10 @@ The output directory must be new. Root `index.html` points its module entry at
 `./releases/<build-hash>/app.js`, where `<build-hash>` hashes every packaged
 input including HTML, JavaScript, and the compiled `.wasm`. The preview server
 validates every SHA-256 and byte length in `manifest.json` before listening,
-serves only listed assets, and negotiates `Accept-Encoding`, `HEAD`, and
-encoding-specific `ETag` / `If-None-Match`.
+serves only listed assets, and negotiates `Accept-Encoding` (returning `406 Not
+Acceptable` when all available codings are excluded), `HEAD`, and
+encoding-specific `ETag` / `If-None-Match` (`304 Not Modified` without a
+misleading `Content-Length: 0`).
 
 For a static host or CDN:
 
@@ -169,22 +171,22 @@ three examples, an invalid query followed by a valid query, and then choose
 **New instance** or reload and read again to confirm empty rows.
 
 On 2026-10-02, the initial playground (`d320f426`) was exercised in Chrome
-155 on macOS ARM64: the Worker smoke returned `passed` for 267 requests. The
-page's write/read/traversal/error loop disabled Run during each submission;
-the maximum int64 remained `9223372036854775807`. Reloading the page and reading
-the prior fixture returned zero rows. The review follow-up artifact was also
-exercised through the actual page: write/read/traversal, parse recovery, an
-engine-admitted nested result exceeding the display budget, smaller-read recovery,
-and reload-to-empty all passed. JavaScript regressions (Node.js 22 or newer)
-use the same client, loader, and queue implementation, including a real Node
-`worker_threads` round-trip, MIME fallback compilation, compiled module reuse,
-and injected `WebAssembly.RuntimeError` traps. This injection is not
-qualification of an actual engine panic. Native bridge, JavaScript, and
-packager regressions are available with:
+155 on macOS ARM64: the Worker smoke returned `passed` for 267 requests. On
+2026-12-06, the updated playground built with `scripts/build-wasm-playground.sh`
+(`wasm-bindgen 0.2.130`) was exercised in headless Chrome `158.0.8127.108` on
+macOS ARM64 across both the packaged preview server (`application/wasm` + `gzip`)
+and a `no-store` `application/octet-stream` MIME-fallback server: first
+initialization, create/read (`9223372036854775807`), explicit **New instance**
+reset reusing the cached `WebAssembly.Module` with zero extra `.wasm` fetches
+and empty post-reset reads, and `runSmoke()` (267 requests including cached
+module reuse/isolation across a second Worker) all passed. JavaScript
+regressions (Node.js 22 or newer, owned by `.github/workflows/wasm-playground.yml`)
+and packager regressions (owned by `//:wasm_playground_package_script_test` in
+`//:hawdb_unit_tests`) are available with:
 
 ```sh
 cargo test --locked -p hawdb --no-default-features --example wasm_playground
-bazel test //:hawdb_wasm_playground_bridge_tests //:hawdb_in_memory_portable_tests
+bazel test //:hawdb_wasm_playground_bridge_tests //:hawdb_in_memory_portable_tests //:wasm_playground_package_script_test
 node --test examples/wasm-playground/worker.test.js
 python3 scripts/package-wasm-playground.test.py -v
 ```

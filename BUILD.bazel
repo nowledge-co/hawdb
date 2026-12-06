@@ -652,6 +652,26 @@ py_test(
 )
 
 py_test(
+    name = "wasm_playground_package_script_test",
+    size = "small",
+    srcs = [
+        "scripts/package-wasm-playground.py",
+        "scripts/package-wasm-playground.test.py",
+    ],
+    data = [
+        "examples/wasm-playground/app.js",
+        "examples/wasm-playground/client.js",
+        "examples/wasm-playground/index.html",
+        "examples/wasm-playground/smoke.js",
+        "examples/wasm-playground/wasm-loader.js",
+        "examples/wasm-playground/worker.js",
+        "examples/wasm-playground/worker-runtime.js",
+    ],
+    legacy_create_init = False,
+    main = "scripts/package-wasm-playground.test.py",
+)
+
+py_test(
     name = "native_release_mode_script_test",
     size = "small",
     srcs = [
@@ -924,6 +944,7 @@ test_suite(
         ":root_unit_partition_script_test",
         ":root_test_support_script_test",
         ":native_release_package_script_test",
+        ":wasm_playground_package_script_test",
         ":native_release_mode_script_test",
         ":pypi_publish_script_test",
         ":storage_tla_evidence_script_test",

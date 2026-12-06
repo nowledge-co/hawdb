@@ -329,10 +329,16 @@ def verify_release(release_dir: Path) -> Dict[str, Any]:
     return manifest
 
 
-def negotiate_encoding(accept_encoding: Optional[str], available: Dict[str, Any]) -> str:
-    """Select the preferred available encoding honoring RFC 9110 q-values."""
-    if not accept_encoding:
-        return "identity"
+def negotiate_encoding(
+    accept_encoding: Optional[str], available: Dict[str, Any]
+) -> Optional[str]:
+    """Select the preferred available encoding honoring RFC 9110 section 12.5.3.
+
+    Returns ``None`` when the client explicitly excludes every available
+    representation (for example ``Accept-Encoding: identity;q=0, *;q=0``).
+    """
+    if accept_encoding is None or not accept_encoding.strip():
+        return "identity" if "identity" in available else None
 
     weights: Dict[str, float] = {}
     for raw_item in accept_encoding.split(","):
@@ -369,7 +375,7 @@ def negotiate_encoding(accept_encoding: Optional[str], available: Dict[str, Any]
             candidates.append((q, priority.get(coding, 0), coding))
 
     if not candidates:
-        return "identity"
+        return None
     candidates.sort(reverse=True)
     return candidates[0][2]
 
@@ -422,18 +428,30 @@ def create_preview_server(
 
             reps = entry["representations"]
             encoding = negotiate_encoding(self.headers.get("Accept-Encoding"), reps)
+            if encoding is None:
+                body = b"Not Acceptable\n"
+                self.send_response(HTTPStatus.NOT_ACCEPTABLE)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
+                return
+
             rep = reps[encoding]
             etag = rep["etag"]
             file_path = release_root / rep["path"]
 
             if etag_matches(self.headers.get("If-None-Match"), etag):
+                # RFC 9110 section 8.6: omit Content-Length on 304 rather than
+                # sending 0 for a nonempty selected representation.
                 self.send_response(HTTPStatus.NOT_MODIFIED)
                 self.send_header("Cache-Control", entry["cache_control"])
                 self.send_header("ETag", etag)
                 self.send_header("Vary", "Accept-Encoding")
                 if encoding != "identity":
                     self.send_header("Content-Encoding", encoding)
-                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
 
