@@ -1157,13 +1157,16 @@ impl SearchOutOfCoreReader {
 
         // Finishing materializes the representation whose reservation these used.
         drop(result_distances);
-        let (mut selected, selected_id_memory) = selected.finish();
-        // Logical IDs were needed at the approximate top-k boundary. Release
-        // them before raw rerank, whose own collector retains document IDs.
-        for hit in &mut selected {
-            hit.logical_id.take();
+        let (mut selected, mut selected_id_memory) = selected.finish();
+        let all_diskann = self.vector_layers_use_diskann();
+        if !all_diskann {
+            // Logical IDs were needed at the approximate top-k boundary. Release
+            // them before raw rerank, whose own collector retains document IDs.
+            for hit in &mut selected {
+                hit.logical_id.take();
+            }
+            drop(selected_id_memory.take());
         }
-        drop(selected_id_memory);
         selected.sort_by(|left, right| {
             left.layer
                 .cmp(&right.layer)
@@ -1198,18 +1201,148 @@ impl SearchOutOfCoreReader {
         .with_scoring(self.vector_scoring());
         let mut raw_segment_scan_count = 0usize;
         let mut reranked_candidate_count = 0usize;
+        let mut diskann_embedding = Vec::new();
         let mut selected_start = 0usize;
         while selected_start < selected.len() {
             let layer = selected[selected_start].layer;
             let selected_end = selected[selected_start..]
                 .partition_point(|candidate| candidate.layer == layer)
                 .saturating_add(selected_start);
-            let selected_layer = &selected[selected_start..selected_end];
             let artifact = self.segments.get(layer).ok_or_else(|| {
                 HawDBError::Storage(format!(
                     "search RaBitQ candidate references unknown layer {layer}"
                 ))
             })?;
+            if let Some(projection) = artifact
+                .rabitq_projection
+                .as_ref()
+                .filter(|projection| projection.is_diskann())
+            {
+                let selected_layer = &mut selected[selected_start..selected_end];
+                if selected_layer
+                    .iter()
+                    .all(|candidate| candidate.logical_id.is_some())
+                {
+                    // Logical IDs were already resolved and visibility-checked
+                    // during `retain_logical_projection_hits`; score directly
+                    // from DiskANN's verified mmap without re-reading sidecars.
+                    for candidate in selected_layer.iter_mut() {
+                        checkpoint_vector_task(task_context)?;
+                        let logical_id = candidate
+                            .logical_id
+                            .take()
+                            .expect("checked logical_id is present");
+                        if let Some(lease) = &mut selected_id_memory {
+                            lease.shrink(logical_id.len());
+                        }
+                        let found = projection
+                            .read_diskann_embedding(
+                                candidate.ordinal,
+                                &mut diskann_embedding,
+                                task_context,
+                            )
+                            .expect("checked DiskANN projection")
+                            .map_err(RabitqScanError::projection)?;
+                        if !found {
+                            return Err(HawDBError::Storage(format!(
+                                "search DiskANN candidate ordinal {} was not found in graph artifact",
+                                candidate.ordinal
+                            ))
+                            .into());
+                        }
+                        reranked_candidate_count = reranked_candidate_count.saturating_add(1);
+                        metrics.vector_bytes_read = metrics.vector_bytes_read.saturating_add(
+                            (diskann_embedding.len() as u64)
+                                .saturating_mul(std::mem::size_of::<f32>() as u64),
+                        );
+                        let score =
+                            rerank_score(&query_scorer, &diskann_embedding, policy.score, || {
+                                policy.query.map_or_else(
+                                    || checkpoint_vector_task(task_context),
+                                    |query| query.checkpoint(),
+                                )
+                            })?;
+                        if let Some(score) = score {
+                            collector.push(logical_id, score)?;
+                        }
+                    }
+                    selected_start = selected_end;
+                    continue;
+                }
+                // Visibility is empty so only segment headers are needed to map
+                // ordinals to logical IDs; raw embeddings come straight from
+                // DiskANN's verified mmap without reading raw vector sidecar rows.
+                let selected_layer = &selected[selected_start..selected_end];
+                for (layout, segment) in artifact
+                    .layout
+                    .segments
+                    .iter()
+                    .zip(&artifact.descriptor.segments)
+                {
+                    checkpoint_vector_task(task_context)?;
+                    let end = layout
+                        .vector_ordinal_base
+                        .saturating_add(layout.vectors.entry_count as u64);
+                    let start_index = selected_layer.partition_point(|candidate| {
+                        candidate.ordinal < layout.vector_ordinal_base
+                    });
+                    let end_index =
+                        selected_layer.partition_point(|candidate| candidate.ordinal < end);
+                    if start_index == end_index {
+                        continue;
+                    }
+                    raw_segment_scan_count = raw_segment_scan_count.saturating_add(1);
+                    let selected_segment = &selected_layer[start_index..end_index];
+                    let mut vector_bytes = 0u64;
+                    self.visit_vector_segment_ids(
+                        artifact,
+                        segment,
+                        metrics,
+                        policy.query,
+                        |ordinal, id| {
+                            if selected_segment
+                                .binary_search_by_key(&ordinal, |candidate| candidate.ordinal)
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                            let found = projection
+                                .read_diskann_embedding(ordinal, &mut diskann_embedding, task_context)
+                                .expect("checked DiskANN projection")
+                                .map_err(vector_projection_error)?;
+                            if !found {
+                                return Err(HawDBError::Storage(format!(
+                                    "search DiskANN candidate ordinal {ordinal} was not found in graph artifact"
+                                )));
+                            }
+                            reranked_candidate_count = reranked_candidate_count.saturating_add(1);
+                            vector_bytes = vector_bytes.saturating_add(
+                                (diskann_embedding.len() as u64)
+                                    .saturating_mul(std::mem::size_of::<f32>() as u64),
+                            );
+                            if let Some(score) = rerank_score(
+                                &query_scorer,
+                                &diskann_embedding,
+                                policy.score,
+                                || {
+                                    policy.query.map_or_else(
+                                        || checkpoint_vector_task(task_context),
+                                        |query| query.checkpoint(),
+                                    )
+                                },
+                            )? {
+                                collector.push_borrowed(id, score)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    metrics.vector_bytes_read =
+                        metrics.vector_bytes_read.saturating_add(vector_bytes);
+                }
+                selected_start = selected_end;
+                continue;
+            }
+            let selected_layer = &selected[selected_start..selected_end];
             for (layout, segment) in artifact
                 .layout
                 .segments
