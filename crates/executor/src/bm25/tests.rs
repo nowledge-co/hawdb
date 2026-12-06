@@ -33,6 +33,8 @@ struct Cursor<'a> {
     loaded: Option<usize>,
     decoded: &'a std::cell::Cell<u64>,
     decoded_postings: &'a std::cell::Cell<u64>,
+    block_at_calls: &'a std::cell::Cell<u64>,
+    max_threshold_seen: &'a std::cell::Cell<f64>,
 }
 
 impl<'a> Cursor<'a> {
@@ -40,6 +42,8 @@ impl<'a> Cursor<'a> {
         blocks: &'a [Block],
         decoded: &'a std::cell::Cell<u64>,
         decoded_postings: &'a std::cell::Cell<u64>,
+        block_at_calls: &'a std::cell::Cell<u64>,
+        max_threshold_seen: &'a std::cell::Cell<f64>,
     ) -> Self {
         Self {
             blocks,
@@ -49,6 +53,8 @@ impl<'a> Cursor<'a> {
             loaded: None,
             decoded,
             decoded_postings,
+            block_at_calls,
+            max_threshold_seen,
         }
     }
 
@@ -70,6 +76,7 @@ impl Bm25PostingCursor for Cursor<'_> {
     }
 
     fn block_at(&mut self, target: u64) -> Result<Option<Bm25Block>> {
+        self.block_at_calls.set(self.block_at_calls.get() + 1);
         Ok(self
             .block_index(target)
             .map(|index| self.blocks[index].bounds))
@@ -114,6 +121,12 @@ impl Bm25PostingCursor for Cursor<'_> {
             self.blocks[block].postings[index].1,
             self.blocks[block].bounds,
         ))
+    }
+
+    fn competitive_threshold(&mut self, threshold: f64) {
+        if threshold > self.max_threshold_seen.get() {
+            self.max_threshold_seen.set(threshold);
+        }
     }
 }
 
@@ -254,20 +267,22 @@ fn random_corpus(rng: &mut Rng, documents: usize, vocabulary: usize) -> Corpus {
     }
 }
 
-fn run(
+fn run_with_metrics(
     corpus: &Corpus,
     query: &[usize],
     k: usize,
     block_size: usize,
     rng: &mut Rng,
     loose: bool,
-) -> (Bm25TopK, u64, u64) {
+) -> (Bm25TopK, u64, u64, u64) {
     let blocks = query
         .iter()
         .map(|&term| corpus.blocks(term, block_size, rng, loose))
         .collect::<Vec<_>>();
     let decoded = std::cell::Cell::new(0);
     let postings = std::cell::Cell::new(0);
+    let block_at_calls = std::cell::Cell::new(0);
+    let max_threshold = std::cell::Cell::new(f64::NEG_INFINITY);
     let average = corpus.average();
     let mut terms = query
         .iter()
@@ -275,7 +290,7 @@ fn run(
         .map(|(&term, blocks)| {
             let idf = corpus.idf(term);
             Bm25Term {
-                cursor: Cursor::new(blocks, &decoded, &postings),
+                cursor: Cursor::new(blocks, &decoded, &postings, &block_at_calls, &max_threshold),
                 idf,
                 max_bound: blocks.iter().fold(0.0, |bound: f64, block| {
                     bound.max(term_upper_bound(
@@ -295,7 +310,19 @@ fn run(
     };
     let top = block_max_wand(&mut terms, average, k, &mut documents).unwrap();
     assert!(documents.admitted >= 0);
-    (top, decoded.get(), postings.get())
+    (top, decoded.get(), postings.get(), block_at_calls.get())
+}
+
+fn run(
+    corpus: &Corpus,
+    query: &[usize],
+    k: usize,
+    block_size: usize,
+    rng: &mut Rng,
+    loose: bool,
+) -> (Bm25TopK, u64, u64) {
+    let (top, decoded, postings, _) = run_with_metrics(corpus, query, k, block_size, rng, loose);
+    (top, decoded, postings)
 }
 
 fn assert_bit_exact(actual: &[Bm25Hit], expected: &[Bm25Hit]) {
@@ -512,4 +539,175 @@ fn shared_scorer_matches_the_reference_formula() {
     assert_eq!(score.to_bits(), reference.to_bits());
     assert!(term_upper_bound(idf, 2, 7, 5.0) > score);
     assert!(term_upper_bound(idf, 3, 1, 5.0) > term_score(idf, 3.0, 1.0, 5.0));
+}
+
+#[test]
+fn block_max_wand_reuses_unprunable_window_and_per_term_block_bounds() {
+    // 512 identical-scoring documents across 2 terms, 64 docs per block (8
+    // blocks per term). Once the k=8 heap fills, every remaining block is
+    // unprunable because equal scores tie-break by key; caching must keep
+    // block_at calls bounded by one lookup per block per term.
+    let documents = 512usize;
+    let block_size = 64usize;
+    let corpus = Corpus {
+        lengths: vec![5; documents],
+        keys: (0..documents as u64)
+            .map(|ordinal| ((ordinal * 7919) % 1009).to_be_bytes().to_vec())
+            .collect(),
+        postings: vec![
+            (0..documents as u64).map(|ordinal| (ordinal, 2)).collect(),
+            (0..documents as u64).map(|ordinal| (ordinal, 2)).collect(),
+        ],
+    };
+    let mut rng = Rng(11);
+    let (top, _, _, block_at_calls) =
+        run_with_metrics(&corpus, &[0, 1], 8, block_size, &mut rng, false);
+    assert_bit_exact(&top.hits, &corpus.oracle(&[0, 1], 8));
+    assert_eq!(top.stats.documents_scored, documents as u64);
+    let blocks_per_term = (documents / block_size) as u64;
+    // Without window/block caching, 504 post-fill documents * 2 terms would
+    // make > 1,000 block_at calls. With caching, at most 1 lookup per block
+    // per term (16 total).
+    assert!(
+        block_at_calls <= blocks_per_term * 2,
+        "expected <= {} block_at calls across {} documents, got {block_at_calls}",
+        blocks_per_term * 2,
+        documents
+    );
+}
+
+#[test]
+fn block_max_wand_rechecks_window_when_floor_rises_or_group_shrinks() {
+    // Term 0 spans 400 documents (block size 64); term 1 only appears in the
+    // first 10 documents with high frequency, raising the k=5 heap floor well
+    // above term 0's single-term upper bound. Once term 1 exhausts mid-block
+    // (after ordinal 9 inside term 0's first block [0..63]), the pivot group
+    // shrinks to {term 0} and must invalidate the cached unprunable window and
+    // skip the remaining blocks.
+    let documents = 400usize;
+    let mut lengths = vec![20u64; documents];
+    let term0: Vec<(u64, u64)> = (0..documents as u64)
+        .map(|ordinal| {
+            let tf = if ordinal < 10 { 2 } else { 1 };
+            (ordinal, tf)
+        })
+        .collect();
+    let term1: Vec<(u64, u64)> = (0..10u64).map(|ordinal| (ordinal, 8)).collect();
+    lengths[..10].fill(10);
+    let corpus = Corpus {
+        lengths,
+        keys: (0..documents as u64)
+            .map(|ordinal| ordinal.to_be_bytes().to_vec())
+            .collect(),
+        postings: vec![term0, term1],
+    };
+    let mut rng = Rng(19);
+    let (top, decoded, _, _) = run_with_metrics(&corpus, &[0, 1], 5, 64, &mut rng, false);
+    assert_bit_exact(&top.hits, &corpus.oracle(&[0, 1], 5));
+    assert!(top.stats.block_skips > 0 || top.stats.terminated_early);
+    assert!(
+        top.stats.documents_scored < 64,
+        "shrinking pivot group should prune remaining docs, scored {}",
+        top.stats.documents_scored
+    );
+    assert!(decoded <= 3, "decoded {decoded} blocks");
+}
+
+#[test]
+fn term_upper_bound_and_accumulated_bounds_stay_strict_under_extreme_floats() {
+    // Zero-IDF or zero-frequency stays 0.0 (never bumped to a positive subnormal).
+    assert_eq!(term_upper_bound(0.0, 5, 1, 10.0), 0.0);
+    assert_eq!(term_upper_bound(1.5, 0, 1, 10.0), 0.0);
+
+    // Tiny positive subnormal scores still get a strictly greater upper bound
+    // via .next_up(), where multiplicative margin alone would round back down.
+    let subnormal_idf = f64::from_bits(1);
+    let subnormal_score = term_score(subnormal_idf, 1.0, 1.0, 1.0);
+    assert!(subnormal_score > 0.0);
+    assert!(term_upper_bound(subnormal_idf, 1, 1, 1.0) > subnormal_score);
+
+    let min_pos_score = term_score(f64::MIN_POSITIVE, 1.0, 1.0, 1.0);
+    assert!(term_upper_bound(f64::MIN_POSITIVE, 1, 1, 1.0) > min_pos_score);
+
+    // Extreme magnitude disparity in add_upper_bound never drops a tiny term.
+    let huge = 1e16_f64;
+    let tiny = 1e-16_f64;
+    assert_eq!(huge + tiny, huge);
+    assert!(add_upper_bound(huge, tiny) > huge);
+
+    // Competitive thresholds under extreme IDF disparity must stay conservative
+    // (<= floor - sum_other_max_bounds) and preserve bit-exact top-k.
+    let blocks_huge = vec![Block {
+        postings: (0..20u64).map(|o| (o, 1)).collect(),
+        bounds: Bm25Block {
+            last: 19,
+            max_frequency: 1,
+            min_length: 1,
+        },
+    }];
+    let blocks_tiny = vec![Block {
+        postings: (0..20u64).map(|o| (o, 1)).collect(),
+        bounds: Bm25Block {
+            last: 19,
+            max_frequency: 1,
+            min_length: 1,
+        },
+    }];
+    let idf_huge = 1e6_f64;
+    let idf_tiny = 1e-9_f64;
+    let average = 5.0;
+    let max_huge = term_upper_bound(idf_huge, 1, 1, average);
+    let max_tiny = term_upper_bound(idf_tiny, 1, 1, average);
+
+    let decoded = std::cell::Cell::new(0);
+    let postings = std::cell::Cell::new(0);
+    let block_at_calls = std::cell::Cell::new(0);
+    let huge_threshold = std::cell::Cell::new(f64::NEG_INFINITY);
+    let tiny_threshold = std::cell::Cell::new(f64::NEG_INFINITY);
+    let mut terms = vec![
+        Bm25Term {
+            cursor: Cursor::new(
+                &blocks_huge,
+                &decoded,
+                &postings,
+                &block_at_calls,
+                &huge_threshold,
+            ),
+            idf: idf_huge,
+            max_bound: max_huge,
+        },
+        Bm25Term {
+            cursor: Cursor::new(
+                &blocks_tiny,
+                &decoded,
+                &postings,
+                &block_at_calls,
+                &tiny_threshold,
+            ),
+            idf: idf_tiny,
+            max_bound: max_tiny,
+        },
+    ];
+    let lengths = vec![5u64; 20];
+    let keys: Vec<Vec<u8>> = (0..20u64).map(|o| o.to_be_bytes().to_vec()).collect();
+    let mut documents = Documents {
+        lengths: &lengths,
+        keys: &keys,
+        admitted: 0,
+    };
+    let top = block_max_wand(&mut terms, average, 3, &mut documents).unwrap();
+    assert_eq!(top.hits.len(), 3);
+    assert_eq!(
+        top.hits.iter().map(|h| h.ordinal).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    let expected_score =
+        term_score(idf_huge, 1.0, 5.0, average) + term_score(idf_tiny, 1.0, 5.0, average);
+    for hit in &top.hits {
+        assert_eq!(hit.score.to_bits(), expected_score.to_bits());
+    }
+    // Threshold sent to tiny term must be strictly <= (floor - max_huge).
+    assert!(tiny_threshold.get() < expected_score - max_huge);
+    // Threshold sent to huge term must be strictly <= (floor - max_tiny).
+    assert!(huge_threshold.get() < expected_score - max_tiny);
 }
