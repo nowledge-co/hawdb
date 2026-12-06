@@ -15,11 +15,14 @@
  */
 
 import initialize, { QueryBridge } from "./pkg/wasm_playground.js";
+import { loadWasmModule } from "./wasm-loader.js";
 import { createQueryHandler } from "./worker-runtime.js";
+
+const wasmUrl = new URL("./pkg/wasm_playground_bg.wasm", import.meta.url).href;
 
 // One instance and one queue preserve write/read order, including during init.
 self.onmessage = createQueryHandler({
-  initialize,
+  initialize: (compiledModule) => loadWasmModule({ wasmUrl, compiledModule, initialize }),
   createBridge: () => new QueryBridge(),
   postMessage: (message) => self.postMessage(message),
 });
