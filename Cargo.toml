@@ -371,3 +371,7 @@ harness = false
 [[bench]]
 name = "joint_ndv_planning"
 harness = false
+
+[[bench]]
+name = "concurrent_read_hotpaths"
+harness = false

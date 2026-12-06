@@ -221,14 +221,109 @@ impl OpenTelemetryMetrics {
 }
 
 #[cfg(feature = "opentelemetry")]
+fn otel_query_language(language: &str) -> opentelemetry::StringValue {
+    match language {
+        "cypher" => opentelemetry::StringValue::from("cypher"),
+        "sql" => opentelemetry::StringValue::from("sql"),
+        other => opentelemetry::StringValue::from(other.to_owned()),
+    }
+}
+
+#[cfg(feature = "opentelemetry")]
+fn otel_statement_kind(kind: &str) -> opentelemetry::StringValue {
+    let static_kind: Option<&'static str> = match kind {
+        "select" => Some("select"),
+        "insert" => Some("insert"),
+        "update" => Some("update"),
+        "delete" => Some("delete"),
+        "create_table" => Some("create_table"),
+        "create_index" => Some("create_index"),
+        "create_materialized_view" => Some("create_materialized_view"),
+        "drop_materialized_view" => Some("drop_materialized_view"),
+        "create_search_index" => Some("create_search_index"),
+        "drop_search_index" => Some("drop_search_index"),
+        "alter_table_add_column" => Some("alter_table_add_column"),
+        "explain" => Some("explain"),
+        "explain_analyze" => Some("explain_analyze"),
+        "branch" => Some("branch"),
+        "match_return" => Some("match_return"),
+        "match_nodes_return" => Some("match_nodes_return"),
+        "match_set" => Some("match_set"),
+        "match_set_return" => Some("match_set_return"),
+        "match_delete" => Some("match_delete"),
+        "match_create_relationship" => Some("match_create_relationship"),
+        "match_merge_relationship" => Some("match_merge_relationship"),
+        "match_expand_merge_relationship" => Some("match_expand_merge_relationship"),
+        "match_expand_match_merge_relationship" => Some("match_expand_match_merge_relationship"),
+        "match_optional_relationship_count_sum" => Some("match_optional_relationship_count_sum"),
+        "shortest_path_return" => Some("shortest_path_return"),
+        "pipeline" => Some("pipeline"),
+        "create_node" => Some("create_node"),
+        "create_relationship" => Some("create_relationship"),
+        "merge_node" => Some("merge_node"),
+        "merge_relationship" => Some("merge_relationship"),
+        "unwind_mutation" => Some("unwind_mutation"),
+        "vector_search" => Some("vector_search"),
+        "vector_graph_search" => Some("vector_graph_search"),
+        "vector_index_search" => Some("vector_index_search"),
+        "text_search" => Some("text_search"),
+        "text_graph_search" => Some("text_graph_search"),
+        "graph_seed_search" => Some("graph_seed_search"),
+        "graph_algorithm" => Some("graph_algorithm"),
+        "project_graph" => Some("project_graph"),
+        "begin_transaction" => Some("begin_transaction"),
+        "commit" => Some("commit"),
+        "rollback" => Some("rollback"),
+        "checkpoint" => Some("checkpoint"),
+        "set_system_variable" => Some("set_system_variable"),
+        "create_node_label" => Some("create_node_label"),
+        "create_node_table" => Some("create_node_table"),
+        "create_property" => Some("create_property"),
+        "create_relationship_type" => Some("create_relationship_type"),
+        "create_relationship_table" => Some("create_relationship_table"),
+        "create_composite_index" => Some("create_composite_index"),
+        "create_full_text_index" => Some("create_full_text_index"),
+        "create_range_index" => Some("create_range_index"),
+        "create_unique_constraint" => Some("create_unique_constraint"),
+        "create_node_property_exists_constraint" => Some("create_node_property_exists_constraint"),
+        "create_relationship_property_exists_constraint" => {
+            Some("create_relationship_property_exists_constraint")
+        }
+        "create_relationship_unique_constraint" => Some("create_relationship_unique_constraint"),
+        "alter_property_state" => Some("alter_property_state"),
+        "alter_table_state" => Some("alter_table_state"),
+        _ => None,
+    };
+    match static_kind {
+        Some(value) => opentelemetry::StringValue::from(value),
+        None => opentelemetry::StringValue::from(kind.to_owned()),
+    }
+}
+
+#[cfg(feature = "opentelemetry")]
+fn otel_retryable_label(retryable: Option<bool>) -> &'static str {
+    match retryable {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "",
+    }
+}
+
+#[cfg(feature = "opentelemetry")]
 impl TelemetrySink for OpenTelemetryMetrics {
     fn record_query(&self, event: QueryTelemetry<'_>) {
         use opentelemetry::KeyValue;
 
         let attributes = [
             KeyValue::new("db.system", "hawdb"),
-            KeyValue::new("db.query.language", event.query_language.to_string()),
-            KeyValue::new("db.operation.name", event.statement_kind.to_string()),
+            KeyValue::new(
+                "db.query.language",
+                otel_query_language(event.query_language),
+            ),
+            KeyValue::new(
+                "db.operation.name",
+                otel_statement_kind(event.statement_kind),
+            ),
             KeyValue::new("error.type", if event.success { "" } else { "query_error" }),
         ];
         self.query_count.add(1, &attributes);
@@ -330,10 +425,7 @@ impl TelemetrySink for OpenTelemetryMetrics {
             ),
             KeyValue::new(
                 "hawdb.runtime.retryable",
-                event
-                    .retryable
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
+                otel_retryable_label(event.retryable),
             ),
         ];
         self.runtime_event_count.add(1, &attributes);
@@ -391,5 +483,24 @@ mod tests {
     fn readiness_requires_both_library_owned_sinks() {
         assert!(!operations_telemetry_readiness(true, false).ready);
         assert!(operations_telemetry_readiness(true, true).ready);
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    #[test]
+    fn opentelemetry_label_helpers_preserve_known_and_custom_values() {
+        assert_eq!(otel_query_language("sql").as_str(), "sql");
+        assert_eq!(otel_query_language("cypher").as_str(), "cypher");
+        assert_eq!(otel_query_language("custom_dsl").as_str(), "custom_dsl");
+
+        assert_eq!(otel_statement_kind("select").as_str(), "select");
+        assert_eq!(otel_statement_kind("match_return").as_str(), "match_return");
+        assert_eq!(
+            otel_statement_kind("custom_operation").as_str(),
+            "custom_operation"
+        );
+
+        assert_eq!(otel_retryable_label(Some(true)), "true");
+        assert_eq!(otel_retryable_label(Some(false)), "false");
+        assert_eq!(otel_retryable_label(None), "");
     }
 }
