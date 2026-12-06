@@ -290,6 +290,12 @@ impl SpillBudgetTracker {
             .map_or(0, QueryMemoryAccount::peak_bytes)
     }
 
+    pub(crate) fn staging_used_bytes(&self) -> usize {
+        self.staging_account
+            .as_ref()
+            .map_or(0, QueryMemoryAccount::used_bytes)
+    }
+
     pub fn new(operator: &'static str, memory: &ExecutionMemoryConfig) -> Self {
         Self::with_file_descriptors(operator, memory, None)
     }

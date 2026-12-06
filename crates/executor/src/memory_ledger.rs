@@ -613,6 +613,12 @@ impl QueryMemoryAccount {
             .peak_bytes
     }
 
+    pub(crate) fn used_bytes(&self) -> usize {
+        lock_recover(&self.ledger.inner.state)
+            .registered_account(self.account_id)
+            .used_bytes
+    }
+
     pub(crate) fn query_available_bytes(&self) -> usize {
         let state = lock_recover(&self.ledger.inner.state);
         self.ledger

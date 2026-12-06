@@ -261,3 +261,229 @@ fn duplicate_heavy_long_key_spill_transition_keeps_peak_memory_within_budget() {
 
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
+
+#[test]
+fn many_bucket_many_row_spill_transition_retains_container_charges_until_freed() {
+    let mut state = RelationalState::default();
+    state = apply_sql(
+        state,
+        "CREATE TABLE mb_left (id BIGINT PRIMARY KEY, k BIGINT NOT NULL)",
+    );
+    state = apply_sql(
+        state,
+        "CREATE TABLE mb_right (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, payload TEXT NOT NULL)",
+    );
+
+    // 80 distinct buckets x 4 rows = 320 build rows: exercises many-bucket
+    // HashMap capacity growth and per-bucket Vec capacity while the spill
+    // writer opens and writes mid-drain before containers are dropped.
+    let left_vals: Vec<String> = (0..80_i64).map(|k| format!("({k}, {k})")).collect();
+    state = apply_sql(
+        state,
+        &format!(
+            "INSERT INTO mb_left (id, k) VALUES {}",
+            left_vals.join(", ")
+        ),
+    );
+    let mut right_vals = Vec::with_capacity(320);
+    let mut rid = 0_i64;
+    for k in 0..80_i64 {
+        for dup in 0..4_i64 {
+            right_vals.push(format!("({rid}, {k}, 'row-{k:03}-{dup}-payload-padding')"));
+            rid += 1;
+        }
+    }
+    state = apply_sql(
+        state,
+        &format!(
+            "INSERT INTO mb_right (id, k, payload) VALUES {}",
+            right_vals.join(", ")
+        ),
+    );
+
+    let sql =
+        "SELECT l.id AS lid, r.id AS rid FROM mb_left AS l INNER JOIN mb_right AS r ON r.k = l.k";
+    let reference = run_join(&state, sql, &ExecutionMemoryConfig::default());
+    assert_eq!(reference.rows.len(), 320);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let spill_dir = std::env::temp_dir().join(format!(
+        "hawdb-hj-2205-many-bucket-{}-{nanos}",
+        std::process::id()
+    ));
+    let blocking_budget = 24 * 1024;
+    let query_budget = 40 * 1024;
+    let tight_cfg = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(query_budget).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(blocking_budget).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        min_spill_free_bytes: std::num::NonZeroU64::MIN,
+        spill_directory: spill_dir.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+
+    let spilled = run_join(&state, sql, &tight_cfg);
+    assert_eq!(sorted_pairs(&reference), sorted_pairs(&spilled));
+    let report = spilled
+        .blocking_operator_memory_reports
+        .iter()
+        .find(|r| r.operator == "RelationalHashJoin")
+        .expect("hash join report present");
+    assert!(report.spilled_rows > 0);
+    assert!(report.replay_rows > 0);
+    assert!(
+        report.peak_tracked_bytes <= blocking_budget,
+        "many-bucket peak_tracked_bytes {} exceeded blocking_operator_bytes {}",
+        report.peak_tracked_bytes,
+        blocking_budget
+    );
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn in_memory_build_drain_retains_vec_and_hashmap_capacity_in_shared_ledger_until_dropped() {
+    use super::*;
+    use hawdb_executor::blocking::{AdmittedHashJoin, AdmittedHashJoinRecord};
+    use hawdb_executor::QueryMemoryLedger;
+    use hawdb_storage::relational::{RelationalKey, RelationalValue};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let spill_dir = std::env::temp_dir().join(format!(
+        "hawdb-hj-2205-ledger-drain-{}-{nanos}",
+        std::process::id()
+    ));
+    let blocking_budget = 24 * 1024;
+    let memory = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(blocking_budget).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(blocking_budget).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        min_spill_free_bytes: std::num::NonZeroU64::MIN,
+        spill_directory: spill_dir.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+    let mut build = InMemoryHashJoinBuild::new(&memory, &ledger);
+
+    let mut inserted = 0usize;
+    for idx in 0..256_usize {
+        let key = RelationalKey(vec![RelationalValue::Text(format!(
+            "bucket-{:04}-padding",
+            idx / 4
+        ))]);
+        let row = BoundRow {
+            bindings: Vec::new(),
+        };
+        let (key_charge, table_growth, vec_growth, row_payload) = build.entry_charges(&key, &row);
+        let needed = key_charge
+            .saturating_add(table_growth)
+            .saturating_add(vec_growth)
+            .saturating_add(row_payload);
+        if !build.can_insert(needed, None) {
+            break;
+        }
+        build
+            .insert(key, row, key_charge, table_growth, vec_growth, row_payload)
+            .unwrap();
+        inserted += 1;
+    }
+    assert!(
+        inserted >= 16,
+        "expected many rows admitted before transition, got {inserted}"
+    );
+    assert!(build.table_capacity_charge > 0);
+    assert!(build.table.len() >= 4);
+
+    let InMemoryHashJoinBuild {
+        mut table,
+        table_capacity_charge,
+        mut tracker,
+        ..
+    } = build;
+    let mut join = AdmittedHashJoin::new(HASH_JOIN_OPERATOR_NAME, &memory, &ledger, None);
+    join.begin_build_spill().unwrap();
+    assert!(
+        join.current_tracked_bytes() > 0,
+        "spill writer must reserve tracked memory before containers are freed"
+    );
+
+    let mut combined_peak = tracker
+        .used_bytes
+        .saturating_add(join.current_tracked_bytes());
+    let mut drained_rows = 0usize;
+    for (key, mut bucket) in table.drain() {
+        let hash = relational_hash_join_hash(&key);
+        drop(key);
+        tracker.release(bucket.key_charge);
+        let bucket_vec_cap = bucket.vec_capacity_charge;
+        assert!(
+            bucket_vec_cap >= bucket.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES),
+            "bucket vec capacity must stay fully charged"
+        );
+        for (row, row_payload_charge) in bucket.rows.drain(..) {
+            drop(row);
+            tracker.release(row_payload_charge);
+            // Both this bucket's Vec capacity and the HashMap table capacity
+            // must remain charged in tracker and shared ledger while live.
+            assert!(
+                tracker.used_bytes >= bucket_vec_cap.saturating_add(table_capacity_charge),
+                "container capacity released while Vec/HashMap still live: used={} vec_cap={} table_cap={}",
+                tracker.used_bytes,
+                bucket_vec_cap,
+                table_capacity_charge
+            );
+            join.push_build(AdmittedHashJoinRecord {
+                hash,
+                binding: ExecutorBinding::scalar(
+                    HASH_JOIN_SPILL_BINDING_NAME,
+                    Value::Binary(vec![drained_rows as u8; 48]),
+                ),
+            })
+            .unwrap();
+            drained_rows += 1;
+            combined_peak = combined_peak.max(
+                tracker
+                    .used_bytes
+                    .saturating_add(join.current_tracked_bytes()),
+            );
+            assert!(
+                ledger.snapshot().used_bytes <= blocking_budget,
+                "live shared ledger {} exceeded blocking budget {}",
+                ledger.snapshot().used_bytes,
+                blocking_budget
+            );
+        }
+        drop(bucket.rows);
+        tracker.release(bucket_vec_cap);
+        assert!(tracker.used_bytes >= table_capacity_charge);
+    }
+    assert_eq!(drained_rows, inserted);
+    assert_eq!(tracker.used_bytes, table_capacity_charge);
+    drop(table);
+    tracker.release(table_capacity_charge);
+    assert_eq!(tracker.used_bytes, 0);
+    drop(tracker);
+    drop(join);
+
+    assert!(
+        combined_peak <= blocking_budget,
+        "combined build+spill peak {} exceeded blocking budget {}",
+        combined_peak,
+        blocking_budget
+    );
+    assert!(
+        ledger.snapshot().peak_bytes <= blocking_budget,
+        "shared ledger peak {} exceeded blocking budget {}",
+        ledger.snapshot().peak_bytes,
+        blocking_budget
+    );
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}

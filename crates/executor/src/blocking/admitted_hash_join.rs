@@ -216,16 +216,28 @@ impl<'a> AdmittedHashJoin<'a> {
         }
     }
 
+    fn writer_metadata_bytes(memory: &ExecutionMemoryConfig) -> usize {
+        memory
+            .spill_directory
+            .as_os_str()
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1024)
+    }
+
     /// Maximum memory an in-memory hash join build may occupy while leaving
-    /// headroom inside `blocking_operator_bytes` to open a spill writer and
-    /// stream rows incrementally to disk without exceeding the operator budget.
-    pub fn in_memory_build_budget(blocking_operator_bytes: NonZeroUsize) -> NonZeroUsize {
-        let layout = AdmittedHashJoinMemoryLayout::new(blocking_operator_bytes);
+    /// headroom inside `blocking_operator_bytes` to open a spill writer (its
+    /// IO buffer, run metadata, and staging allowance) and stream rows
+    /// incrementally to disk without exceeding the operator budget.
+    pub fn in_memory_build_budget(memory: &ExecutionMemoryConfig) -> NonZeroUsize {
+        let layout = AdmittedHashJoinMemoryLayout::new(memory.blocking_operator_bytes);
         NonZeroUsize::new(
-            blocking_operator_bytes
+            memory
+                .blocking_operator_bytes
                 .get()
                 .saturating_sub(layout.staging_budget.get())
                 .saturating_sub(layout.spill_io_buffer_bytes.get())
+                .saturating_sub(Self::writer_metadata_bytes(memory))
                 .max(1),
         )
         .expect("in-memory hash join build budget is non-zero")
@@ -344,6 +356,14 @@ impl<'a> AdmittedHashJoin<'a> {
         self.work
     }
 
+    /// Current live tracked bytes held by this hash join's operator account and
+    /// spill staging buffer.
+    pub fn current_tracked_bytes(&self) -> usize {
+        self.account
+            .used_bytes()
+            .saturating_add(self.spill.staging_used_bytes())
+    }
+
     pub fn report(&self) -> BlockingOperatorMemoryReport {
         BlockingOperatorMemoryReport {
             operator: self.operator.to_string(),
@@ -386,14 +406,9 @@ impl<'a> AdmittedHashJoin<'a> {
                     ))
                 })
             })?;
-        let metadata = self.account.reserve(
-            self.memory
-                .spill_directory
-                .as_os_str()
-                .len()
-                .saturating_mul(2)
-                .saturating_add(1024),
-        )?;
+        let metadata = self
+            .account
+            .reserve(Self::writer_metadata_bytes(self.memory))?;
         let (run, writer) = self
             .spill
             .create_run_with_buffer_bytes("hash-join", self.spill_io_buffer_bytes)?;

@@ -145,20 +145,44 @@ fn bound_row_memory_bytes(row: &BoundRow<'_>) -> usize {
     )
 }
 
-/// Native in-memory build table storing projected `BoundRow`s directly keyed
-/// by `RelationalKey` within the admitted `blocking_operator_bytes` budget
+const BUCKET_ROW_SLOT_BYTES: usize = std::mem::size_of::<(BoundRow<'static>, usize)>();
+// Conservative per-slot allowance covering `(K, V)` storage plus HashMap
+// control metadata and alignment overhead.
+const HASH_MAP_SLOT_BYTES: usize =
+    std::mem::size_of::<(RelationalKey, InMemoryBuildBucket<'static>)>().saturating_add(16);
+
+fn next_vec_capacity(current: usize) -> usize {
+    if current == 0 {
+        1
+    } else {
+        current.saturating_mul(2)
+    }
+}
+
+fn next_hash_map_capacity(current: usize) -> usize {
+    current.saturating_mul(2).saturating_add(1).max(7)
+}
+
+/// Native in-memory build table bucket storing projected `BoundRow`s directly
+/// keyed by `RelationalKey` within the admitted `blocking_operator_bytes` budget.
+///
+/// Row heap payloads (`rows[i].1`) and the `Vec` backing allocation
+/// (`vec_capacity_charge`) are tracked separately so container capacity remains
+/// charged until `drop(bucket.rows)` actually frees the buffer.
 struct InMemoryBuildBucket<'a> {
     key_charge: usize,
-    vec_charge: usize,
+    vec_capacity_charge: usize,
     rows: Vec<(BoundRow<'a>, usize)>,
 }
 
 /// In-memory build-side hash table that retains `BoundRow` values directly
 /// (#2205). When memory admission or soft pressure requests spilling, callers
 /// drain the accumulated rows incrementally into `AdmittedHashJoin` while
-/// keeping every un-spilled key and row admitted until dropped.
+/// keeping every un-spilled key, row payload, `Vec` buffer, and the `HashMap`
+/// backing table admitted until their respective allocations are dropped.
 struct InMemoryHashJoinBuild<'a> {
     table: HashMap<RelationalKey, InMemoryBuildBucket<'a>>,
+    table_capacity_charge: usize,
     tracker: OperatorMemoryTracker,
     account: QueryMemoryAccount,
     budget_bytes: usize,
@@ -170,8 +194,7 @@ struct InMemoryHashJoinBuild<'a> {
 
 impl<'a> InMemoryHashJoinBuild<'a> {
     fn new(memory: &ExecutionMemoryConfig, memory_ledger: &QueryMemoryLedger) -> Self {
-        let in_memory_budget =
-            AdmittedHashJoin::in_memory_build_budget(memory.blocking_operator_bytes);
+        let in_memory_budget = AdmittedHashJoin::in_memory_build_budget(memory);
         let account = memory_ledger.account(
             QueryMemoryClass::BlockingState,
             HASH_JOIN_OPERATOR_NAME,
@@ -180,6 +203,7 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         let tracker = OperatorMemoryTracker::with_account(in_memory_budget, account.clone());
         Self {
             table: HashMap::new(),
+            table_capacity_charge: 0,
             tracker,
             account,
             budget_bytes: memory.blocking_operator_bytes.get(),
@@ -190,15 +214,37 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         }
     }
 
-    fn entry_charges(&self, key: &RelationalKey, row: &BoundRow<'a>) -> (usize, usize, usize) {
-        let row_charge = bound_row_memory_bytes(row)
-            .saturating_add(std::mem::size_of::<(BoundRow<'a>, usize)>());
-        if self.table.contains_key(key) {
-            (0, 0, row_charge)
+    fn entry_charges(
+        &self,
+        key: &RelationalKey,
+        row: &BoundRow<'a>,
+    ) -> (usize, usize, usize, usize) {
+        let row_payload_charge = bound_row_memory_bytes(row);
+        if let Some(bucket) = self.table.get(key) {
+            let vec_growth_charge = if bucket.rows.len() == bucket.rows.capacity() {
+                next_vec_capacity(bucket.rows.capacity())
+                    .saturating_sub(bucket.rows.capacity())
+                    .saturating_mul(BUCKET_ROW_SLOT_BYTES)
+            } else {
+                0
+            };
+            (0, 0, vec_growth_charge, row_payload_charge)
         } else {
             let key_charge = relational_key_memory_bytes(key);
-            let vec_charge = std::mem::size_of::<InMemoryBuildBucket<'a>>().saturating_add(64);
-            (key_charge, vec_charge, row_charge)
+            let table_growth_charge = if self.table.len() == self.table.capacity() {
+                next_hash_map_capacity(self.table.capacity())
+                    .saturating_mul(HASH_MAP_SLOT_BYTES)
+                    .saturating_sub(self.table_capacity_charge)
+            } else {
+                0
+            };
+            let vec_growth_charge = next_vec_capacity(0).saturating_mul(BUCKET_ROW_SLOT_BYTES);
+            (
+                key_charge,
+                table_growth_charge,
+                vec_growth_charge,
+                row_payload_charge,
+            )
         }
     }
 
@@ -215,22 +261,40 @@ impl<'a> InMemoryHashJoinBuild<'a> {
         key: RelationalKey,
         row: BoundRow<'a>,
         key_charge: usize,
-        vec_charge: usize,
-        row_charge: usize,
+        table_growth_charge: usize,
+        vec_growth_charge: usize,
+        row_payload_charge: usize,
     ) -> Result<()> {
         let total = key_charge
-            .saturating_add(vec_charge)
-            .saturating_add(row_charge);
+            .saturating_add(table_growth_charge)
+            .saturating_add(vec_growth_charge)
+            .saturating_add(row_payload_charge);
         self.tracker.try_charge(total)?;
+        self.table_capacity_charge = self
+            .table_capacity_charge
+            .saturating_add(table_growth_charge);
         let bucket = self
             .table
             .entry(key)
             .or_insert_with(|| InMemoryBuildBucket {
                 key_charge,
-                vec_charge,
+                vec_capacity_charge: 0,
                 rows: Vec::new(),
             });
-        bucket.rows.push((row, row_charge));
+        if bucket.rows.len() == bucket.rows.capacity() {
+            let additional =
+                next_vec_capacity(bucket.rows.capacity()).saturating_sub(bucket.rows.capacity());
+            bucket.rows.reserve_exact(additional);
+        }
+        bucket.vec_capacity_charge = bucket.vec_capacity_charge.saturating_add(vec_growth_charge);
+        debug_assert!(
+            bucket.vec_capacity_charge
+                >= bucket.rows.capacity().saturating_mul(BUCKET_ROW_SLOT_BYTES)
+        );
+        bucket.rows.push((row, row_payload_charge));
+        debug_assert!(
+            self.table_capacity_charge >= self.table.capacity().saturating_mul(HASH_MAP_SLOT_BYTES)
+        );
         self.input_rows = self.input_rows.saturating_add(1);
         Ok(())
     }
@@ -357,42 +421,58 @@ impl<'state, 'context, 'runtime, 'pipeline>
 
     fn spill_build_to_admitted<'mem>(
         &self,
-        mut build: InMemoryHashJoinBuild<'state>,
+        build: InMemoryHashJoinBuild<'state>,
         pending: Option<(RelationalKey, BoundRow<'state>)>,
         memory: &'mem ExecutionMemoryConfig,
         memory_ledger: &'mem QueryMemoryLedger,
         task_context: Option<&'mem RuntimeTaskContext>,
     ) -> Result<(AdmittedHashJoin<'mem>, usize)> {
-        let mut transition_peak_bytes = build.tracker.peak_bytes;
+        let InMemoryHashJoinBuild {
+            mut table,
+            table_capacity_charge,
+            mut tracker,
+            ..
+        } = build;
+        let mut transition_peak_bytes = tracker.peak_bytes;
         let mut join =
             AdmittedHashJoin::new(HASH_JOIN_OPERATOR_NAME, memory, memory_ledger, task_context);
-        // Open the build spill writer while `build.tracker` still holds all
-        // remaining in-memory charges, then stream each key/row directly to
-        // disk and release each charge only after dropping its allocation.
+        // Open the build spill writer while `tracker` still holds all remaining
+        // in-memory charges, stream each key/row directly to disk, and retain
+        // Vec and HashMap capacity charges until each backing allocation is
+        // actually dropped.
         join.begin_build_spill()?;
-        transition_peak_bytes = transition_peak_bytes.max(
-            build
-                .tracker
-                .used_bytes
-                .saturating_add(join.report().peak_tracked_bytes),
-        );
-        for (key, mut bucket) in build.table.drain() {
+        let mut record_combined_peak = |build_used: usize, join: &AdmittedHashJoin<'_>| {
+            transition_peak_bytes =
+                transition_peak_bytes.max(build_used.saturating_add(join.current_tracked_bytes()));
+        };
+        record_combined_peak(tracker.used_bytes, &join);
+        for (key, mut bucket) in table.drain() {
             let hash = relational_hash_join_hash(&key);
             drop(key);
-            build.tracker.release(bucket.key_charge);
-            for (row, row_charge) in bucket.rows.drain(..) {
+            tracker.release(bucket.key_charge);
+            for (row, row_payload_charge) in bucket.rows.drain(..) {
                 let locator = typed_row_set_locator(&row)?;
                 drop(row);
-                build.tracker.release(row_charge);
+                // Only the row's heap payload has been freed; `bucket.rows`
+                // retains its backing buffer until dropped after this loop.
+                tracker.release(row_payload_charge);
                 if let Some(record) = self.record_with_hash(hash, locator)? {
                     join.push_build(record)?;
                 }
+                record_combined_peak(tracker.used_bytes, &join);
             }
             drop(bucket.rows);
-            build.tracker.release(bucket.vec_charge);
+            tracker.release(bucket.vec_capacity_charge);
+            record_combined_peak(tracker.used_bytes, &join);
         }
-        debug_assert_eq!(build.tracker.used_bytes, 0);
-        drop(build);
+        // `table.drain()` retains the HashMap allocation until `table` itself
+        // is dropped; keep `table_capacity_charge` live until after `drop(table)`.
+        debug_assert_eq!(tracker.used_bytes, table_capacity_charge);
+        drop(table);
+        tracker.release(table_capacity_charge);
+        debug_assert_eq!(tracker.used_bytes, 0);
+        record_combined_peak(tracker.used_bytes, &join);
+        drop(tracker);
         if let Some((key, row)) = pending {
             let hash = relational_hash_join_hash(&key);
             drop(key);
@@ -401,6 +481,7 @@ impl<'state, 'context, 'runtime, 'pipeline>
             if let Some(record) = self.record_with_hash(hash, locator)? {
                 join.push_build(record)?;
             }
+            record_combined_peak(0, &join);
         }
         Ok((join, transition_peak_bytes))
     }
@@ -599,12 +680,21 @@ pub(super) fn visit_hash_join<'a>(
             };
             if let Some(mem) = in_memory.as_mut() {
                 runtime_checkpoint(task_context)?;
-                let (key_charge, vec_charge, row_charge) = mem.entry_charges(&key, &row);
+                let (key_charge, table_growth_charge, vec_growth_charge, row_payload_charge) =
+                    mem.entry_charges(&key, &row);
                 let needed = key_charge
-                    .saturating_add(vec_charge)
-                    .saturating_add(row_charge);
+                    .saturating_add(table_growth_charge)
+                    .saturating_add(vec_growth_charge)
+                    .saturating_add(row_payload_charge);
                 if mem.can_insert(needed, task_context) {
-                    mem.insert(key, row, key_charge, vec_charge, row_charge)?;
+                    mem.insert(
+                        key,
+                        row,
+                        key_charge,
+                        table_growth_charge,
+                        vec_growth_charge,
+                        row_payload_charge,
+                    )?;
                     return Ok(true);
                 }
                 let mem = in_memory
