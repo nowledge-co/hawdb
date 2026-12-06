@@ -9,8 +9,29 @@
 
 use super::*;
 use crate::RuntimeCapability;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::time::Duration;
+
+static HOOK_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+struct HookResetGuard;
+
+impl Drop for HookResetGuard {
+    fn drop(&mut self) {
+        crate::embedded_store::handle::set_off_lock_checkpoint_after_prepare_hook(None);
+    }
+}
+
+fn checkpoint_artifact_names(graph_path: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(graph_path)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("checkpoint.") || name.contains(".tmp"))
+        .collect();
+    names.sort();
+    names
+}
 
 fn open_persistent_handle(graph_path: &std::path::Path) -> EmbeddedStoreHandle {
     let mut options = EmbeddedStoreOpenOptions::graph_only(graph_path, GraphMode::WritableCutover);
@@ -50,6 +71,11 @@ fn is_retryable_checkpoint_conflict(error: &crate::HawDBError) -> bool {
 
 #[test]
 fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
+    let _serial = HOOK_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let _reset = HookResetGuard;
+
     let root = unique_embedded_store_test_dir("handle_off_lock_checkpoint_reads");
     let graph_path = root.join("graph");
     let handle = open_persistent_handle(&graph_path);
@@ -64,39 +90,37 @@ fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
         .unwrap()
         .checkpoint_epoch;
 
-    let done = Arc::new(AtomicBool::new(false));
-    let reads_completed = Arc::new(AtomicUsize::new(0));
-    let barrier = Arc::new(Barrier::new(2));
+    // Hold checkpoint deterministically after off-lock source capture and
+    // preparation, before reacquiring the store lock for publication. Under an
+    // exclusive-lock implementation this would block reads until timeout.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    crate::embedded_store::handle::set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(
+        move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        },
+    )));
 
     let cp_handle = handle.clone();
-    let cp_done = Arc::clone(&done);
-    let cp_barrier = Arc::clone(&barrier);
-    let cp_thread = std::thread::spawn(move || {
-        cp_barrier.wait();
-        cp_handle.checkpoint().unwrap();
-        cp_done.store(true, Ordering::Release);
-    });
+    let cp_thread = std::thread::spawn(move || cp_handle.checkpoint());
 
-    let rd_handle = handle.clone();
-    let rd_done = Arc::clone(&done);
-    let rd_count = Arc::clone(&reads_completed);
-    let rd_barrier = Arc::clone(&barrier);
-    let rd_thread = std::thread::spawn(move || {
-        rd_barrier.wait();
-        while !rd_done.load(Ordering::Acquire) {
-            let out = rd_handle
-                .query_with_report("MATCH (n:Item) WHERE n.id = 42 RETURN n.id")
-                .unwrap();
-            assert_eq!(out.output.rows.len(), 1);
-            // Also verify direct read_store() is unblocked during off-lock prepare.
-            let _guard = rd_handle.read_store().unwrap();
-            rd_count.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("checkpoint must enter off-lock preparation window");
 
-    cp_thread.join().unwrap();
-    rd_thread.join().unwrap();
-    assert!(reads_completed.load(Ordering::Relaxed) >= 1);
+    // Both Cypher queries and direct `read_store()` must complete while
+    // checkpoint preparation is held off-lock.
+    let out = handle
+        .query_with_report("MATCH (n:Item) WHERE n.id = 42 RETURN n.id")
+        .unwrap();
+    assert_eq!(out.output.rows.len(), 1);
+    {
+        let _guard = handle.read_store().unwrap();
+    }
+
+    release_tx.send(()).unwrap();
+    cp_thread.join().unwrap().unwrap();
 
     let after_epoch = handle
         .read_store()
@@ -120,79 +144,121 @@ fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
 
 #[test]
 fn explicit_checkpoint_allows_concurrent_writes_without_deadlock_and_retries_cleanly() {
+    let _serial = HOOK_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let _reset = HookResetGuard;
+
     let root = unique_embedded_store_test_dir("handle_off_lock_checkpoint_writes");
     let graph_path = root.join("graph");
     let handle = open_persistent_handle(&graph_path);
     seed_items(&handle, 20, 50);
 
-    let done = Arc::new(AtomicBool::new(false));
-    let reads_completed = Arc::new(AtomicUsize::new(0));
-    let writes_completed = Arc::new(AtomicUsize::new(0));
-    let barrier = Arc::new(Barrier::new(3));
+    let before_epoch = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch;
+    let before_artifacts = checkpoint_artifact_names(&graph_path);
+
+    // Deterministically hold checkpoint preparation after source capture and
+    // artifact preparation, before publication. Under an exclusive-lock
+    // implementation, both the read and write below would block until release.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    crate::embedded_store::handle::set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(
+        move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        },
+    )));
 
     let cp_handle = handle.clone();
-    let cp_done = Arc::clone(&done);
-    let cp_barrier = Arc::clone(&barrier);
-    let cp_thread = std::thread::spawn(move || {
-        cp_barrier.wait();
-        // Match ConcurrentDatabase::checkpoint() optimistic off-lock semantics:
-        // if a concurrent writer commits during off-lock prepare, retry cleanly.
-        for attempt in 0..32 {
-            match cp_handle.checkpoint() {
-                Ok(()) => break,
-                Err(error) if attempt + 1 < 32 && is_retryable_checkpoint_conflict(&error) => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(error) => panic!("unexpected checkpoint failure: {error}"),
-            }
-        }
-        cp_done.store(true, Ordering::Release);
-    });
+    let cp_thread = std::thread::spawn(move || cp_handle.checkpoint());
 
-    let rd_handle = handle.clone();
-    let rd_done = Arc::clone(&done);
-    let rd_count = Arc::clone(&reads_completed);
-    let rd_barrier = Arc::clone(&barrier);
-    let rd_thread = std::thread::spawn(move || {
-        rd_barrier.wait();
-        while !rd_done.load(Ordering::Acquire) {
-            let out = rd_handle
-                .query_with_report("MATCH (n:Item) WHERE n.id = 42 RETURN n.id")
-                .unwrap();
-            assert_eq!(out.output.rows.len(), 1);
-            rd_count.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("checkpoint must enter off-lock preparation window");
 
-    let wr_handle = handle.clone();
-    let wr_done = Arc::clone(&done);
-    let wr_count = Arc::clone(&writes_completed);
-    let wr_barrier = Arc::clone(&barrier);
-    let wr_thread = std::thread::spawn(move || {
-        wr_barrier.wait();
-        for step in 0..32_i64 {
-            if wr_done.load(Ordering::Acquire) && step >= 4 {
-                break;
-            }
-            let id = 10_000 + step;
-            wr_handle
-                .query_with_report(&format!("CREATE (:ConcurrentItem {{id: {id}}})"))
-                .unwrap();
-            wr_count.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    // While checkpoint preparation is held off-lock, both a read and committed
+    // writes must complete without waiting for checkpoint publication.
+    let read_out = handle
+        .query_with_report("MATCH (n:Item) WHERE n.id = 42 RETURN n.id")
+        .unwrap();
+    assert_eq!(read_out.output.rows.len(), 1);
 
-    cp_thread.join().unwrap();
-    rd_thread.join().unwrap();
-    wr_thread.join().unwrap();
+    let before_commit_epoch = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .commit_epoch()
+        .unwrap();
+    for step in 0..4_i64 {
+        let id = 10_000 + step;
+        handle
+            .query_with_report(&format!("CREATE (:ConcurrentItem {{id: {id}}})"))
+            .unwrap();
+    }
+    let after_commit_epoch = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .commit_epoch()
+        .unwrap();
+    assert!(
+        after_commit_epoch > before_commit_epoch,
+        "writes must commit during held off-lock preparation"
+    );
 
-    let written = writes_completed.load(Ordering::Relaxed);
-    assert!(written >= 4);
-    assert!(reads_completed.load(Ordering::Relaxed) >= 1);
+    // Release the held checkpoint: publication must see the advanced commit
+    // epoch, reject the stale checkpoint as a retryable conflict, and clean up
+    // its prepared artifacts without advancing checkpoint_epoch.
+    release_tx.send(()).unwrap();
+    let stale_err = cp_thread
+        .join()
+        .unwrap()
+        .expect_err("stale off-lock checkpoint must be rejected after concurrent commit");
+    assert!(
+        is_retryable_checkpoint_conflict(&stale_err),
+        "unexpected stale-checkpoint error: {stale_err}"
+    );
+    let epoch_after_reject = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch;
+    assert_eq!(
+        epoch_after_reject, before_epoch,
+        "rejected stale checkpoint must not advance checkpoint_epoch"
+    );
+    let artifacts_after_reject = checkpoint_artifact_names(&graph_path);
+    assert_eq!(
+        artifacts_after_reject, before_artifacts,
+        "rejected stale checkpoint must clean up prepared artifacts"
+    );
 
+    // Retrying checkpoint after the stale rejection must succeed cleanly and
+    // persist both baseline and concurrently committed items across reopen.
     handle.checkpoint().unwrap();
-    drop(handle);
+    let final_epoch = handle
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch;
+    assert_ne!(final_epoch, before_epoch);
 
+    drop(handle);
     let reopened = open_persistent_handle(&graph_path);
     let base_count = reopened
         .query_with_report("MATCH (n:Item) RETURN count(n)")
@@ -203,7 +269,7 @@ fn explicit_checkpoint_allows_concurrent_writes_without_deadlock_and_retries_cle
         .unwrap();
     assert_eq!(
         concurrent_count.output.rows[0].value(0),
-        Some(&Value::Int(written as i64))
+        Some(&Value::Int(4))
     );
 
     drop(reopened);

@@ -862,6 +862,8 @@ impl EmbeddedStoreHandle {
             crate::api::ExplicitAdmissionRef::Borrowed(admission),
         );
         let prepared = source.prepare_with(&mut explicit)?;
+        #[cfg(test)]
+        fire_off_lock_checkpoint_after_prepare_hook();
         let reclamation_work = explicit.reclamation_work_context();
 
         let mut store = self.lock_store_for_checkpoint()?;
@@ -3050,4 +3052,26 @@ pub fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
             .saturating_add(size_of::<String>())
             .saturating_add(id.len())
     })
+}
+
+#[cfg(test)]
+static OFF_LOCK_CHECKPOINT_AFTER_PREPARE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_off_lock_checkpoint_after_prepare_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+    *OFF_LOCK_CHECKPOINT_AFTER_PREPARE_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = hook;
+}
+
+#[cfg(test)]
+fn fire_off_lock_checkpoint_after_prepare_hook() {
+    let hook = OFF_LOCK_CHECKPOINT_AFTER_PREPARE_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
