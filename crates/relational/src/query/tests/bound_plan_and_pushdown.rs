@@ -16,7 +16,7 @@ use super::*;
 use crate::compile_relational_statement_sql;
 use hawdb_core::Value;
 use hawdb_executor::ExecutionMemoryConfig;
-use hawdb_sql::RelationalPlanTemplateCache;
+use hawdb_sql::{BoundPlanParamShape, RelationalPlanTemplateCache};
 use hawdb_storage::relational::{
     RelationalColumnSchema, RelationalHydrationBudget, RelationalIndexReadLimits,
     RelationalMutationLimits, RelationalOverflowConfig, RelationalRowPageSnapshotReadLimits,
@@ -214,7 +214,10 @@ fn cached_bound_select_reuses_plan_across_params_and_invalidates_on_ddl() {
         .bound_plan
         .as_ref()
         .expect("cached query has bound plan slot")
-        .get(state.schema_epoch(), 0)
+        .get(
+            state.schema_epoch(),
+            BoundPlanParamShape::from_parameters(&[Value::Int(2)]).expect("param shape"),
+        )
         .is_some());
     let second = execute_prepared_relational_query_with_resources(
         second_prepared,
@@ -303,4 +306,179 @@ fn cached_bound_select_reuses_plan_across_params_and_invalidates_on_ddl() {
     assert_eq!(ordered.rows.len(), 2);
     assert_eq!(ordered.rows[0]["id"], Value::Int(1));
     assert_eq!(ordered.rows[1]["id"], Value::Int(3));
+}
+
+#[test]
+fn cached_bound_select_revalidates_octet_length_parameter_types_on_empty_and_nonempty_tables() {
+    let sql = "SELECT id FROM t WHERE octet_length($1) > 0";
+    let memory = ExecutionMemoryConfig::default();
+
+    let empty_state = {
+        let state = RelationalState::default();
+        let tx =
+            compile_relational_statement_sql("CREATE TABLE t (id BIGINT PRIMARY KEY)", &[], &state)
+                .expect("compile create table");
+        state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage create table")
+    };
+    let nonempty_state = {
+        let tx = compile_relational_statement_sql(
+            "INSERT INTO t (id) VALUES (1), (2)",
+            &[],
+            &empty_state,
+        )
+        .expect("compile insert");
+        empty_state
+            .stage_transaction(
+                tx,
+                RelationalMutationLimits::default(),
+                RelationalOverflowConfig::default(),
+            )
+            .expect("stage insert")
+    };
+
+    let run_uncached = |state: &RelationalState, params: &[Value]| {
+        execute_relational_query_sql_with_runtime(
+            sql,
+            params,
+            state,
+            RelationalQueryReadModes::new(
+                RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+                RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+            ),
+            wide_limits(),
+            &memory,
+            None,
+        )
+    };
+    let run_cached =
+        |cache: &RelationalPlanTemplateCache, state: &RelationalState, params: &[Value]| {
+            let prepared = cache.prepare(sql).expect("prepare cached");
+            execute_prepared_relational_query_with_resources(
+                prepared,
+                params,
+                state,
+                RelationalQueryReadModes::new(
+                    RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+                    RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+                ),
+                RelationalQueryResourceContext::new(
+                    RelationalJoinEnumerationConfig::default(),
+                    wide_limits(),
+                    &memory,
+                    None,
+                ),
+            )
+        };
+
+    let text_param = [Value::String("hello".to_string())];
+    let text_param_2 = [Value::String("world".to_string())];
+    let int_param = [Value::Int(42)];
+    let text_shape = BoundPlanParamShape::from_parameters(&text_param).expect("text shape");
+    let int_shape = BoundPlanParamShape::from_parameters(&int_param).expect("int shape");
+
+    for (label, state, expected_rows) in [
+        ("empty", &empty_state, 0usize),
+        ("nonempty", &nonempty_state, 2usize),
+    ] {
+        let uncached_text = run_uncached(state, &text_param).expect("uncached text succeeds");
+        assert_eq!(uncached_text.rows.len(), expected_rows, "{label}");
+        let uncached_int_err = run_uncached(state, &int_param)
+            .expect_err("uncached integer argument to octet_length must fail");
+        assert!(
+            matches!(uncached_int_err, HawDBError::Semantic(_)),
+            "{label}: expected semantic error, got {uncached_int_err:?}"
+        );
+        let uncached_missing_err = run_uncached(state, &[])
+            .expect_err("uncached missing parameter to octet_length must fail");
+        assert!(
+            matches!(uncached_missing_err, HawDBError::Semantic(_)),
+            "{label}: expected semantic error for missing param, got {uncached_missing_err:?}"
+        );
+
+        // Order 1: warm with TEXT, then run INTEGER, then missing param, then TEXT again.
+        let cache = RelationalPlanTemplateCache::new(Some(16));
+        let first = run_cached(&cache, state, &text_param).expect("cached text succeeds");
+        assert_eq!(first.rows, uncached_text.rows, "{label}");
+        let warmed = cache.prepare(sql).expect("prepare warmed");
+        assert_eq!(warmed.parse_nanos, 0, "{label}");
+        let slot = warmed.bound_plan.as_ref().expect("bound plan slot");
+        assert!(
+            slot.get(state.schema_epoch(), text_shape).is_some(),
+            "{label}"
+        );
+        assert!(
+            slot.get(state.schema_epoch(), int_shape).is_none(),
+            "{label}"
+        );
+
+        let int_after_text_err = run_cached(&cache, state, &int_param)
+            .expect_err("text -> integer must fail identically to uncached");
+        assert_eq!(
+            int_after_text_err.to_string(),
+            uncached_int_err.to_string(),
+            "{label}: text -> integer error mismatch"
+        );
+        assert!(
+            matches!(int_after_text_err, HawDBError::Semantic(_)),
+            "{label}: expected semantic error"
+        );
+
+        let missing_after_text_err = run_cached(&cache, state, &[])
+            .expect_err("text -> missing parameter must fail identically to uncached");
+        assert_eq!(
+            missing_after_text_err.to_string(),
+            uncached_missing_err.to_string(),
+            "{label}: text -> missing param error mismatch"
+        );
+
+        // The valid TEXT bound-plan slot remains intact and hits cleanly.
+        assert!(
+            slot.get(state.schema_epoch(), text_shape).is_some(),
+            "{label}"
+        );
+        let second_text = run_cached(&cache, state, &text_param_2)
+            .expect("cached text hit succeeds after rejected integer");
+        assert_eq!(second_text.rows, uncached_text.rows, "{label}");
+
+        // Order 2 (reverse): INTEGER first, then TEXT, then INTEGER again.
+        let reverse_cache = RelationalPlanTemplateCache::new(Some(16));
+        let first_int_err = run_cached(&reverse_cache, state, &int_param)
+            .expect_err("integer first must fail identically to uncached");
+        assert_eq!(
+            first_int_err.to_string(),
+            uncached_int_err.to_string(),
+            "{label}: integer -> text initial error mismatch"
+        );
+        let reverse_slot = reverse_cache
+            .prepare(sql)
+            .expect("prepare reverse")
+            .bound_plan
+            .expect("bound plan slot");
+        assert!(
+            reverse_slot.get(state.schema_epoch(), int_shape).is_none(),
+            "{label}: failed bind must not populate bound plan slot"
+        );
+
+        let text_after_int =
+            run_cached(&reverse_cache, state, &text_param).expect("integer -> text must succeed");
+        assert_eq!(text_after_int.rows, uncached_text.rows, "{label}");
+        assert!(
+            reverse_slot.get(state.schema_epoch(), text_shape).is_some(),
+            "{label}"
+        );
+
+        let second_int_err = run_cached(&reverse_cache, state, &int_param)
+            .expect_err("integer after warmed text must still fail identically to uncached");
+        assert_eq!(
+            second_int_err.to_string(),
+            uncached_int_err.to_string(),
+            "{label}: integer -> text -> integer error mismatch"
+        );
+    }
 }

@@ -288,17 +288,7 @@ pub(super) fn is_cacheable_bound_select(select: &SelectStatement, parameters: &[
         && select.joins.is_empty()
         && select.having.is_none()
         && !super::projection_uses_non_aggregate_scalar_function(&select.projection)
-        && parameters.len() <= 64
-}
-
-fn parameter_float_mask(parameters: &[Value]) -> u64 {
-    let mut mask = 0u64;
-    for (index, value) in parameters.iter().enumerate() {
-        if matches!(value, Value::Float(_)) {
-            mask |= 1u64 << index;
-        }
-    }
-    mask
+        && parameters.len() <= hawdb_sql::BoundPlanParamShape::MAX_PARAMS
 }
 
 pub(super) fn prepare_cached_bound_select_with_snapshot(
@@ -314,11 +304,17 @@ pub(super) fn prepare_cached_bound_select_with_snapshot(
     let prepare_started = Instant::now();
     let mut current_state_bind_nanos = 0;
     let schema_epoch = state.schema_epoch();
-    let float_mask = parameter_float_mask(parameters);
-    let bound = if let Some(cached) = slot
-        .get(schema_epoch, float_mask)
+    let param_shape = hawdb_sql::BoundPlanParamShape::from_parameters(parameters);
+    let bound = if let Some(cached) = param_shape
+        .and_then(|shape| slot.get(schema_epoch, shape))
         .and_then(|any| any.downcast::<CachedBoundSelect>().ok())
     {
+        // Always revalidate parameter-dependent scalar expressions on a hit so
+        // value-dependent checks (such as timestamp bounds or scalar coercion
+        // validation) stay identical to uncached preparation.
+        measure_nanos(&mut current_state_bind_nanos, || -> Result<()> {
+            validate_scalar_expressions(&cached.statement, parameters, state)
+        })?;
         cached
     } else {
         let mut select = raw_select.clone();
@@ -351,11 +347,13 @@ pub(super) fn prepare_cached_bound_select_with_snapshot(
             field_plan,
             ordered_field_plan,
         });
-        slot.set(
-            schema_epoch,
-            float_mask,
-            std::sync::Arc::clone(&cached) as std::sync::Arc<dyn std::any::Any + Send + Sync>,
-        );
+        if let Some(shape) = param_shape {
+            slot.set(
+                schema_epoch,
+                shape,
+                std::sync::Arc::clone(&cached) as std::sync::Arc<dyn std::any::Any + Send + Sync>,
+            );
+        }
         cached
     };
     let select = &bound.statement;

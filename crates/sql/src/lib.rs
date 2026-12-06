@@ -33,7 +33,8 @@ pub use parameters::{prepare_postgres_sql, PostgresParameterMetadata, PreparedPo
 pub use parser::parse_postgres_sql;
 pub use pgq::*;
 pub use template_cache::{
-    BoundRelationalPlanSlot, PreparedRelationalSql, RelationalPlanTemplateCache,
+    BoundPlanParamShape, BoundRelationalPlanSlot, PreparedRelationalSql,
+    RelationalPlanTemplateCache,
 };
 pub use timing::RelationalSqlStageTimings;
 

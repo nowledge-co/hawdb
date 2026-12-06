@@ -27,9 +27,51 @@ const MAX_MUTATION_TEMPLATES: usize = 256;
 const MAX_MUTATION_TEMPLATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MUTATION_ENTRY_BYTES: usize = 256 * 1024;
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundPlanParamShape {
+    len: u8,
+    tags: [u8; Self::MAX_PARAMS],
+}
+
+impl BoundPlanParamShape {
+    pub const MAX_PARAMS: usize = 64;
+
+    pub fn from_parameters(parameters: &[hawdb_core::Value]) -> Option<Self> {
+        if parameters.len() > Self::MAX_PARAMS {
+            return None;
+        }
+        let mut tags = [0u8; Self::MAX_PARAMS];
+        for (slot, value) in tags.iter_mut().zip(parameters.iter()) {
+            *slot = match value {
+                hawdb_core::Value::Null => 0,
+                hawdb_core::Value::Bool(_) => 1,
+                hawdb_core::Value::Int(_) => 2,
+                hawdb_core::Value::Float(_) => 3,
+                hawdb_core::Value::Decimal(_) => 4,
+                hawdb_core::Value::String(_) => 5,
+                hawdb_core::Value::Binary(_) => 6,
+                hawdb_core::Value::Vector(_) => 7,
+                hawdb_core::Value::Uuid(_) => 8,
+                hawdb_core::Value::List(_) => 9,
+                hawdb_core::Value::Map(_) => 10,
+                hawdb_core::Value::Date(_) => 11,
+                hawdb_core::Value::LocalTime(_) => 12,
+                hawdb_core::Value::LocalDateTime(_) => 13,
+                hawdb_core::Value::DateTime(_) => 14,
+                hawdb_core::Value::Duration(_) => 15,
+            };
+        }
+        Some(Self {
+            len: parameters.len() as u8,
+            tags,
+        })
+    }
+}
+
 struct CachedBoundPlanEntry {
     schema_epoch: u64,
-    param_shape_key: u64,
+    param_shape: BoundPlanParamShape,
     plan: Arc<dyn Any + Send + Sync>,
 }
 
@@ -49,25 +91,30 @@ impl BoundRelationalPlanSlot {
     pub fn get(
         &self,
         schema_epoch: u64,
-        param_shape_key: u64,
+        param_shape: BoundPlanParamShape,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
         let guard = self
             .cached
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = guard.as_ref()?;
-        (entry.schema_epoch == schema_epoch && entry.param_shape_key == param_shape_key)
+        (entry.schema_epoch == schema_epoch && entry.param_shape == param_shape)
             .then(|| Arc::clone(&entry.plan))
     }
 
-    pub fn set(&self, schema_epoch: u64, param_shape_key: u64, plan: Arc<dyn Any + Send + Sync>) {
+    pub fn set(
+        &self,
+        schema_epoch: u64,
+        param_shape: BoundPlanParamShape,
+        plan: Arc<dyn Any + Send + Sync>,
+    ) {
         let mut guard = self
             .cached
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = Some(CachedBoundPlanEntry {
             schema_epoch,
-            param_shape_key,
+            param_shape,
             plan,
         });
     }
