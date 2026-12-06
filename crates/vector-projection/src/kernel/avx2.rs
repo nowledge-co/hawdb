@@ -69,8 +69,8 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
     let shifts = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
     let weight = _mm256_set1_ps(if FOUR_BIT { 8.0 } else { 1.0 });
     let refinement_mask = _mm256_set1_epi32(7);
-    // Negative zero preserves IEEE-754 additive identity across all 8 lanes.
-    let mut acc = _mm256_set1_ps(-0.0f32);
+    // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
+    let mut sum = -0.0f32;
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
         let sign_mask = _mm256_cmpgt_epi32(
@@ -97,16 +97,20 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
             values = _mm256_add_ps(values, _mm256_cvtepi32_ps(extra));
         }
         // SAFETY: as_chunks guarantees eight readable f32 values; loadu
-        // does not require alignment. Separate mul + add matches scalar/NEON bit-for-bit.
-        let products = unsafe { _mm256_mul_ps(_mm256_loadu_ps(chunk.as_ptr()), values) };
-        acc = _mm256_add_ps(acc, products);
+        // does not require alignment. The output array has eight writable lanes.
+        let mut products = [0.0f32; 8];
+        unsafe {
+            _mm256_storeu_ps(
+                products.as_mut_ptr(),
+                _mm256_mul_ps(_mm256_loadu_ps(chunk.as_ptr()), values),
+            );
+        }
+        // Preserve legacy left-to-right scalar accumulation order, including
+        // rounding and near-tie boundaries.
+        for product in products {
+            sum += product;
+        }
     }
-    let mut lanes = [0.0f32; 8];
-    // SAFETY: lanes has space for exactly eight f32 values; storeu allows unaligned pointers.
-    unsafe {
-        _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
-    }
-    let mut sum = super::reduce_8_lanes(lanes);
     let bit_width = if FOUR_BIT {
         RaBitQBitWidth::Four
     } else {

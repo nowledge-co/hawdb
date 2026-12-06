@@ -71,9 +71,8 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
     };
     let weight = vdupq_n_u32(if FOUR_BIT { 8 } else { 1 });
     let mask = vdupq_n_u32(7);
-    // Negative zero preserves IEEE-754 additive identity across all 8 lanes.
-    let mut acc_low = vdupq_n_f32(-0.0f32);
-    let mut acc_high = vdupq_n_f32(-0.0f32);
+    // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
+    let mut sum = -0.0f32;
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
         let sign = vdupq_n_u32(u32::from(signs[block]));
@@ -92,22 +91,25 @@ pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
             low = vorrq_u32(low, vandq_u32(vshlq_u32(packed, low_shifts), mask));
             high = vorrq_u32(high, vandq_u32(vshlq_u32(packed, high_shifts), mask));
         }
-        // SAFETY: chunk contains eight f32 values; both four-lane halves are in
-        // bounds. Separate mul + add matches scalar/AVX2 rounding bit-for-bit.
+        let mut products = [0.0f32; 8];
+        // SAFETY: chunk and products each contain eight f32 values; both
+        // four-lane halves are in bounds. NEON loads/stores allow unaligned data.
         unsafe {
-            let prod_low = vmulq_f32(vld1q_f32(chunk.as_ptr()), vcvtq_f32_u32(low));
-            let prod_high = vmulq_f32(vld1q_f32(chunk.as_ptr().add(4)), vcvtq_f32_u32(high));
-            acc_low = vaddq_f32(acc_low, prod_low);
-            acc_high = vaddq_f32(acc_high, prod_high);
+            vst1q_f32(
+                products.as_mut_ptr(),
+                vmulq_f32(vld1q_f32(chunk.as_ptr()), vcvtq_f32_u32(low)),
+            );
+            vst1q_f32(
+                products.as_mut_ptr().add(4),
+                vmulq_f32(vld1q_f32(chunk.as_ptr().add(4)), vcvtq_f32_u32(high)),
+            );
+        }
+        // Preserve legacy left-to-right scalar accumulation order, including
+        // rounding and near-tie boundaries.
+        for product in products {
+            sum += product;
         }
     }
-    let mut lanes = [0.0f32; 8];
-    // SAFETY: lanes has space for exactly eight f32 values (two four-lane halves).
-    unsafe {
-        vst1q_f32(lanes.as_mut_ptr(), acc_low);
-        vst1q_f32(lanes.as_mut_ptr().add(4), acc_high);
-    }
-    let mut sum = super::reduce_8_lanes(lanes);
     let bit_width = if FOUR_BIT {
         RaBitQBitWidth::Four
     } else {

@@ -92,24 +92,9 @@ fn select_neon() -> Result<ScanKernel> {
     Err(ProjectionError::UnsupportedKernel("neon"))
 }
 
-/// Deterministic 8-lane horizontal reduction shared by Scalar, AVX2, and NEON
-/// so all kernels produce bit-identical IEEE-754 sums across platforms.
-///
-/// Numerical contract: accumulating in 8 independent lanes and reducing with a
-/// balanced tree intentionally changes `f32` rounding order relative to naive
-/// left-to-right dimension-order summation (which can differ under catastrophic
-/// cancellation or sub-ULP near-ties). RaBitQ scores are approximate quantized
-/// candidate estimates used for shortlisting ahead of exact raw-embedding
-/// reranking; cross-kernel determinism within this contract is guaranteed across
-/// Scalar, AVX2, and NEON.
-#[inline(always)]
-pub(super) fn reduce_8_lanes(lanes: [f32; 8]) -> f32 {
-    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
-        + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
-}
-
-/// Returns the integer-code inner product using a fixed 8-lane accumulation
-/// tree so Scalar, AVX2, and NEON produce bit-identical candidate scores.
+/// Returns the integer-code inner product in strict left-to-right dimension
+/// order so Scalar, AVX2, and NEON preserve legacy IEEE-754 rounding, ties,
+/// and candidate ordering/membership across platforms.
 /// RaBitQ reconstruction parameters are applied by the scan layer because they
 /// vary per vector.
 #[cfg(test)]
@@ -124,7 +109,7 @@ pub(crate) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth
 pub(crate) fn score_scalar<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
     let (signs, refinement) = codes.split_at(query.len().div_ceil(8));
     // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
-    let mut acc = [-0.0f32; 8];
+    let mut sum = -0.0f32;
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
         let sign_byte = signs[block];
@@ -136,19 +121,18 @@ pub(crate) fn score_scalar<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) ->
                 refinement[offset + 2],
                 0,
             ]);
-            for lane in 0..8 {
+            for (lane, &value) in chunk.iter().enumerate() {
                 let sign = ((sign_byte >> lane) & 1) << 3;
                 let extra = ((packed >> (lane * 3)) & 7) as u8;
-                acc[lane] += chunk[lane] * f32::from(sign | extra);
+                sum += value * f32::from(sign | extra);
             }
         } else {
-            for lane in 0..8 {
+            for (lane, &value) in chunk.iter().enumerate() {
                 let sign = (sign_byte >> lane) & 1;
-                acc[lane] += chunk[lane] * f32::from(sign);
+                sum += value * f32::from(sign);
             }
         }
     }
-    let mut sum = reduce_8_lanes(acc);
     let bit_width = if FOUR_BIT {
         RaBitQBitWidth::Four
     } else {
