@@ -189,6 +189,12 @@ const MAX_FINAL_DRAIN_BYTES: u64 = 32 * 1024;
 pub struct AutomaticCheckpointReport {
     pub preparing: bool,
     pub waiting_for_handoff: bool,
+    /// True while the automatic checkpoint owner may hold a staged
+    /// `.checkpoint.<generation>.prepare` directory on disk — including active
+    /// preparation, drain, finalization, off-lock discard cleanup, handoff,
+    /// retirement, or a parked candidate/preparation frame retained across a
+    /// non-memory deferral (#2274).
+    pub staged_candidate: bool,
     pub completed_checkpoints: u64,
     pub deferred_attempts: u64,
     /// Pressure callers that exhausted one bounded preparation backoff.
@@ -700,6 +706,26 @@ struct Retired {
     selected: CheckpointReclamationContext,
     candidate: CheckpointCandidate,
     admission: Admission,
+}
+
+impl State {
+    fn owns_staged_candidate(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Preparing
+                | Phase::Draining
+                | Phase::Finalizing
+                | Phase::Discarding
+                | Phase::Handoff
+                | Phase::Retiring
+        ) || self.pending.is_some()
+            || self.selected.is_some()
+            || self.retired.is_some()
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|source| source.preparing.is_some())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1863,6 +1889,7 @@ impl Control {
                 return Ok(None);
             }
             let mut report = state.report.clone();
+            report.staged_candidate = state.owns_staged_candidate();
             report.backlog = state
                 .debt
                 .as_ref()
@@ -4804,6 +4831,46 @@ mod tests {
             1
         );
         assert!(read_only.automatic_checkpoint_report().unwrap().is_none());
+    }
+
+    #[test]
+    fn report_staged_candidate_tracks_all_owner_phases() {
+        let control = Control::default();
+        control.lock().unwrap().enabled = true;
+        for (phase, expected) in [
+            (Phase::Idle, false),
+            (Phase::Preparing, true),
+            (Phase::Draining, true),
+            (Phase::Finalizing, true),
+            (Phase::Discarding, true),
+            (Phase::Handoff, true),
+            (Phase::Retiring, true),
+            (Phase::Releasing, false),
+        ] {
+            control.lock().unwrap().phase = phase;
+            let report = control.report().unwrap().unwrap();
+            assert_eq!(
+                report.staged_candidate, expected,
+                "unexpected staged_candidate for phase {phase:?}"
+            );
+        }
+
+        // Verify live Database::automatic_checkpoint_report clears
+        // staged_candidate once an explicit checkpoint settles.
+        let fixture = Fixture::new();
+        let mut db = Database::open_with_config(
+            &fixture.0,
+            DatabaseConfig {
+                automatic_checkpoint_max_age: Duration::from_secs(60),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        db.query("CREATE (:Memory {id: 'staged-candidate'})")
+            .unwrap();
+        db.checkpoint().unwrap();
+        let report = db.automatic_checkpoint_report().unwrap().unwrap();
+        assert!(!report.staged_candidate);
     }
 
     mod headroom;

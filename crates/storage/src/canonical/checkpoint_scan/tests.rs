@@ -792,3 +792,119 @@ fn retained_segment_decode_exposes_no_records_before_final_framing_validation() 
     drop(permit);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+#[test]
+fn spilled_segment_decode_bounds_batch_memory_and_validates_framing_upfront() {
+    use crate::graph_descriptor_tree::{GraphDescriptorTreeBuildConfig, GraphDescriptorTreePaths};
+    use crate::property_spill::{
+        PersistentPropertySpillDescriptorTree, PropertySpillConfig, PropertySpillReader,
+        PropertySpillWriteOptions,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+        "hawdb-checkpoint-scan-spill-batch-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("canonical.hawdb");
+    let spill_path = directory.join("properties.hawdb");
+    let tree = || {
+        PersistentPropertySpillDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                directory.join("spill-descriptors-pages.hawdb"),
+                directory.join("spill-descriptors-root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        )
+    };
+
+    // 160 nodes x 64 KiB = 10 MiB of spilled strings packed into ONE compact
+    // canonical segment of spill pointers (~20 KiB on disk).
+    let payload = "x".repeat(64 * 1024);
+    let nodes: Vec<NodeRecord> = (0..160u64)
+        .map(|id| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("body".into(), Value::String(payload.clone()))]),
+        })
+        .collect();
+    let (manifest, spill_output) = CanonicalSegmentWriter::new(CanonicalSegmentConfig::default())
+        .write_fallible_with_property_spills(
+            &path,
+            ManifestGeneration(51),
+            nodes.iter().cloned().map(Ok::<_, CanonicalSegmentError>),
+            std::iter::empty::<Result<RelRecord, CanonicalSegmentError>>(),
+            PropertySpillWriteOptions {
+                artifact_path: &spill_path,
+                source_commit_epoch: 51,
+                config: PropertySpillConfig::default(),
+                descriptor_tree: tree(),
+            },
+        )
+        .unwrap();
+    assert_eq!(manifest.node_segment_count, 1);
+
+    let cache = Arc::new(SegmentCache::new(0));
+    let spills = PropertySpillReader::open(
+        &spill_path,
+        spill_output.manifest,
+        tree(),
+        cache.clone(),
+        StoreId(51),
+        NonZeroU64::new(32 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    let reader = CanonicalSegmentReader::open_with_property_spills(
+        &path,
+        manifest,
+        cache,
+        StoreId(51),
+        NonZeroU64::new(32 * 1024 * 1024).unwrap(),
+        spills,
+    )
+    .unwrap();
+
+    // 8 MiB ceiling is strictly smaller than the 10 MiB total spilled payload
+    // inside this single segment: unbounded segment decoding fails here, while
+    // 4 MiB bounded spill batches complete cleanly.
+    let ceiling = 8 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling).with_io_wave_slots(1))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+
+    let mut count = 0usize;
+    for record in CheckpointCanonicalIterator::<NodeRecord>::new(&reader, &work) {
+        let record = record.unwrap();
+        assert_eq!(*record, nodes[count]);
+        count += 1;
+    }
+    assert_eq!(count, nodes.len());
+    assert_eq!(used(&task, ceiling), 0);
+
+    // Upfront framing validation still fails closed before exposing record 0
+    // when a spilled segment descriptor bound is corrupted.
+    let mut cursor = CheckpointCanonicalCursor::<NodeRecord>::new(&reader);
+    cursor.pending_descriptor = cursor.descriptors.next(&reader, &work).unwrap();
+    cursor
+        .pending_descriptor
+        .as_mut()
+        .unwrap()
+        .descriptor
+        .max_record_id += 1;
+    assert!(matches!(
+        cursor.next_record(&reader, &work),
+        Err(CanonicalSegmentError::Corrupt(_))
+    ));
+    assert!(cursor.current.records.as_slice().is_empty());
+
+    drop(cursor);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    drop(reader);
+    std::fs::remove_dir_all(directory).unwrap();
+}

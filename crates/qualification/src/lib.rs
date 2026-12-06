@@ -1139,7 +1139,7 @@ struct CheckpointState {
     checkpoint_epoch: Option<u64>,
     automatic_completed: u64,
     automatic_preparing: bool,
-    automatic_handoff: bool,
+    automatic_staged_candidate: bool,
 }
 
 fn checkpoint_state(database: &hawdb::Database) -> Result<CheckpointState, MixedSoakError> {
@@ -1154,9 +1154,9 @@ fn checkpoint_state(database: &hawdb::Database) -> Result<CheckpointState, Mixed
             .as_ref()
             .map_or(0, |report| report.completed_checkpoints),
         automatic_preparing: automatic.as_ref().is_some_and(|report| report.preparing),
-        automatic_handoff: automatic
+        automatic_staged_candidate: automatic
             .as_ref()
-            .is_some_and(|report| report.waiting_for_handoff),
+            .is_some_and(|report| report.staged_candidate || report.waiting_for_handoff),
     })
 }
 
@@ -1191,12 +1191,40 @@ fn verify_clean_after_refusal(
             "a refused checkpoint poisoned the handle",
         ));
     }
-    let staged = checkpoint_candidate_artifacts(root)?;
-    let owner_staged = usize::from(after.automatic_handoff);
-    if staged.len() > owner_staged {
+    verify_staged_candidates_clean(
+        after.automatic_staged_candidate,
+        || checkpoint_candidate_artifacts(root),
+        || Ok(checkpoint_state(database)?.automatic_staged_candidate),
+    )
+}
+
+/// Checks that no refused explicit checkpoint left a `.checkpoint.*.prepare`
+/// directory behind while accounting for at most one candidate legitimately
+/// owned by the concurrent automatic checkpoint owner (#2070, #2274).
+///
+/// The directory scan is bracketed by owner-custody snapshots before and after
+/// the walk. If an extra artifact appears when neither snapshot reports an
+/// owner-staged candidate, one immediate re-check distinguishes a transient
+/// automatic candidate that started and finished within the first window from
+/// a persistent leftover left by the refused explicit checkpoint.
+fn verify_staged_candidates_clean(
+    owner_staged_before: bool,
+    mut scan_staged: impl FnMut() -> Result<Vec<PathBuf>, MixedSoakError>,
+    mut sample_owner_staged: impl FnMut() -> Result<bool, MixedSoakError>,
+) -> Result<(), MixedSoakError> {
+    let staged = scan_staged()?;
+    let owner_staged_after = sample_owner_staged()?;
+    let owner_staged = usize::from(owner_staged_before || owner_staged_after);
+    if staged.len() <= owner_staged {
+        return Ok(());
+    }
+    let rechecked = scan_staged()?;
+    let owner_staged_recheck = sample_owner_staged()?;
+    let recheck_owner_staged = usize::from(owner_staged_after || owner_staged_recheck);
+    if rechecked.len() > recheck_owner_staged {
         return Err(MixedSoakError::new(format!(
-            "a refused checkpoint left a candidate artifact: {staged:?} \
-             (the automatic owner accounts for {owner_staged})"
+            "a refused checkpoint left a candidate artifact: {rechecked:?} \
+             (the automatic owner accounts for {recheck_owner_staged})"
         )));
     }
     Ok(())
@@ -1389,7 +1417,7 @@ mod tests {
             checkpoint_epoch: Some(checkpoint_epoch),
             automatic_completed,
             automatic_preparing: false,
-            automatic_handoff: false,
+            automatic_staged_candidate: false,
         };
         // Nothing published, or exactly the owner's publications: clean.
         assert!(refused_checkpoint_published_nothing(state(3, 7), state(3, 7)).is_ok());
@@ -1574,5 +1602,64 @@ mod tests {
             "{:?}",
             report.blocker_codes
         );
+    }
+
+    #[test]
+    fn verify_staged_candidates_accounts_for_owner_custody_and_rejects_leftovers() {
+        let cand_a = PathBuf::from(".checkpoint.9.prepare");
+        let cand_b = PathBuf::from(".checkpoint.10.prepare");
+
+        // Persistent leftover with idle owner fails closed even after recheck.
+        let mut scans = [vec![cand_a.clone()], vec![cand_a.clone()]].into_iter();
+        let mut samples = [false, false].into_iter();
+        let err = verify_staged_candidates_clean(
+            false,
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .unwrap_err();
+        assert!(err.message.contains(".checkpoint.9.prepare"), "{err}");
+
+        // Leftover alongside an owner-staged candidate (2 > 1) still fails closed.
+        let mut scans = [
+            vec![cand_a.clone(), cand_b.clone()],
+            vec![cand_a.clone(), cand_b.clone()],
+        ]
+        .into_iter();
+        let mut samples = [true, true].into_iter();
+        let err = verify_staged_candidates_clean(
+            true,
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("(the automatic owner accounts for 1)"),
+            "{err}"
+        );
+
+        // Single candidate held by the automatic owner (e.g. Discarding or
+        // parked Pending/Preparing frame) is accounted for.
+        assert!(
+            verify_staged_candidates_clean(true, || Ok(vec![cand_a.clone()]), || Ok(false),)
+                .is_ok()
+        );
+
+        // Single candidate started by the automatic owner mid-walk is accounted for.
+        assert!(
+            verify_staged_candidates_clean(false, || Ok(vec![cand_a.clone()]), || Ok(true),)
+                .is_ok()
+        );
+
+        // Transient automatic candidate that started and finished entirely inside
+        // the first scan window clears on the recheck.
+        let mut scans = [vec![cand_a], Vec::new()].into_iter();
+        let mut samples = [false, false].into_iter();
+        assert!(verify_staged_candidates_clean(
+            false,
+            || Ok(scans.next().unwrap()),
+            || Ok(samples.next().unwrap()),
+        )
+        .is_ok());
     }
 }
