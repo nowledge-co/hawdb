@@ -290,4 +290,132 @@ fn main() {
         }
         d
     });
+
+    // 6. Early-stop / small-LIMIT forward range scan (LIMIT 5 across 600-entry bucket 0).
+    measure("idx_range_forward_early_stop_limit_5", 10, 200, || {
+        let mut d = 0u64;
+        let mut count = 0usize;
+        reader
+            .visit_range_entries(
+                "events",
+                "events_bucket_code_idx",
+                &fwd_scan,
+                limits,
+                |_, pk| {
+                    if let RelationalValue::BigInt(id) = pk.0[0] {
+                        mix_digest(&mut d, id as u64);
+                    }
+                    count += 1;
+                    count < 5
+                },
+            )
+            .unwrap();
+        d
+    });
+
+    // 7. Early-stop / small-LIMIT backward range scan (LIMIT 5 across 600-entry bucket 0).
+    measure("idx_range_backward_early_stop_limit_5", 10, 200, || {
+        let mut d = 0u64;
+        let mut count = 0usize;
+        reader
+            .visit_range_entries(
+                "events",
+                "events_bucket_code_idx",
+                &bwd_scan,
+                limits,
+                |_, pk| {
+                    if let RelationalValue::BigInt(id) = pk.0[0] {
+                        mix_digest(&mut d, id as u64);
+                    }
+                    count += 1;
+                    count < 5
+                },
+            )
+            .unwrap();
+        d
+    });
+
+    // 8. Early-stop / small-LIMIT prefix scan (LIMIT 5 across 600-entry bucket 0).
+    let bucket_zero_prefix = RelationalKey(vec![RelationalValue::BigInt(0)]);
+    measure("idx_prefix_early_stop_limit_5", 10, 200, || {
+        let mut d = 0u64;
+        let mut count = 0usize;
+        reader
+            .visit_prefix_entries(
+                "events",
+                "events_bucket_code_idx",
+                &bucket_zero_prefix,
+                limits,
+                |_, pk| {
+                    if let RelationalValue::BigInt(id) = pk.0[0] {
+                        mix_digest(&mut d, id as u64);
+                    }
+                    count += 1;
+                    count < 5
+                },
+            )
+            .unwrap();
+        d
+    });
+
+    // 9-11. Regression pin-capacity configuration: 64 KiB SegmentCache (1 index page).
+    let tight_cache = Arc::new(SegmentCache::new(64 * 1024));
+    let tight_reader = RelationalIndexShadowReader::open_latest_with_cache(
+        &dir,
+        RelationalIndexShadowConfig::default(),
+        Arc::clone(&tight_cache),
+        StoreId(2),
+    )
+    .unwrap();
+    measure("idx_pin_cap_64k_exact_x64", 5, 40, || {
+        let mut d = 0u64;
+        for k in &exact_keys[..64] {
+            tight_reader
+                .visit_exact_postings("events", "events_bucket_code_idx", k, limits, |pk| {
+                    if let RelationalValue::BigInt(id) = pk.0[0] {
+                        mix_digest(&mut d, id as u64);
+                    }
+                    true
+                })
+                .unwrap();
+        }
+        assert_eq!(tight_cache.snapshot().pinned_bytes, 0);
+        d
+    });
+    measure("idx_pin_cap_64k_range_fwd_limit_5", 5, 80, || {
+        let mut d = 0u64;
+        let mut count = 0usize;
+        tight_reader
+            .visit_range_entries(
+                "events",
+                "events_bucket_code_idx",
+                &fwd_scan,
+                limits,
+                |_, pk| {
+                    if let RelationalValue::BigInt(id) = pk.0[0] {
+                        mix_digest(&mut d, id as u64);
+                    }
+                    count += 1;
+                    count < 5
+                },
+            )
+            .unwrap();
+        assert_eq!(tight_cache.snapshot().pinned_bytes, 0);
+        d
+    });
+    measure("idx_pin_cap_64k_posting_chain_x4", 5, 40, || {
+        let mut d = 0u64;
+        for _ in 0..4 {
+            tight_reader
+                .visit_exact_postings("events", "events_bucket_idx", &skewed_key, limits, |pk| {
+                    if let RelationalValue::BigInt(id) = pk.0[0] {
+                        mix_digest(&mut d, id as u64);
+                    }
+                    true
+                })
+                .unwrap();
+        }
+        assert_eq!(tight_cache.snapshot().pinned_bytes, 0);
+        d
+    });
 }
