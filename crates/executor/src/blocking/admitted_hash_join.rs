@@ -216,6 +216,38 @@ impl<'a> AdmittedHashJoin<'a> {
         }
     }
 
+    /// Maximum memory an in-memory hash join build may occupy while leaving
+    /// headroom inside `blocking_operator_bytes` to open a spill writer and
+    /// stream rows incrementally to disk without exceeding the operator budget.
+    pub fn in_memory_build_budget(blocking_operator_bytes: NonZeroUsize) -> NonZeroUsize {
+        let layout = AdmittedHashJoinMemoryLayout::new(blocking_operator_bytes);
+        NonZeroUsize::new(
+            blocking_operator_bytes
+                .get()
+                .saturating_sub(layout.staging_budget.get())
+                .saturating_sub(layout.spill_io_buffer_bytes.get())
+                .max(1),
+        )
+        .expect("in-memory hash join build budget is non-zero")
+    }
+
+    /// Opens the build spill writer immediately so an external in-memory build
+    /// can drain rows directly to disk while releasing its own admitted charges
+    /// incrementally.
+    pub fn begin_build_spill(&mut self) -> Result<()> {
+        if self.build_finished {
+            return Err(HawDBError::Execution(
+                "cannot spill a hash-join build after finishing the build".to_string(),
+            ));
+        }
+        if self.build_writer.is_none() {
+            let mut writer = self.writer(AdmittedHashJoinSide::Build)?;
+            self.spill_table(&mut writer)?;
+            self.build_writer = Some(writer);
+        }
+        Ok(())
+    }
+
     pub fn push_build(&mut self, record: AdmittedHashJoinRecord) -> Result<()> {
         if self.build_finished {
             return Err(HawDBError::Execution(

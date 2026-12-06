@@ -180,3 +180,84 @@ fn in_memory_hash_join_respects_limit_early_stop() {
         r.operator == "RelationalHashJoin" && r.spilled_rows == 0 && r.replay_rows == 0
     }));
 }
+
+#[test]
+fn duplicate_heavy_long_key_spill_transition_keeps_peak_memory_within_budget() {
+    let mut state = RelationalState::default();
+    state = apply_sql(
+        state,
+        "CREATE TABLE dup_left (id BIGINT PRIMARY KEY, long_key TEXT NOT NULL)",
+    );
+    state = apply_sql(
+        state,
+        "CREATE TABLE dup_right (id BIGINT PRIMARY KEY, long_key TEXT NOT NULL)",
+    );
+
+    let shared_long_key = "k".repeat(4096);
+    let other_long_key = "z".repeat(4096);
+    state = apply_sql(
+        state,
+        &format!(
+            "INSERT INTO dup_left (id, long_key) VALUES (1, '{shared_long_key}'), (2, '{other_long_key}')"
+        ),
+    );
+
+    // 40 duplicate build rows share one 4 KiB key: cloning the key per row during
+    // spill transition would allocate ~160 KiB, far exceeding the 16 KiB blocking
+    // budget and 32 KiB query budget below.
+    let mut right_vals = Vec::new();
+    for rid in 0..40_i64 {
+        right_vals.push(format!("({rid}, '{shared_long_key}')"));
+    }
+    for rid in 40..48_i64 {
+        right_vals.push(format!("({rid}, '{other_long_key}')"));
+    }
+    state = apply_sql(
+        state,
+        &format!(
+            "INSERT INTO dup_right (id, long_key) VALUES {}",
+            right_vals.join(", ")
+        ),
+    );
+
+    let sql = "SELECT l.id AS lid, r.id AS rid FROM dup_left AS l INNER JOIN dup_right AS r ON r.long_key = l.long_key";
+    let reference = run_join(&state, sql, &ExecutionMemoryConfig::default());
+    assert_eq!(reference.rows.len(), 48);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let spill_dir = std::env::temp_dir().join(format!(
+        "hawdb-hj-2205-dup-peak-{}-{nanos}",
+        std::process::id()
+    ));
+    let blocking_budget = 16 * 1024;
+    let query_budget = 32 * 1024;
+    let tight_cfg = ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(query_budget).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(blocking_budget).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        min_spill_free_bytes: std::num::NonZeroU64::MIN,
+        spill_directory: spill_dir.clone(),
+        ..ExecutionMemoryConfig::default()
+    };
+
+    let spilled = run_join(&state, sql, &tight_cfg);
+    assert_eq!(sorted_pairs(&reference), sorted_pairs(&spilled));
+    let report = spilled
+        .blocking_operator_memory_reports
+        .iter()
+        .find(|r| r.operator == "RelationalHashJoin")
+        .expect("hash join report present");
+    assert!(report.spilled_rows > 0);
+    assert!(report.replay_rows > 0);
+    assert!(
+        report.peak_tracked_bytes <= blocking_budget,
+        "hash join peak_tracked_bytes {} exceeded blocking_operator_bytes {}",
+        report.peak_tracked_bytes,
+        blocking_budget
+    );
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
