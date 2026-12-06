@@ -151,8 +151,9 @@ fn property_projection_early_exit_skips_trailing_blocks_stops_mid_block_and_skip
         eq_report.blocks_considered
     );
 
-    // 2. Returning `CanonicalScanControl::Stop` stops decoding immediately
-    //    inside the block instead of decoding all remaining entries.
+    // 2. Returning `CanonicalScanControl::Stop` stops candidate delivery and
+    //    skips all trailing blocks while still validating every entry in the
+    //    already-selected block.
     let mut first_only = Vec::new();
     let (stop_report, stop_control) = reader
         .scan_equality_candidates(LabelId(1), "k", &Value::Int(0), |id| {
@@ -162,7 +163,9 @@ fn property_projection_early_exit_skips_trailing_blocks_stops_mid_block_and_skip
         .unwrap();
     assert_eq!(first_only, vec![1]);
     assert_eq!(stop_control, CanonicalScanControl::Stop);
-    assert_eq!(stop_report.entries_decoded, 1);
+    assert_eq!(stop_report.blocks_read, 1);
+    assert_eq!(stop_report.candidates_returned, 1);
+    assert_eq!(stop_report.entries_decoded, 10);
 
     // 3. String range scan stops past upper bound.
     let lower = (Value::String("str-0005".to_string()), true);

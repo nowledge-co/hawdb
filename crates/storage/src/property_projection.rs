@@ -2883,6 +2883,7 @@ impl PersistentPropertyProjectionReader {
                     "property projection cache miss accounting overflow".to_string(),
                 )
             })?;
+        let mut control = CanonicalScanControl::Continue;
         decode_projection_block_controlled(
             &read.payload,
             self.manifest.generation,
@@ -2895,18 +2896,19 @@ impl PersistentPropertyProjectionReader {
                             "property projection decoded entry accounting overflow".to_string(),
                         )
                     })?;
-                if value_matches(value) {
+                if control == CanonicalScanControl::Continue && value_matches(value) {
                     report.candidates_returned =
                         report.candidates_returned.checked_add(1).ok_or_else(|| {
                             PersistentPropertyProjectionError::Corrupt(
                                 "property projection candidate accounting overflow".to_string(),
                             )
                         })?;
-                    return consumer(value, node_id);
+                    control = consumer(value, node_id)?;
                 }
-                Ok(CanonicalScanControl::Continue)
+                Ok(())
             },
-        )
+        )?;
+        Ok(control)
     }
 
     fn validate_selected_descriptor(
@@ -3216,12 +3218,8 @@ fn decode_projection_block(
         generation,
         descriptor,
         &mut || Ok(()),
-        |value, node_id| {
-            consumer(value, node_id)?;
-            Ok(CanonicalScanControl::Continue)
-        },
-    )?;
-    Ok(())
+        |value, node_id| consumer(value, node_id),
+    )
 }
 
 fn decode_projection_block_controlled(
@@ -3229,11 +3227,8 @@ fn decode_projection_block_controlled(
     generation: ManifestGeneration,
     descriptor: &PersistentPropertyProjectionBlockDescriptor,
     control: &mut impl FnMut() -> Result<(), PersistentPropertyProjectionError>,
-    mut consumer: impl FnMut(
-        &Value,
-        NodeId,
-    ) -> Result<CanonicalScanControl, PersistentPropertyProjectionError>,
-) -> Result<CanonicalScanControl, PersistentPropertyProjectionError> {
+    mut consumer: impl FnMut(&Value, NodeId) -> Result<(), PersistentPropertyProjectionError>,
+) -> Result<(), PersistentPropertyProjectionError> {
     control()?;
     let mut cursor = Cursor::new(bytes);
     if cursor.read_exact(8)? != BLOCK_HEADER {
@@ -3292,9 +3287,7 @@ fn decode_projection_block_controlled(
                 descriptor.block_id
             )));
         }
-        if consumer(&value, node_id)? == CanonicalScanControl::Stop {
-            return Ok(CanonicalScanControl::Stop);
-        }
+        consumer(&value, node_id)?;
         previous = Some((value, node_id));
     }
     if !cursor.is_empty() || previous.as_ref().map(|(value, _)| value) != Some(&descriptor.max_key)
@@ -3304,7 +3297,7 @@ fn decode_projection_block_controlled(
             descriptor.block_id
         )));
     }
-    Ok(CanonicalScanControl::Continue)
+    Ok(())
 }
 
 fn write_entry_key(
@@ -5394,6 +5387,182 @@ mod tests {
             PersistentPropertyProjectionError::DefinitionBytesBudgetExceeded { max_bytes: 1, .. }
         ));
         assert!(!bytes_path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn early_stop_scan_fails_closed_on_corrupt_later_entry_and_max_bound() {
+        use std::io::{Seek, SeekFrom};
+
+        let root = checkpoint_unit_directory();
+        let path = root.join("projection.hawdb");
+        let descriptor_paths = test_descriptor_paths(&root, "early-stop-corrupt");
+        let definitions = vec![PersistentPropertyProjectionDefinition {
+            label_id: LabelId(1),
+            property: "rank".to_string(),
+            kind: PersistentPropertyProjectionKind::Range,
+            complete: true,
+        }];
+        let entries = vec![
+            Ok(PersistentPropertyProjectionRecord::Node(node(1, 10, "a"))),
+            Ok(PersistentPropertyProjectionRecord::Node(node(2, 20, "b"))),
+            Ok(PersistentPropertyProjectionRecord::Node(node(3, 30, "c"))),
+        ];
+        let output =
+            PersistentPropertyProjectionWriter::new(PersistentPropertyProjectionConfig::default())
+                .write_fallible(
+                    &path,
+                    ManifestGeneration(1),
+                    1,
+                    definitions,
+                    entries,
+                    PersistentPropertyProjectionDescriptorTree::new(
+                        descriptor_paths.clone(),
+                        GraphDescriptorTreeBuildConfig::default(),
+                    ),
+                )
+                .unwrap();
+
+        let open_fresh_reader = |manifest: &PersistentPropertyProjectionManifest| {
+            PersistentPropertyProjectionReader::open(
+                &path,
+                manifest.clone(),
+                PersistentPropertyProjectionDescriptorTree::new(
+                    descriptor_paths.clone(),
+                    GraphDescriptorTreeBuildConfig::default(),
+                ),
+                Arc::new(SegmentCache::new(1024 * 1024)),
+                StoreId(1),
+                NonZeroU64::new(1024 * 1024).unwrap(),
+            )
+            .unwrap()
+        };
+        let reader = open_fresh_reader(&output.manifest);
+        let mut blocks = Vec::new();
+        let descriptor_prefix = property_projection_descriptor_prefix(
+            PersistentPropertyProjectionKind::Range,
+            LabelId(1),
+            "rank",
+        );
+        reader
+            .descriptor_reader
+            .scan_prefix(
+                &descriptor_prefix,
+                GraphDescriptorTreeReadLimits::default(),
+                |key, value| {
+                    blocks.push(
+                        PersistentPropertyProjectionBlockDescriptor::decode_descriptor_tree_entry(
+                            key, value,
+                        )
+                        .unwrap(),
+                    );
+                    Ok(GraphDescriptorTreeScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(blocks.len(), 1);
+        let original_block = blocks[0].clone();
+        let original_bytes = reader.read_block(&original_block).unwrap().payload;
+
+        // Sanity check: clean block stops delivery after first match while still
+        // decoding/validating all 3 entries in the selected block.
+        let mut clean_hits = Vec::new();
+        let mut clean_report = PersistentPropertyProjectionReadReport::default();
+        let control = reader
+            .scan_one_block(
+                &original_block,
+                &mut clean_report,
+                &mut |_| true,
+                &mut |_, node_id| {
+                    clean_hits.push(node_id);
+                    Ok(CanonicalScanControl::Stop)
+                },
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(control, CanonicalScanControl::Stop);
+        assert_eq!(clean_hits, vec![NodeId(1)]);
+        assert_eq!(clean_report.entries_decoded, 3);
+        assert_eq!(clean_report.candidates_returned, 1);
+        drop(reader);
+
+        // Helper to write mutated block bytes into the artifact and return a
+        // descriptor with matching recomputed outer content digest.
+        let write_mutated_block = |payload: &[u8], max_key: Value| {
+            let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(original_block.offset)).unwrap();
+            file.write_all(payload).unwrap();
+            file.sync_data().unwrap();
+            PersistentPropertyProjectionBlockDescriptor {
+                content_digest: crate::cache::content_digest(payload),
+                max_key,
+                ..original_block.clone()
+            }
+        };
+
+        // Case 1: valid outer checksum, valid first entry (triggers consumer Stop),
+        // but final entry is out of order (value=5 < 20).
+        let mut out_of_order = original_bytes.to_vec();
+        {
+            let mut cur = Cursor::new(&original_bytes);
+            let _ = cur.read_exact(8).unwrap();
+            let _ = cur.read_u64().unwrap();
+            let _ = cur.read_u64().unwrap();
+            let _ = cur.read_u8().unwrap();
+            let _ = cur.read_u32().unwrap();
+            let _ = cur.read_string().unwrap();
+            let _ = cur.read_u32().unwrap();
+            // Skip entry 0 and entry 1 to locate entry 2's value payload.
+            for _ in 0..2 {
+                let len = cur.read_u32().unwrap() as usize;
+                let _ = cur.read_exact(len).unwrap();
+                let _ = cur.read_u64().unwrap();
+            }
+            let entry2_len = cur.read_u32().unwrap() as usize;
+            let entry2_val_start = cur.offset;
+            let replacement = encode_standalone_value(&Value::Int(5)).unwrap();
+            assert_eq!(replacement.len(), entry2_len);
+            out_of_order[entry2_val_start..entry2_val_start + entry2_len]
+                .copy_from_slice(&replacement);
+        }
+        let corrupt_order_desc = write_mutated_block(&out_of_order, Value::Int(5));
+        let reader1 = open_fresh_reader(&output.manifest);
+        let mut report = PersistentPropertyProjectionReadReport::default();
+        let err = reader1
+            .scan_one_block(
+                &corrupt_order_desc,
+                &mut report,
+                &mut |_| true,
+                &mut |_, _| Ok(CanonicalScanControl::Stop),
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistentPropertyProjectionError::Corrupt(ref msg) if msg.contains("strictly ordered")),
+            "expected strict-ordering corruption error after early Stop, got {err:?}"
+        );
+        drop(reader1);
+
+        // Case 2: valid outer checksum and valid entries, early match triggers
+        // consumer Stop, but descriptor.max_key disagrees with the final entry.
+        let corrupt_bound_desc = write_mutated_block(&original_bytes, Value::Int(999));
+        let reader2 = open_fresh_reader(&output.manifest);
+        let mut report = PersistentPropertyProjectionReadReport::default();
+        let err = reader2
+            .scan_one_block(
+                &corrupt_bound_desc,
+                &mut report,
+                &mut |_| true,
+                &mut |_, _| Ok(CanonicalScanControl::Stop),
+                &mut || Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistentPropertyProjectionError::Corrupt(ref msg) if msg.contains("payload bounds are inconsistent")),
+            "expected max_key bound corruption error after early Stop, got {err:?}"
+        );
+
+        drop(reader2);
         fs::remove_dir_all(root).unwrap();
     }
 }
