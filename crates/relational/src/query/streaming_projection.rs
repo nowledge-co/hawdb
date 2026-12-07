@@ -17,11 +17,11 @@ use super::{
     projection_uses_non_aggregate_scalar_function, visit_relational_rows,
     AccountedRelationalLocatorBatch, BatchControl, Binding, BindingId, BoundRow,
     BoundStreamingPredicate, BoundStreamingProjection, ColumnarBatch, HawDBError, PlannedJoin,
-    QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema, RelationalBaseAccess,
-    RelationalIndexRuntime, RelationalOperatorId, RelationalPhysicalJoinExecution,
-    RelationalPipelineState, RelationalQueryLimits, RelationalRowLocator, RelationalRowRuntime,
-    RelationalState, RelationalTableSchema, Result, SelectStatement, StreamingProjectionOutput,
-    Value, RELATIONAL_ROW_LOCATOR_SLOT,
+    QueryMemoryClass, QueryMemoryLedger, QueryRows, QueryRowsBuilder, QuerySchema,
+    RelationalBaseAccess, RelationalIndexRuntime, RelationalOperatorId,
+    RelationalPhysicalJoinExecution, RelationalPipelineState, RelationalQueryLimits,
+    RelationalRowLocator, RelationalRowRuntime, RelationalState, RelationalTableSchema, Result,
+    SelectStatement, StreamingProjectionOutput, Value, RELATIONAL_ROW_LOCATOR_SLOT,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -422,16 +422,23 @@ pub(super) fn execute_borrowed_streaming_full_scan(
         .from_alias
         .as_deref()
         .unwrap_or(&select.from_table().name);
+    let predicate_account = memory_ledger.account(
+        QueryMemoryClass::BlockingState,
+        "StreamingPredicate IN set",
+        std::num::NonZeroUsize::new(memory_ledger.snapshot().budget_bytes)
+            .expect("query budget is non-zero"),
+    );
     let predicate = select
         .selection
         .as_ref()
         .map(|predicate| {
-            BoundStreamingPredicate::bind(
+            BoundStreamingPredicate::bind_with_memory_account(
                 predicate,
                 parameters,
                 schema,
                 &select.from_table().name,
                 qualifier,
+                Some(&predicate_account),
             )
         })
         .transpose()?;

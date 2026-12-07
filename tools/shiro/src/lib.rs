@@ -75,7 +75,10 @@ pub use sql_oracle::{
     SQL_JOIN_REWRITE_PROTOCOL, SQL_PREDICATE_REWRITE_PROTOCOL, SQL_REPLAY_PROTOCOL,
     SQL_TLP_AGGREGATE_PROTOCOL, SQL_TLP_PROTOCOL,
 };
-pub use wal_tail_oracle::{run_wal_tail_recovery_case, WAL_TAIL_RECOVERY_PROTOCOL};
+pub use wal_tail_oracle::{
+    replay_wal_tail_case, run_wal_tail_recovery_case, shrink_wal_tail_case, WalTailCase,
+    WAL_TAIL_RECOVERY_PROTOCOL,
+};
 
 pub fn compiled_capabilities_json() -> JsonValue {
     let capabilities = hawdb::compiled_runtime_capabilities();
