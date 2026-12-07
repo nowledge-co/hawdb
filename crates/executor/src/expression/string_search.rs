@@ -36,20 +36,37 @@ pub(super) fn contains_ascii_lowercase(haystack: &[u8], lower_needle: &[u8]) -> 
     scalar_contains_ascii_lower(haystack, lower_needle)
 }
 
+/// Bit mask OR'd into a haystack byte before comparing against a pre-lowercased
+/// ASCII target byte.
+///
+/// For `target` in `b'a'..=b'z'`, `(v | 0x20) == target` holds if and only if
+/// `v == target || v == target - 0x20` across all 256 byte values. For every
+/// non-alphabetic ASCII byte, `0x00` enforces exact equality so bytes differing
+/// only in bit 5 (such as `'['` vs `'{'` or `'@'` vs ``'`'``) never match.
+#[inline]
+const fn ascii_case_mask(lower_target: u8) -> u8 {
+    if lower_target.is_ascii_lowercase() {
+        0x20
+    } else {
+        0x00
+    }
+}
+
 #[inline]
 fn scalar_contains_ascii_lower(haystack: &[u8], lower_needle: &[u8]) -> bool {
     let nlen = lower_needle.len();
-    if nlen == 1 {
-        let target = lower_needle[0];
-        return haystack.iter().any(|b| b.to_ascii_lowercase() == target);
-    }
     let first = lower_needle[0];
+    let first_mask = ascii_case_mask(first);
+    if nlen == 1 {
+        return haystack.iter().any(|&b| (b | first_mask) == first);
+    }
     let last = lower_needle[nlen - 1];
+    let last_mask = ascii_case_mask(last);
     let limit = haystack.len() - nlen + 1;
     let middle = &lower_needle[1..nlen - 1];
     for i in 0..limit {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i + nlen - 1].to_ascii_lowercase() == last
+        if (haystack[i] | first_mask) == first
+            && (haystack[i + nlen - 1] | last_mask) == last
             && haystack[i + 1..i + nlen - 1].eq_ignore_ascii_case(middle)
         {
             return true;
@@ -60,25 +77,61 @@ fn scalar_contains_ascii_lower(haystack: &[u8], lower_needle: &[u8]) -> bool {
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon {
-    use super::scalar_contains_ascii_lower;
+    use super::{ascii_case_mask, scalar_contains_ascii_lower};
     use std::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
     #[inline]
-    unsafe fn movemask_u8(cmp: uint8x16_t, weights: uint8x16_t) -> u16 {
+    unsafe fn movemask_u8(cmp: uint8x16_t) -> u16 {
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        // SAFETY: constant array holds 16 initialized bytes.
+        let weights = unsafe { vld1q_u8(WEIGHTS.as_ptr()) };
         let masked = vandq_u8(cmp, weights);
         let lo = vaddv_u8(vget_low_u8(masked));
         let hi = vaddv_u8(vget_high_u8(masked));
         u16::from(lo) | (u16::from(hi) << 8)
     }
 
+    #[derive(Clone, Copy)]
+    struct WindowVectors {
+        vfirst: uint8x16_t,
+        vfirst_mask: uint8x16_t,
+        vlast: uint8x16_t,
+        vlast_mask: uint8x16_t,
+    }
+
     #[target_feature(enable = "neon")]
     #[inline]
-    unsafe fn ascii_to_lower(v: uint8x16_t) -> uint8x16_t {
-        let ge_a = vcgeq_u8(v, vdupq_n_u8(b'A'));
-        let le_z = vcleq_u8(v, vdupq_n_u8(b'Z'));
-        let is_upper = vandq_u8(ge_a, le_z);
-        vorrq_u8(v, vandq_u8(is_upper, vdupq_n_u8(0x20)))
+    unsafe fn check_window(
+        haystack: &[u8],
+        start: usize,
+        last_off: usize,
+        middle: &[u8],
+        vecs: WindowVectors,
+    ) -> bool {
+        let hptr = haystack.as_ptr();
+        // SAFETY: caller guarantees `start + last_off + 16 <= haystack.len()`.
+        let first_blk = unsafe { vorrq_u8(vld1q_u8(hptr.add(start)), vecs.vfirst_mask) };
+        let last_blk = unsafe { vorrq_u8(vld1q_u8(hptr.add(start + last_off)), vecs.vlast_mask) };
+        let both = vandq_u8(
+            vceqq_u8(first_blk, vecs.vfirst),
+            vceqq_u8(last_blk, vecs.vlast),
+        );
+        if vmaxvq_u8(both) != 0 {
+            // SAFETY: NEON feature enabled on caller.
+            let mut mask = unsafe { movemask_u8(both) };
+            while mask != 0 {
+                let off = mask.trailing_zeros() as usize;
+                if middle.is_empty()
+                    || haystack[start + off + 1..start + off + last_off]
+                        .eq_ignore_ascii_case(middle)
+                {
+                    return true;
+                }
+                mask &= mask - 1;
+            }
+        }
+        false
     }
 
     #[target_feature(enable = "neon")]
@@ -87,69 +140,102 @@ mod neon {
         let nlen = lower_needle.len();
         let hptr = haystack.as_ptr();
         let vfirst = vdupq_n_u8(lower_needle[0]);
+        let vfirst_mask = vdupq_n_u8(ascii_case_mask(lower_needle[0]));
         if nlen == 1 {
             let mut i = 0;
             while i + 16 <= hlen {
                 // SAFETY: `i + 16 <= hlen` guarantees 16 readable bytes.
-                let block = unsafe { ascii_to_lower(vld1q_u8(hptr.add(i))) };
+                let block = unsafe { vorrq_u8(vld1q_u8(hptr.add(i)), vfirst_mask) };
                 if vmaxvq_u8(vceqq_u8(block, vfirst)) != 0 {
                     return true;
                 }
                 i += 16;
             }
-            return scalar_contains_ascii_lower(&haystack[i..], lower_needle);
-        }
-        let vlast = vdupq_n_u8(lower_needle[nlen - 1]);
-        let weight_arr: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        // SAFETY: constant array holds 16 initialized bytes.
-        let weights = unsafe { vld1q_u8(weight_arr.as_ptr()) };
-        let last_off = nlen - 1;
-        let middle = &lower_needle[1..last_off];
-        let mut i = 0;
-        while i + last_off + 16 <= hlen {
-            // SAFETY: both 16-byte loads stay within `haystack[..hlen]`.
-            let (first_blk, last_blk) = unsafe {
-                (
-                    ascii_to_lower(vld1q_u8(hptr.add(i))),
-                    ascii_to_lower(vld1q_u8(hptr.add(i + last_off))),
-                )
-            };
-            let both = vandq_u8(vceqq_u8(first_blk, vfirst), vceqq_u8(last_blk, vlast));
-            if vmaxvq_u8(both) != 0 {
-                // SAFETY: NEON feature enabled on caller.
-                let mut mask = unsafe { movemask_u8(both, weights) };
-                while mask != 0 {
-                    let off = mask.trailing_zeros() as usize;
-                    if nlen == 2
-                        || haystack[i + off + 1..i + off + last_off].eq_ignore_ascii_case(middle)
-                    {
-                        return true;
-                    }
-                    mask &= mask - 1;
+            if i < hlen {
+                // SAFETY: caller verified `hlen >= 16`, so `hlen - 16` is in bounds.
+                let block = unsafe { vorrq_u8(vld1q_u8(hptr.add(hlen - 16)), vfirst_mask) };
+                if vmaxvq_u8(vceqq_u8(block, vfirst)) != 0 {
+                    return true;
                 }
+            }
+            return false;
+        }
+        let last_off = nlen - 1;
+        let vecs = WindowVectors {
+            vfirst,
+            vfirst_mask,
+            vlast: vdupq_n_u8(lower_needle[last_off]),
+            vlast_mask: vdupq_n_u8(ascii_case_mask(lower_needle[last_off])),
+        };
+        let middle = &lower_needle[1..last_off];
+        let limit = hlen - last_off;
+        if limit < 16 {
+            return scalar_contains_ascii_lower(haystack, lower_needle);
+        }
+        let mut i = 0;
+        while i + 16 <= limit {
+            // SAFETY: `i + 16 <= hlen - last_off` guarantees `i + last_off + 16 <= hlen`.
+            if unsafe { check_window(haystack, i, last_off, middle, vecs) } {
+                return true;
             }
             i += 16;
         }
-        if i + nlen <= hlen {
-            scalar_contains_ascii_lower(&haystack[i..], lower_needle)
-        } else {
-            false
+        if i < limit {
+            // SAFETY: `limit >= 16` guarantees `(limit - 16) + last_off + 16 == hlen`.
+            return unsafe { check_window(haystack, limit - 16, last_off, middle, vecs) };
         }
+        false
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
 mod avx2 {
-    use super::scalar_contains_ascii_lower;
+    use super::{ascii_case_mask, scalar_contains_ascii_lower};
     use std::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    struct WindowVectors {
+        vfirst: __m256i,
+        vfirst_mask: __m256i,
+        vlast: __m256i,
+        vlast_mask: __m256i,
+    }
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn ascii_to_lower(v: __m256i) -> __m256i {
-        let gt_at = _mm256_cmpgt_epi8(v, _mm256_set1_epi8((b'A' - 1) as i8));
-        let lt_br = _mm256_cmpgt_epi8(_mm256_set1_epi8((b'Z' + 1) as i8), v);
-        let is_upper = _mm256_and_si256(gt_at, lt_br);
-        _mm256_or_si256(v, _mm256_and_si256(is_upper, _mm256_set1_epi8(0x20)))
+    unsafe fn check_window(
+        haystack: &[u8],
+        start: usize,
+        last_off: usize,
+        middle: &[u8],
+        vecs: WindowVectors,
+    ) -> bool {
+        let hptr = haystack.as_ptr();
+        // SAFETY: caller guarantees `start + last_off + 32 <= haystack.len()`.
+        let first_blk = unsafe {
+            _mm256_or_si256(_mm256_loadu_si256(hptr.add(start).cast()), vecs.vfirst_mask)
+        };
+        let last_blk = unsafe {
+            _mm256_or_si256(
+                _mm256_loadu_si256(hptr.add(start + last_off).cast()),
+                vecs.vlast_mask,
+            )
+        };
+        let both = _mm256_and_si256(
+            _mm256_cmpeq_epi8(first_blk, vecs.vfirst),
+            _mm256_cmpeq_epi8(last_blk, vecs.vlast),
+        );
+        let mut mask = _mm256_movemask_epi8(both) as u32;
+        while mask != 0 {
+            let off = mask.trailing_zeros() as usize;
+            if middle.is_empty()
+                || haystack[start + off + 1..start + off + last_off].eq_ignore_ascii_case(middle)
+            {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+        false
     }
 
     #[target_feature(enable = "avx2")]
@@ -158,52 +244,54 @@ mod avx2 {
         let nlen = lower_needle.len();
         let hptr = haystack.as_ptr();
         let vfirst = _mm256_set1_epi8(lower_needle[0] as i8);
+        let vfirst_mask = _mm256_set1_epi8(ascii_case_mask(lower_needle[0]) as i8);
         if nlen == 1 {
             let mut i = 0;
             while i + 32 <= hlen {
                 // SAFETY: `i + 32 <= hlen` guarantees 32 readable bytes.
                 let block =
-                    unsafe { ascii_to_lower(_mm256_loadu_si256(hptr.add(i).cast::<__m256i>())) };
+                    unsafe { _mm256_or_si256(_mm256_loadu_si256(hptr.add(i).cast()), vfirst_mask) };
                 if _mm256_movemask_epi8(_mm256_cmpeq_epi8(block, vfirst)) != 0 {
                     return true;
                 }
                 i += 32;
             }
-            return scalar_contains_ascii_lower(&haystack[i..], lower_needle);
-        }
-        let vlast = _mm256_set1_epi8(lower_needle[nlen - 1] as i8);
-        let last_off = nlen - 1;
-        let middle = &lower_needle[1..last_off];
-        let mut i = 0;
-        while i + last_off + 32 <= hlen {
-            // SAFETY: both 32-byte loads stay within `haystack[..hlen]`.
-            let (first_blk, last_blk) = unsafe {
-                (
-                    ascii_to_lower(_mm256_loadu_si256(hptr.add(i).cast::<__m256i>())),
-                    ascii_to_lower(_mm256_loadu_si256(hptr.add(i + last_off).cast::<__m256i>())),
-                )
-            };
-            let both = _mm256_and_si256(
-                _mm256_cmpeq_epi8(first_blk, vfirst),
-                _mm256_cmpeq_epi8(last_blk, vlast),
-            );
-            let mut mask = _mm256_movemask_epi8(both) as u32;
-            while mask != 0 {
-                let off = mask.trailing_zeros() as usize;
-                if nlen == 2
-                    || haystack[i + off + 1..i + off + last_off].eq_ignore_ascii_case(middle)
-                {
+            if i < hlen {
+                // SAFETY: caller verified `hlen >= 32`.
+                let block = unsafe {
+                    _mm256_or_si256(_mm256_loadu_si256(hptr.add(hlen - 32).cast()), vfirst_mask)
+                };
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(block, vfirst)) != 0 {
                     return true;
                 }
-                mask &= mask - 1;
+            }
+            return false;
+        }
+        let last_off = nlen - 1;
+        let vecs = WindowVectors {
+            vfirst,
+            vfirst_mask,
+            vlast: _mm256_set1_epi8(lower_needle[last_off] as i8),
+            vlast_mask: _mm256_set1_epi8(ascii_case_mask(lower_needle[last_off]) as i8),
+        };
+        let middle = &lower_needle[1..last_off];
+        let limit = hlen - last_off;
+        if limit < 32 {
+            return scalar_contains_ascii_lower(haystack, lower_needle);
+        }
+        let mut i = 0;
+        while i + 32 <= limit {
+            // SAFETY: `i + 32 <= hlen - last_off` guarantees `i + last_off + 32 <= hlen`.
+            if unsafe { check_window(haystack, i, last_off, middle, vecs) } {
+                return true;
             }
             i += 32;
         }
-        if i + nlen <= hlen {
-            scalar_contains_ascii_lower(&haystack[i..], lower_needle)
-        } else {
-            false
+        if i < limit {
+            // SAFETY: `limit >= 32` guarantees `(limit - 32) + last_off + 32 == hlen`.
+            return unsafe { check_window(haystack, limit - 32, last_off, middle, vecs) };
         }
+        false
     }
 }
 
@@ -213,11 +301,28 @@ mod tests {
 
     #[test]
     fn simd_contains_ascii_lowercase_matches_reference_without_allocating() {
-        let needles: &[&str] = &["", "q", "ab", "hello", "hawdb_search_token"];
+        let needles: &[&str] = &[
+            "",
+            "q",
+            "ab",
+            "hello",
+            "hawdb_search_token",
+            "{",
+            "[",
+            "@",
+            "`",
+            "_123",
+            "0-9",
+        ];
         for hlen in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 65, 129] {
             let mut mixed = vec![b'M'; hlen];
             for (idx, b) in mixed.iter_mut().enumerate() {
-                *b = if idx % 2 == 0 { b'A' } else { b'b' };
+                *b = match idx % 4 {
+                    0 => b'A',
+                    1 => b'b',
+                    2 => b'[',
+                    _ => b'@',
+                };
             }
             let mixed_str = std::str::from_utf8(&mixed).unwrap();
             for &needle in needles {

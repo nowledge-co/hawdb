@@ -753,3 +753,470 @@ fn prepared_predicate_in_set_accounts_or_declines_variable_width_lists_with_null
         }
     }
 }
+
+#[test]
+fn columnar_simd_filters_and_ascii_contains_preserve_float_null_and_case_semantics() {
+    use hawdb_core::{PropertyType, TableKind};
+    use hawdb_plan_cypher::ComparisonOp;
+    use hawdb_storage::store::GraphStore;
+
+    let mut catalog = Catalog::default();
+    catalog.get_or_create_label("Item");
+    let item_table = catalog.get_or_create_table(TableKind::Node, "Item");
+    catalog.get_or_create_property(item_table, "score", PropertyType::Int, true);
+    catalog.get_or_create_property(item_table, "weight", PropertyType::Float, true);
+
+    let mut store = GraphStore::default();
+    // 300 nodes (> 4 SIMD 64-row blocks + tail) covering NULLs, -0.0, +0.0,
+    // ±inf, NaN, and long mixed-case ASCII + Unicode tags.
+    let total_rows = 300usize;
+    for i in 0..total_rows {
+        let mut props = BTreeMap::new();
+        if i % 7 != 0 {
+            props.insert("score".to_string(), Value::Int(i as i64));
+        }
+        let weight = match i {
+            0 => None,
+            1 => Some(f64::NEG_INFINITY),
+            2 => Some(-0.0),
+            3 => Some(0.0),
+            4 => Some(f64::INFINITY),
+            5 => Some(f64::NAN),
+            _ if i % 9 == 0 => None,
+            _ => Some((i as f64) * 0.5),
+        };
+        if let Some(w) = weight {
+            props.insert("weight".to_string(), Value::Float(w));
+        }
+        let tag = if i % 10 == 0 {
+            format!("Prefix-Block-Alpha-HawDB_Search_Token-Row-{i:04}-Suffix")
+        } else if i % 15 == 1 {
+            format!("Über-Fast-Unicode-Row-{i:04}")
+        } else {
+            format!("Ordinary-Long-Document-Without-Target-Key-Row-{i:04}-Tail")
+        };
+        props.insert("tags".to_string(), Value::List(vec![Value::String(tag)]));
+        store.create_node(&mut catalog, "Item", props).unwrap();
+    }
+
+    let memory = ExecutionMemoryConfig::default();
+    let run_query = |plan: &PhysicalPlan| -> Vec<(i64, Value)> {
+        let (rows, _) = collect_rows(plan, &catalog, &store, &memory);
+        rows.into_iter()
+            .map(|row| {
+                let id = match row.values.get("id") {
+                    Some(Value::Int(v)) => *v,
+                    other => panic!("expected int id, got {other:?}"),
+                };
+                let val = row.values.get("v").cloned().unwrap_or(Value::Null);
+                (id, val)
+            })
+            .collect()
+    };
+
+    let project_numeric = |prop: &str, predicate: Predicate| PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "id".into(),
+                expression: ProjectionExpression::Id {
+                    variable: "n".into(),
+                },
+            },
+            Projection {
+                name: "v".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: prop.into(),
+                },
+            },
+        ],
+        input: Box::new(PhysicalPlan::FilterExec {
+            predicate,
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "n".into(),
+                label: "Item".into(),
+            }),
+        }),
+    };
+
+    // 1. Int empty (0%), sparse (5%), dense (50%) with NULL exclusion through NumericFragment.
+    let empty_int_plan = project_numeric(
+        "score",
+        Predicate::PropertyCompare {
+            variable: "n".into(),
+            property: "score".into(),
+            op: ComparisonOp::Lt,
+            value: Value::Int(-1),
+        },
+    );
+    assert!(
+        crate::numeric::try_prepare_retained_numeric_plan(&empty_int_plan, &catalog).is_some(),
+        "int filter plan must execute through columnar NumericFragment"
+    );
+    assert!(run_query(&empty_int_plan).is_empty());
+
+    let sparse_int_plan = project_numeric(
+        "score",
+        Predicate::PropertyCompare {
+            variable: "n".into(),
+            property: "score".into(),
+            op: ComparisonOp::Lt,
+            value: Value::Int(15),
+        },
+    );
+    assert!(
+        crate::numeric::try_prepare_retained_numeric_plan(&sparse_int_plan, &catalog).is_some()
+    );
+    let sparse_int = run_query(&sparse_int_plan);
+    let expected_sparse_int: Vec<i64> = (0..15).filter(|i| i % 7 != 0).collect();
+    assert_eq!(
+        sparse_int.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        expected_sparse_int
+    );
+
+    let dense_int_plan = project_numeric(
+        "score",
+        Predicate::PropertyCompare {
+            variable: "n".into(),
+            property: "score".into(),
+            op: ComparisonOp::Gte,
+            value: Value::Int(150),
+        },
+    );
+    assert!(crate::numeric::try_prepare_retained_numeric_plan(&dense_int_plan, &catalog).is_some());
+    let dense_int = run_query(&dense_int_plan);
+    let expected_dense_int: Vec<i64> = (150..total_rows as i64).filter(|i| i % 7 != 0).collect();
+    assert_eq!(
+        dense_int.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        expected_dense_int
+    );
+
+    // 2. Float selection with NULLs, -0.0, +0.0, ±inf, and NaN via NumericFragment.
+    let neg_zero_eq_plan = project_numeric(
+        "weight",
+        Predicate::PropertyEq {
+            variable: "n".into(),
+            property: "weight".into(),
+            value: Value::Float(-0.0),
+        },
+    );
+    assert!(
+        crate::numeric::try_prepare_retained_numeric_plan(&neg_zero_eq_plan, &catalog).is_some(),
+        "float equality plan must execute through columnar NumericFragment"
+    );
+    let neg_zero_eq = run_query(&neg_zero_eq_plan);
+    assert_eq!(neg_zero_eq.len(), 1);
+    assert_eq!(neg_zero_eq[0].0, 2);
+    assert!(matches!(
+        neg_zero_eq[0].1,
+        Value::Float(v) if v.to_bits() == (-0.0f64).to_bits()
+    ));
+
+    let float_lt_10_plan = project_numeric(
+        "weight",
+        Predicate::PropertyCompare {
+            variable: "n".into(),
+            property: "weight".into(),
+            op: ComparisonOp::Lt,
+            value: Value::Float(10.0),
+        },
+    );
+    assert!(
+        crate::numeric::try_prepare_retained_numeric_plan(&float_lt_10_plan, &catalog).is_some()
+    );
+    let float_lt_10 = run_query(&float_lt_10_plan);
+    // Rows 1 (-inf), 2 (-0.0), 3 (+0.0), and 6..20 excluding row 9 (NULL) and row 18 (NULL).
+    let expected_float_lt_10: Vec<i64> = vec![1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19];
+    assert_eq!(
+        float_lt_10.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        expected_float_lt_10
+    );
+
+    let float_gt_inf_plan = project_numeric(
+        "weight",
+        Predicate::PropertyCompare {
+            variable: "n".into(),
+            property: "weight".into(),
+            op: ComparisonOp::Gt,
+            value: Value::Float(f64::INFINITY),
+        },
+    );
+    assert!(
+        crate::numeric::try_prepare_retained_numeric_plan(&float_gt_inf_plan, &catalog).is_some()
+    );
+    let float_gt_inf = run_query(&float_gt_inf_plan);
+    // IEEE-754 total_cmp places positive NaN strictly above +infinity.
+    assert_eq!(
+        float_gt_inf.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![5]
+    );
+
+    // 3. ASCII case-insensitive CONTAINS match, miss, and Unicode fallback through FilterExec.
+    let contains_match = run_query(&project_numeric(
+        "score",
+        Predicate::PropertyListContainsLower {
+            variable: "n".into(),
+            property: "tags".into(),
+            value: "hawdb_search_token".into(),
+        },
+    ));
+    let expected_matches: Vec<i64> = (0..total_rows as i64).step_by(10).collect();
+    assert_eq!(
+        contains_match.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        expected_matches
+    );
+
+    let contains_miss = run_query(&project_numeric(
+        "score",
+        Predicate::PropertyListContainsLower {
+            variable: "n".into(),
+            property: "tags".into(),
+            value: "absent_sentinel_token".into(),
+        },
+    ));
+    assert!(contains_miss.is_empty());
+
+    let contains_unicode = run_query(&project_numeric(
+        "score",
+        Predicate::PropertyListContainsLower {
+            variable: "n".into(),
+            property: "tags".into(),
+            value: "über-fast".into(),
+        },
+    ));
+    let expected_unicode: Vec<i64> = (0..total_rows as i64).filter(|i| i % 15 == 1).collect();
+    assert_eq!(
+        contains_unicode
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        expected_unicode
+    );
+}
+
+#[test]
+#[ignore = "manual release complete-query SIMD filter and ASCII CONTAINS benchmark"]
+fn complete_query_simd_filter_and_contains_benchmark() {
+    use hawdb_core::{PropertyType, TableKind};
+    use hawdb_plan_cypher::ComparisonOp;
+    use hawdb_storage::store::GraphStore;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut catalog = Catalog::default();
+    catalog.get_or_create_label("Item");
+    let item_table = catalog.get_or_create_table(TableKind::Node, "Item");
+    catalog.get_or_create_property(item_table, "score", PropertyType::Int, true);
+    catalog.get_or_create_property(item_table, "weight", PropertyType::Float, true);
+
+    let total_rows = 16_384usize;
+    let doc_pad = "Lorem-Ipsum-Memory-Context-Segment-".repeat(12);
+    let mut store = GraphStore::default();
+    for i in 0..total_rows {
+        let mut props = BTreeMap::new();
+        props.insert("score".to_string(), Value::Int((i % 1000) as i64));
+        if i % 17 != 0 {
+            props.insert("weight".to_string(), Value::Float((i % 1000) as f64 * 0.5));
+        }
+        let tag = if i % 4 == 0 {
+            format!("Workspace-Doc-{i:05}-HawDB_Search_Token-Payload-Segment-Alpha")
+        } else {
+            format!("Workspace-Doc-{i:05}-Standard-Unmatched-Payload-Segment-Beta")
+        };
+        let doc = if i % 4 == 0 {
+            format!("{doc_pad}Row-{i:05}-HawDB_Search_Token-Tail")
+        } else {
+            format!("{doc_pad}Row-{i:05}-Unmatched-Document-Tail")
+        };
+        props.insert("tags".to_string(), Value::List(vec![Value::String(tag)]));
+        props.insert("docs".to_string(), Value::List(vec![Value::String(doc)]));
+        store.create_node(&mut catalog, "Item", props).unwrap();
+    }
+
+    let memory = ExecutionMemoryConfig::default();
+    let project_numeric = |prop: &str, predicate: Predicate| PhysicalPlan::ProjectExec {
+        items: vec![
+            Projection {
+                name: "id".into(),
+                expression: ProjectionExpression::Id {
+                    variable: "n".into(),
+                },
+            },
+            Projection {
+                name: "v".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: prop.into(),
+                },
+            },
+        ],
+        input: Box::new(PhysicalPlan::FilterExec {
+            predicate,
+            input: Box::new(PhysicalPlan::SeqNodeScan {
+                variable: "n".into(),
+                label: "Item".into(),
+            }),
+        }),
+    };
+
+    let cases: Vec<(&str, bool, PhysicalPlan)> = vec![
+        (
+            "query_int_empty",
+            true,
+            project_numeric(
+                "score",
+                Predicate::PropertyCompare {
+                    variable: "n".into(),
+                    property: "score".into(),
+                    op: ComparisonOp::Lt,
+                    value: Value::Int(-1),
+                },
+            ),
+        ),
+        (
+            "query_int_sparse_1pct",
+            true,
+            project_numeric(
+                "score",
+                Predicate::PropertyCompare {
+                    variable: "n".into(),
+                    property: "score".into(),
+                    op: ComparisonOp::Lt,
+                    value: Value::Int(10),
+                },
+            ),
+        ),
+        (
+            "query_int_dense_50pct",
+            true,
+            project_numeric(
+                "score",
+                Predicate::PropertyCompare {
+                    variable: "n".into(),
+                    property: "score".into(),
+                    op: ComparisonOp::Lt,
+                    value: Value::Int(500),
+                },
+            ),
+        ),
+        (
+            "query_float_empty",
+            true,
+            project_numeric(
+                "weight",
+                Predicate::PropertyCompare {
+                    variable: "n".into(),
+                    property: "weight".into(),
+                    op: ComparisonOp::Lt,
+                    value: Value::Float(-1.0),
+                },
+            ),
+        ),
+        (
+            "query_float_sparse_1pct",
+            true,
+            project_numeric(
+                "weight",
+                Predicate::PropertyCompare {
+                    variable: "n".into(),
+                    property: "weight".into(),
+                    op: ComparisonOp::Lt,
+                    value: Value::Float(5.0),
+                },
+            ),
+        ),
+        (
+            "query_float_dense_50pct",
+            true,
+            project_numeric(
+                "weight",
+                Predicate::PropertyCompare {
+                    variable: "n".into(),
+                    property: "weight".into(),
+                    op: ComparisonOp::Lt,
+                    value: Value::Float(250.0),
+                },
+            ),
+        ),
+        (
+            "query_contains_ascii_tag_match_25pct",
+            false,
+            project_numeric(
+                "score",
+                Predicate::PropertyListContainsLower {
+                    variable: "n".into(),
+                    property: "tags".into(),
+                    value: "hawdb_search_token".into(),
+                },
+            ),
+        ),
+        (
+            "query_contains_ascii_tag_miss_0pct",
+            false,
+            project_numeric(
+                "score",
+                Predicate::PropertyListContainsLower {
+                    variable: "n".into(),
+                    property: "tags".into(),
+                    value: "absent_sentinel_token".into(),
+                },
+            ),
+        ),
+        (
+            "query_contains_ascii_doc_match_25pct",
+            false,
+            project_numeric(
+                "score",
+                Predicate::PropertyListContainsLower {
+                    variable: "n".into(),
+                    property: "docs".into(),
+                    value: "hawdb_search_token".into(),
+                },
+            ),
+        ),
+        (
+            "query_contains_ascii_doc_miss_0pct",
+            false,
+            project_numeric(
+                "score",
+                Predicate::PropertyListContainsLower {
+                    variable: "n".into(),
+                    property: "docs".into(),
+                    value: "absent_sentinel_token".into(),
+                },
+            ),
+        ),
+    ];
+
+    println!();
+    for (name, expect_numeric_fast_path, plan) in cases {
+        if expect_numeric_fast_path {
+            assert!(
+                crate::numeric::try_prepare_retained_numeric_plan(&plan, &catalog).is_some(),
+                "{name} must run through NumericFragment"
+            );
+        }
+        // Warmup.
+        let (warm, _) = collect_rows(&plan, &catalog, &store, &memory);
+        black_box(&warm);
+
+        let iters = 40usize;
+        let start = Instant::now();
+        let mut rows = 0usize;
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..iters {
+            let (out, _) = collect_rows(&plan, &catalog, &store, &memory);
+            rows = out.len();
+            digest = 0xcbf2_9ce4_8422_2325u64;
+            for row in &out {
+                if let Some(Value::Int(id)) = row.values.get("id") {
+                    digest ^= *id as u64;
+                    digest = digest.wrapping_mul(0x1000_0000_01b3);
+                }
+            }
+            black_box(out);
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!("QUERY_BENCH {name} us={us:.2} rows={rows} digest={digest:#018x}");
+    }
+}

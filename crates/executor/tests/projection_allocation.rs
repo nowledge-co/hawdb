@@ -5086,3 +5086,134 @@ fn filtered_node_projection_scan_tight_ledger_rejection_and_byte_boundary_stop()
         assert!(ledger.snapshot().peak_bytes <= query_budget);
     }
 }
+
+#[test]
+fn empty_and_sparse_columnar_filters_preserve_lazy_allocation_contract() {
+    use hawdb_executor::{
+        filter_boolean_column, filter_float64_values, filter_int64_values, ColumnVector,
+        NumericLiteral, NumericPredicate, Selection, Validity,
+    };
+    use hawdb_plan_cypher::ComparisonOp;
+
+    const ROWS: usize = 100_000;
+    // A full bitmap for 100,000 rows would allocate ceil(100_000 / 64) * 8 = 12,504 bytes.
+    const FULL_BITMAP_BYTES: usize = ROWS.div_ceil(64) * std::mem::size_of::<u64>();
+
+    let ints: Vec<i64> = (0..ROWS as i64).collect();
+    let floats: Vec<f64> = (0..ROWS).map(|i| i as f64).collect();
+    let bools_false = ColumnVector::boolean_bytes(vec![0u8; ROWS], Validity::all(ROWS)).unwrap();
+    let mut sparse_bool_bytes = vec![0u8; ROWS];
+    for row in (0..ROWS).step_by(1_000) {
+        sparse_bool_bytes[row] = 1;
+    }
+    let bools_sparse = ColumnVector::boolean_bytes(sparse_bool_bytes, Validity::all(ROWS)).unwrap();
+    let validity = Validity::all(ROWS);
+    let all = Selection::all(ROWS);
+
+    // 1. Empty filters (0 matches out of 100,000 rows) must perform zero
+    //    row-proportional allocations — only Selection::none's constant empty
+    //    Arc header (no 12.5 KiB bitmap and no sparse Vec buffer).
+    let (baseline_none_allocs, baseline_none_bytes) = {
+        let window = AllocationWindow::start(usize::MAX);
+        let empty = Selection::none(ROWS);
+        let allocs = window.allocations();
+        let bytes = WATCH_BYTES.with(Cell::get);
+        drop(window);
+        assert_eq!(empty.selected_count(), 0);
+        (allocs, bytes)
+    };
+    {
+        let window = AllocationWindow::start(usize::MAX);
+        let sel_i = filter_int64_values(
+            &ints,
+            &validity,
+            &all,
+            NumericPredicate::Compare(ComparisonOp::Lt),
+            NumericLiteral::Int(-1),
+        )
+        .unwrap();
+        let sel_f = filter_float64_values(
+            &floats,
+            &validity,
+            &all,
+            NumericPredicate::Compare(ComparisonOp::Lt),
+            NumericLiteral::Float(-1.0),
+        )
+        .unwrap();
+        let sel_b = filter_boolean_column(&bools_false, &all, true).unwrap();
+        let allocs = window.allocations();
+        let bytes = WATCH_BYTES.with(Cell::get);
+        drop(window);
+        assert_eq!(sel_i.selected_count(), 0);
+        assert_eq!(sel_f.selected_count(), 0);
+        assert_eq!(sel_b.selected_count(), 0);
+        assert_eq!(sel_i.estimated_memory_bytes(), 0);
+        assert_eq!(sel_f.estimated_memory_bytes(), 0);
+        assert_eq!(sel_b.estimated_memory_bytes(), 0);
+        assert_eq!(
+            allocs,
+            3 * baseline_none_allocs,
+            "empty filters must not allocate beyond Selection::none (bytes={bytes})"
+        );
+        assert_eq!(
+            bytes,
+            3 * baseline_none_bytes,
+            "empty filters must allocate zero row-proportional bytes"
+        );
+        assert!(
+            bytes < FULL_BITMAP_BYTES / 100,
+            "empty filters allocated {bytes} bytes (full bitmap would be {FULL_BITMAP_BYTES})"
+        );
+    }
+
+    // 2. Sparse filters (100 matches = 0.1% of 100,000 rows) must stay in sparse
+    //    index storage and never allocate a full 12,504-byte bitmap.
+    {
+        let window = AllocationWindow::start(usize::MAX);
+        let sel_i = filter_int64_values(
+            &ints,
+            &validity,
+            &all,
+            NumericPredicate::Compare(ComparisonOp::Lt),
+            NumericLiteral::Int(100),
+        )
+        .unwrap();
+        let bytes_i = WATCH_BYTES.with(Cell::get);
+        drop(window);
+        assert!(matches!(sel_i, Selection::Indices { .. }));
+        assert_eq!(sel_i.selected_count(), 100);
+        assert!(
+            bytes_i < FULL_BITMAP_BYTES / 2,
+            "sparse int64 filter allocated {bytes_i} bytes (bitmap would be {FULL_BITMAP_BYTES})"
+        );
+
+        let window = AllocationWindow::start(usize::MAX);
+        let sel_f = filter_float64_values(
+            &floats,
+            &validity,
+            &all,
+            NumericPredicate::Compare(ComparisonOp::Lt),
+            NumericLiteral::Float(100.0),
+        )
+        .unwrap();
+        let bytes_f = WATCH_BYTES.with(Cell::get);
+        drop(window);
+        assert!(matches!(sel_f, Selection::Indices { .. }));
+        assert_eq!(sel_f.selected_count(), 100);
+        assert!(
+            bytes_f < FULL_BITMAP_BYTES / 2,
+            "sparse float64 filter allocated {bytes_f} bytes (bitmap would be {FULL_BITMAP_BYTES})"
+        );
+
+        let window = AllocationWindow::start(usize::MAX);
+        let sel_b = filter_boolean_column(&bools_sparse, &all, true).unwrap();
+        let bytes_b = WATCH_BYTES.with(Cell::get);
+        drop(window);
+        assert!(matches!(sel_b, Selection::Indices { .. }));
+        assert_eq!(sel_b.selected_count(), 100);
+        assert!(
+            bytes_b < FULL_BITMAP_BYTES / 2,
+            "sparse bool filter allocated {bytes_b} bytes (bitmap would be {FULL_BITMAP_BYTES})"
+        );
+    }
+}

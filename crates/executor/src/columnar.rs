@@ -645,6 +645,38 @@ impl SelectionBuilder {
         }
     }
 
+    #[inline]
+    fn select_word(&mut self, word_idx: usize, mut word: u64) {
+        if word == 0 {
+            return;
+        }
+        let count = word.count_ones() as usize;
+        let next_selected = self.selected.saturating_add(count);
+        if let Some(words) = &mut self.bitmap_words {
+            words[word_idx] |= word;
+            self.selected = next_selected;
+            return;
+        }
+        if next_selected.saturating_mul(8) > self.len {
+            let rows = std::mem::take(&mut self.sparse_rows);
+            let mut words = vec![0u64; self.len.div_ceil(u64::BITS as usize)];
+            for row in rows {
+                let row = row as usize;
+                words[row / u64::BITS as usize] |= 1u64 << (row % u64::BITS as usize);
+            }
+            words[word_idx] |= word;
+            self.bitmap_words = Some(words);
+            self.selected = next_selected;
+            return;
+        }
+        let base = (word_idx * u64::BITS as usize) as u32;
+        while word != 0 {
+            self.sparse_rows.push(base + word.trailing_zeros());
+            word &= word - 1;
+        }
+        self.selected = next_selected;
+    }
+
     fn finish(self) -> Selection {
         if self.selected == self.len {
             return Selection::all(self.len);
@@ -1244,9 +1276,7 @@ fn filter_by_word_mask<T>(
     mut compare_chunk: impl FnMut(&[T]) -> u64,
 ) -> Result<Selection> {
     let len = values.len();
-    let word_count = len.div_ceil(u64::BITS as usize);
-    let mut out_words = Vec::with_capacity(word_count);
-    let mut selected = 0usize;
+    let mut output = SelectionBuilder::new(len);
     for (word_idx, chunk) in values.chunks(u64::BITS as usize).enumerate() {
         let valid_word = match validity {
             ValidityView::All { .. } => !0u64,
@@ -1263,39 +1293,12 @@ fn filter_by_word_mask<T>(
             (1u64 << chunk.len()) - 1
         };
         let active = valid_word & input_word & tail_mask;
-        let word = if active == 0 {
-            0
-        } else {
-            compare_chunk(chunk) & active
-        };
-        selected += word.count_ones() as usize;
-        out_words.push(word);
-    }
-    if selected == len {
-        return Ok(Selection::all(len));
-    }
-    if selected == 0 {
-        return Ok(Selection::none(len));
-    }
-    if len <= u32::MAX as usize && selected.saturating_mul(8) <= len {
-        let mut rows = Vec::with_capacity(selected);
-        for (word_idx, mut word) in out_words.into_iter().enumerate() {
-            let base = (word_idx * u64::BITS as usize) as u32;
-            while word != 0 {
-                rows.push(base + word.trailing_zeros());
-                word &= word - 1;
-            }
+        if active != 0 {
+            let word = compare_chunk(chunk) & active;
+            output.select_word(word_idx, word);
         }
-        return Ok(Selection::Indices {
-            len,
-            rows: rows.into(),
-        });
     }
-    Ok(Selection::Bitmap {
-        len,
-        words: out_words.into(),
-        selected,
-    })
+    Ok(output.finish())
 }
 
 fn select_by_word_mask<T>(
