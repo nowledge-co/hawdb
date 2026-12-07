@@ -28,7 +28,6 @@ use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, Task
 use hawdb_storage::background::{
     CheckpointOperationError, CheckpointWorkContext, CheckpointWorkError,
 };
-use hawdb_storage::canonical::CanonicalCheckpointWriterFloor;
 use hawdb_storage::relational::{RelationalLiveOverlayKind, RelationalLiveOverlayShortfall};
 use hawdb_storage::store::{
     CheckpointCandidate, CheckpointDebtSnapshot, CheckpointReclamationContext,
@@ -69,9 +68,9 @@ const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const MEMORY_STALL_DENIALS: u64 = 8;
 const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// The fixed working memory one checkpoint charges to the runtime governor
-/// (#2081): 17,949,600 bytes (about 17.1 MiB) with the default segment and spill
-/// configuration. It is derived from its terms, not measured, so it follows
-/// `CanonicalSegmentConfig::DEFAULT` and `PropertySpillConfig::DEFAULT`:
+/// (#2081): at least 64 MiB, including the owner charge. This conservative
+/// minimum is not a bound on arbitrary provider allocations, which remain
+/// admitted dynamically. The derived canonical terms are:
 ///
 /// - Canonical writer, `CanonicalCheckpointWriterFloor::DEFAULT.total()`
 ///   (`hawdb_storage::canonical`), each term charged by the canonical
@@ -93,7 +92,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 ///   planning admission ends before the owner admission starts and is not
 ///   added.
 ///
-/// The bound is reachable: a first record whose doubled capacity lands just
+/// The canonical writer term is reachable: a first record whose doubled capacity lands just
 /// under the target followed by minimal records reaches the 3 x target growth
 /// copy (`writer_record_term_is_reachable`). A typical checkpoint peaks near
 /// 1.5-1.6 x target instead.
@@ -102,7 +101,8 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// since the last checkpoint. They are not part of this floor: #2065's
 /// capture envelope (`checkpoint_capture_limits`) bounds them.
 ///
-/// A canonical record larger than the target segment is excluded too: the
+/// A canonical record larger than the target segment is excluded from the
+/// derived canonical bound; the 64 MiB reservation may cover it. The
 /// writer admits its payload and buffer (at most `2 x max_record_bytes`)
 /// before buffering it, beyond what the floor still covers. That admission is
 /// refused retryably when the floor plus the extra memory fit the governor's
@@ -114,7 +114,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// refuses to start one, with a non-retryable denial, when the governor's
 /// memory capacity is below it.
 pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
-    CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
+    hawdb_storage::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 // Explicit checkpoint, backup and compaction reserve the same floor (#2070).
 const _: () = assert!(
     CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES

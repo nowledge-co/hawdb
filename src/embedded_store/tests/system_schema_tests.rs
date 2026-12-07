@@ -1109,7 +1109,7 @@ fn apply_waiting_for_a_held_io_slot_suspends_nothing_and_lets_writers_commit() {
     assert_eq!(count_k3(&handle).unwrap(), NODES / 8 + 1);
 }
 
-/// An oversized record makes the post-schema checkpoint's charge beyond the
+/// Row-key planning makes the post-schema checkpoint's charge beyond the
 /// admitted floor be refused partway through: the apply still returns `Ok`
 /// with the migrations applied, `checkpointed == false` and a typed,
 /// retryable `ResourceBudgetExceeded` (never `Storage`); the handle is not
@@ -1120,8 +1120,12 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
     let required = apply_requirement();
     let governor = pinned_governor(4, 2, 2 << 30);
     let handle = open_with_governor(&root, &governor);
-    // One ~12 MB node (#2081), beyond one canonical segment: its writer
-    // buffers need about 24 MB, more than the floor covers.
+    {
+        let mut store = handle.write_store().unwrap();
+        let db = store.graph_mut().database_mut();
+        crate::test_checkpoint_fixture::add_checkpoint_key_delta(db);
+    }
+    // Exercise an oversized canonical record before row-page planning.
     let properties = (0..200)
         .map(|index| format!("p{index}: $value"))
         .collect::<Vec<_>>()
@@ -1136,12 +1140,13 @@ fn oversized_record_checkpoint_refusal_is_typed_and_retried() {
             &BTreeMap::from([("value".into(), Value::String("o".repeat(60_000)))]),
         )
         .unwrap();
-    // The capacity covers the apply's admission and the oversized record's
-    // memory beyond the floor, but other work holds all of it except 4 MiB
-    // beside the admission: the governor refuses that charge retryably.
+    // Other work leaves only 256 KiB beyond the apply's admission and floor,
+    // so the row-key planning charge is refused retryably.
     resize(&governor, 4, required + (32 << 20));
     let other = governor
-        .try_admit(RuntimeWorkRequest::foreground_query(28 << 20, 0).with_blocking(false))
+        .try_admit(
+            RuntimeWorkRequest::foreground_query((32 << 20) - (256 << 10), 0).with_blocking(false),
+        )
         .unwrap();
     let report = apply(&handle, &RuntimeTaskContext::default()).unwrap();
     assert_eq!(applied(&report), [1, 2], "{report:?}");

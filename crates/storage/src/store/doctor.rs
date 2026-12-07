@@ -1179,7 +1179,7 @@ fn repair_io<T>(operation: &'static str, result: io::Result<T>) -> Result<T> {
             HawDBError::WalRecoveryIo {
                 operation,
                 kind: error.kind(),
-                os_code: error.raw_os_error(),
+                os_code: hawdb_core::error::native_os_error(&error),
                 message: error.to_string(),
             }
         }

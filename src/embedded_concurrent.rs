@@ -82,8 +82,9 @@ impl HawDBConcurrentEmbedded {
         };
         let admission = prepared.admission().clone();
         let result_budget = self.result_budget()?;
-        let (prepared, permit) = self.admit_prepared(prepared, |snapshot, prepared| {
-            let request = admission.runtime_work_request_for_snapshot(result_budget, snapshot);
+        let (prepared, permit) = self.admit_prepared(prepared, |governor, prepared| {
+            let request =
+                admission.runtime_work_request_for_snapshot(result_budget, governor.snapshot());
             request
                 .with_memory_bytes(request.memory_bytes.max(planning_request.memory_bytes))
                 .with_retained_memory_bytes(prepared.map_or(0, |p| p.planning_memory_bytes()))
@@ -236,10 +237,7 @@ impl HawDBConcurrentEmbedded {
     fn result_budget(&self) -> Result<u64> {
         Ok(crate::api::runtime_result_memory_budget(
             &self.owner.sql_planning()?.config,
-            self.runtime_governor()
-                .snapshot()
-                .limits
-                .result_budget_bytes,
+            self.runtime_governor().result_budget_bytes(),
         ))
     }
 
@@ -253,7 +251,7 @@ impl HawDBConcurrentEmbedded {
     fn admit_prepared<T>(
         &self,
         prepared: T,
-        request: impl Fn(hawdb_qos::RuntimeGovernorSnapshot, Option<&T>) -> RuntimeWorkRequest,
+        request: impl Fn(&hawdb_qos::RuntimeGovernor, Option<&T>) -> RuntimeWorkRequest,
     ) -> std::result::Result<(Option<T>, RuntimePermit), EmbeddedQueryError> {
         crate::embedded::admit_prepared(self.runtime_governor(), prepared, request)
     }

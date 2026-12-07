@@ -288,21 +288,17 @@ impl AggregateExpressionState {
                 if !aggregate_filter_matches(filter.as_ref(), row, parameters)? {
                     return Ok(AggregateMemoryDelta::default());
                 }
-                let value = column
-                    .as_ref()
-                    .map(|column| resolve_column(row, column).cloned())
-                    .transpose()?;
-                if value
-                    .as_ref()
-                    .is_some_and(|value| matches!(value, RelationalValue::Null))
-                {
-                    return Ok(AggregateMemoryDelta::default());
-                }
                 if let Some(distinct) = distinct {
-                    let value = value.expect("DISTINCT COUNT has a column");
-                    let value_bytes = relational_value_memory_bytes(&value)
-                        .saturating_add(std::mem::size_of::<usize>() * 4);
-                    if distinct.insert(value) {
+                    let column = column.as_ref().expect("DISTINCT COUNT has a column");
+                    let value = resolve_column(row, column)?;
+                    if matches!(value, RelationalValue::Null) {
+                        return Ok(AggregateMemoryDelta::default());
+                    }
+                    if !distinct.contains(value) {
+                        let owned = value.clone();
+                        let value_bytes = relational_value_memory_bytes(&owned)
+                            .saturating_add(std::mem::size_of::<usize>() * 4);
+                        distinct.insert(owned);
                         *count = count.saturating_add(1);
                         return Ok(AggregateMemoryDelta {
                             added_bytes: value_bytes,
@@ -310,6 +306,11 @@ impl AggregateExpressionState {
                         });
                     }
                 } else {
+                    if let Some(column) = column.as_ref()
+                        && matches!(resolve_column(row, column)?, RelationalValue::Null)
+                    {
+                        return Ok(AggregateMemoryDelta::default());
+                    }
                     *count = count.saturating_add(1);
                 }
                 Ok(AggregateMemoryDelta::default())
@@ -330,9 +331,10 @@ impl AggregateExpressionState {
                 }
                 let mut delta = AggregateMemoryDelta::default();
                 if let Some(distinct) = distinct {
-                    if !distinct.insert(candidate.clone()) {
+                    if distinct.contains(&candidate) {
                         return Ok(delta);
                     }
+                    distinct.insert(candidate.clone());
                     delta.added_bytes = delta.added_bytes.saturating_add(
                         relational_value_memory_bytes(&candidate)
                             .saturating_add(std::mem::size_of::<usize>() * 4),

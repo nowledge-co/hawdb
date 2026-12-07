@@ -1635,9 +1635,31 @@ impl DurableManifest {
             file.write_all(data.as_bytes())?;
             file.sync_all()?;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if FAIL_SYNC_AFTER_RENAME.with(|armed| armed.replace(false)) {
+            // The rename lands; the parent directory barrier then fails.
+            fs::rename(&tmp_path, path)?;
+            return Err(std::io::Error::other(
+                "injected manifest directory sync failure after rename",
+            )
+            .into());
+        }
         durable_replace_file(&tmp_path, path)?;
         Ok(())
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FAIL_SYNC_AFTER_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: the next manifest write on this thread renames the new
+/// manifest into place and then fails as if its directory sync failed.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fail_next_manifest_sync_after_rename() {
+    FAIL_SYNC_AFTER_RENAME.with(|armed| armed.set(true));
 }
 
 pub const STORAGE_VERSION: &str = "hawdb-storage-v1";

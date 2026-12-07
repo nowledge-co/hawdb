@@ -85,6 +85,7 @@ impl QueryBridge {
                     HawDBError::Storage(_) => "storage",
                     HawDBError::DiskCapacity(_) => "disk_capacity",
                     HawDBError::StoragePermissionDenied { .. } => "storage_permission_denied",
+                    HawDBError::StorageWritesFenced { .. } => "storage_writes_fenced",
                     HawDBError::LiveOverlayLimitExceeded { .. } => "live_overlay_limit_exceeded",
                     HawDBError::OutOfCoreDeltaLimitExceeded { .. } => {
                         "out_of_core_delta_limit_exceeded"

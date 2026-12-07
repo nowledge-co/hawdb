@@ -1,0 +1,46 @@
+name: WASM Playground
+
+on:
+  pull_request:
+    paths:
+      - "examples/wasm-playground/**"
+      - "examples/wasm_playground.rs"
+      - "scripts/build-wasm-playground.sh"
+      - "scripts/package-wasm-playground.py"
+      - "scripts/package-wasm-playground.test.py"
+      - "docs/WASM.md"
+      - ".github/workflows/wasm-playground.yml"
+  push:
+    branches: [main]
+    paths:
+      - "examples/wasm-playground/**"
+      - "examples/wasm_playground.rs"
+      - "scripts/build-wasm-playground.sh"
+      - "scripts/package-wasm-playground.py"
+      - "scripts/package-wasm-playground.test.py"
+      - "docs/WASM.md"
+      - ".github/workflows/wasm-playground.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm-playground-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  playground-regressions:
+    name: Worker & packager regressions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: Run WASM playground Worker and loader tests
+        run: node --test examples/wasm-playground/worker.test.js
+      - name: Run WASM playground packager and preview server tests
+        run: python3 scripts/package-wasm-playground.test.py -v

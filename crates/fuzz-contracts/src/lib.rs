@@ -190,6 +190,7 @@ pub const fn nowledge_query_fuzz_error_class(error: &HawDBError) -> &'static str
         | HawDBError::SearchProductionQualificationRefused { .. } => "execution",
         HawDBError::Storage(_)
         | HawDBError::StoragePermissionDenied { .. }
+        | HawDBError::StorageWritesFenced { .. }
         | HawDBError::LiveOverlayLimitExceeded { .. }
         | HawDBError::CheckpointCaptureLimitExceeded { .. }
         | HawDBError::OutOfCoreDeltaLimitExceeded { .. }

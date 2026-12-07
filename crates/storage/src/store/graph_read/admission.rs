@@ -178,43 +178,13 @@ impl<'a> ProjectionAdmission<'a> {
         })
     }
 
-    pub(super) fn canonical(
-        &self,
-        reader: &CanonicalSegmentReader,
-        id: NodeId,
-        properties: &BTreeSet<String>,
-    ) -> std::result::Result<Option<AdmittedProjection>, CanonicalSegmentError> {
-        reader.with_node_input(id, |input| {
-            let (node, allocation) =
-                input.decode_selected(properties, |bytes| self.reserve(bytes))?;
-            Ok(AdmittedProjection {
-                node,
-                _allocation: allocation,
-            })
-        })
-    }
-
     pub(super) fn canonical_selection(
         &self,
         reader: &CanonicalSegmentReader,
         id: NodeId,
         properties: Option<&BTreeSet<String>>,
     ) -> std::result::Result<Option<AdmittedProjection>, CanonicalSegmentError> {
-        if let Some(properties) = properties {
-            return self.canonical(reader, id, properties);
-        }
-        let Some(bytes) = reader.node_allocation_bytes(id, None)? else {
-            return Ok(None);
-        };
-        let allocation = self.reserve(bytes)?;
-        Ok(reader.get_node(id)?.map(|node| AdmittedProjection {
-            node: ProjectedNodeRecord {
-                id: node.id,
-                labels: node.labels,
-                properties: node.properties,
-            },
-            _allocation: allocation,
-        }))
+        reader.with_node_input(id, |input| self.input_selection(input, properties))
     }
 
     pub(super) fn input(

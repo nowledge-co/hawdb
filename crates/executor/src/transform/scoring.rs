@@ -257,7 +257,9 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
                     )));
                 }
                 if !output.is_empty()
-                    && output_bytes.saturating_add(bytes) > context.memory.batch_payload_bytes.get()
+                    && (output_bytes.saturating_add(bytes)
+                        > context.memory.batch_payload_bytes.get()
+                        || output.would_exceed_payload(bytes))
                 {
                     if output.emit(emit)? == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
@@ -266,7 +268,7 @@ impl BindingBatchSource for ScoringSource<'_, '_> {
                 }
                 // Reserve and check the final footprint before creating the
                 // score column. The scalar evaluator allocates no report.
-                output.reserve_before_allocation()?;
+                output.reserve_before_allocation_for_row(bytes)?;
                 binding
                     .values
                     .insert(SCORING_RERANK_SCORE_COLUMN.to_string(), Value::Float(score));

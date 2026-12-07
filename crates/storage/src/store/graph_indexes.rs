@@ -1230,8 +1230,8 @@ impl GraphStore {
             // Pure graph-data commits validate only the records they touched:
             // pre-existing records were already valid and unchanged.
             Some(touched) => {
-                validate_unique_constraints_for_records(catalog, &nodes, &touched)?;
-                validate_relationship_unique_constraints_for_records(
+                self.validate_unique_constraints_for_touched_nodes(catalog, &nodes, &touched)?;
+                self.validate_relationship_unique_constraints_for_touched(
                     catalog,
                     &relationships,
                     &touched,
@@ -1254,6 +1254,156 @@ impl GraphStore {
                 validate_property_schemas(catalog, &nodes, &relationships)
             }
         }
+    }
+
+    fn validate_unique_constraints_for_touched_nodes(
+        &self,
+        catalog: &Catalog,
+        nodes: &impl crate::cow::NodeRecordRead,
+        touched: &crate::graph_constraints::TouchedRecords,
+    ) -> Result<()> {
+        for constraint in catalog.unique_constraints() {
+            let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
+                continue;
+            };
+            let mut touched_values = BTreeMap::<&Value, NodeId>::new();
+            for node_id in &touched.nodes {
+                let Some(node) = nodes.get(node_id) else {
+                    continue;
+                };
+                if !node.labels.contains(&label_id) {
+                    continue;
+                }
+                let Some(value) = node.properties.get(&constraint.property) else {
+                    continue;
+                };
+                if value == &Value::Null {
+                    continue;
+                }
+                if let Some(previous) = touched_values.insert(value, node.id) {
+                    let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+                    return Err(HawDBError::Storage(format!(
+                        "unique constraint violation on :{label}({}) for nodes {} and {}",
+                        constraint.property, previous.0, node.id.0
+                    )));
+                }
+            }
+            if touched_values.is_empty() {
+                continue;
+            }
+            // In materialized mode (`!canonical_base_out_of_core`), every untouched
+            // node keeps its pre-commit state and is covered by `self.property_index`
+            // whenever a scalar index is declared for `(label_id, property)`.
+            // Probing the index turns per-statement validation from O(N log K) into
+            // O(K log N).
+            if catalog.has_scalar_property_index(label_id, &constraint.property) {
+                let mut first_violation: Option<(NodeId, NodeId)> = None;
+                for (value, touched_id) in touched_values {
+                    let key = (label_id, constraint.property.clone(), value.clone());
+                    let Some(posting) = self.property_index.get(&key) else {
+                        continue;
+                    };
+                    for existing_id in posting.iter() {
+                        if touched.nodes.contains(existing_id) {
+                            continue;
+                        }
+                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                            first_violation = Some((*existing_id, touched_id));
+                        }
+                        break;
+                    }
+                }
+                if let Some((existing_id, touched_id)) = first_violation {
+                    let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+                    return Err(HawDBError::Storage(format!(
+                        "unique constraint violation on :{label}({}) for nodes {} and {}",
+                        constraint.property, existing_id.0, touched_id.0
+                    )));
+                }
+            } else {
+                for node in nodes.values() {
+                    if touched.nodes.contains(&node.id) || !node.labels.contains(&label_id) {
+                        continue;
+                    }
+                    let Some(value) = node.properties.get(&constraint.property) else {
+                        continue;
+                    };
+                    if let Some(touched_id) = touched_values.get(value) {
+                        let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+                        return Err(HawDBError::Storage(format!(
+                            "unique constraint violation on :{label}({}) for nodes {} and {}",
+                            constraint.property, node.id.0, touched_id.0
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_relationship_unique_constraints_for_touched(
+        &self,
+        catalog: &Catalog,
+        relationships: &crate::cow::CowRelMap,
+        touched: &crate::graph_constraints::TouchedRecords,
+    ) -> Result<()> {
+        for constraint in catalog.relationship_unique_constraints() {
+            let crate::schema::ConstraintSubject::Relationship(rel_type_id) = constraint.subject
+            else {
+                continue;
+            };
+            let mut touched_values = BTreeMap::<&Value, RelId>::new();
+            for rel_id in &touched.relationships {
+                let Some(relationship) = relationships.get(rel_id) else {
+                    continue;
+                };
+                if relationship.rel_type != rel_type_id {
+                    continue;
+                }
+                let Some(value) = relationship.properties.get(&constraint.property) else {
+                    continue;
+                };
+                if value == &Value::Null {
+                    continue;
+                }
+                if let Some(previous) = touched_values.insert(value, relationship.id) {
+                    let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+                    return Err(HawDBError::Storage(format!(
+                        "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
+                        constraint.property, previous.0, relationship.id.0
+                    )));
+                }
+            }
+            if touched_values.is_empty() {
+                continue;
+            }
+            // In materialized mode, `relationship_property_index` always indexes
+            // every property of every resident relationship.
+            let mut first_violation: Option<(RelId, RelId)> = None;
+            for (value, touched_id) in touched_values {
+                let key = (rel_type_id, constraint.property.clone(), value.clone());
+                let Some(posting) = self.relationship_property_index.get(&key) else {
+                    continue;
+                };
+                for existing_id in posting.iter() {
+                    if touched.relationships.contains(existing_id) {
+                        continue;
+                    }
+                    if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                        first_violation = Some((*existing_id, touched_id));
+                    }
+                    break;
+                }
+            }
+            if let Some((existing_id, touched_id)) = first_violation {
+                let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+                return Err(HawDBError::Storage(format!(
+                    "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
+                    constraint.property, existing_id.0, touched_id.0
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate_unique_constraint(

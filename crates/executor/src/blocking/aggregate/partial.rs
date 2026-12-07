@@ -119,6 +119,13 @@ fn merge_partial_states(
     states: &mut [AggregateState],
     incoming: Vec<AggregateState>,
 ) -> Result<()> {
+    merge_partial_states_drain(states, incoming.into_iter())
+}
+
+fn merge_partial_states_drain(
+    states: &mut [AggregateState],
+    incoming: impl ExactSizeIterator<Item = AggregateState>,
+) -> Result<()> {
     if states.len() != incoming.len() {
         return Err(partial_state_width_mismatch_error());
     }
@@ -167,6 +174,14 @@ pub(super) fn stream_partial_aggregate_batches(
         .saturating_div(3)
         .max(1);
 
+    let all_fixed_size = items.iter().all(|item| {
+        matches!(
+            item.function,
+            AggregateFunction::Count | AggregateFunction::Sum | AggregateFunction::Avg
+        )
+    });
+    let mut scratch_states = Vec::<AggregateState>::with_capacity(items.len());
+
     source.execute(input, ExecutionLimit::unlimited(), &mut |batch| {
         runtime_checkpoint(context.task_context)?;
         for binding in batch {
@@ -181,57 +196,75 @@ pub(super) fn stream_partial_aggregate_batches(
                 context.graph.as_ref(),
             )?;
             let key = HashedKey::new(values, &key_hasher);
-            let incoming = partial_states_for_binding(
-                items,
-                context.catalog,
-                &binding,
-                context.graph.as_ref(),
-            )?;
 
-            if let Some(group) = groups.get(&key) {
-                let previous_bytes = group.memory_bytes(&key.key);
-                let next_bytes =
-                    partial_group_memory_bytes_after_merge(&key.key, &group.states, &incoming)?;
-                if next_bytes > partial_item_limit {
-                    return Err(partial_item_limit_error(
-                        &tracker,
-                        next_bytes,
-                        partial_item_limit,
-                    ));
-                }
-                let delta = MemoryDelta::between(
-                    previous_bytes,
-                    next_bytes
-                        .saturating_sub(partial_group_base_memory_bytes(&key.key))
-                        .saturating_add(partial_key_payload_bytes(&key.key)),
-                );
-                if tracker.would_exceed(delta.added_bytes) {
-                    runs.push(spill_partial_group_run(
-                        &mut groups,
-                        &mut spill_budget,
-                        context.task_context,
-                    )?);
-                    tracker.reset();
-                    insert_partial_group(
-                        &mut groups,
-                        key,
-                        ordinal,
-                        incoming,
-                        &mut tracker,
-                        &mut allocation,
-                        partial_item_limit,
-                    )?;
+            if let Some(group_index) = groups.find_index(&key) {
+                if all_fixed_size {
+                    let states = &mut groups.value_mut(group_index).states;
+                    for (state, item) in states.iter_mut().zip(items) {
+                        state.update(item, context.catalog, &binding, context.graph.as_ref())?;
+                    }
                 } else {
-                    // Reserve growth before replacing retained Min/Max values;
-                    // release shrinkage only after the in-place merge.
-                    tracker.try_charge(delta.added_bytes)?;
-                    merge_partial_states(
-                        &mut groups.get_mut(&key).expect("partial group exists").states,
-                        incoming,
+                    scratch_states.clear();
+                    for item in items {
+                        let mut state = AggregateState::new(item);
+                        state.update(item, context.catalog, &binding, context.graph.as_ref())?;
+                        scratch_states.push(state);
+                    }
+                    let group = groups.value(group_index);
+                    let previous_bytes = group.memory_bytes(&key.key);
+                    let next_bytes = partial_group_memory_bytes_after_merge(
+                        &key.key,
+                        &group.states,
+                        &scratch_states,
                     )?;
-                    tracker.release(delta.released_bytes);
+                    if next_bytes > partial_item_limit {
+                        return Err(partial_item_limit_error(
+                            &tracker,
+                            next_bytes,
+                            partial_item_limit,
+                        ));
+                    }
+                    let delta = MemoryDelta::between(
+                        previous_bytes,
+                        next_bytes
+                            .saturating_sub(partial_group_base_memory_bytes(&key.key))
+                            .saturating_add(partial_key_payload_bytes(&key.key)),
+                    );
+                    if tracker.would_exceed(delta.added_bytes) {
+                        runs.push(spill_partial_group_run(
+                            &mut groups,
+                            &mut spill_budget,
+                            context.task_context,
+                        )?);
+                        tracker.reset();
+                        let incoming = std::mem::take(&mut scratch_states);
+                        insert_partial_group(
+                            &mut groups,
+                            key,
+                            ordinal,
+                            incoming,
+                            &mut tracker,
+                            &mut allocation,
+                            partial_item_limit,
+                        )?;
+                    } else {
+                        // Reserve growth before replacing retained Min/Max values;
+                        // release shrinkage only after the in-place merge.
+                        tracker.try_charge(delta.added_bytes)?;
+                        merge_partial_states_drain(
+                            &mut groups.value_mut(group_index).states,
+                            scratch_states.drain(..),
+                        )?;
+                        tracker.release(delta.released_bytes);
+                    }
                 }
             } else {
+                let incoming = partial_states_for_binding(
+                    items,
+                    context.catalog,
+                    &binding,
+                    context.graph.as_ref(),
+                )?;
                 let bytes = partial_group_memory_bytes(&key.key, &incoming);
                 if bytes > partial_item_limit {
                     return Err(partial_item_limit_error(

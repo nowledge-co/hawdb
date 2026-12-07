@@ -19,9 +19,9 @@ use hawdb::{
 };
 use serde_json::{json, Value as JsonValue};
 use shiro_core::{
-    compiled_capabilities_json, emit_fuzz_report, run_row_page_compaction_case,
-    run_wal_tail_recovery_case, DEFAULT_FUZZ_LOG_DIRECTORY, ROW_PAGE_COMPACTION_PROTOCOL,
-    WAL_TAIL_RECOVERY_PROTOCOL,
+    compiled_capabilities_json, emit_fuzz_report, replay_wal_tail_case,
+    run_row_page_compaction_case, shrink_wal_tail_case, WalTailCase, DEFAULT_FUZZ_LOG_DIRECTORY,
+    ROW_PAGE_COMPACTION_PROTOCOL, WAL_TAIL_RECOVERY_PROTOCOL,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -52,6 +52,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<bool, String> {
     let options = Options::parse(std::env::args().skip(1))?;
+    if let Some((action, path)) = &options.wal_action {
+        return run_wal_action(action, path, &options);
+    }
     let workspace =
         unique_workspace().map_err(|error| format!("create storage fuzz workspace: {error}"))?;
     let fixture = workspace.join("fixture");
@@ -77,7 +80,10 @@ fn run() -> Result<bool, String> {
             let seed = mix_seed(options.seed, index as u64);
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 if options.wal_tail {
-                    run_wal_tail_recovery_case(seed)
+                    replay_wal_tail_case(
+                        &WalTailCase::generate(seed),
+                        &options.log_directory.join("wal-evidence"),
+                    )
                 } else {
                     run_row_page_compaction_case(seed)
                 }
@@ -105,7 +111,9 @@ fn run() -> Result<bool, String> {
         success &= report["success"].as_bool() == Some(true);
         cases.push(report);
     }
-    let _ = fs::remove_dir_all(&workspace);
+    if success {
+        let _ = fs::remove_dir_all(&workspace);
+    }
 
     let report = json!({
         "protocol": if options.wal_tail { WAL_TAIL_RECOVERY_PROTOCOL }
@@ -188,7 +196,9 @@ fn run_case(
             None,
         ),
     };
-    let _ = fs::remove_dir_all(case_root);
+    if case_success {
+        let _ = fs::remove_dir_all(&case_root);
+    }
     Ok(json!({
         "index": index,
         "case_seed": case_seed,
@@ -196,6 +206,7 @@ fn run_case(
         "subsystem": subsystem,
         "mutation": mutation,
         "result_kind": result_kind,
+        "artifact_directory": (!case_success).then_some(&case_root),
         "detail": detail,
         "validation": validation,
         "success": case_success,
@@ -586,6 +597,7 @@ struct Options {
     print_report: bool,
     wal_tail: bool,
     row_page_compaction: bool,
+    wal_action: Option<(String, PathBuf)>,
 }
 
 impl Options {
@@ -598,6 +610,7 @@ impl Options {
             print_report: false,
             wal_tail: false,
             row_page_compaction: false,
+            wal_action: None,
         };
         let mut args = args.into_iter();
         while let Some(argument) = args.next() {
@@ -626,13 +639,25 @@ impl Options {
                         PathBuf::from(next_value(&mut args, "--log-directory")?);
                 }
                 "--print-report" => options.print_report = true,
+                "--wal-tail-generate" | "--wal-tail-replay" | "--wal-tail-shrink" => {
+                    if options.wal_action.is_some() {
+                        return Err("select only one WAL action".into());
+                    }
+                    let path = PathBuf::from(next_value(&mut args, &argument)?);
+                    options.wal_action = Some((argument, path));
+                }
                 "--wal-tail" => options.wal_tail = true,
                 "--row-page-compaction" => options.row_page_compaction = true,
                 "--help" | "-h" => return Err(usage().to_string()),
                 _ => return Err(format!("unknown argument '{argument}'\n{}", usage())),
             }
         }
-        if options.wal_tail && options.row_page_compaction {
+        if (options.wal_tail && options.row_page_compaction)
+            || (options.wal_action.is_some()
+                && (options.wal_tail
+                    || options.row_page_compaction
+                    || options.case_index.is_some()))
+        {
             return Err("select only one storage state-machine oracle".to_string());
         }
         if options.cases > MAX_CASES {
@@ -645,13 +670,49 @@ impl Options {
     }
 }
 
+fn run_wal_action(action: &str, path: &Path, options: &Options) -> Result<bool, String> {
+    if action == "--wal-tail-generate" {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(file, &WalTailCase::generate(options.seed).json())
+            .map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(65_537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 65_536 {
+        return Err("WAL replay case exceeds 64 KiB".into());
+    }
+    let case = WalTailCase::parse(
+        &serde_json::from_slice(&bytes).map_err(|e| format!("invalid case JSON: {e}"))?,
+    )?;
+    let artifacts = options.log_directory.join("wal-evidence");
+    let report = if action == "--wal-tail-shrink" {
+        shrink_wal_tail_case(case, &artifacts)?
+    } else {
+        replay_wal_tail_case(&case, &artifacts)?
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(action == "--wal-tail-shrink" || report["success"] == true)
+}
+
 fn next_value(args: &mut impl Iterator<Item = String>, option: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("{option} requires a value\n{}", usage()))
 }
 
 fn usage() -> &'static str {
-    "usage: shiro-storage [--wal-tail | --row-page-compaction] [--seed <u64>] [--cases <usize>] [--case-index <usize>] [--log-directory <path>] [--print-report]"
+    "usage: shiro-storage [--wal-tail | --row-page-compaction | --wal-tail-generate <new-case.json> | --wal-tail-replay <case.json> | --wal-tail-shrink <case.json>] [--seed <u64>] [--cases <usize>] [--case-index <usize>] [--log-directory <path>] [--print-report]"
 }
 
 fn run_id(options: &Options) -> String {
@@ -964,5 +1025,26 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(workspace);
+    }
+    #[test]
+    fn wal_actions_are_explicit_and_exclusive() {
+        for action in [
+            "--wal-tail-generate",
+            "--wal-tail-replay",
+            "--wal-tail-shrink",
+        ] {
+            let parsed = Options::parse([action, "case.json"].map(str::to_string)).unwrap();
+            assert_eq!(
+                parsed.wal_action,
+                Some((action.into(), PathBuf::from("case.json")))
+            );
+            assert!(
+                Options::parse([action, "case.json", "--wal-tail"].map(str::to_string)).is_err()
+            );
+            assert!(Options::parse(
+                [action, "case.json", "--wal-tail-replay", "other.json"].map(str::to_string)
+            )
+            .is_err());
+        }
     }
 }

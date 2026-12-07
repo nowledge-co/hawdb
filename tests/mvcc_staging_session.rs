@@ -52,7 +52,7 @@ fn governor() -> RuntimeGovernor {
     RuntimeGovernor::new(
         RuntimeGovernorConfig {
             background_task_limit: Some(nz(1)),
-            memory_budget_bytes: Some(128 * 1024 * 1024),
+            memory_budget_bytes: Some(256 * 1024 * 1024),
             ..RuntimeGovernorConfig::shared_host()
         },
         resources,

@@ -17,7 +17,7 @@ use crate::cache::{
     content_digest, ManifestGeneration, RepresentationKind, SegmentCache,
     SegmentCacheAdmissionError, SegmentCacheError, SegmentCacheKey, SegmentCacheLease, StoreId,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn key(id: u64, bytes: &[u8]) -> SegmentCacheKey {
     SegmentCacheKey {
@@ -154,62 +154,54 @@ fn uncached_owned_bytes_have_content_equality_and_independent_lifetime() {
     assert_eq!(&*clone, b"page");
 }
 
-// Hold the actual shard across the last external decrement, then call the same
-// entry leasing operation as get. This forces the race without scheduler luck
-// or a production-only hook. Release locks before asserting timeout failures.
-fn final_drop_overlap(drop_replacement: bool) {
+// Verify that dropping the final SegmentBytes completes without acquiring the
+// owning shard or admission lock, decrements pinned_bytes immediately, and
+// preserves single-charge accounting across repinning and eviction.
+fn final_drop_lock_free_and_repin(drop_replacement: bool) {
     let cache = SegmentCache::new(4);
     let key = key(1, b"page");
     let bytes = cache.insert(key, b"page".to_vec()).unwrap().into_bytes();
     let payload = Arc::clone(&bytes.payload);
     let pin = payload.pin.as_ref().unwrap();
-    let mut admission = cache.lock_admission();
-    let mut shard = cache.lock_shard(&key.identity());
+    let admission = cache.lock_admission();
+    let shard = cache.lock_shard(&key.identity());
     std::thread::scope(|scope| {
-        let dropping = scope.spawn(move || drop(bytes));
-        let wait_for_drop = || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while pin.external_handles.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
-                std::thread::yield_now();
-            }
-            pin.external_handles.load(Ordering::Acquire) == 0
-        };
-        if !wait_for_drop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dropping = scope.spawn(move || {
+            drop(bytes);
+            tx.send(()).unwrap();
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !completed {
             drop(shard);
+            drop(admission);
             dropping.join().unwrap();
-            panic!("final drop did not reach the owning shard");
+            panic!("final drop blocked on held shard or admission lock");
         }
-        shard.evict_bytes(4, &mut admission);
-        let retained_entries = shard.entries.len();
-        if retained_entries != 1 {
-            drop(shard);
-            dropping.join().unwrap();
-            assert_eq!(
-                retained_entries, 1,
-                "waiting final drop still owns the pin charge"
-            );
-            return;
-        }
-        let (replacement, charge) = shard.entries[&key.identity()].lease();
-        shard.pinned_bytes += charge;
-        let repinned_bytes = shard.pinned_bytes;
+        dropping.join().unwrap();
+        assert_eq!(pin.state.load(Ordering::Acquire), STATE_UNPINNED);
+        assert_eq!(pin.shard_pinned_bytes.load(Ordering::Acquire), 0);
+
+        // Repinning under the held shard lock re-charges pinned_bytes once.
+        let replacement = shard.entries[&key.identity()].lease();
+        assert_eq!(pin.shard_pinned_bytes.load(Ordering::Acquire), 4);
         let replacement = if drop_replacement {
-            let replacement_drop = scope.spawn(move || drop(replacement));
-            let reached = wait_for_drop();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let replacement_drop = scope.spawn(move || {
+                drop(replacement);
+                tx2.send(()).unwrap();
+            });
+            let completed2 = rx2.recv_timeout(Duration::from_secs(5)).is_ok();
             drop(shard);
+            drop(admission);
             replacement_drop.join().unwrap();
-            assert!(reached, "replacement final drop did not reach the shard");
+            assert!(completed2, "replacement drop blocked on held locks");
             None
         } else {
             drop(shard);
+            drop(admission);
             Some(replacement)
         };
-        dropping.join().unwrap();
-        drop(admission);
-        assert_eq!(
-            repinned_bytes, 4,
-            "repinning must inherit the existing charge"
-        );
         assert_eq!(
             cache.snapshot().pinned_bytes,
             if drop_replacement { 0 } else { 4 }
@@ -237,10 +229,98 @@ fn final_drop_overlap(drop_replacement: bool) {
 
 #[test]
 fn final_drop_and_new_get_preserve_one_charge() {
-    final_drop_overlap(false);
+    final_drop_lock_free_and_repin(false);
 }
 
 #[test]
 fn overlapping_final_drops_release_the_charge_once() {
-    final_drop_overlap(true);
+    final_drop_lock_free_and_repin(true);
+}
+
+#[test]
+fn releasing_state_blocks_eviction_until_unpin_completes() {
+    let cache = SegmentCache::new(4);
+    let key = key(1, b"page");
+    let bytes = cache.insert(key, b"page".to_vec()).unwrap().into_bytes();
+    let payload = Arc::clone(&bytes.payload);
+    let pin = payload.pin.as_ref().unwrap();
+    drop(bytes);
+    assert_eq!(cache.snapshot().pinned_bytes, 0);
+
+    // Simulate an in-flight final drop between CAS -> RELEASING and store(UNPINNED).
+    let mut admission = cache.lock_admission();
+    let mut shard = cache.lock_shard(&key.identity());
+    pin.state.store(STATE_RELEASING, Ordering::Release);
+    let mut evicted = Vec::new();
+    shard.evict_bytes(4, &mut admission, &mut evicted);
+    assert_eq!(shard.entries.len(), 1);
+    assert!(evicted.is_empty());
+
+    // Once the drop finishes storing UNPINNED, eviction reclaims the entry cleanly
+    // and defers payload destruction into `evicted`.
+    pin.state.store(STATE_UNPINNED, Ordering::Release);
+    shard.evict_bytes(4, &mut admission, &mut evicted);
+    assert_eq!(shard.entries.len(), 0);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(admission.resident_bytes, 0);
+    drop(shard);
+    drop(admission);
+    drop(evicted);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+}
+
+#[test]
+fn concurrent_get_clone_drop_evict_preserves_pin_invariants() {
+    let cache = SegmentCache::new(4096);
+    let keys: Vec<_> = (0..64u64)
+        .map(|id| {
+            let payload = vec![id as u8; 128];
+            (key(id, &payload), payload)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for worker in 0..8usize {
+            let cache = &cache;
+            let keys = &keys;
+            scope.spawn(move || {
+                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (worker as u64 + 1);
+                for _ in 0..4_000 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let idx = (state as usize) % keys.len();
+                    let (cache_key, payload) = &keys[idx];
+                    match (state >> 16) % 4 {
+                        0 | 1 => {
+                            if let Some(lease) = cache.get(cache_key) {
+                                let cloned = lease.clone();
+                                assert_eq!(&*cloned, payload.as_slice());
+                                drop(lease);
+                                drop(cloned);
+                            } else {
+                                let _ = cache.insert(*cache_key, payload.clone());
+                            }
+                        }
+                        2 => {
+                            let _ = cache.insert(*cache_key, payload.clone());
+                        }
+                        _ => {
+                            let snap = cache.snapshot();
+                            assert!(
+                                snap.pinned_bytes <= snap.resident_bytes,
+                                "pinned {} exceeded resident {}",
+                                snap.pinned_bytes,
+                                snap.resident_bytes
+                            );
+                            assert!(snap.resident_bytes <= snap.capacity_bytes);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let final_snap = cache.snapshot();
+    assert_eq!(final_snap.pinned_bytes, 0);
+    assert!(final_snap.resident_bytes <= final_snap.capacity_bytes);
+    assert!(final_snap.eviction_count > 0);
 }

@@ -377,7 +377,8 @@ fn search_report_exposes_child_retriever_summary() {
     assert_eq!(vector.descriptor_pruned_count, 0);
     assert_eq!(vector.scalar_filtered_count, 0);
     assert_eq!(vector.reranked_candidate_count, 2);
-    assert_eq!(vector.raw_vector_bytes_read, 40);
+    // Resident DiskANN scores each graph candidate once without double-scoring in rerank_raw (#2209).
+    assert_eq!(vector.raw_vector_bytes_read, 24);
     assert_eq!(vector.index_covered_document_count, 3);
     assert_eq!(vector.index_candidate_document_count, 3);
     assert!(vector.index_coverage_complete);

@@ -22,6 +22,7 @@ use hawdb::{
 };
 use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PySequenceMethods, PyString, PyTuple};
 
 use crate::arrow_table;
@@ -599,6 +600,9 @@ pub struct QueryResult {
     cursor: usize,
     affected_rows: Option<usize>,
     counters: EngineQueryCounters,
+    /// Lazily interned Python column keys shared across every dict fetch and
+    /// `fetchone()`/`__next__()` call on this result.
+    column_keys: PyOnceLock<Vec<Py<PyString>>>,
 }
 
 impl QueryResult {
@@ -608,6 +612,7 @@ impl QueryResult {
             cursor: 0,
             affected_rows: None,
             counters: output.counters,
+            column_keys: PyOnceLock::new(),
         }
     }
 
@@ -619,31 +624,27 @@ impl QueryResult {
         }
     }
 
-    /// Converts rows `range` with `convert`, which receives the row's values
-    /// in column order and the interned column names.
-    fn convert_rows<'py, T>(
-        &self,
+    fn column_keys(&self, py: Python<'_>) -> &[Py<PyString>] {
+        self.column_keys.get_or_init(py, || {
+            self.rows
+                .schema()
+                .columns()
+                .iter()
+                .map(|name| PyString::intern(py, name).unbind())
+                .collect()
+        })
+    }
+
+    fn row_to_dict<'py>(
         py: Python<'py>,
-        range: Range<usize>,
-        mut convert: impl FnMut(&[Bound<'py, PyString>], QueryRowRef<'_>) -> PyResult<T>,
-    ) -> PyResult<Vec<T>> {
-        #[cfg(feature = "boundary-profiling")]
-        let _conversion =
-            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
-        // One key object per column, shared by every dict of this fetch.
-        let names = self
-            .rows
-            .schema()
-            .columns()
-            .iter()
-            .map(|name| PyString::new(py, name))
-            .collect::<Vec<_>>();
-        range
-            .map(|index| {
-                let row = self.rows.row(index).expect("row ordinal is in range");
-                convert(&names, row)
-            })
-            .collect()
+        keys: &[Py<PyString>],
+        row: QueryRowRef<'_>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (name, value) in keys.iter().zip(row.values()) {
+            dict.set_item(name.bind(py), value_to_py(py, value)?)?;
+        }
+        Ok(dict)
     }
 
     fn dicts<'py>(
@@ -651,13 +652,19 @@ impl QueryResult {
         py: Python<'py>,
         range: Range<usize>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        self.convert_rows(py, range, |names, row| {
-            let dict = PyDict::new(py);
-            for (name, value) in names.iter().zip(row.values()) {
-                dict.set_item(name, value_to_py(py, value)?)?;
-            }
-            Ok(dict)
-        })
+        #[cfg(feature = "boundary-profiling")]
+        let _conversion =
+            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.column_keys(py);
+        let mut out = Vec::with_capacity(range.len());
+        for index in range {
+            let row = self.rows.row(index).expect("row ordinal is in range");
+            out.push(Self::row_to_dict(py, keys, row)?);
+        }
+        Ok(out)
     }
 
     fn tuples<'py>(
@@ -665,14 +672,20 @@ impl QueryResult {
         py: Python<'py>,
         range: Range<usize>,
     ) -> PyResult<Vec<Bound<'py, PyTuple>>> {
-        self.convert_rows(py, range, |_, row| {
-            PyTuple::new(
+        #[cfg(feature = "boundary-profiling")]
+        let _conversion =
+            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
+        let mut out = Vec::with_capacity(range.len());
+        for index in range {
+            let row = self.rows.row(index).expect("row ordinal is in range");
+            out.push(PyTuple::new(
                 py,
                 row.values()
                     .map(|value| value_to_py(py, value))
                     .collect::<PyResult<Vec<_>>>()?,
-            )
-        })
+            )?);
+        }
+        Ok(out)
     }
 
     /// The next `size` rows from the cursor, clamped to the row count.
@@ -717,7 +730,17 @@ impl QueryResult {
 
     /// Returns the next row as a new dict, or None when exhausted.
     fn fetchone<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        Ok(self.fetchmany(py, 1)?.pop())
+        #[cfg(feature = "boundary-profiling")]
+        let _conversion =
+            crate::boundary_profile::PhaseTimer::start(crate::boundary_profile::Phase::Results);
+        if self.cursor >= self.rows.len() {
+            return Ok(None);
+        }
+        let keys = self.column_keys(py);
+        let row = self.rows.row(self.cursor).expect("row ordinal is in range");
+        let dict = Self::row_to_dict(py, keys, row)?;
+        self.cursor += 1;
+        Ok(Some(dict))
     }
 
     /// Returns up to `size` rows starting at the cursor, as new dicts.
@@ -1000,16 +1023,32 @@ impl Transaction {
             .map_err(|error| format_hawdb_error(&error))
     }
 
-    fn execute_batch(
+    fn execute_chunked_batch<P: Send>(
         &mut self,
         py: Python<'_>,
         rows: &Bound<'_, PyAny>,
-        mut execute: impl FnMut(&mut Self, &Bound<'_, PyAny>) -> PyResult<()>,
+        mut convert_row: impl FnMut(&Bound<'_, PyAny>) -> PyResult<P>,
+        mut execute_chunk: impl FnMut(&mut HawDBEmbedded, &[P]) -> PyResult<()>,
     ) -> PyResult<()> {
+        const EXECUTEMANY_CHUNK_ROWS: usize = 256;
         self.required()?;
-        let result = (|| {
-            for row in parameter_sequence(rows)?.try_iter()? {
-                execute(self, &row?)?;
+        let result = (|| -> PyResult<()> {
+            let mut iter = parameter_sequence(rows)?.try_iter()?;
+            let mut chunk = Vec::with_capacity(EXECUTEMANY_CHUNK_ROWS);
+            loop {
+                chunk.clear();
+                for _ in 0..EXECUTEMANY_CHUNK_ROWS {
+                    let Some(row) = iter.next() else {
+                        break;
+                    };
+                    chunk.push(convert_row(&row?)?);
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                let mut db = self.db.borrow_mut(py);
+                let embedded = db.required()?;
+                execute_chunk(embedded, &chunk)?;
             }
             Ok(())
         })();
@@ -1089,14 +1128,20 @@ impl Transaction {
         cypher: &str,
         rows: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        self.execute_batch(py, rows, |transaction, row| {
-            let params = py_dict_to_params(row.cast::<PyDict>()?)?;
-            let mut db = transaction.db.borrow_mut(py);
-            let embedded = db.required()?;
-            py.detach(|| embedded.transaction_query_with_params(cypher, &params))
-                .map(|_| ())
+        self.execute_chunked_batch(
+            py,
+            rows,
+            |row| py_dict_to_params(row.cast::<PyDict>()?),
+            |embedded, chunk| {
+                py.detach(|| {
+                    for params in chunk {
+                        embedded.transaction_query_with_params(cypher, params)?;
+                    }
+                    Ok(())
+                })
                 .map_err(|error| format_hawdb_error(&error))
-        })
+            },
+        )
     }
 
     /// Runs a batch of SQL bindings without committing the outer transaction.
@@ -1107,18 +1152,22 @@ impl Transaction {
         sql: &str,
         rows: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        self.execute_batch(py, rows, |transaction, row| {
-            let params = py_sequence_to_params(parameter_sequence(row)?)?;
-            let mut db = transaction.db.borrow_mut(py);
-            let embedded = db.required()?;
-            py.detach(|| {
-                embedded.transaction_query_sql_request_admitted(
-                    SqlQueryRequest::new(sql).with_params(&params),
-                )
-            })
-            .map(|_| ())
-            .map_err(|error| format_embedded_error(&error))
-        })
+        self.execute_chunked_batch(
+            py,
+            rows,
+            |row| py_sequence_to_params(parameter_sequence(row)?),
+            |embedded, chunk| {
+                py.detach(|| {
+                    for params in chunk {
+                        embedded.transaction_query_sql_request_admitted(
+                            SqlQueryRequest::new(sql).with_params(params),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(|error| format_embedded_error(&error))
+            },
+        )
     }
 
     /// Publishes every staged statement as one durable commit and closes

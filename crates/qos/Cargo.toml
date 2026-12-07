@@ -9,9 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-hawdb-core = { path = "../core", version = "0.42.0" }
-hawdb-util = { path = "../util", version = "0.42.0" }
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+hawdb-core = { path = "../core", version = "0.45.0" }
+hawdb-util = { path = "../util", version = "0.45.0" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -20,6 +19,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }
 
@@ -29,3 +29,7 @@ loom = "0.7"
 [features]
 default = []
 loom-tests = []
+
+[[bench]]
+name = "governor_hotpath"
+harness = false

@@ -34,9 +34,11 @@ pub(super) fn stream_node_scan_batches(
         "NodeScanExec output",
         context.memory.batch_payload_bytes,
     );
-    let mut predicate = |binding: &Binding| match filter {
-        Some((predicate, _)) => evaluate_predicate_observed(
-            predicate,
+    let prepared_predicate = filter.map(|(predicate, _)| {
+        crate::expression::PreparedPredicate::new(predicate, context.catalog)
+    });
+    let mut predicate = |binding: &Binding| match prepared_predicate.as_ref() {
+        Some(predicate) => predicate.evaluate_with_context(
             context.catalog,
             context.store,
             binding,
@@ -78,6 +80,16 @@ pub(super) fn stream_node_projection_scan_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_node_projection_scan_batches_filtered(spec, context, execution_limit, None, emit)
+}
+
+pub(super) fn stream_node_projection_scan_batches_filtered(
+    spec: NodeProjectionScanSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    post_filter: Option<crate::scan::BindingPredicate<'_>>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context
         .kernel_context()
         .source_account("NodeProjectionScanExec");
@@ -86,7 +98,7 @@ pub(super) fn stream_node_projection_scan_batches(
         "NodeProjectionScanExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_node_projection_scan_batches(
+    crate::scan::stream_node_projection_scan_batches_filtered(
         spec,
         NodeScanContext {
             catalog: context.catalog,
@@ -100,6 +112,7 @@ pub(super) fn stream_node_projection_scan_batches(
             task_context: context.task_context,
         },
         context.observer,
+        post_filter,
         emit,
     )
 }
@@ -113,17 +126,35 @@ pub(super) fn stream_index_node_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_seek_batches_filtered(
+        crate::scan::IndexNodeSeekSpec {
+            variable,
+            label,
+            property,
+            values,
+        },
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_index_node_seek_batches_filtered(
+    spec: crate::scan::IndexNodeSeekSpec<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context.kernel_context().source_account("IndexNodeSeekExec");
     let batch_memory_account = context.memory_ledger.account(
         QueryMemoryClass::PipelineBatch,
         "IndexNodeSeekExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_index_node_seek_batches(
-        variable,
-        label,
-        property,
-        values,
+    crate::scan::stream_index_node_seek_batches_filtered(
+        spec,
         NodeScanContext {
             catalog: context.catalog,
             store: context.store,
@@ -136,6 +167,7 @@ pub(super) fn stream_index_node_seek_batches(
             task_context: context.task_context,
         },
         context.observer,
+        predicate,
         emit,
     )
 }
@@ -148,6 +180,26 @@ pub(super) fn stream_index_node_union_seek_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
+    stream_index_node_union_seek_batches_filtered(
+        variable,
+        label,
+        branches,
+        context,
+        execution_limit,
+        &mut |_| Ok(true),
+        emit,
+    )
+}
+
+pub(super) fn stream_index_node_union_seek_batches_filtered(
+    variable: &str,
+    label: &str,
+    branches: &[hawdb_plan_cypher::ExactPropertySeekBranch],
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_account = context
         .kernel_context()
         .source_account("IndexNodeUnionSeekExec");
@@ -156,7 +208,7 @@ pub(super) fn stream_index_node_union_seek_batches(
         "IndexNodeUnionSeekExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_index_node_union_seek_batches(
+    crate::scan::stream_index_node_union_seek_batches_filtered(
         variable,
         label,
         branches,
@@ -172,16 +224,18 @@ pub(super) fn stream_index_node_union_seek_batches(
             task_context: context.task_context,
         },
         context.observer,
+        predicate,
         emit,
     )
 }
 
-pub(super) fn stream_node_access_batches(
+pub(super) fn stream_node_access_batches_filtered(
     variable: &str,
     label: &str,
     access: &hawdb_plan_cypher::NodeProjectionAccess,
     context: BatchReadContext<'_>,
     execution_limit: ExecutionLimit,
+    predicate: &mut dyn FnMut(&Binding) -> Result<bool>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let memory_account = context.kernel_context().source_account("IndexNodeScanExec");
@@ -190,7 +244,7 @@ pub(super) fn stream_node_access_batches(
         "IndexNodeScanExec output",
         context.memory.batch_payload_bytes,
     );
-    crate::scan::stream_node_access_batches(
+    crate::scan::stream_node_access_batches_filtered(
         variable,
         label,
         access,
@@ -205,6 +259,7 @@ pub(super) fn stream_node_access_batches(
             batch_rows: context.memory.batch_rows.get(),
             task_context: context.task_context,
         },
+        predicate,
         emit,
     )
 }
@@ -586,8 +641,13 @@ pub(super) fn stream_adjacency_exists_batches(
                 _ => false,
             };
             if exists {
-                filtered.reserve_before_allocation()?;
-                filtered.push(binding);
+                let bytes = binding_memory_bytes(&binding);
+                if filtered.reserve_row_before_allocation(bytes, &mut emit_filtered)?
+                    == BatchControl::Stop
+                {
+                    return Ok(BatchControl::Stop);
+                }
+                filtered.push_admitted(binding, bytes);
                 if filtered.is_full() && filtered.emit(&mut emit_filtered)? == BatchControl::Stop {
                     return Ok(BatchControl::Stop);
                 }
@@ -684,6 +744,7 @@ pub(super) fn stream_adjacency_expand_batches(
     let mut output_lease = output_account.reserve(0)?;
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
+    let mut output_spare_slot_bytes = 0usize;
     let mut expand_batch = |batch: BindingBatch| -> Result<BatchControl> {
         runtime_checkpoint(context.task_context)?;
         for binding in batch {
@@ -705,6 +766,7 @@ pub(super) fn stream_adjacency_expand_batches(
                 graph_expansion: &mut graph_expansion,
                 output: &mut output,
                 output_bytes: &mut output_bytes,
+                output_spare_slot_bytes: &mut output_spare_slot_bytes,
                 output_lease: &mut output_lease,
                 emit,
             };
@@ -989,6 +1051,7 @@ struct ExpandBatchConsumer<'a, 'context> {
     graph_expansion: &'a mut GraphExpansionExecutionState,
     output: &'a mut Vec<Binding>,
     output_bytes: &'a mut usize,
+    output_spare_slot_bytes: &'a mut usize,
     output_lease: &'a mut crate::QueryMemoryLease,
     emit: &'a mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 }
@@ -1030,16 +1093,20 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             }
             .into());
         }
+        let mut net_candidate_bytes =
+            crate::pipeline::net_binding_row_bytes(candidate_bytes, *self.output_spare_slot_bytes);
         if !self.output.is_empty()
             && (self.output.len() == self.context.memory.batch_rows.get()
-                || self.output_bytes.saturating_add(candidate_bytes) > batch_payload_bytes)
+                || self.output_bytes.saturating_add(net_candidate_bytes) > batch_payload_bytes)
         {
             let emitted = std::mem::take(self.output);
             self.output_lease.reset();
             *self.output_bytes = 0;
+            *self.output_spare_slot_bytes = 0;
             if (self.emit)(emitted)? == BatchControl::Stop {
                 return Ok(ScanControl::Stop);
             }
+            net_candidate_bytes = candidate_bytes;
         }
         // A downstream callback may cancel while accepting the previous batch.
         // Check again before admitting or constructing the next output row.
@@ -1052,7 +1119,7 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
         }
         // The lazy constructor cannot run until its complete retained output
         // allocation is charged. This same lease then owns the buffered row.
-        self.output_lease.grow(candidate_bytes)?;
+        self.output_lease.grow(net_candidate_bytes)?;
         let mut candidate = create();
         if scoring {
             crate::scoring::advance_seed_hop(
@@ -1066,8 +1133,15 @@ impl crate::scan::ExpandedBindingConsumer for ExpandBatchConsumer<'_, '_> {
             crate::binding::binding_payload_bytes(&candidate.binding),
             payload_bytes
         );
-        *self.output_bytes = self.output_bytes.saturating_add(candidate_bytes);
-        crate::pipeline::reserve_binding_slot(self.output);
+        *self.output_bytes = self.output_bytes.saturating_add(net_candidate_bytes);
+        crate::pipeline::consume_or_grow_binding_slot_for_lease(
+            self.output,
+            self.context.memory.batch_rows.get(),
+            batch_payload_bytes,
+            self.output_bytes,
+            self.output_lease,
+            self.output_spare_slot_bytes,
+        );
         self.output.push(candidate.binding);
         Ok(
             if self
@@ -1162,6 +1236,7 @@ mod expand_output_tests {
             };
             let mut output = Vec::new();
             let mut output_bytes = 0;
+            let mut output_spare_slot_bytes = 0;
             if buffered {
                 let buffered_row = Binding::scalar("v", Value::Null);
                 output_bytes = binding_memory_bytes(&buffered_row);
@@ -1177,6 +1252,7 @@ mod expand_output_tests {
                     graph_expansion: &mut graph_expansion,
                     output: &mut output,
                     output_bytes: &mut output_bytes,
+                    output_spare_slot_bytes: &mut output_spare_slot_bytes,
                     output_lease: &mut lease,
                     emit: &mut emit,
                 };

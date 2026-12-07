@@ -280,7 +280,7 @@ impl Database {
 
     /// The runtime governor memory capacity that [`Self::checkpoint_context`]
     /// and [`Self::settle_pending_schema_checkpoints_context`] need (#2070):
-    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] (17,949,600 bytes
+    /// [`crate::CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES`] (67,108,864 bytes
     /// with the default configuration), the fixed 64 KiB owner charge plus
     /// the rest of the floor. It is the same requirement as an automatic
     /// checkpoint round's, and the same on [`crate::ConcurrentDatabase`] and

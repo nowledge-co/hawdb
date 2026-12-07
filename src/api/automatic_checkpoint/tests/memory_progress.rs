@@ -38,6 +38,12 @@ fn fixed_memory_budget_advances_two_generations_without_accumulating_unused_rese
         add(&mut store, &mut catalog, id);
     }
     let control = Arc::new(Control::default());
+    // Keep the constrained-budget progress scenario reachable when the
+    // production admission floor exceeds this fixture's 32 MiB budget.
+    control.lock().unwrap().floor_for_test = Some(
+        hawdb_storage::canonical::CanonicalCheckpointWriterFloor::DEFAULT.total()
+            + OWNER_MEMORY_BYTES,
+    );
     let resources = governor(32 * 1024 * 1024);
     assert!(
         store.checkpoint_candidate_admission_bytes().unwrap()

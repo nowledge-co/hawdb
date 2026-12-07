@@ -116,6 +116,7 @@ fn stream_node_column_lookup_batches(
     let mut output_lease = output_account.reserve(0)?;
     let mut output = Vec::new();
     let mut output_bytes = 0usize;
+    let mut output_spare_slot_bytes = 0usize;
     let mut emitted = 0usize;
     let control = execute_prepared_binding_batches(
         BatchPlanRef::descendant(input),
@@ -153,26 +154,39 @@ fn stream_node_column_lookup_batches(
                         context.memory.batch_payload_bytes
                     )));
                 }
+                let mut net_bytes =
+                    crate::pipeline::net_binding_row_bytes(bytes, output_spare_slot_bytes);
                 if !output.is_empty()
-                    && output_bytes.saturating_add(bytes) > context.memory.batch_payload_bytes.get()
+                    && output_bytes.saturating_add(net_bytes)
+                        > context.memory.batch_payload_bytes.get()
                 {
                     let control = emit(std::mem::take(&mut output));
                     output_lease.reset();
                     output_bytes = 0;
+                    output_spare_slot_bytes = 0;
                     if control? == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
                     }
+                    net_bytes = bytes;
                 }
-                output_lease.grow(bytes)?;
+                output_lease.grow(net_bytes)?;
                 drop(permit);
-                output_bytes = output_bytes.saturating_add(bytes);
-                crate::pipeline::reserve_binding_slot(&mut output);
+                output_bytes = output_bytes.saturating_add(net_bytes);
+                crate::pipeline::consume_or_grow_binding_slot_for_lease(
+                    &mut output,
+                    context.memory.batch_rows.get(),
+                    context.memory.batch_payload_bytes.get(),
+                    &mut output_bytes,
+                    &mut output_lease,
+                    &mut output_spare_slot_bytes,
+                );
                 output.push(binding);
                 emitted = emitted.saturating_add(1);
                 if output.len() == context.memory.batch_rows.get() {
                     let control = emit(std::mem::take(&mut output));
                     output_lease.reset();
                     output_bytes = 0;
+                    output_spare_slot_bytes = 0;
                     if control? == BatchControl::Stop {
                         return Ok(BatchControl::Stop);
                     }

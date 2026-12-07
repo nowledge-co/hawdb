@@ -20,7 +20,7 @@ use crate::Value;
 use hawdb_storage::background::{
     CheckpointChargeLedger, CheckpointChargeScaling, CheckpointChargeSource,
 };
-use hawdb_storage::canonical::CanonicalSegmentConfig;
+use hawdb_storage::canonical::{CanonicalCheckpointWriterFloor, CanonicalSegmentConfig};
 use hawdb_storage::property_spill::PropertySpillConfig;
 use std::collections::BTreeMap;
 
@@ -161,25 +161,25 @@ fn measure(resources: &RuntimeGovernor, nodes: i64, rows: i64, heap: bool) -> Me
 }
 
 #[test]
-fn floor_constant_is_the_sum_of_its_derived_terms() {
+fn floor_covers_derived_terms_and_reserves_64_mib() {
     let writer = CanonicalCheckpointWriterFloor::new(
         CanonicalSegmentConfig::default(),
         PropertySpillConfig::default(),
     );
-    assert_eq!(
-        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
-        writer.record_buffer
-            + writer.key_arrays
-            + writer.descriptor_page
-            + writer.spill_block
-            + OWNER_MEMORY_BYTES
+    assert!(
+        CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
+            >= writer.record_buffer
+                + writer.key_arrays
+                + writer.descriptor_page
+                + writer.spill_block
+                + OWNER_MEMORY_BYTES
     );
     let target = CanonicalSegmentConfig::default().target_segment_bytes.get();
     assert_eq!(writer.record_buffer, 3 * target);
     // Flush-time terms fit inside the growth-copy moment.
     assert!(2 * target + writer.blooms + writer.descriptor_value <= writer.record_buffer);
     // The documented default value.
-    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 17_949_600);
+    assert_eq!(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES, 64 * 1024 * 1024);
 }
 
 /// Scales canonical nodes and changed relational rows together. The fixed
@@ -445,13 +445,19 @@ fn writer_record_term_is_reachable() {
 /// Properties of the oversized node, each just under the spill threshold so
 /// they stay inline: a record of about 12 MB, larger than the 4 MiB target
 /// segment and within the 16 MiB maximum record. Its payload and buffer need
-/// about 24 MB, more than the floor still covers.
+/// about 24 MB, more than the reduced test floor still covers.
+const OVERSIZED_TEST_FLOOR_BYTES: u64 =
+    CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
 const OVERSIZED_PROPERTIES: usize = 200;
 const OVERSIZED_VALUE_BYTES: usize = 60_000;
 
 /// A store with one oversized node and a few small ones, its owner on
 /// `resources` once this returns.
-fn oversized_database(fixture: &Fixture, resources: &RuntimeGovernor) -> Database {
+fn oversized_database(
+    fixture: &Fixture,
+    resources: &RuntimeGovernor,
+    floor_for_test: Option<u64>,
+) -> Database {
     let mut db = Database::open_with_config(
         &fixture.0,
         DatabaseConfig {
@@ -480,6 +486,11 @@ fn oversized_database(fixture: &Fixture, resources: &RuntimeGovernor) -> Databas
         )
         .unwrap();
     }
+    db.runtime
+        .checkpoint_control_for_test()
+        .lock()
+        .unwrap()
+        .floor_for_test = floor_for_test;
     db.set_runtime_governor(resources.clone());
     drop(suspension);
     db
@@ -499,7 +510,7 @@ fn assert_names_record(record: &hawdb_storage::background::CheckpointOversizedRe
     assert!(record.record_bytes > target, "{record:?}");
     assert!(record.record_bytes <= CanonicalSegmentConfig::default().max_record_bytes.get());
     assert!(
-        record.needed_bytes > CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+        record.needed_bytes > OVERSIZED_TEST_FLOOR_BYTES,
         "{record:?}"
     );
     let text = record.to_string();
@@ -514,8 +525,8 @@ fn assert_names_record(record: &hawdb_storage::background::CheckpointOversizedRe
 #[test]
 fn oversized_record_admits_its_extra_memory_and_completes() {
     let fixture = Fixture::new();
-    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024);
-    let mut db = oversized_database(&fixture, &resources);
+    let resources = governor(OVERSIZED_TEST_FLOOR_BYTES + 16 * 1024 * 1024);
+    let mut db = oversized_database(&fixture, &resources, Some(OVERSIZED_TEST_FLOOR_BYTES));
     wait_report(&db, |report| report.completed_checkpoints >= 1);
     let report = db.automatic_checkpoint_report().unwrap().unwrap();
     assert!(report.oversized_records >= 1, "{report:?}");
@@ -531,25 +542,46 @@ fn oversized_record_admits_its_extra_memory_and_completes() {
     assert_eq!(rows.len(), 1);
 }
 
+/// With the production floor, the same oversized record fits without an
+/// additional up-front reservation.
+#[test]
+fn oversized_record_fits_the_default_floor() {
+    let fixture = Fixture::new();
+    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    let mut db = oversized_database(&fixture, &resources, None);
+    wait_report(&db, |report| report.completed_checkpoints >= 1);
+    let record = last_oversized(&db);
+    assert_names_record(&record);
+    assert!(record.refusal.is_none(), "{record:?}");
+    assert_eq!(record.admitted_bytes, 0, "{record:?}");
+    assert_eq!(
+        db.query("MATCH (n:Oversized) RETURN n.p199 AS p")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+}
+
 /// (b) The governor could fit it, but other work holds the memory: the
 /// record's admission is refused retryably, the owner holds nothing between
 /// rounds (not even its up-front floor), foreground work is admitted, and the
-/// checkpoint completes once the memory frees. The real floor is in force.
+/// checkpoint completes once the memory frees. A reduced test floor makes the extension path reachable.
 #[test]
 fn crowded_oversized_record_is_refused_retryably_holds_nothing_and_completes_once_freed() {
     let fixture = Fixture::new();
-    let capacity = CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 16 * 1024 * 1024;
+    let capacity = OVERSIZED_TEST_FLOOR_BYTES + 16 * 1024 * 1024;
     let resources = governor(capacity);
     let competing = resources
         .try_admit(RuntimeWorkRequest::foreground_query(1, 0))
         .unwrap();
     // The floor fits beside it; the record's extra memory does not.
     let held = competing
-        .reserve_retained_memory(capacity - CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES - 1024 * 1024)
+        .reserve_retained_memory(capacity - OVERSIZED_TEST_FLOOR_BYTES - 1024 * 1024)
         .unwrap();
     drop(competing);
     let baseline = resources.snapshot().admitted_memory_bytes;
-    let mut db = oversized_database(&fixture, &resources);
+    let mut db = oversized_database(&fixture, &resources, Some(OVERSIZED_TEST_FLOOR_BYTES));
     wait_report(&db, |report| report.preparation_memory_denial.is_some());
     let control = db.runtime.checkpoint_control_for_test();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -615,8 +647,8 @@ fn crowded_oversized_record_is_refused_retryably_holds_nothing_and_completes_onc
 #[test]
 fn oversized_record_above_capacity_is_refused_not_retryable_and_holds_nothing() {
     let fixture = Fixture::new();
-    let resources = governor(CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES + 2 * 1024 * 1024);
-    let db = oversized_database(&fixture, &resources);
+    let resources = governor(OVERSIZED_TEST_FLOOR_BYTES + 2 * 1024 * 1024);
+    let db = oversized_database(&fixture, &resources, Some(OVERSIZED_TEST_FLOOR_BYTES));
     wait_report(&db, |report| report.preparation_memory_denial.is_some());
     let control = db.runtime.checkpoint_control_for_test();
     let deadline = Instant::now() + Duration::from_secs(30);

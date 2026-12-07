@@ -133,6 +133,18 @@ pub fn stream_projection_batches(
         context.task_context,
         context.observer,
     )?;
+    let working = context.source_account("ProjectExec expressions");
+    let preserves_annotations = context.observer.seed_graph_scoring_input().is_some();
+    let unique_names = !items.iter().enumerate().any(|(index, item)| {
+        items[..index]
+            .iter()
+            .any(|previous| previous.name == item.name)
+    });
+    let fast_preparation_bytes = (unique_names && !preserves_annotations)
+        .then(|| crate::expression::projection_preparation_bytes(items, None));
+    let has_column_transfers = items
+        .iter()
+        .any(|item| matches!(item.expression, ProjectionExpression::Column(_)));
     let emitted = Cell::new(0usize);
     source.execute(input, execution_limit, &mut |batch| {
         let mut projected = TransformBatchBuilder::new(
@@ -142,7 +154,7 @@ pub fn stream_projection_batches(
                 items,
                 &batch,
                 context.memory.batch_payload_bytes,
-                context.observer.seed_graph_scoring_input().is_some(),
+                preserves_annotations,
             ),
             context.memory_ledger,
         )?;
@@ -154,57 +166,143 @@ pub fn stream_projection_batches(
             }
             Ok(control)
         };
-        let working = context.source_account("ProjectExec expressions");
-        for binding in batch {
-            runtime_checkpoint(context.task_context)?;
-            let (mut values, mut layout) =
-                prepare_projection_values(items, &binding, context, &working, &prepared)?;
-            let mut bytes = binding_memory_bytes_with_values(
-                &binding,
-                values
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_ref())),
-            );
-            if bytes <= context.memory.batch_payload_bytes.get()
-                && projected.would_exceed_payload(bytes)
-                && !projected.is_empty()
-            {
-                // Preparation belongs to the next row, not the emitted batch.
-                // Release it before crossing the consumer boundary; these pure
-                // expressions can be prepared again only if the consumer continues.
-                drop(values);
-                drop(layout);
-                if projected.emit(&mut emit_projected)? == BatchControl::Stop {
+        if let Some(prep_bytes) = fast_preparation_bytes {
+            let graph = context.expression_graph();
+            for mut binding in batch {
+                runtime_checkpoint(context.task_context)?;
+                let mut layout = working.reserve(prep_bytes)?;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(prepared.evaluate_in_graph(
+                        &item.expression,
+                        context.catalog,
+                        &binding,
+                        Some(&working),
+                        context.observer,
+                        graph.as_ref(),
+                    )?);
+                }
+                let mut bytes = binding_memory_bytes_with_values(
+                    &binding,
+                    items
+                        .iter()
+                        .zip(&values)
+                        .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                );
+                if bytes <= context.memory.batch_payload_bytes.get()
+                    && projected.would_exceed_payload(bytes)
+                    && !projected.is_empty()
+                {
+                    drop(values);
+                    drop(layout);
+                    if projected.emit(&mut emit_projected)? == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                    layout = working.reserve(prep_bytes)?;
+                    values = Vec::with_capacity(items.len());
+                    for item in items {
+                        values.push(prepared.evaluate_in_graph(
+                            &item.expression,
+                            context.catalog,
+                            &binding,
+                            Some(&working),
+                            context.observer,
+                            graph.as_ref(),
+                        )?);
+                    }
+                    bytes = binding_memory_bytes_with_values(
+                        &binding,
+                        items
+                            .iter()
+                            .zip(&values)
+                            .map(|(item, value)| (item.name.as_str(), value.as_ref())),
+                    );
+                }
+                if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
+                    == BatchControl::Stop
+                {
                     return Ok(BatchControl::Stop);
                 }
-                (values, layout) =
+                runtime_checkpoint(context.task_context)?;
+                let owned = if has_column_transfers {
+                    let planned_sources =
+                        plan_unique_projection_values(items, values, &binding.values);
+                    drop(layout);
+                    finish_unique_projection_values(planned_sources, &mut binding.values)
+                } else {
+                    let mut output = BTreeMap::new();
+                    for (item, value) in items.iter().zip(values) {
+                        output.insert(item.name.clone(), value.into_owned());
+                    }
+                    drop(layout);
+                    output
+                };
+                projected.push_admitted(
+                    Binding {
+                        values: owned,
+                        nodes: binding.nodes,
+                        relationships: binding.relationships,
+                    },
+                    bytes,
+                );
+                if projected.is_full() && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                {
+                    return Ok(BatchControl::Stop);
+                }
+            }
+        } else {
+            for binding in batch {
+                runtime_checkpoint(context.task_context)?;
+                let (mut values, mut layout) =
                     prepare_projection_values(items, &binding, context, &working, &prepared)?;
-                bytes = binding_memory_bytes_with_values(
+                let mut bytes = binding_memory_bytes_with_values(
                     &binding,
                     values
                         .iter()
                         .map(|(name, value)| (name.as_str(), value.as_ref())),
                 );
-            }
-            if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
-                == BatchControl::Stop
-            {
-                return Ok(BatchControl::Stop);
-            }
-            runtime_checkpoint(context.task_context)?;
-            let sources = claim_projection_values(values, &binding.values);
-            drop(layout);
-            let values = owned_projection_values(sources, binding.values);
-            projected.push_admitted(
-                Binding {
-                    values,
-                    nodes: binding.nodes,
-                    relationships: binding.relationships,
-                },
-                bytes,
-            );
-            if projected.is_full() && projected.emit(&mut emit_projected)? == BatchControl::Stop {
-                return Ok(BatchControl::Stop);
+                if bytes <= context.memory.batch_payload_bytes.get()
+                    && projected.would_exceed_payload(bytes)
+                    && !projected.is_empty()
+                {
+                    // Preparation belongs to the next row, not the emitted batch.
+                    // Release it before crossing the consumer boundary; these pure
+                    // expressions can be prepared again only if the consumer continues.
+                    drop(values);
+                    drop(layout);
+                    if projected.emit(&mut emit_projected)? == BatchControl::Stop {
+                        return Ok(BatchControl::Stop);
+                    }
+                    (values, layout) =
+                        prepare_projection_values(items, &binding, context, &working, &prepared)?;
+                    bytes = binding_memory_bytes_with_values(
+                        &binding,
+                        values
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value.as_ref())),
+                    );
+                }
+                if projected.reserve_row_before_allocation(bytes, &mut emit_projected)?
+                    == BatchControl::Stop
+                {
+                    return Ok(BatchControl::Stop);
+                }
+                runtime_checkpoint(context.task_context)?;
+                let sources = claim_projection_values(values, &binding.values);
+                drop(layout);
+                let values = owned_projection_values(sources, binding.values);
+                projected.push_admitted(
+                    Binding {
+                        values,
+                        nodes: binding.nodes,
+                        relationships: binding.relationships,
+                    },
+                    bytes,
+                );
+                if projected.is_full() && projected.emit(&mut emit_projected)? == BatchControl::Stop
+                {
+                    return Ok(BatchControl::Stop);
+                }
             }
         }
         if !projected.is_empty() && projected.emit(&mut emit_projected)? == BatchControl::Stop {
@@ -216,6 +314,62 @@ pub fn stream_projection_batches(
             BatchControl::Continue
         })
     })
+}
+
+fn plan_unique_projection_values<'a>(
+    items: &'a [Projection],
+    values: Vec<ProjectedValue<'_>>,
+    input: &BTreeMap<String, Value>,
+) -> Vec<(&'a str, Option<Value>, Option<&'a str>)> {
+    let mut claimed_cols: Vec<&'a str> = Vec::new();
+    let mut owned_sources = Vec::with_capacity(values.len());
+    for (item, value) in items.iter().zip(values) {
+        let movable = value.lent().is_some_and(|borrowed| {
+            !matches!(
+                borrowed,
+                Value::Null
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Decimal(_)
+                    | Value::Uuid(_)
+                    | Value::Date(_)
+                    | Value::LocalTime(_)
+                    | Value::LocalDateTime(_)
+                    | Value::DateTime(_)
+            )
+        });
+        if movable
+            && let ProjectionExpression::Column(col_name) = &item.expression
+            && !claimed_cols.contains(&col_name.as_str())
+            && value
+                .lent()
+                .zip(input.get(col_name))
+                .is_some_and(|(a, b)| std::ptr::eq(a, b))
+        {
+            claimed_cols.push(col_name.as_str());
+            owned_sources.push((item.name.as_str(), None, Some(col_name.as_str())));
+        } else {
+            owned_sources.push((item.name.as_str(), Some(value.into_owned()), None));
+        }
+    }
+    owned_sources
+}
+
+fn finish_unique_projection_values(
+    owned_sources: Vec<(&str, Option<Value>, Option<&str>)>,
+    input: &mut BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut output = BTreeMap::new();
+    for (name, direct, move_col) in owned_sources {
+        let value = match (direct, move_col) {
+            (Some(value), _) => value,
+            (None, Some(col_name)) => input.remove(col_name).expect("checked input column exists"),
+            (None, None) => unreachable!(),
+        };
+        output.insert(name.to_owned(), value);
+    }
+    output
 }
 
 /// Where an admitted projection value comes from once the input row is owned.

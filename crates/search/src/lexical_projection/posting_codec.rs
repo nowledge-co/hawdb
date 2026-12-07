@@ -57,29 +57,49 @@ fn get_varint(input: &[u8], position: &mut usize) -> Result<u64> {
 fn pack(values: &[u32; BLOCK_LEN], output: &mut Vec<u8>) -> u8 {
     let packer = BitPacker4x::new();
     let width = packer.num_bits(values);
-    let mut bytes = [0u8; BLOCK_LEN * 4];
-    let size = packer.compress(values, &mut bytes, width);
-    for word in bytes[..size].as_chunks::<4>().0.iter() {
-        output.extend_from_slice(&u32::from_ne_bytes(*word).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        let start = output.len();
+        let compressed_len = usize::from(width) * 16;
+        output.resize(start + compressed_len, 0);
+        let size = packer.compress(values, &mut output[start..], width);
+        debug_assert_eq!(size, compressed_len);
+        width
     }
-    width
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = [0u8; BLOCK_LEN * 4];
+        let size = packer.compress(values, &mut bytes, width);
+        for word in bytes[..size].as_chunks::<4>().0.iter() {
+            output.extend_from_slice(&u32::from_ne_bytes(*word).to_le_bytes());
+        }
+        width
+    }
 }
 
 fn unpack(input: &[u8], width: u8, output: &mut [u32; BLOCK_LEN]) -> Result<()> {
     if width > 32 || input.len() != usize::from(width) * 16 {
         return Err("invalid bitpack extent");
     }
-    let mut native = [0u8; BLOCK_LEN * 4];
-    for (source, target) in input
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(native.as_chunks_mut::<4>().0.iter_mut())
+    #[cfg(target_endian = "little")]
     {
-        target.copy_from_slice(&u32::from_le_bytes(*source).to_ne_bytes());
+        BitPacker4x::new().decompress(input, output, width);
+        Ok(())
     }
-    BitPacker4x::new().decompress(&native[..input.len()], output, width);
-    Ok(())
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut native = [0u8; BLOCK_LEN * 4];
+        for (source, target) in input
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(native.as_chunks_mut::<4>().0.iter_mut())
+        {
+            target.copy_from_slice(&u32::from_le_bytes(*source).to_ne_bytes());
+        }
+        BitPacker4x::new().decompress(&native[..input.len()], output, width);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -161,17 +181,31 @@ pub(super) fn decode_prefix(bytes: &[u8]) -> Result<(Vec<Posting>, usize)> {
 }
 
 /// Append a validated frame without discarding the caller's reusable capacity.
+#[cfg(test)]
 pub(super) fn decode_prefix_into(bytes: &[u8], output: &mut Vec<Posting>) -> Result<usize> {
+    let header = parse_header(bytes)?;
+    decode_with_header_into(bytes, header, output)
+}
+
+/// Append a validated frame whose 32-byte header was already parsed.
+pub(super) fn decode_with_header_into(
+    bytes: &[u8],
+    header: FrameHeader,
+    output: &mut Vec<Posting>,
+) -> Result<usize> {
     let start = output.len();
-    let result = decode_frame(bytes, output);
+    let result = decode_frame_with_header(bytes, header, output);
     if result.is_err() {
         output.truncate(start);
     }
     result
 }
 
-fn decode_frame(bytes: &[u8], output: &mut Vec<Posting>) -> Result<usize> {
-    let header = parse_header(bytes)?;
+fn decode_frame_with_header(
+    bytes: &[u8],
+    header: FrameHeader,
+    output: &mut Vec<Posting>,
+) -> Result<usize> {
     let count = header.count;
     let mode = header.mode;
     let doc_bits = header.doc_bits;

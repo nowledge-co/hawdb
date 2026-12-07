@@ -47,11 +47,12 @@ limitations under the License.
       <label for="query">Cypher query</label>
       <textarea id="query" spellcheck="false">CREATE (:Memory {id: 9223372036854775807, title: 'Browser memory'})-[:MENTIONS]-&gt;(:Entity {name: 'HawDB'})</textarea>
       <button type="submit" disabled>Run query</button>
+      <button type="button" id="reset" disabled>New instance</button>
       <span id="status" role="status" aria-live="polite">Loading HawDB…</span>
     </form>
     <h2>Result</h2>
     <pre id="result" aria-label="Query result">No query submitted.</pre>
-    <p>No persistence, search extensions, or database server. Reload after a Worker failure. <a href="https://github.com/nowledge-co/hawdb/blob/main/docs/WASM.md">Build instructions and supported scope</a></p>
+    <p>No persistence, search extensions, or database server. Choose New instance or reload after a Worker failure. <a href="https://github.com/nowledge-co/hawdb/blob/main/docs/WASM.md">Build instructions and supported scope</a></p>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

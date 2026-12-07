@@ -173,8 +173,10 @@ fn candidate_name_taken(error: &io::Error, exists: impl FnOnce() -> bool) -> boo
 /// Unix persists the directory entry after rename. Windows retains a counted,
 /// write-capable candidate handle across the standard library's atomic rename
 /// and synchronizes that handle afterward. An open destination reader keeps its
-/// old publication. The parent-directory barrier is also requested on Windows;
-/// its namespace durability remains a separate platform qualification requirement.
+/// old publication. The parent-directory barrier is also requested on Windows
+/// (`FlushFileBuffers` on the directory handle, see `sync_directory`); whether
+/// NTFS makes the rename durable across power loss with it is not qualified on
+/// hardware (#2184).
 pub fn durable_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(test)]
     inject_durable_replace_failure(destination)?;
@@ -318,7 +320,11 @@ pub(crate) fn sync_directory_with_context(
         // requires GENERIC_WRITE. A read-only handle or a silent no-op cannot
         // establish a namespace barrier. Unsupported filesystems and denied
         // permissions must propagate instead of acknowledging a publication.
-        // API success alone does not qualify Windows namespace persistence.
+        // The power-loss recorder treats this flush as a directory barrier,
+        // as `fsync` on Unix, and Windows checkpoints leave the same bounded
+        // pending namespace state as Linux (#2184). Whether NTFS makes a
+        // rename durable across power loss after it is a known limitation,
+        // not qualified on hardware.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         let mut options = fs::OpenOptions::new();
         options

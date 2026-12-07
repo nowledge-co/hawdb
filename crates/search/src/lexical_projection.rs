@@ -2023,11 +2023,13 @@ impl LexicalProjectionReader {
         let mut streams = Vec::new();
         let encoded = RefCell::new(PostingReadBuffer::default());
         let mut stream_idf = Vec::new();
+        let mut stream_remaining_upper = Vec::new();
         let mut candidate_postings = 0u64;
         for (term, range) in query_terms.iter().map(query_term).zip(&ranges) {
             let df = document_frequency.get(term).copied().unwrap_or(0);
             candidate_postings = candidate_postings.saturating_add(df as u64);
             if df > 0 {
+                let term_idf = idf(document_count, df);
                 streams.push(
                     TermPostingStream::with_context(
                         self,
@@ -2036,9 +2038,15 @@ impl LexicalProjectionReader {
                         context,
                         &encoded,
                     )
-                    .with_cache(posting_cache),
+                    .with_cache(posting_cache)
+                    .with_scoring_upper_bound(term_idf, average_document_len),
                 );
-                stream_idf.push(idf(document_count, df));
+                stream_idf.push(term_idf);
+                stream_remaining_upper.push(bm25_term_upper_bound(
+                    term_idf,
+                    u32::MAX,
+                    average_document_len,
+                ));
             }
         }
         let mut documents = DocumentLookup::new(self, context.map(|context| context.task));
@@ -2049,137 +2057,225 @@ impl LexicalProjectionReader {
             && candidate_postings >= self.config.pruning_min_postings;
         let mut frontier = (!prune && streams.len() >= 8)
             .then(|| posting_merge::OrdinalFrontier::new(streams.len()));
-        let mut order: Vec<(u64, usize)> =
-            Vec::with_capacity(if prune { streams.len() } else { 0 });
-        loop {
-            query_context::check(context)?;
-            let floor = if prune {
-                match (collector.floor(), inherited_floor) {
-                    (Some(local), Some(global)) => Some(local.max(global)),
-                    (local, global) => local.or(global),
-                }
-            } else {
-                None
-            };
-            let ordinal = if let Some(frontier) = &mut frontier {
-                frontier.next_group(&mut streams, &mut group)?
-            } else {
-                order.clear();
-                let mut next_ordinal: Option<u64> = None;
-                for (index, stream) in streams.iter_mut().enumerate() {
-                    if let Some(ordinal) = stream.peek_ordinal()? {
-                        if floor.is_some() {
-                            order.push((ordinal, index));
-                        } else {
-                            // Exhaustive scoring and WAND warmup only need the
-                            // next ID, without storing or sorting the cursors.
-                            next_ordinal =
-                                Some(next_ordinal.map_or(ordinal, |next| next.min(ordinal)));
-                        }
+        let mut order: Vec<(u64, usize)> = Vec::with_capacity(if prune && streams.len() > 1 {
+            streams.len()
+        } else {
+            0
+        });
+        if streams.len() == 1 {
+            let stream = &mut streams[0];
+            let term_idf = stream_idf[0];
+            let term_max_upper = stream_remaining_upper[0];
+            loop {
+                query_context::check(context)?;
+                let Some(ordinal) = stream.peek_ordinal()? else {
+                    break;
+                };
+                if prune
+                    && let Some(floor) = match (collector.floor(), inherited_floor) {
+                        (Some(local), Some(global)) => Some(local.max(global)),
+                        (local, global) => local.or(global),
                     }
-                }
-                if floor.is_some() {
-                    order.sort_unstable();
-                    order.first().map(|&(ordinal, _)| ordinal)
-                } else {
-                    next_ordinal
-                }
-            };
-            let Some(ordinal) = ordinal else {
-                break;
-            };
-            if let Some(floor) = floor {
-                // Block-Max WAND pivot: cursors are examined in ordinal order
-                // until their summed per-block bounds reach the retained floor.
-                // Every document below that pivot scores below the floor, so
-                // advancing the cursors past it cannot change the top-k.
-                // Prefix bounds are monotone. Binary search keeps the bound
-                // work O(m log m) for m active terms, without another buffer.
-                let pivot_index = order.partition_point(|&(candidate, _)| {
-                    // Use the scorer's term order so floating-point addition
-                    // preserves the componentwise contribution bound.
-                    let upper =
-                        streams
-                            .iter()
-                            .zip(&stream_idf)
-                            .fold(0.0, |upper, (stream, &idf)| {
-                                if stream
-                                    .peeked
-                                    .as_ref()
-                                    .is_some_and(|posting| posting.ordinal <= candidate)
-                                {
-                                    upper + stream.block_upper_bound(idf, average_document_len)
-                                } else {
-                                    upper
-                                }
-                            });
-                    upper < floor
-                });
-                let pivot = order.get(pivot_index).map(|&(candidate, _)| candidate);
-                // A current-block bound says nothing about a later block's
-                // frequency. Only a bound valid for every remaining posting
-                // can terminate the pass rather than advance to a boundary.
-                if pivot.is_none() {
-                    let remaining_upper =
-                        streams
-                            .iter()
-                            .zip(&stream_idf)
-                            .fold(0.0, |upper, (stream, &idf)| {
-                                if stream.peeked.is_some() {
-                                    upper
-                                        + bm25_term_upper_bound(idf, u32::MAX, average_document_len)
-                                } else {
-                                    upper
-                                }
-                            });
-                    if remaining_upper < floor {
-                        for stream in &streams {
-                            blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
-                        }
+                    && stream.cached_upper_bound < floor
+                {
+                    if term_max_upper < floor {
+                        blocks_skipped = blocks_skipped.saturating_add(stream.unread_blocks());
                         break;
                     }
-                }
-                let boundary = order
-                    .iter()
-                    .filter_map(|&(_, index)| streams[index].bounds.map(|bounds| bounds.last))
-                    .min()
-                    .unwrap_or(ordinal)
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        HawDBError::Storage("lexical block ordinal boundary overflow".to_string())
-                    })?;
-                let target = pivot.map_or(boundary, |pivot| pivot.min(boundary));
-                if target > ordinal {
-                    for &(candidate, index) in &order {
-                        if candidate < target {
-                            streams[index].skip_to(target)?;
-                        }
-                    }
+                    let target = stream
+                        .bounds
+                        .map(|bounds| bounds.last)
+                        .unwrap_or(ordinal)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            HawDBError::Storage(
+                                "lexical block ordinal boundary overflow".to_string(),
+                            )
+                        })?;
+                    stream.skip_to(target)?;
                     continue;
                 }
+                let posting = stream.take().expect("peeked lexical posting exists");
+                let (document_id, document_len) = documents.get(ordinal)?;
+                score_document(
+                    document_id,
+                    document_len,
+                    &[(0, posting)],
+                    &[term_idf],
+                    delta,
+                    global_statistics,
+                    average_document_len,
+                    &mut allowed,
+                    reuse_filter,
+                    &mut collector,
+                )?;
             }
-            if frontier.is_none() {
-                group.clear();
-                for (index, stream) in streams.iter_mut().enumerate() {
-                    if stream.peek_ordinal()? == Some(ordinal) {
-                        let posting = stream.take().expect("peeked lexical posting exists");
-                        group.push((index, posting));
+        } else {
+            loop {
+                query_context::check(context)?;
+                let floor = if prune {
+                    match (collector.floor(), inherited_floor) {
+                        (Some(local), Some(global)) => Some(local.max(global)),
+                        (local, global) => local.or(global),
+                    }
+                } else {
+                    None
+                };
+                let ordinal = if let Some(frontier) = &mut frontier {
+                    frontier.next_group(&mut streams, &mut group)?
+                } else {
+                    order.clear();
+                    let mut next_ordinal: Option<u64> = None;
+                    for (index, stream) in streams.iter_mut().enumerate() {
+                        if let Some(ordinal) = stream.peek_ordinal()? {
+                            if floor.is_some() {
+                                order.push((ordinal, index));
+                            } else {
+                                // Exhaustive scoring and WAND warmup only need the
+                                // next ID, without storing or sorting the cursors.
+                                next_ordinal =
+                                    Some(next_ordinal.map_or(ordinal, |next| next.min(ordinal)));
+                            }
+                        }
+                    }
+                    if floor.is_some() {
+                        if order.len() <= 16 {
+                            for i in 1..order.len() {
+                                let item = order[i];
+                                let mut j = i;
+                                while j > 0 && order[j - 1] > item {
+                                    order[j] = order[j - 1];
+                                    j -= 1;
+                                }
+                                order[j] = item;
+                            }
+                        } else {
+                            order.sort_unstable();
+                        }
+                        order.first().map(|&(ordinal, _)| ordinal)
+                    } else {
+                        next_ordinal
+                    }
+                };
+                let Some(ordinal) = ordinal else {
+                    break;
+                };
+                if let Some(floor) = floor {
+                    // Block-Max WAND pivot over per-128-posting-frame upper bounds:
+                    // cursors are already sorted in ordinal order, so one O(m)
+                    // prefix scan over pre-cached per-frame upper bounds finds the
+                    // pivot. If floating-point reassociation lands within m*EPSILON
+                    // of `floor`, fall back to exact term-order summation so we can
+                    // never falsely prune a boundary tie (#2210).
+                    let eps_margin = (order.len() as f64) * f64::EPSILON;
+                    let exact_term_order_upper = |candidate: u64| {
+                        streams.iter().fold(0.0, |upper, stream| {
+                            if stream
+                                .peeked
+                                .as_ref()
+                                .is_some_and(|posting| posting.ordinal <= candidate)
+                            {
+                                upper + stream.cached_upper_bound
+                            } else {
+                                upper
+                            }
+                        })
+                    };
+                    let mut upper = 0.0_f64;
+                    let mut pivot = None;
+                    let mut cursor = 0usize;
+                    while cursor < order.len() {
+                        let candidate = order[cursor].0;
+                        while cursor < order.len() && order[cursor].0 == candidate {
+                            upper += streams[order[cursor].1].cached_upper_bound;
+                            cursor += 1;
+                        }
+                        if upper >= floor
+                            || (upper + upper * eps_margin >= floor
+                                && exact_term_order_upper(candidate) >= floor)
+                        {
+                            pivot = Some(candidate);
+                            break;
+                        }
+                    }
+                    // A current-frame bound says nothing about a later frame's
+                    // frequency. Only a bound valid for every remaining posting
+                    // can terminate the pass rather than advance to a boundary.
+                    if pivot.is_none() {
+                        let remaining_upper = streams.iter().zip(&stream_remaining_upper).fold(
+                            0.0,
+                            |upper, (stream, &term_max)| {
+                                if stream.peeked.is_some() {
+                                    upper + term_max
+                                } else {
+                                    upper
+                                }
+                            },
+                        );
+                        if remaining_upper < floor {
+                            for stream in &streams {
+                                blocks_skipped =
+                                    blocks_skipped.saturating_add(stream.unread_blocks());
+                            }
+                            break;
+                        }
+                    }
+                    let boundary = order
+                        .iter()
+                        .filter_map(|&(_, index)| streams[index].bounds.map(|bounds| bounds.last))
+                        .min()
+                        .unwrap_or(ordinal)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            HawDBError::Storage(
+                                "lexical block ordinal boundary overflow".to_string(),
+                            )
+                        })?;
+                    let target = pivot.map_or(boundary, |pivot| pivot.min(boundary));
+                    if target > ordinal {
+                        for &(candidate, index) in &order {
+                            if candidate < target {
+                                streams[index].skip_to(target)?;
+                            }
+                        }
+                        continue;
                     }
                 }
+                if frontier.is_none() {
+                    group.clear();
+                    if floor.is_some() {
+                        for &(candidate, index) in &order {
+                            if candidate != ordinal {
+                                break;
+                            }
+                            let posting = streams[index]
+                                .take()
+                                .expect("peeked lexical posting exists");
+                            group.push((index, posting));
+                        }
+                    } else {
+                        for (index, stream) in streams.iter_mut().enumerate() {
+                            if stream.peek_ordinal()? == Some(ordinal) {
+                                let posting = stream.take().expect("peeked lexical posting exists");
+                                group.push((index, posting));
+                            }
+                        }
+                    }
+                }
+                let (document_id, document_len) = documents.get(ordinal)?;
+                score_document(
+                    document_id,
+                    document_len,
+                    &group,
+                    &stream_idf,
+                    delta,
+                    global_statistics,
+                    average_document_len,
+                    &mut allowed,
+                    reuse_filter,
+                    &mut collector,
+                )?;
             }
-            let (document_id, document_len) = documents.get(ordinal)?;
-            score_document(
-                document_id,
-                document_len,
-                &group,
-                &stream_idf,
-                delta,
-                global_statistics,
-                average_document_len,
-                &mut allowed,
-                reuse_filter,
-                &mut collector,
-            )?;
         }
         for stream in &streams {
             postings_visited = postings_visited.saturating_add(stream.postings_visited);
@@ -2381,6 +2477,70 @@ impl PostingReadBuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameSpan {
+    start: usize,
+    end: usize,
+    bounds: PostingBlockBounds,
+}
+
+#[derive(Default)]
+enum FrameSpans {
+    #[default]
+    Empty,
+    Single(FrameSpan),
+    Multiple(Vec<FrameSpan>),
+}
+
+impl FrameSpans {
+    fn clear(&mut self) {
+        match self {
+            Self::Multiple(spans) => spans.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Multiple(spans) => spans.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Option<FrameSpan> {
+        match self {
+            Self::Empty => None,
+            Self::Single(span) => (index == 0).then_some(*span),
+            Self::Multiple(spans) => spans.get(index).copied(),
+        }
+    }
+
+    fn set_single(&mut self, span: FrameSpan) {
+        *self = Self::Single(span);
+    }
+
+    fn as_mut_vec(&mut self) -> &mut Vec<FrameSpan> {
+        match self {
+            Self::Multiple(spans) => {
+                spans.clear();
+                spans
+            }
+            _ => {
+                *self = Self::Multiple(Vec::new());
+                match self {
+                    Self::Multiple(spans) => spans,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
 struct TermPostingStream<'a> {
     projection: &'a LexicalProjectionReader,
     term: &'a str,
@@ -2390,10 +2550,17 @@ struct TermPostingStream<'a> {
     block_index: usize,
     encoded: &'a RefCell<PostingReadBuffer>,
     current: Vec<QueryPosting>,
+    frames: FrameSpans,
     position: usize,
+    frame_index: usize,
+    current_frame_end: usize,
+    block_last: Option<u64>,
     peeked: Option<QueryPosting>,
-    /// Frame-header bounds of the block whose postings are materialized next.
+    /// Frame-header bounds of the active 128-posting `LXP1` frame.
     bounds: Option<PostingBlockBounds>,
+    /// Scoring parameters and cached upper bound for the current frame.
+    scoring_params: Option<(f64, f64)>,
+    cached_upper_bound: f64,
     postings_visited: u64,
     bytes_read: u64,
     blocks_skipped: u64,
@@ -2426,9 +2593,15 @@ impl<'a> TermPostingStream<'a> {
             block_index: 0,
             encoded,
             current: Vec::new(),
+            frames: FrameSpans::Empty,
             position: 0,
+            frame_index: 0,
+            current_frame_end: 0,
+            block_last: None,
             peeked: None,
             bounds: None,
+            scoring_params: None,
+            cached_upper_bound: f64::INFINITY,
             postings_visited: 0,
             bytes_read: 0,
             blocks_skipped: 0,
@@ -2441,11 +2614,49 @@ impl<'a> TermPostingStream<'a> {
         self
     }
 
+    fn with_scoring_upper_bound(mut self, idf: f64, average_document_len: f64) -> Self {
+        self.scoring_params = Some((idf, average_document_len));
+        self.refresh_cached_upper_bound();
+        self
+    }
+
+    fn set_bounds(&mut self, bounds: Option<PostingBlockBounds>) {
+        self.bounds = bounds;
+        self.refresh_cached_upper_bound();
+    }
+
+    fn refresh_cached_upper_bound(&mut self) {
+        self.cached_upper_bound = match (self.bounds, self.scoring_params) {
+            (Some(bounds), Some((idf, average_document_len))) => {
+                bm25_term_upper_bound(idf, bounds.max_tf, average_document_len)
+            }
+            _ => f64::INFINITY,
+        };
+    }
+
+    fn activate_frame(&mut self, index: usize) {
+        let span = self.frames.get(index).expect("frame span index in range");
+        self.frame_index = index;
+        self.current_frame_end = span.end;
+        self.postings_visited = self
+            .postings_visited
+            .saturating_add((span.end - span.start) as u64);
+        self.set_bounds(Some(span.bounds));
+    }
+
+    fn clear_active_block(&mut self) {
+        self.current.clear();
+        self.frames.clear();
+        self.position = 0;
+        self.frame_index = 0;
+        self.current_frame_end = 0;
+        self.block_last = None;
+    }
+
     /// Cooperative cancellation runs where a stream does new work: before
-    /// each posting block it reads, skips or decodes. Returning an already
-    /// decoded posting needs no checkpoint, so between two checkpoints one
-    /// stream consumes at most one block's postings (`entry_count`, bounded by
-    /// `max_block_bytes`); the scoring loop still checks once per document.
+    /// each posting block it reads, skips or decodes. Returning an
+    /// already decoded posting needs no checkpoint; the scoring loop still
+    /// checks once per document.
     fn peek(&mut self) -> Result<Option<&QueryPosting>> {
         if self.peeked.is_none() {
             self.peeked = self.advance()?;
@@ -2461,22 +2672,30 @@ impl<'a> TermPostingStream<'a> {
         self.peeked.take()
     }
 
+    #[inline]
     fn next_posting(&mut self) -> Option<QueryPosting> {
-        let posting = self.current.get(self.position).copied()?;
+        if self.position < self.current_frame_end {
+            let posting = self.current[self.position];
+            self.position += 1;
+            return Some(posting);
+        }
+        self.next_posting_slow()
+    }
+
+    #[cold]
+    fn next_posting_slow(&mut self) -> Option<QueryPosting> {
+        if self.position >= self.current.len() {
+            return None;
+        }
+        self.activate_frame(self.frame_index + 1);
+        let posting = self.current[self.position];
         self.position += 1;
         Some(posting)
     }
 
-    /// Upper bound of the block that will serve the next posting. Streaming
-    /// without a bound must never prune, so the absent case stays unbounded.
-    fn block_upper_bound(&self, idf: f64, average_document_len: f64) -> f64 {
-        self.bounds.map_or(f64::INFINITY, |bounds| {
-            bm25_term_upper_bound(idf, bounds.max_tf, average_document_len)
-        })
-    }
-
-    /// Drops postings below `target`, skipping whole blocks whose frame-header
-    /// bound cannot reach it without decoding their payloads.
+    /// Drops postings below `target`, skipping validated 128-posting `LXP1`
+    /// frames within the active block and skipping whole subsequent blocks
+    /// whose header bound cannot reach `target` without decoding their payloads.
     fn skip_to(&mut self, target: u64) -> Result<()> {
         if self
             .peeked
@@ -2486,26 +2705,69 @@ impl<'a> TermPostingStream<'a> {
             return Ok(());
         }
         self.peeked = None;
-        if self.bounds.is_some_and(|bounds| bounds.last < target) {
-            self.current.clear();
-            self.position = 0;
-        }
-        loop {
-            if let Some(posting) = self.next_posting() {
-                if posting.ordinal >= target {
+        if self.block_last.is_some_and(|last| last >= target) && self.position < self.current.len()
+        {
+            if self.position >= self.current_frame_end
+                || self.bounds.is_some_and(|bounds| bounds.last < target)
+            {
+                self.frame_index += 1;
+                while let Some(span) = self.frames.get(self.frame_index) {
+                    if span.bounds.last >= target {
+                        break;
+                    }
+                    self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                    self.frame_index += 1;
+                }
+                if let Some(span) = self.frames.get(self.frame_index) {
+                    self.position = span.start;
+                    self.activate_frame(self.frame_index);
+                } else {
+                    self.position = self.current.len();
+                }
+            }
+            if self.position < self.current_frame_end {
+                let offset = self.current[self.position..self.current_frame_end]
+                    .partition_point(|posting| posting.ordinal < target);
+                self.position += offset;
+                if let Some(posting) = self.next_posting() {
                     self.peeked = Some(posting);
                     return Ok(());
                 }
-            } else if !self.load_next_block_above(target)? {
-                self.bounds = None;
+            }
+        }
+        if !self.frames.is_empty() {
+            let remaining_frames = self
+                .frames
+                .len()
+                .saturating_sub(self.frame_index.saturating_add(1));
+            self.blocks_skipped = self
+                .blocks_skipped
+                .saturating_add(u64::try_from(remaining_frames).unwrap_or(u64::MAX));
+        }
+        self.clear_active_block();
+        loop {
+            if !self.load_next_block_above(target)? {
+                self.set_bounds(None);
+                return Ok(());
+            }
+            let offset = self.current[self.position..self.current_frame_end]
+                .partition_point(|posting| posting.ordinal < target);
+            self.position += offset;
+            if let Some(posting) = self.next_posting() {
+                self.peeked = Some(posting);
                 return Ok(());
             }
         }
     }
 
-    /// Blocks pruning left unread because the query stopped early.
+    /// Blocks and unvisited frames pruning left unread because the query stopped early.
     fn unread_blocks(&self) -> u64 {
-        u64::try_from(self.blocks.len().saturating_sub(self.block_index)).unwrap_or(u64::MAX)
+        let unread_whole_blocks = self.blocks.len().saturating_sub(self.block_index);
+        let unread_frames = self
+            .frames
+            .len()
+            .saturating_sub(self.frame_index.saturating_add(1));
+        u64::try_from(unread_whole_blocks.saturating_add(unread_frames)).unwrap_or(u64::MAX)
     }
 
     fn advance(&mut self) -> Result<Option<QueryPosting>> {
@@ -2514,15 +2776,17 @@ impl<'a> TermPostingStream<'a> {
                 return Ok(Some(posting));
             }
             if !self.load_next_block_above(0)? {
-                self.bounds = None;
+                self.set_bounds(None);
                 return Ok(None);
             }
         }
     }
 
-    /// Decodes the next block that can serve a posting at or above `target`.
-    /// A block whose frame-header bound falls below `target` is counted and
-    /// skipped with its payload left undecoded.
+    /// Validates and decodes all frames of `self.term` in the next block that
+    /// can serve a posting at or above `target`, recording per-128-posting-frame
+    /// bounds for intra-block WAND pruning while preserving fail-closed
+    /// structural validation of every frame in the loaded block. Whole blocks
+    /// whose header bound falls below `target` are skipped without decoding.
     fn load_next_block_above(&mut self, target: u64) -> Result<bool> {
         loop {
             query_context::check(self.context)?;
@@ -2550,32 +2814,99 @@ impl<'a> TermPostingStream<'a> {
             else {
                 continue;
             };
-            let bounds = frames.bounds()?;
-            if bounds.last < target {
+            let first_slice = frames.payload.get(frames.offset..).ok_or_else(|| {
+                HawDBError::Storage("lexical term offset exceeds payload".to_string())
+            })?;
+            let first_header = posting_codec::parse_header(first_slice).map_err(|error| {
+                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+            })?;
+            let first_count = u32::try_from(first_header.count).map_err(|_| {
+                HawDBError::Storage("lexical posting frame count exceeds u32".to_string())
+            })?;
+            if first_count > frames.document_frequency {
+                return Err(HawDBError::Storage(
+                    "lexical posting frames exceed the term document frequency".to_string(),
+                ));
+            }
+            if first_count == frames.document_frequency {
+                // Single-frame fast path (every block emitted by ArtifactBuilder):
+                // header is parsed once and span storage needs zero heap allocation.
+                if first_header.last < target {
+                    self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                    continue;
+                }
+                self.current.clear();
+                let length = posting_codec::decode_with_header_into(
+                    first_slice,
+                    first_header,
+                    &mut self.current,
+                )
+                .map_err(|error| {
+                    self.clear_active_block();
+                    self.set_bounds(None);
+                    HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+                })?;
+                if length != first_header.length || self.current.len() != first_header.count {
+                    self.clear_active_block();
+                    self.set_bounds(None);
+                    return Err(HawDBError::Storage(
+                        "invalid lexical posting frame length or count".to_string(),
+                    ));
+                }
+                if first_header.last >= self.projection.manifest.document_count {
+                    self.clear_active_block();
+                    self.set_bounds(None);
+                    return Err(HawDBError::Storage(
+                        "lexical posting ordinal exceeds its generation".to_string(),
+                    ));
+                }
+                let span = FrameSpan {
+                    start: 0,
+                    end: self.current.len(),
+                    bounds: PostingBlockBounds {
+                        last: first_header.last,
+                        max_tf: first_header.max_tf,
+                    },
+                };
+                self.frames.set_single(span);
+                self.block_last = Some(first_header.last);
+                self.position = 0;
+                self.activate_frame(0);
+                return Ok(true);
+            }
+            let block_bounds = frames.bounds()?;
+            if block_bounds.last < target {
                 self.blocks_skipped = self.blocks_skipped.saturating_add(1);
                 continue;
             }
-            self.position = 0;
-            let decoded = decode_term_frames(
+            let spans = self.frames.as_mut_vec();
+            if let Err(error) = decode_term_frames_with_spans(
                 frames.payload,
                 frames.offset,
                 frames.document_frequency,
+                self.projection.manifest.document_count,
                 &mut self.current,
-                |entry| {
-                    if entry.ordinal >= self.projection.manifest.document_count {
-                        return Err(HawDBError::Storage(
-                            "lexical posting ordinal exceeds its generation".to_string(),
-                        ));
-                    }
-                    self.postings_visited = self.postings_visited.saturating_add(1);
-                    Ok(())
-                },
-            );
-            if let Err(error) = decoded {
-                self.current.clear();
+                spans,
+            ) {
+                self.clear_active_block();
+                self.set_bounds(None);
                 return Err(error);
             }
-            self.bounds = Some(bounds);
+            self.block_last = Some(block_bounds.last);
+            let mut frame_index = 0usize;
+            while let Some(span) = self.frames.get(frame_index) {
+                if span.bounds.last >= target {
+                    break;
+                }
+                self.blocks_skipped = self.blocks_skipped.saturating_add(1);
+                frame_index += 1;
+            }
+            let Some(span) = self.frames.get(frame_index) else {
+                self.clear_active_block();
+                continue;
+            };
+            self.position = span.start;
+            self.activate_frame(frame_index);
             return Ok(true);
         }
     }
@@ -2832,6 +3163,7 @@ fn bm25_term_upper_bound(idf: f64, max_frequency: u32, average_len: f64) -> f64 
 
 /// Scores one document from the postings every stream holds for it.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn score_document(
     document_id: &str,
     document_len: u32,
@@ -3924,6 +4256,78 @@ fn unpack_dictionary_value(value: u64) -> Result<(usize, u32)> {
     Ok((offset, document_frequency))
 }
 
+/// Decode and structurally validate all `LXP1` frames of one term in a loaded
+/// posting block, recording per-128-posting-frame spans so intra-block WAND
+/// pruning uses tight frame upper bounds without deferring corruption checks.
+fn decode_term_frames_with_spans(
+    payload: &[u8],
+    offset: usize,
+    document_frequency: u32,
+    document_count: u64,
+    output: &mut Vec<QueryPosting>,
+    frames_out: &mut Vec<FrameSpan>,
+) -> Result<usize> {
+    output.clear();
+    frames_out.clear();
+    let mut position = offset;
+    let mut decoded_count = 0u32;
+    let mut previous: Option<u64> = None;
+    while decoded_count < document_frequency {
+        let slice = payload.get(position..).ok_or_else(|| {
+            HawDBError::Storage("lexical term offset exceeds payload".to_string())
+        })?;
+        let header = posting_codec::parse_header(slice).map_err(|error| {
+            HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+        })?;
+        let frame_count = u32::try_from(header.count).map_err(|_| {
+            HawDBError::Storage("lexical posting frame count exceeds u32".to_string())
+        })?;
+        if frame_count > document_frequency - decoded_count {
+            return Err(HawDBError::Storage(
+                "lexical posting frames exceed the term document frequency".to_string(),
+            ));
+        }
+        if previous.is_some_and(|prev| prev >= header.base) {
+            return Err(HawDBError::Storage(
+                "lexical posting frame is invalid or unordered".to_string(),
+            ));
+        }
+        let start = output.len();
+        let length =
+            posting_codec::decode_with_header_into(slice, header, output).map_err(|error| {
+                HawDBError::Storage(format!("invalid lexical posting frame: {error}"))
+            })?;
+        if length != header.length || output.len().saturating_sub(start) != header.count {
+            return Err(HawDBError::Storage(
+                "invalid lexical posting frame length or count".to_string(),
+            ));
+        }
+        // `decode_with_header_into` verifies strict monotonicity from `header.base`
+        // to `header.last`, so checking `previous < header.base` and
+        // `header.last < document_count` covers every entry in the frame.
+        if header.last >= document_count {
+            return Err(HawDBError::Storage(
+                "lexical posting ordinal exceeds its generation".to_string(),
+            ));
+        }
+        frames_out.push(FrameSpan {
+            start,
+            end: output.len(),
+            bounds: PostingBlockBounds {
+                last: header.last,
+                max_tf: header.max_tf,
+            },
+        });
+        previous = Some(header.last);
+        position = position.checked_add(length).ok_or_else(|| {
+            HawDBError::Storage("lexical posting frame offset overflows".to_string())
+        })?;
+        decoded_count = decoded_count.saturating_add(frame_count);
+    }
+    Ok(position)
+}
+
+#[cfg(test)]
 fn decode_term_frames(
     payload: &[u8],
     offset: usize,

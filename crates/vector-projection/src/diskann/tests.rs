@@ -1385,3 +1385,417 @@ fn diskann_small_domain_scan_cancellation_returns_no_output() {
     assert!(matches!(result, Err(ProjectionError::Cancelled(_))));
     assert_eq!(graph.scored.borrow().len(), 40);
 }
+
+#[test]
+fn diskann_scratch_starts_small_for_large_graphs_and_respects_cancellation_on_clean_reset() {
+    for (count, max_visited) in [(1_000_000, 1_000_000), (2_000_000, 1_000_000)] {
+        let mut scratch = Scratch::new(count, 128, max_visited).unwrap();
+        assert!(!scratch.seen.is_dense());
+        assert_eq!(scratch.bridges.capacity(), 0);
+        assert!(
+            scratch.allocated_bytes() <= 16 * 1024,
+            "expected small initial scratch for count={count}, got {} bytes",
+            scratch.allocated_bytes()
+        );
+        scratch.reset(None).unwrap();
+        let token = RuntimeCancellationToken::new();
+        token.cancel();
+        let task = RuntimeTaskContext::without_deadline(token);
+        assert!(matches!(
+            scratch.reset(Some(&task)),
+            Err(ProjectionError::Cancelled(_))
+        ));
+    }
+
+    // Beam-scaled direct-dense policy between 128 KiB and 256 KiB:
+    // narrow beams stay Sparse32 (4 KiB), default beam=128 goes direct-dense
+    // (avoiding guaranteed mid-query promotion), and graphs > 256 KiB stay Sparse32.
+    let narrow_150k = Scratch::new(150_000, 32, 150_000).unwrap();
+    assert!(!narrow_150k.seen.is_dense());
+    assert_eq!(narrow_150k.bridges.capacity(), 0);
+    let wide_150k = Scratch::new(150_000, 128, 150_000).unwrap();
+    assert!(wide_150k.seen.is_dense());
+    assert_eq!(wide_150k.bridges.capacity(), 0);
+    let wide_300k = Scratch::new(300_000, 128, 300_000).unwrap();
+    assert!(!wide_300k.seen.is_dense());
+    assert_eq!(wide_300k.bridges.capacity(), 0);
+}
+
+#[test]
+fn diskann_seen_sparse_updates_growth_and_dense_promotion_preserve_all_states() {
+    // count <= max_visited and > DENSE_DIRECT_THRESHOLD: starts Sparse32 (4 KiB),
+    // grows by 4x, then promotes to Dense once `next_slots * 16 > count`.
+    let count = 200_000usize;
+    let mut seen = Seen::new(count, 16, count).unwrap();
+    assert!(!seen.is_dense());
+    assert_eq!(seen.allocated_bytes(), 1_024 * size_of::<u32>());
+
+    let mut expected = vec![0u8; count];
+    // Insert 9,000 distinct ordinals (triggers 1024 -> 4096 -> Dense
+    // promotion once next_slots = 16384 and 16384 * 16 > 200_000).
+    for i in 0..9_000u32 {
+        let ordinal = i * 21;
+        seen.set(ordinal, 1, None).unwrap();
+        expected[ordinal as usize] = 1;
+        // Updating an already-present ordinal must preserve state without inflating load.
+        let updated = ((i % 3) + 1) as u8;
+        seen.set(ordinal, updated, None).unwrap();
+        expected[ordinal as usize] = updated;
+    }
+    assert!(seen.is_dense());
+    for (ordinal, &state) in expected.iter().enumerate() {
+        assert_eq!(seen.state(ordinal as u32), state, "ordinal {ordinal}");
+    }
+
+    // count > max_visited: stays Sparse32 across doublings and resets cleanly.
+    let mut sparse = Seen::new(100_000, 16, 1000).unwrap();
+    assert!(!sparse.is_dense());
+    for i in 0..600u32 {
+        let ordinal = i * 101;
+        let state = ((i % 3) + 1) as u8;
+        sparse.set(ordinal, 1, None).unwrap();
+        sparse.set(ordinal, state, None).unwrap();
+    }
+    assert!(!sparse.is_dense());
+    for i in 0..600u32 {
+        let ordinal = i * 101;
+        assert_eq!(sparse.state(ordinal), ((i % 3) + 1) as u8);
+        assert_eq!(sparse.state(ordinal + 1), 0);
+    }
+    sparse.reset(None).unwrap();
+    for i in 0..600u32 {
+        assert_eq!(sparse.state(i * 101), 0);
+    }
+}
+
+#[test]
+fn diskann_dense_repeated_reset_clears_all_states_across_cycles() {
+    let mut seen = Seen::new(256, 16, 256).unwrap();
+    assert!(seen.is_dense());
+    for cycle in 0..130u32 {
+        let a = cycle % 256;
+        let b = (cycle * 7 + 3) % 256;
+        assert_eq!(seen.state(a), 0, "stale state before set in cycle {cycle}");
+        seen.set(a, 1, None).unwrap();
+        seen.set(b, 3, None).unwrap();
+        assert_eq!(seen.state(b), 3);
+        if a != b {
+            assert_eq!(seen.state(a), 1);
+        }
+        seen.reset(None).unwrap();
+        assert_eq!(seen.state(a), 0, "state survived reset in cycle {cycle}");
+        assert_eq!(seen.state(b), 0, "state survived reset in cycle {cycle}");
+    }
+}
+
+#[test]
+fn diskann_bridges_allocation_stays_lazy_and_bounded() {
+    for max_bridges in [5usize, 70, 200, 5_000] {
+        let mut scratch = Scratch::new(max_bridges, 16, max_bridges).unwrap();
+        assert_eq!(scratch.bridges.capacity(), 0);
+        for ordinal in 0..max_bridges as u32 {
+            scratch.push_bridge(ordinal);
+            assert!(
+                scratch.bridges.capacity() <= max_bridges,
+                "bridges capacity {} exceeded max_bridges {max_bridges}",
+                scratch.bridges.capacity()
+            );
+        }
+        assert_eq!(scratch.bridges.len(), max_bridges);
+        for ordinal in (0..max_bridges as u32).rev() {
+            assert_eq!(scratch.bridges.pop(), Some(ordinal));
+        }
+        assert!(scratch.bridges.is_empty());
+        // Oscillating push/pop across chunk boundaries reuses allocated chunks
+        // without exceeding max_bridges or breaking LIFO ordering.
+        let cap_after_first = scratch.bridges.capacity();
+        for ordinal in 0..max_bridges as u32 {
+            scratch.push_bridge(ordinal ^ 1);
+        }
+        assert_eq!(scratch.bridges.capacity(), cap_after_first);
+        for ordinal in (0..max_bridges as u32).rev() {
+            assert_eq!(scratch.bridges.pop(), Some(ordinal ^ 1));
+        }
+        scratch.bridges.clear();
+        assert!(scratch.bridges.is_empty());
+        assert!(scratch.bridges.capacity() <= INITIAL_BRIDGE_CHUNK.min(max_bridges));
+    }
+}
+
+#[test]
+fn diskann_scratch_growth_peak_stays_within_exact_admitted_budget() {
+    // 1. count > max_visited, including the 524,289-visit final Sparse32 rehash
+    //    (1,048,576 -> 2,097,152 slots) plus worst-case bridges.
+    for (count, beam, max_visited, visits, push_bridges) in [
+        (20_000usize, 16usize, 5_000usize, 5_000usize, true),
+        (1_100_000, 16, 1_000_000, 525_000, false),
+        // 2. count <= max_visited and > DENSE_DIRECT_THRESHOLD, hitting Sparse32 -> Dense promotion with bridges.
+        (200_000, 16, 200_000, 10_000, true),
+        // 3. Direct-dense path + bridge overflow boundary.
+        (100, 16, 100, 100, true),
+        (500, 16, 500, 500, true),
+        // 4. Huge virtual graph (> 2^30) using pre-sized Sparse64.
+        (u32::MAX as usize, 4, 4, 4, true),
+    ] {
+        let budget = scratch_bytes(count, beam, max_visited).unwrap();
+        let mut scratch = Scratch::new(count, beam, max_visited).unwrap();
+        for ordinal in 0..visits as u32 {
+            scratch.set_seen(ordinal, 1, None).unwrap();
+            if push_bridges {
+                scratch.set_seen(ordinal, 3, None).unwrap();
+                scratch.push_bridge(ordinal);
+            }
+        }
+        assert!(
+            scratch.peak_allocated_bytes() <= budget,
+            "count={count} max_visited={max_visited} push_bridges={push_bridges}: peak {} exceeded admitted budget {budget}",
+            scratch.peak_allocated_bytes()
+        );
+    }
+
+    // Exercise an actual traversal triggering Sparse32 growth under exact max_working_bytes.
+    struct ChainGraph {
+        count: usize,
+        chain_len: usize,
+    }
+    impl DiskAnnRead for ChainGraph {
+        fn len(&self) -> usize {
+            self.count
+        }
+        fn dimension(&self) -> usize {
+            2
+        }
+        fn max_degree(&self) -> usize {
+            1
+        }
+        fn metric(&self) -> VectorDistance {
+            VectorDistance::Euclidean
+        }
+        fn entry_point(&self) -> Option<u32> {
+            Some(0)
+        }
+        fn id(&self, ordinal: u32) -> Result<u64> {
+            Ok(u64::from(ordinal))
+        }
+        fn neighbors(&self, ordinal: u32) -> Result<impl Iterator<Item = u32>> {
+            let next = ((ordinal as usize) + 1 < self.chain_len).then_some(ordinal + 1);
+            Ok(next.into_iter())
+        }
+        fn distance(
+            &self,
+            _query: &[f32],
+            ordinal: u32,
+            _task: Option<&RuntimeTaskContext>,
+        ) -> Result<f64> {
+            Ok((self.chain_len.saturating_sub(ordinal as usize)) as f64)
+        }
+    }
+    let graph = ChainGraph {
+        count: 20_000,
+        chain_len: 5_000,
+    };
+    let search_opts = DiskAnnSearchOptions {
+        beam_width: 16,
+        max_visited: 5_000,
+        max_working_bytes: usize::MAX,
+        task: None,
+        result_bound: None,
+    };
+    let exact_bound = search_opts.working_memory_bound(graph.len(), 4).unwrap();
+    let output = search_diskann(
+        &graph,
+        &[0.0, 0.0],
+        4,
+        None,
+        DiskAnnSearchOptions {
+            max_working_bytes: exact_bound,
+            ..search_opts
+        },
+    )
+    .unwrap();
+    assert_eq!(output.report.visited_nodes, 5_000);
+    assert_eq!(output.hits[0].id, 4_999);
+}
+
+#[test]
+fn diskann_search_accepts_unbounded_max_visited_on_dense_graphs() {
+    for (count, beam_width, top_k) in [(2usize, 1usize, 1usize), (10_000, 16, 4)] {
+        let graph = VirtualGraph { count, link: None };
+        let opts = DiskAnnSearchOptions {
+            beam_width,
+            max_visited: usize::MAX,
+            max_working_bytes: usize::MAX,
+            task: None,
+            result_bound: None,
+        };
+        let bound = opts.working_memory_bound(count, top_k).unwrap();
+        let output = search_diskann(
+            &graph,
+            &[0.0, 0.0],
+            top_k,
+            None,
+            DiskAnnSearchOptions {
+                max_working_bytes: bound,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert_eq!(output.report.visited_nodes, 1);
+        assert_eq!(output.hits.len(), 1);
+        assert_eq!(output.hits[0].id, 0);
+    }
+}
+
+#[test]
+fn diskann_sparse_growth_checks_cancellation_in_bounded_chunks() {
+    // 1. Mid-rehash cancellation (Sparse32 16_384 -> 65_536 slots = 16 init + 4 migrate chunks).
+    let mut sparse = Seen::new(1_000_000, 16, 200_000).unwrap();
+    for ordinal in 0..8_192u32 {
+        sparse.set(ordinal, 1, None).unwrap();
+    }
+    assert_eq!(sparse.allocated_bytes(), 16_384 * size_of::<u32>());
+    let token = RuntimeCancellationToken::new();
+    let task = RuntimeTaskContext::without_deadline(token.clone());
+    let mut checks = 0usize;
+    let err = sparse.grow_sparse32_with_checkpoint(8_192, 1, || {
+        checks += 1;
+        if checks == 4 {
+            token.cancel();
+        }
+        checkpoint(Some(&task))
+    });
+    assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
+    assert_eq!(checks, 4);
+    assert_eq!(sparse.allocated_bytes(), 16_384 * size_of::<u32>());
+    assert_eq!(sparse.state(8_191), 1);
+    assert_eq!(sparse.state(8_192), 0);
+
+    // 2. Mid-promotion cancellation (Sparse32 4_096 -> Dense(200_000) = 13 init + 1 migrate chunks).
+    let mut promoting = Seen::new(200_000, 16, 200_000).unwrap();
+    for ordinal in 0..2_048u32 {
+        promoting.set(ordinal, 2, None).unwrap();
+    }
+    assert!(!promoting.is_dense());
+    let token = RuntimeCancellationToken::new();
+    let task = RuntimeTaskContext::without_deadline(token.clone());
+    let mut checks = 0usize;
+    let err = promoting.grow_sparse32_with_checkpoint(2_048, 1, || {
+        checks += 1;
+        if checks == 3 {
+            token.cancel();
+        }
+        checkpoint(Some(&task))
+    });
+    assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
+    assert_eq!(checks, 3);
+    assert!(!promoting.is_dense());
+    assert_eq!(promoting.state(2_047), 2);
+    assert_eq!(promoting.state(2_048), 0);
+
+    // 3. Pre-cancelled task on `Scratch::set_seen` cancels before allocating the replacement.
+    let mut scratch = Scratch::new(200_000, 16, 200_000).unwrap();
+    for ordinal in 0..2_048u32 {
+        scratch.set_seen(ordinal, 1, None).unwrap();
+    }
+    let peak_before = scratch.peak_allocated_bytes();
+    let cancelled = RuntimeCancellationToken::new();
+    cancelled.cancel();
+    let cancelled_task = RuntimeTaskContext::without_deadline(cancelled);
+    let err = scratch.set_seen(2_048, 1, Some(&cancelled_task));
+    assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
+    assert_eq!(scratch.peak_allocated_bytes(), peak_before);
+    assert!(!scratch.seen.is_dense());
+}
+
+#[test]
+fn diskann_working_memory_bound_matches_exact_legacy_formula() {
+    for (count, beam, max_visited, top_k) in [
+        (5usize, 1usize, 1_000_000usize, 1usize),
+        (42, 16, 1_000_000, 4),
+        (100, 16, 100, 4),
+        (10_000, 64, 1_000_000, 10),
+        (1_000_000, 128, 1_000_000, 10),
+        (2_000_000, 128, 1_000_000, 10),
+    ] {
+        let seen_bytes = if count <= max_visited {
+            count
+        } else {
+            sparse_slots(max_visited).unwrap() * size_of::<u64>()
+        };
+        let expected = seen_bytes
+            + count.min(max_visited) * size_of::<u32>()
+            + beam.min(count) * size_of::<Neighbor>()
+            + top_k.min(count) * size_of::<DiskAnnHit>();
+        let opts = DiskAnnSearchOptions {
+            beam_width: beam,
+            max_visited,
+            ..options(beam)
+        };
+        assert_eq!(opts.working_memory_bound(count, top_k).unwrap(), expected);
+    }
+}
+
+#[test]
+fn diskann_sparse_growth_bounds_collision_probe_work_for_cancellation() {
+    // 1. Strided ordinals (i * 65_536) must spread across buckets rather than collapsing to 0.
+    let mask = 65_536usize - 1;
+    let unique_buckets: std::collections::HashSet<usize> = (0..1_024u32)
+        .map(|i| Seen::hash32(i.wrapping_mul(65_536)) & mask)
+        .collect();
+    assert!(
+        unique_buckets.len() > 900,
+        "expected strided ordinals to spread across buckets, got {}",
+        unique_buckets.len()
+    );
+
+    // 2. Construct an adversarial set where 1,500 ordinals all hash to bucket 0 in
+    //    the 65_536-slot target table (~1.12M collision probes if unchecked).
+    let target_mask = 65_536usize - 1;
+    let mut colliding = Vec::with_capacity(1_500);
+    let mut candidate = 1u32;
+    while colliding.len() < 1_500 {
+        if (Seen::hash32(candidate) & target_mask) == 0 {
+            colliding.push(candidate);
+        }
+        candidate += 1;
+    }
+
+    let mut sparse = Seen::new(200_000_000, 16, 200_000).unwrap();
+    for &ordinal in &colliding {
+        sparse.set(ordinal, 2, None).unwrap();
+    }
+    let mut filler = 1u32;
+    let mut inserted = colliding.len();
+    while inserted < 8_192 {
+        if sparse.state(filler) == 0 {
+            sparse.set(filler, 1, None).unwrap();
+            inserted += 1;
+        }
+        filler += 1;
+    }
+    assert_eq!(sparse.allocated_bytes(), 16_384 * size_of::<u32>());
+
+    // Trigger 16_384 -> 65_536 growth. Initialization takes 1 (entry) + 16 (65536/4096) = 17
+    // checkpoints; cancel during collision probing at checkpoint 20 (well before the ~275
+    // checkpoints a complete 1.12M-probe migration would require).
+    let trigger = filler + 10_000;
+    assert_eq!(sparse.state(trigger), 0);
+    let token = RuntimeCancellationToken::new();
+    let task = RuntimeTaskContext::without_deadline(token.clone());
+    let mut checks = 0usize;
+    let err = sparse.grow_sparse32_with_checkpoint(trigger, 1, || {
+        checks += 1;
+        if checks == 20 {
+            token.cancel();
+        }
+        checkpoint(Some(&task))
+    });
+    assert!(matches!(err, Err(ProjectionError::Cancelled(_))));
+    assert_eq!(checks, 20);
+    // Original table must remain completely intact on cancellation.
+    assert_eq!(sparse.allocated_bytes(), 16_384 * size_of::<u32>());
+    for &ordinal in &colliding {
+        assert_eq!(sparse.state(ordinal), 2);
+    }
+    assert_eq!(sparse.state(trigger), 0);
+}

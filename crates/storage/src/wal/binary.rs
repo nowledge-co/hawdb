@@ -28,7 +28,13 @@
 //! existing LSN-contiguity checks. Record kind 0 is a single op
 //! (`op_count` must be 1); kind 1 is a `WalOp::Batch`, whose children are
 //! the op frames (`op_count` = child count), so `Batch([op])` and a bare
-//! `op` stay distinguishable. The commit epoch is advisory for replay —
+//! `op` stay distinguishable. Kinds 2 (`BATCH_CHUNK`) and 3 (`BATCH_COMMIT`)
+//! carry a multi-record atomic `WalOp::Batch` when the combined batch exceeds
+//! `max_wal_record_bytes` while every individual operation fits; their header
+//! appends `chunk_index (4B LE)` after `op_count`, shares `lsn` and
+//! `commit_epoch` across all chunks, and commits atomically only once the
+//! final `BATCH_COMMIT` chunk is complete (an incomplete prefix at EOF is a
+//! torn tail anchored at chunk 0). The commit epoch is advisory for replay —
 //! recovery derives commit epochs from LSN order exactly as before — and
 //! is recorded for cross-tool debugging per §3.4.3.
 //!
@@ -116,10 +122,21 @@ mod checkpoint_decode;
 mod op_decode;
 mod record_decode;
 mod value_decode;
+pub(crate) use checkpoint_decode::decode_binary_wal_frame_into_with_work_context;
+#[cfg(test)]
 pub(crate) use checkpoint_decode::decode_binary_wal_record_with_work_context;
 
 const RECORD_KIND_SINGLE: u8 = 0;
 const RECORD_KIND_BATCH: u8 = 1;
+/// Non-final chunk of a multi-record atomic batch transaction (#2160).
+/// Layout: `lsn (8B LE) | kind=2 (1B) | commit_epoch (8B LE) | op_count (4B LE) | chunk_index (4B LE) | op frames`.
+/// All chunks share the transaction's LSN and commit epoch; an incomplete
+/// sequence without a matching `RECORD_KIND_BATCH_COMMIT` is a torn tail.
+const RECORD_KIND_BATCH_CHUNK: u8 = 2;
+/// Final committing chunk of a multi-record atomic batch transaction (#2160).
+const RECORD_KIND_BATCH_COMMIT: u8 = 3;
+const STANDARD_ENVELOPE_BYTES: usize = 21;
+const CHUNK_ENVELOPE_BYTES: usize = 25;
 
 const OP_CREATE_NODE_LABEL: u64 = 1;
 const OP_CREATE_RELATIONSHIP_TYPE: u64 = 2;
@@ -201,6 +218,29 @@ pub enum BinaryWalRecordDecode<E = WalEntry> {
     Corrupt(String),
 }
 
+pub(crate) enum BinaryWalFrameDecode<E = WalEntry> {
+    Entry {
+        entry: E,
+        commit_epoch: u64,
+    },
+    BatchChunk {
+        lsn: u64,
+        commit_epoch: u64,
+        chunk_index: u32,
+    },
+    BatchCommit {
+        lsn: u64,
+        commit_epoch: u64,
+        chunk_index: u32,
+    },
+    Corrupt(String),
+}
+
+pub(crate) enum EncodedWalCommit {
+    SingleRecord(Vec<u8>),
+    ChunkedRecords(Vec<Vec<u8>>),
+}
+
 /// Immutable operation bytes prepared without a live WAL position. The
 /// sequencer binds only LSN/epoch; framing, admission and sync remain there.
 #[derive(Debug)]
@@ -253,26 +293,121 @@ impl PreparedWalBatch {
     }
 }
 
+/// Splits an already-encoded `RECORD_KIND_BATCH` payload into atomic
+/// `RECORD_KIND_BATCH_CHUNK` + `RECORD_KIND_BATCH_COMMIT` records whenever the
+/// combined batch exceeds `max_record_bytes` and every individual operation
+/// fits within `max_record_bytes` (#2160).
+///
+/// Returns `Ok(SingleRecord)` unchanged when the batch fits within the limit
+/// (or when no limit is configured). Returns `Err((requested, maximum))` when
+/// a single operation exceeds `max_record_bytes`, so callers refuse with the
+/// typed `WalRecordLimitExceeded` before writing any byte.
+pub(crate) fn split_encoded_batch_into_chunks(
+    payload: Vec<u8>,
+    max_record_bytes: Option<usize>,
+) -> std::result::Result<EncodedWalCommit, (usize, usize)> {
+    let Some(limit) = max_record_bytes else {
+        return Ok(EncodedWalCommit::SingleRecord(payload));
+    };
+    if payload.len() <= limit {
+        return Ok(EncodedWalCommit::SingleRecord(payload));
+    }
+    debug_assert!(payload.len() >= STANDARD_ENVELOPE_BYTES);
+    debug_assert_eq!(payload[8], RECORD_KIND_BATCH);
+    let lsn = &payload[0..8];
+    let commit_epoch = &payload[9..17];
+    let op_count = u32::from_le_bytes(payload[17..21].try_into().expect("4-byte op count"));
+    if op_count <= 1 {
+        return Err((payload.len(), limit));
+    }
+    let mut pos = STANDARD_ENVELOPE_BYTES;
+    let mut frame_ranges = Vec::with_capacity(op_count as usize);
+    for _ in 0..op_count {
+        let start = pos;
+        let _ = decode_varint_u64(&payload, &mut pos).expect("encoded op code");
+        let _ = decode_len_body(&payload, &mut pos).expect("encoded op body");
+        let frame_len = pos - start;
+        let single_chunk_bytes = CHUNK_ENVELOPE_BYTES.saturating_add(frame_len);
+        if single_chunk_bytes > limit {
+            return Err((single_chunk_bytes, limit));
+        }
+        frame_ranges.push((start, pos));
+    }
+    debug_assert_eq!(pos, payload.len());
+    let mut chunk_bounds: Vec<(usize, usize, u32)> = Vec::new();
+    let mut chunk_start = frame_ranges[0].0;
+    let mut chunk_end = frame_ranges[0].1;
+    let mut chunk_ops = 1u32;
+    for &(start, end) in &frame_ranges[1..] {
+        let candidate_bytes = CHUNK_ENVELOPE_BYTES.saturating_add(end - chunk_start);
+        if candidate_bytes <= limit {
+            chunk_end = end;
+            chunk_ops += 1;
+        } else {
+            chunk_bounds.push((chunk_start, chunk_end, chunk_ops));
+            chunk_start = start;
+            chunk_end = end;
+            chunk_ops = 1;
+        }
+    }
+    chunk_bounds.push((chunk_start, chunk_end, chunk_ops));
+    debug_assert!(chunk_bounds.len() >= 2);
+    let last_index = chunk_bounds.len() - 1;
+    let mut chunks = Vec::with_capacity(chunk_bounds.len());
+    for (index, (start, end, count)) in chunk_bounds.into_iter().enumerate() {
+        let chunk_index = u32::try_from(index).expect("chunk index fits in u32");
+        let kind = if index == last_index {
+            RECORD_KIND_BATCH_COMMIT
+        } else {
+            RECORD_KIND_BATCH_CHUNK
+        };
+        let mut chunk = Vec::with_capacity(CHUNK_ENVELOPE_BYTES + (end - start));
+        chunk.extend_from_slice(lsn);
+        chunk.push(kind);
+        chunk.extend_from_slice(commit_epoch);
+        chunk.extend_from_slice(&count.to_le_bytes());
+        chunk.extend_from_slice(&chunk_index.to_le_bytes());
+        chunk.extend_from_slice(&payload[start..end]);
+        chunks.push(chunk);
+    }
+    Ok(EncodedWalCommit::ChunkedRecords(chunks))
+}
+
 pub fn encode_binary_wal_record(entry: &WalEntry, commit_epoch: u64) -> Result<Vec<u8>> {
-    validate_wal_op_values(std::slice::from_ref(&entry.op))?;
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&entry.lsn.to_le_bytes());
-    let mut buffers = MessageEncodeBuffers::default();
     match &entry.op {
-        WalOp::Batch(ops) => {
-            out.push(RECORD_KIND_BATCH);
-            out.extend_from_slice(&commit_epoch.to_le_bytes());
-            out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
-            for op in ops {
-                encode_op_frame(op, &mut out, &mut buffers)?;
-            }
-        }
-        op => {
-            out.push(RECORD_KIND_SINGLE);
-            out.extend_from_slice(&commit_epoch.to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes());
-            encode_op_frame(op, &mut out, &mut buffers)?;
-        }
+        WalOp::Batch(ops) => encode_binary_wal_batch(entry.lsn, ops, commit_epoch),
+        op => encode_binary_wal_single(entry.lsn, op, commit_epoch),
+    }
+}
+
+pub(crate) fn encode_binary_wal_single(lsn: u64, op: &WalOp, commit_epoch: u64) -> Result<Vec<u8>> {
+    validate_wal_op_values(std::slice::from_ref(op))?;
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&lsn.to_le_bytes());
+    out.push(RECORD_KIND_SINGLE);
+    out.extend_from_slice(&commit_epoch.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let mut buffers = MessageEncodeBuffers::default();
+    encode_op_frame(op, &mut out, &mut buffers)?;
+    Ok(out)
+}
+
+pub(crate) fn encode_binary_wal_batch(
+    lsn: u64,
+    ops: &[WalOp],
+    commit_epoch: u64,
+) -> Result<Vec<u8>> {
+    validate_wal_op_values(ops)?;
+    let count = u32::try_from(ops.len())
+        .map_err(|_| HawDBError::Storage("WAL operation count overflows u32".into()))?;
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&lsn.to_le_bytes());
+    out.push(RECORD_KIND_BATCH);
+    out.extend_from_slice(&commit_epoch.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    let mut buffers = MessageEncodeBuffers::default();
+    for op in ops {
+        encode_op_frame(op, &mut out, &mut buffers)?;
     }
     Ok(out)
 }
@@ -281,6 +416,17 @@ pub fn decode_binary_wal_record(bytes: &[u8]) -> Result<BinaryWalRecordDecode> {
     match decode_binary_wal_record_inner(bytes) {
         Ok(decoded) => Ok(decoded),
         Err(HawDBError::Storage(reason)) => Ok(BinaryWalRecordDecode::Corrupt(reason)),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn decode_binary_wal_frame_into(
+    bytes: &[u8],
+    chunk_ops: &mut Vec<WalOp>,
+) -> Result<BinaryWalFrameDecode> {
+    match record_decode::decode_frame_record_into(bytes, &OrdinaryOpDecoder, chunk_ops) {
+        Ok(decoded) => Ok(decoded),
+        Err(HawDBError::Storage(reason)) => Ok(BinaryWalFrameDecode::Corrupt(reason)),
         Err(error) => Err(error),
     }
 }
@@ -297,11 +443,12 @@ const MAX_RETAINED_MESSAGE_BUFFER_BYTES: usize = 64 * 1024;
 struct MessageEncodeBuffers {
     body: Vec<u8>,
     value: Vec<u8>,
+    prop_entry: Vec<u8>,
 }
 
 impl MessageEncodeBuffers {
     fn release_large_buffers(&mut self) {
-        for buffer in [&mut self.body, &mut self.value] {
+        for buffer in [&mut self.body, &mut self.value, &mut self.prop_entry] {
             release_large_message_buffer(buffer);
         }
     }
@@ -334,7 +481,12 @@ fn encode_op_frame(
     buffers: &mut MessageEncodeBuffers,
 ) -> Result<()> {
     buffers.body.clear();
-    let op_code = encode_op_body_into(op, &mut buffers.body, &mut buffers.value)?;
+    let op_code = encode_op_body_into(
+        op,
+        &mut buffers.body,
+        &mut buffers.value,
+        &mut buffers.prop_entry,
+    )?;
     encode_varint_u64(op_code, out);
     encode_varint_u64(buffers.body.len() as u64, out);
     out.extend_from_slice(&buffers.body);
@@ -494,26 +646,54 @@ fn encode_properties_fields(
     properties: &BTreeMap<String, Value>,
     out: &mut Vec<u8>,
 ) {
-    let mut buffers = MessageEncodeBuffers::default();
+    let mut entry_body = Vec::new();
+    let mut value_body = Vec::new();
+    encode_properties_fields_with_buffers(
+        field_id,
+        properties,
+        out,
+        &mut entry_body,
+        &mut value_body,
+    );
+}
+
+fn encode_properties_fields_with_buffers(
+    field_id: u32,
+    properties: &BTreeMap<String, Value>,
+    out: &mut Vec<u8>,
+    entry_body: &mut Vec<u8>,
+    value_body: &mut Vec<u8>,
+) {
     for (key, value) in properties {
-        prepare_value_buffer(&mut buffers.body, value);
-        prepare_value_buffer(&mut buffers.value, value);
-        encode_string_field(ENTRY_FIELD_KEY, key, &mut buffers.body);
-        encode_value_message(value, &mut buffers.value);
-        encode_len_field(ENTRY_FIELD_VALUE, &buffers.value, &mut buffers.body);
-        encode_len_field(field_id, &buffers.body, out);
-        buffers.release_large_buffers();
+        prepare_value_buffer(entry_body, value);
+        prepare_value_buffer(value_body, value);
+        encode_string_field(ENTRY_FIELD_KEY, key, entry_body);
+        encode_value_message(value, value_body);
+        encode_len_field(ENTRY_FIELD_VALUE, value_body, entry_body);
+        encode_len_field(field_id, entry_body, out);
+        release_large_message_buffer(entry_body);
+        release_large_message_buffer(value_body);
     }
 }
 
 #[cfg(test)]
 fn encode_op_body(op: &WalOp) -> Result<(u64, Vec<u8>)> {
     let mut buffers = MessageEncodeBuffers::default();
-    let code = encode_op_body_into(op, &mut buffers.body, &mut buffers.value)?;
+    let code = encode_op_body_into(
+        op,
+        &mut buffers.body,
+        &mut buffers.value,
+        &mut buffers.prop_entry,
+    )?;
     Ok((code, buffers.body))
 }
 
-fn encode_op_body_into(op: &WalOp, body: &mut Vec<u8>, value_body: &mut Vec<u8>) -> Result<u64> {
+fn encode_op_body_into(
+    op: &WalOp,
+    body: &mut Vec<u8>,
+    value_body: &mut Vec<u8>,
+    prop_entry_body: &mut Vec<u8>,
+) -> Result<u64> {
     let op_code = match op {
         WalOp::CreateNodeLabel { label } => {
             encode_string_field(1, label, body);
@@ -558,9 +738,9 @@ fn encode_op_body_into(op: &WalOp, body: &mut Vec<u8>, value_body: &mut Vec<u8>)
                             encode_len_field(7, value_body, body);
                         }
                     }
-                    let mut backfill_body = Vec::new();
-                    encode_value_message(&default.backfill_value, &mut backfill_body);
-                    encode_len_field(8, &backfill_body, body);
+                    value_body.clear();
+                    encode_value_message(&default.backfill_value, value_body);
+                    encode_len_field(8, value_body, body);
                     OP_CREATE_PROPERTY_WITH_DEFAULT
                 }
             }
@@ -651,7 +831,7 @@ fn encode_op_body_into(op: &WalOp, body: &mut Vec<u8>, value_body: &mut Vec<u8>)
         } => {
             encode_varint_field(1, id.0, body);
             encode_string_field(2, label, body);
-            encode_properties_fields(3, properties, body);
+            encode_properties_fields_with_buffers(3, properties, body, prop_entry_body, value_body);
             OP_CREATE_NODE
         }
         WalOp::CreateRelationship {
@@ -665,7 +845,7 @@ fn encode_op_body_into(op: &WalOp, body: &mut Vec<u8>, value_body: &mut Vec<u8>)
             encode_varint_field(2, source.0, body);
             encode_varint_field(3, target.0, body);
             encode_string_field(4, rel_type, body);
-            encode_properties_fields(5, properties, body);
+            encode_properties_fields_with_buffers(5, properties, body, prop_entry_body, value_body);
             OP_CREATE_RELATIONSHIP
         }
         WalOp::SetNodeProperty {
@@ -1679,6 +1859,92 @@ mod tests {
             );
             assert_eq!(prepared.operation_count(), count);
         }
+    }
+
+    #[test]
+    fn borrowed_wal_single_and_batch_encoders_match_owned_record_bytes() {
+        let single_ops: Vec<WalOp> = sample_ops()
+            .into_iter()
+            .filter(|op| !matches!(op, WalOp::Batch(_)))
+            .collect();
+        for (index, op) in single_ops.iter().enumerate() {
+            let lsn = index as u64 + 1;
+            let epoch = lsn + 10;
+            let expected = encode_binary_wal_record(
+                &WalEntry {
+                    lsn,
+                    op: op.clone(),
+                },
+                epoch,
+            )
+            .unwrap();
+            let actual = encode_binary_wal_single(lsn, op, epoch).unwrap();
+            assert_eq!(actual, expected);
+        }
+        for len in [0usize, 1, single_ops.len()] {
+            let slice = &single_ops[..len];
+            let expected = encode_binary_wal_record(
+                &WalEntry {
+                    lsn: 99,
+                    op: WalOp::Batch(slice.to_vec()),
+                },
+                105,
+            )
+            .unwrap();
+            let actual = encode_binary_wal_batch(99, slice, 105).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn create_node_and_relationship_batch_encoding_reuses_property_scratch_buffers() {
+        let mut properties = BTreeMap::new();
+        for idx in 0..6 {
+            properties.insert(format!("prop_{idx}"), Value::String(format!("val_{idx}")));
+        }
+        let node_ops: Vec<WalOp> = (0..1024u64)
+            .map(|id| WalOp::CreateNode {
+                id: NodeId(id),
+                label: "Note".into(),
+                properties: properties.clone(),
+            })
+            .collect();
+        let rel_ops: Vec<WalOp> = (0..1024u64)
+            .map(|id| WalOp::CreateRelationship {
+                id: RelId(id),
+                source: NodeId(id),
+                target: NodeId(id + 1),
+                rel_type: "LINKS".into(),
+                properties: properties.clone(),
+            })
+            .collect();
+        for ops in [&node_ops, &rel_ops] {
+            let observation = crate::test_allocator::AllocationObservation::start_all();
+            let encoded = encode_binary_wal_batch(7, ops, 11).unwrap();
+            let allocations = observation.finish();
+            assert!(
+                allocations < 64,
+                "{} create ops allocated {allocations} times",
+                ops.len()
+            );
+            assert_eq!(encoded, PreparedWalBatch::prepare(ops).unwrap().bind(7, 11));
+        }
+
+        // Oversized property payloads must still release scratch capacity after the op.
+        let oversized = WalOp::CreateNode {
+            id: NodeId(1),
+            label: "Note".into(),
+            properties: BTreeMap::from([(
+                "blob".into(),
+                Value::Binary(vec![9; 2 * MAX_RETAINED_MESSAGE_BUFFER_BYTES]),
+            )]),
+        };
+        let mut buffers = MessageEncodeBuffers::default();
+        encode_op_frame(&oversized, &mut Vec::new(), &mut buffers).unwrap();
+        assert_eq!(buffers.body.capacity(), 0);
+        assert_eq!(buffers.value.capacity(), 0);
+        assert_eq!(buffers.prop_entry.capacity(), 0);
     }
 
     // Frozen pre-reuse container encoding is the allocation control. Scalar

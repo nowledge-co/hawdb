@@ -131,16 +131,16 @@ impl From<RuntimeAdmissionError> for EmbeddedQueryError {
 pub(crate) fn admit_prepared<T>(
     governor: &RuntimeGovernor,
     prepared: T,
-    request: impl Fn(hawdb_qos::RuntimeGovernorSnapshot, Option<&T>) -> hawdb_qos::RuntimeWorkRequest,
+    request: impl Fn(&RuntimeGovernor, Option<&T>) -> hawdb_qos::RuntimeWorkRequest,
 ) -> std::result::Result<(Option<T>, hawdb_qos::RuntimePermit), EmbeddedQueryError> {
-    match admit_query(governor, request(governor.snapshot(), Some(&prepared))) {
+    match admit_query(governor, request(governor, Some(&prepared))) {
         Ok(permit) => Ok((Some(prepared), permit)),
         Err(_) => {
             // Rebuild only after admission, under the execution reservation.
             // Retained preparation must not turn a fitting query into a
             // hard-capacity refusal or survive a synchronous busy result.
             drop(prepared);
-            let permit = admit_query(governor, request(governor.snapshot(), None))?;
+            let permit = admit_query(governor, request(governor, None))?;
             Ok((None, permit))
         }
     }
@@ -562,9 +562,9 @@ impl HawDBEmbedded {
         let result_budget_bytes = self.admitted_result_budget_bytes();
         let is_mutation = admission.is_mutation;
         let streaming_eligible = admission.streaming_eligible;
-        let (prepared, permit) = self.try_admit_prepared(prepared, |snapshot, prepared| {
-            let request =
-                admission.runtime_work_request_for_snapshot(result_budget_bytes, snapshot);
+        let (prepared, permit) = self.try_admit_prepared(prepared, |governor, prepared| {
+            let request = admission
+                .runtime_work_request_for_snapshot(result_budget_bytes, governor.snapshot());
             request
                 .with_memory_bytes(request.memory_bytes.max(planning_request.memory_bytes))
                 .with_retained_memory_bytes(
@@ -716,10 +716,7 @@ impl HawDBEmbedded {
     fn try_admit_prepared<T>(
         &self,
         prepared: T,
-        request: impl Fn(
-            hawdb_qos::RuntimeGovernorSnapshot,
-            Option<&T>,
-        ) -> hawdb_qos::RuntimeWorkRequest,
+        request: impl Fn(&RuntimeGovernor, Option<&T>) -> hawdb_qos::RuntimeWorkRequest,
     ) -> std::result::Result<(Option<T>, hawdb_qos::RuntimePermit), EmbeddedQueryError> {
         admit_prepared(&self.runtime_governor, prepared, request)
     }
@@ -734,7 +731,7 @@ impl HawDBEmbedded {
     pub(crate) fn admitted_result_budget_bytes(&self) -> u64 {
         crate::api::runtime_result_memory_budget(
             self.database.config(),
-            self.runtime_governor.snapshot().limits.result_budget_bytes,
+            self.runtime_governor.result_budget_bytes(),
         )
     }
 

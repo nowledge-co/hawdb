@@ -336,6 +336,8 @@ impl GraphStore {
         catalog: &Catalog,
     ) -> Result<Option<CheckpointPreparation>> {
         self.ensure_usable()?;
+        // A fenced handle refuses checkpoints before preparing anything (#2217).
+        self.ensure_writes_allowed()?;
         if self.durable.is_none() {
             return Ok(None);
         }
@@ -435,12 +437,9 @@ impl GraphStore {
             task,
             admission,
         );
-        if result
-            .as_ref()
-            .is_err_and(|error| error.requires_storage_reopen())
-        {
-            self.integrity_poisoned.store(true, AtomicOrdering::Release);
-        }
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
+        self.poison_on_storage_error(&result);
         result
     }
 
@@ -501,6 +500,7 @@ impl GraphStore {
         admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
     ) -> Result<RelationalRowPageCompactionReport> {
         self.ensure_usable()?;
+        self.ensure_writes_allowed()?;
         row_compaction_checkpoint(task)?;
         let admitted_memory_bytes = self.relational_row_page_compaction_admission_bytes(config)?;
         let durable = self.durable.as_ref().expect("validated durable store");
@@ -624,12 +624,9 @@ impl GraphStore {
             task,
             admission,
         );
-        if result
-            .as_ref()
-            .is_err_and(|error| error.requires_storage_reopen())
-        {
-            self.integrity_poisoned.store(true, AtomicOrdering::Release);
-        }
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
+        self.poison_on_storage_error(&result);
         result
     }
 
@@ -642,6 +639,7 @@ impl GraphStore {
         admission: Option<&mut crate::background::ExplicitCheckpointAdmission>,
     ) -> Result<RelationalOverflowCompactionReport> {
         self.ensure_usable()?;
+        self.ensure_writes_allowed()?;
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let durable = self.durable.as_ref().ok_or_else(|| {
             HawDBError::Storage(
@@ -791,6 +789,8 @@ impl GraphStore {
         oldest_reader_commit_epoch: Option<u64>,
         build_config: DerivedArtifactBuildConfig,
     ) -> Result<()> {
+        // A fenced handle refuses checkpoints before preparing anything (#2217).
+        self.ensure_writes_allowed()?;
         let Some(prepared) = self.prepare_checkpoint_with_build_config(catalog, build_config)?
         else {
             self.reclaim_version_history();
@@ -1932,6 +1932,8 @@ impl GraphStore {
         shadow_admission: Option<ColumnarShadowAdmission>,
     ) -> Result<()> {
         let _descriptor_operation = self.internal_descriptor_operation()?;
+        // A fenced handle publishes nothing more (#2217).
+        self.ensure_writes_allowed()?;
         let result = self.publish_prepared_checkpoint_with_reclamation_inner(
             prepared,
             oldest_reader_commit_epoch,
@@ -1990,6 +1992,43 @@ impl GraphStore {
                 durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path);
             return Err(error);
         }
+        // From the manifest write on, the durable selector may already name
+        // the new generation (and its WAL) while this handle still follows
+        // the old one, so a failure from here on requires a reopen. A branch
+        // store already refuses writes then (its local WAL generation no
+        // longer matches the branch head; see the caller). A store without a
+        // branch has no such check: escalate so the handle is poisoned rather
+        // than acknowledging commits into a WAL the manifest no longer selects.
+        let branch_store = durable.branch_runtime.is_some();
+        self.publish_and_adopt_checkpoint(
+            &mut prepared,
+            generation,
+            oldest_reader_commit_epoch,
+            pinned_reader_generations,
+            shadow_admission,
+        )
+        .map_err(|error| match error {
+            HawDBError::StorageIntegrity(_) => error,
+            error if branch_store => error,
+            error => HawDBError::StorageIntegrity(format!(
+                "checkpoint publication failed after the manifest write began; close and reopen the database: {error}"
+            )),
+        })
+    }
+
+    /// The part of checkpoint publication that starts with the manifest
+    /// write; see the caller for why its failures require a reopen.
+    fn publish_and_adopt_checkpoint(
+        &mut self,
+        prepared: &mut PreparedCheckpoint,
+        generation: u64,
+        oldest_reader_commit_epoch: Option<u64>,
+        pinned_reader_generations: Option<&crate::read_view::PhysicalGenerationPins>,
+        shadow_admission: Option<ColumnarShadowAdmission>,
+    ) -> Result<()> {
+        let durable = self.durable.as_mut().ok_or_else(|| {
+            HawDBError::Storage("prepared checkpoint requires durable storage".to_string())
+        })?;
         durable.publish_checkpoint_manifest(
             prepared.generation,
             prepared.manifest_artifacts,
@@ -2014,7 +2053,7 @@ impl GraphStore {
         let adopt_memory = crate::background::CheckpointMemoryMeter::default();
         self.checkpoint_adopt_peak_bytes = None;
         self.adopt_prepared_checkpoint_state_with_work_context(
-            &mut prepared,
+            prepared,
             &adopt_memory.work_context(),
         )?;
         self.checkpoint_adopt_peak_bytes = Some(adopt_memory.peak_bytes());
@@ -2298,6 +2337,20 @@ impl GraphStore {
     pub fn force_property_projection_budget_refusals(&self, builds: u64) {
         if let Some(durable) = &self.durable {
             durable.property_projection_budget_refusals.force(builds);
+        }
+    }
+
+    /// Makes this store's checkpoints write each adjacency entry with the
+    /// full relationship record inline, as releases before #2161 did, so
+    /// upgrade tests can build a store in that legacy shape. Shared by
+    /// checkpoint-source clones; no effect on an in-memory store.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_legacy_inline_adjacency_payloads(&self, enabled: bool) {
+        if let Some(durable) = &self.durable {
+            durable
+                .legacy_inline_adjacency_payloads
+                .store(enabled, std::sync::atomic::Ordering::Release);
         }
     }
 

@@ -550,3 +550,185 @@ fn catch_up_parked_in_an_io_wave_releases_the_local_qos_slot() {
     drop(recovered);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn governed_checkpoint_catch_up_streams_chunked_txn_within_single_chunk_memory_budget() {
+    use crate::store::GraphMutation;
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-governed-catch-up-chunked-budget-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    let record_limit = 16 * 1024;
+    let replay_config = WalReplayConfig {
+        max_record_bytes: Some(record_limit),
+        ..WalReplayConfig::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &root,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    store
+        .create_node(
+            &mut catalog,
+            "Memory",
+            BTreeMap::from([("id".to_string(), Value::Int(0))]),
+        )
+        .unwrap();
+    let source = store.checkpoint_source();
+    let mut candidate = source
+        .prepare_checkpoint_candidate(&catalog)
+        .unwrap()
+        .unwrap();
+
+    // Commit one multi-op suffix transaction whose raw chunks total ~640 KiB
+    // (~42 chunks of <= 16 KiB each).
+    let batch_size = 300i64;
+    let mutations: Vec<GraphMutation> = (1..=batch_size)
+        .map(|id| GraphMutation::CreateNode {
+            label: "Memory".to_string(),
+            properties: BTreeMap::from([
+                ("id".to_string(), Value::Int(id)),
+                ("body".to_string(), Value::String("m".repeat(2048))),
+            ]),
+        })
+        .collect();
+    store.commit_mutations(&mut catalog, mutations).unwrap();
+
+    let captured = store.checkpoint_source();
+    let wal_path = store.durable.as_ref().unwrap().wal_path.clone();
+    let wal_generation = store.durable.as_ref().unwrap().wal_generation;
+    let wal_replay_start_lsn = store.durable.as_ref().unwrap().wal_replay_start_lsn;
+    let wal_bytes = store.durable.as_ref().unwrap().wal_bytes;
+    let from_offset = candidate
+        .captured_wal_bytes
+        .max(crate::wal::frame::WAL_BINARY_FILE_HEADER_BYTES as u64);
+
+    // Measure exact decoded `WalOp` admitted memory and total raw chunk payload size.
+    let probe_ceiling = 16 * 1024 * 1024;
+    let probe_governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(probe_ceiling),
+            background_task_limit: Some(NonZeroUsize::MIN),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    let probe_permit = probe_governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(probe_ceiling).with_io_wave_slots(1))
+        .unwrap();
+    let probe_task = probe_permit.bind_task_context(RuntimeTaskContext::default());
+    let probe_work = crate::background::CheckpointWorkContext::new(probe_task.clone());
+    let used_bytes = |task: &RuntimeTaskContext, ceiling: u64| -> u64 {
+        match task.reserve_working_memory(ceiling) {
+            Err(hawdb_core::RuntimeMemoryError::ReservationExceeded {
+                available_bytes, ..
+            }) => ceiling - available_bytes,
+            other => panic!("unexpected working memory probe result: {other:?}"),
+        }
+    };
+    let mut probe_cursor = crate::wal::CheckpointWalRecordCursor::open_range(
+        &wal_path,
+        Some(record_limit),
+        wal_generation,
+        wal_replay_start_lsn,
+        from_offset,
+        wal_bytes,
+        &probe_work,
+    )
+    .unwrap();
+    let (decoded_entry, total_raw_chunk_bytes) = match probe_cursor.next().unwrap() {
+        crate::wal::CheckpointWalCursorEvent::Entry {
+            entry,
+            payload_len,
+            payloads,
+            ..
+        } => {
+            assert!(
+                matches!(payloads, crate::wal::CheckpointWalRecordPayloads::Chunked(ref spans) if spans.len() >= 10),
+                "expected >= 10 WAL chunks"
+            );
+            (entry, payload_len)
+        }
+        _ => panic!("expected chunked entry in probe cursor"),
+    };
+    drop(probe_cursor);
+    let decoded_ops_bytes = used_bytes(&probe_task, probe_ceiling);
+    assert!(decoded_ops_bytes > 0);
+    drop(decoded_entry);
+    assert_eq!(used_bytes(&probe_task, probe_ceiling), 0);
+    drop(probe_work);
+    drop(probe_task);
+    drop(probe_permit);
+    assert_eq!(probe_governor.snapshot().admitted_memory_bytes, 0);
+
+    // Choose a tight RuntimeGovernor ceiling where `decoded_ops + 1 chunk + reader/replay overhead`
+    // fits, while `decoded_ops + all_chunks` would exceed the budget by > 240 KiB.
+    let tight_ceiling = decoded_ops_bytes + 384 * 1024;
+    assert!(
+        tight_ceiling < decoded_ops_bytes + total_raw_chunk_bytes,
+        "test ceiling ({tight_ceiling}) must be strictly smaller than decoded_ops ({decoded_ops_bytes}) + all_chunks ({total_raw_chunk_bytes})"
+    );
+
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(tight_ceiling),
+            background_task_limit: Some(NonZeroUsize::MIN),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::MIN, None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(tight_ceiling).with_io_wave_slots(1))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = crate::background::CheckpointWorkContext::new(task.clone())
+        .with_served_charges(candidate.served_charges());
+
+    let receipt = candidate
+        .catch_up_with_work_context(&captured, &work)
+        .expect("chunked catch_up must fit within decoded_ops + 1 chunk ceiling");
+    assert_eq!(receipt.entries, 1);
+    candidate.finish_catch_up_with_work_context(&work).unwrap();
+    let _ = store
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+        .unwrap();
+    assert_eq!(store.node_count_for_label(None), batch_size as usize + 1);
+    drop(candidate);
+    assert_eq!(used_bytes(&task, tight_ceiling), 0);
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    drop(captured);
+    drop(source);
+    drop(store);
+
+    let mut reopened_catalog = Catalog::default();
+    let reopened = GraphStore::open_with_durability_and_replay_config(
+        &root,
+        &mut reopened_catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    assert_eq!(reopened.node_count_for_label(None), batch_size as usize + 1);
+    drop(reopened);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -71,7 +71,7 @@ pub(super) fn find(error: &(dyn Error + 'static)) -> Option<DiskCapacityError> {
                     kind,
                     recovery: DiskCapacityRecovery::ReopenRequired,
                     operation: "storage_io".into(),
-                    os_code: error.raw_os_error(),
+                    os_code: super::native_os_error(error),
                     message: error.to_string(),
                 });
             }

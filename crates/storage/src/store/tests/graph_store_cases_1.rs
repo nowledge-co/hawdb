@@ -919,7 +919,7 @@ fn user_snapshot_observes_fatal_single_and_batch_wal_errors_but_allows_recoverab
             let result = if batch {
                 store.append_durable_wal_batch(std::slice::from_ref(&op))
             } else {
-                store.append_durable_wal_single(op.clone())
+                store.append_durable_wal_single(&op)
             };
             assert!(result.is_err());
             if failure != WalAppendFailure::Sync {
@@ -941,7 +941,7 @@ fn user_snapshot_observes_fatal_single_and_batch_wal_errors_but_allows_recoverab
             assert_eq!(snapshot.ensure_usable().is_err(), fatal);
             assert_eq!(store.ensure_usable().is_err(), fatal);
             if !fatal {
-                store.append_durable_wal_single(op).unwrap();
+                store.append_durable_wal_single(&op).unwrap();
             }
             drop(snapshot);
             drop(store);
@@ -1610,7 +1610,7 @@ fn durable_append_evaluates_delta_and_integrity_pressure_before_wal_write() {
         properties: properties([("id", Value::Int(2))]),
     };
     let error = store
-        .append_durable_wal_single(rejected_op.clone())
+        .append_durable_wal_single(&rejected_op)
         .unwrap_err();
     assert!(
         error.to_string().contains("reasons=delta_hard_limit"),
@@ -1622,7 +1622,7 @@ fn durable_append_evaluates_delta_and_integrity_pressure_before_wal_write() {
     store
         .post_wal_apply_poisoned
         .store(true, std::sync::atomic::Ordering::Release);
-    let error = store.append_durable_wal_single(rejected_op).unwrap_err();
+    let error = store.append_durable_wal_single(&rejected_op).unwrap_err();
     assert!(
         error.to_string().contains("reasons=integrity_poisoned"),
         "{error}"
@@ -3001,6 +3001,444 @@ fn out_of_core_checkpoint_uses_generation_bound_dense_adjacency_and_fails_closed
             .unwrap_err();
         assert!(poisoned.to_string().contains("poisoned"));
     }
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// #2161: checkpointed adjacency entries reference the canonical
+/// relationship, so a read that needs the relationship record resolves each
+/// entry through a canonical lookup. Those lookups are charged to the
+/// adjacency read accounting of the traversed direction. Key-only reads,
+/// including the ordered expansions Cypher uses (which read records by id
+/// afterwards), resolve nothing through adjacency.
+#[test]
+fn adjacency_reference_resolves_are_charged_to_adjacency_reads() {
+    use crate::read_view::{ControlledGraphReadAllocator, GraphReadAllocation};
+    use hawdb_storage::graph_index_metrics::PersistentGraphIndexClass as Class;
+
+    struct Permit(usize);
+    impl GraphReadAllocation for Permit {
+        fn bytes(&self) -> usize {
+            self.0
+        }
+        fn grow(&mut self, bytes: usize) -> crate::Result<()> {
+            self.0 += bytes;
+            Ok(())
+        }
+    }
+
+    const EDGES: usize = 64;
+    let path = unique_test_dir("adjacency_reference_resolve_reads");
+    let replay_config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let (hub, leaves) = {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            replay_config,
+        )
+        .unwrap();
+        let hub = store
+            .create_node(&mut catalog, "Hub", BTreeMap::new())
+            .unwrap();
+        let mut leaves = Vec::new();
+        for k in 0..EDGES {
+            let leaf = store
+                .create_node(&mut catalog, "Leaf", BTreeMap::new())
+                .unwrap();
+            store
+                .create_relationship(
+                    &mut catalog,
+                    hub,
+                    leaf,
+                    "LINK",
+                    properties([("w", Value::Int(k as i64))]),
+                )
+                .unwrap();
+            leaves.push(leaf);
+        }
+        store.checkpoint(&catalog).unwrap();
+        (hub, leaves)
+    };
+    let mut catalog = Catalog::default();
+    let store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    let link = catalog.rel_type_id("LINK").unwrap();
+    let reads = || store.storage_residency_report().graph_index_reads;
+
+    // Record reads over the hub's outgoing adjacency resolve every entry.
+    let before = reads();
+    let mut weights = Vec::new();
+    store
+        .visit_adjacent_relationships_owned(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |relationship| {
+                weights.push(relationship.properties["w"].clone());
+                GraphScanControl::Continue
+            },
+        )
+        .unwrap();
+    assert_eq!(weights.len(), EDGES);
+    let forward = reads().delta_since(before);
+    assert_eq!(forward.adjacency_records_decoded, EDGES as u64);
+    assert_eq!(forward.adjacency_canonical_resolves, EDGES as u64);
+    // Bytes are charged only for segments read from storage (cache misses).
+    assert_eq!(
+        forward.adjacency_canonical_resolve_bytes_read == 0,
+        forward.adjacency_canonical_resolve_cache_misses == 0
+    );
+    assert!(
+        forward.adjacency_canonical_resolve_cache_hits
+            + forward.adjacency_canonical_resolve_cache_misses
+            >= EDGES as u64
+    );
+    assert_eq!(
+        forward.bytes_read(Class::ForwardAdjacency),
+        forward.adjacency_bytes_read
+            + forward.adjacency_descriptor_storage_bytes_read
+    );
+    assert_eq!(forward.bytes_read(Class::ReverseAdjacency), 0);
+
+    // Resolve bytes count only storage reads: repeating the scan with the
+    // canonical segments cached resolves every entry again but reads nothing.
+    let before = reads();
+    store
+        .visit_adjacent_relationships_owned(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |_| GraphScanControl::Continue,
+        )
+        .unwrap();
+    let warm = reads().delta_since(before);
+    assert_eq!(warm.adjacency_canonical_resolves, EDGES as u64);
+    assert_eq!(warm.adjacency_canonical_resolve_cache_misses, 0);
+    assert_eq!(warm.adjacency_canonical_resolve_bytes_read, 0);
+
+    // A key-only consumer of the lazy visitor resolves nothing; asking one
+    // entry for its record resolves exactly that one.
+    let before = reads();
+    let mut keys = 0;
+    let mut resolved = None;
+    store
+        .visit_adjacent_relationship_refs(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |relationship| {
+                assert_eq!(relationship.source, hub);
+                assert_eq!(relationship.rel_type, link);
+                keys += 1;
+                if keys == 10 {
+                    resolved = Some(relationship.record()?);
+                }
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(keys, EDGES);
+    assert!(resolved.is_some_and(|record| record.properties.contains_key("w")));
+    assert_eq!(reads().delta_since(before).adjacency_canonical_resolves, 1);
+
+    // The ordered record read charges each leaf's incoming resolve to the
+    // reverse class.
+    let before = reads();
+    let mut visited = 0;
+    for &leaf in &leaves {
+        store
+            .try_visit_ordered_adjacent_relationships_owned(
+                leaf,
+                Some(link),
+                AdjacencyDirection::Incoming,
+                usize::MAX,
+                |relationship| {
+                    assert_eq!(relationship.source, hub);
+                    visited += 1;
+                    Ok(GraphScanControl::Continue)
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(visited, EDGES);
+    let reverse = reads().delta_since(before);
+    assert_eq!(reverse.adjacency_canonical_resolves, EDGES as u64);
+    assert_eq!(
+        reverse.adjacency_canonical_resolve_bytes_read == 0,
+        reverse.adjacency_canonical_resolve_cache_misses == 0
+    );
+    assert_eq!(
+        reverse.bytes_read(Class::ReverseAdjacency),
+        reverse.adjacency_bytes_read
+            + reverse.adjacency_descriptor_storage_bytes_read
+    );
+    assert_eq!(reverse.operation_count(Class::ForwardAdjacency), 0);
+
+    // Key-only reads decode every entry and resolve none of them.
+    let mut admit = |bytes| Ok(Some(Box::new(Permit(bytes)) as Box<dyn GraphReadAllocation>));
+    let before = reads();
+    let mut entries = 0;
+    store
+        .visit_ordered_adjacency_entries_with_allocation(
+            (hub, Some(link), AdjacencyDirection::Outgoing),
+            usize::MAX,
+            &mut ControlledGraphReadAllocator::new(&mut admit, None),
+            |_| {
+                entries += 1;
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(entries, EDGES);
+    let mut projected = 0;
+    store
+        .visit_ordered_projected_relationships_with_allocation(
+            (hub, Some(link), AdjacencyDirection::Outgoing),
+            &BTreeSet::from(["w".to_owned()]),
+            usize::MAX,
+            &mut ControlledGraphReadAllocator::new(&mut admit, None),
+            |_| {
+                projected += 1;
+                Ok(GraphScanControl::Continue)
+            },
+        )
+        .unwrap();
+    assert_eq!(projected, EDGES);
+    let key_only = reads().delta_since(before);
+    assert_eq!(key_only.operation_count(Class::ForwardAdjacency), 2);
+    assert_eq!(key_only.adjacency_records_decoded, 2 * EDGES as u64);
+    assert_eq!(key_only.adjacency_canonical_resolves, 0);
+    assert_eq!(key_only.adjacency_canonical_resolve_bytes_read, 0);
+    drop(store);
+
+    // With a segment cache too small to keep anything, every resolve misses
+    // and is charged its storage bytes.
+    let mut catalog = Catalog::default();
+    let store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        WalReplayConfig {
+            segment_cache_capacity_bytes: 1,
+            ..replay_config
+        },
+    )
+    .unwrap();
+    let before = store.storage_residency_report().graph_index_reads;
+    store
+        .visit_adjacent_relationships_owned(
+            hub,
+            Some(link),
+            AdjacencyDirection::Outgoing,
+            |_| GraphScanControl::Continue,
+        )
+        .unwrap();
+    let cold = store
+        .storage_residency_report()
+        .graph_index_reads
+        .delta_since(before);
+    assert_eq!(cold.adjacency_canonical_resolves, EDGES as u64);
+    assert!(cold.adjacency_canonical_resolve_cache_misses > 0);
+    assert!(cold.adjacency_canonical_resolve_bytes_read > 0);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// #2161 compatibility pin for the deprecated public
+/// `CanonicalAdjacencyReader::scan_endpoint_control` (breaking since 0.45.0).
+/// A store whose adjacency was checkpointed in the legacy inline shape scans
+/// its small relationship set record by record. After an ordinary checkpoint
+/// by the new writer and a reopen, the same scan fails with a typed,
+/// non-poisoning `Source` error naming the relationship and the migration
+/// API, and that migration path (`scan_endpoint_entries_control` plus
+/// `CanonicalSegmentReader::get_relationship` from the same generation)
+/// returns the identical records in the same order.
+#[test]
+#[allow(deprecated)]
+fn deprecated_scan_endpoint_control_across_reference_entry_checkpoint() {
+    use hawdb_storage::canonical::CanonicalScanControl;
+    use hawdb_storage::canonical_adjacency::{CanonicalAdjacencyEntry, CanonicalAdjacencyError};
+
+    let path = unique_test_dir("deprecated_scan_endpoint_control_upgrade");
+    let replay_config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let open = |catalog: &mut Catalog| {
+        GraphStore::open_with_durability_and_replay_config(
+            &path,
+            catalog,
+            DurabilityPolicy::default(),
+            replay_config,
+        )
+        .unwrap()
+    };
+    let adjacency = |store: &GraphStore| {
+        store
+            .durable
+            .as_ref()
+            .and_then(|durable| durable.canonical_adjacency.clone())
+            .unwrap()
+    };
+    let scan = |reader: &hawdb_storage::canonical_adjacency::CanonicalAdjacencyReader,
+                hub: NodeId,
+                link| {
+        let mut records = Vec::new();
+        let result =
+            reader.scan_endpoint_control(hub, AdjacencyDirection::Outgoing, Some(link), |record| {
+                records.push(record);
+                Ok(CanonicalScanControl::Continue)
+            });
+        (result, records)
+    };
+
+    // Legacy shape: the first checkpoint writes inline payloads.
+    let hub = {
+        let mut catalog = Catalog::default();
+        let mut store = open(&mut catalog);
+        let hub = store
+            .create_node(&mut catalog, "Hub", BTreeMap::new())
+            .unwrap();
+        for k in 0..5i64 {
+            let leaf = store
+                .create_node(&mut catalog, "Leaf", BTreeMap::new())
+                .unwrap();
+            store
+                .create_relationship(
+                    &mut catalog,
+                    hub,
+                    leaf,
+                    "LINK",
+                    properties([
+                        ("k", Value::Int(k)),
+                        ("tag", Value::String(format!("edge-{k}"))),
+                    ]),
+                )
+                .unwrap();
+        }
+        store.set_legacy_inline_adjacency_payloads(true);
+        store.checkpoint(&catalog).unwrap();
+        hub
+    };
+
+    let (legacy_generation, legacy_records) = {
+        let mut catalog = Catalog::default();
+        let mut store = open(&mut catalog);
+        let link = catalog.rel_type_id("LINK").unwrap();
+        let reader = adjacency(&store);
+        let (result, records) = scan(&reader, hub, link);
+        let (report, control) = result.unwrap();
+        assert_eq!(control, CanonicalScanControl::Continue);
+        assert_eq!(report.records_decoded, 5);
+        assert_eq!(report.canonical_resolves, 0);
+        // The deprecated scan returns exactly the store's records.
+        let mut expected = Vec::new();
+        store
+            .visit_adjacent_relationships_owned(
+                hub,
+                Some(link),
+                AdjacencyDirection::Outgoing,
+                |relationship| {
+                    expected.push(relationship.clone());
+                    GraphScanControl::Continue
+                },
+            )
+            .unwrap();
+        assert_eq!(records, expected);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.properties["k"].clone())
+                .collect::<Vec<_>>(),
+            (0..5).map(Value::Int).collect::<Vec<_>>()
+        );
+        assert!(records.iter().all(|record| record.source == hub
+            && record.rel_type == link
+            && record.properties["tag"]
+                == Value::String(format!(
+                    "edge-{}",
+                    match record.properties["k"] {
+                        Value::Int(k) => k,
+                        _ => unreachable!(),
+                    }
+                ))));
+        // An ordinary change and checkpoint by the new writer, which rewrites
+        // the adjacency generation with reference entries; the hub's
+        // relationships are untouched.
+        let a = store
+            .create_node(&mut catalog, "Other", BTreeMap::new())
+            .unwrap();
+        let b = store
+            .create_node(&mut catalog, "Other", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(&mut catalog, a, b, "UNRELATED", BTreeMap::new())
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        (reader.generation(), records)
+    };
+
+    let mut catalog = Catalog::default();
+    let store = open(&mut catalog);
+    let link = catalog.rel_type_id("LINK").unwrap();
+    let reader = adjacency(&store);
+    assert!(reader.generation() > legacy_generation);
+    let (result, records) = scan(&reader, hub, link);
+    let error = result.unwrap_err();
+    let first = legacy_records[0].id.0;
+    match &error {
+        CanonicalAdjacencyError::Source(message) => {
+            assert!(
+                message.contains(&format!("relationship {first} ")),
+                "{message}"
+            );
+            assert!(
+                message.contains("scan_endpoint_entries_control"),
+                "{message}"
+            );
+            assert!(
+                message.contains("CanonicalSegmentReader::get_relationship"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a Source error, got {other:?}"),
+    }
+    assert!(records.is_empty());
+    assert!(!reader.is_poisoned());
+
+    // The reader keeps serving; the migration path yields the same records.
+    let canonical = store
+        .durable
+        .as_ref()
+        .and_then(|durable| durable.canonical_segments.as_ref())
+        .unwrap();
+    let mut migrated = Vec::new();
+    reader
+        .scan_endpoint_entries_control(hub, AdjacencyDirection::Outgoing, Some(link), |entry| {
+            let CanonicalAdjacencyEntry::CanonicalReference { relationship_id } = entry else {
+                panic!("the new writer wrote an inline entry: {entry:?}");
+            };
+            migrated.push(
+                canonical
+                    .get_relationship(relationship_id)
+                    .unwrap()
+                    .expect("referenced relationship exists"),
+            );
+            Ok(CanonicalScanControl::Continue)
+        })
+        .unwrap();
+    assert!(!reader.is_poisoned());
+    assert_eq!(migrated, legacy_records);
+    drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -7650,4 +8088,79 @@ fn disk_capacity_policy_refuses_without_mutation_and_recovers_without_reopen() {
     assert_eq!(reopened.scan_nodes(None).count(), 1);
     drop(reopened);
     fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn prepare_checkpoint_wal_tail_rechunks_large_suffix_transaction() {
+    use crate::artifact_files::wal_generation_file;
+    use crate::wal::{WalCursorEvent, WalOpenOutcome, WalRecordCursor};
+    let path = unique_test_dir("checkpoint_wal_tail_chunked");
+    let record_limit = 8 * 1024;
+    let replay_config = WalReplayConfig {
+        max_record_bytes: Some(record_limit),
+        ..WalReplayConfig::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(0))]))
+        .unwrap();
+    let source = store.checkpoint_source();
+    let prepared = source.prepare_checkpoint(&catalog).unwrap().unwrap();
+
+    // Commit a single multi-op transaction whose encoded WAL batch (~44 KiB)
+    // far exceeds the 8 KiB `max_record_bytes`, forcing multi-chunk WAL framing.
+    let batch_size = 40i64;
+    let mutations: Vec<GraphMutation> = (1..=batch_size)
+        .map(|id| GraphMutation::CreateNode {
+            label: "Memory".to_string(),
+            properties: properties([
+                ("id", Value::Int(id)),
+                ("body", Value::String("x".repeat(1024))),
+            ]),
+        })
+        .collect();
+    store.commit_mutations(&mut catalog, mutations).unwrap();
+
+    let captured = store.checkpoint_source();
+    let receipt = captured.prepare_checkpoint_wal_tail(&prepared).unwrap();
+    assert_eq!(receipt.entries, 1);
+
+    // Reopening the reframed generation WAL under the exact `Some(record_limit)`
+    // proves `prepare_checkpoint_wal_tail` re-chunked the suffix transaction
+    // instead of emitting a single oversized `RECORD_KIND_BATCH`.
+    let candidate_wal = path.join(wal_generation_file(prepared.generation));
+    let WalOpenOutcome::Cursor(mut cursor) =
+        WalRecordCursor::open(&candidate_wal, Some(record_limit)).unwrap()
+    else {
+        panic!("reframed candidate WAL has no valid header");
+    };
+    assert_eq!(cursor.generation(), prepared.generation);
+    assert_eq!(cursor.start_lsn(), prepared.source_next_lsn);
+    let WalCursorEvent::Entry {
+        entry, payload_len, ..
+    } = cursor.next().unwrap()
+    else {
+        panic!("reframed candidate WAL failed to decode chunked suffix transaction");
+    };
+    assert!(
+        payload_len > record_limit as u64,
+        "expected multi-chunk suffix payload > {record_limit}, got {payload_len}"
+    );
+    let WalOp::Batch(ops) = entry.op else {
+        panic!("expected reassembled Batch");
+    };
+    assert_eq!(ops.len(), batch_size as usize);
+    assert!(matches!(cursor.next().unwrap(), WalCursorEvent::Eof));
+
+    drop(captured);
+    drop(source);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
 }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::background::{CheckpointWorkContext, CheckpointWorkError};
-use crate::canonical::{decode_relationship, encode_relationship, CanonicalScanControl};
+use crate::canonical::{decode_relationship, CanonicalScanControl};
 use crate::file_io::{self as fs, File};
 use crate::graph_descriptor_tree::demand::{
     GraphDescriptorTreeDemandReader, GraphDescriptorTreeReadLimits, GraphDescriptorTreeReadReport,
@@ -32,7 +32,7 @@ use crate::{
     scan::{FileSegmentRangeReader, SegmentRangeRead, SegmentReadError, SegmentReadRange},
     NodeId, RelRecord,
 };
-use hawdb_core::{RelTypeId, Value};
+use hawdb_core::RelTypeId;
 use hawdb_integrity::{Crc32cHasher, IntegrityHasher, Sha256Digest};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
@@ -581,10 +581,17 @@ pub enum CanonicalAdjacencyEntry {
 pub struct CanonicalAdjacencyInput<'a> {
     pub relationship_id: crate::RelId,
     pub neighbor_id: NodeId,
+    pub rel_type: RelTypeId,
     payload: &'a [u8],
 }
 
 impl CanonicalAdjacencyInput<'_> {
+    /// The entry this input encodes: an inline record (written before
+    /// #2161) or a reference to resolve through the canonical generation.
+    pub fn into_entry(self) -> Result<CanonicalAdjacencyEntry, CanonicalAdjacencyError> {
+        self.decode()
+    }
+
     fn decode(self) -> Result<CanonicalAdjacencyEntry, CanonicalAdjacencyError> {
         if self.payload.is_empty() {
             Ok(CanonicalAdjacencyEntry::CanonicalReference {
@@ -632,6 +639,10 @@ pub struct CanonicalAdjacencyWriter {
     source_admits: bool,
     config: CanonicalAdjacencyConfig,
     work: Option<CheckpointWorkContext>,
+    /// Write the full relationship record into each entry, as releases before
+    /// #2161 did, so tests can read artifacts in that legacy shape.
+    #[cfg(any(test, feature = "test-support"))]
+    legacy_inline_payloads: bool,
 }
 
 struct TemporaryAdjacencyArtifact(PathBuf);
@@ -648,7 +659,20 @@ impl CanonicalAdjacencyWriter {
             config,
             work: None,
             source_admits: false,
+            #[cfg(any(test, feature = "test-support"))]
+            legacy_inline_payloads: false,
         }
+    }
+
+    /// Test support (#2161): write the full relationship record into each
+    /// entry, as releases before the change did, so upgrade tests can build
+    /// an artifact in that legacy shape.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_legacy_inline_payloads(mut self, enabled: bool) -> Self {
+        self.legacy_inline_payloads = enabled;
+        self
     }
 
     #[doc(hidden)]
@@ -734,6 +758,8 @@ impl CanonicalAdjacencyWriter {
             config: self.config,
             work: self.work.clone(),
             source_admits: true,
+            #[cfg(any(test, feature = "test-support"))]
+            legacy_inline_payloads: self.legacy_inline_payloads,
         };
         writer.write_borrowed_steps(
             path,
@@ -816,16 +842,15 @@ impl CanonicalAdjacencyWriter {
             };
             let relationship = relationship.borrow();
             work.checkpoint()?;
-            let payload = if estimated_relationship_payload_bytes(relationship)
-                <= self.config.max_record_bytes.get()
-            {
-                let payload = encode_relationship(relationship)
-                    .map_err(|error| CanonicalAdjacencyError::Source(error.to_string()))?;
-                if payload.len() as u64 <= self.config.max_record_bytes.get() {
-                    payload
-                } else {
-                    Vec::new()
-                }
+            // Entries reference the canonical relationship instead of copying
+            // it into both directions (#2161): readers resolve an empty
+            // payload as `CanonicalAdjacencyEntry::CanonicalReference`.
+            #[cfg(not(any(test, feature = "test-support")))]
+            let payload = Vec::new();
+            #[cfg(any(test, feature = "test-support"))]
+            let payload = if self.legacy_inline_payloads {
+                crate::canonical::encode_relationship(relationship)
+                    .map_err(|error| CanonicalAdjacencyError::Source(error.to_string()))?
             } else {
                 Vec::new()
             };
@@ -1760,6 +1785,16 @@ pub struct CanonicalAdjacencyReadReport {
     pub records_decoded: u64,
     pub sparse_blocks_read: u64,
     pub dense_blocks_read: u64,
+    /// Reference entries resolved through a canonical relationship lookup
+    /// (#2161). Counted by the caller that performs the lookup, through
+    /// `record_canonical_resolve`; key-only scans resolve nothing.
+    pub canonical_resolves: u64,
+    /// Canonical segment and descriptor bytes read by those lookups.
+    pub canonical_resolve_bytes_read: u64,
+    /// Canonical segment and descriptor cache hits of those lookups.
+    pub canonical_resolve_cache_hits: u64,
+    /// Canonical segment and descriptor cache misses of those lookups.
+    pub canonical_resolve_cache_misses: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2006,6 +2041,25 @@ impl CanonicalAdjacencyReader {
         }
     }
 
+    /// Visits the inline relationship records of an endpoint's entries.
+    ///
+    /// Deprecated, and breaking since 0.45.0 (#2161) for generations written
+    /// by the new checkpoint writer: their entries are references without an
+    /// inline record, and this reader has no canonical segment reader to
+    /// resolve them. Inline entries (written by earlier releases) are passed
+    /// to `consumer` as before. The first reference entry ends the scan with
+    /// `CanonicalAdjacencyError::Source` naming the relationship id; that
+    /// error does not poison the reader. So a store that scanned fine before
+    /// fails here once an ordinary checkpoint rewrites its adjacency.
+    ///
+    /// Migration: call [`Self::scan_endpoint_entries_control`] and resolve
+    /// each `CanonicalAdjacencyEntry::CanonicalReference` with
+    /// `CanonicalSegmentReader::get_relationship` from the same generation.
+    /// Planned removal: the next minor release.
+    #[deprecated(
+        since = "0.45.0",
+        note = "reference entries need canonical resolution; use scan_endpoint_entries_control and CanonicalSegmentReader::get_relationship (#2161)"
+    )]
     pub fn scan_endpoint_control(
         &self,
         endpoint: NodeId,
@@ -2016,8 +2070,8 @@ impl CanonicalAdjacencyReader {
         self.scan_endpoint_entries_control(endpoint, direction, rel_type, |entry| match entry {
             CanonicalAdjacencyEntry::Inline(relationship) => consumer(relationship),
             CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
-                Err(CanonicalAdjacencyError::Corrupt(format!(
-                    "canonical adjacency relationship {} requires canonical resolution",
+                Err(CanonicalAdjacencyError::Source(format!(
+                    "canonical adjacency relationship {} is a reference entry, which the deprecated scan_endpoint_control cannot return (#2161); use scan_endpoint_entries_control and resolve it with CanonicalSegmentReader::get_relationship from the same generation",
                     relationship_id.0
                 )))
             }
@@ -2379,6 +2433,49 @@ impl CanonicalAdjacencyReader {
 }
 
 impl CanonicalAdjacencyReadReport {
+    /// Charges one canonical relationship lookup that resolved a
+    /// `CanonicalAdjacencyEntry::CanonicalReference` (#2161).
+    pub fn record_canonical_resolve(&mut self, read: &crate::canonical::CanonicalReadReport) {
+        self.canonical_resolves = self.canonical_resolves.saturating_add(1);
+        // Count bytes actually read from storage: a segment served from the
+        // cache costs no read. `CanonicalReadReport::bytes_read` counts the
+        // segment either way, so take it only on a miss. This assumes one
+        // point lookup (`get_relationship_with_report`) reads one segment, so
+        // its hit and miss cannot be mixed within a single resolve.
+        let segment_bytes = if read.cache_misses > 0 {
+            read.bytes_read
+        } else {
+            0
+        };
+        self.canonical_resolve_bytes_read = self
+            .canonical_resolve_bytes_read
+            .saturating_add(segment_bytes.saturating_add(read.descriptor_storage_bytes_read));
+        self.canonical_resolve_cache_hits = self
+            .canonical_resolve_cache_hits
+            .saturating_add(read.cache_hits.saturating_add(read.descriptor_cache_hits));
+        self.canonical_resolve_cache_misses = self.canonical_resolve_cache_misses.saturating_add(
+            read.cache_misses
+                .saturating_add(read.descriptor_cache_misses),
+        );
+    }
+
+    /// Adds the canonical lookups charged to `resolves`, which a caller
+    /// accumulates while the scan that returns `self` is running.
+    pub fn add_canonical_resolves(&mut self, resolves: &Self) {
+        self.canonical_resolves = self
+            .canonical_resolves
+            .saturating_add(resolves.canonical_resolves);
+        self.canonical_resolve_bytes_read = self
+            .canonical_resolve_bytes_read
+            .saturating_add(resolves.canonical_resolve_bytes_read);
+        self.canonical_resolve_cache_hits = self
+            .canonical_resolve_cache_hits
+            .saturating_add(resolves.canonical_resolve_cache_hits);
+        self.canonical_resolve_cache_misses = self
+            .canonical_resolve_cache_misses
+            .saturating_add(resolves.canonical_resolve_cache_misses);
+    }
+
     fn record_descriptor_read(&mut self, report: GraphDescriptorTreeReadReport) {
         self.descriptor_pages_visited = report.pages_visited;
         self.descriptor_page_bytes_decoded = report.page_bytes_decoded;
@@ -2580,6 +2677,7 @@ fn decode_block_inputs(
         consumer(CanonicalAdjacencyInput {
             relationship_id: crate::RelId(rel_id),
             neighbor_id: neighbor,
+            rel_type,
             payload,
         })?;
         previous = Some(key);
@@ -2625,55 +2723,6 @@ fn write_entry(
     )?;
     writer.write_all(&entry.payload)?;
     Ok(())
-}
-
-fn estimated_relationship_payload_bytes(relationship: &RelRecord) -> u64 {
-    8u64.saturating_add(8)
-        .saturating_add(4)
-        .saturating_add(4)
-        .saturating_add(
-            relationship
-                .properties
-                .iter()
-                .map(|(key, value)| {
-                    4u64.saturating_add(key.len() as u64)
-                        .saturating_add(estimated_value_bytes(value))
-                })
-                .fold(0u64, u64::saturating_add),
-        )
-}
-
-fn estimated_value_bytes(value: &Value) -> u64 {
-    match value {
-        Value::Null => 1,
-        Value::Bool(_) => 2,
-        Value::Int(_) | Value::Float(_) => 9,
-        Value::Decimal(_) => 18,
-        Value::String(value) => 5u64.saturating_add(value.len() as u64),
-        Value::Binary(value) => 5u64.saturating_add(value.len() as u64),
-        Value::Vector(value) => 5u64.saturating_add(value.encoded().len() as u64),
-        Value::Uuid(_) => 17,
-        Value::Date(_)
-        | Value::LocalTime(_)
-        | Value::LocalDateTime(_)
-        | Value::DateTime(_)
-        | Value::Duration(_) => 29,
-        Value::List(values) => 5u64.saturating_add(
-            values
-                .iter()
-                .map(estimated_value_bytes)
-                .fold(0u64, u64::saturating_add),
-        ),
-        Value::Map(values) => 5u64.saturating_add(
-            values
-                .iter()
-                .map(|(key, value)| {
-                    4u64.saturating_add(key.len() as u64)
-                        .saturating_add(estimated_value_bytes(value))
-                })
-                .fold(0u64, u64::saturating_add),
-        ),
-    }
 }
 
 fn direction_tag(direction: AdjacencyDirection) -> u8 {
@@ -2846,6 +2895,129 @@ mod tests {
         ))
     }
 
+    /// #2161: artifacts written before the change carry inline relationship
+    /// payloads, new ones carry none; one store can hold both generations.
+    /// Both read as the same entries: inline records keep their properties,
+    /// new entries are canonical references with the same keys.
+    #[test]
+    fn legacy_inline_and_reference_entries_read_alike() {
+        let root = test_path("legacy-and-reference");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let relationships = || {
+            (1..=6u64).map(|id| {
+                let mut record = relationship(id, 1, 10 + id, 2);
+                record
+                    .properties
+                    .insert("since".into(), hawdb_core::Value::Int(id as i64));
+                Ok::<_, CanonicalAdjacencyError>(record)
+            })
+        };
+        let mut seen = Vec::new();
+        for legacy in [true, false] {
+            let path = root.join(format!("adjacency-{legacy}.hawdb"));
+            let output = CanonicalAdjacencyWriter::new(CanonicalAdjacencyConfig::default())
+                .with_legacy_inline_payloads(legacy)
+                .write_fallible(&path, ManifestGeneration(1), relationships())
+                .unwrap();
+            let manifest = CanonicalAdjacencyManifest::decode(
+                &output.resident_manifest.as_ref().unwrap().encode().unwrap(),
+            )
+            .unwrap();
+            let reader = CanonicalAdjacencyReader::open(
+                &path,
+                manifest,
+                Arc::new(SegmentCache::new(1024 * 1024)),
+                StoreId(1),
+                NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+            )
+            .unwrap();
+            let mut entries = Vec::new();
+            reader
+                .scan_endpoint_entries_control(
+                    NodeId(1),
+                    AdjacencyDirection::Outgoing,
+                    Some(RelTypeId(2)),
+                    |entry| {
+                        entries.push(match entry {
+                            CanonicalAdjacencyEntry::Inline(record) => {
+                                assert!(legacy);
+                                assert_eq!(
+                                    record.properties.get("since"),
+                                    Some(&hawdb_core::Value::Int(record.id.0 as i64))
+                                );
+                                record.id
+                            }
+                            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
+                                assert!(!legacy);
+                                relationship_id
+                            }
+                        });
+                        Ok(CanonicalScanControl::Continue)
+                    },
+                )
+                .unwrap();
+            let mut keys = Vec::new();
+            reader
+                .scan_endpoint_inputs_control(
+                    NodeId(1),
+                    AdjacencyDirection::Outgoing,
+                    Some(RelTypeId(2)),
+                    |input| {
+                        keys.push((input.relationship_id, input.neighbor_id));
+                        Ok(CanonicalScanControl::Continue)
+                    },
+                )
+                .unwrap();
+            assert_eq!(entries.len(), 6);
+            // The deprecated record scan keeps its behaviour for inline
+            // entries, and refuses reference entries without poisoning the
+            // reader (#2161).
+            let mut records = Vec::new();
+            #[allow(deprecated)]
+            let deprecated = reader.scan_endpoint_control(
+                NodeId(1),
+                AdjacencyDirection::Outgoing,
+                Some(RelTypeId(2)),
+                |record| {
+                    records.push((record.id, record.properties.get("since").cloned()));
+                    Ok(CanonicalScanControl::Continue)
+                },
+            );
+            if legacy {
+                deprecated.unwrap();
+                assert_eq!(
+                    records,
+                    (1..=6u64)
+                        .map(|id| (RelId(id), Some(hawdb_core::Value::Int(id as i64))))
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                let error = deprecated.unwrap_err();
+                assert!(
+                    matches!(&error, CanonicalAdjacencyError::Source(message) if message.contains("reference entry") && message.contains("scan_endpoint_entries_control")),
+                    "{error}"
+                );
+                assert!(records.is_empty());
+                assert!(!reader.poisoned.load(Ordering::Acquire));
+                reader
+                    .scan_endpoint_inputs_control(
+                        NodeId(1),
+                        AdjacencyDirection::Outgoing,
+                        Some(RelTypeId(2)),
+                        |_| Ok(CanonicalScanControl::Continue),
+                    )
+                    .unwrap();
+            }
+            seen.push((entries, keys, fs::metadata(&path).unwrap().len()));
+        }
+        // Same entries and keys in both shapes; the new artifact is smaller.
+        assert_eq!(seen[0].0, seen[1].0);
+        assert_eq!(seen[0].1, seen[1].1);
+        assert!(seen[1].2 < seen[0].2, "{} !< {}", seen[1].2, seen[0].2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn relationship(id: u64, source: u64, target: u64, rel_type: u32) -> RelRecord {
         RelRecord {
             id: RelId(id),
@@ -2942,14 +3114,13 @@ mod tests {
         for rel_type in 0..3 {
             let mut ids = Vec::new();
             reader
-                .scan_endpoint_control(
+                .scan_endpoint_inputs_control(
                     NodeId(1),
                     AdjacencyDirection::Outgoing,
                     Some(RelTypeId(rel_type)),
-                    |record| {
-                        assert_eq!(record.source, NodeId(1));
-                        assert_eq!(record.target, NodeId(record.id.0 + 9));
-                        ids.push(record.id.0);
+                    |input| {
+                        assert_eq!(input.neighbor_id, NodeId(input.relationship_id.0 + 9));
+                        ids.push(input.relationship_id.0);
                         Ok(CanonicalScanControl::Continue)
                     },
                 )
@@ -2965,13 +3136,13 @@ mod tests {
         for index in 0..2_000u64 {
             let mut ids = Vec::new();
             reader
-                .scan_endpoint_control(
+                .scan_endpoint_inputs_control(
                     NodeId(index + 10),
                     AdjacencyDirection::Incoming,
                     Some(RelTypeId((index % 3) as u32)),
-                    |record| {
-                        assert_eq!(record.source, NodeId(1));
-                        ids.push(record.id.0);
+                    |input| {
+                        assert_eq!(input.neighbor_id, NodeId(1));
+                        ids.push(input.relationship_id.0);
                         Ok(CanonicalScanControl::Continue)
                     },
                 )
@@ -3140,9 +3311,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let path = root.join("adjacency.hawdb");
+        // Entries carry no inline relationship payload (#2161), so the block
+        // and spill bounds are small enough to still split this tiny input.
         let config = CanonicalAdjacencyConfig {
             memory_budget_bytes: NonZeroU64::new(128).unwrap(),
-            target_block_bytes: NonZeroU64::new(256).unwrap(),
+            target_block_bytes: NonZeroU64::new(96).unwrap(),
             max_merge_fan_in: NonZeroUsize::new(2).unwrap(),
             dense_degree_threshold: NonZeroUsize::new(4).unwrap(),
             ..CanonicalAdjacencyConfig::default()
@@ -3163,8 +3336,11 @@ mod tests {
             .unwrap();
         assert!(output.descriptor_tree.is_none());
         assert!(output.report.spill_run_count > 1);
-        assert!(output.report.sparse_block_count > 0);
-        assert!(output.report.dense_block_count > 1);
+        // One sparse block per single-entry endpoint (endpoint 2 outgoing and
+        // the five incoming endpoints); endpoint 1's four outgoing entries
+        // are dense and split across two blocks.
+        assert_eq!(output.report.sparse_block_count, 6);
+        assert_eq!(output.report.dense_block_count, 2);
         let resident_manifest = output
             .resident_manifest
             .as_ref()
@@ -3182,12 +3358,12 @@ mod tests {
         .unwrap();
         let mut ids = Vec::new();
         let (report, control) = reader
-            .scan_endpoint_control(
+            .scan_endpoint_inputs_control(
                 NodeId(1),
                 AdjacencyDirection::Outgoing,
                 Some(RelTypeId(3)),
-                |relationship| {
-                    ids.push(relationship.id.0);
+                |input| {
+                    ids.push(input.relationship_id.0);
                     Ok(CanonicalScanControl::Continue)
                 },
             )
@@ -3195,7 +3371,8 @@ mod tests {
         assert_eq!(control, CanonicalScanControl::Continue);
         assert_eq!(ids, vec![1, 2, 5, 7]);
         assert_eq!(report.records_decoded, 4);
-        assert!(report.dense_blocks_read > 1);
+        assert_eq!(report.blocks_read, 2);
+        assert_eq!(report.dense_blocks_read, 2);
         assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()
@@ -3441,12 +3618,12 @@ mod tests {
         let collect = |reader: &CanonicalAdjacencyReader| {
             let mut ids = Vec::new();
             let (report, control) = reader
-                .scan_endpoint_control(
+                .scan_endpoint_inputs_control(
                     NodeId(1),
                     AdjacencyDirection::Outgoing,
                     Some(RelTypeId(1)),
-                    |relationship| {
-                        ids.push(relationship.id);
+                    |input| {
+                        ids.push(input.relationship_id);
                         Ok(CanonicalScanControl::Continue)
                     },
                 )
@@ -3481,12 +3658,12 @@ mod tests {
         assert_eq!(warm.descriptor_storage_bytes_read, 0);
         let mut stopped_ids = Vec::new();
         let (stopped, control) = demand
-            .scan_endpoint_control(
+            .scan_endpoint_inputs_control(
                 NodeId(1),
                 AdjacencyDirection::Outgoing,
                 Some(RelTypeId(1)),
-                |relationship| {
-                    stopped_ids.push(relationship.id);
+                |input| {
+                    stopped_ids.push(input.relationship_id);
                     Ok(CanonicalScanControl::Stop)
                 },
             )
@@ -3533,7 +3710,7 @@ mod tests {
         )
         .unwrap();
         let error = admission_reader
-            .scan_endpoint_control(
+            .scan_endpoint_inputs_control(
                 NodeId(1),
                 AdjacencyDirection::Outgoing,
                 Some(RelTypeId(1)),

@@ -18,10 +18,14 @@ use super::{DurableStore, WalFreeSpaceProbeState, WAL_FREE_SPACE_PROBE_INTERVAL_
 use crate::error::{HawDBError, Result};
 use crate::file_io::{self as fs, File, OpenOptions};
 use crate::store::{
-    elapsed_micros, encode_binary_wal_header, encode_binary_wal_record, frame_binary_wal_record,
-    process_crash_failpoint, sync_parent_dir, wal_generation_file, wal_group_sync_failpoint,
-    WalEntry, WalOp, CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER, MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES,
+    elapsed_micros, encode_binary_wal_header, frame_binary_wal_record, process_crash_failpoint,
+    sync_parent_dir, wal_generation_file, wal_group_sync_failpoint, WalOp,
+    CHECKPOINT_TEMPORARY_SPACE_MULTIPLIER, MIN_CHECKPOINT_TEMPORARY_SPACE_BYTES,
     WAL_BINARY_FILE_HEADER_BYTES,
+};
+use crate::wal::binary::{
+    encode_binary_wal_batch, encode_binary_wal_single, split_encoded_batch_into_chunks,
+    EncodedWalCommit,
 };
 use hawdb_core::{WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError};
 use hawdb_storage::{
@@ -242,15 +246,27 @@ impl DurableStore {
 
     pub(in crate::store) fn append_single(
         &mut self,
-        op: WalOp,
+        op: &WalOp,
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
-        self.append_entry(op, 1, pressure_signals)
+        let payload =
+            encode_binary_wal_single(self.next_lsn, op, self.wal_commit_epoch.saturating_add(1))?;
+        if self
+            .max_record_bytes
+            .is_some_and(|limit| payload.len() > limit)
+        {
+            return Err(wal_record_limit(
+                WalRecordLimit::RecordBytes,
+                payload.len(),
+                self.max_record_bytes.unwrap_or_default(),
+            ));
+        }
+        self.append_encoded_records(&[payload], 1, pressure_signals)
     }
 
     pub(in crate::store) fn append_batch(
         &mut self,
-        ops: Vec<WalOp>,
+        ops: &[WalOp],
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
         let operation_count = ops.len();
@@ -264,7 +280,9 @@ impl DurableStore {
                 self.max_batch_operations.unwrap_or_default(),
             ));
         }
-        self.append_entry(WalOp::Batch(ops), operation_count, pressure_signals)
+        let payload =
+            encode_binary_wal_batch(self.next_lsn, ops, self.wal_commit_epoch.saturating_add(1))?;
+        self.append_encoded_batch(payload, operation_count, pressure_signals)
     }
 
     pub(in crate::store) fn append_prepared_batch(
@@ -284,49 +302,54 @@ impl DurableStore {
             ));
         }
         let payload = prepared.bind(self.next_lsn, self.wal_commit_epoch.saturating_add(1));
-        self.append_encoded_entry(payload, operation_count, pressure_signals)
+        self.append_encoded_batch(payload, operation_count, pressure_signals)
     }
 
-    fn append_entry(
-        &mut self,
-        op: WalOp,
-        operation_count: usize,
-        pressure_signals: StoragePressureSignals,
-    ) -> Result<()> {
-        let entry = WalEntry {
-            lsn: self.next_lsn,
-            op,
-        };
-        let payload = encode_binary_wal_record(&entry, self.wal_commit_epoch.saturating_add(1))?;
-        self.append_encoded_entry(payload, operation_count, pressure_signals)
-    }
-
-    fn append_encoded_entry(
+    fn append_encoded_batch(
         &mut self,
         payload: Vec<u8>,
         operation_count: usize,
         pressure_signals: StoragePressureSignals,
     ) -> Result<()> {
-        if self
-            .max_record_bytes
-            .is_some_and(|limit| payload.len() > limit)
-        {
-            return Err(wal_record_limit(
+        match split_encoded_batch_into_chunks(payload, self.max_record_bytes) {
+            Ok(EncodedWalCommit::SingleRecord(payload)) => {
+                self.append_encoded_records(&[payload], operation_count, pressure_signals)
+            }
+            Ok(EncodedWalCommit::ChunkedRecords(payloads)) => {
+                self.append_encoded_records(&payloads, operation_count, pressure_signals)
+            }
+            Err((requested, maximum)) => Err(wal_record_limit(
                 WalRecordLimit::RecordBytes,
-                payload.len(),
-                self.max_record_bytes.unwrap_or_default(),
-            ));
+                requested,
+                maximum,
+            )),
         }
+    }
+
+    fn append_encoded_records(
+        &mut self,
+        payloads: &[Vec<u8>],
+        operation_count: usize,
+        pressure_signals: StoragePressureSignals,
+    ) -> Result<()> {
+        debug_assert!(!payloads.is_empty());
         // The file header is written only for the first record. Encoding it on
         // every append allocated and checksummed 28 bytes that were discarded.
         let header_bytes = (self.wal_bytes == 0)
             .then(|| encode_binary_wal_header(self.wal_generation, self.wal_replay_start_lsn));
-        let position = self
+        let mut position = self
             .wal_bytes
             .saturating_sub(WAL_BINARY_FILE_HEADER_BYTES as u64);
-        let record_bytes = frame_binary_wal_record(self.wal_generation, &payload, position);
+        let mut framed_records = Vec::with_capacity(payloads.len());
+        let mut total_record_bytes = 0usize;
+        for payload in payloads {
+            let framed = frame_binary_wal_record(self.wal_generation, payload, position);
+            position = position.saturating_add(framed.len() as u64);
+            total_record_bytes = total_record_bytes.saturating_add(framed.len());
+            framed_records.push(framed);
+        }
         let started = std::time::Instant::now();
-        let byte_count = record_bytes.len() as u64
+        let byte_count = total_record_bytes as u64
             + header_bytes
                 .as_ref()
                 .map_or(0, |header| header.len() as u64);
@@ -365,9 +388,17 @@ impl DurableStore {
                             let cut = std::env::var("HAWDB_TEST_WAL_APPEND_CUT")
                                 .ok()
                                 .and_then(|value| value.parse::<usize>().ok())
-                                .unwrap_or(record_bytes.len() / 2)
-                                .min(record_bytes.len());
-                            writer.write_all(&record_bytes[..cut])?;
+                                .unwrap_or(total_record_bytes / 2)
+                                .min(total_record_bytes);
+                            let mut remaining = cut;
+                            for framed in &framed_records {
+                                if remaining == 0 {
+                                    break;
+                                }
+                                let take = remaining.min(framed.len());
+                                writer.write_all(&framed[..take])?;
+                                remaining -= take;
+                            }
                             process_crash_failpoint("during_wal_append");
                         }
                     }
@@ -380,7 +411,15 @@ impl DurableStore {
                                     | crate::store::WalAppendFailure::Rollback
                             )
                         ) {
-                            writer.write_all(&record_bytes[..record_bytes.len() / 2])?;
+                            let mut remaining = total_record_bytes / 2;
+                            for framed in &framed_records {
+                                if remaining == 0 {
+                                    break;
+                                }
+                                let take = remaining.min(framed.len());
+                                writer.write_all(&framed[..take])?;
+                                remaining -= take;
+                            }
                             if crate::store::WAL_APPEND_FAILURE.get()
                                 == Some(crate::store::WalAppendFailure::PartialWrite)
                             {
@@ -391,7 +430,9 @@ impl DurableStore {
                             );
                         }
                     }
-                    writer.write_all(&record_bytes)?;
+                    for framed in &framed_records {
+                        writer.write_all(framed)?;
+                    }
                     Ok(())
                 })();
                 let append_result = match write_result {

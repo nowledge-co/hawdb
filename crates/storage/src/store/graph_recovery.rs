@@ -325,6 +325,16 @@ impl GraphStore {
         let Some(durable) = &self.durable else {
             return Ok(());
         };
+        // The file is a cache outside the manifest: a checkpoint that failed
+        // after replacing it but before publishing its manifest leaves a newer
+        // file behind (#2217, `sidecar_publish_failed`). Serving an artifact
+        // only when it matches the replayed commit epoch and definition (here
+        // and again in `GraphStore::projected_graph_artifact`) is what keeps a
+        // reopen consistent with the manifest in that case. Do not relax
+        // these epoch checks without adding a manifest-generation check;
+        // `partial_sidecar_publication_*_failure_then_write_reopens_like_control`
+        // (durable::checkpoint::tests::partial_sidecar_reopen) fail when both
+        // are removed.
         self.projected_graph_artifacts = durable
             .load_projected_graph_artifacts()?
             .into_iter()

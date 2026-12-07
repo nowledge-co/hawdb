@@ -464,6 +464,36 @@ fn storage_permission_denied_carries_its_path() {
 }
 
 #[test]
+fn storage_writes_fenced_carries_its_reason_without_a_path() {
+    for (reason, name) in [
+        (
+            hawdb::StorageWritesFencedReason::PublishOutcomeUnknown,
+            "publish_outcome_unknown",
+        ),
+        (
+            hawdb::StorageWritesFencedReason::SidecarPublishFailed,
+            "sidecar_publish_failed",
+        ),
+    ] {
+        let error = HawDBError::writes_fenced(reason, "rename not confirmed");
+        for delivered_error in [
+            delivered(FfiError::open(&error)),
+            delivered(FfiError::query(&EmbeddedQueryError::Database(
+                error.clone(),
+            ))),
+        ] {
+            assert_eq!(delivered_error["kind"], "storage_writes_fenced");
+            assert_eq!(delivered_error["reason"], name, "{delivered_error}");
+            assert!(delivered_error.get("path").is_none(), "{delivered_error}");
+            assert!(
+                delivered_error.get("retryable").is_none(),
+                "{delivered_error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn live_overlay_limit_exceeded_carries_its_limit() {
     let message = "canonical relational row view rejected commit 9 before WAL append: full";
     let retained = HawDBError::LiveOverlayLimitExceeded {

@@ -309,16 +309,23 @@ fn reserve_charges(
 
 impl Drop for ResultCharge {
     fn drop(&mut self) {
-        {
+        // Release process-memory reservation before taking the governor state lock
+        // so policy notifications never re-enter under the lock.
+        let bytes = self.memory.drain_for_fused_drop();
+        let next = {
             let mut state = mutex_lock(&self.memory.governor.state);
             let results = &mut state.retained_results;
-            results.retained_bytes -= self.memory.bytes();
+            results.retained_bytes -= bytes;
             match self.kind {
                 ChargeKind::BufferOwner => results.buffer_owners -= 1,
                 ChargeKind::ViewHandle => results.view_handles -= 1,
             }
+            state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_sub(bytes);
+            selected_admission_signal_if_waiting(&state)
+        };
+        if let Some(next) = next {
+            next.notify();
         }
-        // `memory` drops after this callback, without the result-state lock.
     }
 }
 

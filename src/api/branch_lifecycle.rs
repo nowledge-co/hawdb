@@ -2839,6 +2839,19 @@ impl Database {
         self.branch_create_recovery.as_ref()
     }
 
+    /// Outcome of this handle's successful writable main admission retirement of the legacy
+    /// root-layout files adopted by `main`'s bootstrap (#2162, #2170).
+    /// Retirement never fails the open; a report with pending files or a
+    /// `last_error` means one copy of the adopted generation stays on disk
+    /// (reclamation keeps `main`'s bootstrap root) until a later writable
+    /// main admission removes them. Before successful main admission, and for
+    /// read-only and in-memory opens, returns `None`.
+    pub fn legacy_bootstrap_retirement_report(
+        &self,
+    ) -> Option<&super::LegacyBootstrapRetirementReport> {
+        self.runtime.legacy_bootstrap_retirement.get()
+    }
+
     /// Retry pending child receipts with explicit aggregate bounds, without
     /// requiring main or any healthy child runtime to close first.
     pub fn recover_pending_branch_creates(
@@ -3081,6 +3094,7 @@ impl Database {
             .runtime
             .reserve_target_admission_resources()
             .map_err(BranchLifecycleError::Runtime)?;
+        let branch_id = record.id;
         let admitted = self.admit_branch_record(&record)?;
         let (store, schema) = admitted.into_parts();
         let mut candidate = Self::new_with_config(self.config.clone());
@@ -3137,7 +3151,19 @@ impl Database {
         candidate
             .runtime
             .retain_project_capture(self.runtime.captured_project().cloned());
+        let previous_retirement = self.runtime.legacy_bootstrap_retirement.get().cloned();
         self.runtime = candidate.runtime;
+        drop(_resources);
+        let retirement = if self.config.read_only {
+            None
+        } else {
+            self.runtime
+                .captured_project()
+                .and_then(|project| project.retire_admitted_legacy_bootstrap_artifacts(branch_id))
+        };
+        if let Some(report) = retirement.or(previous_retirement) {
+            let _ = self.runtime.legacy_bootstrap_retirement.set(report);
+        }
         Ok(())
     }
 
