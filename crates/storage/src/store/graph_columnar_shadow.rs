@@ -100,6 +100,7 @@ use hawdb_storage::column_group::shadow_metadata::{
 use hawdb_storage::{
     canonical::encode_residual_row_properties,
     column_group::{
+        encoding::{value_decoded_footprint_bytes, MAX_CHUNK_DECODED_BYTES},
         group::{ColumnGroupWriter, DEFAULT_GROUP_ROW_CAPACITY},
         manifest::{
             ColumnGroupArtifactDescriptor, ColumnGroupManifest, ColumnGroupTableDirectory,
@@ -280,6 +281,8 @@ struct ShadowGroupBuffer {
     ids: Vec<u64>,
     /// Parallel to the table layout's typed columns.
     typed: Vec<Vec<Value>>,
+    /// Per-column cumulative decoded materialized bytes (`count * size_of::<Value>() + heap_bytes`).
+    typed_decoded_bytes: Vec<u64>,
     /// Node tables only.
     label_sets: Vec<Option<Vec<u8>>>,
     /// Relationship tables only: `(source, target)` as u64-as-i64 values.
@@ -287,6 +290,20 @@ struct ShadowGroupBuffer {
     targets: Vec<Value>,
     residuals: Vec<Option<Vec<u8>>>,
     estimated_bytes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CHUNK_DECODED_BUDGET_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn effective_chunk_decoded_budget_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(override_bytes) = TEST_CHUNK_DECODED_BUDGET_OVERRIDE.get() {
+        return override_bytes;
+    }
+    MAX_CHUNK_DECODED_BYTES
 }
 
 struct BuiltShadowTables {
@@ -314,6 +331,7 @@ struct ShadowCheckpointBuilder {
     generation: ManifestGeneration,
     admission: ColumnarShadowAdmission,
     buffer_budget_bytes: u64,
+    chunk_decoded_budget_bytes: u64,
     writer: ColumnGroupWriter,
     layouts: BTreeMap<ColumnGroupTableKey, ShadowTableLayout>,
     buffers: BTreeMap<ColumnGroupTableKey, ShadowGroupBuffer>,
@@ -343,6 +361,7 @@ impl ShadowCheckpointBuilder {
             generation,
             admission,
             buffer_budget_bytes,
+            chunk_decoded_budget_bytes: effective_chunk_decoded_budget_bytes(),
             writer: ColumnGroupWriter::default(),
             layouts,
             buffers: BTreeMap::new(),
@@ -506,12 +525,47 @@ impl ShadowCheckpointBuilder {
             )
         };
 
+        // Flush this table's buffer before appending if adding this row would
+        // push any column past `chunk_decoded_budget_bytes` (`MAX_CHUNK_DECODED_BYTES`
+        // in production), so large repeated-value tables split cleanly across
+        // bounded groups even when `buffer_budget_bytes` is larger.
+        let would_exceed_decoded_budget = self.buffers.get(&table).is_some_and(|existing| {
+            if existing.ids.is_empty() {
+                return false;
+            }
+            let endpoint_bytes = ((existing.ids.len() + 1) as u64)
+                .saturating_mul(std::mem::size_of::<Value>() as u64);
+            if matches!(table.kind, ColumnGroupTableKind::Relationship)
+                && endpoint_bytes > self.chunk_decoded_budget_bytes
+            {
+                return true;
+            }
+            existing
+                .typed_decoded_bytes
+                .iter()
+                .zip(&typed_cells)
+                .any(|(&used, cell)| {
+                    used.saturating_add(value_decoded_footprint_bytes(cell))
+                        > self.chunk_decoded_budget_bytes
+                })
+        });
+        if would_exceed_decoded_budget {
+            self.flush_table(table)?;
+        }
+
         let buffer = self.buffers.entry(table).or_default();
         if buffer.typed.is_empty() {
             buffer.typed = vec![Vec::new(); layout_typed_len];
+            buffer.typed_decoded_bytes = vec![0u64; layout_typed_len];
         }
         buffer.ids.push(id);
-        for (column, cell) in buffer.typed.iter_mut().zip(typed_cells) {
+        for ((column, decoded_bytes), cell) in buffer
+            .typed
+            .iter_mut()
+            .zip(&mut buffer.typed_decoded_bytes)
+            .zip(typed_cells)
+        {
+            *decoded_bytes = decoded_bytes.saturating_add(value_decoded_footprint_bytes(&cell));
             column.push(cell);
         }
         match table.kind {
@@ -2776,6 +2830,92 @@ mod tests {
             "recovery={corrupt_recovery:?}"
         );
         assert_eq!(canonical_scan(&after_corrupt).0.len(), rows);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shadow_checkpoint_splits_large_repeated_value_table_by_decoded_budget() {
+        use hawdb_storage::column_group::encoding::ChunkEncoding;
+
+        struct ResetBudgetOverride;
+        impl Drop for ResetBudgetOverride {
+            fn drop(&mut self) {
+                TEST_CHUNK_DECODED_BUDGET_OVERRIDE.set(None);
+            }
+        }
+
+        let root = unique_shadow_dir("split_by_decoded_budget");
+        let mut catalog = Catalog::default();
+        let mut store = open_shadow_store(&root, &mut catalog);
+        // Keep buffer_budget_bytes much larger than the per-column decoded chunk
+        // ceiling so splitting is driven strictly by per-column decoded budget.
+        store.columnar_shadow.buffer_budget_bytes = 64 * 1024 * 1024;
+
+        let big_a = "abcdefghijklmnopqrstuvwx01234567".repeat(2048);
+        let big_b = "ABCDEFGHIJKLMNOPQRSTUVWX98765432".repeat(2048);
+        let rows = 24usize;
+        for i in 0..rows {
+            let mut props = BTreeMap::new();
+            props.insert("const_blob".to_string(), Value::String(big_a.clone()));
+            props.insert(
+                "dict_blob".to_string(),
+                Value::String(if i % 2 == 0 {
+                    big_a.clone()
+                } else {
+                    big_b.clone()
+                }),
+            );
+            store.create_node(&mut catalog, "Memory", props).unwrap();
+        }
+
+        // 24 * 64 KiB = 1.5 MiB per column against a 512 KiB decoded budget ->
+        // must split into >= 3 bounded groups and publish cleanly.
+        TEST_CHUNK_DECODED_BUDGET_OVERRIDE.set(Some(512 * 1024));
+        let _reset = ResetBudgetOverride;
+        store.checkpoint(&catalog).unwrap();
+        let report = store.columnar_shadow_checkpoint_report().unwrap();
+        assert_eq!(report.status, ColumnarShadowCheckpointStatus::Published);
+        assert!(
+            report.flushed_group_count >= 3,
+            "expected decoded-budget splitting into >= 3 groups, got {}",
+            report.flushed_group_count
+        );
+        drop(_reset);
+        drop(store);
+
+        let mut reopened_catalog = Catalog::default();
+        let reopened = open_shadow_store(&root, &mut reopened_catalog);
+        let recovery = reopened.columnar_shadow_recovery_status();
+        assert!(recovery.validated, "recovery={recovery:?}");
+        assert!(!recovery.discarded, "recovery={recovery:?}");
+
+        let shadow_root = root.join(COLUMN_GROUP_SHADOW_DIR);
+        let published = ColumnGroupManifest::open(&shadow_root).unwrap().unwrap();
+        let (dictionary, _) =
+            ShadowKeyDictionary::load(&shadow_root, DEFAULT_SHADOW_METADATA_BUDGET_BYTES).unwrap();
+        let mut group_count = 0usize;
+        for directory in published.directories() {
+            for descriptor in directory.groups() {
+                group_count += 1;
+                let reader =
+                    ColumnGroupReader::open_path(&shadow_root.join(descriptor.group_file()))
+                        .unwrap();
+                for column in &reader.directory().columns {
+                    if column.property_id.0 < FIRST_DICTIONARY_COLUMN {
+                        continue;
+                    }
+                    let key = dictionary.key(column.property_id).unwrap();
+                    match key {
+                        "const_blob" => assert_eq!(column.encoding, ChunkEncoding::Const),
+                        "dict_blob" => assert_eq!(column.encoding, ChunkEncoding::Dictionary),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(group_count >= 3);
+        assert_shadow_equivalence(&root, &reopened);
 
         fs::remove_dir_all(root).unwrap();
     }

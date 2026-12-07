@@ -34,6 +34,15 @@ pub const MAX_CHUNK_ROWS: u32 = 1 << 24;
 pub const MAX_CHUNK_BODY_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard ceiling on materialized bytes (`Vec<Value>` slots + cloned/duplicated
 /// per-row heap payloads) produced by any decoded `Value` chunk.
+///
+/// Applied uniformly across all `Value` chunk encodings (including legacy
+/// `RunLength` and `Dictionary`) so no small encoded body can trigger an
+/// unbounded decode allocation. Writers split large repeated-value datasets
+/// across multiple bounded groups (`ColumnGroupWriter::write_split` /
+/// `ShadowCheckpointBuilder`); pre-existing development artifacts containing a
+/// single chunk above this ceiling fail closed as `ColumnGroupError::Corrupt`
+/// (rebuilt automatically for derived shadows or via development-database
+/// recreation).
 pub const MAX_CHUNK_DECODED_BYTES: u64 = MAX_CHUNK_BODY_BYTES;
 /// Bodies smaller than this are never worth compressing.
 const MIN_COMPRESS_BYTES: usize = 64;
@@ -369,12 +378,19 @@ fn validate_readable_chunk_body_len(body_len: usize) -> Result<(), ColumnGroupEr
     Ok(())
 }
 
-fn scalar_heap_bytes(value: &Value) -> u64 {
+pub(super) fn scalar_heap_bytes(value: &Value) -> u64 {
     match value {
         Value::String(s) => s.len() as u64,
         Value::Binary(b) => b.len() as u64,
         _ => 0,
     }
+}
+
+/// Materialized decode footprint contributed by one `Value` cell inside a
+/// decoded column chunk (`size_of::<Value>()` slot plus any heap bytes cloned
+/// per row).
+pub fn value_decoded_footprint_bytes(value: &Value) -> u64 {
+    (std::mem::size_of::<Value>() as u64).saturating_add(scalar_heap_bytes(value))
 }
 
 fn decoded_materialized_bytes(count: u32, payload_bytes: u64) -> Option<u64> {
@@ -383,7 +399,7 @@ fn decoded_materialized_bytes(count: u32, payload_bytes: u64) -> Option<u64> {
         .checked_add(payload_bytes)
 }
 
-fn validate_writable_decoded_bytes(
+pub(super) fn validate_writable_decoded_bytes(
     count: usize,
     payload_bytes: u64,
     encoding: &str,

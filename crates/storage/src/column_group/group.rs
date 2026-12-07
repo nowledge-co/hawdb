@@ -32,7 +32,8 @@
 use super::deletion::DeletionVector;
 use super::encoding::{
     bits_for, decode_byte_chunk, decode_chunk, encode_byte_chunk_with_encoder,
-    encode_chunk_auto_with_encoder, pack_values, unpack_values, ChunkEncoding, Cursor,
+    encode_chunk_auto_with_encoder, pack_values, unpack_values, validate_writable_decoded_bytes,
+    value_decoded_footprint_bytes, ChunkEncoding, Cursor, MAX_CHUNK_DECODED_BYTES,
 };
 use super::zone::{ChunkZoneMap, ZONE_MAP_RECORD_BYTES};
 #[cfg(test)]
@@ -46,7 +47,8 @@ use crate::scan::RangeBound;
 use hawdb_core::{PropertyId, Value};
 use hawdb_integrity::crc32c;
 use std::io::Write;
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// Default fixed row capacity of one node group (§2: node group).
 pub const DEFAULT_GROUP_ROW_CAPACITY: u32 = 65_536;
@@ -382,6 +384,26 @@ impl ColumnGroupWriter {
         columns: &[(PropertyId, Vec<Value>)],
         byte_columns: &[(PropertyId, Vec<Option<Vec<u8>>>)],
     ) -> Result<ColumnGroupDirectory, ColumnGroupError> {
+        let value_slices: Vec<(PropertyId, &[Value])> = columns
+            .iter()
+            .map(|(property_id, values)| (*property_id, values.as_slice()))
+            .collect();
+        let byte_slices: Vec<(PropertyId, &[Option<Vec<u8>>])> = byte_columns
+            .iter()
+            .map(|(property_id, rows)| (*property_id, rows.as_slice()))
+            .collect();
+        self.write_slices(path, group_id, generation, ids, &value_slices, &byte_slices)
+    }
+
+    fn write_slices(
+        &self,
+        path: &Path,
+        group_id: u64,
+        generation: ManifestGeneration,
+        ids: &[u64],
+        columns: &[(PropertyId, &[Value])],
+        byte_columns: &[(PropertyId, &[Option<Vec<u8>>])],
+    ) -> Result<ColumnGroupDirectory, ColumnGroupError> {
         self.validate(ids, columns, byte_columns)?;
         let tmp_path = path.with_extension("hawdb.tmp");
         let result = self.write_inner(&tmp_path, group_id, generation, ids, columns, byte_columns);
@@ -396,11 +418,103 @@ impl ColumnGroupWriter {
         Ok(directory)
     }
 
+    /// Partitions `0..row_count` into contiguous row ranges such that every
+    /// group stays within both `self.config.row_capacity` and
+    /// [`MAX_CHUNK_DECODED_BYTES`] per value column.
+    pub fn split_row_ranges(
+        &self,
+        row_count: usize,
+        columns: &[(PropertyId, Vec<Value>)],
+    ) -> Result<Vec<Range<usize>>, ColumnGroupError> {
+        let max_rows = self.config.row_capacity as usize;
+        if max_rows == 0 {
+            return Err(unsupported(
+                "column group row_capacity must be greater than zero".to_string(),
+            ));
+        }
+        for (property_id, values) in columns {
+            if values.len() != row_count {
+                return Err(unsupported(format!(
+                    "column {} holds {} values for {} rows",
+                    property_id.0,
+                    values.len(),
+                    row_count
+                )));
+            }
+        }
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        let mut col_bytes = vec![0u64; columns.len()];
+        for row in 0..row_count {
+            let mut single_row_overflow = false;
+            let mut would_exceed = row - start >= max_rows;
+            for (idx, (_, values)) in columns.iter().enumerate() {
+                let cell_bytes = value_decoded_footprint_bytes(&values[row]);
+                if cell_bytes > MAX_CHUNK_DECODED_BYTES {
+                    single_row_overflow = true;
+                    break;
+                }
+                if col_bytes[idx].saturating_add(cell_bytes) > MAX_CHUNK_DECODED_BYTES {
+                    would_exceed = true;
+                }
+            }
+            if single_row_overflow {
+                return Err(unsupported(format!(
+                    "single row {row} exceeds the {MAX_CHUNK_DECODED_BYTES} byte decoded chunk limit"
+                )));
+            }
+            if would_exceed && row > start {
+                ranges.push(start..row);
+                start = row;
+                col_bytes.fill(0);
+            }
+            for (idx, (_, values)) in columns.iter().enumerate() {
+                col_bytes[idx] =
+                    col_bytes[idx].saturating_add(value_decoded_footprint_bytes(&values[row]));
+            }
+        }
+        ranges.push(start..row_count);
+        Ok(ranges)
+    }
+
+    /// Writes one or more column-group files, splitting `ids` and `columns`
+    /// whenever `self.config.row_capacity` or per-column
+    /// [`MAX_CHUNK_DECODED_BYTES`] would otherwise be exceeded.
+    pub fn write_split<F>(
+        &self,
+        mut next_group: F,
+        generation: ManifestGeneration,
+        ids: &[u64],
+        columns: &[(PropertyId, Vec<Value>)],
+    ) -> Result<Vec<ColumnGroupDirectory>, ColumnGroupError>
+    where
+        F: FnMut(usize) -> (u64, PathBuf),
+    {
+        if ids.windows(2).any(|window| window[0] >= window[1]) {
+            return Err(unsupported(
+                "group record ids must be strictly increasing".to_string(),
+            ));
+        }
+        let ranges = self.split_row_ranges(ids.len(), columns)?;
+        let mut directories = Vec::with_capacity(ranges.len());
+        for (part_index, range) in ranges.into_iter().enumerate() {
+            let (group_id, path) = next_group(part_index);
+            let value_slices: Vec<(PropertyId, &[Value])> = columns
+                .iter()
+                .map(|(property_id, values)| (*property_id, &values[range.clone()]))
+                .collect();
+            let directory =
+                self.write_slices(&path, group_id, generation, &ids[range], &value_slices, &[])?;
+            directories.push(directory);
+        }
+        Ok(directories)
+    }
+
     fn validate(
         &self,
         ids: &[u64],
-        columns: &[(PropertyId, Vec<Value>)],
-        byte_columns: &[(PropertyId, Vec<Option<Vec<u8>>>)],
+        columns: &[(PropertyId, &[Value])],
+        byte_columns: &[(PropertyId, &[Option<Vec<u8>>])],
     ) -> Result<(), ColumnGroupError> {
         if ids.len() > self.config.row_capacity as usize {
             return Err(unsupported(format!(
@@ -448,12 +562,12 @@ impl ColumnGroupWriter {
         group_id: u64,
         generation: ManifestGeneration,
         ids: &[u64],
-        columns: &[(PropertyId, Vec<Value>)],
-        byte_columns: &[(PropertyId, Vec<Option<Vec<u8>>>)],
+        columns: &[(PropertyId, &[Value])],
+        byte_columns: &[(PropertyId, &[Option<Vec<u8>>])],
     ) -> Result<ColumnGroupDirectory, ColumnGroupError> {
         enum ColumnPayload<'a> {
-            Values(&'a Vec<Value>),
-            Bytes(&'a Vec<Option<Vec<u8>>>),
+            Values(&'a [Value]),
+            Bytes(&'a [Option<Vec<u8>>]),
         }
 
         let mut file = File::create(path)?;
@@ -751,6 +865,7 @@ impl ColumnGroupWriter {
                         Value::Float(value) => sink.write_all(&value.to_bits().to_le_bytes())?,
                         Value::Bool(value) => sink.write_all(&[u8::from(*value)])?,
                         Value::String(value) => {
+                            validate_writable_decoded_bytes(1, value.len() as u64, "string table")?;
                             let length = u32::try_from(value.len()).map_err(|_| {
                                 unsupported("string table chunk exceeds u32 bytes".to_string())
                             })?;
@@ -761,6 +876,7 @@ impl ColumnGroupWriter {
                             sink.write_all(value.as_bytes())?;
                         }
                         Value::Binary(value) => {
+                            validate_writable_decoded_bytes(1, value.len() as u64, "byte table")?;
                             let length = u32::try_from(value.len()).map_err(|_| {
                                 unsupported("byte table chunk exceeds u32 bytes".to_string())
                             })?;
@@ -2193,6 +2309,64 @@ mod tests {
             }
 
             fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn large_repeated_value_dataset_splits_by_decoded_budget_and_round_trips() {
+        // Formerly valid single-group RLE/Dictionary scenario: 4,096 rows of
+        // repeated 100 KiB strings (~409.6 MiB materialized > 256 MiB ceiling).
+        // Splitting by decoded budget preserves bounded decode while persisting
+        // and reopening the entire dataset losslessly.
+        let rows = 4_096usize;
+        let ids: Vec<u64> = (1..=rows as u64).collect();
+        let big_a = "a".repeat(100 * 1024);
+        let big_b = "b".repeat(100 * 1024);
+        let identical = vec![Value::String(big_a.clone()); rows];
+        let alternating: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Value::String(big_a.clone())
+                } else {
+                    Value::String(big_b.clone())
+                }
+            })
+            .collect();
+
+        let writer = ColumnGroupWriter::default();
+        for (label, values, expected_encoding) in [
+            ("identical_100k", identical, ChunkEncoding::Const),
+            ("alternating_100k", alternating, ChunkEncoding::Dictionary),
+        ] {
+            let mut paths = Vec::new();
+            let dirs = writer
+                .write_split(
+                    |part| {
+                        let path = unique_path(&format!("split_{label}_{part}"));
+                        paths.push(path.clone());
+                        (part as u64 + 1, path)
+                    },
+                    ManifestGeneration(1),
+                    &ids,
+                    &[(PropertyId(1), values.clone())],
+                )
+                .unwrap();
+
+            assert_eq!(dirs.len(), 2, "{label} should split into 2 bounded groups");
+            let mut recovered_ids = Vec::with_capacity(rows);
+            let mut recovered_values = Vec::with_capacity(rows);
+            for (dir, path) in dirs.iter().zip(&paths) {
+                let reader = ColumnGroupReader::open_path(path).unwrap();
+                let desc = reader.directory().column(PropertyId(1)).unwrap();
+                assert_eq!(desc.encoding, expected_encoding);
+                assert_eq!(reader.directory().row_count, dir.row_count);
+                recovered_ids.extend(reader.read_ids().unwrap());
+                recovered_values.extend(reader.read_column(PropertyId(1), None).unwrap());
+                fs::remove_file(path).unwrap();
+            }
+            assert_eq!(recovered_ids, ids);
+            assert_eq!(recovered_values.len(), rows);
+            assert_eq!(recovered_values, values);
         }
     }
 }
