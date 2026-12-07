@@ -9,16 +9,14 @@
 
 use super::*;
 use crate::RuntimeCapability;
-use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::Duration;
 
-static HOOK_TEST_SERIAL: Mutex<()> = Mutex::new(());
-
-struct HookResetGuard;
+struct HookResetGuard(EmbeddedStoreHandle);
 
 impl Drop for HookResetGuard {
     fn drop(&mut self) {
-        crate::embedded_store::handle::set_off_lock_checkpoint_after_prepare_hook(None);
+        self.0.set_off_lock_checkpoint_after_prepare_hook(None);
     }
 }
 
@@ -71,14 +69,10 @@ fn is_retryable_checkpoint_conflict(error: &crate::HawDBError) -> bool {
 
 #[test]
 fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
-    let _serial = HOOK_TEST_SERIAL
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let _reset = HookResetGuard;
-
     let root = unique_embedded_store_test_dir("handle_off_lock_checkpoint_reads");
     let graph_path = root.join("graph");
     let handle = open_persistent_handle(&graph_path);
+    let _reset = HookResetGuard(handle.clone());
     seed_items(&handle, 20, 50);
 
     let before_epoch = handle
@@ -95,12 +89,10 @@ fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
     // exclusive-lock implementation this would block reads until timeout.
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    crate::embedded_store::handle::set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(
-        move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
-        },
-    )));
+    handle.set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    })));
 
     let cp_handle = handle.clone();
     let cp_thread = std::thread::spawn(move || cp_handle.checkpoint());
@@ -132,6 +124,7 @@ fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
         .checkpoint_epoch;
     assert_ne!(after_epoch, before_epoch);
 
+    drop(_reset);
     drop(handle);
     let reopened = open_persistent_handle(&graph_path);
     let base_count = reopened
@@ -144,14 +137,10 @@ fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
 
 #[test]
 fn explicit_checkpoint_allows_concurrent_writes_without_deadlock_and_retries_cleanly() {
-    let _serial = HOOK_TEST_SERIAL
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let _reset = HookResetGuard;
-
     let root = unique_embedded_store_test_dir("handle_off_lock_checkpoint_writes");
     let graph_path = root.join("graph");
     let handle = open_persistent_handle(&graph_path);
+    let _reset = HookResetGuard(handle.clone());
     seed_items(&handle, 20, 50);
 
     let before_epoch = handle
@@ -169,12 +158,10 @@ fn explicit_checkpoint_allows_concurrent_writes_without_deadlock_and_retries_cle
     // implementation, both the read and write below would block until release.
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    crate::embedded_store::handle::set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(
-        move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
-        },
-    )));
+    handle.set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    })));
 
     let cp_handle = handle.clone();
     let cp_thread = std::thread::spawn(move || cp_handle.checkpoint());
@@ -258,6 +245,7 @@ fn explicit_checkpoint_allows_concurrent_writes_without_deadlock_and_retries_cle
         .checkpoint_epoch;
     assert_ne!(final_epoch, before_epoch);
 
+    drop(_reset);
     drop(handle);
     let reopened = open_persistent_handle(&graph_path);
     let base_count = reopened
@@ -326,4 +314,66 @@ fn concurrent_settle_pending_schema_checkpoints_serializes_and_settles_once() {
 
     drop(handle);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn after_prepare_hook_is_scoped_to_handle_and_ignores_unrelated_checkpoints() {
+    let target_root = unique_embedded_store_test_dir("handle_off_lock_hook_scope_target");
+    let unrelated_root = unique_embedded_store_test_dir("handle_off_lock_hook_scope_unrelated");
+    let target = open_persistent_handle(&target_root.join("graph"));
+    let unrelated = open_persistent_handle(&unrelated_root.join("graph"));
+    let _reset = HookResetGuard(target.clone());
+    seed_items(&target, 2, 10);
+    seed_items(&unrelated, 2, 10);
+
+    let unrelated_before_epoch = unrelated
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch;
+
+    // Install a blocking after-prepare hook scoped strictly to `target`.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    target.set_off_lock_checkpoint_after_prepare_hook(Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    })));
+
+    // An unrelated handle checkpointing concurrently must neither block on nor
+    // consume `target`'s hook.
+    let unrelated_clone = unrelated.clone();
+    let unrelated_thread = std::thread::spawn(move || unrelated_clone.checkpoint());
+    unrelated_thread.join().unwrap().unwrap();
+    assert!(
+        matches!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "unrelated handle must not consume target's after-prepare hook"
+    );
+    let unrelated_after_epoch = unrelated
+        .read_store()
+        .unwrap()
+        .graph
+        .database()
+        .storage_reclamation_watermark()
+        .unwrap()
+        .checkpoint_epoch;
+    assert_ne!(unrelated_after_epoch, unrelated_before_epoch);
+
+    // `target`'s own checkpoint (via a clone) still fires and blocks on its hook.
+    let target_clone = target.clone();
+    let target_thread = std::thread::spawn(move || target_clone.checkpoint());
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("target handle must still observe its own after-prepare hook");
+    release_tx.send(()).unwrap();
+    target_thread.join().unwrap().unwrap();
+
+    drop(_reset);
+    drop(target);
+    drop(unrelated);
+    let _ = std::fs::remove_dir_all(&target_root);
+    let _ = std::fs::remove_dir_all(&unrelated_root);
 }

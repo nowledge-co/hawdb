@@ -18,6 +18,22 @@ pub struct EmbeddedStoreHandle {
     // concurrent apply is refused at once instead of timing out on the
     // database lease.
     pub(super) system_schema_apply: Arc<Mutex<()>>,
+    // Per-handle test hook shared across clones of this EmbeddedStoreHandle
+    // only, so concurrent checkpoints on unrelated handles never observe or
+    // consume another test's hook.
+    #[cfg(test)]
+    pub(super) off_lock_checkpoint_after_prepare_hook: Arc<OffLockAfterPrepareHookSlot>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct OffLockAfterPrepareHookSlot(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for OffLockAfterPrepareHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OffLockAfterPrepareHookSlot").finish()
+    }
 }
 
 #[derive(Debug)]
@@ -568,6 +584,8 @@ impl EmbeddedStoreHandle {
             published_read,
             read_publication_failed,
             system_schema_apply: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            off_lock_checkpoint_after_prepare_hook: Arc::new(OffLockAfterPrepareHookSlot::default()),
         })
     }
 
@@ -863,7 +881,7 @@ impl EmbeddedStoreHandle {
         );
         let prepared = source.prepare_with(&mut explicit)?;
         #[cfg(test)]
-        fire_off_lock_checkpoint_after_prepare_hook();
+        self.fire_off_lock_checkpoint_after_prepare_hook();
         let reclamation_work = explicit.reclamation_work_context();
 
         let mut store = self.lock_store_for_checkpoint()?;
@@ -3055,23 +3073,27 @@ pub fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
 }
 
 #[cfg(test)]
-static OFF_LOCK_CHECKPOINT_AFTER_PREPARE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
+impl EmbeddedStoreHandle {
+    pub(super) fn set_off_lock_checkpoint_after_prepare_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .off_lock_checkpoint_after_prepare_hook
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
 
-#[cfg(test)]
-pub(super) fn set_off_lock_checkpoint_after_prepare_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
-    *OFF_LOCK_CHECKPOINT_AFTER_PREPARE_HOOK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = hook;
-}
-
-#[cfg(test)]
-fn fire_off_lock_checkpoint_after_prepare_hook() {
-    let hook = OFF_LOCK_CHECKPOINT_AFTER_PREPARE_HOOK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
-    if let Some(hook) = hook {
-        hook();
+    fn fire_off_lock_checkpoint_after_prepare_hook(&self) {
+        let hook = self
+            .off_lock_checkpoint_after_prepare_hook
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
