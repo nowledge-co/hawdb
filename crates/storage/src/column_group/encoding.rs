@@ -2409,7 +2409,7 @@ impl<'a> Cursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn round_trip(values: &[Value], encoding: ChunkEncoding, compress: bool) {
@@ -3137,39 +3137,55 @@ mod tests {
         }
     }
 
+    /// Serializes tests that allocate a full `> MAX_CHUNK_DECODED_BYTES` (256 MiB)
+    /// column vector so concurrent `libtest` threads never stack multiple >256 MiB
+    /// allocations simultaneously inside `hawdb_storage_tests`.
+    pub(crate) fn lock_large_decoded_budget_test() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn encode_chunk_auto_enforces_decoded_footprint_consistently_across_all_codecs() {
-        // 4,096 identical 100 KiB strings (~409.6 MiB materialized > 256 MiB ceiling):
-        // auto selection must refuse with Unsupported rather than bypassing Const via
-        // RunLength or Dictionary.
-        let identical = vec![Value::String("a".repeat(100 * 1024)); 4_096];
-        for compress in [false, true] {
-            let err = encode_chunk_auto(&identical, compress).unwrap_err();
-            assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
-        }
-        for encoding in [
-            ChunkEncoding::Const,
-            ChunkEncoding::RunLength,
-            ChunkEncoding::Dictionary,
-        ] {
-            let err = encode_chunk_with(&identical, encoding, false).unwrap_err();
-            assert!(
-                matches!(err, ColumnGroupError::Unsupported(_)),
-                "{encoding:?}: {err:?}"
-            );
+        let _guard = lock_large_decoded_budget_test();
+        // 260 rows x 1 MiB (~260 MiB materialized > 256 MiB MAX_CHUNK_DECODED_BYTES):
+        // drop each vector before constructing the next so peak heap stays bounded
+        // near ~260 MiB instead of stacking multiple live ~410 MiB vectors.
+        {
+            let identical = vec![Value::String("a".repeat(1024 * 1024)); 260];
+            for compress in [false, true] {
+                let err = encode_chunk_auto(&identical, compress).unwrap_err();
+                assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+            }
+            for encoding in [
+                ChunkEncoding::Const,
+                ChunkEncoding::RunLength,
+                ChunkEncoding::Dictionary,
+            ] {
+                let err = encode_chunk_with(&identical, encoding, false).unwrap_err();
+                assert!(
+                    matches!(err, ColumnGroupError::Unsupported(_)),
+                    "{encoding:?}: {err:?}"
+                );
+            }
         }
 
-        // 4,096 alternating 100 KiB strings (2 distinct values -> Dictionary candidate):
+        // 260 alternating 1 MiB strings (2 distinct values -> Dictionary candidate):
         // auto selection and explicit Dictionary encoding must both refuse consistently.
-        let s0 = Value::String("a".repeat(100 * 1024));
-        let s1 = Value::String("b".repeat(100 * 1024));
-        let alternating: Vec<Value> = (0..4_096)
-            .map(|i| if i % 2 == 0 { s0.clone() } else { s1.clone() })
-            .collect();
-        let err = encode_chunk_auto(&alternating, false).unwrap_err();
-        assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
-        let err = encode_chunk_with(&alternating, ChunkEncoding::Dictionary, false).unwrap_err();
-        assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+        {
+            let s0 = Value::String("a".repeat(1024 * 1024));
+            let s1 = Value::String("b".repeat(1024 * 1024));
+            let alternating: Vec<Value> = (0..260)
+                .map(|i| if i % 2 == 0 { s0.clone() } else { s1.clone() })
+                .collect();
+            let err = encode_chunk_auto(&alternating, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+            let err =
+                encode_chunk_with(&alternating, ChunkEncoding::Dictionary, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+        }
 
         // Within-budget repeated and alternating strings still round-trip cleanly via auto.
         let small_identical = vec![Value::String("ok-payload-".repeat(8)); 128];

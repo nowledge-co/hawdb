@@ -2314,59 +2314,80 @@ mod tests {
 
     #[test]
     fn large_repeated_value_dataset_splits_by_decoded_budget_and_round_trips() {
-        // Formerly valid single-group RLE/Dictionary scenario: 4,096 rows of
-        // repeated 100 KiB strings (~409.6 MiB materialized > 256 MiB ceiling).
-        // Splitting by decoded budget preserves bounded decode while persisting
-        // and reopening the entire dataset losslessly.
-        let rows = 4_096usize;
+        let _guard = crate::column_group::encoding::tests::lock_large_decoded_budget_test();
+        // Formerly valid single-group RLE/Dictionary scenario: 260 rows of
+        // repeated 1 MiB strings (~260 MiB materialized > 256 MiB ceiling).
+        // Each dataset is constructed, written without cloning, and dropped
+        // before decoding each split part one at a time, keeping peak heap
+        // bounded near ~260 MiB.
+        let rows = 260usize;
         let ids: Vec<u64> = (1..=rows as u64).collect();
-        let big_a = "a".repeat(100 * 1024);
-        let big_b = "b".repeat(100 * 1024);
-        let identical = vec![Value::String(big_a.clone()); rows];
-        let alternating: Vec<Value> = (0..rows)
-            .map(|i| {
-                if i % 2 == 0 {
-                    Value::String(big_a.clone())
-                } else {
-                    Value::String(big_b.clone())
-                }
-            })
-            .collect();
-
+        let big_a = "a".repeat(1024 * 1024);
+        let big_b = "b".repeat(1024 * 1024);
         let writer = ColumnGroupWriter::default();
-        for (label, values, expected_encoding) in [
-            ("identical_100k", identical, ChunkEncoding::Const),
-            ("alternating_100k", alternating, ChunkEncoding::Dictionary),
+
+        for (label, alternating_values, expected_encoding) in [
+            ("identical_1m", false, ChunkEncoding::Const),
+            ("alternating_1m", true, ChunkEncoding::Dictionary),
         ] {
             let mut paths = Vec::new();
-            let dirs = writer
-                .write_split(
-                    |part| {
-                        let path = unique_path(&format!("split_{label}_{part}"));
-                        paths.push(path.clone());
-                        (part as u64 + 1, path)
-                    },
-                    ManifestGeneration(1),
-                    &ids,
-                    &[(PropertyId(1), values.clone())],
-                )
-                .unwrap();
+            let dirs = {
+                let values: Vec<Value> = if alternating_values {
+                    (0..rows)
+                        .map(|i| {
+                            if i % 2 == 0 {
+                                Value::String(big_a.clone())
+                            } else {
+                                Value::String(big_b.clone())
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![Value::String(big_a.clone()); rows]
+                };
+                writer
+                    .write_split(
+                        |part| {
+                            let path = unique_path(&format!("split_{label}_{part}"));
+                            paths.push(path.clone());
+                            (part as u64 + 1, path)
+                        },
+                        ManifestGeneration(1),
+                        &ids,
+                        &[(PropertyId(1), values)],
+                    )
+                    .unwrap()
+            };
 
             assert_eq!(dirs.len(), 2, "{label} should split into 2 bounded groups");
             let mut recovered_ids = Vec::with_capacity(rows);
-            let mut recovered_values = Vec::with_capacity(rows);
+            let mut row_offset = 0usize;
             for (dir, path) in dirs.iter().zip(&paths) {
                 let reader = ColumnGroupReader::open_path(path).unwrap();
                 let desc = reader.directory().column(PropertyId(1)).unwrap();
                 assert_eq!(desc.encoding, expected_encoding);
                 assert_eq!(reader.directory().row_count, dir.row_count);
                 recovered_ids.extend(reader.read_ids().unwrap());
-                recovered_values.extend(reader.read_column(PropertyId(1), None).unwrap());
+                let part_values = reader.read_column(PropertyId(1), None).unwrap();
+                assert_eq!(part_values.len(), dir.row_count as usize);
+                for (offset_in_part, value) in part_values.iter().enumerate() {
+                    let global_row = row_offset + offset_in_part;
+                    let expected = if alternating_values && global_row % 2 == 1 {
+                        big_b.as_str()
+                    } else {
+                        big_a.as_str()
+                    };
+                    assert!(
+                        matches!(value, Value::String(actual) if actual == expected),
+                        "{label} row {global_row} mismatch"
+                    );
+                }
+                row_offset += part_values.len();
+                drop(part_values);
                 fs::remove_file(path).unwrap();
             }
+            assert_eq!(row_offset, rows);
             assert_eq!(recovered_ids, ids);
-            assert_eq!(recovered_values.len(), rows);
-            assert_eq!(recovered_values, values);
         }
     }
 }
