@@ -237,6 +237,20 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
     let mut cached_group = vec![false; terms.len()];
     let mut term_blocks: Vec<Option<CachedBlockBound>> = vec![None; terms.len()];
     let mut unprunable: Option<(u64, f64)> = None;
+    // Conservative sum of all other terms' max bounds, precomputed once in O(n)
+    // via prefix + suffix upper-bound sums (zero subtraction/cancellation, and
+    // O(n) per heap-floor update instead of O(n^2)).
+    let mut other_term_bounds = vec![0.0; terms.len()];
+    let mut prefix = 0.0;
+    for (slot, term) in other_term_bounds.iter_mut().zip(terms.iter()) {
+        *slot = prefix;
+        prefix = add_upper_bound(prefix, term.max_bound);
+    }
+    let mut suffix = 0.0;
+    for (slot, term) in other_term_bounds.iter_mut().zip(terms.iter()).rev() {
+        *slot = add_upper_bound(*slot, suffix);
+        suffix = add_upper_bound(suffix, term.max_bound);
+    }
     loop {
         documents.checkpoint()?;
         order.clear();
@@ -439,22 +453,14 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
                     && let Some(worst) = heap.peek()
                 {
                     let floor = worst.0.score;
-                    for term_index in 0..terms.len() {
-                        // Sum other terms' max bounds directly with .next_up()
-                        // to avoid cancellation from (total_bound - max_bound),
-                        // and round the resulting threshold down by 1 ULP.
-                        let others = terms
-                            .iter()
-                            .enumerate()
-                            .filter(|&(other_index, _)| other_index != term_index)
-                            .fold(0.0, |sum, (_, other)| add_upper_bound(sum, other.max_bound));
+                    for (term, &others) in terms.iter_mut().zip(&other_term_bounds) {
                         let threshold = floor - others;
                         let threshold = if threshold.is_finite() {
                             threshold.next_down()
                         } else {
                             threshold
                         };
-                        terms[term_index].cursor.competitive_threshold(threshold);
+                        term.cursor.competitive_threshold(threshold);
                     }
                 }
             }
