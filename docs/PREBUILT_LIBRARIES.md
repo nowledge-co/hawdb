@@ -18,9 +18,9 @@ modes:
 
 | Trigger | Mode | Compiles | Uploads to the release | Publishes to npm |
 | --- | --- | --- | --- | --- |
-| Pull request changing the pipeline | `pull-request` | yes | no | no |
-| Published stable (non-prerelease) GitHub Release tagged `v<x.y.z>`, or a `workflow_dispatch` replay of one | `release` | yes | yes | yes, under `latest` |
-| Published GitHub **prerelease** tagged `v<x.y.z>-dev.<n>` or `v<x.y.z>-nightly.<n>`, or a `workflow_dispatch` replay of one | `release` | yes | yes | yes, under `dev` or `nightly` |
+| Pull request changing the pipeline | `pull-request` | Linux and Windows | no | no |
+| Manual dispatch for a published stable GitHub Release tagged `v<x.y.z>` | `release` | yes | yes | yes, under `latest` |
+| Manual dispatch for a published GitHub prerelease tagged `v<x.y.z>-dev.<n>` or `v<x.y.z>-nightly.<n>` | `release` | yes | yes | yes, under `dev` or `nightly` |
 | A draft, a tag that differs from the source version, a stable release with a prerelease version, or a prerelease with any other version (for example `v0.31.0` or `-rc.1`) | refused | no | no | no |
 
 [`scripts/native-release-mode.py`](../scripts/native-release-mode.py) requires
@@ -34,7 +34,9 @@ To cut a release, set the root `Cargo.toml`, `bindings/ffi` (Cargo and
 `BUILD.bazel`) and `bindings/bun/package.json` versions to the same
 `<x.y.z>` (or `<x.y.z>-dev.<n>`) on `main`, tag that commit `v<version>`, and
 publish the GitHub Release, with **Set as a pre-release** checked only for a
-`-dev`/`-nightly` version.
+`-dev`/`-nightly` version. From Actions, run **Native Release**, **Node Bindings**
+and **Publish Python to PyPI** from `main`, supplying the same published tag
+to each workflow. Each builds its complete platform set before publication.
 
 ## Platform matrix
 

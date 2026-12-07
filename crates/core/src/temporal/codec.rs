@@ -223,6 +223,61 @@ pub fn decode_payload(kind: TemporalValueKind, bytes: &[u8]) -> TemporalResult<V
     })
 }
 
+const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
+
+/// Days since 1970-01-01 for compact varint encoding.
+pub fn unix_days(date: Date) -> i32 {
+    date.to_julian_day() - UNIX_EPOCH_JULIAN_DAY
+}
+
+/// Validates and reconstructs a `Date` from days since 1970-01-01.
+pub fn date_from_unix_days(days: i32) -> TemporalResult<Date> {
+    days.checked_add(UNIX_EPOCH_JULIAN_DAY)
+        .and_then(|julian| Date::from_julian_day(julian).ok())
+        .ok_or_else(|| corrupt(TemporalValueKind::Date, "day number is out of range"))
+}
+
+/// Splits a zoned `OffsetDateTime` into `(epoch_micros, sub_micro_nanos, offset_seconds)`
+/// where `sub_micro_nanos` is always in `0..1000`.
+pub fn datetime_parts(value: OffsetDateTime) -> (i64, u32, i32) {
+    let nanos = value.unix_timestamp_nanos();
+    let epoch_micros = nanos.div_euclid(1_000) as i64;
+    let sub_micro_nanos = nanos.rem_euclid(1_000) as u32;
+    (
+        epoch_micros,
+        sub_micro_nanos,
+        value.offset().whole_seconds(),
+    )
+}
+
+/// Validates and reconstructs a zoned `OffsetDateTime` from `(epoch_micros, sub_micro_nanos, offset_seconds)`.
+pub fn datetime_from_parts(
+    epoch_micros: i64,
+    sub_micro_nanos: u32,
+    offset_seconds: i32,
+) -> TemporalResult<OffsetDateTime> {
+    if sub_micro_nanos >= 1_000 {
+        return Err(corrupt(
+            TemporalValueKind::DateTime,
+            "sub-microsecond nanoseconds are out of range",
+        ));
+    }
+    let offset = offset_from_seconds(offset_seconds)
+        .ok_or_else(|| corrupt(TemporalValueKind::DateTime, "offset is out of range"))?;
+    let utc_nanos = i128::from(epoch_micros) * 1_000 + i128::from(sub_micro_nanos);
+    let local_nanos = utc_nanos + i128::from(offset.whole_seconds()) * super::NANOS_PER_SECOND;
+    let local = OffsetDateTime::from_unix_timestamp_nanos(local_nanos)
+        .ok()
+        .map(local_datetime)
+        .ok_or_else(|| {
+            corrupt(
+                TemporalValueKind::DateTime,
+                "local datetime is out of range",
+            )
+        })?;
+    Ok(local.assume_offset(offset))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

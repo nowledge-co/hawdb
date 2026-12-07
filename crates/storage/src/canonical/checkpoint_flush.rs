@@ -101,13 +101,17 @@ pub(super) fn flush_to_bytes(
     work: Option<&CheckpointWorkContext>,
 ) -> Result<(Vec<u8>, CanonicalSegmentDescriptor), CanonicalSegmentError> {
     let mut header = [0u8; segment_header_len()];
-    header[..8].copy_from_slice(SEGMENT_HEADER);
+    header[..8].copy_from_slice(SEGMENT_MAGIC);
     header[8] = source.kind.tag();
     header[9..17].copy_from_slice(&source.generation.0.to_le_bytes());
     header[17..25].copy_from_slice(&source.segment_id.to_le_bytes());
     header[25..29].copy_from_slice(&source.record_count.to_le_bytes());
-    let length = NonZeroU64::new(header.len().saturating_add(source.records.len()) as u64)
-        .expect("segment bytes are non-zero");
+    let index_bytes_len = source.offset_index_bytes_len();
+    let total_len = header
+        .len()
+        .saturating_add(source.records.len())
+        .saturating_add(index_bytes_len);
+    let length = NonZeroU64::new(total_len as u64).expect("segment bytes are non-zero");
     let hard_max = source.config.target_segment_bytes.get().max(
         source
             .config
@@ -131,12 +135,14 @@ pub(super) fn flush_to_bytes(
     let target_endpoint_bloom = bloom(keys[1], work)?;
     let node_property_bloom = bloom(keys[2], work)?;
     let node_label_bloom = bloom(keys[3], work)?;
-    let mut hasher = Crc32cHasher::new();
-    hasher.update(&header);
-    hasher.update(&source.records);
-    let mut bytes = Vec::with_capacity(length.get() as usize);
+    let mut bytes = Vec::with_capacity(total_len);
     bytes.extend_from_slice(&header);
     bytes.extend_from_slice(&source.records);
+    for &offset in &source.offset_index {
+        bytes.extend_from_slice(&offset.to_le_bytes());
+    }
+    let mut hasher = Crc32cHasher::new();
+    hasher.update(&bytes);
     Ok((
         bytes,
         CanonicalSegmentDescriptor {
@@ -197,13 +203,19 @@ fn flush_inner(
     checksum: &mut FlushProgress,
 ) -> Result<CanonicalSegmentDescriptor, CanonicalSegmentError> {
     let mut header = [0u8; segment_header_len()];
-    header[..8].copy_from_slice(SEGMENT_HEADER);
+    header[..8].copy_from_slice(SEGMENT_MAGIC);
     header[8] = source.kind.tag();
     header[9..17].copy_from_slice(&source.generation.0.to_le_bytes());
     header[17..25].copy_from_slice(&source.segment_id.to_le_bytes());
     header[25..29].copy_from_slice(&source.record_count.to_le_bytes());
-    let length = NonZeroU64::new(header.len().saturating_add(source.records.len()) as u64)
-        .expect("segment bytes are non-zero");
+    let index_bytes_len = source.offset_index_bytes_len();
+    let length = NonZeroU64::new(
+        header
+            .len()
+            .saturating_add(source.records.len())
+            .saturating_add(index_bytes_len) as u64,
+    )
+    .expect("segment bytes are non-zero");
     let hard_max = source.config.target_segment_bytes.get().max(
         source
             .config
@@ -217,12 +229,38 @@ fn flush_inner(
             max_bytes: hard_max,
         });
     }
-    let blocks = header
+    const INDEX_CHUNK_U32S: usize = 1024;
+    let mut index_chunk_buf = [0u8; INDEX_CHUNK_U32S * 4];
+    let header_and_records_blocks = 1 + source.records.chunks(64 * 1024).len();
+    for block in header
         .chunks(64 * 1024)
-        .chain(source.records.chunks(64 * 1024));
-    for block in blocks.skip(checksum.completed_blocks) {
+        .chain(source.records.chunks(64 * 1024))
+        .skip(checksum.completed_blocks)
+    {
         let unit = work.map(CheckpointWorkContext::start_unit).transpose()?;
         checksum.crc.update(block);
+        checksum.completed_blocks += 1;
+        if let Some(unit) = unit {
+            unit.finish();
+        }
+        if let Some(work) = work {
+            work.checkpoint()?;
+        }
+    }
+    let completed_index_chunks = checksum
+        .completed_blocks
+        .saturating_sub(header_and_records_blocks);
+    for chunk in source
+        .offset_index
+        .chunks(INDEX_CHUNK_U32S)
+        .skip(completed_index_chunks)
+    {
+        let unit = work.map(CheckpointWorkContext::start_unit).transpose()?;
+        let chunk_bytes = chunk.len() * 4;
+        for (idx, value) in chunk.iter().enumerate() {
+            index_chunk_buf[idx * 4..idx * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        checksum.crc.update(&index_chunk_buf[..chunk_bytes]);
         checksum.completed_blocks += 1;
         if let Some(unit) = unit {
             unit.finish();
@@ -236,11 +274,61 @@ fn flush_inner(
     checksum
         .next_digest
         .get_or_insert_with(|| artifact_digest.clone());
-    let blocks = header
+    for block in header
         .chunks(64 * 1024)
-        .chain(source.records.chunks(64 * 1024));
-    for block in blocks.skip(checksum.written_blocks) {
+        .chain(source.records.chunks(64 * 1024))
+        .skip(checksum.written_blocks)
+    {
         let unit = work.map(CheckpointWorkContext::start_unit).transpose()?;
+        {
+            let _wave = work.map(CheckpointWorkContext::io_wave).transpose()?;
+            checksum.dirty_tail = true;
+            #[cfg(test)]
+            if let Some((at, count)) = checksum.partial_write_probe
+                && at == checksum.written_blocks
+            {
+                checksum.partial_write_probe = None;
+                file.write_all(&block[..count.min(block.len())])?;
+                return Err(CanonicalSegmentError::Io(std::io::Error::other(
+                    "controlled partial private segment write",
+                )));
+            }
+            file.write_all(block)?;
+        }
+        checksum
+            .next_digest
+            .as_mut()
+            .expect("private flush owns its digest")
+            .update(block);
+        checksum.written_bytes = checksum
+            .written_bytes
+            .checked_add(block.len() as u64)
+            .ok_or_else(|| {
+                CanonicalSegmentError::Corrupt("private flush byte counter overflow".into())
+            })?;
+        checksum.written_blocks += 1;
+        checksum.dirty_tail = false;
+        if let Some(unit) = unit {
+            unit.finish();
+        }
+        if let Some(work) = work {
+            work.checkpoint()?;
+        }
+    }
+    let written_index_chunks = checksum
+        .written_blocks
+        .saturating_sub(header_and_records_blocks);
+    for chunk in source
+        .offset_index
+        .chunks(INDEX_CHUNK_U32S)
+        .skip(written_index_chunks)
+    {
+        let unit = work.map(CheckpointWorkContext::start_unit).transpose()?;
+        let chunk_bytes = chunk.len() * 4;
+        for (idx, value) in chunk.iter().enumerate() {
+            index_chunk_buf[idx * 4..idx * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let block = &index_chunk_buf[..chunk_bytes];
         {
             let _wave = work.map(CheckpointWorkContext::io_wave).transpose()?;
             checksum.dirty_tail = true;

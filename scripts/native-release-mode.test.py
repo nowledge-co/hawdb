@@ -154,6 +154,10 @@ def release_event(version, prerelease, draft=False):
 
 
 class ReleaseModeMappingTests(unittest.TestCase):
+    def test_publishing_requires_manual_dispatch(self):
+        triggers = WORKFLOW.read_text().split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([a-z_]+):$", triggers, re.MULTILINE), ["workflow_dispatch", "pull_request"])
+
     def test_each_release_kind_uploads_and_publishes_under_its_dist_tag(self):
         for version, prerelease, npm_tag in (
             ("0.31.0", False, "latest"),
@@ -161,12 +165,12 @@ class ReleaseModeMappingTests(unittest.TestCase):
             ("0.31.0-nightly.20261112", True, "nightly"),
         ):
             payload, metadata, tag = release_event(version, prerelease)
-            ran = simulate("release", payload, metadata, version, tag)
+            ran = simulate("workflow_dispatch", payload, metadata, version, tag)
             self.assertEqual(set(ran), {"source", "build", "assets", "npm"}, version)
             self.assertIn(UPLOAD_STEP, ran["assets"])
             self.assertIn(PUBLISH_STEP, ran["npm"])
             self.assertEqual(
-                release_mode.resolve("release", version, tag, metadata),
+                release_mode.resolve("workflow_dispatch", version, tag, metadata),
                 {"mode": "release", "tag": tag, "npm_tag": npm_tag},
             )
 
@@ -186,7 +190,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
         }
         for label, (version, flags, tag_override) in cases.items():
             payload, metadata, tag = release_event(version, **flags)
-            ran = simulate("release", payload, metadata, version, tag_override or tag)
+            ran = simulate("workflow_dispatch", payload, metadata, version, tag_override or tag)
             self.assertEqual(ran, {"source": ["refused"]}, label)
             self.assertEqual(SHIPPING_JOBS & set(ran), set(), label)
 
@@ -209,7 +213,7 @@ class ReleaseModeMappingTests(unittest.TestCase):
     def test_release_without_npm_variable_only_reports_skip(self):
         for version, prerelease in (("0.31.0", False), ("0.31.0-dev.2", True)):
             payload, metadata, tag = release_event(version, prerelease)
-            ran = simulate("release", payload, metadata, version, tag, npm_enabled=False)
+            ran = simulate("workflow_dispatch", payload, metadata, version, tag, npm_enabled=False)
             self.assertEqual(set(ran), {"source", "build", "assets", "npm-not-configured"}, version)
 
     def test_pull_request_builds_without_upload_or_publish(self):
