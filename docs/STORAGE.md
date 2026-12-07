@@ -1127,7 +1127,7 @@ WAL replay entry bound.
 `DatabaseConfig::storage_residency_mode` selects materialized, out-of-core, or
 automatic checkpoint loading. Automatic mode materializes small canonical
 artifacts and retains larger artifacts behind a bounded `SegmentCache`.
-Hosts can set `auto_materialize_checkpoint_bytes` (default 64 MiB) to
+Hosts can set `auto_materialize_checkpoint_bytes` (default 32 MiB) to
 adjust the automatic crossover, or select `OutOfCore` explicitly. The
 `segment_cache_capacity_bytes` field (default 256 MiB) bounds retained
 storage pages. Smaller caches save memory and can increase I/O, especially

@@ -33,7 +33,10 @@ pub(in crate::canonical) fn node_with_preparation(
         .expect("checkpoint dictionary")
         .clone();
     let count = u32_len(node.labels.len(), "node labels")?;
-    let prefix = 4u64 + u64::from(count) * 4;
+    let mut prefix = varint_u32_len(count) as u64;
+    for label in &node.labels {
+        prefix = prefix.saturating_add(varint_u32_len(label.0) as u64);
+    }
     length(
         prefix,
         &node.properties,
@@ -44,11 +47,12 @@ pub(in crate::canonical) fn node_with_preparation(
     )?;
     let plan = preparation.as_mut().expect("completed record plan");
     admit_oversized(plan, "node", node.id.0, config, &work)?;
+    let (count_buf, count_len) = encode_varint_u32_array(count);
     body::encode(
         plan,
         config,
         body::Source {
-            header: &count.to_le_bytes(),
+            header: &count_buf[..count_len],
             labels: Some(&node.labels),
             properties: &node.properties,
         },
@@ -69,18 +73,18 @@ pub(in crate::canonical) fn relationship_with_preparation(
         .checkpoint_work()
         .expect("checkpoint dictionary")
         .clone();
+    let mut header = Vec::with_capacity(25);
+    encode_varint_u64(relationship.source.0, &mut header);
+    encode_varint_u64(relationship.target.0, &mut header);
+    encode_varint_u32(relationship.rel_type.0, &mut header);
     length(
-        20,
+        header.len() as u64,
         &relationship.properties,
         spills.as_deref(),
         dictionary,
         &work,
         preparation,
     )?;
-    let mut header = [0u8; 20];
-    header[..8].copy_from_slice(&relationship.source.0.to_le_bytes());
-    header[8..16].copy_from_slice(&relationship.target.0.to_le_bytes());
-    header[16..].copy_from_slice(&relationship.rel_type.0.to_le_bytes());
     let plan = preparation.as_mut().expect("completed record plan");
     admit_oversized(plan, "relationship", relationship.id.0, config, &work)?;
     body::encode(
@@ -128,7 +132,10 @@ fn admit_oversized(
     if plan.oversized_admitted {
         return Ok(());
     }
-    let record_bytes = plan.length.saturating_add(12);
+    let frame_header = (varint_u64_len(id)
+        + varint_u32_len(u32::try_from(plan.length).unwrap_or(u32::MAX)))
+        as u64;
+    let record_bytes = plan.length.saturating_add(frame_header);
     let target = config.target_segment_bytes.get();
     if (crate::canonical::segment_header_len() as u64).saturating_add(record_bytes) > target
         && record_bytes <= config.max_record_bytes.get()
@@ -156,13 +163,13 @@ fn length(
     work: &CheckpointWorkContext,
     preparation: &mut Option<Planning>,
 ) -> Result<u64, CanonicalSegmentError> {
-    u32_len(properties.len(), "property map")?;
+    let prop_count = u32_len(properties.len(), "property map")?;
     let source = properties as *const BTreeMap<String, Value> as usize;
     let state = preparation.get_or_insert_with(|| Planning {
         source,
         property_count: properties.len(),
         prefix,
-        length: prefix + 4,
+        length: prefix + varint_u32_len(prop_count) as u64,
         current_id: None,
         previous_property: None,
         current_property: None,
@@ -234,7 +241,7 @@ fn length(
             };
             let length = state
                 .length
-                .checked_add(4)
+                .checked_add(varint_u32_len(id) as u64)
                 .and_then(|length| length.checked_add(wire))
                 .ok_or_else(|| {
                     CanonicalSegmentError::Work(scoped.record_failure(

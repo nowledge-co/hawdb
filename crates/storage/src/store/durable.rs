@@ -175,12 +175,6 @@ pub(super) struct DurableStore {
     generation_reclamation_debt: Arc<std::sync::Mutex<GenerationReclamationDebt>>,
     /// Persistent property projection builds refused by a budget (#2019).
     pub(super) property_projection_budget_refusals: Arc<PropertyProjectionBudgetRefusals>,
-    /// Checkpoints write adjacency entries with the full relationship record
-    /// inline, as releases before #2161 did (tests only). Set through
-    /// `GraphStore::set_legacy_inline_adjacency_payloads`; shared by
-    /// checkpoint-source clones.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) legacy_inline_adjacency_payloads: Arc<std::sync::atomic::AtomicBool>,
     wal_free_space_probe: WalFreeSpaceProbeState,
     disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     #[cfg(test)]
@@ -858,8 +852,6 @@ impl DurableStore {
                 GenerationReclamationDebt::default(),
             )),
             property_projection_budget_refusals: Arc::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            legacy_inline_adjacency_payloads: Arc::default(),
             wal_free_space_probe: WalFreeSpaceProbeState::default(),
             disk_capacity_policy,
             disk_capacity_monitor: Arc::default(),

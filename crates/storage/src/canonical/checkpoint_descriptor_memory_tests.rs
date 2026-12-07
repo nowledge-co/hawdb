@@ -58,7 +58,7 @@ impl Fixture {
         let path = root.join("ordinary.hawdb");
         let mut file = File::create(&path).unwrap();
         let mut digest = IntegrityHasher::new();
-        write_hashed(&mut file, &mut digest, ARTIFACT_HEADER).unwrap();
+        write_hashed(&mut file, &mut digest, ARTIFACT_MAGIC).unwrap();
         write_hashed(&mut file, &mut digest, &47u64.to_le_bytes()).unwrap();
         let descriptor = source.flush(&mut file, &mut digest, 24).unwrap();
         file.sync_all().unwrap();
@@ -113,7 +113,7 @@ impl Fixture {
     fn file(&self, name: &str) -> (File, IntegrityHasher) {
         let mut file = File::create(self.root.join(name)).unwrap();
         let mut digest = IntegrityHasher::new();
-        write_hashed(&mut file, &mut digest, ARTIFACT_HEADER).unwrap();
+        write_hashed(&mut file, &mut digest, ARTIFACT_MAGIC).unwrap();
         write_hashed(&mut file, &mut digest, &47u64.to_le_bytes()).unwrap();
         (file, digest)
     }

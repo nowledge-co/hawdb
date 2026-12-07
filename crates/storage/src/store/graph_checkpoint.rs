@@ -2340,20 +2340,6 @@ impl GraphStore {
         }
     }
 
-    /// Makes this store's checkpoints write each adjacency entry with the
-    /// full relationship record inline, as releases before #2161 did, so
-    /// upgrade tests can build a store in that legacy shape. Shared by
-    /// checkpoint-source clones; no effect on an in-memory store.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn set_legacy_inline_adjacency_payloads(&self, enabled: bool) {
-        if let Some(durable) = &self.durable {
-            durable
-                .legacy_inline_adjacency_payloads
-                .store(enabled, std::sync::atomic::Ordering::Release);
-        }
-    }
-
     pub fn persistent_property_projection_manifest(
         &self,
     ) -> Option<&PersistentPropertyProjectionManifest> {

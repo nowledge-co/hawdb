@@ -653,7 +653,7 @@ impl Database {
     /// checkpoint does: metered, never admitted or refused (#2070). Tests use
     /// it to publish a generation on a governor below the working-memory
     /// floor, where every explicit checkpoint is refused.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
     pub(crate) fn checkpoint_exempt_for_test(&mut self) -> Result<()> {
         self.checkpoint_internal(None, CheckpointAdmission::Exempt)
     }

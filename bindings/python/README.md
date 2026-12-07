@@ -28,8 +28,7 @@ one, so a database may need to be recreated after an upgrade.
 
 ## Publishing
 
-[Publish Python to PyPI](../../.github/workflows/pypi.yaml) runs whenever a
-GitHub Release is published, including prereleases. Drafts do not publish.
+[Publish Python to PyPI](../../.github/workflows/pypi.yaml) is started manually from Actions with the tag of a published GitHub Release, including prereleases. Drafts do not publish.
 The release must use `v<Cargo version>` and point to a commit in `main` history;
 the facade and binding package versions must agree. Version changes still
 follow the ordinary issue, review, CI and merge workflow.

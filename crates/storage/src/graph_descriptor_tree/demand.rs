@@ -185,7 +185,7 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::Prefix(prefix),
             limits,
-            false,
+            None,
             consumer,
         )
     }
@@ -195,6 +195,7 @@ impl GraphDescriptorTreeDemandReader {
     /// that leaf, and retains the leaf this scan reaches. Results, order,
     /// limits and failure handling equal [`Self::scan_prefix`]; only the read
     /// report differs on a retained hit (one page, no cache lookup).
+    #[cfg(test)]
     pub(crate) fn scan_prefix_retained(
         &self,
         prefix: &[u8],
@@ -214,7 +215,7 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::Prefix(prefix),
             limits,
-            true,
+            Some(prefix),
             consumer,
         )
     }
@@ -238,7 +239,37 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::LowerBound(lower_bound),
             limits,
-            false,
+            None,
+            consumer,
+        )
+    }
+
+    /// [`Self::scan_from`] that, inside a [`DescriptorLeafScope`], reuses a
+    /// verified retained leaf whenever `[lower_bound, upper_bound]` (plus the
+    /// first stopping key `> upper_bound`, or the entire single-leaf tree)
+    /// lies inside that leaf. Callers must return [`GraphDescriptorTreeScanControl::Stop`]
+    /// on or before the first key strictly greater than `upper_bound`.
+    pub(crate) fn scan_from_retained(
+        &self,
+        lower_bound: &[u8],
+        upper_bound: &[u8],
+        limits: GraphDescriptorTreeReadLimits,
+        consumer: impl FnMut(
+            &[u8],
+            &[u8],
+        )
+            -> Result<GraphDescriptorTreeScanControl, GraphDescriptorTreeError>,
+    ) -> Result<
+        (
+            GraphDescriptorTreeReadReport,
+            GraphDescriptorTreeScanControl,
+        ),
+        GraphDescriptorTreeError,
+    > {
+        self.scan_bound(
+            GraphDescriptorTreeScanStart::LowerBound(lower_bound),
+            limits,
+            Some(upper_bound),
             consumer,
         )
     }
@@ -263,7 +294,7 @@ impl GraphDescriptorTreeDemandReader {
         self.scan_bound(
             GraphDescriptorTreeScanStart::UpperBound(upper_bound),
             limits,
-            false,
+            None,
             consumer,
         )
     }
@@ -272,7 +303,7 @@ impl GraphDescriptorTreeDemandReader {
         &self,
         start: GraphDescriptorTreeScanStart<'_>,
         limits: GraphDescriptorTreeReadLimits,
-        retain: bool,
+        retain_upper: Option<&[u8]>,
         mut consumer: impl FnMut(
             &[u8],
             &[u8],
@@ -308,19 +339,29 @@ impl GraphDescriptorTreeDemandReader {
             )));
         }
         let mut state = TraversalState::new(limits, self.root.page_count, false)?;
-        let retained_prefix = match start {
-            GraphDescriptorTreeScanStart::Prefix(prefix) if retain && leaf_scope::is_open() => {
-                Some(prefix)
+        let retain_active = retain_upper.is_some() && leaf_scope::is_open();
+        let retained = if retain_active {
+            match (start, retain_upper) {
+                (GraphDescriptorTreeScanStart::Prefix(prefix), Some(_)) => {
+                    leaf_scope::retained_leaf(&self.root, self.config.page_limits, prefix)
+                }
+                (GraphDescriptorTreeScanStart::LowerBound(lower), Some(upper)) => {
+                    leaf_scope::retained_leaf_for_range(
+                        &self.root,
+                        self.config.page_limits,
+                        lower,
+                        upper,
+                    )
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
-        let retained = retained_prefix.and_then(|prefix| {
-            leaf_scope::retained_leaf(&self.root, self.config.page_limits, prefix)
-        });
         let result = match (&retained, &self.root.root) {
             (Some(leaf), _) => self.scan_retained_leaf(leaf, start, &mut state, &mut consumer),
             (None, Some(root)) if start.range_may_match(root) => {
-                state.capture_leaf = retained_prefix.is_some();
+                state.capture_leaf = retain_active;
                 self.scan_page(
                     root,
                     self.root.height,

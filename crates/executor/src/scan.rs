@@ -30,12 +30,14 @@ use crate::binding::{
 };
 use crate::expression::{
     evaluate_predicate_with_context, evaluate_projection_in_graph, prepare_borrowed_projection,
-    property_filter_from_predicate, push_borrowed_projection, ExpressionGraph,
-    PreparedProjectionExpressions, ProjectedValue, SmallBorrowedProjection,
+    property_filter_from_predicate, push_borrowed_projection, push_borrowed_projection_filtered,
+    ExpressionGraph, PreparedProjectionExpressions, ProjectedValue, SmallBorrowedProjection,
 };
 use crate::kernel::{push_bounded_operator_binding, OperatorMemoryTracker};
 use crate::observer::ExecutionObserver;
-use crate::pipeline::{runtime_checkpoint, AccountedBindingBatch, BatchControl, BindingBatch};
+use crate::pipeline::{
+    runtime_checkpoint, AccountedBindingBatch, BatchControl, BindingBatch, FilteredBatchControl,
+};
 use crate::predicate::{
     label_ids_for_pattern, node_matches_label_pattern, node_matches_property_filter,
 };
@@ -765,7 +767,6 @@ pub fn stream_node_projection_scan_batches_filtered(
     };
     if resident_scan.is_some()
         && spec.predicate.is_none()
-        && post_filter.is_none()
         && !spec.items.is_empty()
         && spec.items.iter().all(|item| match &item.expression {
             ProjectionExpression::Property { variable, property } => {
@@ -783,6 +784,7 @@ pub fn stream_node_projection_scan_batches_filtered(
             scan,
             &required_properties,
             observer,
+            post_filter,
             emit,
         );
     }
@@ -797,9 +799,13 @@ pub fn stream_node_projection_scan_batches_filtered(
         observer,
     )?;
     let graph = context.expression_graph(observer);
-    let prepared_spec_predicate = spec
-        .predicate
-        .map(|predicate| crate::expression::PreparedPredicate::new(predicate, context.catalog));
+    let prepared_spec_predicate = spec.predicate.map(|predicate| {
+        crate::expression::PreparedPredicate::with_memory_account(
+            predicate,
+            context.catalog,
+            Some(context.memory_account),
+        )
+    });
     let mut visit = |node: ProjectedNodeRecord| {
         runtime_checkpoint(context.task_context)?;
         visited = visited.saturating_add(1);
@@ -828,79 +834,110 @@ pub fn stream_node_projection_scan_batches_filtered(
             return Ok(ScanControl::Continue);
         }
         let control = if let Some(filter) = post_filter.as_deref_mut() {
-            let projected_binding = if spec.items.is_empty() {
-                binding
-            } else {
-                let (values, layout) = prepare_borrowed_projection(
-                    spec.items,
+            if spec.items.is_empty() {
+                if !filter(&binding)? {
+                    return Ok(ScanControl::Continue);
+                }
+                if batch.push(binding, emit)? == BatchControl::Stop {
+                    FilteredBatchControl::Stop
+                } else {
+                    FilteredBatchControl::Accepted
+                }
+            } else if let Some(projection) = &small_projection {
+                projection.push_filtered(
+                    &mut batch,
                     context.memory_account,
-                    None,
                     |expression| {
-                        prepared.evaluate_in_graph(
+                        evaluate_projection_in_graph(
                             expression,
                             context.catalog,
                             &binding,
                             Some(context.memory_account),
-                            observer,
                             Some(&graph),
                         )
                     },
-                )?;
-                let owned = values
-                    .into_iter()
-                    .map(|(name, value)| (name, value.into_owned()))
-                    .collect();
-                drop(layout);
-                Binding::values(owned)
-            };
-            if !filter(&projected_binding)? {
-                return Ok(ScanControl::Continue);
+                    filter,
+                    context.task_context,
+                    emit,
+                )?
+            } else {
+                push_borrowed_projection_filtered(
+                    &mut batch,
+                    || {
+                        prepare_borrowed_projection(
+                            spec.items,
+                            context.memory_account,
+                            None,
+                            |expression| {
+                                prepared.evaluate_in_graph(
+                                    expression,
+                                    context.catalog,
+                                    &binding,
+                                    Some(context.memory_account),
+                                    observer,
+                                    Some(&graph),
+                                )
+                            },
+                        )
+                    },
+                    filter,
+                    context.task_context,
+                    emit,
+                )?
             }
-            batch.push(projected_binding, emit)?
-        } else if spec.items.is_empty() {
-            batch.push(binding, emit)?
-        } else if let Some(projection) = &small_projection {
-            projection.push(
-                &mut batch,
-                context.memory_account,
-                |expression| {
-                    evaluate_projection_in_graph(
-                        expression,
-                        context.catalog,
-                        &binding,
-                        Some(context.memory_account),
-                        Some(&graph),
-                    )
-                },
-                context.task_context,
-                emit,
-            )?
         } else {
-            push_borrowed_projection(
-                &mut batch,
-                || {
-                    prepare_borrowed_projection(
-                        spec.items,
-                        context.memory_account,
-                        None,
-                        |expression| {
-                            prepared.evaluate_in_graph(
-                                expression,
-                                context.catalog,
-                                &binding,
-                                Some(context.memory_account),
-                                observer,
-                                Some(&graph),
-                            )
-                        },
-                    )
-                },
-                context.task_context,
-                emit,
-            )?
+            let batch_control = if spec.items.is_empty() {
+                batch.push(binding, emit)?
+            } else if let Some(projection) = &small_projection {
+                projection.push(
+                    &mut batch,
+                    context.memory_account,
+                    |expression| {
+                        evaluate_projection_in_graph(
+                            expression,
+                            context.catalog,
+                            &binding,
+                            Some(context.memory_account),
+                            Some(&graph),
+                        )
+                    },
+                    context.task_context,
+                    emit,
+                )?
+            } else {
+                push_borrowed_projection(
+                    &mut batch,
+                    || {
+                        prepare_borrowed_projection(
+                            spec.items,
+                            context.memory_account,
+                            None,
+                            |expression| {
+                                prepared.evaluate_in_graph(
+                                    expression,
+                                    context.catalog,
+                                    &binding,
+                                    Some(context.memory_account),
+                                    observer,
+                                    Some(&graph),
+                                )
+                            },
+                        )
+                    },
+                    context.task_context,
+                    emit,
+                )?
+            };
+            if batch_control == BatchControl::Stop {
+                FilteredBatchControl::Stop
+            } else {
+                FilteredBatchControl::Accepted
+            }
         };
-        if control == BatchControl::Stop {
-            return Ok(ScanControl::Stop);
+        match control {
+            FilteredBatchControl::Stop => return Ok(ScanControl::Stop),
+            FilteredBatchControl::Rejected => return Ok(ScanControl::Continue),
+            FilteredBatchControl::Accepted => {}
         }
         emitted = emitted.saturating_add(1);
         if batch.is_full() && batch.emit(emit)? == BatchControl::Stop {
@@ -1105,6 +1142,7 @@ fn stream_simple_node_projection_scan(
     scan: crate::store::PrunedNodeScan<'_>,
     required_properties: &BTreeSet<String>,
     observer: &dyn ExecutionObserver,
+    mut post_filter: Option<BindingPredicate<'_>>,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     observer.record_scan_pruning_report(scan.report);
@@ -1130,31 +1168,66 @@ fn stream_simple_node_projection_scan(
         };
         let node = input.as_ref();
         observer.record_borrowed_node_projection_rows(1);
-        let control = if let Some(projection) = &small_projection {
-            projection.push(
-                &mut batch,
-                context.memory_account,
-                |expression| Ok(simple_node_projection_value(node, expression)),
-                context.task_context,
-                emit,
-            )?
+        let control = if let Some(filter) = post_filter.as_deref_mut() {
+            if let Some(projection) = &small_projection {
+                projection.push_filtered(
+                    &mut batch,
+                    context.memory_account,
+                    |expression| Ok(simple_node_projection_value(node, expression)),
+                    filter,
+                    context.task_context,
+                    emit,
+                )?
+            } else {
+                push_borrowed_projection_filtered(
+                    &mut batch,
+                    || {
+                        prepare_borrowed_projection(
+                            spec.items,
+                            context.memory_account,
+                            None,
+                            |expression| Ok(simple_node_projection_value(node, expression)),
+                        )
+                    },
+                    filter,
+                    context.task_context,
+                    emit,
+                )?
+            }
         } else {
-            push_borrowed_projection(
-                &mut batch,
-                || {
-                    prepare_borrowed_projection(
-                        spec.items,
-                        context.memory_account,
-                        None,
-                        |expression| Ok(simple_node_projection_value(node, expression)),
-                    )
-                },
-                context.task_context,
-                emit,
-            )?
+            let batch_control = if let Some(projection) = &small_projection {
+                projection.push(
+                    &mut batch,
+                    context.memory_account,
+                    |expression| Ok(simple_node_projection_value(node, expression)),
+                    context.task_context,
+                    emit,
+                )?
+            } else {
+                push_borrowed_projection(
+                    &mut batch,
+                    || {
+                        prepare_borrowed_projection(
+                            spec.items,
+                            context.memory_account,
+                            None,
+                            |expression| Ok(simple_node_projection_value(node, expression)),
+                        )
+                    },
+                    context.task_context,
+                    emit,
+                )?
+            };
+            if batch_control == BatchControl::Stop {
+                FilteredBatchControl::Stop
+            } else {
+                FilteredBatchControl::Accepted
+            }
         };
-        if control == BatchControl::Stop {
-            return Ok(BatchControl::Stop);
+        match control {
+            FilteredBatchControl::Stop => return Ok(BatchControl::Stop),
+            FilteredBatchControl::Rejected => continue,
+            FilteredBatchControl::Accepted => {}
         }
         emitted = emitted.saturating_add(1);
         if batch.is_full() && batch.emit(emit)? == BatchControl::Stop {
