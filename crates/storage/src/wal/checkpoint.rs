@@ -21,18 +21,19 @@ use crate::background::{CheckpointBytes, CheckpointWorkContext};
 mod entry;
 pub(crate) use entry::CheckpointWalEntry;
 
-pub(crate) enum CheckpointWalRecordPayloads {
-    Single(CheckpointBytes),
-    Chunked(Vec<CheckpointBytes>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckpointWalChunkSpan {
+    pub(crate) start_offset: u64,
+    pub(crate) end_offset: u64,
+    pub(crate) payload_len: u64,
 }
 
-impl CheckpointWalRecordPayloads {
-    pub(crate) fn as_slice(&self) -> &[CheckpointBytes] {
-        match self {
-            Self::Single(payload) => std::slice::from_ref(payload),
-            Self::Chunked(payloads) => payloads.as_slice(),
-        }
-    }
+pub(crate) enum CheckpointWalRecordPayloads {
+    Single(CheckpointBytes),
+    /// Multi-chunk transaction: raw chunk `CheckpointBytes` were dropped
+    /// immediately after decoding and hashing each chunk so peak checkpoint
+    /// memory stays `decoded_ops + 1 chunk` instead of `decoded_ops + all_chunks`.
+    Chunked(Vec<CheckpointWalChunkSpan>),
 }
 
 pub(crate) enum CheckpointWalCursorEvent {
@@ -128,7 +129,7 @@ impl CheckpointWalRecordCursor {
             start_offset: u64,
             payload_len: u64,
             hasher: hawdb_integrity::IntegrityHasher,
-            payloads: Vec<CheckpointBytes>,
+            chunk_spans: Vec<CheckpointWalChunkSpan>,
             ops: Vec<WalOp>,
             // Declared last so `ops` drops before its allocation inventory.
             memory: crate::background::CheckpointAllocationOwner,
@@ -180,9 +181,14 @@ impl CheckpointWalRecordCursor {
                                     &payload,
                                     &self.work,
                                 )?;
+                                drop(payload);
                                 active.next_chunk_index = next_chunk_index;
                                 active.payload_len = active.payload_len.saturating_add(chunk_len);
-                                active.payloads.push(payload);
+                                active.chunk_spans.push(CheckpointWalChunkSpan {
+                                    start_offset,
+                                    end_offset,
+                                    payload_len: chunk_len,
+                                });
                             }
                             binary::BinaryWalFrameDecode::BatchCommit {
                                 lsn,
@@ -207,9 +213,14 @@ impl CheckpointWalRecordCursor {
                                     &payload,
                                     &self.work,
                                 )?;
+                                drop(payload);
                                 completed.payload_len =
                                     completed.payload_len.saturating_add(chunk_len);
-                                completed.payloads.push(payload);
+                                completed.chunk_spans.push(CheckpointWalChunkSpan {
+                                    start_offset,
+                                    end_offset,
+                                    payload_len: chunk_len,
+                                });
                                 let payload_sha256 = completed.hasher.finish().sha256;
                                 let entry = CheckpointWalEntry::new(
                                     WalEntry {
@@ -225,7 +236,7 @@ impl CheckpointWalRecordCursor {
                                     entry,
                                     commit_epoch: completed.commit_epoch,
                                     payloads: CheckpointWalRecordPayloads::Chunked(
-                                        completed.payloads,
+                                        completed.chunk_spans,
                                     ),
                                     start_offset: completed.start_offset,
                                     encoded_len: end_offset - completed.start_offset,
@@ -297,6 +308,7 @@ impl CheckpointWalRecordCursor {
                                 }
                                 let mut hasher = hawdb_integrity::IntegrityHasher::new();
                                 update_integrity_with_work(&mut hasher, &payload, &self.work)?;
+                                drop(payload);
                                 pending = Some(PendingCheckpointChunkedTxn {
                                     lsn,
                                     commit_epoch,
@@ -304,7 +316,11 @@ impl CheckpointWalRecordCursor {
                                     start_offset,
                                     payload_len: chunk_len,
                                     hasher,
-                                    payloads: vec![payload],
+                                    chunk_spans: vec![CheckpointWalChunkSpan {
+                                        start_offset,
+                                        end_offset,
+                                        payload_len: chunk_len,
+                                    }],
                                     ops: chunk_ops,
                                     memory,
                                 });
@@ -358,7 +374,7 @@ impl CheckpointWalRecordCursor {
     }
 }
 
-fn update_integrity_with_work(
+pub(crate) fn update_integrity_with_work(
     hasher: &mut hawdb_integrity::IntegrityHasher,
     bytes: &[u8],
     work: &CheckpointWorkContext,

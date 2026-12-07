@@ -239,7 +239,18 @@ fn checkpoint_units_wal_record_cursor_assembles_chunked_transaction_with_digest_
             assert_eq!(encoded_len, ordinary_encoded_len);
             assert_eq!(payload_len, ordinary_payload_len);
             assert_eq!(payload_sha256, ordinary_sha256);
-            assert_eq!(payloads.as_slice().len(), chunks.len());
+            match &payloads {
+                CheckpointWalRecordPayloads::Chunked(spans) => {
+                    assert_eq!(spans.len(), chunks.len());
+                    assert_eq!(
+                        spans.iter().map(|span| span.payload_len).sum::<u64>(),
+                        ordinary_payload_len
+                    );
+                }
+                CheckpointWalRecordPayloads::Single(_) => {
+                    panic!("expected Chunked payload spans for multi-chunk transaction");
+                }
+            }
             (entry, payloads)
         }
         _ => panic!("expected chunked Entry from checkpoint cursor"),

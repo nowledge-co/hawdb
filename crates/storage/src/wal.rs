@@ -16,7 +16,10 @@
 
 pub mod binary;
 mod checkpoint;
-pub(crate) use checkpoint::{CheckpointWalCursorEvent, CheckpointWalRecordCursor};
+pub(crate) use checkpoint::{
+    update_integrity_with_work, CheckpointWalCursorEvent, CheckpointWalRecordCursor,
+    CheckpointWalRecordPayloads,
+};
 pub mod frame;
 pub mod group_commit;
 use crate::file_io::{self as fs, File, OpenOptions};

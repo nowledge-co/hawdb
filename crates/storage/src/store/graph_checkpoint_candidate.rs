@@ -1515,54 +1515,213 @@ impl CheckpointCandidate {
                 // C-S = N-L plus each recorded epoch/LSN proves the envelope
                 // already has the candidate's exact history. Preserve its raw
                 // chunk bytes; only generation-bound physical framing changes.
-                let mut streams = Vec::with_capacity(payloads.as_slice().len());
-                let mut record_end = bytes;
-                for chunk in payloads.as_slice() {
-                    let framed = crate::wal::frame::CheckpointWalFrameStream::new(
-                        prepared.generation,
-                        chunk,
-                        record_end - WAL_BINARY_FILE_HEADER_BYTES as u64,
-                        work,
-                    )
-                    .map_err(HawDBError::from_storage_error)?;
-                    record_end = record_end
-                        .checked_add(framed.encoded_len() as u64)
-                        .ok_or_else(|| {
-                            HawDBError::Storage("checkpoint suffix bytes overflow".into())
-                        })?;
-                    streams.push(framed);
-                }
-                if original
-                    .max_wal_bytes
-                    .is_some_and(|limit| record_end > limit)
-                {
-                    return Err(HawDBError::Storage(
-                        "checkpoint suffix exceeds its WAL budget".into(),
-                    ));
-                }
-                for mut framed in streams {
-                    while let Some(fragment) =
-                        framed.next().map_err(HawDBError::from_storage_error)?
-                    {
-                        replay_checkpoint(work)?;
-                        let write_wave = replay_io_wave(work)?;
-                        let end = bytes
-                            .checked_add(fragment.encoded_len() as u64)
+                let record_end = match payloads {
+                    crate::wal::CheckpointWalRecordPayloads::Single(chunk) => {
+                        let mut framed = crate::wal::frame::CheckpointWalFrameStream::new(
+                            prepared.generation,
+                            &chunk,
+                            bytes - WAL_BINARY_FILE_HEADER_BYTES as u64,
+                            work,
+                        )
+                        .map_err(HawDBError::from_storage_error)?;
+                        let record_end = bytes
+                            .checked_add(framed.encoded_len() as u64)
                             .ok_or_else(|| {
-                                HawDBError::Storage("checkpoint fragment bytes overflow".into())
+                                HawDBError::Storage("checkpoint suffix bytes overflow".into())
                             })?;
-                        self.wal_write_attempt_end = Some(end);
-                        self.wal_sync_pending = true;
-                        fragment.write_to(&mut output)?;
-                        bytes = end;
-                        drop(write_wave);
-                        // Preserve replay cancellation diagnostics after actual I/O,
-                        // before the stream checks for another physical fragment.
-                        replay_checkpoint(work)?;
+                        if original
+                            .max_wal_bytes
+                            .is_some_and(|limit| record_end > limit)
+                        {
+                            return Err(HawDBError::Storage(
+                                "checkpoint suffix exceeds its WAL budget".into(),
+                            ));
+                        }
+                        while let Some(fragment) =
+                            framed.next().map_err(HawDBError::from_storage_error)?
+                        {
+                            replay_checkpoint(work)?;
+                            let write_wave = replay_io_wave(work)?;
+                            let end = bytes
+                                .checked_add(fragment.encoded_len() as u64)
+                                .ok_or_else(|| {
+                                    HawDBError::Storage("checkpoint fragment bytes overflow".into())
+                                })?;
+                            self.wal_write_attempt_end = Some(end);
+                            self.wal_sync_pending = true;
+                            fragment.write_to(&mut output)?;
+                            bytes = end;
+                            drop(write_wave);
+                            // Preserve replay cancellation diagnostics after actual I/O,
+                            // before the stream checks for another physical fragment.
+                            replay_checkpoint(work)?;
+                        }
+                        drop(chunk);
+                        record_end
                     }
-                }
+                    crate::wal::CheckpointWalRecordPayloads::Chunked(spans) => {
+                        if spans.is_empty() {
+                            source
+                                .integrity_poisoned
+                                .store(true, AtomicOrdering::Release);
+                            return Err(HawDBError::StorageIntegrity(
+                                "chunked checkpoint WAL transaction has no chunk spans".into(),
+                            ));
+                        }
+                        // Pre-check WAL budget before writing any reframed chunk bytes.
+                        let mut projected_end = bytes;
+                        for span in &spans {
+                            let span_payload_len =
+                                usize::try_from(span.payload_len).map_err(|_| {
+                                    HawDBError::Storage("checkpoint chunk length overflow".into())
+                                })?;
+                            let encoded_len = crate::wal::frame::framed_record_encoded_len(
+                                span_payload_len,
+                                projected_end - WAL_BINARY_FILE_HEADER_BYTES as u64,
+                            )
+                            .ok_or_else(|| {
+                                HawDBError::Storage("checkpoint suffix bytes overflow".into())
+                            })?;
+                            projected_end = projected_end
+                                .checked_add(encoded_len as u64)
+                                .ok_or_else(|| {
+                                    HawDBError::Storage("checkpoint suffix bytes overflow".into())
+                                })?;
+                        }
+                        if original
+                            .max_wal_bytes
+                            .is_some_and(|limit| projected_end > limit)
+                        {
+                            return Err(HawDBError::Storage(
+                                "checkpoint suffix exceeds its WAL budget".into(),
+                            ));
+                        }
+                        // Stream one bounded chunk (<= max_record_bytes) at a time from
+                        // the source WAL so peak memory stays `decoded_ops + 1 chunk`,
+                        // verifying the rolling SHA-256 against `payload_sha256` before
+                        // `sync_all()` or state advancement.
+                        let txn_start = spans.first().expect("non-empty spans").start_offset;
+                        let txn_end = spans.last().expect("non-empty spans").end_offset;
+                        let open_reread_wave = replay_io_wave(work)?;
+                        let source_wal = std::fs::File::open(&original.wal_path)?;
+                        drop(open_reread_wave);
+                        let reread = crate::wal::frame::CheckpointBinaryWalReader::range(
+                            source_wal,
+                            original.wal_generation,
+                            original.checkpoint_tail_record_limit(),
+                            txn_start,
+                            txn_end,
+                            work,
+                        );
+                        source.poison_on_storage_error(&reread);
+                        let mut reread = reread?;
+                        let mut reread_hasher = hawdb_integrity::IntegrityHasher::new();
+                        for span in &spans {
+                            replay_checkpoint(work)?;
+                            let reread_event = reread.next_event();
+                            source.poison_on_storage_error(&reread_event);
+                            let (chunk, r_start, r_end) = match reread_event? {
+                                crate::wal::frame::CheckpointWalReadEvent::Record {
+                                    payload,
+                                    start_offset,
+                                    end_offset,
+                                } => (payload, start_offset, end_offset),
+                                crate::wal::frame::CheckpointWalReadEvent::Corrupt {
+                                    reason,
+                                    offset,
+                                }
+                                | crate::wal::frame::CheckpointWalReadEvent::TornTail {
+                                    reason,
+                                    valid_prefix_len: offset,
+                                } => {
+                                    source
+                                        .integrity_poisoned
+                                        .store(true, AtomicOrdering::Release);
+                                    return Err(HawDBError::StorageIntegrity(format!(
+                                        "chunked checkpoint WAL re-read failed at byte {offset}: {reason}"
+                                    )));
+                                }
+                                crate::wal::frame::CheckpointWalReadEvent::Eof => {
+                                    source
+                                        .integrity_poisoned
+                                        .store(true, AtomicOrdering::Release);
+                                    return Err(HawDBError::StorageIntegrity(
+                                        "chunked checkpoint WAL ended prematurely during re-read"
+                                            .into(),
+                                    ));
+                                }
+                            };
+                            if r_start != span.start_offset
+                                || r_end != span.end_offset
+                                || chunk.len() as u64 != span.payload_len
+                            {
+                                source
+                                    .integrity_poisoned
+                                    .store(true, AtomicOrdering::Release);
+                                return Err(HawDBError::StorageIntegrity(
+                                    "chunked checkpoint WAL chunk span drifted during re-read"
+                                        .into(),
+                                ));
+                            }
+                            crate::wal::update_integrity_with_work(
+                                &mut reread_hasher,
+                                &chunk,
+                                work,
+                            )?;
+                            let mut framed = crate::wal::frame::CheckpointWalFrameStream::new(
+                                prepared.generation,
+                                &chunk,
+                                bytes - WAL_BINARY_FILE_HEADER_BYTES as u64,
+                                work,
+                            )
+                            .map_err(HawDBError::from_storage_error)?;
+                            while let Some(fragment) =
+                                framed.next().map_err(HawDBError::from_storage_error)?
+                            {
+                                replay_checkpoint(work)?;
+                                let write_wave = replay_io_wave(work)?;
+                                let end = bytes
+                                    .checked_add(fragment.encoded_len() as u64)
+                                    .ok_or_else(|| {
+                                        HawDBError::Storage(
+                                            "checkpoint fragment bytes overflow".into(),
+                                        )
+                                    })?;
+                                self.wal_write_attempt_end = Some(end);
+                                self.wal_sync_pending = true;
+                                fragment.write_to(&mut output)?;
+                                bytes = end;
+                                drop(write_wave);
+                                replay_checkpoint(work)?;
+                            }
+                            drop(chunk);
+                        }
+                        if !matches!(
+                            reread.next_event()?,
+                            crate::wal::frame::CheckpointWalReadEvent::Eof
+                        ) {
+                            source
+                                .integrity_poisoned
+                                .store(true, AtomicOrdering::Release);
+                            return Err(HawDBError::StorageIntegrity(
+                                "chunked checkpoint WAL has unexpected trailing chunks on re-read"
+                                    .into(),
+                            ));
+                        }
+                        drop(reread);
+                        if reread_hasher.finish().sha256 != payload_sha256 || bytes != projected_end
+                        {
+                            source
+                                .integrity_poisoned
+                                .store(true, AtomicOrdering::Release);
+                            return Err(HawDBError::StorageIntegrity(
+                                "chunked checkpoint WAL re-read digest mismatch before sync".into(),
+                            ));
+                        }
+                        projected_end
+                    }
+                };
                 replay_checkpoint(work)?;
-                drop(payloads);
                 // The rolling digest and all three replay counters move only
                 // with a whole schema/data transaction. No database-sized
                 // rollback snapshot is taken for a partially applied record.
