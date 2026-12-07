@@ -353,6 +353,11 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
         .graph
         .runtime_governor()
         .clone();
+    // Freeze the host-detected memory budget before measuring `free` and sizing
+    // the competing crowd: otherwise a periodic `refresh_from_host_if_due`
+    // while other tests allocate or free RAM can raise `memory_budget_bytes`
+    // above the crowd + reservation (or shrink it before `try_admit`).
+    governor.pin_resources();
     // The automatic checkpoint owner is the background work that admits and
     // releases governor memory on this store (since #2124 also the release
     // of a caught-up tail's charge at adoption). Keep it from starting an
@@ -410,6 +415,11 @@ fn issue_2098_crowded_governor_refuses_compaction_before_building_and_later_succ
     // reservation does not fit. (Admission precedes selection, so the
     // window the policy would pick does not change what is requested.)
     let crowded = governor.snapshot();
+    assert!(crowded.resources_pinned, "{crowded:?}");
+    assert_eq!(
+        crowded.limits.memory_budget_bytes, snapshot.limits.memory_budget_bytes,
+        "{crowded:?}"
+    );
     assert!(
         crowded.limits.memory_budget_bytes - crowded.admitted_memory_bytes < reservation,
         "{crowded:?}"

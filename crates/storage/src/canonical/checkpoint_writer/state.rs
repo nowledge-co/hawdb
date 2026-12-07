@@ -60,10 +60,10 @@ impl State {
         let _wave = work.io_wave()?;
         let mut file = File::create(path)?;
         let mut artifact_digest = IntegrityHasher::new();
-        write_hashed(&mut file, &mut artifact_digest, ARTIFACT_HEADER)?;
+        write_hashed(&mut file, &mut artifact_digest, ARTIFACT_MAGIC)?;
         write_hashed(&mut file, &mut artifact_digest, &generation.0.to_le_bytes())?;
         drop(_wave);
-        let artifact_len = ARTIFACT_HEADER.len() as u64 + 8;
+        let artifact_len = ARTIFACT_MAGIC.len() as u64 + 8;
         let segment_id = 1u64;
         let node_segment_count = 0u64;
         let relationship_segment_count = 0u64;

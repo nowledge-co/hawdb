@@ -143,12 +143,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
-        include:
-          - os: ubuntu-24.04
-            library: libhawdb_ffi.so
-          - os: macos-latest
-            library: libhawdb_ffi.dylib
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","macos-latest"]' || '["ubuntu-24.04"]') }}
     env:
       USE_BAZEL_VERSION: "9.3.1"
     steps:
@@ -167,7 +162,7 @@ jobs:
         run: |
           bazel build //bindings/ffi:hawdb_ffi //bindings/ffi:hawdb_ffi_static //bindings/go:hawdb
           # Later profile changes retarget the bazel-bin convenience symlink.
-          library_path="$(bazel info bazel-bin)/bindings/ffi/${{ matrix.library }}"
+          library_path="$(bazel info bazel-bin)/bindings/ffi/${{ runner.os == 'macOS' && 'libhawdb_ffi.dylib' || 'libhawdb_ffi.so' }}"
           test -f "$library_path"
           printf 'HAWDB_LIBRARY=%s\n' "$library_path" >> "$GITHUB_ENV"
 

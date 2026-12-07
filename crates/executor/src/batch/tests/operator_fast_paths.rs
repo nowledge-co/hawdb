@@ -564,3 +564,192 @@ fn prepared_predicate_in_set_contains_lower_and_relationship_exists_semantics() 
     assert_eq!(eq_rows.len(), 1);
     assert_eq!(eq_rows[0].nodes["n"].id, NodeId(1));
 }
+
+#[test]
+fn prepared_predicate_in_set_accounts_or_declines_variable_width_lists_with_nulls() {
+    use crate::expression::PreparedPredicate;
+    use crate::QueryMemoryClass;
+
+    let mut catalog = Catalog::default();
+    let label = catalog.get_or_create_label("Item");
+    let mut string_values: Vec<Value> = (0..64)
+        .map(|i| Value::String(format!("payload-{i:04}-{}", "z".repeat(128))))
+        .collect();
+    string_values.push(Value::Null);
+    let hit_string = string_values[17].clone();
+    let miss_string = Value::String(format!("missing-{}", "q".repeat(128)));
+
+    let mut bytes_values: Vec<Value> = (0..64)
+        .map(|i| Value::Binary(vec![(i as u8).wrapping_add(1); 128]))
+        .collect();
+    bytes_values.push(Value::Null);
+    let hit_bytes = bytes_values[23].clone();
+    let miss_bytes = Value::Binary(vec![255u8; 128]);
+
+    let store = store::ReadFixture {
+        nodes: vec![
+            NodeRecord {
+                id: NodeId(0),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("s".into(), hit_string.clone()),
+                    ("b".into(), hit_bytes.clone()),
+                ]),
+            },
+            NodeRecord {
+                id: NodeId(1),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([
+                    ("s".into(), miss_string.clone()),
+                    ("b".into(), miss_bytes.clone()),
+                ]),
+            },
+            NodeRecord {
+                id: NodeId(2),
+                labels: [label].into_iter().collect(),
+                properties: BTreeMap::from([("s".into(), Value::Null), ("b".into(), Value::Null)]),
+            },
+        ],
+        ..Default::default()
+    };
+
+    for (prop, values) in [("s", string_values), ("b", bytes_values)] {
+        let in_pred = Predicate::PropertyIn {
+            variable: "n".into(),
+            property: prop.into(),
+            values: values.clone(),
+        };
+        let not_in_pred = Predicate::Not(Box::new(in_pred.clone()));
+        let in_without_null = Predicate::PropertyIn {
+            variable: "n".into(),
+            property: prop.into(),
+            values: values
+                .iter()
+                .filter(|v| *v != &Value::Null)
+                .cloned()
+                .collect(),
+        };
+        let not_in_without_null = Predicate::Not(Box::new(in_without_null));
+
+        // 1. Without a memory account, hash-set compilation is declined.
+        let unbudgeted = PreparedPredicate::new(&in_pred, &catalog);
+        assert_eq!(unbudgeted.compiled_in_set_count(), 0);
+
+        // 2. Under a tiny budget, hash-set compilation is declined without
+        // charging the ledger and falls back to linear IN evaluation.
+        let tiny_ledger = QueryMemoryLedger::new(nz(256));
+        let tiny_account = tiny_ledger.account(QueryMemoryClass::BlockingState, "in", nz(256));
+        let fallback =
+            PreparedPredicate::with_memory_account(&in_pred, &catalog, Some(&tiny_account));
+        assert_eq!(fallback.compiled_in_set_count(), 0);
+        assert_eq!(tiny_ledger.snapshot().used_bytes, 0);
+        assert_eq!(tiny_ledger.snapshot().peak_bytes, 0);
+
+        // 3. Under sufficient budget, the hash set is compiled, charged while
+        // live, and released on drop.
+        let ample_ledger = QueryMemoryLedger::new(nz(64 * 1024));
+        let ample_account =
+            ample_ledger.account(QueryMemoryClass::BlockingState, "in", nz(64 * 1024));
+        let compiled =
+            PreparedPredicate::with_memory_account(&in_pred, &catalog, Some(&ample_account));
+        assert_eq!(compiled.compiled_in_set_count(), 1);
+        assert!(ample_ledger.snapshot().used_bytes > 0);
+
+        // Verify identical three-valued semantics across unbudgeted, fallback,
+        // and compiled paths.
+        let observer = QueryExecutionObserver::default();
+        let eval_all = |prepared: &PreparedPredicate<'_>| -> Vec<bool> {
+            store
+                .nodes
+                .iter()
+                .map(|node| {
+                    let binding = Binding {
+                        values: BTreeMap::new(),
+                        nodes: BTreeMap::from([("n".into(), node.clone())]).into(),
+                        relationships: BTreeMap::new().into(),
+                    };
+                    prepared
+                        .evaluate_with_context(
+                            &catalog,
+                            &store,
+                            &binding,
+                            &observer,
+                            crate::store::AdjacencyReadMemory {
+                                budget_bytes: 4096,
+                                account: None,
+                            },
+                            None,
+                        )
+                        .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(eval_all(&unbudgeted), vec![true, false, false]);
+        assert_eq!(eval_all(&fallback), vec![true, false, false]);
+        assert_eq!(eval_all(&compiled), vec![true, false, false]);
+        drop(compiled);
+        assert_eq!(ample_ledger.snapshot().used_bytes, 0);
+
+        // Verify NOT IN with NULL in list (miss -> UNKNOWN -> false) and
+        // without NULL in list (miss -> true, null -> UNKNOWN -> false) under
+        // both fallback (tight blocking_operator_bytes) and compiled execution.
+        let tight_memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(64 * 1024),
+            blocking_operator_bytes: nz(256),
+            batch_payload_bytes: nz(16 * 1024),
+            batch_rows: nz(16),
+            ..Default::default()
+        };
+        let ample_memory = ExecutionMemoryConfig::default();
+
+        for memory in [&tight_memory, &ample_memory] {
+            let plan_in = PhysicalPlan::FilterExec {
+                predicate: in_pred.clone(),
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Item".into(),
+                }),
+            };
+            let (rows, _) = collect_rows(&plan_in, &catalog, &store, memory);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].nodes["n"].id, NodeId(0));
+
+            let plan_not_in_null = PhysicalPlan::FilterExec {
+                predicate: not_in_pred.clone(),
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Item".into(),
+                }),
+            };
+            let (rows, _) = collect_rows(&plan_not_in_null, &catalog, &store, memory);
+            assert!(rows.is_empty());
+
+            let plan_not_in_no_null = PhysicalPlan::FilterExec {
+                predicate: not_in_without_null.clone(),
+                input: Box::new(PhysicalPlan::SeqNodeScan {
+                    variable: "n".into(),
+                    label: "Item".into(),
+                }),
+            };
+            let (rows, _) = collect_rows(&plan_not_in_no_null, &catalog, &store, memory);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].nodes["n"].id, NodeId(1));
+
+            // Empty scan under tiny budget must succeed with zero leaked usage
+            // and never exceed the ledger budget.
+            let empty_store = store::ReadFixture::default();
+            let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+            run_plan(
+                &plan_in,
+                &catalog,
+                &empty_store,
+                memory,
+                &ledger,
+                &mut |_| Ok(BatchControl::Continue),
+            )
+            .unwrap();
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert!(ledger.snapshot().peak_bytes <= memory.query_memory_bytes.get());
+        }
+    }
+}

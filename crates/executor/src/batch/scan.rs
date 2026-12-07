@@ -35,7 +35,11 @@ pub(super) fn stream_node_scan_batches(
         context.memory.batch_payload_bytes,
     );
     let prepared_predicate = filter.map(|(predicate, _)| {
-        crate::expression::PreparedPredicate::new(predicate, context.catalog)
+        crate::expression::PreparedPredicate::with_memory_account(
+            predicate,
+            context.catalog,
+            Some(&memory_account),
+        )
     });
     let mut predicate = |binding: &Binding| match prepared_predicate.as_ref() {
         Some(predicate) => predicate.evaluate_with_context(

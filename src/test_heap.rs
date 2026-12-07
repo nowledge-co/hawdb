@@ -55,6 +55,7 @@ pub(crate) fn freed(size: usize) {
 }
 
 /// Process heap above the moment counting started.
+#[cfg(feature = "background-maintenance")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeapPeaks {
     pub peak: i64,
@@ -67,11 +68,13 @@ pub(crate) struct HeapPeaks {
 
 /// Live bytes counted since [`start`]: allocations minus frees, so frees of
 /// older allocations count too and the value can go negative.
+#[cfg(feature = "background-maintenance")]
 pub(crate) fn live() -> i64 {
     LIVE.load(Ordering::SeqCst)
 }
 
 /// Starts counting from zero live bytes.
+#[cfg(feature = "background-maintenance")]
 pub(crate) fn start() {
     LIVE.store(0, Ordering::Relaxed);
     PEAK.store(0, Ordering::Relaxed);
@@ -82,6 +85,7 @@ pub(crate) fn start() {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
+#[cfg(feature = "background-maintenance")]
 pub(crate) fn finish() -> HeapPeaks {
     ENABLED.store(false, Ordering::SeqCst);
     HeapPeaks {

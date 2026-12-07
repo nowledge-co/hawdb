@@ -1738,16 +1738,20 @@ def test_entities_and_relations_near_the_limits_read_back_and_traverse_two_hops(
 
 
 @path_only
-def test_a_merge_too_large_for_one_wal_record_writes_nothing(store):
+def test_a_merge_larger_than_one_wal_record_commits_and_reads_back(store):
+    description = "x" * (MAX_ENTITY_BYTES - 4096)
     sub = subgraph("doc1", [f"N{i}" for i in range(5)])
     for name in sub.nodes:
-        sub.nodes[name]["description"] = "x" * (MAX_ENTITY_BYTES - 4096)
+        sub.nodes[name]["description"] = description
 
-    with pytest.raises(HawDBError, match="WAL record"):
-        store.merge_subgraph(sub)
+    store.merge_subgraph(sub)
 
-    assert store.get_graph() is None
-    assert store.document_ids() == []
+    assert store.document_ids() == ["doc1"]
+    graph = store.get_graph()
+    assert graph is not None
+    assert sorted(graph.nodes) == [f"N{i}" for i in range(5)]
+    for name in graph.nodes:
+        assert graph.nodes[name]["description"] == description
 
 
 def test_names_with_cypher_syntax_are_plain_values(store):

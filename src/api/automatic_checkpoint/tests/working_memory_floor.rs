@@ -372,13 +372,15 @@ fn measure_uncharged_checkpoint_heap() {
     }
 }
 
-/// Bytes of the first node's body: with its framing, label and property
-/// header the encoded record is just under 1/128 of the target segment, so
-/// the record buffer's capacity doubles from it to just under the target
-/// and the last growth copy holds about 3 x target at once.
-const REACHABLE_FIRST_BODY_BYTES: usize = 32_700;
-/// Minimal nodes that fill the rest of that first segment.
+/// Bytes of the first node's body: with its compact v10 framing, label and
+/// property header the encoded record is just under 1/128 of the target
+/// segment, so the record buffer's capacity doubles from it to just under the
+/// target and the last growth copy holds about 3 x target at once.
+const REACHABLE_FIRST_BODY_BYTES: usize = 32_680;
+/// Minimal nodes (with fixed padding to stay fast under v10 varint encoding)
+/// that fill the rest of that first segment.
 const REACHABLE_SMALL_NODES: i64 = 118_000;
+const REACHABLE_SMALL_NODE_PAD: &str = "01234567890123456789012345678901";
 
 /// The record-buffer term of the floor is reachable, not only a bound: a
 /// workload whose doubled capacity lands just under the target reaches the
@@ -409,8 +411,11 @@ fn writer_record_term_is_reachable() {
         for &id in chunk {
             transaction
                 .query_with_params(
-                    "CREATE (:Floor {id: $id})",
-                    &BTreeMap::from([("id".into(), Value::Int(id))]),
+                    "CREATE (:Floor {id: $id, pad: $pad})",
+                    &BTreeMap::from([
+                        ("id".into(), Value::Int(id)),
+                        ("pad".into(), Value::String(REACHABLE_SMALL_NODE_PAD.into())),
+                    ]),
                 )
                 .unwrap();
         }

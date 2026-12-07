@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::background::{CheckpointWorkContext, CheckpointWorkError};
-use crate::canonical::{decode_relationship, CanonicalScanControl};
+use crate::canonical::CanonicalScanControl;
 use crate::file_io::{self as fs, File};
 use crate::graph_descriptor_tree::demand::{
     GraphDescriptorTreeDemandReader, GraphDescriptorTreeReadLimits, GraphDescriptorTreeReadReport,
@@ -32,7 +32,7 @@ use crate::{
     scan::{FileSegmentRangeReader, SegmentRangeRead, SegmentReadError, SegmentReadRange},
     NodeId, RelRecord,
 };
-use hawdb_core::RelTypeId;
+use hawdb_core::{RelTypeId, StorageFormatError, CANONICAL_ADJACENCY_FORMAT};
 use hawdb_integrity::{Crc32cHasher, IntegrityHasher, Sha256Digest};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
@@ -44,20 +44,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const ARTIFACT_HEADER: &[u8; 16] = b"HAWDBADJACENCY01";
-const BLOCK_HEADER: &[u8; 8] = b"SKNADJ01";
-const RUN_HEADER: &[u8; 8] = b"SKNADJR1";
-const MANIFEST_HEADER: &str = "HAWDB_CANONICAL_ADJACENCY_MANIFEST_V1";
+const ARTIFACT_MAGIC: &[u8; 16] = b"HAWDBADJACENCY02";
+const ARTIFACT_FORMAT_VERSION: u16 = 2;
+const BLOCK_MAGIC: &[u8; 8] = b"SKNADJ02";
+const BLOCK_FORMAT_VERSION: u16 = 2;
+const RUN_HEADER: &[u8; 8] = b"SKNADJR2";
+const MANIFEST_FORMAT: &str = "HAWDB_CANONICAL_ADJACENCY_MANIFEST_V2";
+const MANIFEST_FORMAT_VERSION: u16 = 2;
 const ARTIFACT_ID: u64 = 0x534b_4144_4a41_4331;
 pub const CANONICAL_ADJACENCY_DESCRIPTOR_ARTIFACT_ID: u64 = 0x534b_4744_4144_4a31;
 const BLOCK_ID_BASE: u64 = 1 << 63;
-const ENTRY_FIXED_BYTES: u64 = 1 + 8 + 4 + 8 + 8 + 4;
-const BLOCK_ENTRY_FIXED_BYTES: u64 = 8 + 8 + 4;
-const BLOCK_FIXED_BYTES: u64 = 8 + 8 + 8 + 1 + 1 + 8 + 4 + 4;
-const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKADDS01";
-const DESCRIPTOR_VALUE_VERSION: u16 = 1;
+const SPILL_ENTRY_BYTES: u64 = 1 + 8 + 4 + 8 + 8;
+const BLOCK_HEADER_BYTES: usize = 44;
+const SKIP_INTERVAL_RUNS: usize = 16;
+const SKIP_ENTRY_BYTES: usize = 16;
+const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKADDS02";
+const DESCRIPTOR_VALUE_VERSION: u16 = 2;
 const DESCRIPTOR_KEY_BYTES: usize = 29;
-const DESCRIPTOR_VALUE_BYTES: usize = 80;
+const DESCRIPTOR_VALUE_BYTES: usize = 96;
 
 pub fn canonical_adjacency_descriptor_page_file(generation: u64) -> String {
     format!("adjacency-descriptors-{generation}.pages.hawdb")
@@ -89,11 +93,11 @@ impl Default for CanonicalAdjacencyConfig {
                 .expect("default adjacency run budget is non-zero"),
             max_merge_fan_in: NonZeroUsize::new(32)
                 .expect("default adjacency merge fan-in is non-zero"),
-            target_block_bytes: NonZeroU64::new(1024 * 1024)
+            target_block_bytes: NonZeroU64::new(16 * 1024)
                 .expect("default adjacency block size is non-zero"),
             max_record_bytes: NonZeroU64::new(16 * 1024 * 1024)
                 .expect("default adjacency record size is non-zero"),
-            dense_degree_threshold: NonZeroUsize::new(64)
+            dense_degree_threshold: NonZeroUsize::new(4_096)
                 .expect("default dense degree threshold is non-zero"),
         }
     }
@@ -105,6 +109,7 @@ pub enum CanonicalAdjacencyError {
     Read(SegmentReadError),
     DescriptorTree(GraphDescriptorTreeError),
     Work(CheckpointWorkError),
+    UnsupportedFormat(StorageFormatError),
     Source(String),
     Corrupt(String),
     RecordTooLarge {
@@ -136,6 +141,7 @@ impl Display for CanonicalAdjacencyError {
             Self::Read(error) => Display::fmt(error, formatter),
             Self::DescriptorTree(error) => Display::fmt(error, formatter),
             Self::Work(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::Source(message) | Self::Corrupt(message) => formatter.write_str(message),
             Self::RecordTooLarge {
                 record_bytes,
@@ -183,6 +189,7 @@ impl Error for CanonicalAdjacencyError {
             Self::Read(error) => Some(error),
             Self::DescriptorTree(error) => Some(error),
             Self::Work(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -217,10 +224,13 @@ pub struct CanonicalAdjacencyBlockDescriptor {
     pub block_id: u64,
     pub direction: AdjacencyDirection,
     pub layout: AdjacencyLayout,
-    pub endpoint: NodeId,
-    pub rel_type: RelTypeId,
-    pub min_neighbor: NodeId,
-    pub max_neighbor: NodeId,
+    pub first_endpoint: NodeId,
+    pub first_rel_type: RelTypeId,
+    pub first_neighbor: NodeId,
+    pub last_endpoint: NodeId,
+    pub last_rel_type: RelTypeId,
+    pub last_neighbor: NodeId,
+    pub run_count: u32,
     pub offset: u64,
     pub length: NonZeroU64,
     pub content_digest: ContentDigest,
@@ -229,13 +239,54 @@ pub struct CanonicalAdjacencyBlockDescriptor {
 
 impl CanonicalAdjacencyBlockDescriptor {
     pub fn descriptor_tree_key(&self) -> [u8; DESCRIPTOR_KEY_BYTES] {
-        let mut key = [0u8; DESCRIPTOR_KEY_BYTES];
-        key[0] = direction_tag(self.direction);
-        key[1..9].copy_from_slice(&self.endpoint.0.to_be_bytes());
-        key[9..13].copy_from_slice(&self.rel_type.0.to_be_bytes());
-        key[13..21].copy_from_slice(&self.min_neighbor.0.to_be_bytes());
-        key[21..29].copy_from_slice(&self.block_id.to_be_bytes());
-        key
+        make_descriptor_key(
+            self.direction,
+            self.last_endpoint,
+            self.last_rel_type,
+            self.last_neighbor,
+            self.block_id,
+        )
+    }
+
+    pub(crate) const fn first_run_key(&self) -> (NodeId, RelTypeId) {
+        (self.first_endpoint, self.first_rel_type)
+    }
+
+    pub(crate) const fn last_run_key(&self) -> (NodeId, RelTypeId) {
+        (self.last_endpoint, self.last_rel_type)
+    }
+
+    fn validate_bounds(&self) -> Result<(), CanonicalAdjacencyError> {
+        let first_triple = (
+            self.first_endpoint,
+            self.first_rel_type,
+            self.first_neighbor,
+        );
+        let last_triple = (self.last_endpoint, self.last_rel_type, self.last_neighbor);
+        let single_run_bounds_ok = if self.run_count == 1 {
+            self.first_endpoint == self.last_endpoint
+                && self.first_rel_type == self.last_rel_type
+                && self.first_neighbor <= self.last_neighbor
+        } else {
+            self.layout == AdjacencyLayout::Sparse && self.first_run_key() < self.last_run_key()
+        };
+        if self.block_id < BLOCK_ID_BASE
+            || self.run_count == 0
+            || self.record_count < self.run_count
+            || first_triple > last_triple
+            || !single_run_bounds_ok
+        {
+            return Err(CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {} has invalid bounds or cardinality",
+                self.block_id
+            )));
+        }
+        self.offset.checked_add(self.length.get()).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency descriptor block range overflows u64".to_string(),
+            )
+        })?;
+        Ok(())
     }
 
     pub fn encode_descriptor_tree_value(&self) -> [u8; DESCRIPTOR_VALUE_BYTES] {
@@ -245,14 +296,17 @@ impl CanonicalAdjacencyBlockDescriptor {
         encoded[12..20].copy_from_slice(&self.block_id.to_le_bytes());
         encoded[20] = direction_tag(self.direction);
         encoded[21] = layout_tag(self.layout);
-        encoded[24..32].copy_from_slice(&self.endpoint.0.to_le_bytes());
-        encoded[32..36].copy_from_slice(&self.rel_type.0.to_le_bytes());
-        encoded[36..40].copy_from_slice(&self.record_count.to_le_bytes());
-        encoded[40..48].copy_from_slice(&self.min_neighbor.0.to_le_bytes());
-        encoded[48..56].copy_from_slice(&self.max_neighbor.0.to_le_bytes());
-        encoded[56..64].copy_from_slice(&self.offset.to_le_bytes());
-        encoded[64..72].copy_from_slice(&self.length.get().to_le_bytes());
-        encoded[72..80].copy_from_slice(&self.content_digest.0.to_le_bytes());
+        encoded[24..32].copy_from_slice(&self.first_endpoint.0.to_le_bytes());
+        encoded[32..36].copy_from_slice(&self.first_rel_type.0.to_le_bytes());
+        encoded[36..44].copy_from_slice(&self.first_neighbor.0.to_le_bytes());
+        encoded[44..52].copy_from_slice(&self.last_endpoint.0.to_le_bytes());
+        encoded[52..56].copy_from_slice(&self.last_rel_type.0.to_le_bytes());
+        encoded[56..64].copy_from_slice(&self.last_neighbor.0.to_le_bytes());
+        encoded[64..68].copy_from_slice(&self.run_count.to_le_bytes());
+        encoded[68..72].copy_from_slice(&self.record_count.to_le_bytes());
+        encoded[72..80].copy_from_slice(&self.offset.to_le_bytes());
+        encoded[80..88].copy_from_slice(&self.length.get().to_le_bytes());
+        encoded[88..96].copy_from_slice(&self.content_digest.0.to_le_bytes());
         encoded
     }
 
@@ -260,44 +314,64 @@ impl CanonicalAdjacencyBlockDescriptor {
         key: &[u8],
         encoded: &[u8],
     ) -> Result<Self, CanonicalAdjacencyError> {
-        if key.len() != DESCRIPTOR_KEY_BYTES
-            || encoded.len() != DESCRIPTOR_VALUE_BYTES
-            || &encoded[..8] != DESCRIPTOR_VALUE_MAGIC
-        {
+        if encoded.len() >= 8 && &encoded[..8] != DESCRIPTOR_VALUE_MAGIC {
+            if let Some(found) = parse_prefixed_u16_magic(&encoded[..8], b"SKADDS") {
+                return Err(unsupported_adjacency_version(
+                    found,
+                    DESCRIPTOR_VALUE_VERSION,
+                ));
+            }
             return Err(CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency descriptor tree entry has an invalid header or length"
-                    .to_string(),
+                "canonical adjacency descriptor tree entry has an invalid header".to_string(),
+            ));
+        }
+        if key.len() != DESCRIPTOR_KEY_BYTES || encoded.len() != DESCRIPTOR_VALUE_BYTES {
+            return Err(CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency descriptor tree entry has an invalid length".to_string(),
             ));
         }
         let version = u16::from_le_bytes(encoded[8..10].try_into().expect("fixed version"));
+        if version != DESCRIPTOR_VALUE_VERSION {
+            return Err(unsupported_adjacency_version(
+                version,
+                DESCRIPTOR_VALUE_VERSION,
+            ));
+        }
         let flags = u16::from_le_bytes(encoded[10..12].try_into().expect("fixed flags"));
-        if version != DESCRIPTOR_VALUE_VERSION || flags != 0 || encoded[22..24] != [0u8; 2] {
+        if flags != 0 || encoded[22..24] != [0u8; 2] {
             return Err(CanonicalAdjacencyError::Corrupt(format!(
-                "canonical adjacency descriptor tree entry has unsupported version {version}, flags {flags}, or reserved fields"
+                "canonical adjacency descriptor tree entry has unsupported flags {flags} or reserved fields"
             )));
         }
         let descriptor = Self {
             block_id: u64::from_le_bytes(encoded[12..20].try_into().expect("fixed block id")),
             direction: direction_from_tag(encoded[20])?,
             layout: layout_from_tag(encoded[21])?,
-            endpoint: NodeId(u64::from_le_bytes(
-                encoded[24..32].try_into().expect("fixed endpoint"),
+            first_endpoint: NodeId(u64::from_le_bytes(
+                encoded[24..32].try_into().expect("fixed first endpoint"),
             )),
-            rel_type: RelTypeId(u32::from_le_bytes(
-                encoded[32..36].try_into().expect("fixed relationship type"),
+            first_rel_type: RelTypeId(u32::from_le_bytes(
+                encoded[32..36].try_into().expect("fixed first rel type"),
             )),
+            first_neighbor: NodeId(u64::from_le_bytes(
+                encoded[36..44].try_into().expect("fixed first neighbor"),
+            )),
+            last_endpoint: NodeId(u64::from_le_bytes(
+                encoded[44..52].try_into().expect("fixed last endpoint"),
+            )),
+            last_rel_type: RelTypeId(u32::from_le_bytes(
+                encoded[52..56].try_into().expect("fixed last rel type"),
+            )),
+            last_neighbor: NodeId(u64::from_le_bytes(
+                encoded[56..64].try_into().expect("fixed last neighbor"),
+            )),
+            run_count: u32::from_le_bytes(encoded[64..68].try_into().expect("fixed run count")),
             record_count: u32::from_le_bytes(
-                encoded[36..40].try_into().expect("fixed record count"),
+                encoded[68..72].try_into().expect("fixed record count"),
             ),
-            min_neighbor: NodeId(u64::from_le_bytes(
-                encoded[40..48].try_into().expect("fixed minimum neighbor"),
-            )),
-            max_neighbor: NodeId(u64::from_le_bytes(
-                encoded[48..56].try_into().expect("fixed maximum neighbor"),
-            )),
-            offset: u64::from_le_bytes(encoded[56..64].try_into().expect("fixed offset")),
+            offset: u64::from_le_bytes(encoded[72..80].try_into().expect("fixed offset")),
             length: NonZeroU64::new(u64::from_le_bytes(
-                encoded[64..72].try_into().expect("fixed length"),
+                encoded[80..88].try_into().expect("fixed length"),
             ))
             .ok_or_else(|| {
                 CanonicalAdjacencyError::Corrupt(
@@ -305,26 +379,15 @@ impl CanonicalAdjacencyBlockDescriptor {
                 )
             })?,
             content_digest: ContentDigest(u64::from_le_bytes(
-                encoded[72..80].try_into().expect("fixed digest"),
+                encoded[88..96].try_into().expect("fixed digest"),
             )),
         };
-        if descriptor.block_id < BLOCK_ID_BASE
-            || descriptor.record_count == 0
-            || descriptor.min_neighbor > descriptor.max_neighbor
-            || descriptor.descriptor_tree_key().as_slice() != key
-        {
+        descriptor.validate_bounds()?;
+        if descriptor.descriptor_tree_key().as_slice() != key {
             return Err(CanonicalAdjacencyError::Corrupt(
                 "canonical adjacency descriptor tree key and value are inconsistent".to_string(),
             ));
         }
-        descriptor
-            .offset
-            .checked_add(descriptor.length.get())
-            .ok_or_else(|| {
-                CanonicalAdjacencyError::Corrupt(
-                    "canonical adjacency descriptor tree block range overflows u64".to_string(),
-                )
-            })?;
         Ok(descriptor)
     }
 }
@@ -348,7 +411,7 @@ impl CanonicalAdjacencyManifest {
                 "canonical adjacency manifest has an unsupported artifact id".to_string(),
             ));
         }
-        if self.artifact_len < ARTIFACT_HEADER.len() as u64 + 8 {
+        if self.artifact_len < ARTIFACT_MAGIC.len() as u64 + 8 {
             return Err(CanonicalAdjacencyError::Corrupt(
                 "canonical adjacency artifact is shorter than its header".to_string(),
             ));
@@ -358,23 +421,18 @@ impl CanonicalAdjacencyManifest {
                 "canonical adjacency entry count is not twice its relationship count".to_string(),
             ));
         }
-        let mut previous_end = ARTIFACT_HEADER.len() as u64 + 8;
+        let mut previous_end = ARTIFACT_MAGIC.len() as u64 + 8;
         let mut previous_key = None;
         let mut total_entries = 0u64;
         for block in &self.blocks {
-            if block.block_id < BLOCK_ID_BASE || block.record_count == 0 {
+            block.validate_bounds()?;
+            if block.offset < previous_end {
                 return Err(CanonicalAdjacencyError::Corrupt(format!(
-                    "canonical adjacency block {} has invalid identity or cardinality",
+                    "canonical adjacency block {} has overlapping offset",
                     block.block_id
                 )));
             }
-            if block.min_neighbor > block.max_neighbor || block.offset < previous_end {
-                return Err(CanonicalAdjacencyError::Corrupt(format!(
-                    "canonical adjacency block {} has invalid bounds",
-                    block.block_id
-                )));
-            }
-            let key = descriptor_key(block);
+            let key = block.descriptor_tree_key();
             if previous_key.is_some_and(|previous| previous >= key) {
                 return Err(CanonicalAdjacencyError::Corrupt(
                     "canonical adjacency blocks are not strictly ordered".to_string(),
@@ -408,7 +466,7 @@ impl CanonicalAdjacencyManifest {
     pub fn encode(&self) -> Result<String, CanonicalAdjacencyError> {
         self.validate()?;
         let mut output = format!(
-            "{MANIFEST_HEADER}\ngeneration\t{}\nartifact_id\t{}\nartifact_len\t{}\nartifact_digest\t{}\nartifact_sha256\t{}\nrelationship_count\t{}\nentry_count\t{}\n",
+            "{MANIFEST_FORMAT}\ngeneration\t{}\nartifact_id\t{}\nartifact_len\t{}\nartifact_digest\t{}\nartifact_sha256\t{}\nrelationship_count\t{}\nentry_count\t{}\n",
             self.generation.0,
             self.artifact_id,
             self.artifact_len,
@@ -419,14 +477,17 @@ impl CanonicalAdjacencyManifest {
         );
         for block in &self.blocks {
             output.push_str(&format!(
-                "block\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "block\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 block.block_id,
                 direction_tag(block.direction),
                 layout_tag(block.layout),
-                block.endpoint.0,
-                block.rel_type.0,
-                block.min_neighbor.0,
-                block.max_neighbor.0,
+                block.first_endpoint.0,
+                block.first_rel_type.0,
+                block.first_neighbor.0,
+                block.last_endpoint.0,
+                block.last_rel_type.0,
+                block.last_neighbor.0,
+                block.run_count,
                 block.offset,
                 block.length.get(),
                 block.content_digest.0,
@@ -447,7 +508,19 @@ impl CanonicalAdjacencyManifest {
         let mut blocks = Vec::new();
         for (line_number, line) in encoded.lines().enumerate() {
             if line_number == 0 {
-                if line != MANIFEST_HEADER {
+                if line != MANIFEST_FORMAT {
+                    if let Some(found) = line
+                        .strip_prefix("HAWDB_CANONICAL_ADJACENCY_MANIFEST_V")
+                        .filter(|digits| {
+                            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                        .and_then(|digits| digits.parse::<u16>().ok())
+                    {
+                        return Err(unsupported_adjacency_version(
+                            found,
+                            MANIFEST_FORMAT_VERSION,
+                        ));
+                    }
                     return Err(CanonicalAdjacencyError::Corrupt(
                         "canonical adjacency manifest has an invalid header".to_string(),
                     ));
@@ -475,15 +548,24 @@ impl CanonicalAdjacencyManifest {
                     relationship_count = Some(parse_u64(value, "relationship count")?)
                 }
                 ["entry_count", value] => entry_count = Some(parse_u64(value, "entry count")?),
-                ["block", block_id, direction, layout, endpoint, rel_type, min_neighbor, max_neighbor, offset, length, digest, record_count] => {
+                ["block", block_id, direction, layout, first_endpoint, first_rel_type, first_neighbor, last_endpoint, last_rel_type, last_neighbor, run_count, offset, length, digest, record_count] => {
                     blocks.push(CanonicalAdjacencyBlockDescriptor {
                         block_id: parse_u64(block_id, "block id")?,
                         direction: direction_from_tag(parse_u64(direction, "direction")? as u8)?,
                         layout: layout_from_tag(parse_u64(layout, "layout")? as u8)?,
-                        endpoint: NodeId(parse_u64(endpoint, "endpoint")?),
-                        rel_type: RelTypeId(parse_u32(rel_type, "relationship type")?),
-                        min_neighbor: NodeId(parse_u64(min_neighbor, "minimum neighbor")?),
-                        max_neighbor: NodeId(parse_u64(max_neighbor, "maximum neighbor")?),
+                        first_endpoint: NodeId(parse_u64(first_endpoint, "first endpoint")?),
+                        first_rel_type: RelTypeId(parse_u32(
+                            first_rel_type,
+                            "first relationship type",
+                        )?),
+                        first_neighbor: NodeId(parse_u64(first_neighbor, "first neighbor")?),
+                        last_endpoint: NodeId(parse_u64(last_endpoint, "last endpoint")?),
+                        last_rel_type: RelTypeId(parse_u32(
+                            last_rel_type,
+                            "last relationship type",
+                        )?),
+                        last_neighbor: NodeId(parse_u64(last_neighbor, "last neighbor")?),
+                        run_count: parse_u32(run_count, "block run count")?,
                         offset: parse_u64(offset, "block offset")?,
                         length: NonZeroU64::new(parse_u64(length, "block length")?).ok_or_else(
                             || {
@@ -575,32 +657,24 @@ pub enum CanonicalAdjacencyEntry {
     CanonicalReference { relationship_id: crate::RelId },
 }
 
-/// A validated adjacency entry whose inline property values remain encoded.
-/// Query readers can inspect keys and reserve ownership before decoding.
+/// A validated adjacency entry key yielded during a scan.
 #[doc(hidden)]
 pub struct CanonicalAdjacencyInput<'a> {
     pub relationship_id: crate::RelId,
     pub neighbor_id: NodeId,
     pub rel_type: RelTypeId,
-    payload: &'a [u8],
+    _marker: std::marker::PhantomData<&'a [u8]>,
 }
 
 impl CanonicalAdjacencyInput<'_> {
-    /// The entry this input encodes: an inline record (written before
-    /// #2161) or a reference to resolve through the canonical generation.
+    /// Returns the canonical reference encoded by this v10 CSR adjacency entry.
     pub fn into_entry(self) -> Result<CanonicalAdjacencyEntry, CanonicalAdjacencyError> {
-        self.decode()
+        Ok(self.decode())
     }
 
-    fn decode(self) -> Result<CanonicalAdjacencyEntry, CanonicalAdjacencyError> {
-        if self.payload.is_empty() {
-            Ok(CanonicalAdjacencyEntry::CanonicalReference {
-                relationship_id: self.relationship_id,
-            })
-        } else {
-            decode_relationship(self.relationship_id.0, self.payload)
-                .map(CanonicalAdjacencyEntry::Inline)
-                .map_err(|error| CanonicalAdjacencyError::Corrupt(error.to_string()))
+    const fn decode(self) -> CanonicalAdjacencyEntry {
+        CanonicalAdjacencyEntry::CanonicalReference {
+            relationship_id: self.relationship_id,
         }
     }
 }
@@ -614,24 +688,9 @@ struct EntryKey {
     rel_id: u64,
 }
 
-#[derive(Debug)]
-struct EncodedEntry {
-    key: EntryKey,
-    payload: Vec<u8>,
-}
-
-impl EncodedEntry {
-    fn run_encoded_len(&self) -> u64 {
-        ENTRY_FIXED_BYTES.saturating_add(self.payload.len() as u64)
-    }
-
-    fn block_encoded_len(&self) -> u64 {
-        BLOCK_ENTRY_FIXED_BYTES.saturating_add(self.payload.len() as u64)
-    }
-
-    fn resident_bytes(&self) -> u64 {
-        self.run_encoded_len()
-            .saturating_add(std::mem::size_of::<Self>() as u64)
+impl EntryKey {
+    const fn resident_bytes() -> u64 {
+        std::mem::size_of::<Self>() as u64
     }
 }
 
@@ -639,10 +698,6 @@ pub struct CanonicalAdjacencyWriter {
     source_admits: bool,
     config: CanonicalAdjacencyConfig,
     work: Option<CheckpointWorkContext>,
-    /// Write the full relationship record into each entry, as releases before
-    /// #2161 did, so tests can read artifacts in that legacy shape.
-    #[cfg(any(test, feature = "test-support"))]
-    legacy_inline_payloads: bool,
 }
 
 struct TemporaryAdjacencyArtifact(PathBuf);
@@ -659,20 +714,7 @@ impl CanonicalAdjacencyWriter {
             config,
             work: None,
             source_admits: false,
-            #[cfg(any(test, feature = "test-support"))]
-            legacy_inline_payloads: false,
         }
-    }
-
-    /// Test support (#2161): write the full relationship record into each
-    /// entry, as releases before the change did, so upgrade tests can build
-    /// an artifact in that legacy shape.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn with_legacy_inline_payloads(mut self, enabled: bool) -> Self {
-        self.legacy_inline_payloads = enabled;
-        self
     }
 
     #[doc(hidden)]
@@ -758,8 +800,6 @@ impl CanonicalAdjacencyWriter {
             config: self.config,
             work: self.work.clone(),
             source_admits: true,
-            #[cfg(any(test, feature = "test-support"))]
-            legacy_inline_payloads: self.legacy_inline_payloads,
         };
         writer.write_borrowed_steps(
             path,
@@ -830,6 +870,7 @@ impl CanonicalAdjacencyWriter {
         let mut relationship_count = 0u64;
         let mut peak_resident_bytes = 0u64;
         let mut relationships = relationships.into_iter();
+        let entry_bytes = EntryKey::resident_bytes();
         loop {
             let (relationship, unit) = work.next_input(&mut relationships, self.source_admits)?;
             let Some(relationship) = relationship else {
@@ -842,40 +883,21 @@ impl CanonicalAdjacencyWriter {
             };
             let relationship = relationship.borrow();
             work.checkpoint()?;
-            // Entries reference the canonical relationship instead of copying
-            // it into both directions (#2161): readers resolve an empty
-            // payload as `CanonicalAdjacencyEntry::CanonicalReference`.
-            #[cfg(not(any(test, feature = "test-support")))]
-            let payload = Vec::new();
-            #[cfg(any(test, feature = "test-support"))]
-            let payload = if self.legacy_inline_payloads {
-                crate::canonical::encode_relationship(relationship)
-                    .map_err(|error| CanonicalAdjacencyError::Source(error.to_string()))?
-            } else {
-                Vec::new()
+            let outgoing = EntryKey {
+                direction: direction_tag(AdjacencyDirection::Outgoing),
+                endpoint: relationship.source.0,
+                rel_type: relationship.rel_type.0,
+                neighbor: relationship.target.0,
+                rel_id: relationship.id.0,
             };
-            let outgoing = EncodedEntry {
-                key: EntryKey {
-                    direction: direction_tag(AdjacencyDirection::Outgoing),
-                    endpoint: relationship.source.0,
-                    rel_type: relationship.rel_type.0,
-                    neighbor: relationship.target.0,
-                    rel_id: relationship.id.0,
-                },
-                payload: payload.clone(),
-            };
-            let incoming = EncodedEntry {
-                key: EntryKey {
-                    direction: direction_tag(AdjacencyDirection::Incoming),
-                    endpoint: relationship.target.0,
-                    rel_type: relationship.rel_type.0,
-                    neighbor: relationship.source.0,
-                    rel_id: relationship.id.0,
-                },
-                payload,
+            let incoming = EntryKey {
+                direction: direction_tag(AdjacencyDirection::Incoming),
+                endpoint: relationship.target.0,
+                rel_type: relationship.rel_type.0,
+                neighbor: relationship.source.0,
+                rel_id: relationship.id.0,
             };
             for entry in [outgoing, incoming] {
-                let entry_bytes = entry.resident_bytes();
                 if entry_bytes > self.config.memory_budget_bytes.get() {
                     return Err(CanonicalAdjacencyError::MemoryBudgetExceeded {
                         required_bytes: entry_bytes,
@@ -975,7 +997,7 @@ impl CanonicalAdjacencyWriter {
             .map(|path| {
                 let unit = work.start_unit()?;
                 let _wave = work.io_wave()?;
-                let reader = RunReader::open(path, self.config)?;
+                let reader = RunReader::open(path)?;
                 unit.finish();
                 Ok::<_, CanonicalAdjacencyError>(reader)
             })
@@ -1006,11 +1028,7 @@ impl CanonicalAdjacencyWriter {
                     "canonical adjacency spill heap does not match its reader".to_string(),
                 ));
             }
-            let entry = {
-                let _wave = work.io_wave()?;
-                readers[run_index].take_entry()?
-            };
-            artifact.push(entry)?;
+            artifact.push(key)?;
             previous_key = Some(key);
             current[run_index] = {
                 let _wave = work.io_wave()?;
@@ -1080,9 +1098,7 @@ impl SpillRuns {
         }
     }
 
-    fn spill(&mut self, entries: &mut Vec<EncodedEntry>) -> Result<(), CanonicalAdjacencyError> {
-        // The chunk is bounded by memory_budget_bytes, independent of the
-        // dataset. Sorting never stands for the complete checkpoint job.
+    fn spill(&mut self, entries: &mut Vec<EntryKey>) -> Result<(), CanonicalAdjacencyError> {
         let unit = self.work.start_unit()?;
         let required_runs = self.paths.len().saturating_add(1);
         if required_runs > self.config.max_spill_runs.get() {
@@ -1091,12 +1107,9 @@ impl SpillRuns {
                 max_runs: self.config.max_spill_runs.get(),
             });
         }
-        entries.sort_unstable_by_key(|entry| entry.key);
-        let run_bytes = RUN_HEADER.len() as u64
-            + entries
-                .iter()
-                .map(EncodedEntry::run_encoded_len)
-                .fold(0u64, u64::saturating_add);
+        entries.sort_unstable();
+        let run_bytes =
+            RUN_HEADER.len() as u64 + (entries.len() as u64).saturating_mul(SPILL_ENTRY_BYTES);
         let required_bytes = self.spill_bytes.saturating_add(run_bytes);
         if required_bytes > self.config.max_spill_bytes.get() {
             return Err(CanonicalAdjacencyError::SpillBudgetExceeded {
@@ -1117,7 +1130,7 @@ impl SpillRuns {
         for entry in entries.iter() {
             let unit = self.work.start_unit()?;
             let _wave = self.work.io_wave()?;
-            write_entry(&mut writer, entry)?;
+            write_spill_entry(&mut writer, *entry)?;
             unit.finish();
         }
         let unit = self.work.start_unit()?;
@@ -1145,7 +1158,7 @@ impl SpillRuns {
             let mut merged_paths = Vec::with_capacity(old_paths.len().div_ceil(fan_in));
             for group in old_paths.chunks(fan_in) {
                 let path = self.next_path();
-                let bytes = match merge_run_group(group, &path, self.config, &self.work) {
+                let bytes = match merge_run_group(group, &path, &self.work) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         let _ = fs::remove_file(&path);
@@ -1203,15 +1216,10 @@ impl Drop for SpillRuns {
 
 struct RunReader {
     reader: BufReader<File>,
-    pending: Option<(EntryKey, usize)>,
-    max_payload_bytes: u64,
 }
 
 impl RunReader {
-    fn open(
-        path: &Path,
-        config: CanonicalAdjacencyConfig,
-    ) -> Result<Self, CanonicalAdjacencyError> {
+    fn open(path: &Path) -> Result<Self, CanonicalAdjacencyError> {
         let mut reader = BufReader::new(File::open(path)?);
         let mut header = [0u8; 8];
         reader.read_exact(&mut header)?;
@@ -1220,25 +1228,10 @@ impl RunReader {
                 "canonical adjacency spill run has an invalid header".to_string(),
             ));
         }
-        Ok(Self {
-            reader,
-            pending: None,
-            max_payload_bytes: config.max_record_bytes.get().min(
-                config
-                    .memory_budget_bytes
-                    .get()
-                    .saturating_sub(ENTRY_FIXED_BYTES + std::mem::size_of::<EncodedEntry>() as u64),
-            ),
-        })
+        Ok(Self { reader })
     }
 
     fn next_key(&mut self) -> Result<Option<EntryKey>, CanonicalAdjacencyError> {
-        if self.pending.is_some() {
-            return Err(CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency spill reader advanced before consuming its payload"
-                    .to_string(),
-            ));
-        }
         let mut direction = [0u8; 1];
         match self.reader.read(&mut direction)? {
             0 => return Ok(None),
@@ -1249,40 +1242,19 @@ impl RunReader {
         let rel_type = read_u32(&mut self.reader)?;
         let neighbor = read_u64(&mut self.reader)?;
         let rel_id = read_u64(&mut self.reader)?;
-        let payload_len = read_u32(&mut self.reader)? as usize;
-        if payload_len as u64 > self.max_payload_bytes {
-            return Err(CanonicalAdjacencyError::Corrupt(format!(
-                "canonical adjacency spill payload {payload_len} exceeds its bound {}",
-                self.max_payload_bytes
-            )));
-        }
-        let key = EntryKey {
+        Ok(Some(EntryKey {
             direction: direction[0],
             endpoint,
             rel_type,
             neighbor,
             rel_id,
-        };
-        self.pending = Some((key, payload_len));
-        Ok(Some(key))
-    }
-
-    fn take_entry(&mut self) -> Result<EncodedEntry, CanonicalAdjacencyError> {
-        let (key, payload_len) = self.pending.take().ok_or_else(|| {
-            CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency spill reader has no pending entry".to_string(),
-            )
-        })?;
-        let mut payload = vec![0u8; payload_len];
-        self.reader.read_exact(&mut payload)?;
-        Ok(EncodedEntry { key, payload })
+        }))
     }
 }
 
 fn merge_run_group(
     sources: &[PathBuf],
     destination: &Path,
-    config: CanonicalAdjacencyConfig,
     work: &CheckpointWorkContext,
 ) -> Result<u64, CanonicalAdjacencyError> {
     let mut readers = sources
@@ -1290,7 +1262,7 @@ fn merge_run_group(
         .map(|path| {
             let unit = work.start_unit()?;
             let _wave = work.io_wave()?;
-            let reader = RunReader::open(path, config)?;
+            let reader = RunReader::open(path)?;
             unit.finish();
             Ok::<_, CanonicalAdjacencyError>(reader)
         })
@@ -1325,9 +1297,8 @@ fn merge_run_group(
                 "canonical adjacency spill compaction encountered unordered keys".to_string(),
             ));
         }
-        let entry = readers[run_index].take_entry()?;
-        write_entry(&mut writer, &entry)?;
-        bytes = bytes.saturating_add(entry.run_encoded_len());
+        write_spill_entry(&mut writer, key)?;
+        bytes = bytes.saturating_add(SPILL_ENTRY_BYTES);
         previous_key = Some(key);
         current[run_index] = readers[run_index].next_key()?;
         if let Some(next) = current[run_index] {
@@ -1344,6 +1315,161 @@ fn merge_run_group(
     Ok(bytes)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SkipEntry {
+    endpoint: u64,
+    rel_type: u32,
+    run_offset: u32,
+}
+
+struct PendingCsrBlock {
+    direction: Option<AdjacencyDirection>,
+    first_endpoint: NodeId,
+    first_rel_type: RelTypeId,
+    first_neighbor: NodeId,
+    last_endpoint: NodeId,
+    last_rel_type: RelTypeId,
+    last_neighbor: NodeId,
+    run_count: u32,
+    entry_count: u32,
+    skip_entries: Vec<SkipEntry>,
+    runs_buf: Vec<u8>,
+}
+
+impl Default for PendingCsrBlock {
+    fn default() -> Self {
+        Self {
+            direction: None,
+            first_endpoint: NodeId(0),
+            first_rel_type: RelTypeId(0),
+            first_neighbor: NodeId(0),
+            last_endpoint: NodeId(0),
+            last_rel_type: RelTypeId(0),
+            last_neighbor: NodeId(0),
+            run_count: 0,
+            entry_count: 0,
+            skip_entries: Vec::new(),
+            runs_buf: Vec::new(),
+        }
+    }
+}
+
+impl PendingCsrBlock {
+    fn is_empty(&self) -> bool {
+        self.run_count == 0
+    }
+
+    fn clear(&mut self) {
+        self.direction = None;
+        self.run_count = 0;
+        self.entry_count = 0;
+        self.skip_entries.clear();
+        self.runs_buf.clear();
+    }
+
+    fn encoded_bytes_with_run(
+        &self,
+        endpoint: NodeId,
+        rel_type: RelTypeId,
+        entries: &[(u64, u64)],
+    ) -> usize {
+        let run_index = self.run_count as usize;
+        let prev_endpoint = if run_index.is_multiple_of(SKIP_INTERVAL_RUNS) {
+            0
+        } else {
+            self.last_endpoint.0
+        };
+        let adds_skip = run_index > 0 && run_index.is_multiple_of(SKIP_INTERVAL_RUNS);
+        let skip_bytes = (self.skip_entries.len() + usize::from(adds_skip)) * SKIP_ENTRY_BYTES;
+        let run_bytes = encoded_run_len(prev_endpoint, endpoint.0, rel_type.0, entries);
+        BLOCK_HEADER_BYTES + skip_bytes + self.runs_buf.len() + run_bytes
+    }
+
+    fn append_run(
+        &mut self,
+        direction: AdjacencyDirection,
+        endpoint: NodeId,
+        rel_type: RelTypeId,
+        entries: &[(u64, u64)],
+    ) -> Result<(), CanonicalAdjacencyError> {
+        let count = u32::try_from(entries.len()).map_err(|_| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency run entry count exceeds u32".to_string(),
+            )
+        })?;
+        let new_entry_count = self.entry_count.checked_add(count).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block entry count exceeds u32".to_string(),
+            )
+        })?;
+        let new_run_count = self.run_count.checked_add(1).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block run count exceeds u32".to_string(),
+            )
+        })?;
+        let run_index = self.run_count as usize;
+        let prev_endpoint = if run_index.is_multiple_of(SKIP_INTERVAL_RUNS) {
+            if run_index > 0 {
+                let run_offset = u32::try_from(self.runs_buf.len()).map_err(|_| {
+                    CanonicalAdjacencyError::Corrupt(
+                        "canonical adjacency skip offset exceeds u32".to_string(),
+                    )
+                })?;
+                self.skip_entries.push(SkipEntry {
+                    endpoint: endpoint.0,
+                    rel_type: rel_type.0,
+                    run_offset,
+                });
+            }
+            0
+        } else {
+            self.last_endpoint.0
+        };
+        let endpoint_delta = endpoint.0.checked_sub(prev_endpoint).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency runs are not ordered by endpoint".to_string(),
+            )
+        })?;
+        let entries_byte_len = u32::try_from(encoded_run_entries_len(entries)).map_err(|_| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency run byte length exceeds u32".to_string(),
+            )
+        })?;
+        encode_varint_u64(endpoint_delta, &mut self.runs_buf);
+        encode_varint_u32(rel_type.0, &mut self.runs_buf);
+        encode_varint_u32(count, &mut self.runs_buf);
+        encode_varint_u32(entries_byte_len, &mut self.runs_buf);
+        let mut prev_neighbor = 0u64;
+        let mut prev_rel_id = 0u64;
+        for &(neighbor, rel_id) in entries {
+            let neighbor_delta = neighbor.checked_sub(prev_neighbor).ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency run entries are not ordered by neighbor".to_string(),
+                )
+            })?;
+            encode_varint_u64(neighbor_delta, &mut self.runs_buf);
+            let rel_id_delta = rel_id.wrapping_sub(prev_rel_id) as i64;
+            encode_varint_u64(zigzag_encode_i64(rel_id_delta), &mut self.runs_buf);
+            prev_neighbor = neighbor;
+            prev_rel_id = rel_id;
+        }
+        let first_neighbor = NodeId(entries[0].0);
+        let last_neighbor = NodeId(entries[entries.len() - 1].0);
+        if self.run_count == 0 {
+            self.direction = Some(direction);
+            self.first_endpoint = endpoint;
+            self.first_rel_type = rel_type;
+            self.first_neighbor = first_neighbor;
+        }
+        self.last_endpoint = endpoint;
+        self.last_rel_type = rel_type;
+        self.last_neighbor = last_neighbor;
+        self.run_count = new_run_count;
+        self.entry_count = new_entry_count;
+        Ok(())
+    }
+}
+
 struct ArtifactBuilder {
     work: CheckpointWorkContext,
     writer: BufWriter<File>,
@@ -1353,6 +1479,7 @@ struct ArtifactBuilder {
     artifact_len: u64,
     resident_blocks: Option<Vec<CanonicalAdjacencyBlockDescriptor>>,
     group: Option<PendingGroup>,
+    sparse_block: PendingCsrBlock,
     next_block_id: u64,
     entry_count: u64,
     sparse_block_count: u64,
@@ -1381,7 +1508,7 @@ impl ArtifactBuilder {
         let _wave = work.io_wave()?;
         let mut writer = BufWriter::new(file);
         let mut digest = IntegrityHasher::new();
-        write_hashed(&mut writer, &mut digest, ARTIFACT_HEADER)?;
+        write_hashed(&mut writer, &mut digest, ARTIFACT_MAGIC)?;
         write_hashed(&mut writer, &mut digest, &generation.0.to_le_bytes())?;
         let collect_resident_manifest = descriptor_tree.is_none();
         unit.finish();
@@ -1391,9 +1518,10 @@ impl ArtifactBuilder {
             digest,
             generation,
             config,
-            artifact_len: ARTIFACT_HEADER.len() as u64 + 8,
+            artifact_len: ARTIFACT_MAGIC.len() as u64 + 8,
             resident_blocks: collect_resident_manifest.then(Vec::new),
             group: None,
+            sparse_block: PendingCsrBlock::default(),
             next_block_id: BLOCK_ID_BASE,
             entry_count: 0,
             sparse_block_count: 0,
@@ -1402,9 +1530,16 @@ impl ArtifactBuilder {
         })
     }
 
-    fn push(&mut self, entry: EncodedEntry) -> Result<(), CanonicalAdjacencyError> {
+    fn target_block_bytes(&self) -> u64 {
+        self.config
+            .target_block_bytes
+            .get()
+            .min(self.config.memory_budget_bytes.get())
+    }
+
+    fn push(&mut self, entry: EntryKey) -> Result<(), CanonicalAdjacencyError> {
         self.work.checkpoint()?;
-        let key = GroupKey::from_entry(&entry)?;
+        let key = GroupKey::from_entry(entry)?;
         if self.group.as_ref().is_some_and(|group| group.key != key) {
             self.finish_group()?;
         }
@@ -1412,34 +1547,37 @@ impl ArtifactBuilder {
             self.group = Some(PendingGroup::new(key));
         }
         let threshold = self.config.dense_degree_threshold.get();
+        let pair = (entry.neighbor, entry.rel_id);
+        let pair_resident = std::mem::size_of::<(u64, u64)>() as u64;
         let mut group = self.group.take().expect("adjacency group was initialized");
         if !group.dense {
-            let entry_bytes = entry.resident_bytes();
             let exceeds_group_budget = !group.buffer.is_empty()
-                && group.buffer_bytes.saturating_add(entry_bytes)
+                && group.buffer_bytes.saturating_add(pair_resident)
                     > self.config.memory_budget_bytes.get();
             if exceeds_group_budget {
+                self.flush_sparse_block()?;
                 group.dense = true;
                 for buffered in std::mem::take(&mut group.buffer) {
                     self.work.checkpoint()?;
-                    self.push_dense_entry(&mut group, buffered)?;
+                    self.push_dense_pair(&mut group, buffered)?;
                 }
                 group.buffer_bytes = 0;
-                self.push_dense_entry(&mut group, entry)?;
+                self.push_dense_pair(&mut group, pair)?;
             } else {
-                group.buffer_bytes = group.buffer_bytes.saturating_add(entry_bytes);
-                group.buffer.push(entry);
+                group.buffer_bytes = group.buffer_bytes.saturating_add(pair_resident);
+                group.buffer.push(pair);
                 if group.buffer.len() >= threshold {
+                    self.flush_sparse_block()?;
                     group.dense = true;
                     for buffered in std::mem::take(&mut group.buffer) {
                         self.work.checkpoint()?;
-                        self.push_dense_entry(&mut group, buffered)?;
+                        self.push_dense_pair(&mut group, buffered)?;
                     }
                     group.buffer_bytes = 0;
                 }
             }
         } else {
-            self.push_dense_entry(&mut group, entry)?;
+            self.push_dense_pair(&mut group, pair)?;
         }
         self.group = Some(group);
         self.entry_count = self.entry_count.checked_add(1).ok_or_else(|| {
@@ -1448,25 +1586,32 @@ impl ArtifactBuilder {
         Ok(())
     }
 
-    fn push_dense_entry(
+    fn push_dense_pair(
         &mut self,
         group: &mut PendingGroup,
-        entry: EncodedEntry,
+        pair: (u64, u64),
     ) -> Result<(), CanonicalAdjacencyError> {
-        let prospective = group
-            .block_bytes
-            .saturating_add(entry.block_encoded_len())
-            .saturating_add(BLOCK_FIXED_BYTES);
-        let target = self
-            .config
-            .target_block_bytes
-            .get()
-            .min(self.config.memory_budget_bytes.get());
-        if !group.block.is_empty() && prospective > target {
-            self.flush_group_block(group, AdjacencyLayout::Dense)?;
+        let target = self.target_block_bytes();
+        let (prev_neighbor, prev_rel_id) = group.dense_entries.last().copied().unwrap_or((0, 0));
+        let delta_bytes = varint_u64_len(pair.0.saturating_sub(prev_neighbor))
+            + varint_u64_len(zigzag_encode_i64(pair.1.wrapping_sub(prev_rel_id) as i64));
+        let next_count = (group.dense_entries.len() + 1) as u32;
+        let next_entries_bytes = group.dense_entries_encoded_bytes + delta_bytes;
+        let header_len = varint_u64_len(group.key.endpoint.0)
+            + varint_u32_len(group.key.rel_type.0)
+            + varint_u32_len(next_count)
+            + varint_u32_len(next_entries_bytes as u32);
+        let prospective = (BLOCK_HEADER_BYTES + header_len + next_entries_bytes) as u64;
+        if !group.dense_entries.is_empty() && prospective > target {
+            self.flush_single_run_block(group.key, &group.dense_entries, AdjacencyLayout::Dense)?;
+            group.dense_entries.clear();
+            group.dense_entries_encoded_bytes = 0;
         }
-        group.block_bytes = group.block_bytes.saturating_add(entry.block_encoded_len());
-        group.block.push(entry);
+        let (prev_neighbor, prev_rel_id) = group.dense_entries.last().copied().unwrap_or((0, 0));
+        let entry_encoded_bytes = varint_u64_len(pair.0.saturating_sub(prev_neighbor))
+            + varint_u64_len(zigzag_encode_i64(pair.1.wrapping_sub(prev_rel_id) as i64));
+        group.dense_entries_encoded_bytes += entry_encoded_bytes;
+        group.dense_entries.push(pair);
         Ok(())
     }
 
@@ -1475,40 +1620,140 @@ impl ArtifactBuilder {
             return Ok(());
         };
         if group.dense {
-            self.flush_group_block(&mut group, AdjacencyLayout::Dense)?;
+            if !group.dense_entries.is_empty() {
+                self.flush_single_run_block(
+                    group.key,
+                    &group.dense_entries,
+                    AdjacencyLayout::Dense,
+                )?;
+                group.dense_entries.clear();
+                group.dense_entries_encoded_bytes = 0;
+            }
         } else if !group.buffer.is_empty() {
-            group.block_bytes = group
-                .buffer
-                .iter()
-                .map(EncodedEntry::block_encoded_len)
-                .fold(0u64, u64::saturating_add);
-            group.block = std::mem::take(&mut group.buffer);
-            group.buffer_bytes = 0;
-            self.flush_group_block(&mut group, AdjacencyLayout::Sparse)?;
+            self.push_sparse_run(group.key, &group.buffer)?;
         }
         Ok(())
     }
 
-    fn flush_group_block(
+    fn push_sparse_run(
         &mut self,
-        group: &mut PendingGroup,
+        key: GroupKey,
+        entries: &[(u64, u64)],
+    ) -> Result<(), CanonicalAdjacencyError> {
+        let target = self.target_block_bytes();
+        if !self.sparse_block.is_empty() {
+            let direction_changed = self.sparse_block.direction != Some(key.direction);
+            let prospective =
+                self.sparse_block
+                    .encoded_bytes_with_run(key.endpoint, key.rel_type, entries)
+                    as u64;
+            if direction_changed || prospective > target {
+                self.flush_sparse_block()?;
+            }
+        }
+        let single_run_bytes = (BLOCK_HEADER_BYTES
+            + encoded_run_len(0, key.endpoint.0, key.rel_type.0, entries))
+            as u64;
+        if single_run_bytes > target && entries.len() > 1 {
+            // Even a single sparse run can exceed a tiny synthetic test target:
+            // split cleanly across single-run Sparse blocks.
+            let mut slice_start = 0usize;
+            while slice_start < entries.len() {
+                let mut slice_end = slice_start + 1;
+                let mut prev_n = entries[slice_start].0;
+                let mut prev_r = entries[slice_start].1;
+                let mut entries_bytes =
+                    varint_u64_len(prev_n) + varint_u64_len(zigzag_encode_i64(prev_r as i64));
+                while slice_end < entries.len() {
+                    let (n, r) = entries[slice_end];
+                    let add = varint_u64_len(n.saturating_sub(prev_n))
+                        + varint_u64_len(zigzag_encode_i64(r.wrapping_sub(prev_r) as i64));
+                    let next_count = (slice_end - slice_start + 1) as u32;
+                    let header_len = varint_u64_len(key.endpoint.0)
+                        + varint_u32_len(key.rel_type.0)
+                        + varint_u32_len(next_count);
+                    if (BLOCK_HEADER_BYTES + header_len + entries_bytes + add) as u64 > target {
+                        break;
+                    }
+                    entries_bytes += add;
+                    prev_n = n;
+                    prev_r = r;
+                    slice_end += 1;
+                }
+                self.flush_single_run_block(
+                    key,
+                    &entries[slice_start..slice_end],
+                    AdjacencyLayout::Sparse,
+                )?;
+                slice_start = slice_end;
+            }
+            return Ok(());
+        }
+        self.sparse_block
+            .append_run(key.direction, key.endpoint, key.rel_type, entries)
+    }
+
+    fn flush_single_run_block(
+        &mut self,
+        key: GroupKey,
+        entries: &[(u64, u64)],
         layout: AdjacencyLayout,
     ) -> Result<(), CanonicalAdjacencyError> {
-        if group.block.is_empty() {
+        let mut block = PendingCsrBlock::default();
+        block.append_run(key.direction, key.endpoint, key.rel_type, entries)?;
+        self.write_csr_block(&block, layout)
+    }
+
+    fn flush_sparse_block(&mut self) -> Result<(), CanonicalAdjacencyError> {
+        if self.sparse_block.is_empty() {
+            return Ok(());
+        }
+        let block = std::mem::take(&mut self.sparse_block);
+        let result = self.write_csr_block(&block, AdjacencyLayout::Sparse);
+        self.sparse_block = block;
+        self.sparse_block.clear();
+        result
+    }
+
+    fn write_csr_block(
+        &mut self,
+        block: &PendingCsrBlock,
+        layout: AdjacencyLayout,
+    ) -> Result<(), CanonicalAdjacencyError> {
+        if block.is_empty() {
             return Ok(());
         }
         let unit = self.work.start_unit()?;
-        let record_count = u32::try_from(group.block.len()).map_err(|_| {
-            CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency block record count exceeds u32".to_string(),
-            )
-        })?;
-        let block_bytes = BLOCK_FIXED_BYTES.saturating_add(group.block_bytes);
+        let direction = block
+            .direction
+            .expect("non-empty CSR block has a direction");
+        let skip_bytes_len = block
+            .skip_entries
+            .len()
+            .checked_mul(SKIP_ENTRY_BYTES)
+            .ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency skip table size overflow".to_string(),
+                )
+            })?;
+        let body_len_usize = skip_bytes_len
+            .checked_add(block.runs_buf.len())
+            .ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block body length overflow".to_string(),
+                )
+            })?;
+        let body_len =
+            u32::try_from(body_len_usize).map_err(|_| CanonicalAdjacencyError::BlockTooLarge {
+                block_bytes: (BLOCK_HEADER_BYTES + body_len_usize) as u64,
+                max_bytes: u64::from(u32::MAX),
+            })?;
+        let block_bytes = (BLOCK_HEADER_BYTES as u64).saturating_add(u64::from(body_len));
         let hard_max = self.config.target_block_bytes.get().max(
             self.config
                 .max_record_bytes
                 .get()
-                .saturating_add(BLOCK_FIXED_BYTES),
+                .saturating_add(BLOCK_HEADER_BYTES as u64),
         );
         if block_bytes > hard_max {
             return Err(CanonicalAdjacencyError::BlockTooLarge {
@@ -1516,111 +1761,67 @@ impl ArtifactBuilder {
                 max_bytes: hard_max,
             });
         }
-        let min_neighbor = NodeId(
-            group
-                .block
-                .first()
-                .expect("flushed adjacency block is non-empty")
-                .key
-                .neighbor,
-        );
-        let max_neighbor = NodeId(
-            group
-                .block
-                .last()
-                .expect("flushed adjacency block is non-empty")
-                .key
-                .neighbor,
-        );
         let length = NonZeroU64::new(block_bytes).expect("canonical adjacency block is non-empty");
+        let mut header = [0u8; BLOCK_HEADER_BYTES];
+        header[..8].copy_from_slice(BLOCK_MAGIC);
+        header[8..10].copy_from_slice(&BLOCK_FORMAT_VERSION.to_le_bytes());
+        header[10] = direction_tag(direction);
+        header[11] = layout_tag(layout);
+        header[12..20].copy_from_slice(&self.generation.0.to_le_bytes());
+        header[20..28].copy_from_slice(&self.next_block_id.to_le_bytes());
+        header[28..32].copy_from_slice(&block.run_count.to_le_bytes());
+        header[32..36].copy_from_slice(&block.entry_count.to_le_bytes());
+        header[36..40].copy_from_slice(&body_len.to_le_bytes());
+
+        let mut body_crc = Crc32cHasher::new();
+        body_crc.update(&header[..40]);
+        let mut skip_buf = Vec::with_capacity(skip_bytes_len);
+        for skip in &block.skip_entries {
+            skip_buf.extend_from_slice(&skip.endpoint.to_le_bytes());
+            skip_buf.extend_from_slice(&skip.rel_type.to_le_bytes());
+            skip_buf.extend_from_slice(&skip.run_offset.to_le_bytes());
+        }
+        body_crc.update(&skip_buf);
+        body_crc.update(&block.runs_buf);
+        header[40..44].copy_from_slice(&body_crc.finish_u32().to_le_bytes());
+
         let mut block_digest = Crc32cHasher::new();
         let _wave = self.work.io_wave()?;
         write_double_hashed(
             &mut self.writer,
             &mut self.digest,
             &mut block_digest,
-            BLOCK_HEADER,
+            &header,
         )?;
-        write_double_hashed(
-            &mut self.writer,
-            &mut self.digest,
-            &mut block_digest,
-            &self.generation.0.to_le_bytes(),
-        )?;
-        write_double_hashed(
-            &mut self.writer,
-            &mut self.digest,
-            &mut block_digest,
-            &self.next_block_id.to_le_bytes(),
-        )?;
-        write_double_hashed(
-            &mut self.writer,
-            &mut self.digest,
-            &mut block_digest,
-            &[direction_tag(group.key.direction), layout_tag(layout)],
-        )?;
-        write_double_hashed(
-            &mut self.writer,
-            &mut self.digest,
-            &mut block_digest,
-            &group.key.endpoint.0.to_le_bytes(),
-        )?;
-        write_double_hashed(
-            &mut self.writer,
-            &mut self.digest,
-            &mut block_digest,
-            &group.key.rel_type.0.to_le_bytes(),
-        )?;
-        write_double_hashed(
-            &mut self.writer,
-            &mut self.digest,
-            &mut block_digest,
-            &record_count.to_le_bytes(),
-        )?;
-        for entry in &group.block {
+        if !skip_buf.is_empty() {
             write_double_hashed(
                 &mut self.writer,
                 &mut self.digest,
                 &mut block_digest,
-                &entry.key.neighbor.to_le_bytes(),
-            )?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.digest,
-                &mut block_digest,
-                &entry.key.rel_id.to_le_bytes(),
-            )?;
-            let payload_len = u32::try_from(entry.payload.len()).map_err(|_| {
-                CanonicalAdjacencyError::RecordTooLarge {
-                    record_bytes: entry.payload.len() as u64,
-                    max_bytes: u64::from(u32::MAX),
-                }
-            })?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.digest,
-                &mut block_digest,
-                &payload_len.to_le_bytes(),
-            )?;
-            write_double_hashed(
-                &mut self.writer,
-                &mut self.digest,
-                &mut block_digest,
-                &entry.payload,
+                &skip_buf,
             )?;
         }
+        write_double_hashed(
+            &mut self.writer,
+            &mut self.digest,
+            &mut block_digest,
+            &block.runs_buf,
+        )?;
         let descriptor = CanonicalAdjacencyBlockDescriptor {
             block_id: self.next_block_id,
-            direction: group.key.direction,
+            direction,
             layout,
-            endpoint: group.key.endpoint,
-            rel_type: group.key.rel_type,
-            min_neighbor,
-            max_neighbor,
+            first_endpoint: block.first_endpoint,
+            first_rel_type: block.first_rel_type,
+            first_neighbor: block.first_neighbor,
+            last_endpoint: block.last_endpoint,
+            last_rel_type: block.last_rel_type,
+            last_neighbor: block.last_neighbor,
+            run_count: block.run_count,
             offset: self.artifact_len,
             length,
             content_digest: ContentDigest(block_digest.finish()),
-            record_count,
+            record_count: block.entry_count,
         };
         self.artifact_len = self.artifact_len.checked_add(length.get()).ok_or_else(|| {
             CanonicalAdjacencyError::Corrupt(
@@ -1658,8 +1859,6 @@ impl ArtifactBuilder {
         if let Some(blocks) = &mut self.resident_blocks {
             blocks.push(descriptor);
         }
-        group.block.clear();
-        group.block_bytes = 0;
         unit.finish();
         Ok(())
     }
@@ -1669,6 +1868,7 @@ impl ArtifactBuilder {
         relationship_count: u64,
     ) -> Result<FinishedArtifact, CanonicalAdjacencyError> {
         self.finish_group()?;
+        self.flush_sparse_block()?;
         {
             let unit = self.work.start_unit()?;
             let _wave = self.work.io_wave()?;
@@ -1733,11 +1933,11 @@ struct GroupKey {
 }
 
 impl GroupKey {
-    fn from_entry(entry: &EncodedEntry) -> Result<Self, CanonicalAdjacencyError> {
+    fn from_entry(entry: EntryKey) -> Result<Self, CanonicalAdjacencyError> {
         Ok(Self {
-            direction: direction_from_tag(entry.key.direction)?,
-            endpoint: NodeId(entry.key.endpoint),
-            rel_type: RelTypeId(entry.key.rel_type),
+            direction: direction_from_tag(entry.direction)?,
+            endpoint: NodeId(entry.endpoint),
+            rel_type: RelTypeId(entry.rel_type),
         })
     }
 }
@@ -1745,10 +1945,10 @@ impl GroupKey {
 struct PendingGroup {
     key: GroupKey,
     dense: bool,
-    buffer: Vec<EncodedEntry>,
+    buffer: Vec<(u64, u64)>,
     buffer_bytes: u64,
-    block: Vec<EncodedEntry>,
-    block_bytes: u64,
+    dense_entries: Vec<(u64, u64)>,
+    dense_entries_encoded_bytes: usize,
 }
 
 impl PendingGroup {
@@ -1758,8 +1958,8 @@ impl PendingGroup {
             dense: false,
             buffer: Vec::new(),
             buffer_bytes: 0,
-            block: Vec::new(),
-            block_bytes: 0,
+            dense_entries: Vec::new(),
+            dense_entries_encoded_bytes: 0,
         }
     }
 }
@@ -1838,28 +2038,7 @@ impl CanonicalAdjacencyReader {
     ) -> Result<Self, CanonicalAdjacencyError> {
         manifest.validate()?;
         let path = path.into();
-        let metadata = fs::metadata(&path)?;
-        if metadata.len() != manifest.artifact_len {
-            return Err(CanonicalAdjacencyError::Corrupt(format!(
-                "canonical adjacency artifact length mismatch: expected {}, got {}",
-                manifest.artifact_len,
-                metadata.len()
-            )));
-        }
-        let mut header = [0u8; 24];
-        File::open(&path)?.read_exact(&mut header)?;
-        if &header[..16] != ARTIFACT_HEADER {
-            return Err(CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency artifact has an invalid header".to_string(),
-            ));
-        }
-        let generation = u64::from_le_bytes(header[16..24].try_into().expect("fixed header"));
-        if generation != manifest.generation.0 {
-            return Err(CanonicalAdjacencyError::Corrupt(format!(
-                "canonical adjacency artifact generation {generation} does not match manifest generation {}",
-                manifest.generation.0
-            )));
-        }
+        validate_artifact_header(&path, manifest.generation.0, manifest.artifact_len)?;
         for block in &manifest.blocks {
             if block.length.get() > max_block_bytes.get() {
                 return Err(CanonicalAdjacencyError::BlockTooLarge {
@@ -1896,7 +2075,7 @@ impl CanonicalAdjacencyReader {
         max_block_bytes: NonZeroU64,
     ) -> Result<Self, CanonicalAdjacencyError> {
         if binding.generation == 0
-            || binding.adjacency_artifact.encoded_len < ARTIFACT_HEADER.len() as u64 + 8
+            || binding.adjacency_artifact.encoded_len < ARTIFACT_MAGIC.len() as u64 + 8
             || binding.entry_count
                 != binding.relationship_count.checked_mul(2).ok_or_else(|| {
                     CanonicalAdjacencyError::Corrupt(
@@ -1985,34 +2164,55 @@ impl CanonicalAdjacencyReader {
         rel_type: Option<RelTypeId>,
     ) -> Result<u64, CanonicalAdjacencyError> {
         self.ensure_healthy()?;
+        let (lower_bound, upper_bound, upper_run_key) =
+            descriptor_query_bounds(endpoint, direction, rel_type);
+        let estimate_for_block = |block: &CanonicalAdjacencyBlockDescriptor| -> u64 {
+            if block.run_count == 1 {
+                u64::from(block.record_count)
+            } else {
+                u64::from(block.record_count.div_ceil(block.run_count))
+            }
+        };
         match &self.descriptors {
             CanonicalAdjacencyDescriptorBackend::Resident(manifest) => {
-                let direction = direction_tag(direction);
-                let start = manifest.blocks.partition_point(|block| {
-                    (direction_tag(block.direction), block.endpoint.0) < (direction, endpoint.0)
-                });
-                let end = manifest.blocks.partition_point(|block| {
-                    (direction_tag(block.direction), block.endpoint.0) <= (direction, endpoint.0)
-                });
-                Ok(manifest.blocks[start..end]
-                    .iter()
-                    .filter(|block| rel_type.is_none_or(|expected| block.rel_type == expected))
-                    .map(|block| u64::from(block.record_count))
-                    .sum())
+                let start = manifest
+                    .blocks
+                    .partition_point(|block| block.descriptor_tree_key() < lower_bound);
+                let mut count = 0u64;
+                for block in &manifest.blocks[start..] {
+                    if block.direction != direction || block.first_run_key() > upper_run_key {
+                        break;
+                    }
+                    count = count
+                        .checked_add(estimate_for_block(block))
+                        .ok_or_else(|| {
+                            CanonicalAdjacencyError::Corrupt(
+                                "canonical adjacency estimate overflow".to_string(),
+                            )
+                        })?;
+                    if block.descriptor_tree_key() > upper_bound {
+                        break;
+                    }
+                }
+                Ok(count)
             }
             CanonicalAdjacencyDescriptorBackend::Demand(demand) => {
-                let prefix = descriptor_prefix(endpoint, direction, rel_type);
                 let mut count = 0u64;
                 let mut decode_error = None;
-                let result = demand.scan_prefix(
-                    &prefix,
+                let result = demand.scan_from(
+                    &lower_bound,
                     GraphDescriptorTreeReadLimits::default(),
                     |key, value| {
                         match CanonicalAdjacencyBlockDescriptor::decode_descriptor_tree_entry(
                             key, value,
                         ) {
                             Ok(block) => {
-                                count = match count.checked_add(u64::from(block.record_count)) {
+                                if block.direction != direction
+                                    || block.first_run_key() > upper_run_key
+                                {
+                                    return Ok(GraphDescriptorTreeScanControl::Stop);
+                                }
+                                count = match count.checked_add(estimate_for_block(&block)) {
                                     Some(count) => count,
                                     None => {
                                         decode_error = Some(CanonicalAdjacencyError::Corrupt(
@@ -2021,7 +2221,11 @@ impl CanonicalAdjacencyReader {
                                         return Ok(GraphDescriptorTreeScanControl::Stop);
                                     }
                                 };
-                                Ok(GraphDescriptorTreeScanControl::Continue)
+                                if block.descriptor_tree_key() > upper_bound {
+                                    Ok(GraphDescriptorTreeScanControl::Stop)
+                                } else {
+                                    Ok(GraphDescriptorTreeScanControl::Continue)
+                                }
                             }
                             Err(error) => {
                                 decode_error = Some(error);
@@ -2043,19 +2247,15 @@ impl CanonicalAdjacencyReader {
 
     /// Visits the inline relationship records of an endpoint's entries.
     ///
-    /// Deprecated, and breaking since 0.45.0 (#2161) for generations written
-    /// by the new checkpoint writer: their entries are references without an
-    /// inline record, and this reader has no canonical segment reader to
-    /// resolve them. Inline entries (written by earlier releases) are passed
-    /// to `consumer` as before. The first reference entry ends the scan with
-    /// `CanonicalAdjacencyError::Source` naming the relationship id; that
-    /// error does not poison the reader. So a store that scanned fine before
-    /// fails here once an ordinary checkpoint rewrites its adjacency.
+    /// Deprecated, and breaking since 0.45.0 (#2161): v10 adjacency entries
+    /// are references without inline records, and this reader has no canonical
+    /// segment reader to resolve them. The first reference entry ends the scan
+    /// with `CanonicalAdjacencyError::Source` naming the relationship id; that
+    /// error does not poison the reader.
     ///
     /// Migration: call [`Self::scan_endpoint_entries_control`] and resolve
     /// each `CanonicalAdjacencyEntry::CanonicalReference` with
     /// `CanonicalSegmentReader::get_relationship` from the same generation.
-    /// Planned removal: the next minor release.
     #[deprecated(
         since = "0.45.0",
         note = "reference entries need canonical resolution; use scan_endpoint_entries_control and CanonicalSegmentReader::get_relationship (#2161)"
@@ -2087,8 +2287,8 @@ impl CanonicalAdjacencyReader {
             CanonicalAdjacencyEntry,
         ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
     ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
-        self.scan_endpoint_blocks_control(endpoint, direction, rel_type, |block, report| {
-            self.scan_one_block(block, report, &mut consumer)
+        self.scan_endpoint_inputs_control(endpoint, direction, rel_type, |input| {
+            consumer(input.decode())
         })
     }
 
@@ -2105,15 +2305,18 @@ impl CanonicalAdjacencyReader {
     ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
         self.scan_endpoint_blocks_control(endpoint, direction, rel_type, |block, report| {
             let read = self.read_accounted_block(block, report)?;
-            let mut control = CanonicalScanControl::Continue;
-            decode_block_inputs(&read.payload, self.generation, block, |input| {
-                if control == CanonicalScanControl::Continue {
-                    control = consumer(input)?;
+            scan_block_for_endpoint(
+                &read.payload,
+                self.generation,
+                block,
+                endpoint,
+                rel_type,
+                |input| {
+                    let control = consumer(input)?;
                     report.records_decoded = report.records_decoded.saturating_add(1);
-                }
-                Ok(())
-            })?;
-            Ok(control)
+                    Ok(control)
+                },
+            )
         })
     }
 
@@ -2128,62 +2331,71 @@ impl CanonicalAdjacencyReader {
         ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
     ) -> Result<(CanonicalAdjacencyReadReport, CanonicalScanControl), CanonicalAdjacencyError> {
         self.ensure_healthy()?;
+        let (lower_bound, upper_bound, upper_run_key) =
+            descriptor_query_bounds(endpoint, direction, rel_type);
         let result = match &self.descriptors {
             CanonicalAdjacencyDescriptorBackend::Resident(manifest) => {
-                let direction_tagged = direction_tag(direction);
-                let start = manifest.blocks.partition_point(|block| {
-                    (direction_tag(block.direction), block.endpoint.0)
-                        < (direction_tagged, endpoint.0)
-                });
-                let end = manifest.blocks.partition_point(|block| {
-                    (direction_tag(block.direction), block.endpoint.0)
-                        <= (direction_tagged, endpoint.0)
-                });
+                let start = manifest
+                    .blocks
+                    .partition_point(|block| block.descriptor_tree_key() < lower_bound);
                 let mut report = CanonicalAdjacencyReadReport {
                     generation: self.generation.0,
                     ..Default::default()
                 };
                 let mut control = CanonicalScanControl::Continue;
-                for block in manifest.blocks[start..end]
-                    .iter()
-                    .filter(|block| rel_type.is_none_or(|expected| block.rel_type == expected))
-                {
+                for block in &manifest.blocks[start..] {
+                    if block.direction != direction || block.first_run_key() > upper_run_key {
+                        break;
+                    }
                     report.blocks_considered = report.blocks_considered.saturating_add(1);
                     control = scan_block(block, &mut report)?;
-                    if control == CanonicalScanControl::Stop {
+                    if control == CanonicalScanControl::Stop
+                        || block.descriptor_tree_key() > upper_bound
+                    {
                         break;
                     }
                 }
                 Ok((report, control))
             }
             CanonicalAdjacencyDescriptorBackend::Demand(demand) => {
-                let prefix = descriptor_prefix(endpoint, direction, rel_type);
                 let mut report = CanonicalAdjacencyReadReport {
                     generation: self.generation.0,
                     ..CanonicalAdjacencyReadReport::default()
                 };
                 let mut scan_control = CanonicalScanControl::Continue;
                 let mut scan_error = None;
-                let descriptor_result = demand.scan_prefix_retained(
-                    &prefix,
+                let descriptor_result = demand.scan_from_retained(
+                    &lower_bound,
+                    &upper_bound,
                     GraphDescriptorTreeReadLimits::default(),
                     |key, value| {
-                        let step = CanonicalAdjacencyBlockDescriptor::decode_descriptor_tree_entry(
-                            key, value,
-                        )
-                        .and_then(|block| {
-                            report.blocks_considered =
-                                report.blocks_considered.checked_add(1).ok_or_else(|| {
-                                    CanonicalAdjacencyError::Corrupt(
-                                        "canonical adjacency block accounting overflow".to_string(),
-                                    )
-                                })?;
-                            scan_block(&block, &mut report)
-                        });
-                        match step {
+                        let block =
+                            match CanonicalAdjacencyBlockDescriptor::decode_descriptor_tree_entry(
+                                key, value,
+                            ) {
+                                Ok(block) => block,
+                                Err(error) => {
+                                    scan_error = Some(error);
+                                    return Ok(GraphDescriptorTreeScanControl::Stop);
+                                }
+                            };
+                        if block.direction != direction || block.first_run_key() > upper_run_key {
+                            return Ok(GraphDescriptorTreeScanControl::Stop);
+                        }
+                        let past_upper = block.descriptor_tree_key() > upper_bound;
+                        report.blocks_considered = match report.blocks_considered.checked_add(1) {
+                            Some(count) => count,
+                            None => {
+                                scan_error = Some(CanonicalAdjacencyError::Corrupt(
+                                    "canonical adjacency block accounting overflow".to_string(),
+                                ));
+                                return Ok(GraphDescriptorTreeScanControl::Stop);
+                            }
+                        };
+                        match scan_block(&block, &mut report) {
                             Ok(control) => {
                                 scan_control = control;
-                                Ok(if control == CanonicalScanControl::Stop {
+                                Ok(if control == CanonicalScanControl::Stop || past_upper {
                                     GraphDescriptorTreeScanControl::Stop
                                 } else {
                                     GraphDescriptorTreeScanControl::Continue
@@ -2210,33 +2422,15 @@ impl CanonicalAdjacencyReader {
         result
     }
 
-    fn scan_one_block(
-        &self,
-        block: &CanonicalAdjacencyBlockDescriptor,
-        report: &mut CanonicalAdjacencyReadReport,
-        consumer: &mut impl FnMut(
-            CanonicalAdjacencyEntry,
-        ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
-    ) -> Result<CanonicalScanControl, CanonicalAdjacencyError> {
-        let read = self.read_accounted_block(block, report)?;
-        let mut control = CanonicalScanControl::Continue;
-        decode_block(&read.payload, self.generation, block, |relationship| {
-            if control == CanonicalScanControl::Stop {
-                return Ok(());
-            }
-            control = consumer(relationship)?;
-            report.records_decoded = report.records_decoded.saturating_add(1);
-            Ok(())
-        })?;
-        Ok(control)
-    }
-
     fn read_accounted_block(
         &self,
         block: &CanonicalAdjacencyBlockDescriptor,
         report: &mut CanonicalAdjacencyReadReport,
     ) -> Result<SegmentRangeRead, CanonicalAdjacencyError> {
         let read = self.read_block(block)?;
+        if read.cache_miss {
+            verify_csr_block_crc(&read.payload)?;
+        }
         report.blocks_read = report.blocks_read.saturating_add(1);
         report.bytes_read = report.bytes_read.saturating_add(read.payload.len() as u64);
         report.cache_hits = report.cache_hits.saturating_add(u64::from(read.cache_hit));
@@ -2285,7 +2479,7 @@ impl CanonicalAdjacencyReader {
     fn deep_scrub_inner(&self) -> Result<CanonicalAdjacencyScrubReport, CanonicalAdjacencyError> {
         let adjacency_bytes_hashed = self.verify_whole_artifact()?;
         let mut artifact = File::open(&self.path)?;
-        let mut expected_offset = (ARTIFACT_HEADER.len() + 8) as u64;
+        let mut expected_offset = (ARTIFACT_MAGIC.len() + 8) as u64;
         let mut expected_block_id = BLOCK_ID_BASE;
         let mut blocks_checked = 0u64;
         let mut records_checked = 0u64;
@@ -2297,15 +2491,7 @@ impl CanonicalAdjacencyReader {
                 )));
             }
             let encoded = read_block_uncached(&mut artifact, block, self.max_block_bytes)?;
-            let mut decoded = 0u64;
-            decode_block(&encoded, self.generation, block, |_| {
-                decoded = decoded.checked_add(1).ok_or_else(|| {
-                    CanonicalAdjacencyError::Corrupt(
-                        "canonical adjacency scrub record count overflow".to_string(),
-                    )
-                })?;
-                Ok(())
-            })?;
+            let decoded = verify_csr_block_full(&encoded, self.generation, block)?;
             records_checked = records_checked.checked_add(decoded).ok_or_else(|| {
                 CanonicalAdjacencyError::Corrupt(
                     "canonical adjacency scrub total record count overflow".to_string(),
@@ -2437,11 +2623,6 @@ impl CanonicalAdjacencyReadReport {
     /// `CanonicalAdjacencyEntry::CanonicalReference` (#2161).
     pub fn record_canonical_resolve(&mut self, read: &crate::canonical::CanonicalReadReport) {
         self.canonical_resolves = self.canonical_resolves.saturating_add(1);
-        // Count bytes actually read from storage: a segment served from the
-        // cache costs no read. `CanonicalReadReport::bytes_read` counts the
-        // segment either way, so take it only on a miss. This assumes one
-        // point lookup (`get_relationship_with_report`) reads one segment, so
-        // its hit and miss cannot be mixed within a single resolve.
         let segment_bytes = if read.cache_misses > 0 {
             read.bytes_read
         } else {
@@ -2488,18 +2669,63 @@ impl CanonicalAdjacencyReadReport {
     }
 }
 
-fn descriptor_prefix(
+fn make_descriptor_key(
+    direction: AdjacencyDirection,
+    endpoint: NodeId,
+    rel_type: RelTypeId,
+    neighbor: NodeId,
+    block_id: u64,
+) -> [u8; DESCRIPTOR_KEY_BYTES] {
+    let mut key = [0u8; DESCRIPTOR_KEY_BYTES];
+    key[0] = direction_tag(direction);
+    key[1..9].copy_from_slice(&endpoint.0.to_be_bytes());
+    key[9..13].copy_from_slice(&rel_type.0.to_be_bytes());
+    key[13..21].copy_from_slice(&neighbor.0.to_be_bytes());
+    key[21..29].copy_from_slice(&block_id.to_be_bytes());
+    key
+}
+
+fn descriptor_query_bounds(
     endpoint: NodeId,
     direction: AdjacencyDirection,
     rel_type: Option<RelTypeId>,
-) -> Vec<u8> {
-    let mut prefix = Vec::with_capacity(if rel_type.is_some() { 13 } else { 9 });
-    prefix.push(direction_tag(direction));
-    prefix.extend_from_slice(&endpoint.0.to_be_bytes());
-    if let Some(rel_type) = rel_type {
-        prefix.extend_from_slice(&rel_type.0.to_be_bytes());
+) -> (
+    [u8; DESCRIPTOR_KEY_BYTES],
+    [u8; DESCRIPTOR_KEY_BYTES],
+    (NodeId, RelTypeId),
+) {
+    let lower_rel_type = rel_type.unwrap_or(RelTypeId(0));
+    let upper_rel_type = rel_type.unwrap_or(RelTypeId(u32::MAX));
+    let lower = make_descriptor_key(direction, endpoint, lower_rel_type, NodeId(0), 0);
+    let upper = make_descriptor_key(
+        direction,
+        endpoint,
+        upper_rel_type,
+        NodeId(u64::MAX),
+        u64::MAX,
+    );
+    (lower, upper, (endpoint, upper_rel_type))
+}
+
+fn parse_prefixed_u16_magic(actual: &[u8], prefix: &[u8]) -> Option<u16> {
+    if actual.len() != prefix.len() + 2 || &actual[..prefix.len()] != prefix {
+        return None;
     }
-    prefix
+    let tens = actual[prefix.len()];
+    let ones = actual[prefix.len() + 1];
+    if tens.is_ascii_digit() && ones.is_ascii_digit() {
+        Some(u16::from(tens - b'0') * 10 + u16::from(ones - b'0'))
+    } else {
+        None
+    }
+}
+
+const fn unsupported_adjacency_version(found: u16, supported: u16) -> CanonicalAdjacencyError {
+    CanonicalAdjacencyError::UnsupportedFormat(StorageFormatError::UnsupportedVersion {
+        format: CANONICAL_ADJACENCY_FORMAT,
+        found,
+        supported,
+    })
 }
 
 fn validate_artifact_header(
@@ -2516,7 +2742,13 @@ fn validate_artifact_header(
     }
     let mut header = [0u8; 24];
     File::open(path)?.read_exact(&mut header)?;
-    if &header[..16] != ARTIFACT_HEADER {
+    if &header[..16] != ARTIFACT_MAGIC {
+        if let Some(found) = parse_prefixed_u16_magic(&header[..16], b"HAWDBADJACENCY") {
+            return Err(unsupported_adjacency_version(
+                found,
+                ARTIFACT_FORMAT_VERSION,
+            ));
+        }
         return Err(CanonicalAdjacencyError::Corrupt(
             "canonical adjacency artifact has an invalid header".to_string(),
         ));
@@ -2575,6 +2807,7 @@ fn error_requires_poison(error: &CanonicalAdjacencyError) -> bool {
                 | GraphDescriptorTreeError::Corrupt(_)
         ),
         CanonicalAdjacencyError::Work(_)
+        | CanonicalAdjacencyError::UnsupportedFormat(_)
         | CanonicalAdjacencyError::Source(_)
         | CanonicalAdjacencyError::RecordTooLarge { .. }
         | CanonicalAdjacencyError::MemoryBudgetExceeded { .. }
@@ -2600,128 +2833,609 @@ fn reject_existing_immutable_artifact(
     Ok(())
 }
 
-fn decode_block(
+struct ParsedCsrBlockHeader<'a> {
+    direction: AdjacencyDirection,
+    layout: AdjacencyLayout,
+    generation: u64,
+    block_id: u64,
+    run_count: u32,
+    entry_count: u32,
+    body_crc32c: u32,
+    skip_table: &'a [u8],
+    skip_count: usize,
+    runs_data: &'a [u8],
+}
+
+fn parse_csr_block_header(
     bytes: &[u8],
-    generation: ManifestGeneration,
-    descriptor: &CanonicalAdjacencyBlockDescriptor,
-    mut consumer: impl FnMut(CanonicalAdjacencyEntry) -> Result<(), CanonicalAdjacencyError>,
-) -> Result<(), CanonicalAdjacencyError> {
-    decode_block_inputs(bytes, generation, descriptor, |input| {
-        consumer(input.decode()?)
+) -> Result<ParsedCsrBlockHeader<'_>, CanonicalAdjacencyError> {
+    if bytes.len() >= 8 && &bytes[..8] != BLOCK_MAGIC {
+        if let Some(found) = parse_prefixed_u16_magic(&bytes[..8], b"SKNADJ") {
+            return Err(unsupported_adjacency_version(found, BLOCK_FORMAT_VERSION));
+        }
+        return Err(CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block has an invalid magic".to_string(),
+        ));
+    }
+    if bytes.len() < BLOCK_HEADER_BYTES {
+        return Err(CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block is shorter than its header".to_string(),
+        ));
+    }
+    let version = u16::from_le_bytes(bytes[8..10].try_into().expect("fixed version"));
+    if version != BLOCK_FORMAT_VERSION {
+        return Err(unsupported_adjacency_version(version, BLOCK_FORMAT_VERSION));
+    }
+    let direction = direction_from_tag(bytes[10])?;
+    let layout = layout_from_tag(bytes[11])?;
+    let generation = u64::from_le_bytes(bytes[12..20].try_into().expect("fixed generation"));
+    let block_id = u64::from_le_bytes(bytes[20..28].try_into().expect("fixed block id"));
+    let run_count = u32::from_le_bytes(bytes[28..32].try_into().expect("fixed run count"));
+    let entry_count = u32::from_le_bytes(bytes[32..36].try_into().expect("fixed entry count"));
+    let body_len = u32::from_le_bytes(bytes[36..40].try_into().expect("fixed body len")) as usize;
+    let body_crc32c = u32::from_le_bytes(bytes[40..44].try_into().expect("fixed body crc"));
+    if run_count == 0
+        || entry_count < run_count
+        || (layout == AdjacencyLayout::Dense && run_count != 1)
+    {
+        return Err(CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block has invalid run or entry counts".to_string(),
+        ));
+    }
+    let expected_len = BLOCK_HEADER_BYTES.checked_add(body_len).ok_or_else(|| {
+        CanonicalAdjacencyError::Corrupt("canonical adjacency block length overflow".to_string())
+    })?;
+    if bytes.len() != expected_len {
+        return Err(CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency block length {} does not match header body length {body_len}",
+            bytes.len()
+        )));
+    }
+    let skip_count = (run_count as usize - 1) / SKIP_INTERVAL_RUNS;
+    let skip_bytes = skip_count.checked_mul(SKIP_ENTRY_BYTES).ok_or_else(|| {
+        CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block skip table length overflow".to_string(),
+        )
+    })?;
+    if skip_bytes > body_len {
+        return Err(CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block skip table exceeds body length".to_string(),
+        ));
+    }
+    let body = &bytes[BLOCK_HEADER_BYTES..];
+    Ok(ParsedCsrBlockHeader {
+        direction,
+        layout,
+        generation,
+        block_id,
+        run_count,
+        entry_count,
+        body_crc32c,
+        skip_table: &body[..skip_bytes],
+        skip_count,
+        runs_data: &body[skip_bytes..],
     })
 }
 
-fn decode_block_inputs(
-    bytes: &[u8],
-    generation: ManifestGeneration,
-    descriptor: &CanonicalAdjacencyBlockDescriptor,
-    mut consumer: impl FnMut(CanonicalAdjacencyInput<'_>) -> Result<(), CanonicalAdjacencyError>,
-) -> Result<(), CanonicalAdjacencyError> {
-    let mut cursor = Cursor::new(bytes);
-    if cursor.read_exact(8)? != BLOCK_HEADER {
+fn verify_csr_block_crc(bytes: &[u8]) -> Result<(), CanonicalAdjacencyError> {
+    let parsed = parse_csr_block_header(bytes)?;
+    let mut crc = Crc32cHasher::new();
+    crc.update(&bytes[..40]);
+    crc.update(&bytes[BLOCK_HEADER_BYTES..]);
+    if crc.finish_u32() != parsed.body_crc32c {
         return Err(CanonicalAdjacencyError::Corrupt(format!(
-            "canonical adjacency block {} has an invalid header",
-            descriptor.block_id
-        )));
-    }
-    let stored_generation = cursor.read_u64()?;
-    let block_id = cursor.read_u64()?;
-    let direction = direction_from_tag(cursor.read_u8()?)?;
-    let layout = layout_from_tag(cursor.read_u8()?)?;
-    let endpoint = NodeId(cursor.read_u64()?);
-    let rel_type = RelTypeId(cursor.read_u32()?);
-    let record_count = cursor.read_u32()?;
-    if stored_generation != generation.0
-        || block_id != descriptor.block_id
-        || direction != descriptor.direction
-        || layout != descriptor.layout
-        || endpoint != descriptor.endpoint
-        || rel_type != descriptor.rel_type
-        || record_count != descriptor.record_count
-    {
-        return Err(CanonicalAdjacencyError::Corrupt(format!(
-            "canonical adjacency block {} metadata does not match its manifest",
-            descriptor.block_id
-        )));
-    }
-    let mut previous = None;
-    for _ in 0..record_count {
-        let neighbor = NodeId(cursor.read_u64()?);
-        let rel_id = cursor.read_u64()?;
-        let payload_len = cursor.read_u32()? as usize;
-        let payload = cursor.read_exact(payload_len)?;
-        let key = (neighbor.0, rel_id);
-        if previous.is_some_and(|previous| previous >= key) {
-            return Err(CanonicalAdjacencyError::Corrupt(format!(
-                "canonical adjacency block {} records are not strictly ordered",
-                descriptor.block_id
-            )));
-        }
-        if !payload.is_empty() {
-            let layout = crate::canonical::relationship_payload_layout(payload, None, None)
-                .map_err(|error| CanonicalAdjacencyError::Corrupt(error.to_string()))?;
-            let (actual_endpoint, actual_neighbor) = match direction {
-                AdjacencyDirection::Outgoing => (layout.source, layout.target),
-                AdjacencyDirection::Incoming => (layout.target, layout.source),
-            };
-            if actual_endpoint != endpoint
-                || actual_neighbor != neighbor
-                || layout.rel_type != rel_type
-            {
-                return Err(CanonicalAdjacencyError::Corrupt(format!(
-                    "canonical adjacency block {} relationship {} does not match its key",
-                    descriptor.block_id, rel_id
-                )));
-            }
-        }
-        consumer(CanonicalAdjacencyInput {
-            relationship_id: crate::RelId(rel_id),
-            neighbor_id: neighbor,
-            rel_type,
-            payload,
-        })?;
-        previous = Some(key);
-    }
-    if !cursor.is_empty()
-        || previous.is_none()
-        || previous.map(|value| NodeId(value.0)) != Some(descriptor.max_neighbor)
-    {
-        return Err(CanonicalAdjacencyError::Corrupt(format!(
-            "canonical adjacency block {} payload bounds are inconsistent",
-            descriptor.block_id
+            "canonical adjacency block {} failed CRC32C verification",
+            parsed.block_id
         )));
     }
     Ok(())
 }
 
-fn descriptor_key(block: &CanonicalAdjacencyBlockDescriptor) -> (u8, u64, u32, u64, u64) {
-    (
-        direction_tag(block.direction),
-        block.endpoint.0,
-        block.rel_type.0,
-        block.min_neighbor.0,
-        block.block_id,
-    )
+fn read_skip_entry(skip_table: &[u8], index: usize) -> SkipEntry {
+    let base = index * SKIP_ENTRY_BYTES;
+    SkipEntry {
+        endpoint: u64::from_le_bytes(
+            skip_table[base..base + 8]
+                .try_into()
+                .expect("fixed skip endpoint"),
+        ),
+        rel_type: u32::from_le_bytes(
+            skip_table[base + 8..base + 12]
+                .try_into()
+                .expect("fixed skip rel_type"),
+        ),
+        run_offset: u32::from_le_bytes(
+            skip_table[base + 12..base + 16]
+                .try_into()
+                .expect("fixed skip run_offset"),
+        ),
+    }
 }
 
-fn write_entry(
+fn scan_block_for_endpoint(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &CanonicalAdjacencyBlockDescriptor,
+    target_endpoint: NodeId,
+    target_rel_type: Option<RelTypeId>,
+    mut consumer: impl FnMut(
+        CanonicalAdjacencyInput<'_>,
+    ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
+) -> Result<CanonicalScanControl, CanonicalAdjacencyError> {
+    let parsed = parse_csr_block_header(bytes)?;
+    if parsed.generation != generation.0
+        || parsed.block_id != descriptor.block_id
+        || parsed.direction != descriptor.direction
+        || parsed.layout != descriptor.layout
+        || parsed.run_count != descriptor.run_count
+        || parsed.entry_count != descriptor.record_count
+    {
+        return Err(CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency block {} metadata does not match its descriptor",
+            descriptor.block_id
+        )));
+    }
+    let target_key = (target_endpoint.0, target_rel_type.map_or(0, |t| t.0));
+    let mut lo = 0usize;
+    let mut hi = parsed.skip_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let skip = read_skip_entry(parsed.skip_table, mid);
+        if (skip.endpoint, skip.rel_type) <= target_key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let (start_run, start_offset, expected_skip) = if lo == 0 {
+        (0usize, 0usize, None)
+    } else {
+        let skip_idx = lo - 1;
+        let skip = read_skip_entry(parsed.skip_table, skip_idx);
+        let offset = skip.run_offset as usize;
+        if offset >= parsed.runs_data.len() {
+            return Err(CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {} skip offset {offset} is out of bounds",
+                descriptor.block_id
+            )));
+        }
+        if lo < parsed.skip_count {
+            let next_skip = read_skip_entry(parsed.skip_table, lo);
+            if skip.run_offset >= next_skip.run_offset
+                || (skip.endpoint, skip.rel_type) >= (next_skip.endpoint, next_skip.rel_type)
+            {
+                return Err(CanonicalAdjacencyError::Corrupt(format!(
+                    "canonical adjacency block {} skip entries are not strictly ordered",
+                    descriptor.block_id
+                )));
+            }
+        }
+        (
+            (skip_idx + 1) * SKIP_INTERVAL_RUNS,
+            offset,
+            Some((skip.endpoint, skip.rel_type)),
+        )
+    };
+
+    let mut cursor = Cursor::new(&parsed.runs_data[start_offset..]);
+    let mut prev_endpoint = 0u64;
+    let mut prev_run_key: Option<(u64, u32)> = None;
+    for run_idx in start_run..parsed.run_count as usize {
+        if run_idx.is_multiple_of(SKIP_INTERVAL_RUNS) {
+            prev_endpoint = 0;
+        }
+        let endpoint_delta = cursor.read_varint_u64()?;
+        let run_endpoint = prev_endpoint.checked_add(endpoint_delta).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {} endpoint delta overflow",
+                descriptor.block_id
+            ))
+        })?;
+        let run_rel_type = cursor.read_varint_u32()?;
+        let count = cursor.read_varint_u32()?;
+        let run_entries_len = cursor.read_varint_u32()? as usize;
+        if count == 0 {
+            return Err(CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {} contains an empty run",
+                descriptor.block_id
+            )));
+        }
+        if run_idx == start_run
+            && let Some(expected) = expected_skip
+            && (run_endpoint, run_rel_type) != expected
+        {
+            return Err(CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {} skip target does not match decoded run",
+                descriptor.block_id
+            )));
+        }
+        let run_key = (run_endpoint, run_rel_type);
+        if prev_run_key.is_some_and(|prev| prev >= run_key) {
+            return Err(CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {} runs are not strictly ordered",
+                descriptor.block_id
+            )));
+        }
+        prev_endpoint = run_endpoint;
+        prev_run_key = Some(run_key);
+
+        if run_endpoint > target_endpoint.0 {
+            break;
+        }
+        if run_endpoint == target_endpoint.0 {
+            if let Some(expected_rt) = target_rel_type {
+                if run_rel_type > expected_rt.0 {
+                    break;
+                }
+                if run_rel_type == expected_rt.0 {
+                    let expected_end = cursor
+                        .offset
+                        .checked_add(run_entries_len)
+                        .filter(|&end| end <= cursor.bytes.len())
+                        .ok_or_else(|| {
+                            CanonicalAdjacencyError::Corrupt(format!(
+                                "canonical adjacency block {} run byte length is out of bounds",
+                                descriptor.block_id
+                            ))
+                        })?;
+                    let control = decode_matching_run(
+                        &mut cursor,
+                        count,
+                        RelTypeId(run_rel_type),
+                        descriptor.block_id,
+                        &mut consumer,
+                    )?;
+                    if control == CanonicalScanControl::Continue && cursor.offset != expected_end {
+                        return Err(CanonicalAdjacencyError::Corrupt(format!(
+                            "canonical adjacency block {} run byte length disagrees with decoded entries",
+                            descriptor.block_id
+                        )));
+                    }
+                    return Ok(control);
+                }
+            } else {
+                let expected_end = cursor
+                    .offset
+                    .checked_add(run_entries_len)
+                    .filter(|&end| end <= cursor.bytes.len())
+                    .ok_or_else(|| {
+                        CanonicalAdjacencyError::Corrupt(format!(
+                            "canonical adjacency block {} run byte length is out of bounds",
+                            descriptor.block_id
+                        ))
+                    })?;
+                let control = decode_matching_run(
+                    &mut cursor,
+                    count,
+                    RelTypeId(run_rel_type),
+                    descriptor.block_id,
+                    &mut consumer,
+                )?;
+                if control == CanonicalScanControl::Stop {
+                    return Ok(CanonicalScanControl::Stop);
+                }
+                if cursor.offset != expected_end {
+                    return Err(CanonicalAdjacencyError::Corrupt(format!(
+                        "canonical adjacency block {} run byte length disagrees with decoded entries",
+                        descriptor.block_id
+                    )));
+                }
+                continue;
+            }
+        }
+        cursor.skip_exact(run_entries_len)?;
+    }
+    Ok(CanonicalScanControl::Continue)
+}
+
+fn decode_matching_run(
+    cursor: &mut Cursor<'_>,
+    count: u32,
+    rel_type: RelTypeId,
+    block_id: u64,
+    consumer: &mut impl FnMut(
+        CanonicalAdjacencyInput<'_>,
+    ) -> Result<CanonicalScanControl, CanonicalAdjacencyError>,
+) -> Result<CanonicalScanControl, CanonicalAdjacencyError> {
+    let mut prev_neighbor = 0u64;
+    let mut prev_rel_id = 0u64;
+    let mut prev_pair: Option<(u64, u64)> = None;
+    for _ in 0..count {
+        let neighbor_delta = cursor.read_varint_u64()?;
+        let neighbor = prev_neighbor.checked_add(neighbor_delta).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {block_id} neighbor delta overflow"
+            ))
+        })?;
+        let rel_id_zigzag = cursor.read_varint_u64()?;
+        let rel_id_delta = zigzag_decode_i64(rel_id_zigzag) as u64;
+        let rel_id = prev_rel_id.wrapping_add(rel_id_delta);
+        let pair = (neighbor, rel_id);
+        if prev_pair.is_some_and(|prev| prev >= pair) {
+            return Err(CanonicalAdjacencyError::Corrupt(format!(
+                "canonical adjacency block {block_id} entries are not strictly ordered"
+            )));
+        }
+        prev_neighbor = neighbor;
+        prev_rel_id = rel_id;
+        prev_pair = Some(pair);
+        let control = consumer(CanonicalAdjacencyInput {
+            relationship_id: crate::RelId(rel_id),
+            neighbor_id: NodeId(neighbor),
+            rel_type,
+            _marker: std::marker::PhantomData,
+        })?;
+        if control == CanonicalScanControl::Stop {
+            return Ok(CanonicalScanControl::Stop);
+        }
+    }
+    Ok(CanonicalScanControl::Continue)
+}
+
+fn verify_csr_block_full(
+    bytes: &[u8],
+    generation: ManifestGeneration,
+    descriptor: &CanonicalAdjacencyBlockDescriptor,
+) -> Result<u64, CanonicalAdjacencyError> {
+    let parsed = parse_csr_block_header(bytes)?;
+    if parsed.generation != generation.0
+        || parsed.block_id != descriptor.block_id
+        || parsed.direction != descriptor.direction
+        || parsed.layout != descriptor.layout
+        || parsed.run_count != descriptor.run_count
+        || parsed.entry_count != descriptor.record_count
+    {
+        return Err(CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency block {} metadata does not match its descriptor",
+            descriptor.block_id
+        )));
+    }
+    let summary = decode_and_verify_csr_block_body(bytes, &parsed)?;
+    if summary.first_triple
+        != (
+            descriptor.first_endpoint,
+            descriptor.first_rel_type,
+            descriptor.first_neighbor,
+        )
+        || summary.last_triple
+            != (
+                descriptor.last_endpoint,
+                descriptor.last_rel_type,
+                descriptor.last_neighbor,
+            )
+    {
+        return Err(CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency block {} bounds do not match its descriptor",
+            descriptor.block_id
+        )));
+    }
+    Ok(summary.entry_count)
+}
+
+struct VerifiedCsrBlockSummary {
+    entry_count: u64,
+    first_triple: (NodeId, RelTypeId, NodeId),
+    last_triple: (NodeId, RelTypeId, NodeId),
+}
+
+fn decode_and_verify_csr_block_body(
+    bytes: &[u8],
+    parsed: &ParsedCsrBlockHeader<'_>,
+) -> Result<VerifiedCsrBlockSummary, CanonicalAdjacencyError> {
+    let mut crc = Crc32cHasher::new();
+    crc.update(&bytes[..40]);
+    crc.update(&bytes[BLOCK_HEADER_BYTES..]);
+    if crc.finish_u32() != parsed.body_crc32c {
+        return Err(CanonicalAdjacencyError::Corrupt(format!(
+            "canonical adjacency block {} failed CRC32C verification",
+            parsed.block_id
+        )));
+    }
+    let mut prev_skip: Option<SkipEntry> = None;
+    for index in 0..parsed.skip_count {
+        let entry = read_skip_entry(parsed.skip_table, index);
+        if (entry.run_offset as usize) >= parsed.runs_data.len() {
+            return Err(CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block skip offset exceeds runs payload".to_string(),
+            ));
+        }
+        if let Some(prev) = prev_skip
+            && ((prev.endpoint, prev.rel_type) >= (entry.endpoint, entry.rel_type)
+                || prev.run_offset >= entry.run_offset)
+        {
+            return Err(CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block skip table is not strictly ordered".to_string(),
+            ));
+        }
+        prev_skip = Some(entry);
+    }
+
+    let mut cursor = Cursor::new(parsed.runs_data);
+    let mut prev_endpoint = 0u64;
+    let mut prev_run_key: Option<(u64, u32)> = None;
+    let mut total_entries = 0u64;
+    let mut first_triple = None;
+    let mut last_triple = None;
+    for run_idx in 0..parsed.run_count as usize {
+        let run_start_offset = cursor.offset;
+        if run_idx.is_multiple_of(SKIP_INTERVAL_RUNS) {
+            prev_endpoint = 0;
+        }
+        let endpoint_delta = cursor.read_varint_u64()?;
+        let run_endpoint = prev_endpoint.checked_add(endpoint_delta).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block endpoint delta overflow".to_string(),
+            )
+        })?;
+        let run_rel_type = cursor.read_varint_u32()?;
+        let count = cursor.read_varint_u32()?;
+        let run_entries_len = cursor.read_varint_u32()? as usize;
+        if count == 0 {
+            return Err(CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block contains an empty run".to_string(),
+            ));
+        }
+        if run_idx > 0 && run_idx.is_multiple_of(SKIP_INTERVAL_RUNS) {
+            let skip = read_skip_entry(parsed.skip_table, run_idx / SKIP_INTERVAL_RUNS - 1);
+            if skip.endpoint != run_endpoint
+                || skip.rel_type != run_rel_type
+                || skip.run_offset as usize != run_start_offset
+            {
+                return Err(CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block skip entry does not match its run".to_string(),
+                ));
+            }
+        }
+        let run_key = (run_endpoint, run_rel_type);
+        if prev_run_key.is_some_and(|prev| prev >= run_key) {
+            return Err(CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block runs are not strictly ordered".to_string(),
+            ));
+        }
+        prev_endpoint = run_endpoint;
+        prev_run_key = Some(run_key);
+
+        let entries_start = cursor.offset;
+        let mut prev_neighbor = 0u64;
+        let mut prev_rel_id = 0u64;
+        let mut prev_pair: Option<(u64, u64)> = None;
+        for _ in 0..count {
+            let neighbor_delta = cursor.read_varint_u64()?;
+            let neighbor = prev_neighbor.checked_add(neighbor_delta).ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block neighbor delta overflow".to_string(),
+                )
+            })?;
+            let rel_id_zigzag = cursor.read_varint_u64()?;
+            let rel_id = prev_rel_id.wrapping_add(zigzag_decode_i64(rel_id_zigzag) as u64);
+            let pair = (neighbor, rel_id);
+            if prev_pair.is_some_and(|prev| prev >= pair) {
+                return Err(CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block entries are not strictly ordered".to_string(),
+                ));
+            }
+            prev_neighbor = neighbor;
+            prev_rel_id = rel_id;
+            prev_pair = Some(pair);
+            let triple = (
+                NodeId(run_endpoint),
+                RelTypeId(run_rel_type),
+                NodeId(neighbor),
+            );
+            if first_triple.is_none() {
+                first_triple = Some(triple);
+            }
+            last_triple = Some(triple);
+            total_entries = total_entries.checked_add(1).ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block entry count overflow".to_string(),
+                )
+            })?;
+        }
+        if cursor.offset.saturating_sub(entries_start) != run_entries_len {
+            return Err(CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block run byte length disagrees with decoded entries"
+                    .to_string(),
+            ));
+        }
+    }
+    if !cursor.is_empty() || total_entries != u64::from(parsed.entry_count) {
+        return Err(CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block trailing bytes or entry count mismatch".to_string(),
+        ));
+    }
+    Ok(VerifiedCsrBlockSummary {
+        entry_count: total_entries,
+        first_triple: first_triple.expect("validated non-empty CSR block has first entry"),
+        last_triple: last_triple.expect("validated non-empty CSR block has last entry"),
+    })
+}
+
+/// Fuzzing and standalone verification entry point for raw CSR adjacency block bytes.
+/// Must return `Err` on malformed input and never panic or read out of bounds.
+#[doc(hidden)]
+pub fn decode_csr_block_for_fuzz(bytes: &[u8]) -> Result<u64, CanonicalAdjacencyError> {
+    let parsed = parse_csr_block_header(bytes)?;
+    let summary = decode_and_verify_csr_block_body(bytes, &parsed)?;
+    Ok(summary.entry_count)
+}
+
+const fn zigzag_encode_i64(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+const fn zigzag_decode_i64(encoded: u64) -> i64 {
+    ((encoded >> 1) as i64) ^ (-((encoded & 1) as i64))
+}
+
+const fn varint_u64_len(value: u64) -> usize {
+    if value == 0 {
+        1
+    } else {
+        ((64 - value.leading_zeros()) as usize).div_ceil(7)
+    }
+}
+
+const fn varint_u32_len(value: u32) -> usize {
+    if value == 0 {
+        1
+    } else {
+        ((32 - value.leading_zeros()) as usize).div_ceil(7)
+    }
+}
+
+fn encode_varint_u64(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn encode_varint_u32(mut value: u32, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn encoded_run_entries_len(entries: &[(u64, u64)]) -> usize {
+    let mut len = 0usize;
+    let mut prev_neighbor = 0u64;
+    let mut prev_rel_id = 0u64;
+    for &(neighbor, rel_id) in entries {
+        len += varint_u64_len(neighbor.saturating_sub(prev_neighbor));
+        len += varint_u64_len(zigzag_encode_i64(rel_id.wrapping_sub(prev_rel_id) as i64));
+        prev_neighbor = neighbor;
+        prev_rel_id = rel_id;
+    }
+    len
+}
+
+fn encoded_run_len(
+    prev_endpoint: u64,
+    endpoint: u64,
+    rel_type: u32,
+    entries: &[(u64, u64)],
+) -> usize {
+    let entries_len = encoded_run_entries_len(entries);
+    varint_u64_len(endpoint.saturating_sub(prev_endpoint))
+        + varint_u32_len(rel_type)
+        + varint_u32_len(entries.len() as u32)
+        + varint_u32_len(entries_len as u32)
+        + entries_len
+}
+
+fn write_spill_entry(
     writer: &mut impl Write,
-    entry: &EncodedEntry,
+    entry: EntryKey,
 ) -> Result<(), CanonicalAdjacencyError> {
-    writer.write_all(&[entry.key.direction])?;
-    writer.write_all(&entry.key.endpoint.to_le_bytes())?;
-    writer.write_all(&entry.key.rel_type.to_le_bytes())?;
-    writer.write_all(&entry.key.neighbor.to_le_bytes())?;
-    writer.write_all(&entry.key.rel_id.to_le_bytes())?;
-    writer.write_all(
-        &u32::try_from(entry.payload.len())
-            .map_err(|_| CanonicalAdjacencyError::RecordTooLarge {
-                record_bytes: entry.payload.len() as u64,
-                max_bytes: u64::from(u32::MAX),
-            })?
-            .to_le_bytes(),
-    )?;
-    writer.write_all(&entry.payload)?;
+    writer.write_all(&[entry.direction])?;
+    writer.write_all(&entry.endpoint.to_le_bytes())?;
+    writer.write_all(&entry.rel_type.to_le_bytes())?;
+    writer.write_all(&entry.neighbor.to_le_bytes())?;
+    writer.write_all(&entry.rel_id.to_le_bytes())?;
     Ok(())
 }
 
@@ -2799,42 +3513,136 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
 
-    fn read_exact(&mut self, length: usize) -> Result<&'a [u8], CanonicalAdjacencyError> {
-        let end = self.offset.checked_add(length).ok_or_else(|| {
-            CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency cursor offset overflow".to_string(),
-            )
-        })?;
-        let bytes = self.bytes.get(self.offset..end).ok_or_else(|| {
-            CanonicalAdjacencyError::Corrupt(
-                "canonical adjacency block ended before its declared length".to_string(),
-            )
-        })?;
-        self.offset = end;
-        Ok(bytes)
+    #[inline(always)]
+    fn read_varint_u64(&mut self) -> Result<u64, CanonicalAdjacencyError> {
+        let bytes = self.bytes;
+        let offset = self.offset;
+        if let Some(&first) = bytes.get(offset) {
+            if first < 0x80 {
+                self.offset = offset + 1;
+                return Ok(u64::from(first));
+            }
+            if let Some(&second) = bytes.get(offset + 1)
+                && second < 0x80
+            {
+                self.offset = offset + 2;
+                return Ok(u64::from(first & 0x7f) | (u64::from(second) << 7));
+            }
+        }
+        self.read_varint_u64_slow()
     }
 
-    fn read_u8(&mut self) -> Result<u8, CanonicalAdjacencyError> {
-        Ok(self.read_exact(1)?[0])
+    #[cold]
+    #[inline(never)]
+    fn read_varint_u64_slow(&mut self) -> Result<u64, CanonicalAdjacencyError> {
+        let first = *self.bytes.get(self.offset).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block ended inside varint".to_string(),
+            )
+        })?;
+        self.offset += 1;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        let mut value = u64::from(first & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            let byte = *self.bytes.get(self.offset).ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block ended inside varint".to_string(),
+                )
+            })?;
+            self.offset += 1;
+            if shift == 63 {
+                if byte > 1 {
+                    return Err(CanonicalAdjacencyError::Corrupt(
+                        "canonical adjacency u64 varint overflow".to_string(),
+                    ));
+                }
+                return Ok(value | (u64::from(byte) << 63));
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
     }
 
-    fn read_u32(&mut self) -> Result<u32, CanonicalAdjacencyError> {
-        Ok(u32::from_le_bytes(
-            self.read_exact(4)?.try_into().expect("fixed-width u32"),
+    #[inline(always)]
+    fn read_varint_u32(&mut self) -> Result<u32, CanonicalAdjacencyError> {
+        let bytes = self.bytes;
+        let offset = self.offset;
+        if let Some(&first) = bytes.get(offset)
+            && first < 0x80
+        {
+            self.offset = offset + 1;
+            return Ok(u32::from(first));
+        }
+        self.read_varint_u32_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varint_u32_slow(&mut self) -> Result<u32, CanonicalAdjacencyError> {
+        let first = *self.bytes.get(self.offset).ok_or_else(|| {
+            CanonicalAdjacencyError::Corrupt(
+                "canonical adjacency block ended inside u32 varint".to_string(),
+            )
+        })?;
+        self.offset += 1;
+        if first < 0x80 {
+            return Ok(u32::from(first));
+        }
+        let mut value = u32::from(first & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            let byte = *self.bytes.get(self.offset).ok_or_else(|| {
+                CanonicalAdjacencyError::Corrupt(
+                    "canonical adjacency block ended inside u32 varint".to_string(),
+                )
+            })?;
+            self.offset += 1;
+            if shift == 28 {
+                if byte > 0x0f {
+                    return Err(CanonicalAdjacencyError::Corrupt(
+                        "canonical adjacency u32 varint overflow".to_string(),
+                    ));
+                }
+                return Ok(value | (u32::from(byte) << 28));
+            }
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline(always)]
+    fn skip_exact(&mut self, len: usize) -> Result<(), CanonicalAdjacencyError> {
+        if let Some(end) = self.offset.checked_add(len)
+            && end <= self.bytes.len()
+        {
+            self.offset = end;
+            return Ok(());
+        }
+        Self::corrupt_truncated_run()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn corrupt_truncated_run() -> Result<(), CanonicalAdjacencyError> {
+        Err(CanonicalAdjacencyError::Corrupt(
+            "canonical adjacency block run byte length exceeds block bounds".to_string(),
         ))
     }
 
-    fn read_u64(&mut self) -> Result<u64, CanonicalAdjacencyError> {
-        Ok(u64::from_le_bytes(
-            self.read_exact(8)?.try_into().expect("fixed-width u64"),
-        ))
-    }
-
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.offset == self.bytes.len()
     }
 }
@@ -2895,126 +3703,184 @@ mod tests {
         ))
     }
 
-    /// #2161: artifacts written before the change carry inline relationship
-    /// payloads, new ones carry none; one store can hold both generations.
-    /// Both read as the same entries: inline records keep their properties,
-    /// new entries are canonical references with the same keys.
+    /// #2161: v10 CSR adjacency entries are canonical references without inline
+    /// payloads; the deprecated record scan refuses reference entries without
+    /// poisoning the reader, and v9 adjacency files/manifests/descriptors/blocks
+    /// return a typed `UnsupportedFormat` error.
     #[test]
-    fn legacy_inline_and_reference_entries_read_alike() {
-        let root = test_path("legacy-and-reference");
+    fn v10_reference_entries_and_deprecated_scan_refusal() {
+        let root = test_path("v10-reference");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let relationships = || {
-            (1..=6u64).map(|id| {
-                let mut record = relationship(id, 1, 10 + id, 2);
-                record
-                    .properties
-                    .insert("since".into(), hawdb_core::Value::Int(id as i64));
-                Ok::<_, CanonicalAdjacencyError>(record)
-            })
-        };
-        let mut seen = Vec::new();
-        for legacy in [true, false] {
-            let path = root.join(format!("adjacency-{legacy}.hawdb"));
-            let output = CanonicalAdjacencyWriter::new(CanonicalAdjacencyConfig::default())
-                .with_legacy_inline_payloads(legacy)
-                .write_fallible(&path, ManifestGeneration(1), relationships())
-                .unwrap();
-            let manifest = CanonicalAdjacencyManifest::decode(
-                &output.resident_manifest.as_ref().unwrap().encode().unwrap(),
-            )
+        let relationships = (1..=6u64).map(|id| {
+            let mut record = relationship(id, 1, 10 + id, 2);
+            record
+                .properties
+                .insert("since".into(), hawdb_core::Value::Int(id as i64));
+            Ok::<_, CanonicalAdjacencyError>(record)
+        });
+        let path = root.join("adjacency.hawdb");
+        let output = CanonicalAdjacencyWriter::new(CanonicalAdjacencyConfig::default())
+            .write_fallible(&path, ManifestGeneration(1), relationships)
             .unwrap();
-            let reader = CanonicalAdjacencyReader::open(
-                &path,
-                manifest,
-                Arc::new(SegmentCache::new(1024 * 1024)),
-                StoreId(1),
-                NonZeroU64::new(16 * 1024 * 1024).unwrap(),
-            )
-            .unwrap();
-            let mut entries = Vec::new();
-            reader
-                .scan_endpoint_entries_control(
-                    NodeId(1),
-                    AdjacencyDirection::Outgoing,
-                    Some(RelTypeId(2)),
-                    |entry| {
-                        entries.push(match entry {
-                            CanonicalAdjacencyEntry::Inline(record) => {
-                                assert!(legacy);
-                                assert_eq!(
-                                    record.properties.get("since"),
-                                    Some(&hawdb_core::Value::Int(record.id.0 as i64))
-                                );
-                                record.id
-                            }
-                            CanonicalAdjacencyEntry::CanonicalReference { relationship_id } => {
-                                assert!(!legacy);
-                                relationship_id
-                            }
-                        });
-                        Ok(CanonicalScanControl::Continue)
-                    },
-                )
-                .unwrap();
-            let mut keys = Vec::new();
-            reader
-                .scan_endpoint_inputs_control(
-                    NodeId(1),
-                    AdjacencyDirection::Outgoing,
-                    Some(RelTypeId(2)),
-                    |input| {
-                        keys.push((input.relationship_id, input.neighbor_id));
-                        Ok(CanonicalScanControl::Continue)
-                    },
-                )
-                .unwrap();
-            assert_eq!(entries.len(), 6);
-            // The deprecated record scan keeps its behaviour for inline
-            // entries, and refuses reference entries without poisoning the
-            // reader (#2161).
-            let mut records = Vec::new();
-            #[allow(deprecated)]
-            let deprecated = reader.scan_endpoint_control(
+        let manifest = CanonicalAdjacencyManifest::decode(
+            &output.resident_manifest.as_ref().unwrap().encode().unwrap(),
+        )
+        .unwrap();
+        let reader = CanonicalAdjacencyReader::open(
+            &path,
+            manifest,
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(1),
+            NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        let mut entries = Vec::new();
+        reader
+            .scan_endpoint_entries_control(
                 NodeId(1),
                 AdjacencyDirection::Outgoing,
                 Some(RelTypeId(2)),
-                |record| {
-                    records.push((record.id, record.properties.get("since").cloned()));
+                |entry| {
+                    let CanonicalAdjacencyEntry::CanonicalReference { relationship_id } = entry
+                    else {
+                        panic!("v10 adjacency must emit reference entries");
+                    };
+                    entries.push(relationship_id);
                     Ok(CanonicalScanControl::Continue)
                 },
-            );
-            if legacy {
-                deprecated.unwrap();
-                assert_eq!(
-                    records,
-                    (1..=6u64)
-                        .map(|id| (RelId(id), Some(hawdb_core::Value::Int(id as i64))))
-                        .collect::<Vec<_>>()
-                );
-            } else {
-                let error = deprecated.unwrap_err();
-                assert!(
-                    matches!(&error, CanonicalAdjacencyError::Source(message) if message.contains("reference entry") && message.contains("scan_endpoint_entries_control")),
-                    "{error}"
-                );
-                assert!(records.is_empty());
-                assert!(!reader.poisoned.load(Ordering::Acquire));
-                reader
-                    .scan_endpoint_inputs_control(
-                        NodeId(1),
-                        AdjacencyDirection::Outgoing,
-                        Some(RelTypeId(2)),
-                        |_| Ok(CanonicalScanControl::Continue),
-                    )
-                    .unwrap();
-            }
-            seen.push((entries, keys, fs::metadata(&path).unwrap().len()));
-        }
-        // Same entries and keys in both shapes; the new artifact is smaller.
-        assert_eq!(seen[0].0, seen[1].0);
-        assert_eq!(seen[0].1, seen[1].1);
-        assert!(seen[1].2 < seen[0].2, "{} !< {}", seen[1].2, seen[0].2);
+            )
+            .unwrap();
+        let mut keys = Vec::new();
+        reader
+            .scan_endpoint_inputs_control(
+                NodeId(1),
+                AdjacencyDirection::Outgoing,
+                Some(RelTypeId(2)),
+                |input| {
+                    keys.push((input.relationship_id, input.neighbor_id));
+                    Ok(CanonicalScanControl::Continue)
+                },
+            )
+            .unwrap();
+        assert_eq!(entries, (1..=6).map(RelId).collect::<Vec<_>>());
+        assert_eq!(
+            keys,
+            (1..=6)
+                .map(|id| (RelId(id), NodeId(10 + id)))
+                .collect::<Vec<_>>()
+        );
+        let mut records = Vec::new();
+        #[allow(deprecated)]
+        let deprecated = reader.scan_endpoint_control(
+            NodeId(1),
+            AdjacencyDirection::Outgoing,
+            Some(RelTypeId(2)),
+            |record| {
+                records.push(record.id);
+                Ok(CanonicalScanControl::Continue)
+            },
+        );
+        let error = deprecated.unwrap_err();
+        assert!(
+            matches!(&error, CanonicalAdjacencyError::Source(message) if message.contains("reference entry") && message.contains("scan_endpoint_entries_control")),
+            "{error}"
+        );
+        assert!(records.is_empty());
+        assert!(!reader.poisoned.load(Ordering::Acquire));
+        reader
+            .scan_endpoint_inputs_control(
+                NodeId(1),
+                AdjacencyDirection::Outgoing,
+                Some(RelTypeId(2)),
+                |_| Ok(CanonicalScanControl::Continue),
+            )
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v9_adjacency_surfaces_return_typed_unsupported_format() {
+        let root = test_path("v9-typed-refusal");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. v9 artifact header (`HAWDBADJACENCY01`)
+        let v9_artifact = root.join("adjacency.1.hawdb");
+        let mut header = Vec::new();
+        header.extend_from_slice(b"HAWDBADJACENCY01");
+        header.extend_from_slice(&1u64.to_le_bytes());
+        fs::write(&v9_artifact, &header).unwrap();
+        let err = validate_artifact_header(&v9_artifact, 1, header.len() as u64).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CanonicalAdjacencyError::UnsupportedFormat(
+                    StorageFormatError::UnsupportedVersion {
+                        format,
+                        found: 1,
+                        supported: 2,
+                    }
+                ) if format == CANONICAL_ADJACENCY_FORMAT
+            ),
+            "unexpected artifact error: {err:?}"
+        );
+        assert!(!error_requires_poison(&err));
+        assert_eq!(
+            hawdb_core::HawDBError::from_storage_error(err),
+            hawdb_core::HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::UnsupportedVersion {
+                    format: CANONICAL_ADJACENCY_FORMAT,
+                    found: 1,
+                    supported: 2,
+                }
+            )
+        );
+
+        // 2. v9 manifest header (`HAWDB_CANONICAL_ADJACENCY_MANIFEST_V1`)
+        let manifest_err =
+            CanonicalAdjacencyManifest::decode("HAWDB_CANONICAL_ADJACENCY_MANIFEST_V1\n")
+                .unwrap_err();
+        assert!(matches!(
+            manifest_err,
+            CanonicalAdjacencyError::UnsupportedFormat(StorageFormatError::UnsupportedVersion {
+                format,
+                found: 1,
+                supported: 2,
+            }) if format == CANONICAL_ADJACENCY_FORMAT
+        ));
+
+        // 3. v9 descriptor value (`SKADDS01`, 80 bytes)
+        let mut v9_desc = vec![0u8; 80];
+        v9_desc[..8].copy_from_slice(b"SKADDS01");
+        v9_desc[8..10].copy_from_slice(&1u16.to_le_bytes());
+        let desc_err = CanonicalAdjacencyBlockDescriptor::decode_descriptor_tree_entry(
+            &[0u8; DESCRIPTOR_KEY_BYTES],
+            &v9_desc,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            desc_err,
+            CanonicalAdjacencyError::UnsupportedFormat(StorageFormatError::UnsupportedVersion {
+                format,
+                found: 1,
+                supported: 2,
+            }) if format == CANONICAL_ADJACENCY_FORMAT
+        ));
+
+        // 4. v9 block header (`SKNADJ01`)
+        let mut v9_block = vec![0u8; 44];
+        v9_block[..8].copy_from_slice(b"SKNADJ01");
+        let block_err = decode_csr_block_for_fuzz(&v9_block).unwrap_err();
+        assert!(matches!(
+            block_err,
+            CanonicalAdjacencyError::UnsupportedFormat(StorageFormatError::UnsupportedVersion {
+                format,
+                found: 1,
+                supported: 2,
+            }) if format == CANONICAL_ADJACENCY_FORMAT
+        ));
+
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3269,37 +4135,27 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_units_adjacency_rejects_corrupt_spill_length_before_payload_allocation() {
+    fn checkpoint_units_adjacency_rejects_corrupt_spill_header_and_truncated_entry() {
         let root = test_path("checkpoint-spill-bound");
         fs::create_dir_all(&root).unwrap();
-        let path = root.join("spill.tmp");
+        let bad_header = root.join("bad-header.tmp");
+        fs::write(&bad_header, b"BADHDR00").unwrap();
+        assert!(matches!(
+            RunReader::open(&bad_header),
+            Err(CanonicalAdjacencyError::Corrupt(_))
+        ));
+
+        let truncated = root.join("truncated.tmp");
         {
-            let mut file = File::create(&path).unwrap();
+            let mut file = File::create(&truncated).unwrap();
             file.write_all(RUN_HEADER).unwrap();
-            write_entry(
-                &mut file,
-                &EncodedEntry {
-                    key: EntryKey {
-                        direction: direction_tag(AdjacencyDirection::Outgoing),
-                        endpoint: 1,
-                        rel_type: 1,
-                        neighbor: 2,
-                        rel_id: 1,
-                    },
-                    payload: Vec::new(),
-                },
-            )
-            .unwrap();
-            file.seek(SeekFrom::Start(
-                RUN_HEADER.len() as u64 + ENTRY_FIXED_BYTES - 4,
-            ))
-            .unwrap();
-            file.write_all(&u32::MAX.to_le_bytes()).unwrap();
+            file.write_all(&[direction_tag(AdjacencyDirection::Outgoing), 1, 2, 3])
+                .unwrap();
         }
-        let mut reader = RunReader::open(&path, CanonicalAdjacencyConfig::default()).unwrap();
+        let mut reader = RunReader::open(&truncated).unwrap();
         assert!(matches!(
             reader.next_key(),
-            Err(CanonicalAdjacencyError::Corrupt(_))
+            Err(CanonicalAdjacencyError::Io(_))
         ));
         drop(reader);
         fs::remove_dir_all(root).unwrap();
@@ -3311,21 +4167,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let path = root.join("adjacency.hawdb");
-        // Entries carry no inline relationship payload (#2161), so the block
-        // and spill bounds are small enough to still split this tiny input.
         let config = CanonicalAdjacencyConfig {
             memory_budget_bytes: NonZeroU64::new(128).unwrap(),
-            target_block_bytes: NonZeroU64::new(96).unwrap(),
+            target_block_bytes: NonZeroU64::new(60).unwrap(),
             max_merge_fan_in: NonZeroUsize::new(2).unwrap(),
             dense_degree_threshold: NonZeroUsize::new(4).unwrap(),
             ..CanonicalAdjacencyConfig::default()
         };
         let relationships = vec![
-            relationship(7, 1, 17, 3),
-            relationship(2, 1, 12, 3),
-            relationship(9, 2, 19, 3),
-            relationship(1, 1, 11, 3),
-            relationship(5, 1, 15, 3),
+            relationship(7, 1, 1700, 3),
+            relationship(2, 1, 1200, 3),
+            relationship(9, 2, 1900, 3),
+            relationship(1, 1, 1100, 3),
+            relationship(5, 1, 1500, 3),
+            relationship(8, 1, 1800, 3),
+            relationship(6, 1, 1600, 3),
         ];
         let output = CanonicalAdjacencyWriter::new(config)
             .write_fallible(
@@ -3336,11 +4192,11 @@ mod tests {
             .unwrap();
         assert!(output.descriptor_tree.is_none());
         assert!(output.report.spill_run_count > 1);
-        // One sparse block per single-entry endpoint (endpoint 2 outgoing and
-        // the five incoming endpoints); endpoint 1's four outgoing entries
-        // are dense and split across two blocks.
-        assert_eq!(output.report.sparse_block_count, 6);
-        assert_eq!(output.report.dense_block_count, 2);
+        // Endpoint 1 outgoing is dense (>= 4) and splits across multiple blocks;
+        // sparse runs pack into CSR blocks (fewer than 1 block per run).
+        assert!(output.report.sparse_block_count >= 2);
+        assert!(output.report.sparse_block_count < 8);
+        assert!(output.report.dense_block_count >= 2);
         let resident_manifest = output
             .resident_manifest
             .as_ref()
@@ -3369,10 +4225,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(control, CanonicalScanControl::Continue);
-        assert_eq!(ids, vec![1, 2, 5, 7]);
-        assert_eq!(report.records_decoded, 4);
-        assert_eq!(report.blocks_read, 2);
-        assert_eq!(report.dense_blocks_read, 2);
+        assert_eq!(ids, vec![1, 2, 5, 6, 7, 8]);
+        assert_eq!(report.records_decoded, 6);
+        assert_eq!(report.blocks_read, output.report.dense_block_count);
+        assert_eq!(report.dense_blocks_read, output.report.dense_block_count);
         assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
             .unwrap()
             .file_name()
@@ -3387,19 +4243,24 @@ mod tests {
             block_id: BLOCK_ID_BASE,
             direction: AdjacencyDirection::Outgoing,
             layout: AdjacencyLayout::Sparse,
-            endpoint: NodeId(9),
-            rel_type: RelTypeId(3),
-            min_neighbor: NodeId(10),
-            max_neighbor: NodeId(20),
+            first_endpoint: NodeId(9),
+            first_rel_type: RelTypeId(3),
+            first_neighbor: NodeId(10),
+            last_endpoint: NodeId(12),
+            last_rel_type: RelTypeId(4),
+            last_neighbor: NodeId(20),
+            run_count: 3,
             offset: 48,
             length: NonZeroU64::new(512).unwrap(),
             content_digest: ContentDigest(17),
-            record_count: 4,
+            record_count: 7,
         };
         let mut second = first.clone();
         second.block_id += 1;
-        second.min_neighbor = NodeId(21);
-        second.max_neighbor = NodeId(30);
+        second.first_endpoint = NodeId(13);
+        second.last_endpoint = NodeId(15);
+        second.first_neighbor = NodeId(21);
+        second.last_neighbor = NodeId(30);
         assert!(first.descriptor_tree_key() < second.descriptor_tree_key());
         assert_eq!(
             CanonicalAdjacencyBlockDescriptor::decode_descriptor_tree_entry(
@@ -3723,5 +4584,330 @@ mod tests {
         ));
         assert!(!admission_reader.is_poisoned());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn csr_round_trip_property_random_graphs_hubs_u64_max_and_skip_boundaries() {
+        let root = test_path("csr-round-trip");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Build a rich graph:
+        // - 250 sparse endpoints crossing multiple 32-run skip boundaries inside 16 KiB blocks
+        // - a dense hub (NodeId(500)) with 240 outgoing edges across 2 rel types
+        // - extreme u64 boundaries: NodeId(0), NodeId(u64::MAX), RelId(0), RelId(u64::MAX), parallel edges
+        let mut rels = Vec::new();
+        let mut next_rel_id = 1u64;
+        for ep in 1..=250u64 {
+            let deg = (next_u64() % 4) + 1;
+            for _ in 0..deg {
+                let target = (next_u64() % 300) + 1;
+                let rel_type = (next_u64() % 5) as u32;
+                rels.push(relationship(next_rel_id, ep, target, rel_type));
+                next_rel_id += 1;
+            }
+        }
+        // Dense hub
+        for idx in 0..240u64 {
+            rels.push(relationship(
+                next_rel_id + idx,
+                500,
+                1_000 + (idx % 180), // includes parallel edges to same neighbor
+                (idx % 2) as u32,
+            ));
+        }
+        // Extreme u64 boundary ids
+        rels.push(relationship(0, 0, u64::MAX, 0));
+        rels.push(relationship(u64::MAX, u64::MAX, 0, u32::MAX));
+        rels.push(relationship(u64::MAX - 1, u64::MAX, u64::MAX, 7));
+
+        // Build expected map for both directions
+        type ExpectedAdj = BTreeMap<(u8, u64), Vec<(u32, u64, u64)>>;
+        let mut expected: ExpectedAdj = BTreeMap::new();
+        for rel in &rels {
+            expected
+                .entry((direction_tag(AdjacencyDirection::Outgoing), rel.source.0))
+                .or_default()
+                .push((rel.rel_type.0, rel.target.0, rel.id.0));
+            expected
+                .entry((direction_tag(AdjacencyDirection::Incoming), rel.target.0))
+                .or_default()
+                .push((rel.rel_type.0, rel.source.0, rel.id.0));
+        }
+        for list in expected.values_mut() {
+            list.sort();
+        }
+
+        let config = CanonicalAdjacencyConfig {
+            target_block_bytes: NonZeroU64::new(1024).unwrap(),
+            dense_degree_threshold: NonZeroUsize::new(64).unwrap(),
+            ..CanonicalAdjacencyConfig::default()
+        };
+        let resident_path = root.join("resident.hawdb");
+        let resident_out = CanonicalAdjacencyWriter::new(config)
+            .write_fallible(
+                &resident_path,
+                ManifestGeneration(11),
+                rels.iter().cloned().map(Ok),
+            )
+            .unwrap();
+        assert!(resident_out.report.dense_block_count >= 2);
+        assert!(resident_out.report.sparse_block_count >= 2);
+        let manifest = CanonicalAdjacencyManifest::decode(
+            &resident_out
+                .resident_manifest
+                .as_ref()
+                .unwrap()
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        let resident_reader = CanonicalAdjacencyReader::open(
+            &resident_path,
+            manifest,
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(11),
+            NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        let demand_path = root.join("demand.hawdb");
+        let descriptor_paths = GraphDescriptorTreePaths::new(
+            root.join("desc.pages.hawdb"),
+            root.join("desc.root.hawdb"),
+        );
+        let descriptor_config = GraphDescriptorTreeBuildConfig::default();
+        let demand_out = CanonicalAdjacencyWriter::new(config)
+            .write_fallible_with_descriptor_tree(
+                &demand_path,
+                descriptor_paths.clone(),
+                ManifestGeneration(11),
+                11,
+                descriptor_config,
+                rels.iter().cloned().map(Ok),
+            )
+            .unwrap();
+        let root_reader = GraphDescriptorTreeRootReader::open_bound(
+            descriptor_paths,
+            demand_out
+                .descriptor_tree
+                .as_ref()
+                .unwrap()
+                .generation_artifacts(),
+            descriptor_config,
+        )
+        .unwrap();
+        let demand_reader = CanonicalAdjacencyReader::open_demand_paged(
+            &demand_path,
+            demand_out.generation_artifacts().unwrap(),
+            root_reader,
+            descriptor_config,
+            Arc::new(SegmentCache::new(1024 * 1024)),
+            StoreId(12),
+            NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+        )
+        .unwrap();
+
+        // Verify every endpoint (present and absent) across both readers,
+        // both with rel_type=None and rel_type=Some(_), inside DescriptorLeafScope.
+        let _leaf_scope = crate::graph_descriptor_tree::DescriptorLeafScope::enter();
+        let mut retained_hits = 0u64;
+        let test_nodes: Vec<u64> = (0..=260)
+            .chain([499, 500, 501, 1_000, 1_050, u64::MAX - 1, u64::MAX])
+            .collect();
+        for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
+            let dir_tag = direction_tag(direction);
+            for &node in &test_nodes {
+                let want = expected.get(&(dir_tag, node)).cloned().unwrap_or_default();
+                let mut got_resident = Vec::new();
+                resident_reader
+                    .scan_endpoint_inputs_control(NodeId(node), direction, None, |input| {
+                        got_resident.push((
+                            input.rel_type.0,
+                            input.neighbor_id.0,
+                            input.relationship_id.0,
+                        ));
+                        Ok(CanonicalScanControl::Continue)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    got_resident, want,
+                    "resident mismatch dir={dir_tag} node={node}"
+                );
+
+                let mut got_demand = Vec::new();
+                let (report, _) = demand_reader
+                    .scan_endpoint_inputs_control(NodeId(node), direction, None, |input| {
+                        got_demand.push((
+                            input.rel_type.0,
+                            input.neighbor_id.0,
+                            input.relationship_id.0,
+                        ));
+                        Ok(CanonicalScanControl::Continue)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    got_demand, want,
+                    "demand mismatch dir={dir_tag} node={node}"
+                );
+                retained_hits += report.descriptor_retained_leaf_hits;
+
+                // Also verify filtered rel_type queries
+                for rt in [0u32, 1, 2, 4, 7, u32::MAX] {
+                    let want_rt: Vec<_> =
+                        want.iter().copied().filter(|(r, _, _)| *r == rt).collect();
+                    let mut got_rt = Vec::new();
+                    demand_reader
+                        .scan_endpoint_inputs_control(
+                            NodeId(node),
+                            direction,
+                            Some(RelTypeId(rt)),
+                            |input| {
+                                got_rt.push((
+                                    input.rel_type.0,
+                                    input.neighbor_id.0,
+                                    input.relationship_id.0,
+                                ));
+                                Ok(CanonicalScanControl::Continue)
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        got_rt, want_rt,
+                        "filtered mismatch dir={dir_tag} node={node} rt={rt}"
+                    );
+                }
+            }
+        }
+        assert!(
+            retained_hits > 100,
+            "sequential CSR scans inside DescriptorLeafScope must retain leaves: {retained_hits}"
+        );
+        resident_reader.deep_scrub().unwrap();
+        demand_reader.deep_scrub().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn csr_corruption_and_decoder_fuzz_fail_closed_without_panic() {
+        fn build_sample_csr_block() -> Vec<u8> {
+            let mut pending = PendingCsrBlock::default();
+            for ep in 1..=96u64 {
+                pending
+                    .append_run(
+                        AdjacencyDirection::Outgoing,
+                        NodeId(ep * 3),
+                        RelTypeId((ep % 4) as u32),
+                        &[(ep * 10, ep * 100), (ep * 10 + 5, ep * 100 + 7)],
+                    )
+                    .unwrap();
+            }
+            let mut skip_buf = Vec::with_capacity(pending.skip_entries.len() * SKIP_ENTRY_BYTES);
+            for skip in &pending.skip_entries {
+                skip_buf.extend_from_slice(&skip.endpoint.to_le_bytes());
+                skip_buf.extend_from_slice(&skip.rel_type.to_le_bytes());
+                skip_buf.extend_from_slice(&skip.run_offset.to_le_bytes());
+            }
+            let body_len = (skip_buf.len() + pending.runs_buf.len()) as u32;
+            let mut block = Vec::with_capacity(BLOCK_HEADER_BYTES + body_len as usize);
+            block.extend_from_slice(BLOCK_MAGIC);
+            block.extend_from_slice(&BLOCK_FORMAT_VERSION.to_le_bytes());
+            block.push(direction_tag(AdjacencyDirection::Outgoing));
+            block.push(layout_tag(AdjacencyLayout::Sparse));
+            block.extend_from_slice(&1u64.to_le_bytes());
+            block.extend_from_slice(&BLOCK_ID_BASE.to_le_bytes());
+            block.extend_from_slice(&pending.run_count.to_le_bytes());
+            block.extend_from_slice(&pending.entry_count.to_le_bytes());
+            block.extend_from_slice(&body_len.to_le_bytes());
+            let mut crc = Crc32cHasher::new();
+            crc.update(&block[..40]);
+            crc.update(&skip_buf);
+            crc.update(&pending.runs_buf);
+            block.extend_from_slice(&crc.finish_u32().to_le_bytes());
+            block.extend_from_slice(&skip_buf);
+            block.extend_from_slice(&pending.runs_buf);
+            block
+        }
+
+        fn recompute_crc(block: &mut [u8]) {
+            if block.len() >= BLOCK_HEADER_BYTES {
+                let mut crc = Crc32cHasher::new();
+                crc.update(&block[..40]);
+                crc.update(&block[BLOCK_HEADER_BYTES..]);
+                block[40..44].copy_from_slice(&crc.finish_u32().to_le_bytes());
+            }
+        }
+
+        let valid = build_sample_csr_block();
+        assert_eq!(decode_csr_block_for_fuzz(&valid).unwrap(), 192);
+
+        // 1. Every truncation prefix must fail closed.
+        for len in 0..valid.len() {
+            assert!(
+                decode_csr_block_for_fuzz(&valid[..len]).is_err(),
+                "truncated length {len} unexpectedly accepted"
+            );
+        }
+
+        // 2. Single-bit flip at every byte offset must fail closed (CRC or header).
+        for offset in 0..valid.len() {
+            let mut mutated = valid.clone();
+            mutated[offset] ^= 0x01;
+            assert!(
+                decode_csr_block_for_fuzz(&mutated).is_err(),
+                "bitflip at offset {offset} unexpectedly accepted"
+            );
+        }
+
+        // 3. Bad skip offset with recomputed valid CRC must fail closed.
+        let mut bad_skip = valid.clone();
+        bad_skip[BLOCK_HEADER_BYTES + 12..BLOCK_HEADER_BYTES + 16]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        recompute_crc(&mut bad_skip);
+        assert!(decode_csr_block_for_fuzz(&bad_skip).is_err());
+
+        // 4. Trailing byte with updated body_len and valid CRC must fail closed.
+        let mut trailing = valid.clone();
+        trailing.push(0x00);
+        let new_body_len = (trailing.len() - BLOCK_HEADER_BYTES) as u32;
+        trailing[36..40].copy_from_slice(&new_body_len.to_le_bytes());
+        recompute_crc(&mut trailing);
+        assert!(decode_csr_block_for_fuzz(&trailing).is_err());
+
+        // 5. Bounded arbitrary-bytes + valid-CRC mutated-body fuzzing: must never panic.
+        let mut rng = 0xd1b5_4a32_d192_ed03u64;
+        let mut next_u64 = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng
+        };
+        for _ in 0..1_500 {
+            let len = (next_u64() % 256) as usize;
+            let mut buf = vec![0u8; len];
+            for byte in &mut buf {
+                *byte = (next_u64() >> 56) as u8;
+            }
+            let _ = decode_csr_block_for_fuzz(&buf);
+        }
+        for _ in 0..1_000 {
+            let mut mutated = valid.clone();
+            let edits = (next_u64() % 4) + 1;
+            for _ in 0..edits {
+                let idx = BLOCK_HEADER_BYTES
+                    + (next_u64() as usize % (mutated.len() - BLOCK_HEADER_BYTES));
+                mutated[idx] ^= ((next_u64() >> 56) as u8) | 1;
+            }
+            recompute_crc(&mut mutated);
+            let _ = decode_csr_block_for_fuzz(&mutated);
+        }
     }
 }

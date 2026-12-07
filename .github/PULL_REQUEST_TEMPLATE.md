@@ -48,6 +48,7 @@ merge (CONTRIBUTING.md, TLA+ model changes). -->
 - [ ] Persistence / recovery / concurrency tests
 - [ ] Differential or local fuzz tests
 - [ ] Benchmark or resource measurements
+- [ ] Affected macOS checks run locally (revision, commands, OS/architecture, results and any coverage gaps below)
 - [ ] Manual verification (steps and results below)
 - [ ] Documentation / template validation only (reason below)
 

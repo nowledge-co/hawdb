@@ -143,8 +143,8 @@ cargo clippy --locked --manifest-path bindings/node/Cargo.toml --all-targets --a
 
 ## Prebuilt packages and publishing
 
-The Node Bindings workflow builds and tests macOS arm64/x64, Linux glibc
-arm64/x64, and Windows x64. Each `@nowledge/hawdb-node-<platform>` package owns
+A manual Node Bindings run builds and tests macOS arm64/x64, Linux glibc
+arm64/x64, and Windows x64. PR and main-push runs cover Linux and Windows. Each `@nowledge/hawdb-node-<platform>` package owns
 one `hawdb.node`; the portable root package pins the matching optional
 dependencies at exactly its version. There is no install-time compilation or
 download script. Missing packages, unsupported platforms and version drift

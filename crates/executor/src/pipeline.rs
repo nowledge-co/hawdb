@@ -31,6 +31,13 @@ pub enum BatchControl {
     Stop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilteredBatchControl {
+    Accepted,
+    Rejected,
+    Stop,
+}
+
 pub type BindingBatch = Vec<Binding>;
 
 pub(crate) fn batch_row_budget_error(bytes: usize, budget: usize) -> HawDBError {
@@ -572,6 +579,48 @@ impl AccountedBindingBatch {
         self.consume_or_grow_slot();
         self.bindings.push(binding);
         Ok(BatchControl::Continue)
+    }
+
+    /// The caller previews the final row while values remain borrowed. Never
+    /// invoke the ownership conversion before its complete output admission.
+    /// When `accept` rejects the row or fails, the owned row is dropped and its
+    /// reserved output bytes are released without consuming a batch slot.
+    pub(crate) fn push_generated_if(
+        &mut self,
+        bytes: usize,
+        create: impl FnOnce() -> Binding,
+        accept: impl FnOnce(&Binding) -> Result<bool>,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<FilteredBatchControl> {
+        self.check_row_size(bytes)?;
+        let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
+        if self.tracker.would_exceed(net_bytes)
+            && !self.bindings.is_empty()
+            && self.emit(emit)? == BatchControl::Stop
+        {
+            return Ok(FilteredBatchControl::Stop);
+        }
+        let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
+        self.tracker.try_charge(net_bytes)?;
+        let binding = create();
+        debug_assert_eq!(binding_memory_bytes(&binding), bytes);
+        match accept(&binding) {
+            Ok(true) => {
+                self.consume_or_grow_slot();
+                self.bindings.push(binding);
+                Ok(FilteredBatchControl::Accepted)
+            }
+            Ok(false) => {
+                drop(binding);
+                self.tracker.release(net_bytes);
+                Ok(FilteredBatchControl::Rejected)
+            }
+            Err(error) => {
+                drop(binding);
+                self.tracker.release(net_bytes);
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn would_exceed_payload(&self, bytes: usize) -> bool {
