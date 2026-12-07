@@ -22,7 +22,7 @@ use hawdb_integrity::{Crc32cHasher, IntegrityHasher, Sha256Digest, SHA256_BYTES}
 use std::fmt::{self, Display, Formatter};
 
 pub const BLOCK_MAGIC: &[u8; 8] = b"SKNBLK01";
-pub const BLOCK_FORMAT_VERSION: u16 = 1;
+pub const BLOCK_FORMAT_VERSION: u16 = 2;
 pub const BLOCK_HEADER_BYTES: usize = 80;
 pub const BLOCK_DIGEST_BYTES: usize = SHA256_BYTES;
 pub const DEFAULT_CHECKPOINT_BLOCK_TARGET_BYTES: u64 = 2 * 1024 * 1024;

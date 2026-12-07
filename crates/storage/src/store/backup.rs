@@ -368,9 +368,12 @@ pub(super) fn validate_backup_files(
                 .map_err(HawDBError::from_storage_error)?,
             }
         };
-        reader
-            .deep_scrub()
-            .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+        reader.deep_scrub().map_err(|error| match error {
+            hawdb_storage::canonical::CanonicalSegmentError::UnsupportedFormat(format) => {
+                HawDBError::UnsupportedStorageFormat(format)
+            }
+            other => HawDBError::StorageIntegrity(other.to_string()),
+        })?;
     }
     if let Some(binding) = manifest.canonical_adjacency_generation_artifacts {
         let graph_generation = binding.generation;

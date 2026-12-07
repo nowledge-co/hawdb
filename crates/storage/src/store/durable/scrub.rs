@@ -405,9 +405,12 @@ impl DurableStore {
                         .to_string(),
                 ));
             }
-            reader
-                .deep_scrub()
-                .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+            reader.deep_scrub().map_err(|error| match error {
+                hawdb_storage::canonical::CanonicalSegmentError::UnsupportedFormat(format) => {
+                    HawDBError::UnsupportedStorageFormat(format)
+                }
+                other => HawDBError::StorageIntegrity(other.to_string()),
+            })?;
         }
 
         if let Some(binding) = manifest.canonical_adjacency_generation_artifacts {
