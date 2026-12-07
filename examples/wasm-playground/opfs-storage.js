@@ -20,6 +20,7 @@ export const MANIFEST_FILENAME = "manifest.hawdb";
 export const SLOT_FILENAMES = Object.freeze(["slot-a.hawdb", "slot-b.hawdb"]);
 export const MANIFEST_MAGIC = "HWOPFS01";
 export const MANIFEST_RECORD_BYTES = 32;
+export const MANIFEST_TOTAL_BYTES = MANIFEST_RECORD_BYTES * 2;
 export const DEFAULT_OPEN_LOCK_WAIT_MS = 3000;
 export const DEFAULT_CLEANUP_LOCK_WAIT_MS = 15000;
 export const LOCK_RETRY_INTERVAL_MS = 100;
@@ -245,6 +246,13 @@ export async function openOpfsStore({
     return null;
   }
 
+  function isAllZero(bytes) {
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      if (bytes[i] !== 0) return false;
+    }
+    return true;
+  }
+
   return {
     get generation() {
       return generation;
@@ -268,20 +276,32 @@ export async function openOpfsStore({
         return { snapshot: null, generation, activeSlot, salvaged: false };
       }
 
-      const candidates = [];
-      for (const offset of [0, MANIFEST_RECORD_BYTES]) {
-        if (manifestBytes.byteLength >= offset + MANIFEST_RECORD_BYTES) {
-          const parsed = decodeManifestSlot(
-            manifestBytes.subarray(offset, offset + MANIFEST_RECORD_BYTES),
-          );
-          if (parsed) candidates.push(parsed);
+      const records = [];
+      let invalidRecords = 0;
+      let zeroRecords = 0;
+      for (let slotIndex = 0; slotIndex < 2; slotIndex += 1) {
+        const offset = slotIndex * MANIFEST_RECORD_BYTES;
+        if (manifestBytes.byteLength < offset + MANIFEST_RECORD_BYTES) {
+          invalidRecords += 1;
+          continue;
+        }
+        const slice = manifestBytes.subarray(offset, offset + MANIFEST_RECORD_BYTES);
+        if (isAllZero(slice)) {
+          zeroRecords += 1;
+          continue;
+        }
+        const parsed = decodeManifestSlot(slice);
+        if (parsed && Number(parsed.generation % 2n) === slotIndex) {
+          records.push({ ...parsed, manifestSlot: slotIndex });
+        } else {
+          invalidRecords += 1;
         }
       }
-      candidates.sort((left, right) => (
+      records.sort((left, right) => (
         left.generation === right.generation ? 0 : (right.generation > left.generation ? 1 : -1)
       ));
 
-      if (candidates.length === 0) {
+      if (records.length === 0) {
         const error = new Error(
           "OPFS manifest is non-empty, but no valid manifest record could be decoded. " +
             "Data was not wiped; choose Clear OPFS to reset persistent storage.",
@@ -290,7 +310,74 @@ export async function openOpfsStore({
         throw error;
       }
 
-      const newest = candidates[0];
+      // Only two non-empty manifest layouts are provably clean:
+      // 1) Exact 64-byte file after generation 1: slot 0 [0..32] is all-zero
+      //    (provably unused) and slot 1 [32..64] holds valid generation 1.
+      // 2) Exact 64-byte file after generation >= 2: both alternating slots hold
+      //    valid consecutive generations (N and N-1).
+      // Any other non-empty invalid record, unexpected manifest size, or zeroed
+      // slot alongside generation >= 2 could represent a damaged or torn newer
+      // acknowledged generation and MUST fail closed unless explicit read-only
+      // salvage is requested.
+      const hasUnexpectedSize = manifestBytes.byteLength !== MANIFEST_TOTAL_BYTES;
+      const isProvablyGen1Only =
+        records.length === 1 &&
+        zeroRecords === 1 &&
+        records[0].generation === 1n &&
+        records[0].manifestSlot === 1;
+      const isValidTwoRecordPair =
+        records.length === 2 &&
+        records[0].generation === records[1].generation + 1n;
+      const manifestClean =
+        !hasUnexpectedSize &&
+        invalidRecords === 0 &&
+        (isProvablyGen1Only || isValidTwoRecordPair);
+
+      if (!manifestClean) {
+        let salvageCandidate = null;
+        for (const candidate of records) {
+          const candidateBytes = readVerifiedSlot(candidate);
+          if (candidateBytes !== null) {
+            salvageCandidate = { record: candidate, bytes: candidateBytes };
+            break;
+          }
+        }
+        if (allowSalvagePrevious) {
+          if (!salvageCandidate) {
+            const error = new Error(
+              "OPFS manifest contains a damaged or unexpected record and no valid snapshot " +
+                "is available to salvage. Both slots and manifest were retained.",
+            );
+            error.code = "OPFS_NO_SALVAGEABLE_SNAPSHOT";
+            throw error;
+          }
+          generation = salvageCandidate.record.generation;
+          activeSlot = salvageCandidate.record.activeSlot;
+          salvagedReadOnly = true;
+          return {
+            snapshot: salvageCandidate.bytes,
+            generation,
+            activeSlot,
+            salvaged: true,
+            readOnly: true,
+            corruptGeneration: null,
+          };
+        }
+        const salvageHint = salvageCandidate
+          ? ` Intact generation ${salvageCandidate.record.generation} can only be opened via explicit read-only salvage.`
+          : " No intact snapshot is available to salvage.";
+        const error = new Error(
+          "OPFS manifest contains a damaged or unexpected record that may represent a newer committed generation. " +
+            `Refusing to silently fall back to an older generation; both slots and manifest were retained.${salvageHint}`,
+        );
+        error.code = "OPFS_MANIFEST_RECORD_CORRUPT";
+        error.salvageableGeneration = salvageCandidate
+          ? salvageCandidate.record.generation.toString()
+          : null;
+        throw error;
+      }
+
+      const newest = records[0];
       const newestBytes = readVerifiedSlot(newest);
       if (newestBytes !== null) {
         generation = newest.generation;
@@ -303,7 +390,7 @@ export async function openOpfsStore({
       // or corrupt slot. Never silently open an older generation because corruption
       // of an acknowledged generation cannot be distinguished from a torn write.
       let validOlder = null;
-      for (const older of candidates.slice(1)) {
+      for (const older of records.slice(1)) {
         const olderBytes = readVerifiedSlot(older);
         if (olderBytes !== null) {
           validOlder = { record: older, bytes: olderBytes };

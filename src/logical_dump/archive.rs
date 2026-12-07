@@ -20,6 +20,12 @@ const ARCHIVE_FORMAT_VERSION: u16 = 1;
 const MAX_ARCHIVE_FILES: usize = 65_536;
 
 pub(super) fn encode_archive(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+    if files.len() > MAX_ARCHIVE_FILES {
+        return Err(HawDBError::Storage(format!(
+            "logical dump archive has {} files, above the {MAX_ARCHIVE_FILES}-file limit",
+            files.len()
+        )));
+    }
     let count = u32::try_from(files.len()).map_err(|_| {
         HawDBError::Storage("logical dump archive exceeds maximum file count".into())
     })?;
@@ -308,5 +314,89 @@ mod tests {
             decode_archive(&append_crc(traversal)),
             Err(HawDBError::StorageIntegrity(_))
         ));
+    }
+
+    #[test]
+    fn archive_enforces_max_file_count_boundary_on_encode_and_decode() {
+        let mut files = BTreeMap::new();
+        for index in 0..MAX_ARCHIVE_FILES {
+            files.insert(format!("data/f{index:05}.bin"), Vec::new());
+        }
+        let encoded = encode_archive(&files).expect("exact MAX_ARCHIVE_FILES must encode");
+        let decoded = decode_archive(&encoded).expect("exact MAX_ARCHIVE_FILES must decode");
+        assert_eq!(decoded.len(), MAX_ARCHIVE_FILES);
+
+        files.insert(format!("data/f{MAX_ARCHIVE_FILES:05}.bin"), Vec::new());
+        let err = encode_archive(&files)
+            .expect_err("MAX_ARCHIVE_FILES + 1 must fail explicitly on encode");
+        assert!(
+            matches!(err, HawDBError::Storage(ref msg) if msg.contains("65537") && msg.contains("65536")),
+            "unexpected error for oversized archive encode: {err:?}"
+        );
+
+        let mut crafted_oversized = Vec::new();
+        crafted_oversized.extend_from_slice(ARCHIVE_MAGIC);
+        crafted_oversized.extend_from_slice(&((MAX_ARCHIVE_FILES + 1) as u32).to_le_bytes());
+        assert!(matches!(
+            decode_archive(&append_crc(crafted_oversized)),
+            Err(HawDBError::StorageIntegrity(_))
+        ));
+    }
+
+    #[test]
+    fn archive_export_boundary_verifies_and_imports_at_limit_and_refuses_next_size() {
+        use crate::logical_dump::LogicalDumpOptions;
+
+        let mut source = Database::new();
+        source
+            .query_sql("CREATE TABLE items (id BIGINT PRIMARY KEY)")
+            .unwrap();
+        // schema.json + manifest.json + 65,534 1-record data files = 65,536 (MAX_ARCHIVE_FILES).
+        let max_data_files = MAX_ARCHIVE_FILES - 2;
+        let batch_size = 1000usize;
+        for start in (0..max_data_files).step_by(batch_size) {
+            let end = (start + batch_size).min(max_data_files);
+            let mut sql = String::from("INSERT INTO items (id) VALUES ");
+            for id in start..end {
+                if id > start {
+                    sql.push(',');
+                }
+                use std::fmt::Write as _;
+                let _ = write!(sql, "({id})");
+            }
+            source.query_sql(&sql).unwrap();
+        }
+
+        let options = LogicalDumpOptions {
+            file_records: std::num::NonZeroUsize::new(1).unwrap(),
+            ..LogicalDumpOptions::default()
+        };
+        let (archive, export_report) = source
+            .export_logical_dump_archive_with_options(&options)
+            .expect("export at exact MAX_ARCHIVE_FILES must succeed");
+        assert_eq!(export_report.table_row_count, max_data_files as u64);
+
+        let verify_report = verify_logical_dump_archive(&archive)
+            .expect("archive exported at exact MAX_ARCHIVE_FILES must verify");
+        assert_eq!(verify_report.manifest_sha256, export_report.manifest_sha256);
+        assert_eq!(verify_report.table_row_count, max_data_files as u64);
+
+        let (_, import_report) =
+            Database::import_logical_dump_archive_with_config(&archive, DatabaseConfig::default())
+                .expect("archive exported at exact MAX_ARCHIVE_FILES must import");
+        assert_eq!(import_report.manifest_sha256, export_report.manifest_sha256);
+        assert_eq!(import_report.table_row_count, max_data_files as u64);
+
+        // One more row produces 65,537 archive entries and must fail explicitly on export.
+        source
+            .query_sql(&format!("INSERT INTO items (id) VALUES ({max_data_files})"))
+            .unwrap();
+        let err = source
+            .export_logical_dump_archive_with_options(&options)
+            .expect_err("export above MAX_ARCHIVE_FILES must fail explicitly");
+        assert!(
+            matches!(err, HawDBError::Storage(ref msg) if msg.contains("65537") && msg.contains("65536")),
+            "unexpected error for oversized archive export: {err:?}"
+        );
     }
 }

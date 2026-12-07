@@ -144,14 +144,20 @@ or COOP/COEP headers:
   payload CRC32, and header CRC32). Mutations only export and commit when
   `QueryBridge.commitEpoch()` advances; read-only queries write zero bytes.
   Each commit writes and flushes the inactive slot before flushing the next
-  alternating manifest slot. On reopen, recovery validates the highest
-  checksum-valid manifest record: if the newer 32-byte manifest record itself
-  was torn (invalid header CRC32), recovery opens the intact older record. If
-  the newest manifest record is checksum-valid but its referenced slot fails
-  length or CRC32 validation, normal open **fails closed**
-  (`OPFS_NEWEST_SLOT_CORRUPT`) rather than silently falling back to an older
-  generation, retaining `manifest.hawdb` and both slots untouched. An intact
-  older generation is exposed only via an explicit read-only salvage action
+  alternating manifest slot. On reopen, recovery accepts only provably clean
+  manifest layouts: either an empty 0-byte manifest, an exact 64-byte
+  generation-1 manifest where slot 0 (`[0..32]`) is all-zero (provably unused)
+  and slot 1 (`[32..64]`) holds valid generation 1, or an exact 64-byte
+  manifest where both alternating records decode cleanly as consecutive
+  generations (`N` and `N-1`). Any non-empty invalid manifest record,
+  unexpected manifest file length, or zeroed slot alongside `generation >= 2`
+  could represent a damaged or torn acknowledged generation, so normal open
+  **fails closed** (`OPFS_MANIFEST_RECORD_CORRUPT`) rather than silently
+  rolling back to an older generation. Likewise, if a clean manifest's newest
+  record points to a slot that fails length or CRC32 validation, normal open
+  **fails closed** (`OPFS_NEWEST_SLOT_CORRUPT`). In both cases `manifest.hawdb`
+  and both slots are retained byte-for-byte untouched, and any intact older
+  generation is exposed only via an explicit read-only salvage action
   (`recoverOlder: true` / **Recover older snapshot**), which refuses mutations
   (`OPFS_SALVAGE_READ_ONLY`) so retained evidence is never overwritten. If a
   non-empty manifest has no valid record at all, open fails closed

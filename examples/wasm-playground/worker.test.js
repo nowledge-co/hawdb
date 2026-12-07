@@ -539,7 +539,7 @@ function createFakeLocks() {
   };
 }
 
-test("OPFS dual-slot store fails closed on valid newer manifest with corrupt slot, supports explicit read-only salvage, and recovers from torn manifest record", async () => {
+test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails closed on corrupt slot or manifest record, and requires explicit read-only salvage", async () => {
   const { rootNode, root } = createFakeOpfsRoot();
 
   // Manifest slot codec rejects header corruption and invalid slots.
@@ -566,10 +566,21 @@ test("OPFS dual-slot store fails closed on valid newer manifest with corrupt slo
   const commit1 = store1.commit(snap1);
   assert.equal(commit1.generation, 1n);
   assert.equal(commit1.activeSlot, 0);
-  const commit2 = store1.commit(snap2);
+  store1.close();
+
+  // After generation 1 only, slot 0 [0..32] is provably unused all-zero and slot 1 [32..64]
+  // holds generation 1: normal reopen succeeds cleanly.
+  const storeGen1 = await openOpfsStore({ rootDirectory: root });
+  const loaded1 = storeGen1.load();
+  assert.equal(loaded1.generation, 1n);
+  assert.equal(loaded1.activeSlot, 0);
+  assert.equal(loaded1.salvaged, false);
+  assert.deepEqual(loaded1.snapshot, snap1);
+
+  const commit2 = storeGen1.commit(snap2);
   assert.equal(commit2.generation, 2n);
   assert.equal(commit2.activeSlot, 1);
-  store1.close();
+  storeGen1.close();
 
   // Clean reopen loads generation 2.
   const store2 = await openOpfsStore({ rootDirectory: root });
@@ -586,6 +597,7 @@ test("OPFS dual-slot store fails closed on valid newer manifest with corrupt slo
   const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
   const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
   const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
+  const savedManifest = manifestNode.bytes.slice();
   const savedSlotB = slotBNode.bytes.slice();
   slotBNode.bytes[0] ^= 0xff;
   const beforeManifest = manifestNode.bytes.slice();
@@ -637,15 +649,66 @@ test("OPFS dual-slot store fails closed on valid newer manifest with corrupt slo
   assert.deepEqual(slotBNode.bytes, truncatedSlotB);
   storeCorruptSlot.close();
 
-  // Simulate torn newer manifest record (offset 0 = gen 2): gen 2 was never validly published,
-  // so gen 1 at offset 32 is the newest valid manifest record and opens cleanly.
-  slotBNode.bytes = savedSlotB;
-  manifestNode.bytes[0] ^= 0xff;
-  const storeManifestFallback = await openOpfsStore({ rootDirectory: root });
-  assert.equal(storeManifestFallback.load().generation, 1n);
-  storeManifestFallback.close();
+  // Corrupt 1 byte in gen 2's 32-byte manifest record (offset 0): a non-empty invalid
+  // record could represent an acknowledged newer generation, so default load() MUST fail
+  // closed instead of silently returning gen 1 as writable Ready, and retain all 3 files.
+  slotBNode.bytes = savedSlotB.slice();
+  manifestNode.bytes = savedManifest.slice();
+  manifestNode.bytes[0] ^= 0x01;
+  const corruptManifestSnap = manifestNode.bytes.slice();
+  const storeManifestCorrupt = await openOpfsStore({ rootDirectory: root });
+  assert.throws(
+    () => storeManifestCorrupt.load(),
+    (error) =>
+      error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
+      error.salvageableGeneration === "1",
+  );
+  assert.deepEqual(manifestNode.bytes, corruptManifestSnap);
+  assert.deepEqual(slotANode.bytes, beforeSlotA);
+  assert.deepEqual(slotBNode.bytes, savedSlotB);
+
+  // Explicit read-only salvage recovers gen 1, refuses commits, and retains all 3 files.
+  const salvagedManifest = storeManifestCorrupt.load({ allowSalvagePrevious: true });
+  assert.equal(salvagedManifest.generation, 1n);
+  assert.equal(salvagedManifest.activeSlot, 0);
+  assert.equal(salvagedManifest.salvaged, true);
+  assert.equal(salvagedManifest.readOnly, true);
+  assert.equal(salvagedManifest.corruptGeneration, null);
+  assert.deepEqual(salvagedManifest.snapshot, snap1);
+  assert.throws(
+    () => storeManifestCorrupt.commit(new TextEncoder().encode("must-not-write")),
+    (error) => error.code === "OPFS_SALVAGE_READ_ONLY",
+  );
+  assert.deepEqual(manifestNode.bytes, corruptManifestSnap);
+  storeManifestCorrupt.close();
+
+  // Zeroing out slot 1 next to generation 2 is NOT provably unused (gen >= 2 must have both
+  // alternating slots populated): must fail closed with OPFS_MANIFEST_RECORD_CORRUPT.
+  manifestNode.bytes = savedManifest.slice();
+  manifestNode.bytes.fill(0, MANIFEST_RECORD_BYTES, MANIFEST_RECORD_BYTES * 2);
+  const storeZeroedGen2 = await openOpfsStore({ rootDirectory: root });
+  assert.throws(
+    () => storeZeroedGen2.load(),
+    (error) =>
+      error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
+      error.salvageableGeneration === "2",
+  );
+  storeZeroedGen2.close();
+
+  // Unexpected manifest file size (e.g., truncated to 40 bytes) must fail closed.
+  manifestNode.bytes = savedManifest.subarray(0, 40).slice();
+  const storeTruncatedManifest = await openOpfsStore({ rootDirectory: root });
+  assert.throws(
+    () => storeTruncatedManifest.load(),
+    (error) =>
+      error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
+      error.salvageableGeneration === "2",
+  );
+  storeTruncatedManifest.close();
 
   // Corrupt BOTH manifest slots: must fail closed and NOT wipe or return empty.
+  manifestNode.bytes = savedManifest.slice();
+  manifestNode.bytes[0] ^= 0xff;
   manifestNode.bytes[MANIFEST_RECORD_BYTES] ^= 0xff;
   const storeCorrupt = await openOpfsStore({ rootDirectory: root });
   assert.throws(
@@ -1006,6 +1069,125 @@ test("OPFS session commits two acknowledged generations, fails closed on newer s
   assert.equal(salvagedSession.readOnly, true);
   assert.equal(salvagedSession.generation, "1");
   assert.equal(salvagedSession.corruptGeneration, "2");
+
+  const salvagedRead = await salvagedSession.request({ type: "execute", query: "READ" });
+  assert.equal(salvagedRead.status, "ok");
+  assert.deepEqual(salvagedRead.rows, [[["gen1"]]]);
+
+  const refusedWrite = await salvagedSession.request({ type: "execute", query: "WRITE:gen3" });
+  assert.equal(refusedWrite.status, "error");
+  assert.equal(refusedWrite.error.code, "OPFS_SALVAGE_READ_ONLY");
+  await salvagedSession.close();
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+});
+
+test("OPFS session fails closed when the latest acknowledged manifest record is corrupted, retains all artifacts, and exposes gen 1 only via explicit read-only salvage", async () => {
+  const { rootNode, root } = createFakeOpfsRoot();
+  const locks = createFakeLocks();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function makeFakeBridge(initialItems = []) {
+    const items = [...initialItems];
+    let epoch = BigInt(items.length);
+    return {
+      commitEpoch: () => epoch,
+      exportSnapshot: () => encoder.encode(JSON.stringify(items)),
+      execute(query) {
+        if (query.startsWith("WRITE:")) {
+          items.push(query.slice(6));
+          epoch += 1n;
+          return JSON.stringify({ status: "ok", columns: [], rows: [] });
+        }
+        return JSON.stringify({ status: "ok", columns: ["items"], rows: [[items]] });
+      },
+    };
+  }
+
+  function createSessionWorker() {
+    let terminated = false;
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(data) {
+        if (terminated) return;
+        queueMicrotask(() => {
+          void handler({ data });
+        });
+      },
+      terminate() {
+        terminated = true;
+      },
+    };
+    const handler = createQueryHandler({
+      initialize: () => {},
+      createBridge: () => makeFakeBridge(),
+      createBridgeFromSnapshot: (bytes) => makeFakeBridge(JSON.parse(decoder.decode(bytes))),
+      openStore: ({ directory }) => openOpfsStore({ rootDirectory: root, directoryName: directory }),
+      postMessage: (msg) => {
+        if (!terminated) worker.onmessage?.({ data: msg });
+      },
+    });
+    return worker;
+  }
+
+  // 1. Commit and acknowledge generation 1 and generation 2.
+  const session1 = await openPlaygroundSession({
+    storage: "opfs",
+    locks,
+    createWorker: createSessionWorker,
+  });
+  const w1 = await session1.request({ type: "execute", query: "WRITE:gen1" });
+  assert.equal(w1.status, "ok");
+  assert.equal(w1.persisted.generation, "1");
+  const w2 = await session1.request({ type: "execute", query: "WRITE:gen2" });
+  assert.equal(w2.status, "ok");
+  assert.equal(w2.persisted.generation, "2");
+  await session1.close();
+  assert.equal(locks.held.size, 0);
+
+  // 2. Flip 1 byte in generation 2's 32-byte manifest record (offset 0) AFTER acknowledgement.
+  const dirNode = rootNode.children.get("hawdb-playground");
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
+  const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
+  manifestNode.bytes[0] ^= 0x01;
+  const manifestSnapshot = manifestNode.bytes.slice();
+  const slotASnapshot = slotANode.bytes.slice();
+  const slotBSnapshot = slotBNode.bytes.slice();
+
+  // 3. Normal reopen MUST fail closed (never silently become writable Ready on gen 1)
+  // and must preserve all three OPFS artifacts byte-for-byte untouched.
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) =>
+      error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
+      error.salvageableGeneration === "1",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+
+  // 4. Explicit read-only salvage reads generation 1, refuses mutations, and leaves all artifacts untouched.
+  const salvagedSession = await openPlaygroundSession({
+    storage: "opfs",
+    recoverOlder: true,
+    locks,
+    createWorker: createSessionWorker,
+  });
+  assert.equal(salvagedSession.restored, true);
+  assert.equal(salvagedSession.salvaged, true);
+  assert.equal(salvagedSession.readOnly, true);
+  assert.equal(salvagedSession.generation, "1");
+  assert.equal(salvagedSession.corruptGeneration, null);
 
   const salvagedRead = await salvagedSession.request({ type: "execute", query: "READ" });
   assert.equal(salvagedRead.status, "ok");

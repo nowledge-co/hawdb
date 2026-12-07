@@ -111,12 +111,15 @@ async function openInstance({ isReset = false, storage = selectedStorage(), reco
 
     if (storage === "opfs") {
       if (nextSession.salvaged) {
+        const corruptNote = nextSession.corruptGeneration
+          ? `gen ${nextSession.corruptGeneration} corrupt`
+          : "manifest record corrupt";
         status.textContent =
           `Salvage (read-only) · OPFS gen ${nextSession.generation} ` +
-          `(gen ${nextSession.corruptGeneration} corrupt; artifacts retained)`;
+          `(${corruptNote}; artifacts retained)`;
         result.textContent =
           `Opened older OPFS snapshot (generation ${nextSession.generation}) in read-only salvage mode. ` +
-          `Corrupt generation ${nextSession.corruptGeneration} and both slots were left untouched.`;
+          `Damaged artifacts (${corruptNote}) and both slots were left untouched.`;
       } else {
         status.textContent = nextSession.restored
           ? `Ready · OPFS restored (gen ${nextSession.generation}, single-writer Web Lock)`
@@ -136,14 +139,20 @@ async function openInstance({ isReset = false, storage = selectedStorage(), reco
     setBusy(false);
   } catch (error) {
     if (myOpening !== openingId) return;
-    if (storage === "opfs" && error?.code === "OPFS_NEWEST_SLOT_CORRUPT") {
+    if (
+      storage === "opfs" &&
+      (error?.code === "OPFS_NEWEST_SLOT_CORRUPT" || error?.code === "OPFS_MANIFEST_RECORD_CORRUPT")
+    ) {
       salvageableGeneration = error.salvageableGeneration || null;
       if (recoverOpfsButton && salvageableGeneration) {
         recoverOpfsButton.textContent = `Recover older snapshot (gen ${salvageableGeneration}, read-only)`;
       }
+      const subject = error.code === "OPFS_MANIFEST_RECORD_CORRUPT"
+        ? "OPFS manifest record corrupt"
+        : `OPFS gen ${error.failedGeneration} corrupt`;
       status.textContent = salvageableGeneration
-        ? `OPFS gen ${error.failedGeneration} corrupt · artifacts retained (gen ${salvageableGeneration} available for read-only salvage)`
-        : `OPFS gen ${error.failedGeneration} corrupt · artifacts retained`;
+        ? `${subject} · artifacts retained (gen ${salvageableGeneration} available for read-only salvage)`
+        : `${subject} · artifacts retained`;
     } else {
       status.textContent = storage === "opfs" ? "Could not open OPFS storage" : "Could not load HawDB";
     }

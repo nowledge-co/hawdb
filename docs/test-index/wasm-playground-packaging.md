@@ -29,13 +29,16 @@ conditional `304` without `Content-Length`, and `406 Not Acceptable` for
 playground, packager, or `docs/WASM.md`. It covers queued initialization,
 fail-closed traps, `application/wasm` streaming vs `arrayBuffer()` fallback,
 cached `WebAssembly.Module` reuse, `EventTarget` Workers, a real Node
-`worker_threads` round-trip, dual-slot OPFS commits, fail-closed reopen on
-corrupt newer slot with artifact retention and explicit read-only salvage,
-torn manifest-record recovery,
+`worker_threads` round-trip, dual-slot OPFS commits, provably unused gen-1
+manifest open, fail-closed reopen on corrupt newer slot or damaged/unexpected
+manifest record with artifact retention and explicit read-only salvage,
 Chrome `NoModificationAllowedError` / Safari `InvalidStateError` lock retries,
 Cleanup Worker directory isolation, Web Locks single-writer exclusion across
 `close()` and `discard()`, and `commitEpoch`-gated OPFS commits in
-`worker-runtime.js`. Full `scripts/build-wasm-playground.sh` compilation and
+`worker-runtime.js`. `src/logical_dump/archive.rs` covers `HWDUMP01` round-trip,
+corruption/traversal/version rejection, and exact `MAX_ARCHIVE_FILES` (65,536
+vs 65,537) export/verify/import boundary enforcement. Full
+`scripts/build-wasm-playground.sh` compilation and
 real headless Chrome verification remain manual checks documented in
 [WASM contract](../WASM.md). No compilation carrier, profile, or timeout
 override is added.
