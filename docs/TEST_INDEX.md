@@ -3126,6 +3126,24 @@ versus cache hits, cold build cost and required target inventory.
 
 ## Local fuzz and reproductions
 
+- Shiro WAL-tail protocol v2: `wal_tail_oracle` in the existing manual
+  `//tools/shiro:shiro_fast_tests` target now covers 64 seeds across both
+  durability policies, checkpoint/residency choices and all eight cut classes.
+  An additional 16-case payload matrix covers control characters, multibyte UTF-8,
+  repeated and deterministic varied ASCII across both durability/residency modes
+  and seven payload lengths around 32/64/128 KiB.
+  Replay tests retain v1 payload bytes, validate v2 patterns, keep patterns during
+  shrinking, and assert generator coverage of batch sizes and boundary lengths.
+  `wal_tail_oracle::replay::tests` checks bounded case decoding, exact-signature
+  shrink, recovery-stage error classification, distinct same-code causes,
+  fixture I/O refusal, and mismatch/panic evidence retention; storage CLI tests cover exclusive
+  action parsing. Replay with `cargo test --locked --manifest-path
+  tools/shiro/Cargo.toml --lib wal_tail` and `--bin shiro-storage wal_actions`.
+  The full matrix performs synchronized fixture I/O; first-build cost is separate
+  from execution time. CLI case/replay/shrink commands and artifact ownership are
+  in [Shiro's README](../tools/shiro/README.md#wal-recovery-cases-and-retained-evidence).
+  No fixture/profile/timeout or CI lane is removed or added.
+
 - Shiro: `make shiro-fuzz` runs one worker continuously until interrupted or an
   oracle fails; `SHIRO_SECONDS=30` adds a local time budget. Explicit `--cases`
   and `--case-index` support finite verification/replay. See
