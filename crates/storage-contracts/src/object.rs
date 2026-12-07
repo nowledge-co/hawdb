@@ -35,12 +35,14 @@ pub enum ObjectKind {
 impl ObjectKind {
     pub const fn current_format_version(self) -> u16 {
         match self {
-            Self::SealedRoot | Self::CheckpointBlockTable | Self::CheckpointBlockManifest => 2,
+            Self::SealedRoot
+            | Self::CheckpointBlock
+            | Self::CheckpointBlockTable
+            | Self::CheckpointBlockManifest => 2,
             Self::Checkpoint
             | Self::SealedWal
             | Self::CheckpointArtifact
             | Self::DurableManifest
-            | Self::CheckpointBlock
             | Self::CheckpointBlockDescriptor => 1,
         }
     }
@@ -120,6 +122,7 @@ mod tests {
             checkpoint_v1.sha256.to_string()
         );
         assert_eq!(ObjectKind::SealedRoot.current_format_version(), 2);
+        assert_eq!(ObjectKind::CheckpointBlock.current_format_version(), 2);
         assert_eq!(ObjectKind::CheckpointBlock.directory(), "checkpoint-block");
     }
 }

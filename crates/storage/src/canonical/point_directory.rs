@@ -64,10 +64,17 @@ mod tests;
 /// least 12 bytes, so a maximum-stride directory is bounded by 1/24 of its
 /// segment.
 pub(crate) const POINT_DIRECTORY_STRIDE: u32 = 32;
-const ENTRY_BYTES: usize = 16;
+const ENTRY_BYTES: usize = 24;
 /// A finer stride is chosen only while the directory stays within this
 /// fraction of the segment bytes.
 const DIRECTORY_SEGMENT_FRACTION: u64 = 24;
+
+fn directory_frame_digest(bytes: &[u8], offset: usize, records_end: usize) -> u32 {
+    let end = offset.saturating_add(32).min(records_end);
+    let mut hasher = hawdb_integrity::Crc32cHasher::new();
+    hasher.update(&bytes[offset..end]);
+    hasher.finish_u32()
+}
 
 /// Records per directory entry of `segment`: the smallest power of two whose
 /// directory stays within [`DIRECTORY_SEGMENT_FRACTION`] of the segment, and
@@ -209,11 +216,27 @@ pub(super) fn locate_point_frame(
     }
     let mut expected_first = None;
     if let Some(directory) = directory {
-        let (ordinal, offset, entry_id) = directory_seek(directory, segment, id)?;
+        let (ordinal, offset, entry_id, prev_id, frame_digest) =
+            directory_seek(directory, segment, id)?;
+        if offset < segment_header_len()
+            || offset >= cursor.records_end
+            || directory_frame_digest(bytes, offset, cursor.records_end) != frame_digest
+        {
+            return Err(CanonicalSegmentError::Corrupt(format!(
+                "canonical segment {} point directory disagrees with its records",
+                segment.segment_id
+            )));
+        }
         cursor.offset = offset;
         cursor.index = ordinal;
-        cursor.previous_id = None;
+        cursor.previous_id = if ordinal.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+            None
+        } else {
+            Some(prev_id)
+        };
         expected_first = Some(entry_id);
+    } else if segment.record_count > SEGMENT_OFFSET_INDEX_STRIDE {
+        cursor.seek_persisted_index(bytes, segment, id)?;
     }
     while let Some(frame) = cursor.next(bytes, segment)? {
         #[cfg(test)]
@@ -285,8 +308,17 @@ fn build_point_directory(
             records.property_spill_count,
         )?;
         if cursor.index % stride == 0 {
+            let prev_id = if cursor.index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+                0
+            } else {
+                cursor.previous_id.unwrap_or(0)
+            };
+            let offset_u32 = u32_len(cursor.offset, "canonical point directory offset")?;
+            let digest = directory_frame_digest(bytes, cursor.offset, cursor.records_end);
             directory.extend_from_slice(&frame.id.to_le_bytes());
-            directory.extend_from_slice(&(cursor.offset as u64).to_le_bytes());
+            directory.extend_from_slice(&prev_id.to_le_bytes());
+            directory.extend_from_slice(&offset_u32.to_le_bytes());
+            directory.extend_from_slice(&digest.to_le_bytes());
         }
         cursor.accept(frame);
     }
@@ -318,7 +350,7 @@ fn directory_seek(
     directory: &[u8],
     segment: &CanonicalSegmentDescriptor,
     id: u64,
-) -> Result<(u32, usize, u64), CanonicalSegmentError> {
+) -> Result<(u32, usize, u64, u64, u32), CanonicalSegmentError> {
     let corrupt = || {
         CanonicalSegmentError::Corrupt(format!(
             "canonical segment {} point directory is malformed",
@@ -335,17 +367,24 @@ fn directory_seek(
         DIRECTORY_ENTRIES_EXAMINED.with(|entries| entries.set(entries.get() + 1));
         let start = index * ENTRY_BYTES;
         let id = u64::from_le_bytes(directory[start..start + 8].try_into().expect("fixed id"));
-        let offset = u64::from_le_bytes(
-            directory[start + 8..start + ENTRY_BYTES]
+        let prev_id = u64::from_le_bytes(
+            directory[start + 8..start + 16]
+                .try_into()
+                .expect("fixed prev id"),
+        );
+        let offset = u32::from_le_bytes(
+            directory[start + 16..start + 20]
                 .try_into()
                 .expect("fixed offset"),
         );
-        (id, offset)
+        let digest = u32::from_le_bytes(
+            directory[start + 20..start + ENTRY_BYTES]
+                .try_into()
+                .expect("fixed frame digest"),
+        );
+        (id, prev_id, offset, digest)
     };
-    let (index, (entry_id, offset)) = if dense_ids(segment) {
-        // Record `id` is the `id - min_record_id`-th record, so its entry is
-        // computed instead of searched. The entry must hold the id it covers,
-        // and the caller checks that its frame does too.
+    let (index, (entry_id, prev_id, offset, frame_digest)) = if dense_ids(segment) {
         let ordinal = id.checked_sub(segment.min_record_id).ok_or_else(corrupt)?;
         let index = usize::try_from(ordinal / u64::from(stride)).map_err(|_| corrupt())?;
         if index >= entries {
@@ -357,7 +396,6 @@ fn directory_seek(
         }
         (index, found)
     } else {
-        // First entry whose id exceeds `id`; the preceding entry starts the walk.
         let (mut low, mut high) = (0usize, entries);
         while low < high {
             let middle = low + (high - low) / 2;
@@ -370,10 +408,10 @@ fn directory_seek(
         let index = low.checked_sub(1).ok_or_else(corrupt)?;
         (index, entry(index))
     };
-    let offset = usize::try_from(offset).map_err(|_| corrupt())?;
+    let offset = offset as usize;
     let ordinal = u32::try_from(index)
         .ok()
         .and_then(|index| index.checked_mul(stride))
         .ok_or_else(corrupt)?;
-    Ok((ordinal, offset, entry_id))
+    Ok((ordinal, offset, entry_id, prev_id, frame_digest))
 }

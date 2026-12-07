@@ -486,7 +486,7 @@ fn checkpoint_units_scan_memory_related_physical_corruption_precedes_replacement
         .collect::<BTreeMap<_, _>>();
     let tombstones = fixture.nodes.iter().map(|n| n.id).collect::<BTreeSet<_>>();
     let mut bytes = std::fs::read(&fixture.path).unwrap();
-    bytes[ARTIFACT_HEADER.len() + 8 + 48] ^= 0x31;
+    bytes[ARTIFACT_MAGIC.len() + 8 + 48] ^= 0x31;
     std::fs::write(&fixture.path, bytes).unwrap();
     let mut scan = CheckpointOverlayIterator::new(
         Some(&fixture.reader),

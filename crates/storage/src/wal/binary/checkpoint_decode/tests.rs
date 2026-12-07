@@ -354,7 +354,16 @@ fn checkpoint_units_wal_record_header_generated_mutations_and_count_boundaries_m
                 );
             }
         }
-        for kind in 2u8..=u8::MAX {
+        for kind in [RECORD_KIND_BATCH_CHUNK, RECORD_KIND_BATCH_COMMIT] {
+            let mut altered = record.clone();
+            altered[8] = kind;
+            parity(&altered, &work);
+            assert!(matches!(
+                outcome(decode_binary_wal_record_with_work_context(&altered, &work)),
+                Outcome::Corrupt(_)
+            ));
+        }
+        for kind in 4u8..=u8::MAX {
             let mut altered = record.clone();
             altered[8] = kind;
             assert!(

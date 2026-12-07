@@ -63,10 +63,11 @@ deletes the graph and ``drop`` the whole database.
 HawDB refuses an intermediate row of more than 16 MiB, and a two-hop
 traversal holds three entities and two relations in one, so the store refuses
 an entity above ``MAX_ENTITY_BYTES`` and a relation above
-``MAX_RELATION_BYTES``. HawDB also refuses a transaction whose WAL record
-exceeds 16 MiB or that takes more than 100,000 version entries; a merge, a
-document removal, or a single graph edit that needs more fails without writing
-anything.
+``MAX_RELATION_BYTES``. HawDB splits multi-operation transactions larger than
+one 16 MiB WAL record across atomic WAL chunks, and refuses any single WAL
+operation over 16 MiB or any transaction that takes more than 100,000 version
+entries; a merge, a document removal, or a single graph edit that exceeds
+those limits fails without writing anything.
 
 A store opened on a path opens the database for each call, on the calling
 thread, and closes it before returning, so RAGFlow's thread pool and its API
@@ -170,8 +171,9 @@ _STATEMENT_ROWS = 2000
 _STATEMENT_BYTES = 4 << 20
 
 # An edit that may span transactions, apply_change or import_graph, writes at
-# most this many rows and estimated bytes per transaction, inside the 16 MiB
-# WAL record and the 100,000 version entries of a HawDB transaction.
+# most this many rows and estimated bytes per transaction, keeping each
+# transaction inside a single 16 MiB WAL chunk and the 100,000 version entries
+# of a HawDB transaction.
 _TRANSACTION_ROWS = 5000
 _TRANSACTION_BYTES = 8 << 20
 
