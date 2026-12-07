@@ -22,6 +22,8 @@ mod scheduler;
 mod summary;
 
 pub use cursor::CandidateCursor;
+#[doc(hidden)]
+pub use hawdb_storage_contracts::scan_pruning_report_value;
 pub use hawdb_storage_contracts::{
     GraphScanControl, ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind,
 };

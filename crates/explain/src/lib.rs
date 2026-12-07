@@ -19,9 +19,9 @@
 #[doc(hidden)]
 pub mod json;
 
-use hawdb_executor::{QueryOutput, ReadExecutionProfile};
 use hawdb_optimizer::{OptimizerTrace, PhysicalOperatorId, PhysicalPlanKind};
 use hawdb_plan_cache::PlanCacheLookup;
+use hawdb_plan_cypher::execution_reports::ReadExecutionProfile;
 use hawdb_plan_cypher::{PhysicalPlan, PhysicalPlanChildren};
 use hawdb_qos::WorkRequest;
 use hawdb_storage_contracts::ScanPruningReport;
@@ -40,8 +40,8 @@ pub struct ExplainOutput {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExplainAnalyzeOutput {
-    pub output: QueryOutput,
+pub struct ExplainAnalyzeOutput<TOutput> {
+    pub output: TOutput,
     pub execution_profile: ReadExecutionProfile<ScanPruningReport>,
     pub physical_plan: PhysicalPlan,
     pub trace: OptimizerTrace,
@@ -103,7 +103,7 @@ impl Display for ExplainOutput {
     }
 }
 
-impl Display for ExplainAnalyzeOutput {
+impl<TOutput> Display for ExplainAnalyzeOutput<TOutput> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         let rows = plan_rows(&self.physical_plan, |node, operator_id, is_root| {
             let blocking = self

@@ -13,22 +13,24 @@
 // limitations under the License.
 
 use hawdb_core::Value;
-use hawdb_executor::{
-    observer::{
-        blocking_operator_memory_report_value, graph_expansion_report_value,
-        grouped_evidence_report_value, pipeline_memory_report_value, scan_pruning_report_value,
-        text_seed_execution_report_value, vector_execution_report_value,
-    },
-    PipelineMemoryReport, ReadExecutionProfile, Row,
-};
 use hawdb_optimizer::{
     Distribution, OptimizerTrace, PhysicalProperties, PlanCost, PlanCostBreakdown, StageTrace,
 };
 use hawdb_plan_cache::PlanCacheLookup;
+use hawdb_plan_cypher::execution_reports::{
+    report_value::{
+        blocking_operator_memory_report_value, graph_expansion_report_value,
+        grouped_evidence_report_value, pipeline_memory_report_value,
+        text_seed_execution_report_value, vector_execution_report_value,
+    },
+    PipelineMemoryReport, ReadExecutionProfile,
+};
 use hawdb_plan_cypher::{visit_plan, NodeProjectionAccess, PhysicalPlan};
 use hawdb_qos::WorkRequest;
-use hawdb_storage_contracts::ScanPruningReport;
+use hawdb_storage_contracts::{scan_pruning_report_value, ScanPruningReport};
 use std::collections::BTreeMap;
+
+type Row = BTreeMap<String, Value>;
 
 /// Inputs for structured embedded `EXPLAIN` output.
 ///

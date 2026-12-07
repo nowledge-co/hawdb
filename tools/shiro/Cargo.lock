@@ -379,7 +379,6 @@ name = "hawdb-explain"
 version = "0.45.0"
 dependencies = [
  "hawdb-core",
- "hawdb-executor",
  "hawdb-optimizer",
  "hawdb-plan-cache",
  "hawdb-plan-cypher",

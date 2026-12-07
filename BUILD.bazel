@@ -101,6 +101,26 @@ sh_test(
 )
 
 sh_test(
+    name = "storage_neutral_deps_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.py"],
+    data = [
+        "BUILD.bazel",
+        "Cargo.lock",
+    ] + [
+        "//%s:BUILD.bazel" % package
+        for package in _CARGO_WORKSPACE_PACKAGES
+    ],
+)
+
+sh_test(
+    name = "storage_neutral_deps_script_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.test.py"],
+    data = ["scripts/check-storage-neutral-deps.py"],
+)
+
+sh_test(
     name = "cargo_test_required_script_test",
     size = "small",
     srcs = ["scripts/cargo-test-required.test.sh"],

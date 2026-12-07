@@ -25,4 +25,6 @@ pub mod object;
 pub mod scan;
 
 pub use object::{identity_digest, identity_hasher, ObjectKind, ObjectReference};
+#[doc(hidden)]
+pub use scan::scan_pruning_report_value;
 pub use scan::{GraphScanControl, ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind};

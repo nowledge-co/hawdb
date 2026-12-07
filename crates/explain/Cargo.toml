@@ -10,7 +10,6 @@ homepage.workspace = true
 
 [dependencies]
 hawdb-core = { path = "../core", version = "0.45.0" }
-hawdb-executor = { path = "../executor", version = "0.45.0" }
 hawdb-optimizer = { path = "../optimizer", version = "0.45.0" }
 hawdb-plan-cypher = { path = "../plan-cypher", version = "0.45.0" }
 hawdb-plan-cache = { path = "../plan-cache", version = "0.45.0" }
