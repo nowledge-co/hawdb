@@ -28,7 +28,13 @@
 //! existing LSN-contiguity checks. Record kind 0 is a single op
 //! (`op_count` must be 1); kind 1 is a `WalOp::Batch`, whose children are
 //! the op frames (`op_count` = child count), so `Batch([op])` and a bare
-//! `op` stay distinguishable. The commit epoch is advisory for replay —
+//! `op` stay distinguishable. Kinds 2 (`BATCH_CHUNK`) and 3 (`BATCH_COMMIT`)
+//! carry a multi-record atomic `WalOp::Batch` when the combined batch exceeds
+//! `max_wal_record_bytes` while every individual operation fits; their header
+//! appends `chunk_index (4B LE)` after `op_count`, shares `lsn` and
+//! `commit_epoch` across all chunks, and commits atomically only once the
+//! final `BATCH_COMMIT` chunk is complete (an incomplete prefix at EOF is a
+//! torn tail anchored at chunk 0). The commit epoch is advisory for replay —
 //! recovery derives commit epochs from LSN order exactly as before — and
 //! is recorded for cross-tool debugging per §3.4.3.
 //!
@@ -116,10 +122,21 @@ mod checkpoint_decode;
 mod op_decode;
 mod record_decode;
 mod value_decode;
+pub(crate) use checkpoint_decode::decode_binary_wal_frame_into_with_work_context;
+#[cfg(test)]
 pub(crate) use checkpoint_decode::decode_binary_wal_record_with_work_context;
 
 const RECORD_KIND_SINGLE: u8 = 0;
 const RECORD_KIND_BATCH: u8 = 1;
+/// Non-final chunk of a multi-record atomic batch transaction (#2160).
+/// Layout: `lsn (8B LE) | kind=2 (1B) | commit_epoch (8B LE) | op_count (4B LE) | chunk_index (4B LE) | op frames`.
+/// All chunks share the transaction's LSN and commit epoch; an incomplete
+/// sequence without a matching `RECORD_KIND_BATCH_COMMIT` is a torn tail.
+const RECORD_KIND_BATCH_CHUNK: u8 = 2;
+/// Final committing chunk of a multi-record atomic batch transaction (#2160).
+const RECORD_KIND_BATCH_COMMIT: u8 = 3;
+const STANDARD_ENVELOPE_BYTES: usize = 21;
+const CHUNK_ENVELOPE_BYTES: usize = 25;
 
 const OP_CREATE_NODE_LABEL: u64 = 1;
 const OP_CREATE_RELATIONSHIP_TYPE: u64 = 2;
@@ -201,6 +218,29 @@ pub enum BinaryWalRecordDecode<E = WalEntry> {
     Corrupt(String),
 }
 
+pub(crate) enum BinaryWalFrameDecode<E = WalEntry> {
+    Entry {
+        entry: E,
+        commit_epoch: u64,
+    },
+    BatchChunk {
+        lsn: u64,
+        commit_epoch: u64,
+        chunk_index: u32,
+    },
+    BatchCommit {
+        lsn: u64,
+        commit_epoch: u64,
+        chunk_index: u32,
+    },
+    Corrupt(String),
+}
+
+pub(crate) enum EncodedWalCommit {
+    SingleRecord(Vec<u8>),
+    ChunkedRecords(Vec<Vec<u8>>),
+}
+
 /// Immutable operation bytes prepared without a live WAL position. The
 /// sequencer binds only LSN/epoch; framing, admission and sync remain there.
 #[derive(Debug)]
@@ -253,6 +293,86 @@ impl PreparedWalBatch {
     }
 }
 
+/// Splits an already-encoded `RECORD_KIND_BATCH` payload into atomic
+/// `RECORD_KIND_BATCH_CHUNK` + `RECORD_KIND_BATCH_COMMIT` records whenever the
+/// combined batch exceeds `max_record_bytes` and every individual operation
+/// fits within `max_record_bytes` (#2160).
+///
+/// Returns `Ok(SingleRecord)` unchanged when the batch fits within the limit
+/// (or when no limit is configured). Returns `Err((requested, maximum))` when
+/// a single operation exceeds `max_record_bytes`, so callers refuse with the
+/// typed `WalRecordLimitExceeded` before writing any byte.
+pub(crate) fn split_encoded_batch_into_chunks(
+    payload: Vec<u8>,
+    max_record_bytes: Option<usize>,
+) -> std::result::Result<EncodedWalCommit, (usize, usize)> {
+    let Some(limit) = max_record_bytes else {
+        return Ok(EncodedWalCommit::SingleRecord(payload));
+    };
+    if payload.len() <= limit {
+        return Ok(EncodedWalCommit::SingleRecord(payload));
+    }
+    debug_assert!(payload.len() >= STANDARD_ENVELOPE_BYTES);
+    debug_assert_eq!(payload[8], RECORD_KIND_BATCH);
+    let lsn = &payload[0..8];
+    let commit_epoch = &payload[9..17];
+    let op_count = u32::from_le_bytes(payload[17..21].try_into().expect("4-byte op count"));
+    if op_count <= 1 {
+        return Err((payload.len(), limit));
+    }
+    let mut pos = STANDARD_ENVELOPE_BYTES;
+    let mut frame_ranges = Vec::with_capacity(op_count as usize);
+    for _ in 0..op_count {
+        let start = pos;
+        let _ = decode_varint_u64(&payload, &mut pos).expect("encoded op code");
+        let _ = decode_len_body(&payload, &mut pos).expect("encoded op body");
+        let frame_len = pos - start;
+        let single_chunk_bytes = CHUNK_ENVELOPE_BYTES.saturating_add(frame_len);
+        if single_chunk_bytes > limit {
+            return Err((single_chunk_bytes, limit));
+        }
+        frame_ranges.push((start, pos));
+    }
+    debug_assert_eq!(pos, payload.len());
+    let mut chunk_bounds: Vec<(usize, usize, u32)> = Vec::new();
+    let mut chunk_start = frame_ranges[0].0;
+    let mut chunk_end = frame_ranges[0].1;
+    let mut chunk_ops = 1u32;
+    for &(start, end) in &frame_ranges[1..] {
+        let candidate_bytes = CHUNK_ENVELOPE_BYTES.saturating_add(end - chunk_start);
+        if candidate_bytes <= limit {
+            chunk_end = end;
+            chunk_ops += 1;
+        } else {
+            chunk_bounds.push((chunk_start, chunk_end, chunk_ops));
+            chunk_start = start;
+            chunk_end = end;
+            chunk_ops = 1;
+        }
+    }
+    chunk_bounds.push((chunk_start, chunk_end, chunk_ops));
+    debug_assert!(chunk_bounds.len() >= 2);
+    let last_index = chunk_bounds.len() - 1;
+    let mut chunks = Vec::with_capacity(chunk_bounds.len());
+    for (index, (start, end, count)) in chunk_bounds.into_iter().enumerate() {
+        let chunk_index = u32::try_from(index).expect("chunk index fits in u32");
+        let kind = if index == last_index {
+            RECORD_KIND_BATCH_COMMIT
+        } else {
+            RECORD_KIND_BATCH_CHUNK
+        };
+        let mut chunk = Vec::with_capacity(CHUNK_ENVELOPE_BYTES + (end - start));
+        chunk.extend_from_slice(lsn);
+        chunk.push(kind);
+        chunk.extend_from_slice(commit_epoch);
+        chunk.extend_from_slice(&count.to_le_bytes());
+        chunk.extend_from_slice(&chunk_index.to_le_bytes());
+        chunk.extend_from_slice(&payload[start..end]);
+        chunks.push(chunk);
+    }
+    Ok(EncodedWalCommit::ChunkedRecords(chunks))
+}
+
 pub fn encode_binary_wal_record(entry: &WalEntry, commit_epoch: u64) -> Result<Vec<u8>> {
     match &entry.op {
         WalOp::Batch(ops) => encode_binary_wal_batch(entry.lsn, ops, commit_epoch),
@@ -296,6 +416,17 @@ pub fn decode_binary_wal_record(bytes: &[u8]) -> Result<BinaryWalRecordDecode> {
     match decode_binary_wal_record_inner(bytes) {
         Ok(decoded) => Ok(decoded),
         Err(HawDBError::Storage(reason)) => Ok(BinaryWalRecordDecode::Corrupt(reason)),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn decode_binary_wal_frame_into(
+    bytes: &[u8],
+    chunk_ops: &mut Vec<WalOp>,
+) -> Result<BinaryWalFrameDecode> {
+    match record_decode::decode_frame_record_into(bytes, &OrdinaryOpDecoder, chunk_ops) {
+        Ok(decoded) => Ok(decoded),
+        Err(HawDBError::Storage(reason)) => Ok(BinaryWalFrameDecode::Corrupt(reason)),
         Err(error) => Err(error),
     }
 }

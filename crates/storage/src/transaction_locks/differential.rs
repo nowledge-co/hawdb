@@ -23,6 +23,9 @@ struct Case {
     rank: u8,
     dynamic_bytes: usize,
     broad: Option<usize>,
+    /// Second-level broad target for `GraphAdjacency` cross-node escalation:
+    /// `(direction_broad_case, node_id)`.
+    adjacency_domain: Option<(usize, u64)>,
 }
 
 impl Case {
@@ -76,6 +79,7 @@ fn cases() -> Vec<Case> {
         rank: 0,
         dynamic_bytes: 0,
         broad: None,
+        adjacency_domain: None,
     }];
     // Doubled coordinates include an atom between every pair of endpoints.
     // Tail atoms distinguish finite bounds from unbounded intervals. A spare
@@ -101,6 +105,7 @@ fn cases() -> Vec<Case> {
             rank: 1,
             dynamic_bytes: table.len(),
             broad: None,
+            adjacency_domain: None,
         });
         for (column_id, column) in ["id", "owner_id"].into_iter().enumerate() {
             for lower in endpoints {
@@ -130,6 +135,7 @@ fn cases() -> Vec<Case> {
                             + usize::from(lower.is_some()) * bound_bytes
                             + usize::from(upper.is_some()) * bound_bytes,
                         broad: Some(broad),
+                        adjacency_domain: None,
                     });
                 }
             }
@@ -172,32 +178,6 @@ fn cases() -> Vec<Case> {
             221,
             4,
         ),
-        (LockRequest::graph_node(LockMode::Shared, 1), 6, 230, 0),
-        (LockRequest::graph_node(LockMode::Shared, 2), 6, 231, 0),
-        (
-            LockRequest::graph_node_delete_guard(LockMode::Shared, 1),
-            7,
-            240,
-            0,
-        ),
-        (
-            LockRequest::graph_node_delete_guard(LockMode::Shared, 2),
-            7,
-            241,
-            0,
-        ),
-        (
-            LockRequest::graph_relationship(LockMode::Shared, 1),
-            8,
-            250,
-            0,
-        ),
-        (
-            LockRequest::graph_relationship(LockMode::Shared, 2),
-            8,
-            251,
-            0,
-        ),
     ];
     for (request, rank, atom, dynamic_bytes) in fixed {
         cases.push(Case {
@@ -206,9 +186,91 @@ fn cases() -> Vec<Case> {
             rank,
             dynamic_bytes,
             broad: None,
+            adjacency_domain: None,
         });
     }
-    for node in 1..=2 {
+    let all_nodes = cases.len();
+    cases.push(Case {
+        request: LockRequest::graph_all_nodes(LockMode::Shared),
+        atoms: BTreeSet::from([230, 231, 232, 239]),
+        rank: 6,
+        dynamic_bytes: 0,
+        broad: None,
+        adjacency_domain: None,
+    });
+    for (offset, node_id) in (1u64..=3).enumerate() {
+        cases.push(Case {
+            request: LockRequest::graph_node(LockMode::Shared, node_id),
+            atoms: BTreeSet::from([230 + offset as u16]),
+            rank: 7,
+            dynamic_bytes: 0,
+            broad: Some(all_nodes),
+            adjacency_domain: None,
+        });
+    }
+    let all_delete_guards = cases.len();
+    cases.push(Case {
+        request: LockRequest::graph_all_node_delete_guards(LockMode::Shared),
+        atoms: BTreeSet::from([240, 241, 242, 249]),
+        rank: 8,
+        dynamic_bytes: 0,
+        broad: None,
+        adjacency_domain: None,
+    });
+    for (offset, node_id) in (1u64..=3).enumerate() {
+        cases.push(Case {
+            request: LockRequest::graph_node_delete_guard(LockMode::Shared, node_id),
+            atoms: BTreeSet::from([240 + offset as u16]),
+            rank: 9,
+            dynamic_bytes: 0,
+            broad: Some(all_delete_guards),
+            adjacency_domain: None,
+        });
+    }
+    let all_relationships = cases.len();
+    cases.push(Case {
+        request: LockRequest::graph_all_relationships(LockMode::Shared),
+        atoms: BTreeSet::from([250, 251, 252, 259]),
+        rank: 10,
+        dynamic_bytes: 0,
+        broad: None,
+        adjacency_domain: None,
+    });
+    for (offset, rel_id) in (1u64..=3).enumerate() {
+        cases.push(Case {
+            request: LockRequest::graph_relationship(LockMode::Shared, rel_id),
+            atoms: BTreeSet::from([250 + offset as u16]),
+            rank: 11,
+            dynamic_bytes: 0,
+            broad: Some(all_relationships),
+            adjacency_domain: None,
+        });
+    }
+    let mut all_adjacency = [0usize; 2];
+    for (direction_id, direction) in [
+        GraphAdjacencyDirection::Outgoing,
+        GraphAdjacencyDirection::Incoming,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        all_adjacency[direction_id] = cases.len();
+        let mut atoms: BTreeSet<u16> = (1u16..=3)
+            .flat_map(|node| {
+                (0u16..4).map(move |kind| 1000 + node * 8 + direction_id as u16 * 4 + kind)
+            })
+            .collect();
+        atoms.insert(1900 + direction_id as u16);
+        cases.push(Case {
+            request: LockRequest::graph_all_adjacency(LockMode::Shared, direction),
+            atoms,
+            rank: 12,
+            dynamic_bytes: 0,
+            broad: None,
+            adjacency_domain: None,
+        });
+    }
+    for node in 1u64..=3 {
         for (direction_id, direction) in [
             GraphAdjacencyDirection::Outgoing,
             GraphAdjacencyDirection::Incoming,
@@ -217,6 +279,7 @@ fn cases() -> Vec<Case> {
         .enumerate()
         {
             let broad = cases.len();
+            let domain = all_adjacency[direction_id];
             for rel_type in [None, Some(0), Some(1), Some(2)] {
                 let atoms = (0..4)
                     .filter(|kind| rel_type.is_none_or(|value| value == *kind))
@@ -230,9 +293,10 @@ fn cases() -> Vec<Case> {
                         direction,
                     ),
                     atoms,
-                    rank: 9,
+                    rank: 13,
                     dynamic_bytes: 0,
                     broad: rel_type.map(|_| broad),
+                    adjacency_domain: Some((domain, node)),
                 });
             }
         }
@@ -330,6 +394,28 @@ fn bytes(held: &[Held], cases: &[Case]) -> usize {
 }
 
 fn normalized(held: &[Held], mut request: Held, cases: &[Case], threshold: usize) -> Held {
+    if let Some((domain, node_id)) = cases[request.case].adjacency_domain {
+        let same_dir: Vec<_> = held
+            .iter()
+            .filter(|item| {
+                item.owner == request.owner
+                    && cases[item.case]
+                        .adjacency_domain
+                        .is_some_and(|(held_domain, _)| held_domain == domain)
+            })
+            .collect();
+        let mut distinct_nodes = BTreeSet::from([node_id]);
+        for item in &same_dir {
+            if let Some((_, held_node)) = cases[item.case].adjacency_domain {
+                distinct_nodes.insert(held_node);
+            }
+        }
+        if distinct_nodes.len() > threshold {
+            request.case = domain;
+            request.exclusive |= same_dir.iter().any(|item| item.exclusive);
+            return request;
+        }
+    }
     if let Some(broad) = cases[request.case].broad {
         let narrow: Vec<_> = held
             .iter()

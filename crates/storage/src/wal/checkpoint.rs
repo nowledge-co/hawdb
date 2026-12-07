@@ -21,11 +21,25 @@ use crate::background::{CheckpointBytes, CheckpointWorkContext};
 mod entry;
 pub(crate) use entry::CheckpointWalEntry;
 
+pub(crate) enum CheckpointWalRecordPayloads {
+    Single(CheckpointBytes),
+    Chunked(Vec<CheckpointBytes>),
+}
+
+impl CheckpointWalRecordPayloads {
+    pub(crate) fn as_slice(&self) -> &[CheckpointBytes] {
+        match self {
+            Self::Single(payload) => std::slice::from_ref(payload),
+            Self::Chunked(payloads) => payloads.as_slice(),
+        }
+    }
+}
+
 pub(crate) enum CheckpointWalCursorEvent {
     Entry {
         entry: CheckpointWalEntry,
         commit_epoch: u64,
-        payload: CheckpointBytes,
+        payloads: CheckpointWalRecordPayloads,
         start_offset: u64,
         encoded_len: u64,
         payload_len: u64,
@@ -107,57 +121,252 @@ impl CheckpointWalRecordCursor {
     }
 
     pub(crate) fn next(&mut self) -> Result<CheckpointWalCursorEvent> {
-        match self.reader.next_event()? {
-            frame::CheckpointWalReadEvent::Record {
-                payload,
-                start_offset,
-                end_offset,
-            } => {
-                let payload_len = payload.len() as u64;
-                let payload_sha256 = self
-                    .work
-                    .integrity(&payload)
-                    .map_err(HawDBError::from_storage_error)?
-                    .sha256;
-                let decoded =
-                    binary::decode_binary_wal_record_with_work_context(&payload, &self.work);
-                match decoded? {
-                    binary::BinaryWalRecordDecode::Entry {
-                        entry,
-                        commit_epoch,
-                    } => {
-                        self.work
-                            .checkpoint()
-                            .map_err(HawDBError::from_storage_error)?;
-                        Ok(CheckpointWalCursorEvent::Entry {
-                            entry,
-                            commit_epoch,
-                            payload,
-                            start_offset,
-                            encoded_len: end_offset - start_offset,
-                            payload_len,
-                            payload_sha256,
-                        })
-                    }
-                    binary::BinaryWalRecordDecode::Corrupt(reason) => {
-                        Ok(CheckpointWalCursorEvent::Corrupt {
-                            offset: start_offset,
-                            reason,
-                        })
+        struct PendingCheckpointChunkedTxn {
+            lsn: u64,
+            commit_epoch: u64,
+            next_chunk_index: u32,
+            start_offset: u64,
+            payload_len: u64,
+            hasher: hawdb_integrity::IntegrityHasher,
+            payloads: Vec<CheckpointBytes>,
+            ops: Vec<WalOp>,
+            // Declared last so `ops` drops before its allocation inventory.
+            memory: crate::background::CheckpointAllocationOwner,
+        }
+
+        let mut pending: Option<PendingCheckpointChunkedTxn> = None;
+        loop {
+            match self.reader.next_event()? {
+                frame::CheckpointWalReadEvent::Record {
+                    payload,
+                    start_offset,
+                    end_offset,
+                } => {
+                    let chunk_len = payload.len() as u64;
+                    if let Some(active) = pending.as_mut() {
+                        let decoded = binary::decode_binary_wal_frame_into_with_work_context(
+                            &payload,
+                            &self.work,
+                            &mut active.memory,
+                            &mut active.ops,
+                        )?;
+                        match decoded {
+                            binary::BinaryWalFrameDecode::BatchChunk {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if lsn != active.lsn
+                                    || commit_epoch != active.commit_epoch
+                                    || chunk_index != active.next_chunk_index
+                                {
+                                    return Ok(CheckpointWalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL sequence mismatch: expected lsn={} epoch={} chunk={}, got lsn={lsn} epoch={commit_epoch} chunk={chunk_index}",
+                                            active.lsn, active.commit_epoch, active.next_chunk_index
+                                        ),
+                                    });
+                                }
+                                let Some(next_chunk_index) = active.next_chunk_index.checked_add(1)
+                                else {
+                                    return Ok(CheckpointWalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: "chunked WAL chunk_index overflow".to_string(),
+                                    });
+                                };
+                                update_integrity_with_work(
+                                    &mut active.hasher,
+                                    &payload,
+                                    &self.work,
+                                )?;
+                                active.next_chunk_index = next_chunk_index;
+                                active.payload_len = active.payload_len.saturating_add(chunk_len);
+                                active.payloads.push(payload);
+                            }
+                            binary::BinaryWalFrameDecode::BatchCommit {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if lsn != active.lsn
+                                    || commit_epoch != active.commit_epoch
+                                    || chunk_index != active.next_chunk_index
+                                {
+                                    return Ok(CheckpointWalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL commit mismatch: expected lsn={} epoch={} chunk={}, got lsn={lsn} epoch={commit_epoch} chunk={chunk_index}",
+                                            active.lsn, active.commit_epoch, active.next_chunk_index
+                                        ),
+                                    });
+                                }
+                                let mut completed = pending.take().expect("open chunked txn");
+                                update_integrity_with_work(
+                                    &mut completed.hasher,
+                                    &payload,
+                                    &self.work,
+                                )?;
+                                completed.payload_len =
+                                    completed.payload_len.saturating_add(chunk_len);
+                                completed.payloads.push(payload);
+                                let payload_sha256 = completed.hasher.finish().sha256;
+                                let entry = CheckpointWalEntry::new(
+                                    WalEntry {
+                                        lsn: completed.lsn,
+                                        op: WalOp::Batch(completed.ops),
+                                    },
+                                    completed.memory,
+                                );
+                                self.work
+                                    .checkpoint()
+                                    .map_err(HawDBError::from_storage_error)?;
+                                return Ok(CheckpointWalCursorEvent::Entry {
+                                    entry,
+                                    commit_epoch: completed.commit_epoch,
+                                    payloads: CheckpointWalRecordPayloads::Chunked(
+                                        completed.payloads,
+                                    ),
+                                    start_offset: completed.start_offset,
+                                    encoded_len: end_offset - completed.start_offset,
+                                    payload_len: completed.payload_len,
+                                    payload_sha256,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Entry { .. } => {
+                                return Ok(CheckpointWalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason:
+                                        "non-chunk WAL record interrupts an open chunked transaction"
+                                            .to_string(),
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Corrupt(reason) => {
+                                return Ok(CheckpointWalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason,
+                                });
+                            }
+                        }
+                    } else {
+                        let mut memory = crate::background::CheckpointAllocationOwner::default();
+                        let mut chunk_ops = Vec::new();
+                        let decoded = binary::decode_binary_wal_frame_into_with_work_context(
+                            &payload,
+                            &self.work,
+                            &mut memory,
+                            &mut chunk_ops,
+                        )?;
+                        match decoded {
+                            binary::BinaryWalFrameDecode::Entry {
+                                entry,
+                                commit_epoch,
+                            } => {
+                                let payload_sha256 = self
+                                    .work
+                                    .integrity(&payload)
+                                    .map_err(HawDBError::from_storage_error)?
+                                    .sha256;
+                                self.work
+                                    .checkpoint()
+                                    .map_err(HawDBError::from_storage_error)?;
+                                return Ok(CheckpointWalCursorEvent::Entry {
+                                    entry,
+                                    commit_epoch,
+                                    payloads: CheckpointWalRecordPayloads::Single(payload),
+                                    start_offset,
+                                    encoded_len: end_offset - start_offset,
+                                    payload_len: chunk_len,
+                                    payload_sha256,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::BatchChunk {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if chunk_index != 0 {
+                                    drop(chunk_ops);
+                                    drop(memory);
+                                    return Ok(CheckpointWalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL transaction starts with chunk_index {chunk_index}"
+                                        ),
+                                    });
+                                }
+                                let mut hasher = hawdb_integrity::IntegrityHasher::new();
+                                update_integrity_with_work(&mut hasher, &payload, &self.work)?;
+                                pending = Some(PendingCheckpointChunkedTxn {
+                                    lsn,
+                                    commit_epoch,
+                                    next_chunk_index: 1,
+                                    start_offset,
+                                    payload_len: chunk_len,
+                                    hasher,
+                                    payloads: vec![payload],
+                                    ops: chunk_ops,
+                                    memory,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::BatchCommit { .. } => {
+                                drop(chunk_ops);
+                                drop(memory);
+                                return Ok(CheckpointWalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason: "chunked WAL commit record without preceding chunks"
+                                        .to_string(),
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Corrupt(reason) => {
+                                drop(chunk_ops);
+                                drop(memory);
+                                return Ok(CheckpointWalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason,
+                                });
+                            }
+                        }
                     }
                 }
+                frame::CheckpointWalReadEvent::TornTail {
+                    valid_prefix_len,
+                    reason,
+                } => {
+                    let valid_prefix_len = pending
+                        .as_ref()
+                        .map_or(valid_prefix_len, |active| active.start_offset);
+                    return Ok(CheckpointWalCursorEvent::TornTail {
+                        valid_prefix_len,
+                        reason,
+                    });
+                }
+                frame::CheckpointWalReadEvent::Corrupt { offset, reason } => {
+                    return Ok(CheckpointWalCursorEvent::Corrupt { offset, reason });
+                }
+                frame::CheckpointWalReadEvent::Eof => {
+                    if let Some(active) = pending {
+                        return Ok(CheckpointWalCursorEvent::TornTail {
+                            valid_prefix_len: active.start_offset,
+                            reason: "incomplete chunked WAL transaction at end of file".to_string(),
+                        });
+                    }
+                    return Ok(CheckpointWalCursorEvent::Eof);
+                }
             }
-            frame::CheckpointWalReadEvent::TornTail {
-                valid_prefix_len,
-                reason,
-            } => Ok(CheckpointWalCursorEvent::TornTail {
-                valid_prefix_len,
-                reason,
-            }),
-            frame::CheckpointWalReadEvent::Corrupt { offset, reason } => {
-                Ok(CheckpointWalCursorEvent::Corrupt { offset, reason })
-            }
-            frame::CheckpointWalReadEvent::Eof => Ok(CheckpointWalCursorEvent::Eof),
         }
     }
+}
+
+fn update_integrity_with_work(
+    hasher: &mut hawdb_integrity::IntegrityHasher,
+    bytes: &[u8],
+    work: &CheckpointWorkContext,
+) -> Result<()> {
+    for block in bytes.chunks(64 * 1024) {
+        let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
+        hasher.update(block);
+        unit.finish();
+    }
+    work.checkpoint().map_err(HawDBError::from_storage_error)
 }
