@@ -78,17 +78,17 @@ pub(super) fn encode(
                     None => labels.first().copied(),
                 });
                 if let Some(label) = label {
-                    output.append_block_retained(&label.0.to_le_bytes(), work)?;
+                    let (buf, len) = encode_varint_u32_array(label.0);
+                    output.append_block_retained(&buf[..len], work)?;
                     state.label = Some(label);
                 } else {
                     state.phase = 2;
                 }
             }
             2 => {
-                output.append_block_retained(
-                    &u32_len(properties.len(), "property map")?.to_le_bytes(),
-                    work,
-                )?;
+                let count = u32_len(properties.len(), "property map")?;
+                let (buf, len) = encode_varint_u32_array(count);
+                output.append_block_retained(&buf[..len], work)?;
                 state.phase = 3;
             }
             3 => {
@@ -96,7 +96,8 @@ pub(super) fn encode(
                     state.phase = 7;
                     continue;
                 }
-                output.append_block_retained(&plan.ids[state.property].to_le_bytes(), work)?;
+                let (buf, len) = encode_varint_u32_array(plan.ids[state.property]);
+                output.append_block_retained(&buf[..len], work)?;
                 state.phase = 4;
             }
             4 => {
