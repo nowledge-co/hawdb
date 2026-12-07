@@ -320,7 +320,7 @@ fn rejects_table_entries_that_disagree_with_the_block_header() {
 fn rejects_swapped_blocks_with_mismatched_parts() {
     let root = test_root("part-mismatch");
     let mut store = ImmutableObjectStore::open(&root).unwrap();
-    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 22 * 2) as u64;
+    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 12 * 2) as u64;
     let mut plan_config = config(8);
     plan_config.target_block_bytes = NonZeroU64::new(target).unwrap();
     let plan = plan(
@@ -1123,7 +1123,11 @@ fn automatic_metadata_mark_yields_and_completes_multiple_large_roots_without_quo
             .map(|descriptor| descriptor.reference()),
     );
     obsolete.extend(old_references.descriptor_pages().iter().copied());
-    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan block");
+    let orphan = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"orphan block",
+    );
     store.publish(orphan, b"orphan block").unwrap();
     let roots = [published.manifest(), second];
     let evidence = Default::default();
@@ -1254,7 +1258,11 @@ fn automatic_sweep_restarts_before_unlink_when_a_candidate_becomes_live() {
     };
     let first = publish(1, b"first");
     let second = publish(2, b"second");
-    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    let orphan = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"orphan",
+    );
     store.publish(orphan, b"orphan").unwrap();
     let mut progress = BlockMarkProgress::default();
     let mut barriers = 0;
@@ -1308,7 +1316,11 @@ fn automatic_sweep_retains_a_candidate_replaced_between_dispatches() {
     use crate::immutable_object::{AutomaticSweepStep, BlockMarkProgress};
     let root = test_root("automatic-candidate-change");
     let mut store = ImmutableObjectStore::open(&root).unwrap();
-    let orphan = ObjectReference::for_bytes(ObjectKind::CheckpointBlock, 1, b"orphan");
+    let orphan = ObjectReference::for_bytes(
+        ObjectKind::CheckpointBlock,
+        crate::checkpoint_block::BLOCK_FORMAT_VERSION,
+        b"orphan",
+    );
     store.publish(orphan, b"orphan").unwrap();
     let mut progress = BlockMarkProgress::default();
     let mut barrier = false;

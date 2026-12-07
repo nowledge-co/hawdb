@@ -181,11 +181,6 @@ impl DurableStore {
             ..GraphDescriptorTreeBuildConfig::default()
         };
         let writer = CanonicalAdjacencyWriter::new(config).with_work_context(work.clone());
-        #[cfg(any(test, feature = "test-support"))]
-        let writer = writer.with_legacy_inline_payloads(
-            self.legacy_inline_adjacency_payloads
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
         let output = writer
             .write_checkpoint_steps(
                 &artifact_path,
@@ -893,5 +888,10 @@ pub(in crate::store) fn load_published_canonical_adjacency(
         max_block_bytes,
     )
     .map(Some)
-    .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))
+    .map_err(|error| match error {
+        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::UnsupportedFormat(format) => {
+            HawDBError::UnsupportedStorageFormat(format)
+        }
+        other => HawDBError::StorageIntegrity(other.to_string()),
+    })
 }

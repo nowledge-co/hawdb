@@ -88,7 +88,7 @@ const STANDALONE_CREATE_INDEX_WAL_V3: &[u8] =
 /// Every durable file below `root`. Lock files and each branch's disposable
 /// `runtime/` mount, which writable admission rebuilds from the sealed head
 /// before it loads the checkpoint, are not database content.
-fn database_bytes(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+pub(super) fn database_bytes(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -115,10 +115,26 @@ fn restore_database_bytes(root: &std::path::Path, files: &BTreeMap<std::path::Pa
     }
 }
 
+fn assert_v9_canonical_refusal(err: HawDBError, context: &str) {
+    assert!(
+        matches!(
+            err,
+            HawDBError::UnsupportedStorageFormat(crate::StorageFormatError::UnsupportedVersion {
+                format: crate::CANONICAL_SEGMENT_FORMAT,
+                found: 1,
+                supported: 2,
+            })
+        ),
+        "{context}: expected typed v9 canonical format refusal, got {err:?}"
+    );
+    assert_eq!(err.code(), "unsupported_storage_format", "{context}");
+    assert!(!err.is_retryable(), "{context}");
+}
+
 #[test]
 fn legacy_partial_index_v4_reopens_and_preserves_membership() {
-    // The #1874 v4 codec and v3 row-root writer checkpointed a named index
-    // with the predicate `id > 5` over twenty `docs` rows.
+    // Pre-v10 checked-in bundle (v1 canonical manifest) must be refused cleanly
+    // on format v10 without mutating any durable files.
     let bundle = zstd::decode_all(
         include_bytes!("../../../tests/fixtures/partial_index_v4.bundle.zst").as_slice(),
     )
@@ -138,38 +154,17 @@ fn legacy_partial_index_v4_reopens_and_preserves_membership() {
             },
             ..DatabaseConfig::default()
         };
-        let mut db = Database::open_with_config(&path, config).unwrap();
-        let schema = db
-            .runtime
-            .get()
-            .unwrap()
-            .store
-            .relational_state()
-            .table_schema("docs")
-            .unwrap()
-            .clone();
-        assert!(schema
-            .indexes
-            .iter()
-            .any(|index| index.predicate.is_some() && index.included_columns.is_empty()));
-        let rows = db
-            .query_sql("SELECT id FROM docs WHERE id > 5 ORDER BY id")
-            .unwrap();
-        assert_eq!(rows.rows.len(), 14);
-        assert_eq!(rows.rows[0]["id"], Value::Int(6));
-        if !read_only {
-            db.checkpoint().unwrap();
-        }
-        drop(db);
-        if read_only {
-            assert_eq!(database_bytes(&path), before);
-        }
+        let err = Database::open_with_config(&path, config)
+            .and_then(|mut db| db.query_sql("SELECT id FROM docs WHERE id > 5 ORDER BY id"))
+            .unwrap_err();
+        assert_v9_canonical_refusal(err, &format!("partial_index_v4 read_only={read_only}"));
+        assert_eq!(database_bytes(&path), before);
         std::fs::remove_dir_all(path).unwrap();
     }
 }
 
-/// Main ebc2c9c4a checkpointed a covering and a full index, then added a
-/// second covering index in a standalone v5 WAL transaction.
+/// Pre-v10 checked-in bundle (v1 canonical manifest) must be refused cleanly
+/// on format v10 without mutating any durable files.
 #[test]
 fn legacy_covering_index_v5_reopens_and_upgrades_after_checkpoint() {
     let bundle = zstd::decode_all(
@@ -178,57 +173,22 @@ fn legacy_covering_index_v5_reopens_and_upgrades_after_checkpoint() {
     .unwrap();
     let path = unique_test_dir("legacy-covering-index");
     super::property_defaults::unpack_fixture(&bundle, &path);
-    for pass in 0..3 {
-        let mut db = Database::open_with_config(
+    let before = database_bytes(&path);
+    for read_only in [true, false] {
+        let err = Database::open_with_config(
             &path,
             DatabaseConfig {
-                read_only: pass != 1,
+                read_only,
                 recovery_mode: crate::RecoveryMode::Strict,
                 storage_residency_mode: StorageResidencyMode::OutOfCore,
                 relational_index_mode: RelationalIndexMode::Shadow,
                 ..DatabaseConfig::default()
             },
         )
-        .unwrap();
-        let schema = db
-            .runtime
-            .get()
-            .unwrap()
-            .store
-            .relational_state()
-            .table_schema("docs")
-            .unwrap()
-            .clone();
-        assert!(schema
-            .indexes
-            .iter()
-            .any(|index| index.name == "covered_body"
-                && index.included_columns == ["id"]
-                && index.predicate.is_none()));
-        assert!(schema.indexes.iter().any(|index| index.name == "covered_id"
-            && index.included_columns == ["body"]
-            && index.predicate.is_none()));
-        if pass != 2 {
-            assert_eq!(
-                db.query_sql("SELECT id FROM docs WHERE body = 'body 7'")
-                    .unwrap()
-                    .rows[0]["id"],
-                Value::Int(7)
-            );
-        }
-        if pass == 1 {
-            db.query_sql("UPDATE docs SET body = 'updated' WHERE id = 7")
-                .unwrap();
-            db.checkpoint().unwrap();
-        }
-        if pass == 2 {
-            assert_eq!(
-                db.query_sql("SELECT id FROM docs WHERE body = 'updated'")
-                    .unwrap()
-                    .rows[0]["id"],
-                Value::Int(7)
-            );
-        }
+        .and_then(|mut db| db.query_sql("SELECT id FROM docs WHERE body = 'body 7'"))
+        .unwrap_err();
+        assert_v9_canonical_refusal(err, &format!("covering_index_v5 read_only={read_only}"));
+        assert_eq!(database_bytes(&path), before);
     }
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -396,38 +356,13 @@ fn v2_row_root_with_named_index_reopens_read_only_and_writable() {
     };
     let path = unique_test_dir("relational_checkpoint_v2_named_index");
     super::property_defaults::unpack_fixture(&bundle, &path);
-
-    {
-        let mut db = Database::open_with_config(&path, config(true)).unwrap();
-        let schema = db
-            .runtime
-            .get()
-            .unwrap()
-            .store
-            .relational_state()
-            .table_schema("docs")
-            .unwrap()
-            .clone();
-        assert!(schema.indexes.iter().any(|index| {
-            index.name == "docs_body_idx" && index.columns == ["body"] && index.predicate.is_none()
-        }));
-        let rows = db
-            .query_sql("SELECT id FROM docs WHERE body = 'body 7'")
-            .unwrap();
-        assert_eq!(rows.rows[0]["id"], Value::Int(7));
-    }
-    {
-        let mut db = Database::open_with_config(&path, config(false)).unwrap();
-        db.query_sql("INSERT INTO docs (id, body) VALUES (20, 'body 20')")
-            .unwrap();
-        db.checkpoint().unwrap();
-    }
-    {
-        let mut db = Database::open_with_config(&path, config(false)).unwrap();
-        let rows = db
-            .query_sql("SELECT id FROM docs WHERE body = 'body 20'")
-            .unwrap();
-        assert_eq!(rows.rows[0]["id"], Value::Int(20));
+    let before = database_bytes(&path);
+    for read_only in [true, false] {
+        let err = Database::open_with_config(&path, config(read_only))
+            .and_then(|mut db| db.query_sql("SELECT id FROM docs WHERE body = 'body 7'"))
+            .unwrap_err();
+        assert_v9_canonical_refusal(err, &format!("v2_row_root read_only={read_only}"));
+        assert_eq!(database_bytes(&path), before);
     }
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -437,29 +372,165 @@ fn v3_wal_replays_standalone_create_index_after_checkpoint() {
     let bundle = zstd::decode_all(STANDALONE_CREATE_INDEX_WAL_V3).unwrap();
     let path = unique_test_dir("standalone-create-index-wal-v3");
     super::property_defaults::unpack_fixture(&bundle, &path);
-    use hawdb_storage::relational::{RelationalKey, RelationalValue};
+    let before = database_bytes(&path);
     use hawdb_storage::schema::Catalog;
     use hawdb_storage::store::GraphStore;
 
-    let store = GraphStore::open(&path, &mut Catalog::default()).unwrap();
-    let report = store.storage_recovery_report();
-    assert_eq!(report.replayed_wal_entries, 1);
-    assert_eq!(report.checkpoint_commit_epoch, Some(1));
-    assert_eq!(report.recovered_commit_epoch, 2);
-    let state = store.relational_state();
-    let schema = state.table_schema("docs").unwrap();
-    assert!(schema.indexes.iter().any(|index| {
-        index.name == "docs_body_idx" && index.columns == ["body"] && index.predicate.is_none()
-    }));
-    assert_eq!(state.row_count("docs"), 20);
-    let lookup = RelationalKey(vec![RelationalValue::Text("body 7".into())]);
-    let postings = state
-        .index_lookup("docs", "docs_body_idx", &lookup)
+    let err = GraphStore::open(&path, &mut Catalog::default()).unwrap_err();
+    assert_v9_canonical_refusal(err, "standalone_create_index_wal_v3");
+    assert_eq!(database_bytes(&path), before);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn current_format_wal_replays_standalone_create_index_after_checkpoint() {
+    use hawdb_storage::relational::{
+        RelationalIndexSchema, RelationalKey, RelationalTransaction, RelationalValue,
+        RelationalWrite,
+    };
+
+    let path = unique_test_dir("standalone-create-index-wal-current");
+    write_default_row_root(&path);
+    let checkpoint_commit_epoch;
+    {
+        let mut db = Database::open(&path).unwrap();
+        let mut runtime_access = db.runtime.get_mut().unwrap();
+        let runtime = &mut *runtime_access;
+        checkpoint_commit_epoch = runtime
+            .store
+            .storage_recovery_report()
+            .checkpoint_commit_epoch
+            .expect("write_default_row_root must publish a checkpoint");
+        // Commit a standalone CREATE INDEX WAL record directly on the store
+        // without running Database's post-SQL schema checkpoint, simulating a
+        // crash that leaves CREATE INDEX in the WAL tail after the checkpoint.
+        runtime
+            .store
+            .commit_relational_transaction(
+                &mut runtime.catalog,
+                RelationalTransaction {
+                    writes: vec![RelationalWrite::CreateIndex {
+                        table: "docs".to_string(),
+                        index: RelationalIndexSchema {
+                            name: "docs_body_idx".to_string(),
+                            columns: vec!["body".to_string()],
+                            included_columns: Vec::new(),
+                            unique: false,
+                            predicate: None,
+                        },
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(runtime.store.relational_row_schema_checkpoint_required());
+    }
+    let before = database_bytes(&path);
+    let lookup_7 = RelationalKey(vec![RelationalValue::Text("body 7".into())]);
+    let lookup_13 = RelationalKey(vec![RelationalValue::Text("body 13".into())]);
+    for read_only in [true, false] {
+        let mut db = Database::open_with_config(
+            &path,
+            DatabaseConfig {
+                read_only,
+                recovery_mode: if read_only {
+                    crate::RecoveryMode::Strict
+                } else {
+                    crate::RecoveryMode::default()
+                },
+                ..DatabaseConfig::default()
+            },
+        )
         .unwrap();
-    assert_eq!(
-        postings.iter().cloned().collect::<Vec<_>>(),
-        vec![RelationalKey(vec![RelationalValue::BigInt(7)])],
-    );
-    drop(store);
+        {
+            let runtime = db.runtime.get().unwrap();
+            let store = &runtime.store;
+            let report = store.storage_recovery_report();
+            assert_eq!(
+                report.replayed_wal_entries, 1,
+                "read_only={read_only}: expected standalone CREATE INDEX to replay from WAL tail"
+            );
+            assert_eq!(
+                report.checkpoint_commit_epoch,
+                Some(checkpoint_commit_epoch),
+                "read_only={read_only}"
+            );
+            assert_eq!(
+                report.recovered_commit_epoch,
+                checkpoint_commit_epoch + 1,
+                "read_only={read_only}"
+            );
+            let state = store.relational_state();
+            let schema = state.table_schema("docs").unwrap();
+            assert!(
+                schema.indexes.iter().any(|index| {
+                    index.name == "docs_body_idx"
+                        && index.columns == ["body"]
+                        && index.predicate.is_none()
+                }),
+                "read_only={read_only}: expected docs_body_idx metadata after WAL replay"
+            );
+            assert_eq!(state.row_count("docs"), 20, "read_only={read_only}");
+            let postings = state
+                .index_lookup("docs", "docs_body_idx", &lookup_7)
+                .unwrap();
+            assert_eq!(
+                postings.iter().cloned().collect::<Vec<_>>(),
+                vec![RelationalKey(vec![RelationalValue::BigInt(7)])],
+                "read_only={read_only}: expected populated docs_body_idx postings after WAL replay"
+            );
+        }
+        let rows = db
+            .query_sql("SELECT id FROM docs WHERE body = 'body 7' ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1, "read_only={read_only}");
+        assert_eq!(rows[0]["id"], Value::Int(7), "read_only={read_only}");
+        drop(db);
+        if read_only {
+            assert_eq!(database_bytes(&path), before);
+        }
+    }
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.checkpoint().unwrap();
+    }
+    for (residency, index_mode) in [
+        (
+            StorageResidencyMode::Auto,
+            RelationalIndexMode::Materialized,
+        ),
+        (StorageResidencyMode::OutOfCore, RelationalIndexMode::Shadow),
+    ] {
+        let mut db = Database::open_with_config(
+            &path,
+            DatabaseConfig {
+                storage_residency_mode: residency,
+                relational_index_mode: index_mode,
+                read_only: true,
+                recovery_mode: crate::RecoveryMode::Strict,
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        {
+            let runtime = db.runtime.get().unwrap();
+            let state = runtime.store.relational_state();
+            assert_eq!(state.row_count("docs"), 20);
+            let postings = state
+                .index_lookup("docs", "docs_body_idx", &lookup_13)
+                .unwrap();
+            assert_eq!(
+                postings.iter().cloned().collect::<Vec<_>>(),
+                vec![RelationalKey(vec![RelationalValue::BigInt(13)])],
+                "{residency:?}/{index_mode:?}: expected populated docs_body_idx postings after checkpoint reopen"
+            );
+        }
+        let rows = db
+            .query_sql("SELECT id FROM docs WHERE body = 'body 13' ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], Value::Int(13));
+    }
     std::fs::remove_dir_all(path).unwrap();
 }

@@ -20,6 +20,7 @@ use crate::background::{
 
 pub(super) struct Progress {
     id: u64,
+    encoded_id: u64,
     payload_len: u32,
     endpoints: Option<(u64, u64)>,
     count: u32,
@@ -29,6 +30,7 @@ pub(super) struct Progress {
     capacity: Option<Capacity>,
     source: Option<CheckpointVectorPush<u64>>,
     target: Option<CheckpointVectorPush<u64>>,
+    offset_index_entry: Option<CheckpointVectorPush<u32>>,
 }
 
 struct Capacity {
@@ -79,18 +81,20 @@ fn resume(
         }
     } else {
         let unit = context.start_unit()?;
-        let record_bytes = 12u64.saturating_add(payload.len() as u64);
+        let payload_len = u32_len(payload.len(), "canonical record")?;
+        if segment.record_count > 0 && id <= segment.max_record_id {
+            return Err(CanonicalSegmentError::Corrupt(
+                "canonical records must be strictly ordered by id".into(),
+            ));
+        }
+        let encoded_id = segment.encoded_frame_id(id)?;
+        let frame_header_len = varint_u64_len(encoded_id) + varint_u32_len(payload_len);
+        let record_bytes = (frame_header_len as u64).saturating_add(payload.len() as u64);
         if record_bytes > segment.config.max_record_bytes.get() {
             return Err(CanonicalSegmentError::RecordTooLarge {
                 record_bytes,
                 max_bytes: segment.config.max_record_bytes.get(),
             });
-        }
-        let payload_len = u32_len(payload.len(), "canonical record")?;
-        if id < segment.max_record_id && segment.record_count > 0 {
-            return Err(CanonicalSegmentError::Corrupt(
-                "canonical records must be ordered by id".into(),
-            ));
         }
         let count = segment.record_count.checked_add(1).ok_or_else(|| {
             CanonicalSegmentError::Corrupt("canonical segment record count overflow".into())
@@ -98,13 +102,26 @@ fn resume(
         let required = segment
             .records
             .len()
-            .checked_add(12)
+            .checked_add(frame_header_len)
             .and_then(|bytes| bytes.checked_add(payload.len()))
             .ok_or_else(|| {
                 CanonicalSegmentError::Corrupt("canonical segment byte count overflow".into())
             })?;
+        let offset_index_entry = if segment.record_count > 0
+            && segment
+                .record_count
+                .is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE)
+        {
+            Some(CheckpointVectorPush::new(u32_len(
+                segment.records.len(),
+                "canonical segment offset index",
+            )?))
+        } else {
+            None
+        };
         output.pending_push = Some(Progress {
             id,
+            encoded_id,
             payload_len,
             endpoints,
             count,
@@ -119,6 +136,7 @@ fn resume(
             }),
             source: endpoints.map(|(source, _)| CheckpointVectorPush::new(source)),
             target: endpoints.map(|(_, target)| CheckpointVectorPush::new(target)),
+            offset_index_entry,
         });
         unit.finish();
     }
@@ -167,9 +185,13 @@ fn resume(
         progress.capacity = None;
         progress.phase = 1;
     }
-    let id_bytes = id.to_le_bytes();
-    let length_bytes = progress.payload_len.to_le_bytes();
-    for (phase, bytes) in [(1, &id_bytes[..]), (2, &length_bytes[..]), (3, payload)] {
+    let (id_buf, id_len) = encode_varint_u64_array(progress.encoded_id);
+    let (len_buf, len_len) = encode_varint_u32_array(progress.payload_len);
+    for (phase, bytes) in [
+        (1, &id_buf[..id_len]),
+        (2, &len_buf[..len_len]),
+        (3, payload),
+    ] {
         if progress.phase != phase {
             continue;
         }
@@ -199,11 +221,17 @@ fn resume(
         progress.phase = 6;
     }
     if progress.phase == 6 {
+        context
+            .resume_push(&mut segment.offset_index, &mut progress.offset_index_entry)
+            .map_err(source)?;
+        progress.phase = 7;
+    }
+    if progress.phase == 7 {
         let unit = context.start_unit()?;
         segment.min_record_id.get_or_insert(id);
         segment.max_record_id = id;
         segment.record_count = progress.count;
-        progress.phase = 7;
+        progress.phase = 8;
         unit.finish();
     }
     context.checkpoint()?;
