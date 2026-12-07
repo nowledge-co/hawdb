@@ -468,7 +468,12 @@ pub(super) fn validate_backup_files(
             max_block_bytes,
         )
         .and_then(|reader| reader.deep_scrub())
-        .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+        .map_err(|error| match error {
+            hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::UnsupportedFormat(
+                format,
+            ) => HawDBError::UnsupportedStorageFormat(format),
+            other => HawDBError::StorageIntegrity(other.to_string()),
+        })?;
     }
     if let (Some(expected_len), Some(expected_checksum)) = (
         manifest.property_projection_manifest_encoded_len,
