@@ -2,17 +2,16 @@ name: MoonBit Native SDK
 
 on:
   # Engine changes are compiled against the adapter by the Native Bindings
-  # workflow on every PR. The externally installed MoonBit toolchain gates SDK
-  # and dependency changes on push/PR, plus daily off-peak mainline runs.
-  schedule:
-    # Daily mainline conformance at 02:47 Asia/Singapore (off-peak for macOS runners).
-    - cron: "47 18 * * *"
+  # workflow on every PR. The externally installed MoonBit toolchain only
+  # gates SDK changes, plus mainline engine changes after they land.
   push:
     branches: [main]
     paths:
       - "bindings/moonbit/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/**"
+      - "src/**"
       - ".github/workflows/moonbit-native.yml"
   pull_request:
     paths:

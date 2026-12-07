@@ -676,6 +676,7 @@ py_test(
     size = "small",
     srcs = ["scripts/check-workflow-triggers.test.py"],
     data = [
+        ".github/actions/native-bazel/action.yml",
         ".github/workflows/ci.yml",
         ".github/workflows/moonbit-native.yml",
         ".github/workflows/native-bindings.yml",

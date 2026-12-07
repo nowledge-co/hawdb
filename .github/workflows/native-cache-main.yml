@@ -1,8 +1,9 @@
 name: Native Cache Main
 
-# Only main-push identities may write GCS. Prime the Intel release profile on
-# dependency, toolchain, build-graph, or C ABI changes without fighting routine
-# engine merges for scarce macos-26-intel runners.
+# Only push events on refs/heads/main may write GCS (enforced by IAM and
+# .github/actions/native-bazel/action.yml). Prime the Intel release profile on
+# dependency, toolchain, build-graph, or C ABI merges; routine engine-only
+# src/** and crates/** merges intentionally skip redundant Intel cache priming.
 on:
   push:
     branches: [main]
@@ -18,7 +19,6 @@ on:
       - "rust-toolchain.toml"
       - ".github/actions/native-bazel/**"
       - ".github/workflows/native-cache-main.yml"
-  workflow_dispatch:
 
 permissions:
   contents: read

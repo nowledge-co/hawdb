@@ -10,5 +10,7 @@ so changes to engine sources (`src/**`, `crates/**`), Cargo manifests and
 lockfiles (`Cargo.toml`, `Cargo.lock`), Bazel build-graph files (`BUILD.bazel`,
 `MODULE.bazel`, `.bazelrc`, `.bazelversion`, `*.bzl`), toolchains, and FFI/SDK
 boundaries continue to run all required PR gates. Also verifies off-peak
-schedule timing and mainline cache-refresh triggers for `ci.yml`,
-`moonbit-native.yml`, `native-bindings.yml`, and `native-cache-main.yml`.
+schedule timing in `ci.yml`, source-bound `push: main` engine coverage in
+`moonbit-native.yml`, mainline cache-refresh paths in `native-bindings.yml`,
+and `push: main`-only trigger alignment between `native-cache-main.yml` and
+`.github/actions/native-bazel/action.yml`'s `CACHE_WRITE` boundary.

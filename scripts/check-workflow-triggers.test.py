@@ -21,15 +21,16 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+NATIVE_BAZEL_ACTION = REPO_ROOT / ".github" / "actions" / "native-bazel" / "action.yml"
 
 
 def parse_workflow_triggers(text: str) -> dict[str, dict[str, list[str]]]:
-    """Parse top-level `on:` trigger `paths` and `schedule` crons without external YAML deps."""
+    """Parse top-level `on:` trigger `branches`, `paths`, and `schedule` crons without external YAML deps."""
     lines = text.splitlines()
     triggers: dict[str, dict[str, list[str]]] = {}
     in_on = False
     current_event: str | None = None
-    in_paths = False
+    active_list: str | None = None
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -41,7 +42,7 @@ def parse_workflow_triggers(text: str) -> dict[str, dict[str, list[str]]]:
             if stripped == "on:":
                 in_on = True
                 current_event = None
-                in_paths = False
+                active_list = None
                 continue
             if in_on:
                 break
@@ -52,8 +53,8 @@ def parse_workflow_triggers(text: str) -> dict[str, dict[str, list[str]]]:
 
         if indent == 2 and stripped.endswith(":"):
             current_event = stripped[:-1].strip()
-            triggers.setdefault(current_event, {"paths": [], "crons": []})
-            in_paths = False
+            triggers.setdefault(current_event, {"branches": [], "paths": [], "crons": []})
+            active_list = None
             continue
 
         if current_event is None:
@@ -61,21 +62,31 @@ def parse_workflow_triggers(text: str) -> dict[str, dict[str, list[str]]]:
 
         if indent == 4:
             if stripped == "paths:":
-                in_paths = True
+                active_list = "paths"
+            elif stripped == "branches:":
+                active_list = "branches"
+            elif stripped.startswith("branches:"):
+                raw_branches = stripped.split(":", 1)[1].strip()
+                if raw_branches.startswith("[") and raw_branches.endswith("]"):
+                    for item in raw_branches[1:-1].split(","):
+                        branch = item.strip().strip('"').strip("'")
+                        if branch:
+                            triggers[current_event]["branches"].append(branch)
+                active_list = None
             elif current_event == "schedule" and stripped.startswith("- cron:"):
                 cron = stripped.split(":", 1)[1].strip().strip('"').strip("'")
                 triggers[current_event]["crons"].append(cron)
-                in_paths = False
+                active_list = None
             else:
-                in_paths = False
+                active_list = None
             continue
 
-        if in_paths and indent >= 6 and stripped.startswith("- "):
-            pattern = stripped[2:].strip()
-            if "#" in pattern:
-                pattern = pattern.split("#", 1)[0].strip()
-            pattern = pattern.strip('"').strip("'")
-            triggers[current_event]["paths"].append(pattern)
+        if active_list in ("paths", "branches") and indent >= 6 and stripped.startswith("- "):
+            item = stripped[2:].strip()
+            if "#" in item:
+                item = item.split("#", 1)[0].strip()
+            item = item.strip('"').strip("'")
+            triggers[current_event][active_list].append(item)
 
     return triggers
 
@@ -186,23 +197,61 @@ class WorkflowTriggerRegressionTests(unittest.TestCase):
                 f"swift-apple.yml missing PR trigger for {path}",
             )
 
+    def test_moonbit_native_retains_source_bound_mainline_engine_coverage(self) -> None:
+        moonbit = load_triggers("moonbit-native.yml")
+        self.assertEqual(moonbit["push"]["branches"], ["main"])
+        for path in [
+            "src/lib.rs",
+            "src/api/database.rs",
+            "crates/core/src/vector/kernel.rs",
+            "bindings/moonbit/native/src/lib.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+        ]:
+            self.assertTrue(
+                matches_any_path(moonbit["push"]["paths"], path),
+                f"moonbit-native.yml push.paths lost source-bound coverage for {path}",
+            )
+
+    def test_native_cache_main_triggers_match_gcs_cache_write_policy(self) -> None:
+        cache_main = load_triggers("native-cache-main.yml")
+        self.assertEqual(
+            set(cache_main.keys()),
+            {"push"},
+            "native-cache-main.yml must only trigger on push because GCS cache writes are restricted to push on refs/heads/main",
+        )
+        self.assertEqual(cache_main["push"]["branches"], ["main"])
+        for path in [
+            "bindings/ffi/src/lib.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "MODULE.bazel",
+            "rust-toolchain.toml",
+        ]:
+            self.assertTrue(matches_any_path(cache_main["push"]["paths"], path))
+
+        action_text = NATIVE_BAZEL_ACTION.read_text(encoding="utf-8")
+        cache_write_matches = re.findall(
+            r"CACHE_WRITE:\s*\$\{\{\s*github\.event_name == 'push' && github\.ref == 'refs/heads/main'\s*\}\}",
+            action_text,
+        )
+        self.assertGreaterEqual(
+            len(cache_write_matches),
+            2,
+            "native-bazel action must gate both the write probe and remote_upload_local_results on push to refs/heads/main",
+        )
+        self.assertIn(
+            'build --remote_upload_local_results={os.environ["CACHE_WRITE"]}',
+            action_text,
+        )
+
     def test_mainline_cache_and_offpeak_schedules_remain_configured(self) -> None:
         ci_crons = load_triggers("ci.yml")["schedule"]["crons"]
         self.assertIn("37 18 * * 0", ci_crons)
 
-        moonbit = load_triggers("moonbit-native.yml")
-        self.assertIn("47 18 * * *", moonbit["schedule"]["crons"])
-        for path in ["bindings/moonbit/native/src/lib.rs", "Cargo.toml", "Cargo.lock"]:
-            self.assertTrue(matches_any_path(moonbit["push"]["paths"], path))
-
         native_push_paths = load_triggers("native-bindings.yml")["push"]["paths"]
         for path in ["Cargo.toml", "Cargo.lock", "MODULE.bazel", "BUILD.bazel", "rust-toolchain.toml"]:
             self.assertTrue(matches_any_path(native_push_paths, path))
-
-        cache_main = load_triggers("native-cache-main.yml")
-        self.assertIn("workflow_dispatch", cache_main)
-        for path in ["bindings/ffi/src/lib.rs", "Cargo.toml", "Cargo.lock", "MODULE.bazel", "rust-toolchain.toml"]:
-            self.assertTrue(matches_any_path(cache_main["push"]["paths"], path))
 
 
 if __name__ == "__main__":
