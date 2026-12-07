@@ -14,7 +14,8 @@ on:
         default: ""
   schedule:
     # Scheduled workflows run the latest revision of the default branch (main).
-    - cron: "37 3 * * 1"
+    # Run at 02:37 Monday Asia/Singapore (off-peak for macOS runners).
+    - cron: "37 18 * * 0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.scope && inputs.scope != 'all' && format('-{0}', inputs.scope) || '' }}

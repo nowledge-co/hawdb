@@ -1,19 +1,15 @@
 name: Swift Apple
 
 on:
+  # Engine PRs already validate the C ABI via Native Bindings
+  # (//bindings/ffi:hawdb_ffi_tests). Keep the ~42m macos-26 iOS XCFramework
+  # and simulator run on PRs that touch Swift/Apple/FFI/toolchain files, plus
+  # push to main (which validates mainline engine changes and updates the GCS
+  # ios-release cache).
   pull_request:
     paths:
-      - "src/**"
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".cargo/**"
-      - ".bazelrc"
-      - ".bazelversion"
-      - "MODULE.bazel"
-      - "BUILD.bazel"
-      - "*.bzl"
       - "bindings/ffi/**"
       - "bindings/swift/**"
       - "Package.swift"

@@ -87,10 +87,12 @@ on:
       - ".bazelversion"
       - ".github/workflows/native-bindings.yml"
   push:
+    # Engine and binding PRs already pass this complete matrix before merge.
+    # Mainline pushes only re-run on dependency, toolchain, Bazel, or CI
+    # harness changes to refresh default-branch caches; the daily schedule owns
+    # abandonment qualification on main.
     branches: [main]
     paths:
-      - "src/**"
-      - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -112,14 +114,6 @@ on:
       - "scripts/check-windows-native-features.py"
       - "windows_native_features.bzl"
       - ".github/actions/windows-bazel/**"
-      - "tests/in_memory_portable.rs"
-      - "tests/branch_project_open.rs"
-      - "bindings/ffi/**"
-      - "bindings/bun/**"
-      - "bindings/go/**"
-      - "bindings/moonbit/**"
-      - "bindings/swift/**"
-      - "Package.swift"
       - "MODULE.bazel"
       - "BUILD.bazel"
       - ".bazelrc"
