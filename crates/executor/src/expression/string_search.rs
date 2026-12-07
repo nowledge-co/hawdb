@@ -8,6 +8,10 @@
 
 #[inline]
 pub(super) fn contains_ascii_lowercase(haystack: &[u8], lower_needle: &[u8]) -> bool {
+    debug_assert!(
+        lower_needle.iter().all(|b| !b.is_ascii_uppercase()),
+        "lower_needle must already be ASCII lowercase"
+    );
     let nlen = lower_needle.len();
     if nlen == 0 {
         return true;
