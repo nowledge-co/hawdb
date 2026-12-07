@@ -1396,3 +1396,154 @@ test("OPFS session fails closed when manifest is truncated/deleted or latest rec
   assert.deepEqual(slotANode.bytes, slotASnapshot);
   assert.deepEqual(slotBNode.bytes, slotBSnapshot);
 });
+
+test("OPFS session preserves exact directory and file state without recreating missing slot files when either slot is deleted after two acknowledged commits", async () => {
+  const { rootNode, root } = createFakeOpfsRoot();
+  const locks = createFakeLocks();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function makeFakeBridge(initialItems = []) {
+    const items = [...initialItems];
+    let epoch = BigInt(items.length);
+    return {
+      commitEpoch: () => epoch,
+      exportSnapshot: () => encoder.encode(JSON.stringify(items)),
+      execute(query) {
+        if (query.startsWith("WRITE:")) {
+          items.push(query.slice(6));
+          epoch += 1n;
+          return JSON.stringify({ status: "ok", columns: [], rows: [] });
+        }
+        return JSON.stringify({ status: "ok", columns: ["items"], rows: [[items]] });
+      },
+    };
+  }
+
+  function createSessionWorker() {
+    let terminated = false;
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(data) {
+        if (terminated) return;
+        queueMicrotask(() => {
+          void handler({ data });
+        });
+      },
+      terminate() {
+        terminated = true;
+      },
+    };
+    const handler = createQueryHandler({
+      initialize: () => {},
+      createBridge: () => makeFakeBridge(),
+      createBridgeFromSnapshot: (bytes) => makeFakeBridge(JSON.parse(decoder.decode(bytes))),
+      openStore: ({ directory }) => openOpfsStore({ rootDirectory: root, directoryName: directory }),
+      postMessage: (msg) => {
+        if (!terminated) worker.onmessage?.({ data: msg });
+      },
+    });
+    return worker;
+  }
+
+  // 1. Commit and acknowledge generations 1 (slot-a) and 2 (slot-b).
+  const session1 = await openPlaygroundSession({
+    storage: "opfs",
+    locks,
+    createWorker: createSessionWorker,
+  });
+  await session1.request({ type: "execute", query: "WRITE:gen1" });
+  await session1.request({ type: "execute", query: "WRITE:gen2" });
+  await session1.close();
+  assert.equal(locks.held.size, 0);
+
+  const dirNode = rootNode.children.get("hawdb-playground");
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
+  const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
+  const manifestSnapshot = manifestNode.bytes.slice();
+  const slotASnapshot = slotANode.bytes.slice();
+  const slotBSnapshot = slotBNode.bytes.slice();
+
+  // 2. Delete newest slot (slot-b.hawdb): normal open must fail closed WITHOUT recreating slot-b.hawdb,
+  // and explicit salvage must open gen 1 read-only while preserving the exact directory file set.
+  dirNode.children.delete(SLOT_FILENAMES[1]);
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) =>
+      error.code === "OPFS_NEWEST_SLOT_CORRUPT" &&
+      error.failedGeneration === "2" &&
+      error.failedSlot === 1 &&
+      error.salvageableGeneration === "1",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual([...dirNode.children.keys()].sort(), [MANIFEST_FILENAME, SLOT_FILENAMES[0]]);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+
+  const salvagedGen1 = await openPlaygroundSession({
+    storage: "opfs",
+    recoverOlder: true,
+    locks,
+    createWorker: createSessionWorker,
+  });
+  assert.equal(salvagedGen1.salvaged, true);
+  assert.equal(salvagedGen1.readOnly, true);
+  assert.equal(salvagedGen1.generation, "1");
+  const readGen1 = await salvagedGen1.request({ type: "execute", query: "READ" });
+  assert.deepEqual(readGen1.rows, [[["gen1"]]]);
+  const refusedWrite1 = await salvagedGen1.request({ type: "execute", query: "WRITE:gen3" });
+  assert.equal(refusedWrite1.status, "error");
+  assert.equal(refusedWrite1.error.code, "OPFS_SALVAGE_READ_ONLY");
+  await salvagedGen1.close();
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual([...dirNode.children.keys()].sort(), [MANIFEST_FILENAME, SLOT_FILENAMES[0]]);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+
+  // 3. Restore slot-b.hawdb and delete older slot (slot-a.hawdb): normal open must fail closed
+  // WITHOUT recreating slot-a.hawdb, and explicit salvage must open gen 2 read-only while
+  // preserving the exact directory file set.
+  dirNode.children.set(SLOT_FILENAMES[1], slotBNode);
+  dirNode.children.delete(SLOT_FILENAMES[0]);
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) =>
+      error.code === "OPFS_MISSING_SLOT_FILE" &&
+      error.failedSlot === 0 &&
+      error.salvageableGeneration === "2",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual([...dirNode.children.keys()].sort(), [MANIFEST_FILENAME, SLOT_FILENAMES[1]]);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+
+  const salvagedGen2 = await openPlaygroundSession({
+    storage: "opfs",
+    recoverOlder: true,
+    locks,
+    createWorker: createSessionWorker,
+  });
+  assert.equal(salvagedGen2.salvaged, true);
+  assert.equal(salvagedGen2.readOnly, true);
+  assert.equal(salvagedGen2.generation, "2");
+  const readGen2 = await salvagedGen2.request({ type: "execute", query: "READ" });
+  assert.deepEqual(readGen2.rows, [[["gen1", "gen2"]]]);
+  const refusedWrite2 = await salvagedGen2.request({ type: "execute", query: "WRITE:gen3" });
+  assert.equal(refusedWrite2.status, "error");
+  assert.equal(refusedWrite2.error.code, "OPFS_SALVAGE_READ_ONLY");
+  await salvagedGen2.close();
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual([...dirNode.children.keys()].sort(), [MANIFEST_FILENAME, SLOT_FILENAMES[1]]);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+});

@@ -141,14 +141,18 @@ async function openInstance({ isReset = false, storage = selectedStorage(), reco
     if (myOpening !== openingId) return;
     if (
       storage === "opfs" &&
-      (error?.code === "OPFS_NEWEST_SLOT_CORRUPT" || error?.code === "OPFS_MANIFEST_RECORD_CORRUPT")
+      (error?.code === "OPFS_NEWEST_SLOT_CORRUPT" ||
+        error?.code === "OPFS_MANIFEST_RECORD_CORRUPT" ||
+        error?.code === "OPFS_MISSING_SLOT_FILE")
     ) {
       salvageableGeneration = error.salvageableGeneration || null;
       if (recoverOpfsButton && salvageableGeneration) {
-        recoverOpfsButton.textContent = `Recover older snapshot (gen ${salvageableGeneration}, read-only)`;
+        recoverOpfsButton.textContent = `Recover snapshot (gen ${salvageableGeneration}, read-only)`;
       }
       const subject = error.code === "OPFS_MANIFEST_RECORD_CORRUPT"
         ? "OPFS manifest record corrupt"
+        : error.code === "OPFS_MISSING_SLOT_FILE"
+        ? "OPFS snapshot slot file missing"
         : `OPFS gen ${error.failedGeneration} corrupt`;
       status.textContent = salvageableGeneration
         ? `${subject} · artifacts retained (gen ${salvageableGeneration} available for read-only salvage)`

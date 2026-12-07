@@ -223,14 +223,11 @@ export async function openOpfsStore({
     throw error;
   }
 
-  const manifestFile = existingManifest ?? await directory.getFileHandle(MANIFEST_FILENAME, { create: true });
-  const slotAFiles = existingSlotA ?? await directory.getFileHandle(SLOT_FILENAMES[0], { create: true });
-  const slotBFiles = existingSlotB ?? await directory.getFileHandle(SLOT_FILENAMES[1], { create: true });
-
   const opened = [];
   let manifestHandle;
   let slotHandles;
   try {
+    const manifestFile = existingManifest ?? await directory.getFileHandle(MANIFEST_FILENAME, { create: true });
     manifestHandle = await openSyncAccessHandleWithRetry(manifestFile, {
       deadlineMs,
       intervalMs,
@@ -238,20 +235,38 @@ export async function openOpfsStore({
       sleep,
     });
     opened.push(manifestHandle);
-    const slotA = await openSyncAccessHandleWithRetry(slotAFiles, {
-      deadlineMs,
-      intervalMs,
-      now,
-      sleep,
-    });
-    opened.push(slotA);
-    const slotB = await openSyncAccessHandleWithRetry(slotBFiles, {
-      deadlineMs,
-      intervalMs,
-      now,
-      sleep,
-    });
-    opened.push(slotB);
+
+    // Only create missing slot files for a genuinely brand-new empty store
+    // (empty manifest and no existing snapshot slot files). When a published
+    // manifest already exists, never recreate a missing slot file before load()
+    // validates the manifest so on-disk evidence stays untouched.
+    const isGenuinelyEmpty =
+      manifestHandle.getSize() === 0 && !existingSlotA && !existingSlotB;
+    const slotAFiles = existingSlotA ??
+      (isGenuinelyEmpty ? await directory.getFileHandle(SLOT_FILENAMES[0], { create: true }) : null);
+    const slotBFiles = existingSlotB ??
+      (isGenuinelyEmpty ? await directory.getFileHandle(SLOT_FILENAMES[1], { create: true }) : null);
+
+    let slotA = null;
+    if (slotAFiles) {
+      slotA = await openSyncAccessHandleWithRetry(slotAFiles, {
+        deadlineMs,
+        intervalMs,
+        now,
+        sleep,
+      });
+      opened.push(slotA);
+    }
+    let slotB = null;
+    if (slotBFiles) {
+      slotB = await openSyncAccessHandleWithRetry(slotBFiles, {
+        deadlineMs,
+        intervalMs,
+        now,
+        sleep,
+      });
+      opened.push(slotB);
+    }
     slotHandles = [slotA, slotB];
   } catch (error) {
     for (const handle of opened) {
@@ -274,7 +289,9 @@ export async function openOpfsStore({
   }
 
   function readVerifiedSlot(record) {
-    const slotBytes = readHandleBytes(slotHandles[record.activeSlot]);
+    const handle = slotHandles[record.activeSlot];
+    if (!handle) return null;
+    const slotBytes = readHandleBytes(handle);
     if (
       slotBytes.byteLength === record.payloadLength &&
       crc32(slotBytes) === record.payloadCrc32
@@ -301,10 +318,15 @@ export async function openOpfsStore({
       ensureOpen();
       const manifestBytes = readHandleBytes(manifestHandle);
       if (manifestBytes.byteLength === 0) {
-        if (slotHandles[0].getSize() > 0 || slotHandles[1].getSize() > 0) {
+        if (
+          (slotHandles[0]?.getSize() ?? 0) > 0 ||
+          (slotHandles[1]?.getSize() ?? 0) > 0 ||
+          !slotHandles[0] ||
+          !slotHandles[1]
+        ) {
           const error = new Error(
-            "OPFS manifest is empty, but existing snapshot slot data is present. " +
-              "Refusing to open as a fresh empty store; both snapshot slots were retained untouched. " +
+            "OPFS manifest is empty while existing or incomplete snapshot slot artifacts are present. " +
+              "Refusing to open as a fresh empty store; existing artifacts were retained untouched. " +
               "Choose Clear OPFS to reset persistent storage.",
           );
           error.code = "OPFS_MANIFEST_CORRUPT";
@@ -405,6 +427,31 @@ export async function openOpfsStore({
       const newest = publishedRecords[0];
       const newestBytes = readVerifiedSlot(newest);
       if (newestBytes !== null) {
+        const missingSlot = slotHandles[0] === null ? 0 : (slotHandles[1] === null ? 1 : null);
+        if (missingSlot !== null) {
+          if (allowSalvagePrevious) {
+            generation = newest.generation;
+            activeSlot = newest.activeSlot;
+            salvagedReadOnly = true;
+            return {
+              snapshot: newestBytes,
+              generation,
+              activeSlot,
+              salvaged: true,
+              readOnly: true,
+              corruptGeneration: null,
+            };
+          }
+          const error = new Error(
+            `OPFS snapshot file ${SLOT_FILENAMES[missingSlot]} is missing while published manifest generation ` +
+              `${newest.generation} exists. Refusing to recreate missing files or open writable; ` +
+              `existing artifacts were retained untouched. Intact generation ${newest.generation} can only be opened via explicit read-only salvage.`,
+          );
+          error.code = "OPFS_MISSING_SLOT_FILE";
+          error.failedSlot = missingSlot;
+          error.salvageableGeneration = newest.generation.toString();
+          throw error;
+        }
         generation = newest.generation;
         activeSlot = newest.activeSlot;
         salvagedReadOnly = false;
@@ -427,7 +474,7 @@ export async function openOpfsStore({
         if (!validOlder) {
           const error = new Error(
             `OPFS generation ${newest.generation} (${SLOT_FILENAMES[newest.activeSlot]}) failed validation ` +
-              "and no valid older snapshot is available to salvage. Both slots and manifest were retained.",
+              "and no valid older snapshot is available to salvage. Existing artifacts were retained untouched.",
           );
           error.code = "OPFS_NO_SALVAGEABLE_SNAPSHOT";
           error.failedGeneration = newest.generation.toString();
@@ -452,7 +499,7 @@ export async function openOpfsStore({
         : " No older valid snapshot is available.";
       const error = new Error(
         `OPFS published generation ${newest.generation} (${SLOT_FILENAMES[newest.activeSlot]}) failed payload validation. ` +
-          `Refusing to silently fall back to an older generation; both slots and manifest were retained.${salvageHint}`,
+          `Refusing to silently fall back to an older generation; existing artifacts were retained untouched.${salvageHint}`,
       );
       error.code = "OPFS_NEWEST_SLOT_CORRUPT";
       error.failedGeneration = newest.generation.toString();
@@ -509,6 +556,7 @@ export async function openOpfsStore({
       closed = true;
       let firstError;
       for (const handle of [manifestHandle, ...slotHandles]) {
+        if (!handle) continue;
         try {
           handle.close();
         } catch (error) {

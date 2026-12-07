@@ -31,8 +31,9 @@ fail-closed traps, `application/wasm` streaming vs `arrayBuffer()` fallback,
 cached `WebAssembly.Module` reuse, `EventTarget` Workers, a real Node
 `worker_threads` round-trip, dual-slot OPFS commits, checksummed gen-0 initial
 sentinel open, fail-closed reopen on truncated/deleted manifest with existing
-slots, zeroed or flipped latest manifest record, and corrupt newer slot (with
-byte-for-byte artifact retention and explicit read-only salvage),
+slots, zeroed or flipped latest manifest record, deleted `slot-a`/`slot-b`
+without recreating missing files, and corrupt newer slot (with exact directory
+and byte-for-byte artifact retention and explicit read-only salvage),
 Chrome `NoModificationAllowedError` / Safari `InvalidStateError` lock retries,
 Cleanup Worker directory isolation, Web Locks single-writer exclusion across
 `close()` and `discard()`, and `commitEpoch`-gated OPFS commits in

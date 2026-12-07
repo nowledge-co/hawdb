@@ -158,11 +158,13 @@ or COOP/COEP headers:
   truncating any manifest record after acknowledgement **fails closed**
   (`OPFS_MANIFEST_RECORD_CORRUPT`) rather than silently rolling back to an
   older generation. Likewise, if a clean manifest's newest record points to a
-  slot that fails length or CRC32 validation, normal open **fails closed**
-  (`OPFS_NEWEST_SLOT_CORRUPT`). In all corruption cases `manifest.hawdb` and
-  both slots are retained byte-for-byte untouched, and any intact older
-  generation is exposed only via an explicit read-only salvage action
-  (`recoverOlder: true` / **Recover older snapshot**), which refuses mutations
+  missing or corrupt slot, normal open **fails closed**
+  (`OPFS_NEWEST_SLOT_CORRUPT`), and if the newest slot is intact while its peer
+  slot file is missing, normal open **fails closed** (`OPFS_MISSING_SLOT_FILE`);
+  in neither case does open recreate the missing file. In all corruption cases
+  the existing directory entries and bytes are retained untouched, and any
+  intact generation is exposed only via an explicit read-only salvage action
+  (`recoverOlder: true` / **Recover snapshot**), which refuses mutations
   (`OPFS_SALVAGE_READ_ONLY`) so retained evidence is never overwritten. If a
   non-empty manifest has no valid published record at all, open fails closed
   (`OPFS_MANIFEST_CORRUPT`) without wiping data.
