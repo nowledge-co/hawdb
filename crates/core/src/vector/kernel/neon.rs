@@ -163,48 +163,41 @@ unsafe fn run_mode<const MODE: u8>(left: Input<'_>, right: Input<'_>, sums: &mut
     let mut pair = unsafe { vld1q_f64(initial.as_ptr()) };
     let mut left_norm = sums.left;
     let mut squared = sums.squared;
-    let exponent4 = vdupq_n_u32(0x7f80_0000);
-    let mut any_invalid = vdupq_n_u32(0);
-    while index + 4 <= left.len() {
-        // SAFETY: complete four-coordinate unaligned loads are inside both inputs.
+    while index + 2 <= left.len() {
+        // SAFETY: complete two-coordinate unaligned loads are inside both inputs.
         let (l, r) = unsafe {
             (
-                vld1q_f32(left.as_ptr().add(index)),
-                vld1q_f32(right.as_ptr().add(index)),
+                vld1_f32(left.as_ptr().add(index)),
+                vld1_f32(right.as_ptr().add(index)),
             )
         };
-        let invalid = vorrq_u32(
-            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(l), exponent4), exponent4),
-            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r), exponent4), exponent4),
+        let exponent = vdup_n_u32(0x7f80_0000);
+        let invalid = vorr_u32(
+            vceq_u32(vand_u32(vreinterpret_u32_f32(l), exponent), exponent),
+            vceq_u32(vand_u32(vreinterpret_u32_f32(r), exponent), exponent),
         );
-        any_invalid = vorrq_u32(any_invalid, invalid);
-        let halves = [
-            (vcvt_f64_f32(vget_low_f32(l)), vcvt_f64_f32(vget_low_f32(r))),
-            (vcvt_high_f64_f32(l), vcvt_high_f64_f32(r)),
-        ];
-        for (l, r) in halves {
-            if MODE == 0 || MODE == 1 {
-                let dot = vmulq_f64(l, r);
-                let norm = vmulq_f64(r, r);
-                pair = vaddq_f64(pair, vzip1q_f64(dot, norm));
-                pair = vaddq_f64(pair, vzip2q_f64(dot, norm));
-            }
-            if MODE == 0 || MODE == 3 {
-                let norm = vmulq_f64(l, l);
-                left_norm += vgetq_lane_f64::<0>(norm);
-                left_norm += vgetq_lane_f64::<1>(norm);
-            }
-            if MODE == 2 {
-                let delta = vsubq_f64(l, r);
-                let value = vmulq_f64(delta, delta);
-                squared += vgetq_lane_f64::<0>(value);
-                squared += vgetq_lane_f64::<1>(value);
-            }
+        if vget_lane_u64::<0>(vreinterpret_u64_u32(invalid)) != 0 {
+            return false;
         }
-        index += 4;
-    }
-    if vmaxvq_u32(any_invalid) != 0 {
-        return false;
+        let (l, r) = (vcvt_f64_f32(l), vcvt_f64_f32(r));
+        if MODE == 0 || MODE == 1 {
+            let dot = vmulq_f64(l, r);
+            let norm = vmulq_f64(r, r);
+            pair = vaddq_f64(pair, vzip1q_f64(dot, norm));
+            pair = vaddq_f64(pair, vzip2q_f64(dot, norm));
+        }
+        if MODE == 0 || MODE == 3 {
+            let norm = vmulq_f64(l, l);
+            left_norm += vgetq_lane_f64::<0>(norm);
+            left_norm += vgetq_lane_f64::<1>(norm);
+        }
+        if MODE == 2 {
+            let delta = vsubq_f64(l, r);
+            let value = vmulq_f64(delta, delta);
+            squared += vgetq_lane_f64::<0>(value);
+            squared += vgetq_lane_f64::<1>(value);
+        }
+        index += 2;
     }
     if MODE == 0 || MODE == 1 {
         sums.dot = vgetq_lane_f64::<0>(pair);
