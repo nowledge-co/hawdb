@@ -4,7 +4,7 @@ module(
 )
 
 bazel_dep(name = "rules_rust", version = "0.75.0")
-bazel_dep(name = "apple_support", version = "1.24.1")
+bazel_dep(name = "apple_support", version = "2.13.0")
 bazel_dep(name = "rules_shell", version = "0.10.0")
 bazel_dep(name = "rules_tla", version = "0.2.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
