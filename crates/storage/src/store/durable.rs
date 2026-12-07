@@ -231,6 +231,31 @@ pub(super) struct ObjectReclamationDebt {
 pub(super) use hawdb_storage::checkpoint::CheckpointImage;
 
 #[derive(Debug)]
+pub(super) struct StagedDirectoryLease {
+    slot: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl StagedDirectoryLease {
+    pub(super) fn acquire(slot: &Arc<std::sync::Mutex<Option<PathBuf>>>, path: PathBuf) -> Self {
+        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
+        Self {
+            slot: Arc::clone(slot),
+            path,
+        }
+    }
+}
+
+impl Drop for StagedDirectoryLease {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.as_ref() == Some(&self.path) {
+            *guard = None;
+        }
+    }
+}
+
+#[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedCheckpoint {
     pub(super) reclamation_work: crate::background::CheckpointWorkContext,
@@ -257,6 +282,8 @@ pub struct PreparedCheckpoint {
     pub(super) relational_row_compaction_report: Option<super::RelationalRowPageCompactionReport>,
     pub(super) manifest_artifacts: CheckpointManifestArtifacts,
     pub(super) staging_path: PathBuf,
+    // Last: cleared only after publication or discard removes staging_path.
+    pub(super) staging_lease: Option<StagedDirectoryLease>,
 }
 
 pub(super) use hawdb_storage::derived_repair::DerivedArtifactBuildConfig;

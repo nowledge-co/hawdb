@@ -210,10 +210,13 @@ impl DurableStore {
         Ok(metadata)
     }
 
+    pub(in crate::store) fn checkpoint_staging_path(&self, generation: u64) -> PathBuf {
+        self.root_path
+            .join(format!(".checkpoint.{generation}.prepare"))
+    }
+
     pub(in crate::store) fn prepare_checkpoint_staging(&self, generation: u64) -> Result<PathBuf> {
-        let staging_path = self
-            .root_path
-            .join(format!(".checkpoint.{generation}.prepare"));
+        let staging_path = self.checkpoint_staging_path(generation);
         // Another retained preparation may own this generation. Atomic
         // creation must fail rather than delete its private recovery files.
         fs::create_dir(&staging_path)?;
