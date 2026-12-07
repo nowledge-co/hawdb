@@ -27,6 +27,7 @@ import {
   clearOpfsDirectory,
   crc32,
   decodeManifestSlot,
+  encodeInitialManifestSentinel,
   encodeManifestSlot,
   MANIFEST_FILENAME,
   MANIFEST_RECORD_BYTES,
@@ -539,10 +540,20 @@ function createFakeLocks() {
   };
 }
 
-test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails closed on corrupt slot or manifest record, and requires explicit read-only salvage", async () => {
+test("OPFS dual-slot store uses checksummed gen-0 sentinel, fails closed on zeroed/corrupt/missing manifest or corrupt slot, and requires explicit read-only salvage", async () => {
   const { rootNode, root } = createFakeOpfsRoot();
 
-  // Manifest slot codec rejects header corruption and invalid slots.
+  // Manifest slot codec accepts gen-0 initial sentinel and published records,
+  // and rejects all-zero bytes, header corruption, and invalid slots.
+  const sentinel = encodeInitialManifestSentinel();
+  assert.deepEqual(decodeManifestSlot(sentinel), {
+    generation: 0n,
+    activeSlot: 0,
+    payloadLength: 0,
+    payloadCrc32: 0,
+  });
+  assert.equal(decodeManifestSlot(new Uint8Array(MANIFEST_RECORD_BYTES)), null);
+
   const encoded = encodeManifestSlot({
     generation: 3n,
     activeSlot: 1,
@@ -568,8 +579,12 @@ test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails c
   assert.equal(commit1.activeSlot, 0);
   store1.close();
 
-  // After generation 1 only, slot 0 [0..32] is provably unused all-zero and slot 1 [32..64]
-  // holds generation 1: normal reopen succeeds cleanly.
+  // After generation 1, slot 0 [0..32] holds the checksummed HWOPFS01 gen-0 initial sentinel
+  // (NOT all-zero bytes) and slot 1 [32..64] holds gen 1: normal reopen succeeds cleanly.
+  const dirNode = rootNode.children.get("hawdb-playground");
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  assert.deepEqual(manifestNode.bytes.subarray(0, MANIFEST_RECORD_BYTES), sentinel);
+
   const storeGen1 = await openOpfsStore({ rootDirectory: root });
   const loaded1 = storeGen1.load();
   assert.equal(loaded1.generation, 1n);
@@ -593,8 +608,6 @@ test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails c
 
   // Corrupt gen 2's payload while gen 2's manifest record remains checksum-valid:
   // default load() MUST fail closed (never silently fall back to gen 1) and retain all 3 files.
-  const dirNode = rootNode.children.get("hawdb-playground");
-  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
   const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
   const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
   const savedManifest = manifestNode.bytes.slice();
@@ -649,8 +662,7 @@ test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails c
   assert.deepEqual(slotBNode.bytes, truncatedSlotB);
   storeCorruptSlot.close();
 
-  // Corrupt 1 byte in gen 2's 32-byte manifest record (offset 0): a non-empty invalid
-  // record could represent an acknowledged newer generation, so default load() MUST fail
+  // Corrupt 1 byte in gen 2's 32-byte manifest record (offset 0): default load() MUST fail
   // closed instead of silently returning gen 1 as writable Ready, and retain all 3 files.
   slotBNode.bytes = savedSlotB.slice();
   manifestNode.bytes = savedManifest.slice();
@@ -682,18 +694,30 @@ test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails c
   assert.deepEqual(manifestNode.bytes, corruptManifestSnap);
   storeManifestCorrupt.close();
 
-  // Zeroing out slot 1 next to generation 2 is NOT provably unused (gen >= 2 must have both
-  // alternating slots populated): must fail closed with OPFS_MANIFEST_RECORD_CORRUPT.
+  // Zeroing out gen 2's ENTIRE 32-byte record (offset 0) MUST fail closed too (all-zero is
+  // never accepted as an unused gen-1 partner because gen 1 writes a checksummed gen-0 sentinel).
+  manifestNode.bytes = savedManifest.slice();
+  manifestNode.bytes.fill(0, 0, MANIFEST_RECORD_BYTES);
+  const storeZeroedGen2Record = await openOpfsStore({ rootDirectory: root });
+  assert.throws(
+    () => storeZeroedGen2Record.load(),
+    (error) =>
+      error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
+      error.salvageableGeneration === "1",
+  );
+  storeZeroedGen2Record.close();
+
+  // Zeroing out slot 1 next to generation 2 MUST fail closed.
   manifestNode.bytes = savedManifest.slice();
   manifestNode.bytes.fill(0, MANIFEST_RECORD_BYTES, MANIFEST_RECORD_BYTES * 2);
-  const storeZeroedGen2 = await openOpfsStore({ rootDirectory: root });
+  const storeZeroedGen1Record = await openOpfsStore({ rootDirectory: root });
   assert.throws(
-    () => storeZeroedGen2.load(),
+    () => storeZeroedGen1Record.load(),
     (error) =>
       error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
       error.salvageableGeneration === "2",
   );
-  storeZeroedGen2.close();
+  storeZeroedGen1Record.close();
 
   // Unexpected manifest file size (e.g., truncated to 40 bytes) must fail closed.
   manifestNode.bytes = savedManifest.subarray(0, 40).slice();
@@ -706,7 +730,30 @@ test("OPFS dual-slot store opens provably unused gen-1 manifest cleanly, fails c
   );
   storeTruncatedManifest.close();
 
-  // Corrupt BOTH manifest slots: must fail closed and NOT wipe or return empty.
+  // Truncating manifest to 0 bytes while snapshot slots hold data MUST fail closed (NOT empty!).
+  manifestNode.bytes = new Uint8Array(0);
+  const storeEmptyManifestWithSlots = await openOpfsStore({ rootDirectory: root });
+  assert.throws(
+    () => storeEmptyManifestWithSlots.load(),
+    (error) => error.code === "OPFS_MANIFEST_CORRUPT",
+  );
+  assert.equal(manifestNode.bytes.byteLength, 0);
+  assert.deepEqual(slotANode.bytes, beforeSlotA);
+  assert.deepEqual(slotBNode.bytes, savedSlotB);
+  storeEmptyManifestWithSlots.close();
+
+  // Deleting manifest.hawdb while snapshot slots exist MUST fail closed WITHOUT recreating it.
+  dirNode.children.delete(MANIFEST_FILENAME);
+  await assert.rejects(
+    openOpfsStore({ rootDirectory: root }),
+    (error) => error.code === "OPFS_MANIFEST_CORRUPT",
+  );
+  assert.equal(dirNode.children.has(MANIFEST_FILENAME), false);
+  assert.deepEqual(slotANode.bytes, beforeSlotA);
+  assert.deepEqual(slotBNode.bytes, savedSlotB);
+
+  // Restore manifest and corrupt BOTH manifest slots: must fail closed and NOT wipe or return empty.
+  dirNode.children.set(MANIFEST_FILENAME, manifestNode);
   manifestNode.bytes = savedManifest.slice();
   manifestNode.bytes[0] ^= 0xff;
   manifestNode.bytes[MANIFEST_RECORD_BYTES] ^= 0xff;
@@ -1199,6 +1246,153 @@ test("OPFS session fails closed when the latest acknowledged manifest record is 
   await salvagedSession.close();
   assert.equal(locks.held.size, 0);
   assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+});
+
+test("OPFS session fails closed when manifest is truncated/deleted or latest record is zeroed after acknowledging two generations, while a genuinely new store initializes safely", async () => {
+  const { rootNode, root } = createFakeOpfsRoot();
+  const locks = createFakeLocks();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function makeFakeBridge(initialItems = []) {
+    const items = [...initialItems];
+    let epoch = BigInt(items.length);
+    return {
+      commitEpoch: () => epoch,
+      exportSnapshot: () => encoder.encode(JSON.stringify(items)),
+      execute(query) {
+        if (query.startsWith("WRITE:")) {
+          items.push(query.slice(6));
+          epoch += 1n;
+          return JSON.stringify({ status: "ok", columns: [], rows: [] });
+        }
+        return JSON.stringify({ status: "ok", columns: ["items"], rows: [[items]] });
+      },
+    };
+  }
+
+  function createSessionWorker() {
+    let terminated = false;
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(data) {
+        if (terminated) return;
+        queueMicrotask(() => {
+          void handler({ data });
+        });
+      },
+      terminate() {
+        terminated = true;
+      },
+    };
+    const handler = createQueryHandler({
+      initialize: () => {},
+      createBridge: () => makeFakeBridge(),
+      createBridgeFromSnapshot: (bytes) => makeFakeBridge(JSON.parse(decoder.decode(bytes))),
+      openStore: ({ directory }) => openOpfsStore({ rootDirectory: root, directoryName: directory }),
+      postMessage: (msg) => {
+        if (!terminated) worker.onmessage?.({ data: msg });
+      },
+    });
+    return worker;
+  }
+
+  // 1. A genuinely new store (no manifest and no slot data) initializes safely as empty.
+  const freshSession = await openPlaygroundSession({
+    storage: "opfs",
+    locks,
+    createWorker: createSessionWorker,
+  });
+  assert.equal(freshSession.restored, false);
+  assert.equal(freshSession.generation, "0");
+  const w1 = await freshSession.request({ type: "execute", query: "WRITE:gen1" });
+  assert.equal(w1.status, "ok");
+  assert.equal(w1.persisted.generation, "1");
+  const w2 = await freshSession.request({ type: "execute", query: "WRITE:gen2" });
+  assert.equal(w2.status, "ok");
+  assert.equal(w2.persisted.generation, "2");
+  await freshSession.close();
+  assert.equal(locks.held.size, 0);
+
+  const dirNode = rootNode.children.get("hawdb-playground");
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
+  const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
+  const slotASnapshot = slotANode.bytes.slice();
+  const slotBSnapshot = slotBNode.bytes.slice();
+
+  // 2. Zero out the ENTIRE latest 32-byte manifest record (offset 0 = gen 2):
+  // normal reopen MUST fail closed (NOT treat offset 0 as unused gen-1 slot) and leave all 3 files untouched.
+  manifestNode.bytes.fill(0, 0, MANIFEST_RECORD_BYTES);
+  const zeroedManifestSnapshot = manifestNode.bytes.slice();
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) =>
+      error.code === "OPFS_MANIFEST_RECORD_CORRUPT" &&
+      error.salvageableGeneration === "1",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual(manifestNode.bytes, zeroedManifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+
+  // Explicit read-only salvage recovers gen 1, refuses mutations, and preserves every artifact.
+  const salvagedSession = await openPlaygroundSession({
+    storage: "opfs",
+    recoverOlder: true,
+    locks,
+    createWorker: createSessionWorker,
+  });
+  assert.equal(salvagedSession.salvaged, true);
+  assert.equal(salvagedSession.readOnly, true);
+  assert.equal(salvagedSession.generation, "1");
+  const read1 = await salvagedSession.request({ type: "execute", query: "READ" });
+  assert.deepEqual(read1.rows, [[["gen1"]]]);
+  const refusedWrite = await salvagedSession.request({ type: "execute", query: "WRITE:gen3" });
+  assert.equal(refusedWrite.status, "error");
+  assert.equal(refusedWrite.error.code, "OPFS_SALVAGE_READ_ONLY");
+  await salvagedSession.close();
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual(manifestNode.bytes, zeroedManifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+
+  // 3. Truncate manifest.hawdb to 0 bytes: normal reopen MUST fail closed (NOT report a new empty store)
+  // and must leave manifest.hawdb and both snapshot slots untouched.
+  manifestNode.bytes = new Uint8Array(0);
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) => error.code === "OPFS_MANIFEST_CORRUPT",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.equal(manifestNode.bytes.byteLength, 0);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+
+  // 4. Delete manifest.hawdb completely: normal reopen MUST fail closed WITHOUT recreating manifest.hawdb
+  // or touching either snapshot slot.
+  dirNode.children.delete(MANIFEST_FILENAME);
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) => error.code === "OPFS_MANIFEST_CORRUPT",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.equal(dirNode.children.has(MANIFEST_FILENAME), false);
   assert.deepEqual(slotANode.bytes, slotASnapshot);
   assert.deepEqual(slotBNode.bytes, slotBSnapshot);
 });

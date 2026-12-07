@@ -74,6 +74,18 @@ function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function encodeInitialManifestSentinel() {
+  const bytes = new Uint8Array(MANIFEST_RECORD_BYTES);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  bytes.set(MAGIC_BYTES, 0);
+  view.setBigUint64(8, 0n, true);
+  view.setUint32(16, 0, true);
+  view.setUint32(20, 0, true);
+  view.setUint32(24, 0, true);
+  view.setUint32(28, crc32(bytes.subarray(0, 28)), true);
+  return bytes;
+}
+
 export function encodeManifestSlot({ generation, activeSlot, payloadLength, payloadCrc32 }) {
   const gen = BigInt(generation);
   if (gen < 1n) throw new Error("Manifest generation must be >= 1.");
@@ -108,7 +120,11 @@ export function decodeManifestSlot(bytes) {
   const activeSlot = view.getUint32(16, true);
   const payloadLength = view.getUint32(20, true);
   const payloadCrc32 = view.getUint32(24, true);
-  if (generation < 1n || (activeSlot !== 0 && activeSlot !== 1)) return null;
+  if (generation === 0n) {
+    if (activeSlot !== 0 || payloadLength !== 0 || payloadCrc32 !== 0) return null;
+    return { generation, activeSlot, payloadLength, payloadCrc32 };
+  }
+  if (activeSlot !== 0 && activeSlot !== 1) return null;
   return { generation, activeSlot, payloadLength, payloadCrc32 };
 }
 
@@ -172,6 +188,15 @@ async function resolveRootDirectory(rootDirectory) {
   return navigator.storage.getDirectory();
 }
 
+async function tryGetExistingFileHandle(directory, name) {
+  try {
+    return await directory.getFileHandle(name, { create: false });
+  } catch (error) {
+    if (error?.name === "NotFoundError") return null;
+    throw error;
+  }
+}
+
 export async function openOpfsStore({
   rootDirectory,
   directoryName = OPFS_DIRECTORY,
@@ -185,9 +210,22 @@ export async function openOpfsStore({
   const directory = await root.getDirectoryHandle(directoryName, { create: true });
   const deadlineMs = now() + lockWaitMs;
 
-  const manifestFile = await directory.getFileHandle(MANIFEST_FILENAME, { create: true });
-  const slotAFiles = await directory.getFileHandle(SLOT_FILENAMES[0], { create: true });
-  const slotBFiles = await directory.getFileHandle(SLOT_FILENAMES[1], { create: true });
+  const existingManifest = await tryGetExistingFileHandle(directory, MANIFEST_FILENAME);
+  const existingSlotA = await tryGetExistingFileHandle(directory, SLOT_FILENAMES[0]);
+  const existingSlotB = await tryGetExistingFileHandle(directory, SLOT_FILENAMES[1]);
+  if (!existingManifest && (existingSlotA || existingSlotB)) {
+    const error = new Error(
+      "OPFS manifest file is missing while snapshot slot files already exist. " +
+        "Refusing to recreate an empty manifest or overwrite existing snapshots; " +
+        "existing artifacts were left untouched. Choose Clear OPFS to reset persistent storage.",
+    );
+    error.code = "OPFS_MANIFEST_CORRUPT";
+    throw error;
+  }
+
+  const manifestFile = existingManifest ?? await directory.getFileHandle(MANIFEST_FILENAME, { create: true });
+  const slotAFiles = existingSlotA ?? await directory.getFileHandle(SLOT_FILENAMES[0], { create: true });
+  const slotBFiles = existingSlotB ?? await directory.getFileHandle(SLOT_FILENAMES[1], { create: true });
 
   const opened = [];
   let manifestHandle;
@@ -246,13 +284,6 @@ export async function openOpfsStore({
     return null;
   }
 
-  function isAllZero(bytes) {
-    for (let i = 0; i < bytes.byteLength; i += 1) {
-      if (bytes[i] !== 0) return false;
-    }
-    return true;
-  }
-
   return {
     get generation() {
       return generation;
@@ -270,6 +301,15 @@ export async function openOpfsStore({
       ensureOpen();
       const manifestBytes = readHandleBytes(manifestHandle);
       if (manifestBytes.byteLength === 0) {
+        if (slotHandles[0].getSize() > 0 || slotHandles[1].getSize() > 0) {
+          const error = new Error(
+            "OPFS manifest is empty, but existing snapshot slot data is present. " +
+              "Refusing to open as a fresh empty store; both snapshot slots were retained untouched. " +
+              "Choose Clear OPFS to reset persistent storage.",
+          );
+          error.code = "OPFS_MANIFEST_CORRUPT";
+          throw error;
+        }
         generation = 0n;
         activeSlot = null;
         salvagedReadOnly = false;
@@ -278,7 +318,6 @@ export async function openOpfsStore({
 
       const records = [];
       let invalidRecords = 0;
-      let zeroRecords = 0;
       for (let slotIndex = 0; slotIndex < 2; slotIndex += 1) {
         const offset = slotIndex * MANIFEST_RECORD_BYTES;
         if (manifestBytes.byteLength < offset + MANIFEST_RECORD_BYTES) {
@@ -286,10 +325,6 @@ export async function openOpfsStore({
           continue;
         }
         const slice = manifestBytes.subarray(offset, offset + MANIFEST_RECORD_BYTES);
-        if (isAllZero(slice)) {
-          zeroRecords += 1;
-          continue;
-        }
         const parsed = decodeManifestSlot(slice);
         if (parsed && Number(parsed.generation % 2n) === slotIndex) {
           records.push({ ...parsed, manifestSlot: slotIndex });
@@ -300,42 +335,32 @@ export async function openOpfsStore({
       records.sort((left, right) => (
         left.generation === right.generation ? 0 : (right.generation > left.generation ? 1 : -1)
       ));
+      const publishedRecords = records.filter((record) => record.generation >= 1n);
 
-      if (records.length === 0) {
+      if (publishedRecords.length === 0) {
         const error = new Error(
-          "OPFS manifest is non-empty, but no valid manifest record could be decoded. " +
+          "OPFS manifest is non-empty, but no valid published manifest record could be decoded. " +
             "Data was not wiped; choose Clear OPFS to reset persistent storage.",
         );
         error.code = "OPFS_MANIFEST_CORRUPT";
         throw error;
       }
 
-      // Only two non-empty manifest layouts are provably clean:
-      // 1) Exact 64-byte file after generation 1: slot 0 [0..32] is all-zero
-      //    (provably unused) and slot 1 [32..64] holds valid generation 1.
-      // 2) Exact 64-byte file after generation >= 2: both alternating slots hold
-      //    valid consecutive generations (N and N-1).
-      // Any other non-empty invalid record, unexpected manifest size, or zeroed
-      // slot alongside generation >= 2 could represent a damaged or torn newer
-      // acknowledged generation and MUST fail closed unless explicit read-only
-      // salvage is requested.
+      // Every valid non-empty manifest is an exact 64-byte file whose two
+      // alternating 32-byte HWOPFS01 records both pass header CRC32 and form a
+      // consecutive pair: (gen 1 at offset 32, gen-0 initial sentinel at offset 0)
+      // or (gen N, gen N-1) for N >= 2. An all-zero 32-byte record never decodes
+      // as valid, so zeroing or damaging a published generation always fails closed.
       const hasUnexpectedSize = manifestBytes.byteLength !== MANIFEST_TOTAL_BYTES;
-      const isProvablyGen1Only =
-        records.length === 1 &&
-        zeroRecords === 1 &&
-        records[0].generation === 1n &&
-        records[0].manifestSlot === 1;
-      const isValidTwoRecordPair =
-        records.length === 2 &&
-        records[0].generation === records[1].generation + 1n;
       const manifestClean =
         !hasUnexpectedSize &&
         invalidRecords === 0 &&
-        (isProvablyGen1Only || isValidTwoRecordPair);
+        records.length === 2 &&
+        records[0].generation === records[1].generation + 1n;
 
       if (!manifestClean) {
         let salvageCandidate = null;
-        for (const candidate of records) {
+        for (const candidate of publishedRecords) {
           const candidateBytes = readVerifiedSlot(candidate);
           if (candidateBytes !== null) {
             salvageCandidate = { record: candidate, bytes: candidateBytes };
@@ -377,7 +402,7 @@ export async function openOpfsStore({
         throw error;
       }
 
-      const newest = records[0];
+      const newest = publishedRecords[0];
       const newestBytes = readVerifiedSlot(newest);
       if (newestBytes !== null) {
         generation = newest.generation;
@@ -390,7 +415,7 @@ export async function openOpfsStore({
       // or corrupt slot. Never silently open an older generation because corruption
       // of an acknowledged generation cannot be distinguished from a torn write.
       let validOlder = null;
-      for (const older of records.slice(1)) {
+      for (const older of publishedRecords.slice(1)) {
         const olderBytes = readVerifiedSlot(older);
         if (olderBytes !== null) {
           validOlder = { record: older, bytes: olderBytes };
@@ -462,8 +487,18 @@ export async function openOpfsStore({
         payloadLength: snapshotBytes.byteLength,
         payloadCrc32,
       });
-      const manifestOffset = Number(nextGeneration % 2n) * MANIFEST_RECORD_BYTES;
-      writeHandleBytes(manifestHandle, manifestSlot, manifestOffset, false);
+      if (nextGeneration === 1n) {
+        // Publish both 32-byte records on generation 1: a checksummed HWOPFS01
+        // generation-0 initial sentinel at offset 0 and generation 1 at offset 32.
+        // An all-zero record at offset 0 can never be mistaken for an unused slot.
+        const fullManifest = new Uint8Array(MANIFEST_TOTAL_BYTES);
+        fullManifest.set(encodeInitialManifestSentinel(), 0);
+        fullManifest.set(manifestSlot, MANIFEST_RECORD_BYTES);
+        writeHandleBytes(manifestHandle, fullManifest, 0, true);
+      } else {
+        const manifestOffset = Number(nextGeneration % 2n) * MANIFEST_RECORD_BYTES;
+        writeHandleBytes(manifestHandle, manifestSlot, manifestOffset, false);
+      }
 
       generation = nextGeneration;
       activeSlot = nextSlot;

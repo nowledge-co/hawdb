@@ -144,23 +144,27 @@ or COOP/COEP headers:
   payload CRC32, and header CRC32). Mutations only export and commit when
   `QueryBridge.commitEpoch()` advances; read-only queries write zero bytes.
   Each commit writes and flushes the inactive slot before flushing the next
-  alternating manifest slot. On reopen, recovery accepts only provably clean
-  manifest layouts: either an empty 0-byte manifest, an exact 64-byte
-  generation-1 manifest where slot 0 (`[0..32]`) is all-zero (provably unused)
-  and slot 1 (`[32..64]`) holds valid generation 1, or an exact 64-byte
-  manifest where both alternating records decode cleanly as consecutive
-  generations (`N` and `N-1`). Any non-empty invalid manifest record,
-  unexpected manifest file length, or zeroed slot alongside `generation >= 2`
-  could represent a damaged or torn acknowledged generation, so normal open
-  **fails closed** (`OPFS_MANIFEST_RECORD_CORRUPT`) rather than silently
-  rolling back to an older generation. Likewise, if a clean manifest's newest
-  record points to a slot that fails length or CRC32 validation, normal open
-  **fails closed** (`OPFS_NEWEST_SLOT_CORRUPT`). In both cases `manifest.hawdb`
-  and both slots are retained byte-for-byte untouched, and any intact older
+  alternating manifest slot. On generation 1, `commit()` writes both 32-byte
+  records into `manifest.hawdb`: a checksummed `HWOPFS01` generation-0 initial
+  sentinel at offset 0 and generation 1 at offset 32. On reopen, a truly new
+  empty store is accepted only when `manifest.hawdb`, `slot-a.hawdb`, and
+  `slot-b.hawdb` are all absent or 0 bytes; if `manifest.hawdb` is missing or
+  truncated to 0 bytes while either snapshot slot exists with data, open
+  **fails closed** (`OPFS_MANIFEST_CORRUPT`) without creating or modifying any
+  artifact. For non-empty manifests, recovery accepts only an exact 64-byte
+  file where both alternating 32-byte `HWOPFS01` records pass header CRC32 and
+  form a consecutive pair (`(gen 1, gen-0 sentinel)` or `(gen N, gen N-1)`).
+  An all-zero 32-byte record never decodes as valid, so zeroing, flipping, or
+  truncating any manifest record after acknowledgement **fails closed**
+  (`OPFS_MANIFEST_RECORD_CORRUPT`) rather than silently rolling back to an
+  older generation. Likewise, if a clean manifest's newest record points to a
+  slot that fails length or CRC32 validation, normal open **fails closed**
+  (`OPFS_NEWEST_SLOT_CORRUPT`). In all corruption cases `manifest.hawdb` and
+  both slots are retained byte-for-byte untouched, and any intact older
   generation is exposed only via an explicit read-only salvage action
   (`recoverOlder: true` / **Recover older snapshot**), which refuses mutations
   (`OPFS_SALVAGE_READ_ONLY`) so retained evidence is never overwritten. If a
-  non-empty manifest has no valid record at all, open fails closed
+  non-empty manifest has no valid published record at all, open fails closed
   (`OPFS_MANIFEST_CORRUPT`) without wiping data.
 - **Single-writer Web Locks exclusion**: `opfs-session.js` acquires a
   non-blocking exclusive Web Lock (`navigator.locks.request("hawdb-wasm-opfs-playground", { ifAvailable: true })`)
