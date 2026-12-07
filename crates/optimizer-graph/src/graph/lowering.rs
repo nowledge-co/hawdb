@@ -66,71 +66,6 @@ struct GroupExpr {
     children: Vec<GroupId>,
 }
 
-/// Result of a [`PhysicalPlanPostProcessor`] pass without cloning or
-/// structurally re-comparing the plan tree when unchanged.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PostProcessOutcome {
-    Unchanged(PhysicalPlan),
-    Rewritten(PhysicalPlan),
-}
-
-/// Post-physical rewrite extension hook for deployment-specific distribution
-/// or access-path lowering (e.g., HawDB Cloud `TableGroup` partition pruning,
-/// exchange insertion, or graph frontier batching) without modifying Cascades
-/// logical rules or embedded local physical planning.
-pub trait PhysicalPlanPostProcessor {
-    fn name(&self) -> &'static str;
-
-    fn rewrite(
-        &self,
-        plan: PhysicalPlan,
-        catalog: &OptimizerCatalog,
-        context: &OptimizerContext,
-        trace: &mut OptimizerTrace,
-    ) -> PostProcessOutcome;
-}
-
-impl<T: PhysicalPlanPostProcessor + ?Sized> PhysicalPlanPostProcessor for &T {
-    #[inline]
-    fn name(&self) -> &'static str {
-        (**self).name()
-    }
-
-    #[inline]
-    fn rewrite(
-        &self,
-        plan: PhysicalPlan,
-        catalog: &OptimizerCatalog,
-        context: &OptimizerContext,
-        trace: &mut OptimizerTrace,
-    ) -> PostProcessOutcome {
-        (**self).rewrite(plan, catalog, context, trace)
-    }
-}
-
-/// Default no-op post-processor used by embedded single-node planning.
-/// Monomorphizes to a zero-cost pass-through with no allocations or tree walks.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopPhysicalPlanPostProcessor;
-
-impl PhysicalPlanPostProcessor for NoopPhysicalPlanPostProcessor {
-    #[inline]
-    fn name(&self) -> &'static str {
-        "noop"
-    }
-
-    #[inline]
-    fn rewrite(
-        &self,
-        plan: PhysicalPlan,
-        _catalog: &OptimizerCatalog,
-        _context: &OptimizerContext,
-        _trace: &mut OptimizerTrace,
-    ) -> PostProcessOutcome {
-        PostProcessOutcome::Unchanged(plan)
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct CascadesOptimizer {
     context: OptimizerContext,
@@ -201,49 +136,6 @@ impl CascadesOptimizer {
             OptimizerSearchDirective::Auto,
         )
         .expect("automatic optimizer search cannot reject its directive")
-    }
-
-    /// Apply a deployment-specific [`PhysicalPlanPostProcessor`] to an already
-    /// optimized [`PhysicalPlanRoot`]. Uses static dispatch and avoids cloning
-    /// or re-walking the plan tree when the hook returns
-    /// [`PostProcessOutcome::Unchanged`].
-    #[inline]
-    pub fn apply_post_processor<P: PhysicalPlanPostProcessor + ?Sized>(
-        &self,
-        physical: PhysicalPlanRoot,
-        catalog: &OptimizerCatalog,
-        post_processor: &P,
-    ) -> PhysicalPlanRoot {
-        let (plan, mut trace) = physical.into_parts();
-        let final_plan = match post_processor.rewrite(plan, catalog, &self.context, &mut trace) {
-            PostProcessOutcome::Unchanged(plan) => plan,
-            PostProcessOutcome::Rewritten(rewritten) => {
-                trace
-                    .decisions
-                    .push(format!("post-physical rewrite: {}", post_processor.name()));
-                self.refresh_trace_for_physical_plan(&mut trace, &rewritten, catalog);
-                rewritten
-            }
-        };
-        PhysicalPlanRoot::new(final_plan, trace)
-    }
-
-    /// Run Cascades optimization followed by a deployment-specific
-    /// [`PhysicalPlanPostProcessor`]. Uses static dispatch and avoids cloning
-    /// or re-walking the plan tree when the hook returns
-    /// [`PostProcessOutcome::Unchanged`].
-    #[inline]
-    pub fn optimize_root_with_post_processor<P: PhysicalPlanPostProcessor + ?Sized>(
-        &self,
-        root: &LogicalPlanRoot,
-        catalog: &OptimizerCatalog,
-        post_processor: &P,
-    ) -> PhysicalPlanRoot {
-        self.apply_post_processor(
-            self.optimize_root_with_catalog(root, catalog),
-            catalog,
-            post_processor,
-        )
     }
 
     pub fn optimize_lowering_ready_root_with_catalog(

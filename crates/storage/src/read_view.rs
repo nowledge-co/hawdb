@@ -548,30 +548,6 @@ impl PublishedReadView {
             Some(checkpoint_commit_epoch) if checkpoint_commit_epoch < self.visible_commit_epoch
         )
     }
-
-    /// Project this compact embedded pin into a storage-neutral
-    /// [`hawdb_storage_contracts::SnapshotIdentity`] without growing
-    /// `PublishedReadView` beyond its 56-byte size bound.
-    pub const fn to_snapshot_identity(
-        self,
-        tenant_id: hawdb_storage_contracts::TenantId,
-        database_id: hawdb_storage_contracts::DatabaseId,
-        schema_version: u64,
-        manifest_digest: Option<hawdb_integrity::Sha256Digest>,
-    ) -> hawdb_storage_contracts::SnapshotIdentity {
-        hawdb_storage_contracts::SnapshotIdentity::s3_strict(
-            tenant_id,
-            database_id,
-            self.visible_commit_epoch,
-            schema_version,
-            self.visible_commit_epoch,
-            match self.physical_generation {
-                Some(generation) => generation.0,
-                None => 0,
-            },
-            manifest_digest,
-        )
-    }
 }
 
 // The extra family must not grow the original pin on 64-bit targets.
@@ -638,42 +614,5 @@ mod generation_identity_tests {
                 .collect::<Vec<_>>(),
             vec![0, 2]
         );
-    }
-
-    #[test]
-    fn to_snapshot_identity_projects_epoch_generation_and_absent_generation() {
-        let digest = hawdb_storage_contracts::identity_digest(
-            hawdb_storage_contracts::ObjectKind::DurableManifest,
-            1,
-            b"manifest",
-        );
-        let with_gen = PublishedReadView::new(12, Some(10), Some(ManifestGeneration(4)));
-        let projected = with_gen.to_snapshot_identity(
-            hawdb_storage_contracts::TenantId(3),
-            hawdb_storage_contracts::DatabaseId(7),
-            5,
-            Some(digest),
-        );
-        assert_eq!(projected.tenant_id, hawdb_storage_contracts::TenantId(3));
-        assert_eq!(
-            projected.database_id,
-            hawdb_storage_contracts::DatabaseId(7)
-        );
-        assert_eq!(projected.graph_commit_epoch, 12);
-        assert_eq!(projected.schema_version, 5);
-        assert_eq!(projected.committed_lsn, 12);
-        assert_eq!(projected.s3_durable_lsn, 12);
-        assert_eq!(projected.manifest_version, 4);
-        assert_eq!(projected.manifest_digest, Some(digest));
-        assert!(projected.is_fully_durable_in_object_store());
-
-        let without_gen = PublishedReadView::new(0, None, None).to_snapshot_identity(
-            hawdb_storage_contracts::TenantId::default(),
-            hawdb_storage_contracts::DatabaseId::default(),
-            0,
-            None,
-        );
-        assert_eq!(without_gen.manifest_version, 0);
-        assert_eq!(without_gen.manifest_digest, None);
     }
 }

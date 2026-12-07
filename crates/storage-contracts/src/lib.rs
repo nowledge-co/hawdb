@@ -14,35 +14,15 @@
 
 #![deny(unsafe_code)]
 
-//! Storage-neutral contracts shared across embedded HawDB and HawDB Cloud.
+//! Storage-neutral data contracts extracted from `hawdb-storage`.
 //!
 //! This crate is intentionally free of OS filesystem APIs, directory locks,
-//! local WAL layouts, and platform-specific I/O so upper layers (`explain`,
-//! optimizers, executors, planners, and Cloud adapters) can depend on stable
-//! storage/consensus/CRDT contracts without pulling in the embedded filesystem
-//! storage engine.
+//! local WAL layouts, and platform-specific I/O so upper crates (such as
+//! `hawdb-explain`) can depend on shared scan and immutable-object value types
+//! without pulling in the embedded filesystem storage engine.
 
-pub mod crdt;
 pub mod object;
-pub mod ports;
 pub mod scan;
-pub mod snapshot;
 
-pub use crdt::{
-    CausalRowClock, ColumnLwwState, CrdtMergeError, GraphEndpointVisibility, Hlc, HlcClockError,
-    RowCompactionDisposition, SiteId,
-};
-pub use object::{
-    identity_digest, identity_hasher, BlockIoBudget, BlockReader, BlockReaderError, BlockRequest,
-    ConditionalPut, ObjectKind, ObjectMetadata, ObjectReference, ObjectStoreError, ObjectStorePort,
-    VerifiedBlock,
-};
-pub use ports::{
-    CommitPublicationPort, ControlCoordinationPort, EmptyTailOverlay, LogicalCommitEnvelope,
-    ProgressStore, ProjectionWatermark, ReadBarrier, TailOverlay,
-};
+pub use object::{identity_digest, identity_hasher, ObjectKind, ObjectReference};
 pub use scan::{GraphScanControl, ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind};
-pub use snapshot::{
-    CommitToken, DatabaseId, DurabilityHint, LogStreamId, SnapshotIdentity, TableGroupId, TabletId,
-    TenantId,
-};

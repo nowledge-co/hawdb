@@ -640,7 +640,6 @@ version = "0.45.0"
 dependencies = [
  "hawdb-core",
  "hawdb-integrity",
- "serde",
 ]
 
 [[package]]

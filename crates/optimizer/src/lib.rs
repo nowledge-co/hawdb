@@ -32,10 +32,9 @@ pub use cost::{
 };
 pub use graph::{
     CascadesOptimizer, FastPathPhysicalPhase, FastPathPhysicalPlanRoot, LogicalPhase,
-    LogicalPlanRoot, LoweringReadyLogicalPlanRoot, LoweringReadyPhase,
-    NoopPhysicalPlanPostProcessor, OptimizerCatalog, OptimizerCatalogIndexes,
-    OptimizerCatalogStatistics, OptimizerIndexStatistics, PhysicalPhase, PhysicalPlanPostProcessor,
-    PhysicalPlanRoot, PlanPhase, PlanPhaseKind, PostProcessOutcome,
+    LogicalPlanRoot, LoweringReadyLogicalPlanRoot, LoweringReadyPhase, OptimizerCatalog,
+    OptimizerCatalogIndexes, OptimizerCatalogStatistics, OptimizerIndexStatistics, PhysicalPhase,
+    PhysicalPlanRoot, PlanPhase, PlanPhaseKind,
 };
 pub use hawdb_optimizer_graph::PhysicalPlanNode as PlanNode;
 pub use hawdb_optimizer_graph::{
