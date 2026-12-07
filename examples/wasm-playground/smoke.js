@@ -41,6 +41,7 @@ export async function runSmoke() {
       query("MATCH (m:Memory)-[:MENTIONS]->(e:Entity) RETURN e.name AS name"),
     ]);
     assert(ready.status === "ready" && write.status === "ok", "Initialization/write failed.");
+    assert(ready.compiledModule instanceof WebAssembly.Module, "Ready response omitted compiled WebAssembly.Module.");
     assert(JSON.stringify(responseOrder) === "[1,2,3,4,5]", "Worker did not serialize requests.");
     assert(value(read, "id").value === "9223372036854775807", "int64 precision was lost.");
     assert(value(read, "id").type === "int64", "int64 type was lost.");
@@ -65,11 +66,40 @@ export async function runSmoke() {
     assert(limited.error.message.includes("max_read_result_rows"), "Wrong result cap error.");
     const recovered = await query("MATCH (m:Limit) RETURN m.id AS id LIMIT 1");
     assert(recovered.status === "ok" && recovered.rows.length === 1, "Result cap poisoned state.");
+
+    // Reuse the compiled WebAssembly.Module in a second Worker and confirm isolation.
+    const reusedWorker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    const reusedClient = createWorkerClient(reusedWorker);
+    try {
+      const reusedReady = await reusedClient.request({
+        type: "initialize",
+        compiledModule: ready.compiledModule,
+      });
+      assert(reusedReady.status === "ready", "Cached-module initialization failed.");
+      const emptyRead = await reusedClient.request({
+        type: "execute",
+        query: "MATCH (m:Memory) RETURN m.id AS id",
+      });
+      assert(emptyRead.status === "ok" && emptyRead.rows.length === 0, "Reused-module Worker was not isolated.");
+    } finally {
+      reusedClient.close();
+    }
+
     return {
       status: "passed",
       browser: navigator.userAgent,
       requests: responseOrder.length,
-      checks: ["queued initialization", "serial writes/reads", "int64 precision", "traversal", "graph/scalar/null values", "parse/protocol recovery", "query input limit", "result limit without partial rows"],
+      checks: [
+        "queued initialization",
+        "compiled WebAssembly.Module reuse and isolation",
+        "serial writes/reads",
+        "int64 precision",
+        "traversal",
+        "graph/scalar/null values",
+        "parse/protocol recovery",
+        "query input limit",
+        "result limit without partial rows",
+      ],
     };
   } finally {
     clearTimeout(timeout);

@@ -122,7 +122,8 @@ impl OperatorMemoryTracker {
     /// two incoming rows and IO progress room; never spill an empty work area.
     /// Sample shared host feedback once per 64 checks, including checks without
     /// growth (join probes). Hard limits still apply to every allocation.
-    pub(crate) fn should_spill(
+    #[doc(hidden)]
+    pub fn should_spill(
         &mut self,
         bytes: usize,
         task: Option<&hawdb_core::RuntimeTaskContext>,
@@ -171,6 +172,30 @@ impl OperatorMemoryTracker {
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         self.peak_bytes = self.peak_bytes.max(self.used_bytes);
         Ok(())
+    }
+
+    pub(crate) fn try_charge_up_to_units(
+        &mut self,
+        max_units: usize,
+        unit_bytes: usize,
+        reserve_headroom_bytes: usize,
+    ) -> usize {
+        if max_units == 0 || unit_bytes == 0 {
+            return 0;
+        }
+        let tracker_avail = self.budget_bytes.saturating_sub(self.used_bytes);
+        let max_units = max_units.min(tracker_avail / unit_bytes);
+        if max_units == 0 {
+            return 0;
+        }
+        let granted = match self.lease.as_mut() {
+            Some(lease) => lease.grow_up_to_units(max_units, unit_bytes, reserve_headroom_bytes),
+            None => max_units,
+        };
+        let bytes = granted.saturating_mul(unit_bytes);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.used_bytes);
+        granted
     }
 
     pub(crate) fn try_charge_from(
@@ -287,6 +312,12 @@ impl SpillBudgetTracker {
         self.staging_account
             .as_ref()
             .map_or(0, QueryMemoryAccount::peak_bytes)
+    }
+
+    pub(crate) fn staging_used_bytes(&self) -> usize {
+        self.staging_account
+            .as_ref()
+            .map_or(0, QueryMemoryAccount::used_bytes)
     }
 
     pub fn new(operator: &'static str, memory: &ExecutionMemoryConfig) -> Self {

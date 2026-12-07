@@ -3148,3 +3148,340 @@ fn wal_ops_touched_records_scopes_pure_data_and_rejects_ddl() {
     ];
     assert!(wal_ops_touched_records(&ddl).is_none());
 }
+
+/// A non-branch store whose checkpoint fails once the manifest write has
+/// begun must refuse further writes: the published manifest may already
+/// select the next WAL generation while the handle still appends to the old
+/// one, so a write acknowledged afterwards could be lost on reopen. A reopen
+/// recovers every write acknowledged before the failure.
+#[test]
+fn non_branch_checkpoint_failure_after_manifest_write_refuses_writes_until_reopen() {
+    enum Failure {
+        PublishedFailpoint,
+        DirectorySyncAfterRename,
+        ReplaceBeforeRename,
+    }
+    for (name, failure) in [
+        ("published", Failure::PublishedFailpoint),
+        ("dir_sync", Failure::DirectorySyncAfterRename),
+        ("replace", Failure::ReplaceBeforeRename),
+    ] {
+        let path = unique_test_dir(&format!("non_branch_manifest_failure_{name}"));
+        {
+            let mut catalog = Catalog::default();
+            let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+            assert!(store.durable.as_ref().unwrap().branch_runtime.is_none());
+            store
+                .create_node(&mut catalog, "Memory", properties([("id", Value::Int(1))]))
+                .unwrap();
+            let error = match failure {
+                Failure::PublishedFailpoint => {
+                    set_checkpoint_failpoint(Some(CheckpointPublishStage::ManifestPublished));
+                    let error = store.checkpoint(&catalog).unwrap_err();
+                    set_checkpoint_failpoint(None);
+                    error
+                }
+                Failure::DirectorySyncAfterRename => {
+                    crate::durable_manifest::fail_next_manifest_sync_after_rename();
+                    store.checkpoint(&catalog).unwrap_err()
+                }
+                Failure::ReplaceBeforeRename => {
+                    let _guard = crate::durability::fail_durable_replace_for_destination(
+                        "manifest.hawdb",
+                    );
+                    store.checkpoint(&catalog).unwrap_err()
+                }
+            };
+            assert!(
+                matches!(error, HawDBError::StorageIntegrity(_)),
+                "{name}: {error:?}"
+            );
+            assert!(store.storage_handle_poisoned(), "{name}");
+            let refused = store
+                .create_node(&mut catalog, "Memory", properties([("id", Value::Int(2))]))
+                .unwrap_err();
+            assert!(refused.to_string().contains("poisoned"), "{name}: {refused}");
+        }
+
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+        assert_eq!(store.commit_epoch(), 1, "{name}");
+        let memory = catalog.label_id("Memory").unwrap();
+        assert_eq!(store.scan_nodes(Some(memory)).count(), 1, "{name}");
+        // The reopened handle writes and checkpoints normally.
+        store
+            .create_node(&mut catalog, "Memory", properties([("id", Value::Int(3))]))
+            .unwrap();
+        store.checkpoint(&catalog).unwrap();
+        drop(store);
+        let mut catalog = Catalog::default();
+        let store = GraphStore::open(&path, &mut catalog).unwrap();
+        let memory = catalog.label_id("Memory").unwrap();
+        assert_eq!(store.scan_nodes(Some(memory)).count(), 2, "{name}");
+    }
+}
+
+#[test]
+fn indexed_unique_validation_catches_collisions_and_handles_touched_swaps() {
+    let path = unique_test_dir("indexed_unique_validation");
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open(&path, &mut catalog).unwrap();
+    store
+        .create_unique_constraint(&mut catalog, "T", "k")
+        .unwrap();
+    store.create_property_index(&mut catalog, "T", "k").unwrap();
+    let mut ids = Vec::new();
+    for i in 0..200 {
+        ids.push(
+            store
+                .create_node(&mut catalog, "T", properties([("k", Value::Int(i))]))
+                .unwrap(),
+        );
+    }
+    // Untouched collision is caught via property index.
+    let err = store
+        .create_node(&mut catalog, "T", properties([("k", Value::Int(42))]))
+        .unwrap_err();
+    assert!(err.to_string().contains("unique constraint"), "{err}");
+
+    // Moving an existing node off k=10 while creating a new node with k=10 in
+    // the same batch must pass (pre-image index entry belongs to a touched node).
+    let swap_ops = [
+        WalOp::SetNodeProperty {
+            id: ids[10],
+            property: "k".to_string(),
+            value: Value::Int(999),
+        },
+        WalOp::CreateNode {
+            id: NodeId(10_000),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(10))]),
+        },
+    ];
+    store
+        .validate_constraints_for_ops(&catalog, &swap_ops)
+        .unwrap();
+
+    // Deleting node with k=11 and recreating k=11 in the same batch must pass.
+    let recreate_ops = [
+        WalOp::DeleteNode { id: ids[11] },
+        WalOp::CreateNode {
+            id: NodeId(10_001),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(11))]),
+        },
+    ];
+    store
+        .validate_constraints_for_ops(&catalog, &recreate_ops)
+        .unwrap();
+
+    // Touched-vs-touched collision inside the same batch is still caught.
+    let dup_ops = [
+        WalOp::CreateNode {
+            id: NodeId(10_002),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(5000))]),
+        },
+        WalOp::CreateNode {
+            id: NodeId(10_003),
+            label: "T".to_string(),
+            properties: properties([("k", Value::Int(5000))]),
+        },
+    ];
+    let err = store
+        .validate_constraints_for_ops(&catalog, &dup_ops)
+        .unwrap_err();
+    assert!(err.to_string().contains("unique constraint"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn out_of_core_indexed_unique_validation_catches_cold_and_delta_collisions_without_full_scan() {
+    let path = unique_test_dir("out_of_core_indexed_unique_validation");
+    let config = WalReplayConfig {
+        residency_mode: StorageResidencyMode::OutOfCore,
+        ..WalReplayConfig::default()
+    };
+    let mut cold_ids = Vec::new();
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        store
+            .create_unique_constraint(&mut catalog, "T", "k")
+            .unwrap();
+        store.create_property_index(&mut catalog, "T", "k").unwrap();
+        for i in 0..100 {
+            cold_ids.push(
+                store
+                    .create_node(&mut catalog, "T", properties([("k", Value::Int(i))]))
+                    .unwrap(),
+            );
+        }
+        store.checkpoint(&catalog).unwrap();
+    }
+    {
+        let mut catalog = Catalog::default();
+        let mut store = GraphStore::open_with_durability_and_replay_config(
+            &path,
+            &mut catalog,
+            DurabilityPolicy::default(),
+            config,
+        )
+        .unwrap();
+        assert!(store.is_out_of_core());
+        assert!(store.persistent_property_projection.is_some());
+
+        let scans_before = crate::store::node_scans_for_test();
+        // Distinct insert uses indexed probe (0 full node scans).
+        store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(200))]))
+            .unwrap();
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+
+        // Collision with cold canonical node is caught without a full node scan.
+        let err = store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(55))]))
+            .unwrap_err();
+        assert!(err.to_string().contains("unique constraint"), "{err}");
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+
+        // Collision with resident delta node is caught without a full node scan.
+        let err = store
+            .create_node(&mut catalog, "T", properties([("k", Value::Int(200))]))
+            .unwrap_err();
+        assert!(err.to_string().contains("unique constraint"), "{err}");
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+
+        // Updating a cold node off k=5 and creating a new node with k=5 in the
+        // same batch succeeds.
+        let swap_ops = [
+            WalOp::SetNodeProperty {
+                id: cold_ids[5],
+                property: "k".to_string(),
+                value: Value::Int(500),
+            },
+            WalOp::CreateNode {
+                id: NodeId(99_999),
+                label: "T".to_string(),
+                properties: properties([("k", Value::Int(5))]),
+            },
+        ];
+        store
+            .validate_constraints_for_ops(&catalog, &swap_ops)
+            .unwrap();
+        assert_eq!(crate::store::node_scans_for_test(), scans_before);
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn online_checkpoint_candidate_catches_up_and_publishes_chunked_wal_suffix() {
+    let path = unique_test_dir("online_checkpoint_chunked_wal_suffix");
+    let config = WalReplayConfig {
+        max_record_bytes: Some(4096),
+        ..WalReplayConfig::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        config,
+    )
+    .unwrap();
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(0))]))
+        .unwrap();
+    let source = store.checkpoint_source();
+    let mut candidate = source
+        .prepare_checkpoint_candidate(&catalog)
+        .unwrap()
+        .unwrap();
+    drop(source);
+
+    // Commit a 25-row batch (~20 KiB >> 4096B max_record_bytes) while the
+    // online checkpoint candidate is open so catch-up must re-frame all chunks
+    // into the candidate WAL without exceeding max_record_bytes.
+    let body = "q".repeat(700);
+    let mut tx = store.begin_mutation_transaction(&catalog);
+    for i in 1..=25i64 {
+        tx.stage_mutation_with_limits(
+            crate::mutation::GraphMutation::CreateNode {
+                label: "Memory".to_string(),
+                properties: properties([
+                    ("id", Value::Int(i)),
+                    ("content", Value::String(body.clone())),
+                ]),
+            },
+            crate::mutation::MutationLimits::default(),
+        )
+        .unwrap();
+    }
+    let prepared = tx
+        .prepare_commit(crate::mutation::MutationLimits::default(), true)
+        .unwrap();
+    store
+        .commit_prepared_graph_transaction(
+            &mut catalog,
+            prepared,
+            crate::relational::RelationalTransaction::default(),
+            crate::append_table::AppendTransaction::default(),
+            crate::mutation::MutationLimits::default(),
+            false,
+        )
+        .unwrap();
+
+    let captured = store.checkpoint_source();
+    candidate.catch_up(&captured).unwrap();
+    drop(captured);
+    candidate.finish_catch_up().unwrap();
+    store
+        .publish_checkpoint_candidate(&mut candidate, None, &Default::default())
+        .unwrap();
+
+    // Verify every framed record in the published candidate WAL obeys 4096B.
+    let published_wal = store.durable.as_ref().unwrap().wal_path.clone();
+    let wal_bytes = std::fs::read(&published_wal).unwrap();
+    let (generation, _) = crate::wal::frame::decode_binary_wal_header(&wal_bytes).unwrap();
+    let mut raw = crate::wal::frame::BinaryWalReader::new(
+        std::io::Cursor::new(&wal_bytes[crate::wal::frame::WAL_BINARY_FILE_HEADER_BYTES..]),
+        generation,
+        Some(4096),
+    );
+    let mut raw_records = 0usize;
+    loop {
+        match raw.next_event().unwrap() {
+            crate::wal::frame::BinaryWalReadEvent::Record { payload, .. } => {
+                assert!(payload.len() <= 4096);
+                raw_records += 1;
+            }
+            crate::wal::frame::BinaryWalReadEvent::Eof => break,
+            other => panic!("unexpected raw WAL event in published candidate WAL: {other:?}"),
+        }
+    }
+    assert!(
+        raw_records >= 4,
+        "expected chunked records in published candidate WAL, got {raw_records}"
+    );
+    drop(candidate);
+    drop(store);
+
+    let mut reopened_catalog = Catalog::default();
+    let reopened = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut reopened_catalog,
+        DurabilityPolicy::default(),
+        config,
+    )
+    .unwrap();
+    let label = reopened_catalog.label_id("Memory").unwrap();
+    assert_eq!(reopened.scan_nodes(Some(label)).count(), 26);
+    let _ = std::fs::remove_dir_all(&path);
+}

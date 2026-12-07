@@ -693,8 +693,8 @@ impl Database {
                 {
                     // Validate result-bearing DML before publication, regardless
                     // of whether a ceiling exists.
-                    let mut transaction = self.begin_transaction()?;
-                    transaction.task_context = task_context.cloned();
+                    // The task bounds the begin-time wait too (#2177).
+                    let mut transaction = self.begin_transaction_inner(task_context.cloned())?;
                     transaction.runtime.system_variables = system_variables;
                     transaction.runtime.config.max_read_result_rows = max_rows;
                     transaction.runtime.config.max_read_result_payload_bytes = max_payload_bytes;
@@ -917,7 +917,8 @@ impl Database {
                     }
                     let summary = {
                         super::query_runtime::query_runtime_checkpoint(task_context)?;
-                        let mut branch_runtime_access = self.runtime.get_mut()?;
+                        let mut branch_runtime_access =
+                            self.runtime.get_mut_for_task(task_context)?;
                         let branch_runtime = &mut *branch_runtime_access;
                         branch_runtime.store.commit_kernel_write_batch(
                             &mut branch_runtime.catalog,

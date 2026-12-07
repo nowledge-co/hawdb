@@ -622,6 +622,19 @@ impl ConcurrentDatabase {
             .cloned())
     }
 
+    /// Reads the legacy bootstrap retirement outcome of writable main admission
+    /// (#2170); see `Database::legacy_bootstrap_retirement_report`.
+    pub fn legacy_bootstrap_retirement_report(
+        &self,
+    ) -> Result<Option<super::LegacyBootstrapRetirementReport>> {
+        Ok(self
+            .inner
+            .commits
+            .lock()?
+            .legacy_bootstrap_retirement_report()
+            .cloned())
+    }
+
     /// Retries pending child receipts under the writer coordinator. Existing
     /// data publications and reader pins are unaffected by metadata recovery.
     pub fn recover_pending_branch_creates(
@@ -773,9 +786,7 @@ impl ConcurrentDatabase {
                 parse_nanos,
             },
         );
-        self.inner
-            .commits
-            .finish_read(&view, result.map(|profiled| profiled.output))
+        result.map(|profiled| profiled.output)
     }
 
     pub fn query_sql(&self, sql_text: &str) -> Result<QueryOutput> {
@@ -794,8 +805,8 @@ impl ConcurrentDatabase {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let sql_text = request.sql;
         let started = Instant::now();
-        let prepared = self.inner.commits.prepare_sql(sql_text)?;
-        self.query_prepared_sql_request(request, prepared, started)
+        let (prepared, cached_view) = self.inner.commits.prepare_sql_with_cached_view(sql_text)?;
+        self.query_prepared_sql_request_with_view(request, prepared, cached_view, started)
     }
 
     pub(crate) fn query_prepared_sql_request(
@@ -804,9 +815,20 @@ impl ConcurrentDatabase {
         prepared: crate::relational_sql::PreparedRelationalSql,
         started: Instant,
     ) -> Result<QueryOutput> {
+        self.query_prepared_sql_request_with_view(request, prepared, None, started)
+    }
+
+    fn query_prepared_sql_request_with_view(
+        &self,
+        request: super::SqlQueryRequest<'_>,
+        prepared: crate::relational_sql::PreparedRelationalSql,
+        cached_view: Option<Arc<PublishedConcurrentRead>>,
+        started: Instant,
+    ) -> Result<QueryOutput> {
         super::query_runtime::query_runtime_checkpoint(request.task_context)?;
         let sql_text = request.sql;
         if let SqlStatement::Branch(statement) = prepared.statement() {
+            drop(cached_view);
             if matches!(statement, crate::sql::BranchSqlStatement::UseBranch(_)) {
                 return Err(HawDBError::BranchCommandUnsupported {
                     command: "USE BRANCH",
@@ -823,7 +845,10 @@ impl ConcurrentDatabase {
                 database.query_sql_with_prepared_request(request, prepared)
             });
         }
-        let view = self.inner.commits.read_view()?;
+        let view = match cached_view {
+            Some(view) => view,
+            None => self.inner.commits.read_view()?,
+        };
         if !sql_statement_uses_snapshot(prepared.statement()) {
             return self.query_prepared_sql_mutation(request, prepared, view, started);
         }
@@ -842,7 +867,7 @@ impl ConcurrentDatabase {
             result.as_ref(),
             StatementExecutionContext::default(),
         );
-        self.inner.commits.finish_read(&view, result)
+        result
     }
 
     /// Commits one strict append transaction through the same serialized WAL

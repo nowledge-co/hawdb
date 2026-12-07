@@ -16,7 +16,7 @@
 name = "hawdb-ffi"
 publish = false
 # Tracks the hawdb engine version; hawdb_version() reports this string.
-version = "0.42.0"
+version = "0.45.0"
 
 description = "C ABI bindings for the HawDB embedded database"
 edition = "2024"
@@ -42,3 +42,7 @@ cbindgen = "0.29"
 [features]
 # Local qualification only; ordinary builds keep the default allocator.
 boundary-profiling = []
+
+[[bench]]
+name = "ffi_json_hotpaths"
+harness = false

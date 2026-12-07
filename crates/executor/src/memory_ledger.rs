@@ -422,6 +422,46 @@ impl QueryMemoryLedgerInner {
         account_next <= account.budget_bytes && root_next <= self.budget_bytes
     }
 
+    fn reserve_up_to_units(
+        &self,
+        account_id: u64,
+        max_units: usize,
+        unit_bytes: usize,
+        reserve_headroom_bytes: usize,
+    ) -> usize {
+        if max_units == 0 || unit_bytes == 0 {
+            return 0;
+        }
+        let mut state = lock_recover(&self.state);
+        let Some(account) = state.account(account_id) else {
+            return 0;
+        };
+        let account_avail = account.budget_bytes.saturating_sub(account.used_bytes);
+        let root_avail = self
+            .budget_bytes
+            .saturating_sub(state.used_bytes)
+            .saturating_sub(reserve_headroom_bytes);
+        let granted_units = max_units.min(account_avail.min(root_avail) / unit_bytes);
+        if granted_units == 0 {
+            return 0;
+        }
+        let bytes = granted_units.saturating_mul(unit_bytes);
+        let class = account.class;
+        let account_next = account.used_bytes.saturating_add(bytes);
+        let root_next = state.used_bytes.saturating_add(bytes);
+        let account = state
+            .account_mut(account_id)
+            .expect("validated query memory account remains registered");
+        account.used_bytes = account_next;
+        account.peak_bytes = account.peak_bytes.max(account_next);
+        state.used_bytes = root_next;
+        state.peak_bytes = state.peak_bytes.max(root_next);
+        let class_state = state.class_mut(class);
+        class_state.used_bytes = class_state.used_bytes.saturating_add(bytes);
+        class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
+        granted_units
+    }
+
     fn release(&self, account_id: u64, bytes: usize) {
         if bytes == 0 {
             return;
@@ -613,6 +653,12 @@ impl QueryMemoryAccount {
             .peak_bytes
     }
 
+    pub(crate) fn used_bytes(&self) -> usize {
+        lock_recover(&self.ledger.inner.state)
+            .registered_account(self.account_id)
+            .used_bytes
+    }
+
     pub(crate) fn query_available_bytes(&self) -> usize {
         let state = lock_recover(&self.ledger.inner.state);
         self.ledger
@@ -649,7 +695,8 @@ impl QueryMemoryAccount {
         account
     }
 
-    pub(crate) fn can_reserve(&self, bytes: usize) -> bool {
+    #[doc(hidden)]
+    pub fn can_reserve(&self, bytes: usize) -> bool {
         self.ledger.inner.can_reserve(self.account_id, bytes)
     }
 
@@ -750,6 +797,24 @@ impl QueryMemoryLease {
         self.owner.ledger.reserve(self.owner.account_id, bytes)?;
         self.bytes = self.bytes.saturating_add(bytes);
         Ok(())
+    }
+
+    pub(crate) fn grow_up_to_units(
+        &mut self,
+        max_units: usize,
+        unit_bytes: usize,
+        reserve_headroom_bytes: usize,
+    ) -> usize {
+        let granted = self.owner.ledger.reserve_up_to_units(
+            self.owner.account_id,
+            max_units,
+            unit_bytes,
+            reserve_headroom_bytes,
+        );
+        self.bytes = self
+            .bytes
+            .saturating_add(granted.saturating_mul(unit_bytes));
+        granted
     }
 
     pub fn shrink(&mut self, bytes: usize) {

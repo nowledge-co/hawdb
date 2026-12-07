@@ -23,3 +23,6 @@ MODULE.bazel.lock
 
 # Python bytecode
 __pycache__/
+
+# Ephemeral Google Workload Identity credentials
+gha-creds-*.json

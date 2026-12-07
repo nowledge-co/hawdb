@@ -279,3 +279,13 @@ Swift Foundation/module compilation and the existing C ABI engine build. The
 iOS lane additionally cross-compiles the three release-profile archives and
 target-specific Clippy metadata; these costs are separate from simulator test
 execution. No timing or remote CI speedup is claimed.
+
+### Cached native builds
+
+The Apple builder defaults to Bazel for all three Rust slices and retains the
+compiler's native-link diagnostics as declared cacheable outputs. CI restores
+an isolated GCS action cache and separate repository caches, and uploads per-slice
+BEP evidence. See [cache permissions](../../docs/NATIVE_BUILD_CACHE.md).
+`python3 bindings/swift/build-apple.py --backend cargo` retains the explicit
+Cargo developer path; CI does not silently fall back to it. Strict Cargo Clippy,
+Swift device compilation and complete simulator tests remain independent checks.

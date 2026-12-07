@@ -324,10 +324,6 @@ impl Database {
         let branch_create_recovery = if config.read_only {
             None
         } else {
-            // Best effort: the legacy root files are unreachable once the
-            // selector is published. A failure leaves them for the next open
-            // and reclamation keeps the bootstrap root meanwhile (#2162).
-            let _ = metadata.retire_legacy_bootstrap_artifacts();
             Some(metadata.recover_pending_creates(config.branch_create_recovery_limits)?)
         };
         let files = metadata.file_descriptors().clone();

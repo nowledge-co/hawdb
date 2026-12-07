@@ -3131,6 +3131,24 @@ versus cache hits, cold build cost and required target inventory.
 
 ## Local fuzz and reproductions
 
+- Shiro WAL-tail protocol v2: `wal_tail_oracle` in the existing manual
+  `//tools/shiro:shiro_fast_tests` target now covers 64 seeds across both
+  durability policies, checkpoint/residency choices and all eight cut classes.
+  An additional 16-case payload matrix covers control characters, multibyte UTF-8,
+  repeated and deterministic varied ASCII across both durability/residency modes
+  and seven payload lengths around 32/64/128 KiB.
+  Replay tests retain v1 payload bytes, validate v2 patterns, keep patterns during
+  shrinking, and assert generator coverage of batch sizes and boundary lengths.
+  `wal_tail_oracle::replay::tests` checks bounded case decoding, exact-signature
+  shrink, recovery-stage error classification, distinct same-code causes,
+  fixture I/O refusal, and mismatch/panic evidence retention; storage CLI tests cover exclusive
+  action parsing. Replay with `cargo test --locked --manifest-path
+  tools/shiro/Cargo.toml --lib wal_tail` and `--bin shiro-storage wal_actions`.
+  The full matrix performs synchronized fixture I/O; first-build cost is separate
+  from execution time. CLI case/replay/shrink commands and artifact ownership are
+  in [Shiro's README](../tools/shiro/README.md#wal-recovery-cases-and-retained-evidence).
+  No fixture/profile/timeout or CI lane is removed or added.
+
 - Shiro: `make shiro-fuzz` runs one worker continuously until interrupted or an
   oracle fails; `SHIRO_SECONDS=30` adds a local time budget. Explicit `--cases`
   and `--case-index` support finite verification/replay. See
@@ -5617,3 +5635,33 @@ roundtrips. These bounds include output growth; they do not measure live memory.
 The temporal payload codec, length prefix, default durability and recovery
 boundaries remain unchanged. Manual `temporal*` workloads measure elapsed
 encoding separately from the ordinary embedded query/checkpoint comparison.
+
+## Native build cache and iOS packaging (#2234)
+
+`bindings/swift/test_build_apple.py` runs in the existing Swift Apple workflow
+before native compilation. It retains the device/both-simulator architecture,
+canonical-header and static-link flag refusals, and covers declared Bazel
+compiler diagnostics on a cache hit, exact artifact selection, missing/empty/
+ambiguous outputs and unsupported platform refusal. Replay:
+`python3 bindings/swift/test_build_apple.py`.
+
+Node Bindings retains Node 22/24, installed npm and actual/ASAR Electron tests
+against `//bindings/node:hawdb_node`. Native Release retains shared/static C
+linking and Bun checks; Swift Apple retains device build and complete simulator
+XCTest against all three release-profile Bazel slices. Cargo strict Clippy
+remains independently owned; only Cargo downloads are cached. Build event JSON and iOS compiler
+output artifacts distinguish first-build costs and cached actions; no test,
+profile, timeout or architecture was removed to obtain cache hits.
+
+`Native Cache Main` is a main-push-only Intel `--config=prebuilt` compilation
+owner that primes the isolated GCS cache for read-only PRs; it does not publish
+artifacts, run an extra test family, or replace downstream link acceptance.
+It uses the existing 150-minute native-build ceiling, cancellation of superseded
+main builds, one runner and no added retries. Its BEP records the added first-build
+cost separately from PR execution and cache reuse. Native action outputs use the GCS bucket described in
+[NATIVE_BUILD_CACHE.md](NATIVE_BUILD_CACHE.md). Every authenticated native job
+checks the marker read and verifies its IAM write boundary; main push may write,
+PR/release/manual identities must receive HTTP 403 on writes. Fork PRs retain
+full local build/runtime acceptance without requesting Google credentials.
+Dependency caches remain separate; large action and Cargo target archives are
+not added to GitHub's 10 GiB quota.

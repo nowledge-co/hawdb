@@ -142,9 +142,21 @@ fn format_hawdb_error_typed(error: &HawDBError) -> PyErr {
             let exception = StorageError::new_err(message);
             let value = exception.value(py);
             let attributes = (|| -> PyResult<()> {
-                value.setattr("kind", "storage_permission_denied")?;
+                // `storage_permission_denied`, or `storage_file_in_use` (#2188).
+                value.setattr("kind", error.code())?;
                 value.setattr("reason", reason.as_str())?;
                 value.setattr("path", path.as_ref().map(|path| path.display().to_string()))
+            })();
+            attributes.err().unwrap_or(exception)
+        }),
+        HawDBError::StorageWritesFenced { reason, .. } => Python::attach(|py| {
+            // The handle refuses further writes; reads continue. Close it and
+            // open the database again (#2217).
+            let exception = StorageError::new_err(message);
+            let value = exception.value(py);
+            let attributes = (|| -> PyResult<()> {
+                value.setattr("kind", "storage_writes_fenced")?;
+                value.setattr("reason", reason.as_str())
             })();
             attributes.err().unwrap_or(exception)
         }),
@@ -688,6 +700,41 @@ mod tests {
                 }
             }
             assert!(mismatches.is_empty(), "{mismatches:#?}");
+        });
+    }
+
+    /// A fenced handle's write refusal (#2217) is a `StorageError` carrying
+    /// its reason and no path, and is not retryable.
+    #[test]
+    fn storage_writes_fenced_exposes_its_reason() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (reason, name) in [
+                (
+                    hawdb::StorageWritesFencedReason::PublishOutcomeUnknown,
+                    "publish_outcome_unknown",
+                ),
+                (
+                    hawdb::StorageWritesFencedReason::SidecarPublishFailed,
+                    "sidecar_publish_failed",
+                ),
+            ] {
+                let error = HawDBError::writes_fenced(reason, "rename not confirmed");
+                let exception = format_hawdb_error(&error);
+                assert!(exception.is_instance_of::<StorageError>(py));
+                let value = exception.value(py);
+                assert_eq!(value.str().unwrap().to_str().unwrap(), error.to_string());
+                let text = |field: &str| value.getattr(field).unwrap().extract::<String>().unwrap();
+                assert_eq!(text("kind"), "storage_writes_fenced");
+                assert_eq!(text("code"), "storage_writes_fenced");
+                assert_eq!(text("reason"), name);
+                assert!(!value.hasattr("path").unwrap());
+                assert!(!value
+                    .getattr("retryable")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap());
+            }
         });
     }
 

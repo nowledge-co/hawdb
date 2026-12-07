@@ -23,6 +23,7 @@ pub(in crate::out_of_core) fn load(
     candidates: &[SearchScoredCandidate],
     metrics: &mut SearchOutOfCoreMetrics,
     query: Option<QueryContext<'_>>,
+    mode: SearchMode,
 ) -> Result<Hits> {
     let checkpoint = || query.map_or(Ok(()), |query| query.checkpoint());
     let mut memory = query.map(|query| query.memory.reserve(0)).transpose()?;
@@ -31,6 +32,15 @@ pub(in crate::out_of_core) fn load(
             memory.grow(bytes)?;
         }
         Ok(())
+    };
+    let embedding_ids: BTreeSet<&str> = if mode == SearchMode::Text {
+        BTreeSet::new()
+    } else {
+        candidates
+            .iter()
+            .filter(|candidate| candidate.vector_rank.is_none() && candidate.vector_score == 0.0)
+            .map(|candidate| candidate.id.as_str())
+            .collect()
     };
     let mut routes = BTreeMap::<(usize, u64), BTreeSet<&str>>::new();
     super::route_candidates(
@@ -79,7 +89,9 @@ pub(in crate::out_of_core) fn load(
                 &mut memory,
                 usize::try_from(bytes.saturating_mul(2)).unwrap_or(usize::MAX),
             )?;
-            if let Some(ordinal) = document.vector_ordinal {
+            if embedding_ids.contains(document.id.as_str())
+                && let Some(ordinal) = document.vector_ordinal
+            {
                 ordinals.insert(ordinal);
             }
             found += 1;

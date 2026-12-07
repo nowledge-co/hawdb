@@ -328,12 +328,46 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                 .saturating_add(std::mem::size_of::<VectorRawScore>())
                 .saturating_add(candidate.id.capacity().saturating_mul(2))
         });
-        let lookup_bytes = self
-            .documents
-            .len()
-            .saturating_mul(std::mem::size_of::<(&str, &SearchDocument)>().saturating_mul(3));
-        let required_working_bytes = candidate_bytes.saturating_add(lookup_bytes);
         let max_working_bytes = self.vector_execution_options.max_working_bytes;
+        #[cfg(feature = "vector-search")]
+        if matches!(self.backend, VectorSearchBackend::DiskAnn { .. }) {
+            // Resident DiskANN already scored every candidate and overlay hit
+            // with the exact `VectorRelevanceQuery` and accounted their raw
+            // vector bytes; forward those scores without rebuilding a corpus
+            // map or double-scoring (#2209).
+            if candidate_bytes > max_working_bytes {
+                return Err(working_memory_refusal(
+                    "raw vector rerank",
+                    candidate_bytes,
+                    0,
+                    max_working_bytes,
+                    format!(
+                        "raw vector rerank requires {candidate_bytes} estimated bytes, exceeding admitted working memory {max_working_bytes}"
+                    ),
+                ));
+            }
+            let mut scores = Vec::with_capacity(request.candidates.len());
+            for candidate in request.candidates {
+                self.checkpoint()?;
+                scores.push(VectorRawScore {
+                    id: candidate.id.clone(),
+                    score: candidate.score,
+                });
+            }
+            return Ok(scores);
+        }
+        let sorted_documents = self
+            .documents
+            .windows(2)
+            .all(|pair| pair[0].id.as_str() <= pair[1].id.as_str());
+        let lookup_bytes = if sorted_documents {
+            0
+        } else {
+            self.documents
+                .len()
+                .saturating_mul(std::mem::size_of::<(&str, &SearchDocument)>().saturating_mul(3))
+        };
+        let required_working_bytes = candidate_bytes.saturating_add(lookup_bytes);
         if required_working_bytes > max_working_bytes {
             return Err(working_memory_refusal(
                 "raw vector rerank",
@@ -345,16 +379,25 @@ impl VectorExecutionSource for SearchVectorSource<'_, '_> {
                 ),
             ));
         }
-        let documents = self
-            .documents
-            .iter()
-            .map(|document| (document.id.as_str(), *document))
-            .collect::<BTreeMap<_, _>>();
+        let unsorted_lookup = (!sorted_documents).then(|| {
+            self.documents
+                .iter()
+                .map(|document| (document.id.as_str(), *document))
+                .collect::<BTreeMap<_, _>>()
+        });
         let mut query_scorer = self.query_scorer;
         let mut scores = Vec::with_capacity(request.candidates.len());
         for candidate in request.candidates {
             self.checkpoint()?;
-            let Some(document) = documents.get(candidate.id.as_str()) else {
+            let document = if let Some(lookup) = unsorted_lookup.as_ref() {
+                lookup.get(candidate.id.as_str()).copied()
+            } else {
+                self.documents
+                    .binary_search_by(|doc| doc.id.as_str().cmp(candidate.id.as_str()))
+                    .ok()
+                    .map(|index| self.documents[index])
+            };
+            let Some(document) = document else {
                 continue;
             };
             let Some(embedding) = document.embedding.as_deref() else {

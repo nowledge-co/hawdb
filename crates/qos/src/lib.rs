@@ -15,6 +15,7 @@
 #![deny(unsafe_code)]
 
 mod device;
+mod host_memory;
 mod process_memory;
 mod refusal;
 mod resource;
@@ -25,6 +26,46 @@ use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+#[doc(hidden)]
+pub mod unstable {
+    /// Unstable diagnostics for benchmarks; no compatibility guarantee.
+    ///
+    /// Local QoS admissions requested by the calling thread and the time
+    /// they took (#2163). An admission never blocks: this is the scheduler
+    /// lock and the decision, the only way a caller waits for a local QoS
+    /// slot. Read and reset with [`take_thread_local_qos_admissions`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct LocalQosThreadAdmissions {
+        pub admissions: u64,
+        pub waited: std::time::Duration,
+    }
+
+    thread_local! {
+        static THREAD_ADMISSIONS: std::cell::Cell<LocalQosThreadAdmissions> =
+            const { std::cell::Cell::new(LocalQosThreadAdmissions {
+                admissions: 0,
+                waited: std::time::Duration::ZERO,
+            }) };
+    }
+
+    pub(crate) fn record_thread_admission(waited: std::time::Duration) {
+        THREAD_ADMISSIONS.with(|admissions| {
+            let mut current = admissions.get();
+            current.admissions += 1;
+            current.waited += waited;
+            admissions.set(current);
+        });
+    }
+
+    /// Unstable diagnostics for benchmarks; no compatibility guarantee.
+    ///
+    /// Returns and resets this thread's [`LocalQosThreadAdmissions`].
+    pub fn take_thread_local_qos_admissions() -> LocalQosThreadAdmissions {
+        THREAD_ADMISSIONS.with(|admissions| admissions.take())
+    }
+}
 
 pub use device::{StorageDeviceDiscoverySource, StorageDeviceProfile, StorageMediaKind};
 pub use hawdb_core::{
@@ -1054,6 +1095,9 @@ impl LocalQosScheduler {
     }
 
     pub fn admit(&self, request: &WorkRequest) -> QosAdmission {
+        if request.priority == WorkPriority::Foreground {
+            return self.inner.policy.foreground_admission();
+        }
         self.inner.policy.admit(&self.inner.state(), request)
     }
 
@@ -1142,6 +1186,12 @@ impl LocalQosScheduler {
         request: &WorkRequest,
         batch: Option<&Arc<BatchSlot>>,
     ) -> (QosAdmission, LocalQosState) {
+        if request.priority == WorkPriority::Foreground {
+            let admission = self.inner.policy.foreground_admission();
+            unstable::record_thread_admission(std::time::Duration::ZERO);
+            return (admission, LocalQosState::default());
+        }
+        let admission_started = Instant::now();
         let (admission, reclaimed, refused_state) = {
             let mut state = self.inner.lock();
             let mut admission = self.inner.policy.admit(&state.charged, request);
@@ -1170,6 +1220,7 @@ impl LocalQosScheduler {
             };
             (admission, reclaimed, refused_state)
         };
+        unstable::record_thread_admission(admission_started.elapsed());
         if !reclaimed.is_empty() {
             let now = Instant::now();
             for slot in reclaimed {
@@ -2394,5 +2445,50 @@ mod loom_tests {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod thread_admission_tests {
+    use super::unstable::{take_thread_local_qos_admissions, LocalQosThreadAdmissions};
+    use super::*;
+
+    #[test]
+    fn thread_admissions_count_every_local_admission_of_the_calling_thread() {
+        let _ = take_thread_local_qos_admissions();
+        let scheduler = LocalQosScheduler::new(LocalQosPolicy {
+            max_background_operations: Some(1),
+            max_total_background_operations: Some(1),
+            ..LocalQosPolicy::default()
+        });
+        let held = scheduler
+            .try_start(WorkRequest::background(WorkClass::Mutation, 1))
+            .unwrap();
+        assert!(scheduler
+            .try_start(WorkRequest::background(WorkClass::Mutation, 1))
+            .is_err());
+        scheduler
+            .try_start(WorkRequest::foreground(WorkClass::Query, 1))
+            .unwrap()
+            .finish();
+        held.finish();
+        // Another thread's admissions are its own.
+        std::thread::spawn({
+            let scheduler = scheduler.clone();
+            move || {
+                scheduler
+                    .try_start(WorkRequest::foreground(WorkClass::Query, 1))
+                    .unwrap()
+                    .finish();
+            }
+        })
+        .join()
+        .unwrap();
+        let taken = take_thread_local_qos_admissions();
+        assert_eq!(taken.admissions, 3);
+        assert_eq!(
+            take_thread_local_qos_admissions(),
+            LocalQosThreadAdmissions::default()
+        );
     }
 }

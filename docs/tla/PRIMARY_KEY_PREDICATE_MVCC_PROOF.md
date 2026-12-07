@@ -82,13 +82,21 @@ NULL and composite ordering are covered by the source argument and Rust tests,
 not by this non-NULL, single-component finite instance.
 
 Two registered negative controls extract a key from only one OR branch or omit
-an absent-row intent. They must violate `KeyBound` and `ReplayStable`, respectively.
+an absent-row intent. The OR-extraction control checks `PredicateReplaySafe`,
+the exact conjunction of `KeyBound` and `ReplayStable`: the incorrect bound can
+violate either obligation first under parallel TLC exploration. Registering the
+conjunction keeps the strict expected-invariant check independent of that order.
+The positive configuration still checks both original predicates individually;
+the absent-intent control still requires `ReplayStable`. No transition, input,
+state-space bound or safety obligation changes.
 Named reachability checks `NoResidualWitness` and `NoDisjointWitness` demonstrate
 that the enumeration contains changing predicate results and unrelated-row
 changes with a stable selected target.
 
 ```sh
-bazel test //docs/tla:HawDBPrimaryKeyPredicate_check
+bazel test //docs/tla:HawDBPrimaryKeyPredicate_check \
+  //docs/tla:HawDBPrimaryKeyPredicateExtractOr_check \
+  //docs/tla:HawDBPrimaryKeyPredicateDropAbsent_check
 scripts/check-storage-tla.sh --check-mutants
 cargo test --locked -p hawdb --lib relational_mvcc_primary_key_predicates
 cargo test --locked -p hawdb-storage relational_mvcc_primary_key_predicate

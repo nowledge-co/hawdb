@@ -33,7 +33,20 @@
 //! before the live-overlay pressure trigger.
 //!
 //! With `out=<dir>` it writes `summary.json`, `timeline.csv` (one line per
-//! second) and `checkpoints.csv`; the summary also goes to stdout.
+//! second), `checkpoints.csv` and `slow_commits.csv`; the summary also goes
+//! to stdout.
+//!
+//! Waits (#2163): every commit is split into the time it spent in local QoS
+//! admission on the writer thread (`qos_slot_wait`: the only way a caller
+//! waits for a local QoS slot; single-row commits request none), at the
+//! automatic checkpoint frontend (`checkpoint_barrier`: the owner's state
+//! lock, the capacity fence and headroom drains; `checkpoint_adoption`:
+//! adopting a published checkpoint), and the rest, which the writer thread's
+//! `/proc/thread-self/schedstat` splits into on-CPU time, run-queue wait
+//! (runnable but not scheduled) and the remainder (blocked: WAL sync,
+//! other locks). `waits` gives their distributions, and the distribution of
+//! how long catch-up unit groups held the local QoS slot. Every commit over
+//! 100 ms is a row of `slow_commits` / `slow_commits.csv`.
 
 use hawdb::{AutomaticCheckpointReport, Database, DatabaseConfig, Value};
 use serde_json::json;
@@ -171,6 +184,9 @@ fn main() {
     let mut per_second = BTreeMap::<u64, (u64, u32)>::new();
     let mut refusals = Vec::<serde_json::Value>::new();
     let mut reports = Vec::<ReportSample>::new();
+    let mut waits = Vec::<CommitWaits>::with_capacity(200_000);
+    let mut slow = Vec::<(f64, CommitWaits)>::new();
+    let groups_before = hawdb_storage::background::unstable::checkpoint_unit_group_stats();
     let mut last_report = Instant::now() - REPORT_SAMPLE;
     let initial = db
         .automatic_checkpoint_report()
@@ -194,6 +210,9 @@ fn main() {
         let district = rng.next() % DISTRICTS + 1;
         let customer = rng.next() % (options.rows / DISTRICTS) + 1;
         let balance = (rng.next() % 1_000_000) as f64 / 100.0;
+        let _ = hawdb_qos::unstable::take_thread_local_qos_admissions();
+        let _ = hawdb::unstable::take_automatic_checkpoint_thread_waits();
+        let sched_before = schedstat();
         let attempt = Instant::now();
         let result = (|| {
             let mut transaction = db.begin_transaction()?;
@@ -208,6 +227,25 @@ fn main() {
             transaction.commit()
         })();
         let latency = attempt.elapsed();
+        let sched_after = schedstat();
+        let qos = hawdb_qos::unstable::take_thread_local_qos_admissions();
+        let checkpoint = hawdb::unstable::take_automatic_checkpoint_thread_waits();
+        let commit_waits = CommitWaits {
+            latency,
+            qos_admissions: qos.admissions,
+            qos_slot_wait: qos.waited,
+            barrier_waits: checkpoint.barrier_waits,
+            barrier: checkpoint.barrier,
+            barrier_lock: checkpoint.barrier_lock,
+            adoptions: checkpoint.adoptions,
+            adoption: checkpoint.adoption,
+            on_cpu: Duration::from_nanos(sched_after.0.saturating_sub(sched_before.0)),
+            run_queue: Duration::from_nanos(sched_after.1.saturating_sub(sched_before.1)),
+        };
+        waits.push(commit_waits);
+        if latency > SLOW_COMMIT {
+            slow.push((started.elapsed().as_secs_f64(), commit_waits));
+        }
         let second = writer_started.elapsed().as_secs();
         let entry = per_second.entry(second).or_default();
         entry.1 = entry
@@ -295,6 +333,8 @@ fn main() {
         "catchup_capacity_ratio": capacity.map(|capacity| capacity / writer_rate),
         "process_cpu_seconds": cpu_samples.last().map(|(_, cpu)| cpu.process),
         "report": report_json(&initial, &report, writer_rate),
+        "waits": waits_json(&waits, &groups_before),
+        "slow_commits": slow.iter().map(|(at, waits)| waits.json(*at)).collect::<Vec<_>>(),
     });
     let text = serde_json::to_string_pretty(&summary).unwrap();
     println!("{text}");
@@ -323,9 +363,163 @@ fn main() {
             ));
         }
         std::fs::write(out.join("checkpoints.csv"), rows).unwrap();
+        let mut rows = String::from(
+            "at_s,latency_ms,qos_slot_wait_ms,qos_admissions,checkpoint_barrier_ms,\
+             barrier_waits,checkpoint_barrier_lock_ms,checkpoint_adoption_ms,adoptions,rest_ms,rest_on_cpu_ms,\
+             rest_run_queue_ms,rest_blocked_ms\n",
+        );
+        for (at, waits) in &slow {
+            let split = waits.rest_split();
+            rows.push_str(&format!(
+                "{at:.3},{:.3},{:.3},{},{:.3},{},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3}\n",
+                ms(waits.latency),
+                ms(waits.qos_slot_wait),
+                waits.qos_admissions,
+                ms(waits.barrier),
+                waits.barrier_waits,
+                ms(waits.barrier_lock),
+                ms(waits.adoption),
+                waits.adoptions,
+                ms(waits.rest()),
+                ms(split.0),
+                ms(split.1),
+                ms(split.2),
+            ));
+        }
+        std::fs::write(out.join("slow_commits.csv"), rows).unwrap();
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&options.root);
+}
+
+/// Commits slower than this are listed with their waits.
+const SLOW_COMMIT: Duration = Duration::from_millis(100);
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// The writer thread's on-CPU and run-queue nanoseconds so far
+/// (`/proc/thread-self/schedstat`; zeros where unavailable).
+fn schedstat() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/thread-self/schedstat") else {
+        return (0, 0);
+    };
+    let mut fields = text
+        .split_whitespace()
+        .map(|field| field.parse().unwrap_or(0));
+    (fields.next().unwrap_or(0), fields.next().unwrap_or(0))
+}
+
+/// Where one commit's time went (#2163).
+#[derive(Debug, Clone, Copy)]
+struct CommitWaits {
+    latency: Duration,
+    qos_admissions: u64,
+    qos_slot_wait: Duration,
+    barrier_waits: u64,
+    barrier: Duration,
+    barrier_lock: Duration,
+    adoptions: u64,
+    adoption: Duration,
+    on_cpu: Duration,
+    run_queue: Duration,
+}
+
+impl CommitWaits {
+    fn rest(&self) -> Duration {
+        self.latency
+            .saturating_sub(self.qos_slot_wait)
+            .saturating_sub(self.barrier)
+            .saturating_sub(self.adoption)
+    }
+
+    /// The rest split into on-CPU time, run-queue wait and blocked time.
+    /// The thread's CPU and run-queue time over the whole commit is charged
+    /// to the rest first: the measured waits block or spin briefly.
+    fn rest_split(&self) -> (Duration, Duration, Duration) {
+        let rest = self.rest();
+        let on_cpu = self.on_cpu.min(rest);
+        let run_queue = self.run_queue.min(rest - on_cpu);
+        (on_cpu, run_queue, rest - on_cpu - run_queue)
+    }
+
+    fn json(&self, at: f64) -> serde_json::Value {
+        let split = self.rest_split();
+        json!({
+            "at_s": at,
+            "latency_ms": ms(self.latency),
+            "qos_slot_wait_ms": ms(self.qos_slot_wait),
+            "qos_admissions": self.qos_admissions,
+            "checkpoint_barrier_ms": ms(self.barrier),
+            "barrier_waits": self.barrier_waits,
+            "checkpoint_barrier_lock_ms": ms(self.barrier_lock),
+            "checkpoint_adoption_ms": ms(self.adoption),
+            "adoptions": self.adoptions,
+            "rest_ms": ms(self.rest()),
+            "rest_on_cpu_ms": ms(split.0),
+            "rest_run_queue_ms": ms(split.1),
+            "rest_blocked_ms": ms(split.2),
+        })
+    }
+}
+
+/// p50/p99/max (ms) of a per-commit duration.
+fn distribution(values: impl Iterator<Item = Duration>) -> serde_json::Value {
+    let mut values = values.collect::<Vec<_>>();
+    values.sort_unstable();
+    let at = |p: f64| -> f64 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        let index = ((values.len() as f64 * p).ceil() as usize).clamp(1, values.len()) - 1;
+        ms(values[index])
+    };
+    json!({
+        "p50_ms": at(0.50),
+        "p99_ms": at(0.99),
+        "max_ms": values.last().map_or(0.0, |max| ms(*max)),
+        "nonzero": values.iter().filter(|value| !value.is_zero()).count(),
+    })
+}
+
+fn waits_json(
+    waits: &[CommitWaits],
+    groups_before: &hawdb_storage::background::unstable::CheckpointUnitGroupStats,
+) -> serde_json::Value {
+    let groups = hawdb_storage::background::unstable::checkpoint_unit_group_stats();
+    let buckets = groups
+        .hold_buckets
+        .iter()
+        .zip(groups_before.hold_buckets.iter())
+        .map(|(after, before)| after - before)
+        .collect::<Vec<_>>();
+    let count = buckets.iter().sum::<u64>();
+    // Upper bound of the bucket holding the p-th hold: `[2^i, 2^(i+1))` ns.
+    let bound = |p: f64| -> Option<f64> {
+        let rank = ((count as f64 * p).ceil() as u64).max(1);
+        let mut seen = 0;
+        buckets.iter().enumerate().find_map(|(index, bucket)| {
+            seen += bucket;
+            (seen >= rank).then(|| (1u64 << (index + 1)) as f64 / 1e6)
+        })
+    };
+    json!({
+        "commits": waits.len(),
+        "commits_requesting_qos_slot": waits.iter().filter(|waits| waits.qos_admissions > 0).count(),
+        "qos_slot_wait": distribution(waits.iter().map(|waits| waits.qos_slot_wait)),
+        "checkpoint_barrier": distribution(waits.iter().map(|waits| waits.barrier)),
+        "checkpoint_barrier_lock": distribution(waits.iter().map(|waits| waits.barrier_lock)),
+        "checkpoint_adoption": distribution(waits.iter().map(|waits| waits.adoption)),
+        "run_queue": distribution(waits.iter().map(|waits| waits.run_queue)),
+        "group_hold": {
+            "groups": count,
+            "capped_groups": groups.capped_groups - groups_before.capped_groups,
+            "p50_ms_upper_bound": bound(0.50),
+            "p99_ms_upper_bound": bound(0.99),
+            "max_ms": groups.max_hold_nanos as f64 / 1e6,
+        },
+    })
 }
 
 /// The owner's own catch-up and capacity-fence counters over the run, and

@@ -535,6 +535,10 @@ fn graph_index_reads_json(reads: GraphIndexReadMetricsSnapshot) -> serde_json::V
             "records_decoded": reads.adjacency_records_decoded,
             "sparse_blocks_read": reads.adjacency_sparse_blocks_read,
             "dense_blocks_read": reads.adjacency_dense_blocks_read,
+            "canonical_resolves": reads.adjacency_canonical_resolves,
+            "canonical_resolve_bytes_read": reads.adjacency_canonical_resolve_bytes_read,
+            "canonical_resolve_cache_hits": reads.adjacency_canonical_resolve_cache_hits,
+            "canonical_resolve_cache_misses": reads.adjacency_canonical_resolve_cache_misses,
         },
     })
 }

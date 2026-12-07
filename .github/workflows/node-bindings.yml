@@ -13,9 +13,16 @@ on:
       - "Cargo.*"
       - "rust-toolchain.toml"
       - ".cargo/**"
+      - ".bazelrc"
+      - ".bazelversion"
+      - "MODULE.bazel"
+      - "BUILD.bazel"
+      - "*.bzl"
       - "scripts/native-release-mode.py"
       - "scripts/npm/**"
       - ".github/workflows/node-bindings.yml"
+      - ".github/actions/native-bazel/**"
+      - ".github/actions/native-cargo-cache/**"
   push:
     branches: [main]
     paths:
@@ -29,7 +36,14 @@ on:
       - "Cargo.*"
       - "rust-toolchain.toml"
       - ".cargo/**"
+      - ".bazelrc"
+      - ".bazelversion"
+      - "MODULE.bazel"
+      - "BUILD.bazel"
+      - "*.bzl"
       - ".github/workflows/node-bindings.yml"
+      - ".github/actions/native-bazel/**"
+      - ".github/actions/native-cargo-cache/**"
   release:
     types: [published]
   workflow_dispatch:
@@ -92,6 +106,9 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
+    permissions:
+      contents: read
+      id-token: write
     name: Node and Electron (${{ matrix.platform }})
     needs: source
     runs-on: ${{ matrix.os }}
@@ -100,8 +117,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, platform: darwin-arm64, library: libhawdb_node.dylib }
-          - { os: macos-15-intel, platform: darwin-x64, library: libhawdb_node.dylib }
+          - { os: macos-26, platform: darwin-arm64, library: libhawdb_node.dylib }
+          - { os: macos-26-intel, platform: darwin-x64, library: libhawdb_node.dylib }
           - { os: ubuntu-24.04, platform: linux-x64-gnu, library: libhawdb_node.so }
           - { os: ubuntu-24.04-arm, platform: linux-arm64-gnu, library: libhawdb_node.so }
           - { os: windows-2025, platform: win32-x64-msvc, library: hawdb_node.dll }
@@ -115,6 +132,21 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: bindings/node/package-lock.json
+      - name: Configure cached native Bazel
+        if: runner.os != 'Windows'
+        uses: ./.github/actions/native-bazel
+        with:
+          workload-identity-provider: ${{ vars.HAWDB_CACHE_WORKLOAD_IDENTITY_PROVIDER }}
+          scope: node
+      - name: Configure cached Windows Bazel
+        id: windows-bazel
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-bazel
+        with:
+          cache-scope: node
+      - uses: ./.github/actions/native-cargo-cache
+        with:
+          scope: node-clippy
       - name: Check binding formatting and strict Clippy
         run: |
           cargo fmt --manifest-path bindings/node/Cargo.toml -- --check
@@ -124,11 +156,15 @@ jobs:
           MODE: ${{ needs.source.outputs.mode }}
         run: |
           set -euo pipefail
-          profile=debug
-          flags=(--locked --manifest-path bindings/node/Cargo.toml)
-          if [[ "$MODE" == release ]]; then profile=release; flags+=(--release); fi
-          cargo build "${flags[@]}"
-          echo "NODE_ADDON=$GITHUB_WORKSPACE/bindings/node/target/$profile/${{ matrix.library }}" >> "$GITHUB_ENV"
+          flags=()
+          if [[ "$MODE" == release ]]; then flags+=(--config=release); fi
+          if [[ '${{ runner.os }}' == macOS ]]; then
+            flags+=(--macos_minimum_os=13.0 --action_env=MACOSX_DEPLOYMENT_TARGET=13.0)
+          fi
+          bazel build "${flags[@]}" --build_event_json_file="$RUNNER_TEMP/node.bep.json" //bindings/node:hawdb_node
+          addon="$(bazel cquery "${flags[@]}" --output=files //bindings/node:hawdb_node | grep -E '\.(so|dylib|dll)$')"
+          test -f "$addon"
+          echo "NODE_ADDON=$GITHUB_WORKSPACE/$addon" >> "$GITHUB_ENV"
       - name: Build and test the installed npm boundary
         working-directory: bindings/node
         run: |
@@ -173,6 +209,19 @@ jobs:
           else
             npm run test:electron
           fi
+      - name: Retain addon build/cache evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: node-bazel-${{ matrix.platform }}-${{ github.sha }}
+          path: ${{ runner.temp }}/node.bep.json
+          if-no-files-found: warn
+      - name: Save updated Windows disk actions
+        if: always() && runner.os == 'Windows' && steps.windows-bazel.outputs.disk-cache-key != '' && steps.windows-bazel.outputs.disk-cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: D:/hawdb-bazel-disk
+          key: ${{ steps.windows-bazel.outputs.disk-cache-key }}
       - name: Retain the qualified native artifact
         run: |
           mkdir -p "artifacts/${{ matrix.platform }}"

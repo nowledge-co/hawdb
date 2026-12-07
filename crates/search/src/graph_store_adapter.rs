@@ -56,7 +56,8 @@ impl SearchProjectionSource for GraphStore {
         // Resolve only this node's HAS_LABEL adjacency, in both directions,
         // instead of scanning every HAS_LABEL relationship per node.
         for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
-            self.visit_adjacent_relationships_owned(
+            // Only the endpoints are used: no canonical record lookup (#2161).
+            self.visit_adjacent_relationship_refs(
                 node.id,
                 Some(has_label_type_id),
                 direction,
@@ -74,10 +75,10 @@ impl SearchProjectionSource for GraphStore {
                         Ok(_) => {}
                         Err(error) => {
                             callback_error = Some(error);
-                            return GraphScanControl::Stop;
+                            return Ok(GraphScanControl::Stop);
                         }
                     }
-                    GraphScanControl::Continue
+                    Ok(GraphScanControl::Continue)
                 },
             )?;
             if let Some(error) = callback_error.take() {

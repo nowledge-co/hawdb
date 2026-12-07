@@ -461,3 +461,61 @@ fn failed_returning_budget_keeps_both_languages_atomic() {
         0
     );
 }
+
+#[test]
+fn concurrent_embedded_parallel_sql_and_cypher_reads_share_published_rwlock() {
+    let engine = std::sync::Arc::new(HawDBConcurrentEmbedded::new(HawDBEmbedded::open_in_memory()));
+    engine
+        .query_sql_request_admitted(SqlQueryRequest::new(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)",
+        ))
+        .unwrap();
+    for id in 1..=32_i64 {
+        engine
+            .query_sql_request_admitted(
+                SqlQueryRequest::new("INSERT INTO items (id, score) VALUES ($1, $2)")
+                    .with_params(&[Value::Int(id), Value::Int(id * 10)]),
+            )
+            .unwrap();
+    }
+    engine
+        .query_request_admitted(QueryRequest::new(
+            "CREATE (:Item {id: 1, score: 10}), (:Item {id: 2, score: 20})",
+        ))
+        .unwrap();
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for worker in 0..4_usize {
+        let engine = std::sync::Arc::clone(&engine);
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..32_i64 {
+                let id = ((worker as i64 + iter) % 32) + 1;
+                let sql = engine
+                    .query_sql_request_admitted(
+                        SqlQueryRequest::new("SELECT score FROM items WHERE id = $1")
+                            .with_params(&[Value::Int(id)]),
+                    )
+                    .unwrap();
+                assert_eq!(sql.rows.len(), 1);
+                assert_eq!(sql.rows[0]["score"], Value::Int(id * 10));
+
+                let cypher = engine
+                    .query_request_admitted(QueryRequest::new(
+                        "MATCH (n:Item) RETURN count(n) AS total",
+                    ))
+                    .unwrap();
+                assert_eq!(cypher.rows[0]["total"], Value::Int(2));
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(
+        engine.runtime_governor().snapshot().admitted_memory_bytes,
+        0
+    );
+}

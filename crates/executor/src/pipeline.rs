@@ -51,12 +51,148 @@ pub(crate) fn batch_row_budget_error(bytes: usize, budget: usize) -> HawDBError 
     .into()
 }
 
-/// Call after admitting the next row's storage. Spare configured slots are
-/// not part of that admission; grow only for the row about to be inserted.
-pub(crate) fn reserve_binding_slot(bindings: &mut BindingBatch) {
-    if bindings.len() == bindings.capacity() {
-        bindings.reserve_exact(1);
+pub(crate) const BINDING_SLOT_BYTES: usize = std::mem::size_of::<Binding>();
+const BINDING_BATCH_INITIAL_CHUNK: usize = 16;
+
+pub(crate) fn net_binding_row_bytes(bytes: usize, spare_slot_bytes: usize) -> usize {
+    if spare_slot_bytes >= BINDING_SLOT_BYTES {
+        bytes.saturating_sub(BINDING_SLOT_BYTES)
+    } else {
+        bytes
     }
+}
+
+/// Computes the next bounded geometric `BindingBatch` capacity when
+/// `current_len == capacity`.
+///
+/// Starts at `1` slot so single-row outputs (`LIMIT 1`, point lookups, exact
+/// single-row budgets) allocate zero spare slots, then jumps to
+/// `BINDING_BATCH_INITIAL_CHUNK` (16) and doubles thereafter (`1 -> 16 -> 32
+/// -> 64 -> 128 -> 256 -> ...`), bounded by `max_rows` and by the estimated
+/// remaining rows that fit in `batch_budget_bytes`.
+fn target_binding_batch_capacity(
+    current_len: usize,
+    max_rows: usize,
+    used_row_bytes: usize,
+    batch_budget_bytes: usize,
+) -> usize {
+    let next_len = current_len.saturating_add(1);
+    if current_len == 0 {
+        return 1;
+    }
+    let geometric = if current_len < BINDING_BATCH_INITIAL_CHUNK {
+        BINDING_BATCH_INITIAL_CHUNK
+    } else {
+        current_len.saturating_mul(2)
+    };
+    let row_cap = geometric.min(max_rows.max(next_len));
+    let remaining_budget = batch_budget_bytes.saturating_sub(used_row_bytes);
+    let avg_row_bytes = (used_row_bytes / next_len).max(BINDING_SLOT_BYTES);
+    let estimated_future_rows = remaining_budget / avg_row_bytes;
+    let budget_cap = next_len
+        .saturating_add(estimated_future_rows)
+        .min((batch_budget_bytes / BINDING_SLOT_BYTES).max(next_len));
+    row_cap.min(budget_cap).max(next_len)
+}
+
+/// Consumes a pre-admitted spare slot or grows a full `BindingBatch` whose
+/// current row has already been charged to `tracker`, admitting any geometric
+/// spare slots from `tracker` before allocating. Returns the number of newly
+/// charged spare-slot bytes added to `tracker`.
+pub(crate) fn consume_or_grow_binding_slot_for_tracker(
+    bindings: &mut BindingBatch,
+    batch_rows: usize,
+    batch_payload_bytes: usize,
+    used_row_bytes: usize,
+    tracker: &mut OperatorMemoryTracker,
+    spare_slot_bytes: &mut usize,
+) -> usize {
+    if bindings.len() < bindings.capacity() {
+        *spare_slot_bytes = spare_slot_bytes.saturating_sub(BINDING_SLOT_BYTES);
+        return 0;
+    }
+    debug_assert_eq!(*spare_slot_bytes, 0);
+    let len = bindings.len();
+    let next_len = len.saturating_add(1);
+    if len == 0 {
+        bindings.reserve_exact(1);
+        return 0;
+    }
+    let effective_budget = batch_payload_bytes.min(tracker.budget_bytes);
+    let desired_cap =
+        target_binding_batch_capacity(len, batch_rows, used_row_bytes, effective_budget);
+    let desired_spare_slots = desired_cap.saturating_sub(next_len);
+    let batch_avail_slots = effective_budget.saturating_sub(used_row_bytes) / BINDING_SLOT_BYTES;
+    let max_spare_slots = desired_spare_slots.min(batch_avail_slots);
+    let avg_row_bytes = (used_row_bytes / next_len).max(BINDING_SLOT_BYTES);
+    let headroom_bytes = avg_row_bytes.saturating_mul(2);
+    let granted_spare_slots = if max_spare_slots > 0 {
+        tracker.try_charge_up_to_units(max_spare_slots, BINDING_SLOT_BYTES, headroom_bytes)
+    } else {
+        0
+    };
+    bindings.reserve_exact(1usize.saturating_add(granted_spare_slots));
+    let added_spare_bytes = granted_spare_slots.saturating_mul(BINDING_SLOT_BYTES);
+    *spare_slot_bytes = added_spare_bytes;
+    added_spare_bytes
+}
+
+/// Consumes a pre-admitted spare slot or grows a full `BindingBatch` whose row
+/// bytes are owned by `output_lease` and tracked in `output_bytes`, admitting
+/// any geometric spare slots from `output_lease` before allocating.
+pub(crate) fn consume_or_grow_binding_slot_for_lease(
+    bindings: &mut BindingBatch,
+    batch_rows: usize,
+    batch_payload_bytes: usize,
+    output_bytes: &mut usize,
+    output_lease: &mut QueryMemoryLease,
+    spare_slot_bytes: &mut usize,
+) {
+    if bindings.len() < bindings.capacity() {
+        *spare_slot_bytes = spare_slot_bytes.saturating_sub(BINDING_SLOT_BYTES);
+        return;
+    }
+    debug_assert_eq!(*spare_slot_bytes, 0);
+    let len = bindings.len();
+    let next_len = len.saturating_add(1);
+    if len == 0 {
+        bindings.reserve_exact(1);
+        return;
+    }
+    let used_row_bytes = *output_bytes;
+    let desired_cap =
+        target_binding_batch_capacity(len, batch_rows, used_row_bytes, batch_payload_bytes);
+    let desired_spare_slots = desired_cap.saturating_sub(next_len);
+    let batch_avail_slots = batch_payload_bytes.saturating_sub(used_row_bytes) / BINDING_SLOT_BYTES;
+    let max_spare_slots = desired_spare_slots.min(batch_avail_slots);
+    let avg_row_bytes = (used_row_bytes / next_len).max(BINDING_SLOT_BYTES);
+    let headroom_bytes = avg_row_bytes.saturating_mul(2);
+    let granted_spare_slots = if max_spare_slots > 0 {
+        output_lease.grow_up_to_units(max_spare_slots, BINDING_SLOT_BYTES, headroom_bytes)
+    } else {
+        0
+    };
+    let spare_bytes = granted_spare_slots.saturating_mul(BINDING_SLOT_BYTES);
+    *output_bytes = output_bytes.saturating_add(spare_bytes);
+    bindings.reserve_exact(1usize.saturating_add(granted_spare_slots));
+    *spare_slot_bytes = spare_bytes;
+}
+
+/// Grows a `BindingBatch` whose entire batch budget (`prepaid_budget_bytes`)
+/// has already been reserved on the ledger.
+pub(crate) fn grow_binding_batch_prepaid(
+    bindings: &mut BindingBatch,
+    batch_rows: usize,
+    used_row_bytes: usize,
+    prepaid_budget_bytes: usize,
+) {
+    if bindings.len() < bindings.capacity() {
+        return;
+    }
+    let len = bindings.len();
+    let desired_cap =
+        target_binding_batch_capacity(len, batch_rows, used_row_bytes, prepaid_budget_bytes);
+    bindings.reserve_exact(desired_cap.saturating_sub(len).max(1));
 }
 
 /// Recursively executes an input while honoring the requested row cap and
@@ -137,6 +273,7 @@ pub struct AccountedBindingBatch {
     bindings: BindingBatch,
     batch_rows: usize,
     tracker: OperatorMemoryTracker,
+    spare_slot_bytes: usize,
 }
 
 /// A transform output batch that reserves its complete configured payload
@@ -174,16 +311,37 @@ impl TransformBatchBuilder {
         })
     }
 
-    /// Must be called before allocating data for the next output row.
+    fn spare_slot_bytes_after_next_row(&self) -> usize {
+        self.bindings
+            .capacity()
+            .saturating_sub(self.bindings.len().saturating_add(1))
+            .saturating_mul(BINDING_SLOT_BYTES)
+    }
+
+    /// Must be called before allocating data for the next output row when the
+    /// row's footprint is not yet known.
     pub fn reserve_before_allocation(&mut self) -> Result<()> {
+        self.reserve_before_allocation_with_hint(None)
+    }
+
+    /// Must be called before allocating data for a next output row whose exact
+    /// (or upper-bound) payload footprint is already known, so geometric slot
+    /// growth never allocates spare slots that push row payloads plus spare
+    /// capacity above `payload_bytes`.
+    pub fn reserve_before_allocation_for_row(&mut self, next_row_bytes: usize) -> Result<()> {
+        self.reserve_before_allocation_with_hint(Some(next_row_bytes))
+    }
+
+    fn reserve_before_allocation_with_hint(&mut self, next_row_bytes: Option<usize>) -> Result<()> {
         if self.reservation.bytes() == 0 {
             self.reservation.grow(self.payload_bytes)?;
         }
-        let slots = self
-            .bindings
-            .len()
+        let len = self.bindings.len();
+        let next_len = len
             .checked_add(1)
-            .and_then(|rows| rows.checked_mul(std::mem::size_of::<Binding>()))
+            .ok_or_else(|| HawDBError::Execution("transform batch capacity overflow".into()))?;
+        let slots = next_len
+            .checked_mul(BINDING_SLOT_BYTES)
             .ok_or_else(|| HawDBError::Execution("transform batch capacity overflow".into()))?;
         if slots > self.payload_bytes {
             return Err(HawDBError::Execution(format!(
@@ -191,7 +349,24 @@ impl TransformBatchBuilder {
                 self.payload_bytes
             )));
         }
-        reserve_binding_slot(&mut self.bindings);
+        if len < self.bindings.capacity() {
+            return Ok(());
+        }
+        let estimated_next_row = next_row_bytes.unwrap_or_else(|| {
+            self.used_payload_bytes
+                .checked_div(len)
+                .unwrap_or(BINDING_SLOT_BYTES)
+                .max(BINDING_SLOT_BYTES)
+        });
+        let used_after_next = self.used_payload_bytes.saturating_add(estimated_next_row);
+        let desired_cap = target_binding_batch_capacity(
+            len,
+            self.batch_rows,
+            used_after_next,
+            self.payload_bytes,
+        );
+        self.bindings
+            .reserve_exact(desired_cap.saturating_sub(len).max(1));
         Ok(())
     }
 
@@ -206,18 +381,21 @@ impl TransformBatchBuilder {
         if bytes > self.payload_bytes {
             return Err(batch_row_budget_error(bytes, self.payload_bytes));
         }
-        if self.used_payload_bytes.saturating_add(bytes) > self.payload_bytes
+        if self.would_exceed_payload(bytes)
             && !self.bindings.is_empty()
             && self.emit(emit)? == BatchControl::Stop
         {
             return Ok(BatchControl::Stop);
         }
-        self.reserve_before_allocation()?;
+        self.reserve_before_allocation_for_row(bytes)?;
         Ok(BatchControl::Continue)
     }
 
     pub(crate) fn would_exceed_payload(&self, bytes: usize) -> bool {
-        self.used_payload_bytes.saturating_add(bytes) > self.payload_bytes
+        self.used_payload_bytes
+            .saturating_add(bytes)
+            .saturating_add(self.spare_slot_bytes_after_next_row())
+            > self.payload_bytes
     }
 
     /// Pushes a row whose `binding_memory_bytes` the caller already computed
@@ -226,8 +404,15 @@ impl TransformBatchBuilder {
         debug_assert_eq!(binding_memory_bytes(&binding), bytes);
         debug_assert!(self.reservation.bytes() >= self.payload_bytes);
         self.used_payload_bytes = self.used_payload_bytes.saturating_add(bytes);
-        debug_assert!(self.used_payload_bytes <= self.payload_bytes);
         self.bindings.push(binding);
+        let spare_slot_bytes = self
+            .bindings
+            .capacity()
+            .saturating_sub(self.bindings.len())
+            .saturating_mul(BINDING_SLOT_BYTES);
+        debug_assert!(
+            self.used_payload_bytes.saturating_add(spare_slot_bytes) <= self.payload_bytes
+        );
     }
 
     pub fn push(&mut self, binding: Binding) {
@@ -235,8 +420,15 @@ impl TransformBatchBuilder {
         self.used_payload_bytes = self
             .used_payload_bytes
             .saturating_add(binding_memory_bytes(&binding));
-        debug_assert!(self.used_payload_bytes <= self.payload_bytes);
         self.bindings.push(binding);
+        let spare_slot_bytes = self
+            .bindings
+            .capacity()
+            .saturating_sub(self.bindings.len())
+            .saturating_mul(BINDING_SLOT_BYTES);
+        debug_assert!(
+            self.used_payload_bytes.saturating_add(spare_slot_bytes) <= self.payload_bytes
+        );
     }
 
     pub fn is_empty(&self) -> bool {
@@ -294,7 +486,20 @@ impl AccountedBindingBatch {
             bindings: Vec::new(),
             batch_rows: batch_rows.max(1),
             tracker: OperatorMemoryTracker::with_account(memory_budget, account),
+            spare_slot_bytes: 0,
         }
+    }
+
+    fn consume_or_grow_slot(&mut self) {
+        let used_row_bytes = self.tracker.used_bytes;
+        consume_or_grow_binding_slot_for_tracker(
+            &mut self.bindings,
+            self.batch_rows,
+            self.tracker.budget_bytes,
+            used_row_bytes,
+            &mut self.tracker,
+            &mut self.spare_slot_bytes,
+        );
     }
 
     pub(crate) fn transfer_from(
@@ -306,19 +511,21 @@ impl AccountedBindingBatch {
     ) -> Result<BatchControl> {
         let target_bytes = binding_memory_bytes(&binding);
         self.check_row_size(target_bytes)?;
-        if self.tracker.would_exceed(target_bytes)
+        let net_target_bytes = net_binding_row_bytes(target_bytes, self.spare_slot_bytes);
+        if self.tracker.would_exceed(net_target_bytes)
             && !self.bindings.is_empty()
             && self.emit(emit)? == BatchControl::Stop
         {
             return Ok(BatchControl::Stop);
         }
+        let net_target_bytes = net_binding_row_bytes(target_bytes, self.spare_slot_bytes);
         source
-            .transfer_to(source_bytes, &mut self.tracker, target_bytes)
+            .transfer_to(source_bytes, &mut self.tracker, net_target_bytes)
             .map_err(|error| HawDBError::or_stop(&error, || HawDBError::Execution(format!(
                     "{} output batch could not take ownership of a {target_bytes}-byte binding: {error}",
                     self.operator
                 ))))?;
-        reserve_binding_slot(&mut self.bindings);
+        self.consume_or_grow_slot();
         self.bindings.push(binding);
         Ok(BatchControl::Continue)
     }
@@ -331,7 +538,7 @@ impl AccountedBindingBatch {
         if self.reserve_row(binding_memory_bytes(&binding), emit)? == BatchControl::Stop {
             return Ok(BatchControl::Stop);
         }
-        reserve_binding_slot(&mut self.bindings);
+        self.consume_or_grow_slot();
         self.bindings.push(binding);
         Ok(BatchControl::Continue)
     }
@@ -344,7 +551,7 @@ impl AccountedBindingBatch {
         if self.reserve_row(binding_memory_bytes(binding), emit)? == BatchControl::Stop {
             return Ok(BatchControl::Stop);
         }
-        reserve_binding_slot(&mut self.bindings);
+        self.consume_or_grow_slot();
         self.bindings.push(binding.clone());
         Ok(BatchControl::Continue)
     }
@@ -362,13 +569,14 @@ impl AccountedBindingBatch {
         }
         let binding = create();
         debug_assert_eq!(binding_memory_bytes(&binding), bytes);
-        reserve_binding_slot(&mut self.bindings);
+        self.consume_or_grow_slot();
         self.bindings.push(binding);
         Ok(BatchControl::Continue)
     }
 
     pub(crate) fn would_exceed_payload(&self, bytes: usize) -> bool {
-        self.tracker.would_exceed(bytes)
+        self.tracker
+            .would_exceed(net_binding_row_bytes(bytes, self.spare_slot_bytes))
     }
 
     fn reserve_row(
@@ -377,13 +585,15 @@ impl AccountedBindingBatch {
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         self.check_row_size(bytes)?;
-        if self.tracker.would_exceed(bytes)
+        let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
+        if self.tracker.would_exceed(net_bytes)
             && !self.bindings.is_empty()
             && self.emit(emit)? == BatchControl::Stop
         {
             return Ok(BatchControl::Stop);
         }
-        self.tracker.try_charge(bytes)?;
+        let net_bytes = net_binding_row_bytes(bytes, self.spare_slot_bytes);
+        self.tracker.try_charge(net_bytes)?;
         Ok(BatchControl::Continue)
     }
 
@@ -414,6 +624,7 @@ impl AccountedBindingBatch {
             return Ok(BatchControl::Continue);
         }
         self.tracker.reset();
+        self.spare_slot_bytes = 0;
         emit(std::mem::take(&mut self.bindings))
     }
 }
@@ -678,6 +889,374 @@ mod tests {
             .expect("undersized root budget must reject before output allocation");
 
         assert!(error.to_string().contains("query memory ledger would use"));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn accounted_batch_grows_geometrically_with_exact_spare_slot_accounting() {
+        for (batch_rows, max_growths) in [(256usize, 6usize), (1024, 8)] {
+            let budget = NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let mut batch = AccountedBindingBatch::with_ledger("scan", batch_rows, budget, &ledger);
+            let mut growths = 0usize;
+            let mut last_cap = 0usize;
+            let mut row_bytes_sum = 0usize;
+            let mut emitted_rows = 0usize;
+            let mut emit = |rows: BindingBatch| {
+                emitted_rows += rows.len();
+                Ok(BatchControl::Continue)
+            };
+
+            for idx in 0..batch_rows {
+                let row = binding(idx as i64);
+                let row_bytes = binding_memory_bytes(&row);
+                assert_eq!(batch.push(row, &mut emit).unwrap(), BatchControl::Continue);
+                row_bytes_sum += row_bytes;
+                let cap = batch.bindings.capacity();
+                if cap != last_cap {
+                    growths += 1;
+                    last_cap = cap;
+                }
+                let expected_spare = (cap - batch.len()) * BINDING_SLOT_BYTES;
+                assert_eq!(batch.spare_slot_bytes, expected_spare);
+                assert_eq!(batch.tracker.used_bytes, row_bytes_sum + expected_spare);
+                assert!(cap * BINDING_SLOT_BYTES <= batch.tracker.used_bytes);
+                assert!(cap <= batch_rows);
+            }
+
+            assert!(
+                growths <= max_growths,
+                "expected at most {max_growths} capacity growths for {batch_rows} rows, got {growths}"
+            );
+            assert_eq!(batch.bindings.capacity(), batch_rows);
+            assert_eq!(batch.spare_slot_bytes, 0);
+            assert_eq!(batch.tracker.used_bytes, row_bytes_sum);
+            assert_eq!(batch.emit(&mut emit).unwrap(), BatchControl::Continue);
+            assert_eq!(emitted_rows, batch_rows);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn transform_builder_grows_geometrically_within_payload_budget() {
+        for (batch_rows, max_growths) in [(256usize, 6usize), (1024, 8)] {
+            let sample_bytes = binding_memory_bytes(&binding(0));
+            let budget = NonZeroUsize::new(sample_bytes * batch_rows).unwrap();
+            let ledger = QueryMemoryLedger::new(budget);
+            let mut builder =
+                TransformBatchBuilder::new("project", batch_rows, budget, &ledger).unwrap();
+            let mut growths = 0usize;
+            let mut last_cap = 0usize;
+            let mut emitted_batches = 0usize;
+            let mut emitted_rows = 0usize;
+            let mut emit = |rows: BindingBatch| {
+                emitted_batches += 1;
+                emitted_rows += rows.len();
+                Ok(BatchControl::Continue)
+            };
+
+            for idx in 0..batch_rows {
+                let row = binding(idx as i64);
+                let bytes = binding_memory_bytes(&row);
+                assert_eq!(
+                    builder
+                        .reserve_row_before_allocation(bytes, &mut emit)
+                        .unwrap(),
+                    BatchControl::Continue
+                );
+                let cap = builder.bindings.capacity();
+                if cap != last_cap {
+                    growths += 1;
+                    last_cap = cap;
+                }
+                builder.push_admitted(row, bytes);
+                let live_bytes = builder.used_payload_bytes
+                    + (builder.bindings.capacity() - builder.len()) * BINDING_SLOT_BYTES;
+                assert!(
+                    live_bytes <= budget.get(),
+                    "transform builder live bytes {live_bytes} exceeded budget {}",
+                    budget.get()
+                );
+            }
+
+            assert!(
+                growths <= max_growths,
+                "expected at most {max_growths} capacity growths for {batch_rows} rows, got {growths}"
+            );
+            assert_eq!(builder.bindings.capacity(), batch_rows);
+            assert_eq!(builder.len(), batch_rows);
+            assert_eq!(builder.emit(&mut emit).unwrap(), BatchControl::Continue);
+            assert_eq!(emitted_batches, 1);
+            assert_eq!(emitted_rows, batch_rows);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn single_row_batches_allocate_no_spare_slots() {
+        let row = binding(42);
+        let row_bytes = binding_memory_bytes(&row);
+        let budget = NonZeroUsize::new(64 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let mut batch = AccountedBindingBatch::with_ledger("limit1", 8192, budget, &ledger);
+        let mut emitted = Vec::new();
+        batch
+            .push(row.clone(), &mut |rows| {
+                emitted.push(rows);
+                Ok(BatchControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(batch.bindings.capacity(), 1);
+        assert_eq!(batch.spare_slot_bytes, 0);
+        assert_eq!(batch.tracker.used_bytes, row_bytes);
+        assert_eq!(ledger.snapshot().used_bytes, row_bytes);
+        batch
+            .emit(&mut |rows| {
+                assert_eq!(rows.capacity(), 1);
+                emitted.push(rows);
+                Ok(BatchControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let exact_budget = NonZeroUsize::new(row_bytes).unwrap();
+        let exact_ledger = QueryMemoryLedger::new(exact_budget);
+        let mut exact_batch =
+            AccountedBindingBatch::with_ledger("exact", 256, exact_budget, &exact_ledger);
+        exact_batch
+            .push(row.clone(), &mut |_| Ok(BatchControl::Continue))
+            .unwrap();
+        assert_eq!(exact_batch.bindings.capacity(), 1);
+        exact_batch
+            .emit(&mut |rows| {
+                assert_eq!(rows.len(), 1);
+                Ok(BatchControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(exact_ledger.snapshot().used_bytes, 0);
+
+        let mut exact_builder =
+            TransformBatchBuilder::new("exact_transform", 256, exact_budget, &exact_ledger)
+                .unwrap();
+        exact_builder
+            .reserve_row_before_allocation(row_bytes, &mut |_| Ok(BatchControl::Continue))
+            .unwrap();
+        exact_builder.push_admitted(row, row_bytes);
+        assert_eq!(exact_builder.bindings.capacity(), 1);
+        exact_builder
+            .emit(&mut |rows| {
+                assert_eq!(rows.len(), 1);
+                Ok(BatchControl::Continue)
+            })
+            .unwrap();
+        assert_eq!(exact_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn tight_multi_row_budget_avoids_premature_flush_and_preserves_source_headroom() {
+        let row_bytes = binding_memory_bytes(&binding(0));
+        let five_row_budget = NonZeroUsize::new(row_bytes * 5).unwrap();
+        let root_budget = NonZeroUsize::new(row_bytes * 16).unwrap();
+        let ledger = QueryMemoryLedger::new(root_budget);
+        let mut batch = AccountedBindingBatch::with_ledger("tight5", 256, five_row_budget, &ledger);
+        let mut batch_sizes = Vec::new();
+        let mut emit = |rows: BindingBatch| {
+            batch_sizes.push(rows.len());
+            Ok(BatchControl::Continue)
+        };
+
+        for idx in 0..5 {
+            batch.push(binding(idx), &mut emit).unwrap();
+        }
+        assert_eq!(batch.bindings.capacity(), 5);
+        assert_eq!(batch.len(), 5);
+        batch.emit(&mut emit).unwrap();
+        assert_eq!(batch_sizes, vec![5]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        // Tight shared root leaving exactly 1 row of room for an upstream
+        // source must not steal that room for output spare slots.
+        let tight_root = NonZeroUsize::new(row_bytes * 3).unwrap();
+        let tight_ledger = QueryMemoryLedger::new(tight_root);
+        let mut source = OperatorMemoryTracker::with_account(
+            tight_root,
+            tight_ledger.account(QueryMemoryClass::BlockingState, "source", tight_root),
+        );
+        let mut output = AccountedBindingBatch::with_ledger("out", 256, tight_root, &tight_ledger);
+        for idx in 0..3 {
+            source.try_charge(row_bytes).unwrap();
+            output
+                .transfer_from(&mut source, row_bytes, binding(idx), &mut |_| {
+                    Ok(BatchControl::Continue)
+                })
+                .unwrap();
+        }
+        assert_eq!(output.len(), 3);
+        output.emit(&mut |_| Ok(BatchControl::Continue)).unwrap();
+        assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn variable_row_sizes_flush_cleanly_across_spare_slots() {
+        let small = binding(1);
+        let small_bytes = binding_memory_bytes(&small);
+        let large = Binding::scalar("payload", hawdb_core::Value::String("x".repeat(400)));
+        let large_bytes = binding_memory_bytes(&large);
+        let budget = NonZeroUsize::new(small_bytes * 2 + large_bytes).unwrap();
+        let root = NonZeroUsize::new(budget.get() * 4).unwrap();
+
+        let ledger = QueryMemoryLedger::new(root);
+        let mut accounted = AccountedBindingBatch::with_ledger("mixed", 64, budget, &ledger);
+        let mut received = Vec::new();
+        let mut emit = |rows: BindingBatch| {
+            received.extend(rows);
+            Ok(BatchControl::Continue)
+        };
+        accounted.push_cloned(&small, &mut emit).unwrap();
+        accounted.push_cloned(&small, &mut emit).unwrap();
+        assert!(accounted.bindings.capacity() > 2);
+        accounted
+            .push_generated(large_bytes, || large.clone(), &mut emit)
+            .unwrap();
+        assert!(accounted.tracker.used_bytes <= budget.get());
+        accounted.emit(&mut emit).unwrap();
+        assert_eq!(received, vec![small.clone(), small.clone(), large.clone()]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let mut builder = TransformBatchBuilder::new("mixed_tx", 64, budget, &ledger).unwrap();
+        let mut tx_received = Vec::new();
+        let mut tx_emit = |rows: BindingBatch| {
+            tx_received.extend(rows);
+            Ok(BatchControl::Continue)
+        };
+        for row in [small.clone(), small.clone(), large.clone()] {
+            let bytes = binding_memory_bytes(&row);
+            builder
+                .reserve_row_before_allocation(bytes, &mut tx_emit)
+                .unwrap();
+            builder.push_admitted(row, bytes);
+            let live_bytes = builder.used_payload_bytes
+                + (builder.bindings.capacity() - builder.len()) * BINDING_SLOT_BYTES;
+            assert!(live_bytes <= budget.get());
+        }
+        builder.emit(&mut tx_emit).unwrap();
+        assert_eq!(tx_received, vec![small, binding(1), large]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn lease_and_prepaid_growth_helpers_bound_reallocs_and_charge_slots() {
+        let budget = NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::new(budget);
+        let account = ledger.account(QueryMemoryClass::PipelineBatch, "lease batch", budget);
+        let mut lease = account.reserve(0).unwrap();
+        let mut output = Vec::new();
+        let mut output_bytes = 0usize;
+        let mut spare_slot_bytes = 0usize;
+        let mut growths = 0usize;
+        let mut last_cap = 0usize;
+
+        for idx in 0..256 {
+            let row = binding(idx);
+            let bytes = binding_memory_bytes(&row);
+            let net_bytes = net_binding_row_bytes(bytes, spare_slot_bytes);
+            lease.grow(net_bytes).unwrap();
+            output_bytes += net_bytes;
+            consume_or_grow_binding_slot_for_lease(
+                &mut output,
+                256,
+                budget.get(),
+                &mut output_bytes,
+                &mut lease,
+                &mut spare_slot_bytes,
+            );
+            output.push(row);
+            if output.capacity() != last_cap {
+                growths += 1;
+                last_cap = output.capacity();
+            }
+            assert_eq!(lease.bytes(), output_bytes);
+            assert!(output.capacity() * BINDING_SLOT_BYTES <= lease.bytes());
+        }
+        assert!(growths <= 6, "expected <= 6 growths, got {growths}");
+        assert_eq!(output.capacity(), 256);
+        assert_eq!(spare_slot_bytes, 0);
+        lease.reset();
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+
+        let prepaid_budget = binding_memory_bytes(&binding(0)) * 256;
+        let mut prepaid = Vec::new();
+        let mut prepaid_bytes = 0usize;
+        let mut prepaid_growths = 0usize;
+        let mut prepaid_cap = 0usize;
+        for idx in 0..256 {
+            let row = binding(idx);
+            prepaid_bytes += binding_memory_bytes(&row);
+            grow_binding_batch_prepaid(&mut prepaid, 256, prepaid_bytes, prepaid_budget);
+            prepaid.push(row);
+            if prepaid.capacity() != prepaid_cap {
+                prepaid_growths += 1;
+                prepaid_cap = prepaid.capacity();
+            }
+            assert!(prepaid.capacity() * BINDING_SLOT_BYTES <= prepaid_budget);
+        }
+        assert!(
+            prepaid_growths <= 6,
+            "expected <= 6 prepaid growths, got {prepaid_growths}"
+        );
+        assert_eq!(prepaid.capacity(), 256);
+    }
+
+    #[test]
+    fn transform_batch_builder_variable_size_large_final_row_respects_budget_including_spare_slots()
+    {
+        let small = binding(1);
+        let small_bytes = binding_memory_bytes(&small);
+        let large = Binding::values(BTreeMap::from([(
+            "payload".into(),
+            hawdb_core::Value::String("x".repeat(4096)),
+        )]));
+        let large_bytes = binding_memory_bytes(&large);
+        let budget = NonZeroUsize::new(small_bytes + large_bytes).unwrap();
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(budget.get() * 4).unwrap());
+        let mut builder = TransformBatchBuilder::new("test", 32, budget, &ledger).unwrap();
+
+        // First row fills the initial 1-slot capacity.
+        assert!(!builder.would_exceed_payload(small_bytes));
+        builder
+            .reserve_before_allocation_for_row(small_bytes)
+            .unwrap();
+        builder.push(small);
+        assert_eq!(builder.bindings.len(), 1);
+        assert_eq!(builder.bindings.capacity(), 1);
+
+        // Second row fills the exact remaining payload budget; knowing its size
+        // prevents average-based geometric growth from allocating spare slots.
+        assert!(!builder.would_exceed_payload(large_bytes));
+        builder
+            .reserve_before_allocation_for_row(large_bytes)
+            .unwrap();
+        builder.push(large);
+        let spare_bytes = (builder.bindings.capacity() - builder.bindings.len())
+            .saturating_mul(BINDING_SLOT_BYTES);
+        assert_eq!(spare_bytes, 0);
+        assert!(builder.used_payload_bytes + spare_bytes <= budget.get());
+        assert_eq!(builder.bindings.capacity(), 2);
+
+        let mut emitted = Vec::new();
+        let control = builder
+            .emit(&mut |batch| {
+                let footprint = batch.iter().map(binding_memory_bytes).sum::<usize>()
+                    + (batch.capacity() - batch.len()) * BINDING_SLOT_BYTES;
+                assert!(footprint <= budget.get());
+                emitted.push(batch);
+                Ok(BatchControl::Stop)
+            })
+            .unwrap();
+        assert_eq!(control, BatchControl::Stop);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].len(), 2);
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Barrier};
 use std::time::Duration;
 
@@ -50,7 +50,7 @@ fn hits_do_not_acquire_admission_or_an_unrelated_shard() {
     );
     std::thread::scope(|scope| {
         let admission = cache.lock_admission();
-        let unrelated = lock_unpoisoned(&cache.shards[0]);
+        let unrelated = lock_unpoisoned(&cache.shards[0].inner);
         let (tx, rx) = mpsc::channel();
         let cache = &cache;
         scope.spawn(move || {
@@ -402,6 +402,133 @@ fn sharded_cache_matches_serial_model_and_concurrent_invariants() {
     for seed in [7, 31, 127] {
         serial_campaign(seed, 128);
         concurrent_campaign(seed, 64);
+    }
+}
+
+fn find_ordered_two_shard_keys(cache: &SegmentCache) -> (u64, u64, usize, usize) {
+    let first_id = 1u64;
+    let first_shard = cache.shard_index(&key(first_id, b"a").identity());
+    for candidate in 2u64..1024 {
+        let shard = cache.shard_index(&key(candidate, b"b").identity());
+        if shard != first_shard {
+            return if first_shard < shard {
+                (first_id, candidate, first_shard, shard)
+            } else {
+                (candidate, first_id, shard, first_shard)
+            };
+        }
+    }
+    panic!("failed to locate two keys in distinct cache shards");
+}
+
+#[test]
+fn snapshot_rejects_impossible_pinned_total_across_two_shard_drops() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let cache = SegmentCache::new(64);
+    let (id_a, id_b, shard_a, shard_b) = find_ordered_two_shard_keys(&cache);
+    assert!(shard_a < shard_b);
+
+    let bytes_a = vec![0xAA; 10];
+    let bytes_b = vec![0xBB; 20];
+    let lease_a = cache.insert(key(id_a, &bytes_a), bytes_a).unwrap();
+    let lease_b = cache.insert(key(id_b, &bytes_b), bytes_b).unwrap();
+    assert_eq!(cache.snapshot().pinned_bytes, 30);
+
+    // Drop A (30 -> 20) and then B (20 -> 0) on another thread right after the
+    // first snapshot pass reads shard_a = 10 and before it reads shard_b.
+    // The only actual totals that ever existed are 30, 20, and 0; 10 never existed.
+    let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let dropper = std::thread::spawn(move || {
+        trigger_rx.recv().unwrap();
+        drop(lease_a);
+        drop(lease_b);
+        done_tx.send(()).unwrap();
+    });
+
+    let shard_a_reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let reads_clone = std::sync::Arc::clone(&shard_a_reads);
+    cache.set_after_shard_pin_read(Some(Box::new(move |idx| {
+        if idx == shard_a && reads_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            trigger_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }
+    })));
+
+    let snapshot = cache.snapshot();
+    cache.set_after_shard_pin_read(None);
+    dropper.join().unwrap();
+
+    assert!(
+        shard_a_reads.load(Ordering::SeqCst) >= 3,
+        "expected torn pass + re-collect + verification pass, got {} reads of shard_a",
+        shard_a_reads.load(Ordering::SeqCst)
+    );
+    assert_ne!(
+        snapshot.pinned_bytes, 10,
+        "snapshot must never expose an impossible torn pin total"
+    );
+    assert_eq!(snapshot.resident_bytes, 30);
+    assert_eq!(snapshot.pinned_bytes, 0);
+    assert_eq!(snapshot.reclaimable_bytes, 30);
+}
+
+#[test]
+fn pinned_capacity_error_rejects_impossible_pinned_total_across_two_shard_drops() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let cache = SegmentCache::new(30);
+    let (id_a, id_b, shard_a, shard_b) = find_ordered_two_shard_keys(&cache);
+    assert!(shard_a < shard_b);
+
+    let bytes_a = vec![0xAA; 10];
+    let bytes_b = vec![0xBB; 20];
+    let lease_a = cache.insert(key(id_a, &bytes_a), bytes_a).unwrap();
+    let lease_b = cache.insert(key(id_b, &bytes_b), bytes_b).unwrap();
+
+    let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let dropper = std::thread::spawn(move || {
+        trigger_rx.recv().unwrap();
+        drop(lease_a);
+        drop(lease_b);
+        done_tx.send(()).unwrap();
+    });
+
+    let shard_a_reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let reads_clone = std::sync::Arc::clone(&shard_a_reads);
+    cache.set_after_shard_pin_read(Some(Box::new(move |idx| {
+        if idx == shard_a && reads_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            trigger_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }
+    })));
+
+    let bytes_c = vec![0xCC; 10];
+    let err = cache
+        .insert(key(id_a.max(id_b) + 100, &bytes_c), bytes_c)
+        .unwrap_err();
+    cache.set_after_shard_pin_read(None);
+    dropper.join().unwrap();
+
+    assert!(shard_a_reads.load(Ordering::SeqCst) >= 3);
+    match err.error() {
+        SegmentCacheError::PinnedCapacity {
+            requested_bytes,
+            resident_bytes,
+            pinned_bytes,
+            capacity_bytes,
+        } => {
+            assert_eq!(*requested_bytes, 10);
+            assert_eq!(*resident_bytes, 30);
+            assert_eq!(*capacity_bytes, 30);
+            assert_ne!(*pinned_bytes, 10);
+            assert_eq!(*pinned_bytes, 0);
+        }
+        other => panic!("expected PinnedCapacity, got {other:?}"),
     }
 }
 

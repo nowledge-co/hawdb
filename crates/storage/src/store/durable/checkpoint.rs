@@ -234,6 +234,29 @@ impl DurableStore {
             .project_files
             .reserve_admission(SIDECAR_PUBLICATION_DESCRIPTORS)
             .map_err(HawDBError::from_storage_error)?;
+        // From the first replacement on, a failure can leave these cache
+        // files partly replaced while the manifest still names the previous
+        // generation. A reopen validates them against the manifest and the
+        // replayed state, but this handle must not keep writing (#2217).
+        self.replace_checkpoint_sidecars(
+            staging_path,
+            publish_projected_graph_artifacts,
+            source_scan_publication,
+        )
+        .map_err(|error| {
+            HawDBError::writes_fenced(
+                hawdb_core::error::StorageWritesFencedReason::SidecarPublishFailed,
+                format!("checkpoint cache files may be partly replaced: {error}"),
+            )
+        })
+    }
+
+    fn replace_checkpoint_sidecars(
+        &self,
+        staging_path: &Path,
+        publish_projected_graph_artifacts: bool,
+        source_scan_publication: Option<source_scan::SourceScanPublication>,
+    ) -> Result<()> {
         if publish_projected_graph_artifacts {
             durable_replace_file(
                 &staging_path.join(PROJECTED_GRAPHS_FILE),

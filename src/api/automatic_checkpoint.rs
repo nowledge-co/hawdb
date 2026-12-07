@@ -28,7 +28,6 @@ use hawdb_scheduler::{Priority, Scheduler, SchedulerConfig, SchedulerError, Task
 use hawdb_storage::background::{
     CheckpointOperationError, CheckpointWorkContext, CheckpointWorkError,
 };
-use hawdb_storage::canonical::CanonicalCheckpointWriterFloor;
 use hawdb_storage::relational::{RelationalLiveOverlayKind, RelationalLiveOverlayShortfall};
 use hawdb_storage::store::{
     CheckpointCandidate, CheckpointDebtSnapshot, CheckpointReclamationContext,
@@ -69,9 +68,9 @@ const MEMORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const MEMORY_STALL_DENIALS: u64 = 8;
 const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// The fixed working memory one checkpoint charges to the runtime governor
-/// (#2081): 17,949,600 bytes (about 17.1 MiB) with the default segment and spill
-/// configuration. It is derived from its terms, not measured, so it follows
-/// `CanonicalSegmentConfig::DEFAULT` and `PropertySpillConfig::DEFAULT`:
+/// (#2081): at least 64 MiB, including the owner charge. This conservative
+/// minimum is not a bound on arbitrary provider allocations, which remain
+/// admitted dynamically. The derived canonical terms are:
 ///
 /// - Canonical writer, `CanonicalCheckpointWriterFloor::DEFAULT.total()`
 ///   (`hawdb_storage::canonical`), each term charged by the canonical
@@ -93,7 +92,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 ///   planning admission ends before the owner admission starts and is not
 ///   added.
 ///
-/// The bound is reachable: a first record whose doubled capacity lands just
+/// The canonical writer term is reachable: a first record whose doubled capacity lands just
 /// under the target followed by minimal records reaches the 3 x target growth
 /// copy (`writer_record_term_is_reachable`). A typical checkpoint peaks near
 /// 1.5-1.6 x target instead.
@@ -102,7 +101,8 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// since the last checkpoint. They are not part of this floor: #2065's
 /// capture envelope (`checkpoint_capture_limits`) bounds them.
 ///
-/// A canonical record larger than the target segment is excluded too: the
+/// A canonical record larger than the target segment is excluded from the
+/// derived canonical bound; the 64 MiB reservation may cover it. The
 /// writer admits its payload and buffer (at most `2 x max_record_bytes`)
 /// before buffering it, beyond what the floor still covers. That admission is
 /// refused retryably when the floor plus the extra memory fit the governor's
@@ -114,7 +114,7 @@ const MEMORY_STALL_AFTER: Duration = Duration::from_secs(60);
 /// refuses to start one, with a non-retryable denial, when the governor's
 /// memory capacity is below it.
 pub const CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES: u64 =
-    CanonicalCheckpointWriterFloor::DEFAULT.total() + OWNER_MEMORY_BYTES;
+    hawdb_storage::background::EXPLICIT_CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES;
 // Explicit checkpoint, backup and compaction reserve the same floor (#2070).
 const _: () = assert!(
     CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES
@@ -1083,8 +1083,12 @@ impl Control {
     }
 
     pub(super) fn lock_frontend(&self) -> Result<MutexGuard<'_, State>> {
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         self.ensure_healthy()?;
-        let state = self.lock()?;
+        let state = {
+            let _lock = ThreadWaitTimer::new(ThreadWaitKind::BarrierLock);
+            self.lock()?
+        };
         self.wait_frontend(state, FrontendWait::default())
     }
 
@@ -1094,9 +1098,13 @@ impl Control {
         self: &'a Arc<Self>,
         wait: FrontendWait<'_>,
     ) -> Result<MutexGuard<'a, State>> {
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         self.ensure_healthy()?;
         let _cancellation = wait.register_cancellation(self);
-        let state = self.lock()?;
+        let state = {
+            let _lock = ThreadWaitTimer::new(ThreadWaitKind::BarrierLock);
+            self.lock()?
+        };
         self.wait_frontend(state, wait)
     }
 
@@ -1130,6 +1138,7 @@ impl Control {
         drain: &mut HeadroomDrainWait<'_>,
         demand: RelationalLiveOverlayShortfall,
     ) -> Result<()> {
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Barrier);
         drain.wait.check()?;
         let (_, bound) = drain.bounds();
         let _cancellation = drain.wait.register_cancellation(self);
@@ -1674,6 +1683,7 @@ impl Control {
         let Some(selected) = state.selected.take() else {
             return Ok(());
         };
+        let _timer = ThreadWaitTimer::new(ThreadWaitKind::Adoption);
         self.handoff_ready.store(false, Ordering::Release);
         // Adoption makes the frontend serve the selected store, and with it
         // the caught-up tail as resident delta: `adopt_selected_checkpoint`
@@ -2686,7 +2696,10 @@ fn run(
                 )
                 .with_served_charges(candidate.served_charges())
                 .with_scheduler(scheduler.clone())
-                .with_progress_counter(control.work_progress.clone());
+                .with_progress_counter(control.work_progress.clone())
+                // Catch-up units are one value, key or posting each: charge
+                // them to local QoS in groups (#2163).
+                .with_grouped_units(hawdb_storage::background::CHECKPOINT_UNITS_PER_GROUP);
                 let caught_up_from = candidate.commit_epoch();
                 let catch_up_started = Instant::now();
                 let caught_up = candidate.catch_up_with_work_context(&source.store, &work);
@@ -3092,6 +3105,91 @@ fn run(
                 .unwrap_or_else(|error| error.into_inner());
             drop(state);
         }
+    }
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Time the calling thread spent at the automatic checkpoint's frontend
+/// (#2163): diagnostic counters for attributing a slow commit. Read and
+/// reset with [`take_automatic_checkpoint_thread_waits`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutomaticCheckpointThreadWaits {
+    /// Calls that acquired the publication barrier (including the capacity
+    /// fence) or waited for live-overlay headroom.
+    pub barrier_waits: u64,
+    /// Time in those calls: waiting for the owner's state lock, the
+    /// capacity fence, the publication gate and headroom drains.
+    pub barrier: Duration,
+    /// The part of `barrier` spent acquiring the owner's state lock on
+    /// entry (held by the owner while it publishes or reports).
+    pub barrier_lock: Duration,
+    /// Adoptions of a published checkpoint this thread performed.
+    pub adoptions: u64,
+    /// Time adopting them (the frontend swaps to the new store).
+    pub adoption: Duration,
+}
+
+thread_local! {
+    static THREAD_WAITS: std::cell::Cell<AutomaticCheckpointThreadWaits> =
+        const { std::cell::Cell::new(AutomaticCheckpointThreadWaits {
+            barrier_waits: 0,
+            barrier: Duration::ZERO,
+            barrier_lock: Duration::ZERO,
+            adoptions: 0,
+            adoption: Duration::ZERO,
+        }) };
+}
+
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Returns and resets this thread's [`AutomaticCheckpointThreadWaits`].
+#[doc(hidden)]
+pub fn take_automatic_checkpoint_thread_waits() -> AutomaticCheckpointThreadWaits {
+    THREAD_WAITS.with(|waits| waits.take())
+}
+
+#[derive(Clone, Copy)]
+enum ThreadWaitKind {
+    Barrier,
+    BarrierLock,
+    Adoption,
+}
+
+/// Adds its lifetime to this thread's waits of `kind`.
+struct ThreadWaitTimer {
+    kind: ThreadWaitKind,
+    started: Instant,
+}
+
+impl ThreadWaitTimer {
+    fn new(kind: ThreadWaitKind) -> Self {
+        Self {
+            kind,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for ThreadWaitTimer {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        THREAD_WAITS.with(|waits| {
+            let mut current = waits.get();
+            match self.kind {
+                ThreadWaitKind::Barrier => {
+                    current.barrier_waits += 1;
+                    current.barrier += elapsed;
+                }
+                ThreadWaitKind::BarrierLock => current.barrier_lock += elapsed,
+                ThreadWaitKind::Adoption => {
+                    current.adoptions += 1;
+                    current.adoption += elapsed;
+                }
+            }
+            waits.set(current);
+        });
     }
 }
 

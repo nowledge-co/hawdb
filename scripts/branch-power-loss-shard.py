@@ -28,6 +28,18 @@ FAMILY_SHARDS = (
     "search-publication",
     "branch-gc",
 )
+# Windows splits the former "remaining" partition by family so each shard fits
+# the 120-minute job limit (#2171). Each entry is a list of case-name prefixes.
+REMAINING_SHARDS = {
+    "reclamation": (PREFIX + "branch_wal_reclamation::", PREFIX + "object_reclamation::"),
+    "checkpoint-cuts": (
+        PREFIX + "catalog_publication_",
+        PREFIX + "checkpoint_head_replacement_",
+        PREFIX + "graph_bundle_carry::",
+        PREFIX + "relational_checkpoint::",
+        PREFIX + "resident_search_checkpoint::",
+    ),
+}
 
 
 def partition(discovery: str) -> dict[str, list[str]]:
@@ -77,7 +89,7 @@ def partition(discovery: str) -> dict[str, list[str]]:
     partitions["consumer-publication"] = sorted(consumers)
     partitions["search-publication"] = sorted(search)
     partitions["branch-gc"] = [GC_CASE]
-    partitions["remaining"] = sorted(
+    rest = (
         set(names)
         - expected
         - expected_recovery
@@ -87,6 +99,13 @@ def partition(discovery: str) -> dict[str, list[str]]:
         - search
         - {GC_CASE}
     )
+    for shard, prefixes in REMAINING_SHARDS.items():
+        members = {name for name in rest if name.startswith(prefixes)}
+        if not members:
+            raise ValueError(f"{shard} discovery must be nonempty")
+        partitions[shard] = sorted(members)
+        rest -= members
+    partitions["remaining"] = sorted(rest)
     selected = [name for group in partitions.values() for name in group]
     if (
         not partitions["remaining"]
@@ -111,6 +130,7 @@ def main() -> None:
             *RECOVERY_CASES,
             *PUBLICATION_CASES,
             *FAMILY_SHARDS,
+            *REMAINING_SHARDS,
             "remaining",
         ],
         required=True,
@@ -132,7 +152,7 @@ def main() -> None:
         test_filter, test_arguments = CONSUMER_PREFIX, ["--skip", PUBLICATION_PREFIX]
     elif args.shard == "search-publication":
         test_filter, test_arguments = SEARCH_PREFIX, []
-    elif args.shard == "remaining":
+    elif args.shard == "remaining" or args.shard in REMAINING_SHARDS:
         # libtest --skip is substring based. Select the discovered names exactly
         # so a future case containing GC_CASE is neither lost nor run twice.
         test_filter, test_arguments = selected[0], ["--exact", *selected[1:]]

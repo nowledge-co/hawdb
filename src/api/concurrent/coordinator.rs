@@ -28,7 +28,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Barrier;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 // Subprocess qualification only; absent from production control planes.
 #[cfg(test)]
@@ -54,7 +54,7 @@ const GROUP_COMMIT_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(250
 pub(super) struct CommitSequencer {
     database: DatabaseOwner,
     pub(super) metrics: Metrics,
-    published_read: Mutex<Option<Arc<PublishedConcurrentRead>>>,
+    published_read: RwLock<Option<Arc<PublishedConcurrentRead>>>,
     read_publication_failed: AtomicBool,
     checkpoint_control: Arc<super::super::automatic_checkpoint::Control>,
     group_commit: GroupCommitCoordinator,
@@ -95,7 +95,7 @@ impl CommitSequencer {
             // Opening a concurrent project must not take main's writer lease.
             // The first data operation publishes a complete, validated view;
             // a failed admission leaves this empty and remains retryable.
-            published_read: Mutex::new(None),
+            published_read: RwLock::new(None),
             read_publication_failed: AtomicBool::new(false),
             checkpoint_control,
             group_commit: GroupCommitCoordinator::new(group_commit),
@@ -147,7 +147,7 @@ impl CommitSequencer {
         }
         let view = self
             .published_read
-            .lock()
+            .read()
             .map_err(|_| read_publication_poisoned_error())?
             .clone();
         let view = match view {
@@ -156,20 +156,20 @@ impl CommitSequencer {
                 let database = self.lock()?;
                 // Preserve writer -> publication lock order. Another first
                 // reader or writer may have published while we waited.
-                let mut publication = self
+                let published = self
                     .published_read
-                    .lock()
+                    .read()
                     .map_err(|_| read_publication_poisoned_error())?;
-                if let Some(view) = publication.as_ref() {
+                if let Some(view) = published.as_ref() {
                     Arc::clone(view)
                 } else {
                     // Admission can invoke a host recovery callback. Do not
-                    // hold the publication mutex across that callback.
-                    drop(publication);
+                    // hold the publication lock across that callback.
+                    drop(published);
                     let view = capture_read_publication(&database, &self.metrics)?;
-                    publication = self
+                    let mut publication = self
                         .published_read
-                        .lock()
+                        .write()
                         .map_err(|_| read_publication_poisoned_error())?;
                     *publication = Some(Arc::clone(&view));
                     view
@@ -206,7 +206,7 @@ impl CommitSequencer {
         };
         let previous = self
             .published_read
-            .lock()
+            .write()
             .map_err(|_| read_publication_poisoned_error())?
             .replace(next);
         drop(database);
@@ -216,34 +216,56 @@ impl CommitSequencer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_sql(
         &self,
         sql_text: &str,
     ) -> Result<crate::relational_sql::PreparedRelationalSql> {
+        let (prepared, _) = self.prepare_sql_with_cached_view(sql_text)?;
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_sql_with_cached_view(
+        &self,
+        sql_text: &str,
+    ) -> Result<(
+        crate::relational_sql::PreparedRelationalSql,
+        Option<Arc<PublishedConcurrentRead>>,
+    )> {
         if let DatabaseOwner::Shared(owner) = &self.database {
-            return owner
-                .read_view()?
+            let view = owner.read_view()?;
+            let prepared = view
                 .snapshot
                 .0
                 .relational_plan_template_cache
-                .prepare(sql_text);
+                .prepare(sql_text)?;
+            let reusable = !self.checkpoint_control.has_pending_handoff()
+                && self.ensure_read_usable(&view).is_ok();
+            return Ok((prepared, reusable.then_some(view)));
         }
         let view = self
             .published_read
-            .lock()
+            .read()
             .map_err(|_| read_publication_poisoned_error())?
             .clone();
         match view {
-            Some(view) => view
-                .snapshot
-                .0
-                .relational_plan_template_cache
-                .prepare(sql_text),
+            Some(view) => {
+                let prepared = view
+                    .snapshot
+                    .0
+                    .relational_plan_template_cache
+                    .prepare(sql_text)?;
+                let reusable = !self.checkpoint_control.has_pending_handoff()
+                    && self.ensure_read_usable(&view).is_ok();
+                Ok((prepared, reusable.then_some(view)))
+            }
             // Parsing has no data dependency. Keep cold catalog inspection
             // independent of main admission; steady reads retain their cache.
-            None => {
-                crate::relational_sql::RelationalPlanTemplateCache::new(Some(0)).prepare(sql_text)
-            }
+            None => Ok((
+                crate::relational_sql::RelationalPlanTemplateCache::new(Some(0))
+                    .prepare(sql_text)?,
+                None,
+            )),
         }
     }
 
@@ -256,7 +278,7 @@ impl CommitSequencer {
             // the publication Arc; an explicit read retains the pin Arc.
             let published = self
                 .published_read
-                .lock()
+                .read()
                 .map_err(|_| read_publication_poisoned_error())?;
             published.as_ref().and_then(|published| {
                 (Arc::strong_count(published) == 1
@@ -283,7 +305,7 @@ impl CommitSequencer {
         {
             let mut published = self
                 .published_read
-                .lock()
+                .write()
                 .map_err(|_| read_publication_poisoned_error())?;
             // Retire only an idle internal view. Borrowed queries and explicit
             // readers retain their own ownership and must keep blocking sweep.
@@ -658,7 +680,7 @@ pub(super) struct CommitGuard<'a> {
     _hold_timer: PhaseTimer<'a>,
     metrics: &'a Metrics,
     retired: Option<Arc<PublishedConcurrentRead>>,
-    published: &'a Mutex<Option<Arc<PublishedConcurrentRead>>>,
+    published: &'a RwLock<Option<Arc<PublishedConcurrentRead>>>,
     read_publication_failed: &'a AtomicBool,
     mutated: bool,
 }
@@ -718,7 +740,7 @@ impl Drop for CommitGuard<'_> {
         self.retired = std::mem::replace(
             &mut *self
                 .published
-                .lock()
+                .write()
                 .unwrap_or_else(|error| error.into_inner()),
             next,
         );

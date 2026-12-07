@@ -113,6 +113,13 @@ pub use graph_fold::{
 
 mod artifact_jobs;
 mod automatic_checkpoint;
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+#[doc(hidden)]
+pub mod unstable {
+    pub use super::automatic_checkpoint::{
+        take_automatic_checkpoint_thread_waits, AutomaticCheckpointThreadWaits,
+    };
+}
 pub use automatic_checkpoint::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
     AutomaticCheckpointReport, AutomaticCheckpointStall, CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
@@ -237,6 +244,9 @@ pub(crate) use hawdb_executor::runtime_admission::RuntimeAdmissionPlan;
 pub use hawdb_storage::branch_create_recovery::{
     BranchCreateRecoveryEntry, BranchCreateRecoveryLimits, BranchCreateRecoveryReport,
     BranchCreateRecoveryStatus,
+};
+pub use hawdb_storage::legacy_bootstrap::{
+    LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
 };
 use query_request::BoundScoringRequest;
 pub use query_request::{
@@ -917,7 +927,9 @@ impl Default for Database {
 
 impl Database {
     fn ensure_writable(&self) -> Result<()> {
-        self.runtime.get()?.store.ensure_usable()?;
+        let runtime = self.runtime.get()?;
+        runtime.store.ensure_usable()?;
+        runtime.store.ensure_writes_allowed()?;
         if self.config.read_only {
             return Err(HawDBError::Execution(
                 "database is opened in read-only mode".to_string(),

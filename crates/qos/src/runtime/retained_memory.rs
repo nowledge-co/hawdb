@@ -95,12 +95,23 @@ impl RuntimeRetainedMemory {
         if let Some(memory) = &mut self.process_memory {
             memory.shrink_to(bytes);
         }
-        {
+        let next = {
             let mut state = mutex_lock(&self.governor.state);
             state.admitted_memory_bytes -= released;
-        }
+            selected_admission_signal_if_waiting(&state)
+        };
         self.bytes = bytes;
-        self.governor.notify_next_admission_waiter();
+        if let Some(next) = next {
+            next.notify();
+        }
+    }
+
+    /// Releases the process-memory reservation outside the governor lock and
+    /// drains the byte charge so a composite drop (such as `ResultCharge`) can
+    /// fold the governor-state update into one critical section.
+    pub(super) fn drain_for_fused_drop(&mut self) -> u64 {
+        self.process_memory.take();
+        std::mem::take(&mut self.bytes)
     }
 }
 
@@ -191,7 +202,7 @@ impl RuntimeGovernorInner {
         progress_floor: bool,
     ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
         let mut state = mutex_lock(&self.state);
-        let capacity = state.process_memory_policy.as_ref().map_or(
+        let capacity = self.process_memory_policy.as_ref().map_or(
             state.limits.memory_capacity_bytes,
             |policy| {
                 state
@@ -235,7 +246,7 @@ impl RuntimeGovernorInner {
                 true,
             ));
         }
-        let process_memory = state
+        let process_memory = self
             .process_memory_policy
             .as_ref()
             .map(|policy| {
@@ -290,12 +301,18 @@ impl Drop for RuntimeRetainedMemory {
     fn drop(&mut self) {
         // Policy notifications may lock the governor; never deliver them under
         // its state lock. The temporary overlap is conservatively charged.
-        self.process_memory.take();
-        {
+        let had_process_memory = self.process_memory.take().is_some();
+        if self.bytes == 0 && !had_process_memory {
+            return;
+        }
+        let next = {
             let mut state = mutex_lock(&self.governor.state);
             state.admitted_memory_bytes = state.admitted_memory_bytes.saturating_sub(self.bytes);
+            selected_admission_signal_if_waiting(&state)
+        };
+        if let Some(next) = next {
+            next.notify();
         }
-        self.governor.notify_next_admission_waiter();
     }
 }
 

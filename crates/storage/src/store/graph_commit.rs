@@ -2261,6 +2261,7 @@ impl GraphStore {
         } = options;
         let capture_relational_mutation_rows = capture_relational_mutation_rows.unwrap_or(true);
         self.ensure_usable()?;
+        self.ensure_writes_allowed()?;
         ensure_mutation_commit_limits(&ops, &rows, limits)?;
         if let Some(captured_graph_ops) = captured_graph_ops {
             captured_graph_ops.extend(ops.iter().cloned());
@@ -2527,7 +2528,7 @@ impl GraphStore {
         )?;
         let wal_result =
             if preserve_single_create_wal && let [op @ WalOp::CreateNode { .. }] = ops.as_slice() {
-                self.append_durable_wal_single(op.clone())
+                self.append_durable_wal_single(op)
             } else {
                 self.append_durable_wal_batch_prepared(&ops, prepared_wal)
             };
@@ -2736,19 +2737,20 @@ impl GraphStore {
         Ok(())
     }
 
-    pub(super) fn append_durable_wal_single(&mut self, op: WalOp) -> Result<()> {
+    pub(super) fn append_durable_wal_single(&mut self, op: &WalOp) -> Result<()> {
+        self.ensure_writes_allowed()?;
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
         self.pending_commit_changes_adjacency = false;
         let changes_graph = op.changes_graph();
         let changes_adjacency = op.changes_adjacency();
         let rebuild =
-            search_projection_capture::projection_wal_requires_rebuild(std::slice::from_ref(&op));
+            search_projection_capture::projection_wal_requires_rebuild(std::slice::from_ref(op));
         let result = (|| {
             if self.durable.is_none() {
                 return Ok(());
             }
-            let pressure_signals = self.wal_admission_signals(std::slice::from_ref(&op))?;
+            let pressure_signals = self.wal_admission_signals(std::slice::from_ref(op))?;
             self.durable
                 .as_mut()
                 .expect("durable store presence was checked")
@@ -2777,6 +2779,7 @@ impl GraphStore {
         ops: &[WalOp],
         prepared: Option<crate::wal::binary::PreparedWalBatch>,
     ) -> Result<()> {
+        self.ensure_writes_allowed()?;
         // Only a successful append leaves a classification for its commit.
         self.pending_commit_changes_graph = false;
         self.pending_commit_changes_adjacency = false;
@@ -2797,7 +2800,7 @@ impl GraphStore {
                 .expect("durable store presence was checked");
             match prepared {
                 Some(prepared) => durable.append_prepared_batch(prepared, pressure_signals),
-                None => durable.append_batch(ops.to_vec(), pressure_signals),
+                None => durable.append_batch(ops, pressure_signals),
             }
         })();
         self.poison_on_storage_error(&result);

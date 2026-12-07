@@ -1152,6 +1152,7 @@ fn legacy_root_retirement_cuts_reopen_and_finish_cleanup() {
             })
             .unwrap();
         let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+        database.commit_epoch().unwrap();
         fixture.model.capture().unwrap();
         let cut = fixture
             .model
@@ -1350,6 +1351,57 @@ fn seed_admission_fixture(copied_layout: bool) -> (Fixture, Uuid, u64) {
     drop(database);
     drop(layout);
     (fixture, main, epoch)
+}
+
+/// #2186: on Windows a reader that holds the checkpoint files without delete
+/// sharing (backup or antivirus software) must not fail the reopen. Reopen
+/// reuses each alias that already is the published object instead of
+/// replacing it.
+#[cfg(windows)]
+#[test]
+fn reopen_succeeds_while_checkpoint_aliases_are_held_without_delete_sharing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    let (fixture, main, epoch) = seed_admission_fixture(false);
+    let data = fixture
+        .root
+        .join("branches")
+        .join(main.to_string())
+        .join("data");
+    let mut held = Vec::new();
+    for entry in std::fs::read_dir(&data).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            held.push(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(&path)
+                    .unwrap(),
+            );
+        }
+    }
+    assert!(
+        !held.is_empty(),
+        "no checkpoint files under {}",
+        data.display()
+    );
+    // The holders really refuse delete sharing: removing a held file fails.
+    let probe = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    assert!(
+        std::fs::remove_file(&probe).is_err(),
+        "a held checkpoint file was removable: {}",
+        probe.display()
+    );
+    let database = open(&fixture.root, DurabilityPolicy::SyncOnEveryWrite);
+    assert_eq!(database.commit_epoch().unwrap(), epoch);
+    drop(database);
+    drop(held);
 }
 
 /// Copied (unshared) producer layout: reopen replaces each producer with an

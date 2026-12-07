@@ -788,6 +788,13 @@ impl RuntimeTaskContext {
         self
     }
 
+    /// The bound I/O wave controller, if any. Checkpoint work contexts wrap
+    /// it to end an open unit group before a wave (#2163). Not API.
+    #[doc(hidden)]
+    pub fn io_wave_controller(&self) -> Option<&Arc<dyn RuntimeIoWaveController>> {
+        self.io_wave_controller.as_ref()
+    }
+
     /// This context without its I/O wave controller: storage I/O made under
     /// it is unmetered, as on a raw context, while cancellation, deadline and
     /// memory ownership stay. For work run under a caller's admitted permit

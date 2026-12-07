@@ -5991,6 +5991,8 @@ mod tests {
             .iter()
             .any(|report| report.operator == "DistinctExec" && report.spill_run_count > 0));
 
+        // Low-cardinality GROUP BY (17 distinct values across 256 rows) now fits
+        // in the admitted in-memory hash aggregate without spilling (#2206).
         let grouped = execute_relational_query_sql_with_runtime(
             "SELECT value, COUNT(*) AS item_count FROM spill_rows GROUP BY value",
             &[],
@@ -6003,7 +6005,7 @@ mod tests {
             &memory,
             None,
         )
-        .expect("spill-backed grouped relational aggregate");
+        .expect("in-memory hash grouped relational aggregate");
         assert_eq!(grouped.rows.len(), 17);
         assert_eq!(
             grouped
@@ -6017,6 +6019,39 @@ mod tests {
             256
         );
         assert!(grouped
+            .blocking_operator_memory_reports
+            .iter()
+            .any(|report| report.operator == "RelationalAggregateExec"
+                && report.spill_run_count == 0));
+
+        // High-cardinality GROUP BY (256 distinct keys under a 16 KiB budget)
+        // overflows the in-memory hash table and falls back cleanly to spill-backed SortExec.
+        let spilled_grouped = execute_relational_query_sql_with_runtime(
+            "SELECT id, COUNT(*) AS item_count FROM spill_rows GROUP BY id",
+            &[],
+            snapshot.value(),
+            RelationalQueryReadModes::new(
+                RelationalIndexReadMode::Materialized,
+                RelationalRowReadMode::CanonicalMemory,
+            ),
+            limits,
+            &memory,
+            None,
+        )
+        .expect("spill-backed grouped relational aggregate");
+        assert_eq!(spilled_grouped.rows.len(), 256);
+        assert_eq!(
+            spilled_grouped
+                .rows
+                .iter()
+                .map(|row| match row["item_count"] {
+                    Value::Int(value) => value,
+                    ref value => panic!("unexpected aggregate value {value:?}"),
+                })
+                .sum::<i64>(),
+            256
+        );
+        assert!(spilled_grouped
             .blocking_operator_memory_reports
             .iter()
             .any(|report| report.operator == "SortExec" && report.spill_run_count > 0));

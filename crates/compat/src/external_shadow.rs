@@ -511,7 +511,8 @@ fn json_error_from_hawdb(error: HawDBError) -> serde_json::Value {
         HawDBError::Parse(message) => json_error("parse", message),
         HawDBError::Semantic(message) => json_error("semantic", message),
         HawDBError::Storage(message) => json_error("storage", message),
-        error @ HawDBError::StoragePermissionDenied { .. } => json_error("storage", error),
+        error @ (HawDBError::StoragePermissionDenied { .. }
+        | HawDBError::StorageWritesFenced { .. }) => json_error("storage", error),
         HawDBError::LiveOverlayLimitExceeded { limit, message } => {
             let mut response = json_error("storage", message);
             response["error"]["details"] = serde_json::json!({

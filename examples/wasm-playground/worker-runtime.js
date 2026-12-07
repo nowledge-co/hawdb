@@ -16,11 +16,29 @@
 
 export function createQueryHandler({ initialize, createBridge, postMessage }) {
   let failure;
+  let ready;
+  let cachedModule;
   let queue = Promise.resolve();
-  const ready = Promise.resolve().then(initialize).then(createBridge).catch((error) => {
-    failure = new Error(String(error));
-    return null;
-  });
+
+  function ensureReady(compiledModule) {
+    if (!ready) {
+      ready = Promise.resolve()
+        .then(() => initialize(compiledModule))
+        .then((initResult) => {
+          if (initResult && typeof initResult === "object" && "compiledModule" in initResult) {
+            cachedModule = initResult.compiledModule;
+          } else if (typeof WebAssembly !== "undefined" && initResult instanceof WebAssembly.Module) {
+            cachedModule = initResult;
+          }
+          return createBridge();
+        })
+        .catch((error) => {
+          failure = new Error(String(error));
+          return null;
+        });
+    }
+    return ready;
+  }
 
   function stopped(id, kind) {
     postMessage({
@@ -29,7 +47,7 @@ export function createQueryHandler({ initialize, createBridge, postMessage }) {
       restart_required: true,
       error: {
         kind,
-        message: `Worker stopped: ${String(failure)}. Query outcome may be unknown. Reload to restart; in-memory data will be lost.`,
+        message: `Worker stopped: ${String(failure)}. Query outcome may be unknown. Start a new instance or reload to restart; in-memory data will be lost.`,
       },
     });
   }
@@ -38,10 +56,12 @@ export function createQueryHandler({ initialize, createBridge, postMessage }) {
     queue = queue.then(async () => {
       if (failure) return stopped(data?.id, "worker_unavailable");
       try {
-        const bridge = await ready;
+        const bridge = await ensureReady(data?.compiledModule);
         if (failure) return stopped(data?.id, "worker_unavailable");
         if (data?.type === "initialize") {
-          postMessage({ id: data.id, status: "ready" });
+          const response = { id: data.id, status: "ready" };
+          if (cachedModule !== undefined) response.compiledModule = cachedModule;
+          postMessage(response);
         } else if (data?.type === "execute" && typeof data.query === "string") {
           postMessage({ id: data.id, ...JSON.parse(bridge.execute(data.query)) });
         } else {

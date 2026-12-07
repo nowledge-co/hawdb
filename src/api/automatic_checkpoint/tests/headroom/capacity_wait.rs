@@ -29,7 +29,7 @@ fn critical_release_wait_returns_busy_without_resetting_its_deadline() {
     assert_critical_wait_returns_busy(Phase::Releasing);
 }
 
-fn capacity_boundary(limit: u64) -> u64 {
+pub(super) fn capacity_boundary(limit: u64) -> u64 {
     let defer = (u128::from(limit)
         * u128::from(hawdb_storage::pressure::STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION)
         / 1_000_000) as u64;

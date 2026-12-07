@@ -93,6 +93,19 @@ impl Projection {
         matches!(self, Self::DiskAnn(_) | Self::AdmittedDiskAnn(_))
     }
 
+    pub(super) fn read_diskann_embedding(
+        &self,
+        id: u64,
+        out: &mut Vec<f32>,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Option<hawdb_vector_projection::Result<bool>> {
+        match self {
+            Self::DiskAnn(value) => Some(value.read_embedding_by_id(id, out, task)),
+            Self::AdmittedDiskAnn(value) => Some(value.read_embedding_by_id(id, out, task)),
+            Self::Ordinary(_) | Self::Admitted(_) => None,
+        }
+    }
+
     /// Distance metric recorded in the artifact, shared by candidate selection
     /// and raw reranking. Squared L2 and Euclidean have identical ordering.
     pub(super) fn metric(&self) -> hawdb_core::VectorDistance {

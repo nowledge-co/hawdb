@@ -534,7 +534,7 @@ impl GraphStore {
             None,
         )?;
         if single {
-            self.append_durable_wal_single(ops[0].clone())?;
+            self.append_durable_wal_single(&ops[0])?;
         } else {
             self.append_durable_wal_batch(ops)?;
         }

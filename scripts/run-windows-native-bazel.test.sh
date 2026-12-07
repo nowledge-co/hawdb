@@ -104,8 +104,10 @@ done
 grep -qx instance-identity-default-views "$fixture/snapshots/testlogs/instance-identity-default-views/test.xml"
 grep -qx instance-identity-minimal-views "$fixture/snapshots/testlogs/instance-identity-minimal-views/test.xml"
 # Preserve every original selection, seven isolated vector recovery selections,
-# three first-crash vector publication cases, and both default WAL recovery families.
-[[ "$(wc -l <"$fixture/commands.txt" | tr -d ' ')" == 41 ]]
+# three first-crash vector publication cases, both default WAL recovery families,
+# and the Windows legacy bootstrap retirement case (#2170).
+[[ "$(wc -l <"$fixture/commands.txt" | tr -d ' ')" == 42 ]]
+grep -q -- '--test_arg=api::tests::object_reclamation::legacy_file_held_without_share_delete_is_reported_in_use' "$fixture/commands.txt"
 grep -q -- '--test_arg=recovery_995' "$fixture/commands.txt"
 grep -q -- '--test_arg=api::tests::storage_recovery::wal_tail::' "$fixture/commands.txt"
 grep -q -- '--test_arg=resident_diskann::tests::' "$fixture/commands.txt"

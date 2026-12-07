@@ -96,6 +96,62 @@ fn statistics_and_scoring_share_verified_blocks_without_changing_hits() {
 }
 
 #[test]
+fn scoring_phase_cache_retains_blocks_within_headroom_for_multi_block_queries() {
+    let root = projection_root("query-posting-cache-scoring");
+    fs::create_dir_all(&root).unwrap();
+    let reader = super::block_ranges::many_block_reader(&root);
+    let terms = terms();
+    let stats = reader
+        .query_statistics(&terms, reader.config.max_term_bytes)
+        .unwrap();
+    let delta = LexicalMiniDelta::default();
+    // Fresh cache (empty before scoring) with headroom > 0 must accept blocks
+    // loaded during scoring instead of disabling caching in `prepare_scoring`.
+    let cache = PostingBlockCache::new(16 * 1024 * 1024);
+    let report = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: Some(&stats),
+                prune_blocks: false,
+                context: None,
+                posting_cache: Some(&cache),
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    // A second scoring pass reusing the same query-scoped cache hits cached blocks.
+    let second = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: Some(&stats),
+                prune_blocks: false,
+                context: None,
+                posting_cache: Some(&cache),
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(second.report.scores, report.report.scores);
+    assert_eq!(
+        second.report.bytes_read - second.report.document_bytes_read,
+        0,
+        "blocks retained during scoring must serve subsequent reads with zero posting I/O"
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn cached_block_identity_binds_reader_and_integrity_and_still_checks_cancellation() {
     let root = projection_root("query-posting-cache-identity");
     fs::create_dir_all(&root).unwrap();

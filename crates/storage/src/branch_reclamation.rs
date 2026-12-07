@@ -127,6 +127,14 @@ pub struct BranchReclamationReport {
     /// missing, truncated or not decodable: live data is damaged. Nothing was
     /// removed and the namespace was not measured.
     pub damaged_live_root: Option<crate::immutable_object::ObjectReference>,
+    /// Legacy root-layout files adopted by `main`'s bootstrap that are still
+    /// linked at the project root and, on their own, keep `main`'s bootstrap
+    /// sealed root (one full copy of the adopted generation) retained after
+    /// `main`'s head moved on (#2162, #2170). Zero when no such file remains,
+    /// when something else retains the root (`main` still selects it, or a
+    /// child forked from it), and for a deferral. A writable open retries
+    /// unlinking them; see `LegacyBootstrapRetirementReport`.
+    pub legacy_bootstrap_files_pending: u64,
 }
 
 impl BranchReclamationReport {
@@ -392,6 +400,7 @@ fn reclaim_owned_project_inner(
         let mut store =
             ImmutableObjectStore::open(object_root).map_err(HawDBError::from_storage_error)?;
         let mut retained_roots = Vec::new();
+        let mut legacy_bootstrap_files_pending = 0;
         let project_root = directory.parent().ok_or_else(|| {
             HawDBError::StorageIntegrity("branch directory has no project root".into())
         })?;
@@ -413,17 +422,25 @@ fn reclaim_owned_project_inner(
                 && entry
                     .sealed_root
                     .is_some_and(|head| *head.sha256.as_bytes() != digest)
-                && (catalog.branches.iter().any(|child| {
+            {
+                if catalog.branches.iter().any(|child| {
                     child.parent_id.is_some()
                         && child.state != branch_catalog::BranchState::Deleted
                         && child.base_root_digest == Some(digest)
-                }) || crate::legacy_bootstrap::main_base_root_released(
+                }) {
+                    continue;
+                }
+                match crate::legacy_bootstrap::main_base_root_retention(
                     project_root,
                     &store,
                     digest,
-                )?)
-            {
-                continue;
+                )? {
+                    crate::legacy_bootstrap::MainBaseRootRetention::Released => continue,
+                    crate::legacy_bootstrap::MainBaseRootRetention::LegacyFiles(files) => {
+                        legacy_bootstrap_files_pending = files;
+                    }
+                    crate::legacy_bootstrap::MainBaseRootRetention::Unreadable => {}
+                }
             }
             let root =
                 store.sealed_root_by_digest(hawdb_integrity::Sha256Digest::from_bytes(digest))?;
@@ -530,6 +547,7 @@ fn reclaim_owned_project_inner(
                         let mut report = BranchReclamationReport {
                             retry_required: true,
                             damaged_live_root: Some(root),
+                            legacy_bootstrap_files_pending,
                             ..BranchReclamationReport::default()
                         };
                         report.metadata_lock_micros =
@@ -570,6 +588,7 @@ fn reclaim_owned_project_inner(
             skipped_bytes: swept.skipped_bytes,
             corrupt_object: swept.corrupt_object,
             damaged_live_root: None,
+            legacy_bootstrap_files_pending,
         }
     };
     report.metadata_lock_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);

@@ -37,7 +37,9 @@ use hawdb_storage::{
         append_generation_manifest_file, append_segment_file, AppendGenerationReader,
         AppendPublicationConfig,
     },
-    backup::{validate_backup_file_name, StorageRestoreReport},
+    backup::{
+        backup_entry_path, logical_backup_name, validate_backup_file_name, StorageRestoreReport,
+    },
     cache::{ManifestGeneration, SegmentCache},
     canonical::{CanonicalSegmentConfig, CanonicalSegmentManifest, CanonicalSegmentReader},
     canonical_adjacency::{CanonicalAdjacencyConfig, CanonicalAdjacencyReader},
@@ -96,7 +98,8 @@ pub(super) fn validate_backup_files(
     }
     for file in files {
         validate_backup_file_name(&file.name)?;
-        let (actual_len, actual_checksum, actual_sha256) = file_checksum(&root.join(&file.name))?;
+        let (actual_len, actual_checksum, actual_sha256) =
+            file_checksum(&backup_entry_path(root, &file.name)?)?;
         if actual_len != file.encoded_len
             || actual_checksum != file.encoded_checksum
             || actual_sha256 != file.sha256
@@ -227,15 +230,9 @@ pub(super) fn validate_backup_files(
             required_objects.extend(references.blocks().iter().copied());
             for reference in required_objects {
                 let path = objects.object_path(reference);
-                let name = path
-                    .strip_prefix(root)
-                    .map_err(|_| {
-                        HawDBError::Storage(
-                            "backup checkpoint block object is outside its root".into(),
-                        )
-                    })?
-                    .to_string_lossy()
-                    .into_owned();
+                let name = logical_backup_name(path.strip_prefix(root).map_err(|_| {
+                    HawDBError::Storage("backup checkpoint block object is outside its root".into())
+                })?)?;
                 if !names.contains(name.as_str()) {
                     return Err(HawDBError::Storage(format!(
                         "backup is missing required checkpoint block object: {name}"
@@ -1142,12 +1139,12 @@ pub fn restore_storage_backup(
             .iter()
             .filter(|entry| entry.name != MANIFEST_FILE)
         {
-            let target = destination.join(&entry.name);
+            let target = backup_entry_path(destination, &entry.name)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
             let (encoded_len, encoded_checksum, sha256) =
-                copy_file_with_checksum(&backup.join(&entry.name), &target)?;
+                copy_file_with_checksum(&backup_entry_path(backup, &entry.name)?, &target)?;
             if encoded_len != entry.encoded_len
                 || encoded_checksum != entry.encoded_checksum
                 || sha256 != entry.sha256

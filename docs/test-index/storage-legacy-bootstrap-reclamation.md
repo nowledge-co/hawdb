@@ -1,6 +1,6 @@
 # Legacy root-layout bootstrap generation is reclaimed (#2162)
 
-Owner: `api::tests::object_reclamation::legacy_bootstrap_generation_is_reclaimed_after_main_moves_on`; `api::tests::object_reclamation::interrupted_legacy_retirement_is_completed_by_the_next_open`; `api::tests::object_reclamation::fresh_empty_bootstrap_root_is_released_after_first_checkpoint`; `api::tests::object_reclamation::child_forked_at_bootstrap_root_keeps_it_until_deleted`; `api::tests::object_reclamation::read_only_open_never_retires_legacy_files`; `api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup`; `store::immutable_root::tests::object_reclamation` (hawdb-storage)
+Owner: `api::tests::object_reclamation::legacy_admission_*`; `api::tests::object_reclamation::legacy_bootstrap_generation_is_reclaimed_after_main_moves_on`; `api::tests::object_reclamation::interrupted_legacy_retirement_is_completed_by_the_next_open`; `api::tests::object_reclamation::fresh_empty_bootstrap_root_is_released_after_first_checkpoint`; `api::tests::object_reclamation::child_forked_at_bootstrap_root_keeps_it_until_deleted`; `api::tests::object_reclamation::read_only_open_never_retires_legacy_files`; `api::tests::object_reclamation::undeletable_legacy_files_are_reported_and_keep_the_bootstrap_root` (Unix); `api::tests::object_reclamation::legacy_file_held_without_share_delete_is_reported_in_use` (Windows); `api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup`; `store::immutable_root::tests::object_reclamation` (hawdb-storage)
 Lane: `//:hawdb_unit_general_tests` (root `api::tests::object_reclamation` cases); `//crates/storage:hawdb_storage_tests` (storage cases); the `api::tests::power_loss` case belongs to the existing weekly/Windows power-loss owners (docs/BRANCH_POWER_LOSS_QUALIFICATION.md), not to `//:hawdb_unit_test_support_tests`
 Replay: `cargo test --locked -p hawdb --lib api::tests::object_reclamation`; `cargo test --locked -p hawdb --features test-support --lib api::tests::power_loss::legacy_root_retirement_cuts_reopen_and_finish_cleanup -- --test-threads=1`; `cargo test --locked -p hawdb-storage --lib object_reclamation`
 
@@ -39,6 +39,26 @@ bootstrap closure as a reclamation root forever (an LDBC SF0.1 import kept
   in the project byte-identical with unchanged length and mtime and keeps all
   legacy files; the next writable open removes them. Moving the retirement
   ahead of the read-only check makes this test fail.
+- `undeletable_legacy_files_are_reported_and_keep_the_bootstrap_root` (Unix,
+  #2170; returns early when run as root, which ignores permission bits): with
+  every adopted file restored after `main` moved on and the project root made
+  read-only (`0o555`, restored by a drop guard), the writable open and main admission succeed
+  and `Database::legacy_bootstrap_retirement_report()` shows nothing removed,
+  every file pending and failed (the pass keeps trying after the first
+  failure), and `last_error` `storage_permission_denied` with native `EACCES`;
+  explicit reclamation reports `legacy_bootstrap_files_pending` equal to the
+  file count and keeps the bootstrap root. With the mode restored the next
+  open removes them all (`pending_files` 0, no error) and reclamation reports
+  0 pending and releases the root.
+- `legacy_file_held_without_share_delete_is_reported_in_use` (Windows, #2170):
+  one adopted file held open without `FILE_SHARE_DELETE` during the writable
+  main admission; admission succeeds, removes the others and reports one pending/failed
+  file with `storage_file_in_use` (native 32 or 33); the file stays until the
+  handle is dropped and a reopen retires it.
+- The interrupted and read-only cases also assert the report: removed counts
+  equal the restored files, and a read-only open reports `None`. The
+  reappearing-file case asserts `legacy_bootstrap_files_pending` 1 while the
+  root is kept and 0 once it is released.
 - `legacy_root_retirement_cuts_reopen_and_finish_cleanup` (power-loss
   recorder): cuts before the first adopted-file unlink and before/after one in
   the middle, with lost and fully persisted unsynchronized operations
@@ -54,4 +74,24 @@ bootstrap closure as a reclamation root forever (an LDBC SF0.1 import kept
   "retirement leaves it intact" sentinel; it is now retired at open, so they
   watch the main branch's newest data-root checkpoint instead.
 
+The `legacy_admission_*` regressions for
+https://github.com/nowledge-co/hawdb/issues/2227 cover:
+
+- metadata-only open/close preserves the complete file/byte/mtime map;
+- default main admission and explicit `USE BRANCH main` retire only after success;
+- a damaged main head refuses both entry points without changing any files;
+- a real unsupported relational checkpoint layout preserves all durable files,
+  including every restored adopted artifact (disposable `runtime/` mounts are
+  excluded for this existing layout-refusal contract);
+- selecting a valid child while main is damaged keeps main's adopted files.
+
+The read-only snapshot assertion remains unchanged. Existing successful cleanup
+and power-loss guards explicitly force data admission before checking retirement;
+none of their deletion, row, retained-root, or crash-image assertions is removed.
+
 No new lane, profile or timeout.
+
+The captured-project replacement guard also checks that failed main retirement
+retains its diagnostic without unlinking, while child selection produces no new
+retirement report even when the namespace has been replaced. Report publication
+precedes runtime visibility; concurrent pause-injection coverage is not verified.

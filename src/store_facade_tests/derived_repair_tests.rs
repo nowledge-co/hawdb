@@ -492,29 +492,53 @@ fn source_budget_rejects_before_repair_audit_or_publication() {
 #[cfg(feature = "test-support")]
 #[test]
 fn local_manifest_interruption_keeps_the_original_head_and_resumes_rebuild() {
-    interrupted_branch_repair(CheckpointPublishStage::ManifestPublished, false, false);
+    interrupted_branch_repair(
+        Some(CheckpointPublishStage::ManifestPublished),
+        false,
+        false,
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn local_manifest_sync_failure_after_rename_keeps_the_original_head_and_resumes_rebuild() {
+    interrupted_branch_repair(None, false, false);
 }
 
 #[cfg(feature = "test-support")]
 #[test]
 fn head_published_interruption_blocks_data_admission_and_finalizes_idempotently() {
-    interrupted_branch_repair(CheckpointPublishStage::BranchHeadPublished, true, false);
+    interrupted_branch_repair(
+        Some(CheckpointPublishStage::BranchHeadPublished),
+        true,
+        false,
+    );
 }
 
 #[cfg(feature = "test-support")]
 #[test]
 fn carried_graph_repair_resumes_after_local_manifest_publication() {
-    interrupted_branch_repair(CheckpointPublishStage::ManifestPublished, false, true);
+    interrupted_branch_repair(Some(CheckpointPublishStage::ManifestPublished), false, true);
 }
 
 #[cfg(feature = "test-support")]
 #[test]
 fn carried_graph_repair_finalizes_after_head_publication() {
-    interrupted_branch_repair(CheckpointPublishStage::BranchHeadPublished, true, true);
+    interrupted_branch_repair(
+        Some(CheckpointPublishStage::BranchHeadPublished),
+        true,
+        true,
+    );
 }
 
 #[cfg(feature = "test-support")]
-fn interrupted_branch_repair(stage: CheckpointPublishStage, head_published: bool, carried: bool) {
+/// `stage` `None` fails the local manifest's directory sync after its rename
+/// instead of a publish failpoint.
+fn interrupted_branch_repair(
+    stage: Option<CheckpointPublishStage>,
+    head_published: bool,
+    carried: bool,
+) {
     let path = checkpointed_database("interrupted");
     if carried {
         let mut db = Database::open(&path).unwrap();
@@ -557,10 +581,20 @@ fn interrupted_branch_repair(stage: CheckpointPublishStage, head_published: bool
 
     let head_path = branch_directory(&path).join("branch.head");
     let source_head = fs::read(&head_path).unwrap();
-    set_checkpoint_failpoint(Some(stage));
+    match stage {
+        Some(stage) => set_checkpoint_failpoint(Some(stage)),
+        None => hawdb_storage::durable_manifest::fail_next_manifest_sync_after_rename(),
+    }
     let error = DatabaseDoctor::apply_derived_artifact_rebuild(&path, &plan).unwrap_err();
     set_checkpoint_failpoint(None);
-    assert!(error.to_string().contains("injected checkpoint failure"));
+    assert!(
+        error.to_string().contains(if stage.is_some() {
+            "injected checkpoint failure"
+        } else {
+            "injected manifest directory sync failure after rename"
+        }),
+        "{error}"
+    );
     assert_eq!(
         load_active_manifest(&path).checkpoint_epoch,
         if head_published {

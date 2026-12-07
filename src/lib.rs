@@ -55,6 +55,8 @@ pub use sql_session::{SqlSession, SqlSessionTransaction};
 
 #[cfg(test)]
 mod store_facade_tests;
+#[cfg(test)]
+pub(crate) mod test_checkpoint_fixture;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_heap;
 
@@ -101,6 +103,12 @@ pub use analytics::{
     PageRankOptions, PageRankProcedureOptions, PageRankScore, ProjectedGraph, ProjectionLayout,
     ProjectionMemoryAdmissionError, ProjectionMemoryBudget, ProjectionMemoryEstimate,
 };
+/// Unstable diagnostics for benchmarks; no compatibility guarantee.
+///
+/// Per-thread time at the automatic checkpoint frontend, for attributing
+/// slow commits (#2163).
+#[doc(hidden)]
+pub use api::unstable;
 pub use api::AutomaticCheckpointStall;
 pub use api::CheckpointOversizedRecord;
 pub use api::SearchProjectionEpochAdvanceVerification;
@@ -172,12 +180,13 @@ pub use api::{
     KnowledgeRetrievalOutput, KnowledgeRetrievalRequest, KnowledgeRetrieverCandidate,
     KnowledgeRetrieverReport, KnowledgeSourceCandidateRow, KnowledgeSourceCandidateScanOrigin,
     KnowledgeSourceCandidateScanOutput, KnowledgeSourceCandidateScanRequest,
-    KnowledgeTruncationReasonCode, MissingScoringFeature, NowledgeGraphAdapter,
-    NowledgeGraphExplainOutput, NowledgeGraphStatement, NowledgeGraphTransactionOutput,
-    OptimizerQualificationOutput, OwnedHostScoringRequest, OwnedQueryRequest, OwnedSqlQueryRequest,
-    PlanCacheBypassReason, PlanCacheLookup, PlanCacheStats, PreparedGraphAnalytics,
-    PreparedProjectionFeed, PreparedProjectionFullSource, PreparedRead, PreparedReadDependencies,
-    PreparedReadLimits, ProfiledRelationalSqlQueryOutput, ProjectionBaselineComparisonConfig,
+    KnowledgeTruncationReasonCode, LegacyBootstrapRetirementError, LegacyBootstrapRetirementReport,
+    MissingScoringFeature, NowledgeGraphAdapter, NowledgeGraphExplainOutput,
+    NowledgeGraphStatement, NowledgeGraphTransactionOutput, OptimizerQualificationOutput,
+    OwnedHostScoringRequest, OwnedQueryRequest, OwnedSqlQueryRequest, PlanCacheBypassReason,
+    PlanCacheLookup, PlanCacheStats, PreparedGraphAnalytics, PreparedProjectionFeed,
+    PreparedProjectionFullSource, PreparedRead, PreparedReadDependencies, PreparedReadLimits,
+    ProfiledRelationalSqlQueryOutput, ProjectionBaselineComparisonConfig,
     ProjectionBaselineComparisonSession, ProjectionBaselineComparisonStep,
     ProjectionBaselineMappingContext, ProjectionBaselineMappingFunction,
     ProjectionBaselineMappingLimits, ProjectionConsumerCatchUpConfig,
@@ -377,9 +386,9 @@ pub use error::{
     ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result, RuntimeAdmissionRefusal,
     SearchProjectionBatchBudget, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildReason, SearchProjectionRebuildRefusal, StorageFormatError,
-    StoragePermissionReason, TransactionRetryError, TransactionRetryReason, WalLimitCause,
-    WalLimitError, WalRecordLimit, WalRecordLimitError, APPEND_WAL_FORMAT,
-    GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY, LOGICAL_DUMP_FORMAT,
+    StoragePermissionReason, StorageWritesFencedReason, TransactionRetryError,
+    TransactionRetryReason, WalLimitCause, WalLimitError, WalRecordLimit, WalRecordLimitError,
+    APPEND_WAL_FORMAT, GRAPH_CHANGE_COMMIT_EPOCH_CONFLICT_KEY, LOGICAL_DUMP_FORMAT,
     RELATIONAL_CHECKPOINT_LAYOUT_FORMAT, RELATIONAL_DURABLE_CODEC_FORMAT,
     RELATIONAL_ROW_PAGE_FORMAT, RELATIONAL_SCHEMA_FORMAT, SEARCH_PROJECTION_MANIFEST_FORMAT,
     STORAGE_MANIFEST_FORMAT, WAL_FILE_FORMAT,

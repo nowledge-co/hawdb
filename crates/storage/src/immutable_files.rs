@@ -29,6 +29,41 @@ static NEXT_ALIAS_CANDIDATE: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 thread_local! {
     pub(crate) static NEXT_ALIAS_LINK_ERROR: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
+    /// One-shot fault at the alias rename of the next mount that reaches it.
+    pub(crate) static NEXT_ALIAS_RENAME_FAILURE: std::cell::Cell<Option<AliasRenameFailure>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where [`NEXT_ALIAS_RENAME_FAILURE`] injects its error.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AliasRenameFailure {
+    /// The rename is refused: the candidate is never renamed.
+    BeforeRename,
+    /// The rename completes, then its reply is lost: the alias names the new
+    /// object on disk, but the mount does not bind it.
+    AfterRename,
+}
+
+/// The existing alias at `path` is the same native file as `verified`.
+/// Opens the alias for attributes only (no data access), without following a
+/// reparse point and with full sharing, so it neither blocks another holder
+/// nor needs one to share reads.
+#[cfg(windows)]
+fn windows_alias_is(path: &Path, verified: &File) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let alias = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let alias = crate::native_file_identity::of_file(&alias)?;
+    let verified = verified.with_native(crate::native_file_identity::of_file)?;
+    Ok(alias == verified)
 }
 
 fn link_alias(source: &Path, destination: &Path) -> io::Result<()> {
@@ -403,6 +438,17 @@ impl ImmutableFileHandles {
             // Restore copy-on-write tracking even when admission cleared it.
             return self.bind(path, binding);
         }
+        // Windows compares the volume serial and 128-bit file ID of a handle
+        // to the existing alias (#2186). Without this, every reopen relinked
+        // and replaced each alias, and a reader that holds the alias without
+        // delete sharing (backup or antivirus software) failed the reopen.
+        // Any failure to inspect the alias falls back to relinking, as on Unix.
+        #[cfg(windows)]
+        if fs::symlink_metadata(path).is_ok_and(|alias| alias.is_file())
+            && windows_alias_is(path, _verified).unwrap_or(false)
+        {
+            return self.bind(path, binding);
+        }
         let candidate = loop {
             let candidate = alias_candidate_path(path)?;
             match link_alias(&binding.object_path, &candidate) {
@@ -413,7 +459,42 @@ impl ImmutableFileHandles {
         };
         // Aliases are recoverable from the durable head. Their installation
         // does not publish a schema/data commit or require a durability barrier.
-        fs::rename(&candidate.0, path)?;
+        #[cfg(test)]
+        let injected = NEXT_ALIAS_RENAME_FAILURE.with(|slot| slot.take());
+        #[cfg(test)]
+        if injected == Some(AliasRenameFailure::BeforeRename) {
+            return Err(io::Error::other("injected alias rename failure"));
+        }
+        let renamed: io::Result<()> = (|| {
+            fs::rename(&candidate.0, path)?;
+            #[cfg(test)]
+            if injected == Some(AliasRenameFailure::AfterRename) {
+                return Err(io::Error::other("injected alias rename reply loss"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = renamed {
+            // A refused rename leaves the previous alias and its binding in
+            // place, and the candidate is removed: a plain retry is safe. Once
+            // the native rename has happened, though, the alias names the new
+            // object while this handle has no binding for it, so new opens
+            // (including writes, which would then not detach first) reach the
+            // shared object. That outcome is not a clean refusal (#2217).
+            if fs::symlink_metadata(&candidate.0)
+                .is_err_and(|missing| missing.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::Error::new(
+                    error.kind(),
+                    hawdb_core::HawDBError::PublishOutcomeUnknown {
+                        destination: path.to_path_buf(),
+                        message: format!(
+                            "checkpoint alias was renamed into place but not bound: {error}"
+                        ),
+                    },
+                ));
+            }
+            return Err(error);
+        }
         self.bind(path, binding)
     }
 
@@ -911,6 +992,193 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        /// Publishes a second object with different bytes of the same length.
+        fn publish_other(&mut self) -> (ImmutableFileBinding, Vec<u8>) {
+            let bytes = self
+                .bytes
+                .iter()
+                .map(|byte| byte ^ 0x5a)
+                .collect::<Vec<_>>();
+            let reference = ObjectReference::for_bytes(ObjectKind::CheckpointArtifact, 1, &bytes);
+            self.objects.publish(reference, &bytes).unwrap();
+            (
+                ImmutableFileBinding {
+                    reference,
+                    object_path: self.objects.object_path(reference),
+                },
+                bytes,
+            )
+        }
+
+        /// Alias candidates (`<alias>.alias-<pid>-<n>`) left in the root.
+        fn alias_candidates(&self) -> Vec<String> {
+            std::fs::read_dir(&self.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".alias-"))
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    fn native_identity(path: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    /// A refused alias rename (#2217) leaves the alias and its binding as they
+    /// were, removes its candidate, and a plain retry installs the alias.
+    #[test]
+    fn alias_rename_refused_before_rename_keeps_previous_alias_and_retries() {
+        let mut fixture = Fixture::new();
+        let path = fixture.mount("selected.hawdb");
+        let (other, other_bytes) = fixture.publish_other();
+        let handles = &fixture.project.immutable_handles;
+        let context = crate::file_descriptors::context_for_path(&path).unwrap();
+
+        NEXT_ALIAS_RENAME_FAILURE.with(|slot| slot.set(Some(AliasRenameFailure::BeforeRename)));
+        let error = handles.mount(&path, other.clone(), &context).unwrap_err();
+        assert!(
+            error.to_string().contains("injected alias rename failure"),
+            "{error}"
+        );
+        assert_eq!(NEXT_ALIAS_RENAME_FAILURE.with(|slot| slot.get()), None);
+        assert!(fixture.alias_candidates().is_empty());
+        // The alias still names the previous object, on disk and in memory.
+        assert_eq!(
+            handles.binding(&path).unwrap().unwrap().reference,
+            fixture.reference
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            native_identity(&path),
+            native_identity(&fixture.objects.object_path(fixture.reference))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), fixture.bytes);
+        assert_eq!(fs::read(&path).unwrap(), fixture.bytes);
+
+        handles.mount(&path, other.clone(), &context).unwrap();
+        assert_eq!(
+            handles.binding(&path).unwrap().unwrap().reference,
+            other.reference
+        );
+        #[cfg(unix)]
+        assert_eq!(native_identity(&path), native_identity(&other.object_path));
+        assert_eq!(fs::read(&path).unwrap(), other_bytes);
+        assert!(fixture.alias_candidates().is_empty());
+        assert_eq!(
+            fixture.objects.read(fixture.reference).unwrap(),
+            fixture.bytes
+        );
+        assert_eq!(fixture.objects.read(other.reference).unwrap(), other_bytes);
+    }
+
+    /// The rename completes but its reply is lost (#2217): the alias names the
+    /// new object on disk and the mount did not bind it. `file_io::rename`
+    /// already dropped the previous binding of the alias, so a new open on this
+    /// handle reads the new object through the alias natively; only a reader
+    /// opened before keeps the previous object. A plain retry and a fresh
+    /// admission both bind the new object.
+    #[test]
+    fn alias_rename_reply_lost_after_rename_exposes_the_new_object_to_new_opens() {
+        let mut fixture = Fixture::new();
+        let path = fixture.mount("selected.hawdb");
+        let (other, other_bytes) = fixture.publish_other();
+        let handles = &fixture.project.immutable_handles;
+        let context = crate::file_descriptors::context_for_path(&path).unwrap();
+        let mut held = File::open(&path).unwrap();
+
+        NEXT_ALIAS_RENAME_FAILURE.with(|slot| slot.set(Some(AliasRenameFailure::AfterRename)));
+        let error = handles.mount(&path, other.clone(), &context).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected alias rename reply loss"),
+            "{error}"
+        );
+        // Once the rename has happened the mount reports an unknown outcome,
+        // which fences the handle's writes (#2217).
+        assert!(
+            matches!(
+                hawdb_core::HawDBError::from_storage_error(error),
+                hawdb_core::HawDBError::PublishOutcomeUnknown { .. }
+            ),
+            "the post-rename failure must convert to PublishOutcomeUnknown"
+        );
+        assert!(fixture.alias_candidates().is_empty());
+        #[cfg(unix)]
+        assert_eq!(native_identity(&path), native_identity(&other.object_path));
+        // The rename unbound the alias and the failed mount bound nothing.
+        assert!(handles.binding(&path).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), other_bytes);
+        let mut reopened = Vec::new();
+        File::open(&path)
+            .unwrap()
+            .read_to_end(&mut reopened)
+            .unwrap();
+        assert_eq!(reopened, other_bytes);
+        let mut previous = Vec::new();
+        held.read_to_end(&mut previous).unwrap();
+        assert_eq!(previous, fixture.bytes);
+        drop(held);
+
+        // A plain retry reuses the installed alias and binds it.
+        handles.mount(&path, other.clone(), &context).unwrap();
+        assert_eq!(
+            handles.binding(&path).unwrap().unwrap().reference,
+            other.reference
+        );
+        assert_eq!(fs::read(&path).unwrap(), other_bytes);
+        // A fresh admission cannot rely on this binding map and remounts.
+        handles.unbind(&path).unwrap();
+        handles.mount(&path, other.clone(), &context).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), other_bytes);
+        assert!(fixture.alias_candidates().is_empty());
+        assert_eq!(
+            fixture.objects.read(fixture.reference).unwrap(),
+            fixture.bytes
+        );
+        assert_eq!(fixture.objects.read(other.reference).unwrap(), other_bytes);
+    }
+
+    /// The same lost reply on a path this handle never bound (#2217): nothing
+    /// redirects reads, so they open the native directory entry, which after
+    /// the rename is the new object. Mount callers only alias a path whose
+    /// bytes the object was verified to equal, so the bytes read are the same,
+    /// but the inode is the immutable object's and it is not copy-on-write.
+    #[test]
+    fn alias_rename_reply_lost_on_an_unbound_path_reads_the_new_object_natively() {
+        let mut fixture = Fixture::new();
+        let (other, other_bytes) = fixture.publish_other();
+        let path = fixture.root.join("produced.hawdb");
+        std::fs::write(&path, &other_bytes).unwrap();
+        let handles = &fixture.project.immutable_handles;
+        let context = crate::file_descriptors::context_for_path(&path).unwrap();
+        assert!(handles.binding(&path).unwrap().is_none());
+
+        NEXT_ALIAS_RENAME_FAILURE.with(|slot| slot.set(Some(AliasRenameFailure::AfterRename)));
+        let error = handles.mount(&path, other.clone(), &context).unwrap_err();
+        assert!(matches!(
+            hawdb_core::HawDBError::from_storage_error(error),
+            hawdb_core::HawDBError::PublishOutcomeUnknown { .. }
+        ));
+        assert!(handles.binding(&path).unwrap().is_none());
+        assert!(fixture.alias_candidates().is_empty());
+        #[cfg(unix)]
+        assert_eq!(native_identity(&path), native_identity(&other.object_path));
+        assert_eq!(fs::read(&path).unwrap(), other_bytes);
+
+        handles.mount(&path, other.clone(), &context).unwrap();
+        assert_eq!(
+            handles.binding(&path).unwrap().unwrap().reference,
+            other.reference
+        );
+        assert_eq!(fs::read(&path).unwrap(), other_bytes);
+        assert_eq!(fixture.objects.read(other.reference).unwrap(), other_bytes);
+    }
+
     #[cfg(unix)]
     #[test]
     fn verified_alias_reuse_avoids_namespace_mutation_and_restores_copy_on_write() {
@@ -979,6 +1247,45 @@ mod tests {
             drop(private);
             model.capture().unwrap();
         }
+    }
+
+    /// #2188: an alias mount refused mid-way (here at the hard link, as a
+    /// Windows sharing violation would be) leaves no candidate behind and the
+    /// next mount, as a reopen performs it, installs the verified alias.
+    #[test]
+    fn refused_alias_mount_is_safe_to_repeat() {
+        let fixture = Fixture::new();
+        let path = fixture.mount("selected.hawdb");
+        // Replace the alias with a different file so the next mount must
+        // relink on every platform.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"stale alias").unwrap();
+        fixture.project.immutable_handles.unbind(&path).unwrap();
+        let binding = || ImmutableFileBinding {
+            reference: fixture.reference,
+            object_path: fixture.objects.object_path(fixture.reference),
+        };
+        let context = crate::file_descriptors::context_for_path(&path).unwrap();
+        NEXT_ALIAS_LINK_ERROR.with(|slot| slot.set(Some(io::ErrorKind::PermissionDenied)));
+        let refused = fixture
+            .project
+            .immutable_handles
+            .mount(&path, binding(), &context);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // Nothing was replaced and no alias candidate was left behind.
+        assert_eq!(std::fs::read(&path).unwrap(), b"stale alias");
+        let leftovers: Vec<_> = std::fs::read_dir(&fixture.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("selected.hawdb") && name != "selected.hawdb")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fixture
+            .project
+            .immutable_handles
+            .mount(&path, binding(), &context)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), fixture.bytes);
     }
 
     #[cfg(unix)]

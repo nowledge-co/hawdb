@@ -263,3 +263,383 @@ fn block_max_stream_seek_skips_intermediate_payloads() {
     drop(reader);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn intra_block_frame_wand_prunes_128_posting_frames_within_one_posting_block() {
+    let root = projection_root("intra-block-frame-wand");
+    fs::create_dir_all(&root).unwrap();
+    // Keep all 4,096 documents in a single 1 MiB posting block (32 LXP1 frames).
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+        max_block_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
+        pruning_min_postings: 128,
+        ..Default::default()
+    };
+    let documents: Vec<SearchDocument> = (0..4_096)
+        .map(|index| {
+            let body = if index < 20 {
+                // High-TF matches in frame 0 raise the Top-10 WAND floor early.
+                "alpha alpha alpha alpha alpha beta beta beta beta beta gamma gamma gamma gamma"
+                    .to_string()
+            } else if index % 64 == 0 {
+                // Sparse secondary matches later in the block.
+                "alpha beta filler words extra padding".to_string()
+            } else {
+                // Low-TF single-term noise across remaining 128-posting frames.
+                "alpha common filler padding text body words".to_string()
+            };
+            document(&format!("doc-{index:05}"), "", &body)
+        })
+        .collect();
+    let reader = LexicalProjectionWriter::new(config)
+        .write(
+            &root,
+            1,
+            None,
+            11,
+            13,
+            documents.iter(),
+            &SearchAnalyzerLexicon::empty(),
+        )
+        .unwrap();
+    let posting_blocks = reader
+        .manifest
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::Postings)
+        .count();
+    assert!(posting_blocks > 0);
+
+    let terms = BTreeSet::from(["alpha".to_string(), "beta".to_string(), "gamma".to_string()]);
+    let delta = LexicalMiniDelta::default();
+    let exhaustive = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: false,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    let pruned = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(pruned.report.scores, exhaustive.report.scores);
+    assert!(
+        pruned.report.blocks_skipped > 0,
+        "WAND pruning must skip undecoded frames/blocks"
+    );
+    assert!(
+        pruned.report.postings_visited < exhaustive.report.postings_visited,
+        "pruned={} exhaustive={}",
+        pruned.report.postings_visited,
+        exhaustive.report.postings_visited
+    );
+
+    // Direct multi-frame LXP1 span validation test: 4 frames x 128 postings = 512 postings
+    // in a single payload; decode_term_frames_with_spans validates all frames up-front and
+    // records per-frame bounds so seeking to ordinal 400 skips frames 0..3.
+    let mut multi_frame_payload = Vec::new();
+    for frame_idx in 0..4u64 {
+        let base = frame_idx * 128;
+        let frame_postings: Vec<posting_codec::Posting> = (0..128u64)
+            .map(|offset| posting_codec::Posting {
+                ordinal: base + offset,
+                tf: (frame_idx as u32) + 1,
+            })
+            .collect();
+        multi_frame_payload.extend_from_slice(&posting_codec::encode(&frame_postings).unwrap());
+    }
+    let mut decoded = Vec::new();
+    let mut spans = Vec::new();
+    decode_term_frames_with_spans(
+        &multi_frame_payload,
+        0,
+        512,
+        4_096,
+        &mut decoded,
+        &mut spans,
+    )
+    .unwrap();
+    assert_eq!(decoded.len(), 512);
+    assert_eq!(spans.len(), 4);
+    assert_eq!(
+        spans[3].bounds,
+        PostingBlockBounds {
+            last: 511,
+            max_tf: 4,
+        }
+    );
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pruned_query_fails_closed_on_corrupt_later_or_skipped_frame_with_valid_block_checksum() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let root = projection_root("corrupt-later-frame-valid-checksum");
+    fs::create_dir_all(&root).unwrap();
+    let config = LexicalProjectionConfig {
+        target_block_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+        max_block_bytes: NonZeroU64::new(2 * 1024 * 1024).unwrap(),
+        pruning_min_postings: 128,
+        ..Default::default()
+    };
+    let documents: Vec<SearchDocument> = (0..512)
+        .map(|index| {
+            let body = if index < 20 {
+                "alpha alpha alpha alpha alpha beta beta beta beta beta gamma gamma gamma gamma"
+                    .to_string()
+            } else {
+                "alpha common filler padding text body words".to_string()
+            };
+            document(&format!("doc-{index:05}"), "", &body)
+        })
+        .collect();
+    let mut reader = LexicalProjectionWriter::new(config)
+        .write(
+            &root,
+            1,
+            None,
+            11,
+            13,
+            documents.iter(),
+            &SearchAnalyzerLexicon::empty(),
+        )
+        .unwrap();
+
+    // Build a single multi-frame physical posting block (4 concatenated 128-posting
+    // LXP1 frames for "alpha", plus 1 frame each for "beta" and "gamma") so WAND
+    // pruning and skip_to exercise intra-block frame skipping over one physical block.
+    let mut alpha_frame_offsets = Vec::new();
+    let mut frames_payload = Vec::new();
+    let alpha_offset = frames_payload.len();
+    for frame_idx in 0..4u64 {
+        let base = frame_idx * 128;
+        let frame_postings: Vec<posting_codec::Posting> = (0..128u64)
+            .map(|i| {
+                let ordinal = base + i;
+                posting_codec::Posting {
+                    ordinal,
+                    tf: if ordinal < 20 { 5 } else { 1 },
+                }
+            })
+            .collect();
+        let encoded_frame = posting_codec::encode(&frame_postings).unwrap();
+        alpha_frame_offsets.push((frames_payload.len(), encoded_frame.len()));
+        frames_payload.extend_from_slice(&encoded_frame);
+    }
+    let beta_offset = frames_payload.len();
+    let beta_postings: Vec<posting_codec::Posting> = (0..20u64)
+        .map(|ordinal| posting_codec::Posting { ordinal, tf: 5 })
+        .collect();
+    frames_payload.extend_from_slice(&posting_codec::encode(&beta_postings).unwrap());
+    let gamma_offset = frames_payload.len();
+    let gamma_postings: Vec<posting_codec::Posting> = (0..20u64)
+        .map(|ordinal| posting_codec::Posting { ordinal, tf: 4 })
+        .collect();
+    frames_payload.extend_from_slice(&posting_codec::encode(&gamma_postings).unwrap());
+
+    let mut dict_builder = fst::MapBuilder::memory();
+    dict_builder
+        .insert("alpha", ((alpha_offset as u64) << 32) | 512u64)
+        .unwrap();
+    dict_builder
+        .insert("beta", ((beta_offset as u64) << 32) | 20u64)
+        .unwrap();
+    dict_builder
+        .insert("gamma", ((gamma_offset as u64) << 32) | 20u64)
+        .unwrap();
+    let dict_bytes = dict_builder.into_inner().unwrap();
+
+    let total_entries = 512 + 20 + 20;
+    let block_id = reader
+        .manifest
+        .blocks
+        .iter()
+        .map(|b| b.block_id)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut original = Vec::new();
+    encode_block_header(
+        &mut original,
+        reader.manifest.generation,
+        block_id,
+        BlockKind::Postings,
+        total_entries,
+    )
+    .unwrap();
+    original.extend_from_slice(&(dict_bytes.len() as u32).to_le_bytes());
+    original.extend_from_slice(&dict_bytes);
+    let payload_start = original.len();
+    original.extend_from_slice(&frames_payload);
+
+    let artifact_path = root.join(&reader.manifest.artifact_file);
+    let block_offset = fs::metadata(&artifact_path).unwrap().len();
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&artifact_path)
+            .unwrap();
+        file.seek(SeekFrom::Start(block_offset)).unwrap();
+        file.write_all(&original).unwrap();
+        file.sync_data().unwrap();
+    }
+    let descriptor = BlockDescriptor {
+        block_id,
+        kind: BlockKind::Postings,
+        offset: block_offset,
+        length: original.len() as u64,
+        checksum: checksum(&original),
+        entry_count: total_entries as u32,
+        min_key: "alpha".to_string(),
+        max_key: "gamma".to_string(),
+        ordinal_start: 0,
+    };
+    {
+        let reader_mut = Arc::get_mut(&mut reader).unwrap();
+        reader_mut
+            .manifest
+            .blocks
+            .retain(|b| b.kind != BlockKind::Postings);
+        reader_mut.manifest.blocks.push(descriptor);
+    }
+    let block_idx = reader.manifest.blocks.len() - 1;
+
+    // Sanity check: on the clean multi-frame block, pruned WAND skips frames 1..3
+    // and matches exhaustive scores, and skip_to(400) skips frames 0..3.
+    let terms = BTreeSet::from(["alpha".to_string(), "beta".to_string(), "gamma".to_string()]);
+    let delta = LexicalMiniDelta::default();
+    let exhaustive = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: false,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    let clean = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+    assert_eq!(clean.report.scores, exhaustive.report.scores);
+    assert!(
+        clean.report.blocks_skipped > 0,
+        "fixture must prune later frames under WAND"
+    );
+    {
+        let encoded = RefCell::new(PostingReadBuffer::default());
+        let mut stream = TermPostingStream::new(&reader, "alpha", &encoded);
+        stream.skip_to(400).unwrap();
+        assert_eq!(stream.peek_ordinal().unwrap(), Some(400));
+        assert_eq!(stream.blocks_skipped, 3);
+        assert_eq!(stream.postings_visited, 128);
+    }
+
+    let write_mutated_block = |corrupt_frame_index: usize, reader: &mut LexicalProjectionReader| {
+        let mut mutated = original.clone();
+        let (frame_rel, frame_len) = alpha_frame_offsets[corrupt_frame_index];
+        assert!(frame_len > 32, "target frame must have a non-empty payload");
+        // Corrupt only the frame's packed payload (byte 32+), leaving the 32-byte
+        // LXP1 header intact, and recompute the outer physical block checksum.
+        mutated[payload_start + frame_rel + 32] ^= 0xff;
+        reader.manifest.blocks[block_idx].checksum = checksum(&mutated);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&artifact_path)
+            .unwrap();
+        file.seek(SeekFrom::Start(block_offset)).unwrap();
+        file.write_all(&mutated).unwrap();
+        file.sync_data().unwrap();
+    };
+
+    // Case 1: corrupt frame 3 (a later frame skipped by WAND pruning) with a valid
+    // outer physical block checksum. The pruned Top-10 query must fail closed rather
+    // than returning partial top-k results.
+    write_mutated_block(3, Arc::get_mut(&mut reader).unwrap());
+    let pruned_err = reader
+        .score_terms_with_stable_filter(
+            &terms,
+            ScoringInputs {
+                delta: &delta,
+                max_term_bytes: reader.config.max_term_bytes,
+                retained_score_limit: Some(10),
+                complete_candidate_limit: None,
+                global_statistics: None,
+                prune_blocks: true,
+                context: None,
+                posting_cache: None,
+            },
+            |_| Ok(true),
+        )
+        .err()
+        .expect("pruned query must fail closed on corrupt later frame");
+    assert!(
+        pruned_err
+            .to_string()
+            .contains("invalid lexical posting frame"),
+        "unexpected error: {pruned_err}"
+    );
+
+    // Case 2: corrupt frame 1 (a leading frame that skip_to(400) jumps past) with a
+    // valid outer physical block checksum. Seeking past frame 1 into the block must
+    // still fail closed.
+    write_mutated_block(1, Arc::get_mut(&mut reader).unwrap());
+    let encoded = RefCell::new(PostingReadBuffer::default());
+    let mut stream = TermPostingStream::new(&reader, "alpha", &encoded);
+    let seek_err = stream
+        .skip_to(400)
+        .expect_err("skip_to must fail closed when a skipped leading frame is corrupt");
+    assert!(
+        seek_err
+            .to_string()
+            .contains("invalid lexical posting frame"),
+        "unexpected error: {seek_err}"
+    );
+
+    drop(stream);
+    drop(reader);
+    fs::remove_dir_all(root).unwrap();
+}

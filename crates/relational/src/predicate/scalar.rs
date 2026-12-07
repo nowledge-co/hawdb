@@ -11,6 +11,7 @@ use hawdb_storage::relational::{
 };
 
 /// Bound once; evaluation borrows leaves and keeps numeric results inline.
+#[derive(Clone)]
 pub(super) enum Scalar {
     Column(usize, RelationalScalarType),
     Value(RelationalValue),

@@ -5,10 +5,13 @@
 """Portable refusal controls; simulator behavior is owned by Swift Apple CI."""
 
 import importlib.util
+import json
 from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 SPEC = importlib.util.spec_from_file_location(
     "build_apple", Path(__file__).with_name("build-apple.py")
@@ -31,6 +34,51 @@ class ApplePackagingTests(unittest.TestCase):
         for output in ["", "native-static-libs: -framework", "native-static-libs: -Wl,-something"]:
             with self.subTest(output=output), self.assertRaises(ValueError):
                 BUILD.link_settings(output)
+
+    def test_cached_json_diagnostics_preserve_native_link_settings(self):
+        output = json.dumps({"message": "native-static-libs: -lSystem -framework Security"})
+        self.assertEqual(BUILD.compiler_link_settings(output), [
+            ("linkedLibrary", "System"), ("linkedFramework", "Security"),
+        ])
+        for refused in ["", json.dumps({"message": "unrelated warning"})]:
+            with self.subTest(output=refused), self.assertRaises(ValueError):
+                BUILD.compiler_link_settings(refused)
+
+    def test_bazel_cache_hit_reads_declared_diagnostics_not_console(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "evidence"
+            work.mkdir()
+            (root / "libhawdb_ffi.a").write_bytes(b"archive")
+            (root / "compile.json").write_text(json.dumps({
+                "message": "native-static-libs: -lSystem -liconv",
+            }))
+            cached = SimpleNamespace(stdout="INFO: cached action\n", check_returncode=lambda: None)
+            with patch.object(BUILD, "ROOT", root), \
+                 patch.object(BUILD.subprocess, "run", return_value=cached) as compile_run, \
+                 patch.object(BUILD, "run", side_effect=[
+                     SimpleNamespace(stdout="libhawdb_ffi.a\n"),
+                     SimpleNamespace(stdout="compile.json\n"),
+                 ]) as query:
+                archive, settings = BUILD.build_bazel_slice("aarch64-apple-ios-sim", work)
+            self.assertEqual(archive.read_bytes(), b"archive")
+            self.assertEqual(settings, [("linkedLibrary", "System"), ("linkedLibrary", "iconv")])
+            self.assertIn("--config=release", compile_run.call_args.args[0])
+            self.assertIn("--platforms=//bindings/swift:aarch64-apple-ios-sim", compile_run.call_args.args[0])
+            self.assertIn("--output_groups=rustc_output", query.call_args.args)
+            self.assertTrue((work / "aarch64-apple-ios-sim.rustc.json").is_file())
+
+    def test_ambiguous_empty_or_missing_archive_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(BUILD, "ROOT", Path(directory)):
+            root = Path(directory)
+            (root / "one.a").write_bytes(b"archive")
+            (root / "empty.a").touch()
+            for output in ["", "missing.a", "empty.a", "one.a\none.a"]:
+                with self.subTest(output=output), self.assertRaises(ValueError):
+                    BUILD.one_artifact(output, ".a")
+            self.assertEqual(BUILD.one_artifact("one.a", ".a"), root / "one.a")
+        with self.assertRaises(ValueError):
+            BUILD.bazel_options("aarch64-apple-darwin")
 
     def fixture(self, root):
         libraries = [
