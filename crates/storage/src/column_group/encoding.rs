@@ -33,8 +33,7 @@ pub const MAX_CHUNK_ROWS: u32 = 1 << 24;
 /// Hard ceiling on a decompressed chunk body.
 pub const MAX_CHUNK_BODY_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard ceiling on materialized bytes (`Vec<Value>` slots + cloned/duplicated
-/// per-row heap payloads) produced by amplifying codecs (`Const`, `HexString`,
-/// `StringDiff`, `StringPrefix`).
+/// per-row heap payloads) produced by any decoded `Value` chunk.
 pub const MAX_CHUNK_DECODED_BYTES: u64 = MAX_CHUNK_BODY_BYTES;
 /// Bodies smaller than this are never worth compressing.
 const MIN_COMPRESS_BYTES: usize = 64;
@@ -146,6 +145,13 @@ pub fn encode_chunk_body(
         .iter()
         .filter(|value| !matches!(value, Value::Null))
         .collect::<Vec<_>>();
+    let mut total_heap_bytes = 0u64;
+    for value in &dense {
+        total_heap_bytes = total_heap_bytes
+            .checked_add(scalar_heap_bytes(value))
+            .ok_or_else(|| unsupported("chunk decoded footprint overflows".to_string()))?;
+    }
+    validate_writable_decoded_bytes(values.len(), total_heap_bytes, "chunk")?;
     let value_count = dense.len() as u32;
     let payload = match encoding {
         ChunkEncoding::PlainInt => encode_plain_int(&dense)?,
@@ -223,6 +229,7 @@ pub(super) fn encode_chunk_auto_with_encoder(
             ))
         })?;
     let stats = ColumnProfile::scan(values)?;
+    validate_writable_decoded_bytes(values.len(), stats.total_heap_bytes, "chunk")?;
     if stats.dense.is_empty() {
         let body = assemble_chunk_body(values, row_count, 0, &[]);
         return finish_chunk(ChunkEncoding::PlainInt, body, compress, encoder);
@@ -251,19 +258,20 @@ pub fn decode_chunk(
     };
     let mut cursor = Cursor::new(body);
     let (row_count, value_count, validity) = read_chunk_prelude(&mut cursor)?;
+    validate_readable_decoded_bytes(row_count, 0, "chunk")?;
     let dense = match encoding {
         ChunkEncoding::PlainInt => decode_plain_int(&mut cursor, value_count)?,
         ChunkEncoding::PlainFloat => decode_plain_float(&mut cursor, value_count)?,
         ChunkEncoding::BoolBitmap => decode_bool_bitmap(&mut cursor, value_count)?,
-        ChunkEncoding::Dictionary => decode_dictionary(&mut cursor, value_count)?,
-        ChunkEncoding::RunLength => decode_run_length(&mut cursor, value_count)?,
+        ChunkEncoding::Dictionary => decode_dictionary(&mut cursor, row_count, value_count)?,
+        ChunkEncoding::RunLength => decode_run_length(&mut cursor, row_count, value_count)?,
         ChunkEncoding::BitPackedInt => decode_bit_packed_int(&mut cursor, value_count)?,
-        ChunkEncoding::StringTable => decode_string_table(&mut cursor, value_count)?,
-        ChunkEncoding::ByteTable => decode_binary_table(&mut cursor, value_count)?,
-        ChunkEncoding::Const => decode_const(&mut cursor, value_count)?,
-        ChunkEncoding::HexString => decode_hex_string(&mut cursor, value_count)?,
-        ChunkEncoding::StringDiff => decode_string_diff(&mut cursor, value_count)?,
-        ChunkEncoding::StringPrefix => decode_string_prefix(&mut cursor, value_count)?,
+        ChunkEncoding::StringTable => decode_string_table(&mut cursor, row_count, value_count)?,
+        ChunkEncoding::ByteTable => decode_binary_table(&mut cursor, row_count, value_count)?,
+        ChunkEncoding::Const => decode_const(&mut cursor, row_count, value_count)?,
+        ChunkEncoding::HexString => decode_hex_string(&mut cursor, row_count, value_count)?,
+        ChunkEncoding::StringDiff => decode_string_diff(&mut cursor, row_count, value_count)?,
+        ChunkEncoding::StringPrefix => decode_string_prefix(&mut cursor, row_count, value_count)?,
     };
     cursor.expect_exhausted("chunk payload")?;
     debug_assert_eq!(dense.len(), value_count as usize);
@@ -586,6 +594,7 @@ struct ColumnProfile<'a> {
     max_int: i64,
     total_string_bytes: usize,
     total_binary_bytes: usize,
+    total_heap_bytes: u64,
     run_count: usize,
     run_scalar_bytes: usize,
 }
@@ -603,6 +612,7 @@ impl<'a> ColumnProfile<'a> {
         let mut max_int = i64::MIN;
         let mut total_string_bytes = 0usize;
         let mut total_binary_bytes = 0usize;
+        let mut total_heap_bytes = 0u64;
         let mut run_count = 0usize;
         let mut run_scalar_bytes = 0usize;
         let mut first: Option<&Value> = None;
@@ -638,6 +648,12 @@ impl<'a> ColumnProfile<'a> {
                     all_bool = false;
                     all_binary = false;
                     total_string_bytes = total_string_bytes.saturating_add(s.len());
+                    total_heap_bytes =
+                        total_heap_bytes
+                            .checked_add(s.len() as u64)
+                            .ok_or_else(|| {
+                                unsupported("chunk decoded footprint overflows".to_string())
+                            })?;
                 }
                 Value::Binary(b) => {
                     all_int = false;
@@ -645,6 +661,12 @@ impl<'a> ColumnProfile<'a> {
                     all_bool = false;
                     all_string = false;
                     total_binary_bytes = total_binary_bytes.saturating_add(b.len());
+                    total_heap_bytes =
+                        total_heap_bytes
+                            .checked_add(b.len() as u64)
+                            .ok_or_else(|| {
+                                unsupported("chunk decoded footprint overflows".to_string())
+                            })?;
                 }
                 Value::Uuid(_) => {
                     all_int = false;
@@ -703,6 +725,7 @@ impl<'a> ColumnProfile<'a> {
             max_int,
             total_string_bytes,
             total_binary_bytes,
+            total_heap_bytes,
             run_count,
             run_scalar_bytes,
         })
@@ -724,16 +747,8 @@ fn select_and_encode(
     let mut best_size = usize::MAX;
     let mut best_plan: Option<SelectedPlan> = None;
 
-    // 1. Const is optimal whenever all non-null values are identical and the
-    //    decoded footprint stays within the decode amplification ceiling.
-    if stats.all_equal
-        && validate_writable_decoded_bytes(
-            dense.len(),
-            (dense.len() as u64).saturating_mul(scalar_heap_bytes(dense[0])),
-            "const",
-        )
-        .is_ok()
-    {
+    // 1. Const is optimal whenever all non-null values are identical.
+    if stats.all_equal {
         let const_size = scalar_encoded_len(dense[0])?;
         best_size = const_size;
         best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::Const));
@@ -803,15 +818,7 @@ fn select_and_encode(
     }
 
     // 5. Specialized UTF-8 string encodings: HexString, StringDiff, StringPrefix.
-    if stats.all_string
-        && !stats.all_equal
-        && validate_writable_decoded_bytes(
-            dense.len(),
-            stats.total_string_bytes as u64,
-            "specialized string",
-        )
-        .is_ok()
-    {
+    if stats.all_string && !stats.all_equal {
         if let Some(hex_plan) = HexStringPlan::build(dense)?
             && hex_plan.payload_len() < best_size
         {
@@ -1055,7 +1062,11 @@ fn encode_dictionary(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     DictPlan::build(dense)?.encode()
 }
 
-fn decode_dictionary(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+fn decode_dictionary(
+    cursor: &mut Cursor<'_>,
+    row_count: u32,
+    count: u32,
+) -> Result<Vec<Value>, ColumnGroupError> {
     let table_len = cursor.read_u32("dictionary table length")?;
     if table_len > count && !(count == 0 && table_len == 0) {
         return Err(corrupt(format!(
@@ -1067,16 +1078,23 @@ fn decode_dictionary(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
         .collect::<Result<Vec<_>, _>>()?;
     let width = cursor.read_u8("dictionary code width")?;
     let codes = unpack_values(cursor, width, count as usize, "dictionary codes")?;
-    codes
-        .into_iter()
-        .map(|code| {
-            usize::try_from(code)
-                .ok()
-                .and_then(|code| table.get(code))
-                .cloned()
-                .ok_or_else(|| corrupt(format!("dictionary code {code} is out of range")))
-        })
-        .collect()
+    let mut total_payload = 0u64;
+    for &code in &codes {
+        let entry = usize::try_from(code)
+            .ok()
+            .and_then(|idx| table.get(idx))
+            .ok_or_else(|| corrupt(format!("dictionary code {code} is out of range")))?;
+        total_payload = total_payload
+            .checked_add(scalar_heap_bytes(entry))
+            .ok_or_else(|| corrupt("dictionary decoded size overflows".to_string()))?;
+    }
+    validate_readable_decoded_bytes(row_count, total_payload, "dictionary")?;
+    let mut out = Vec::with_capacity(codes.len());
+    for code in codes {
+        let entry = &table[code as usize];
+        out.push(entry.clone());
+    }
+    Ok(out)
 }
 
 fn encode_run_length(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
@@ -1104,7 +1122,11 @@ fn encode_run_length(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     Ok(payload)
 }
 
-fn decode_run_length(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+fn decode_run_length(
+    cursor: &mut Cursor<'_>,
+    row_count: u32,
+    count: u32,
+) -> Result<Vec<Value>, ColumnGroupError> {
     let run_count = cursor.read_u32("run-length run count")?;
     if run_count > count {
         return Err(corrupt(format!(
@@ -1112,6 +1134,7 @@ fn decode_run_length(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
         )));
     }
     let mut values = Vec::with_capacity(count as usize);
+    let mut decoded_payload = 0u64;
     for _ in 0..run_count {
         let length = cursor.read_u32("run length")?;
         let value = decode_scalar(cursor)?;
@@ -1125,6 +1148,13 @@ fn decode_run_length(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
                 "run-length chunk overflows its declared {count} values"
             )));
         }
+        let run_payload = u64::from(length)
+            .checked_mul(scalar_heap_bytes(&value))
+            .ok_or_else(|| corrupt("run-length decoded size overflows".to_string()))?;
+        decoded_payload = decoded_payload
+            .checked_add(run_payload)
+            .ok_or_else(|| corrupt("run-length decoded size overflows".to_string()))?;
+        validate_readable_decoded_bytes(row_count, decoded_payload, "run-length")?;
         values.extend(std::iter::repeat_n(value, length as usize));
     }
     if values.len() != count as usize {
@@ -1213,6 +1243,7 @@ fn encode_string_table(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
 
 fn decode_string_table(
     cursor: &mut Cursor<'_>,
+    row_count: u32,
     count: u32,
 ) -> Result<Vec<Value>, ColumnGroupError> {
     let mut offsets = Vec::with_capacity(count as usize + 1);
@@ -1220,6 +1251,7 @@ fn decode_string_table(
         offsets.push(cursor.read_u32("string table offset")?);
     }
     let total = *offsets.last().expect("offsets holds count + 1 entries");
+    validate_readable_decoded_bytes(row_count, u64::from(total), "string table")?;
     let bytes = cursor.read_bytes(total as usize, "string table bytes")?;
     offsets
         .windows(2)
@@ -1263,6 +1295,7 @@ fn encode_binary_table(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
 
 fn decode_binary_table(
     cursor: &mut Cursor<'_>,
+    row_count: u32,
     count: u32,
 ) -> Result<Vec<Value>, ColumnGroupError> {
     let mut offsets = Vec::with_capacity(count as usize + 1);
@@ -1270,6 +1303,7 @@ fn decode_binary_table(
         offsets.push(cursor.read_u32("byte table offset")?);
     }
     let total = *offsets.last().expect("offsets holds count + 1 entries");
+    validate_readable_decoded_bytes(row_count, u64::from(total), "byte table")?;
     let bytes = cursor.read_bytes(total as usize, "byte table bytes")?;
     offsets
         .windows(2)
@@ -1308,16 +1342,20 @@ fn encode_const(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     Ok(payload)
 }
 
-fn decode_const(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+fn decode_const(
+    cursor: &mut Cursor<'_>,
+    row_count: u32,
+    count: u32,
+) -> Result<Vec<Value>, ColumnGroupError> {
     if count == 0 {
         return Ok(Vec::new());
     }
-    validate_readable_decoded_bytes(count, 0, "const")?;
+    validate_readable_decoded_bytes(row_count, 0, "const")?;
     let value = decode_scalar(cursor)?;
     let payload_bytes = u64::from(count)
         .checked_mul(scalar_heap_bytes(&value))
         .ok_or_else(|| corrupt("const decoded size overflows".to_string()))?;
-    validate_readable_decoded_bytes(count, payload_bytes, "const")?;
+    validate_readable_decoded_bytes(row_count, payload_bytes, "const")?;
     Ok(vec![value; count as usize])
 }
 
@@ -1496,11 +1534,15 @@ fn encode_hex_string(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     Ok(plan.encode(dense))
 }
 
-fn decode_hex_string(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+fn decode_hex_string(
+    cursor: &mut Cursor<'_>,
+    row_count: u32,
+    count: u32,
+) -> Result<Vec<Value>, ColumnGroupError> {
     if count == 0 {
         return Ok(Vec::new());
     }
-    validate_readable_decoded_bytes(count, 0, "hex string")?;
+    validate_readable_decoded_bytes(row_count, 0, "hex string")?;
     let alphabet_len = usize::from(cursor.read_u8("hex string alphabet length")?);
     if alphabet_len > 16 {
         return Err(corrupt(format!(
@@ -1521,7 +1563,7 @@ fn decode_hex_string(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
         offsets.push(offset);
     }
     let total = *offsets.last().expect("offsets holds count + 1 entries") as usize;
-    validate_readable_decoded_bytes(count, total as u64, "hex string")?;
+    validate_readable_decoded_bytes(row_count, total as u64, "hex string")?;
     let packed = cursor.read_bytes(total.div_ceil(2), "hex string nibbles")?;
     let bytes = decode_nibbles(packed, total, alphabet, "hex string")?;
     offsets
@@ -1721,7 +1763,11 @@ fn encode_string_diff(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     Ok(plan.encode(dense))
 }
 
-fn decode_string_diff(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, ColumnGroupError> {
+fn decode_string_diff(
+    cursor: &mut Cursor<'_>,
+    row_count: u32,
+    count: u32,
+) -> Result<Vec<Value>, ColumnGroupError> {
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -1734,7 +1780,7 @@ fn decode_string_diff(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>,
     let decoded_payload = u64::from(count)
         .checked_mul(string_len as u64)
         .ok_or_else(|| corrupt("string diff decoded size overflows".to_string()))?;
-    validate_readable_decoded_bytes(count, decoded_payload, "string diff")?;
+    validate_readable_decoded_bytes(row_count, decoded_payload, "string diff")?;
     let descriptor_count = usize::from(cursor.read_u8("string diff descriptor count")?);
     let descriptors = cursor.read_bytes(descriptor_count, "string diff descriptors")?;
     let mut total_len = 0usize;
@@ -1989,12 +2035,13 @@ fn encode_string_prefix(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
 
 fn decode_string_prefix(
     cursor: &mut Cursor<'_>,
+    row_count: u32,
     count: u32,
 ) -> Result<Vec<Value>, ColumnGroupError> {
     if count == 0 {
         return Ok(Vec::new());
     }
-    validate_readable_decoded_bytes(count, 0, "string prefix")?;
+    validate_readable_decoded_bytes(row_count, 0, "string prefix")?;
     let prefix_len = usize::from(cursor.read_u16("string prefix length")?);
     if prefix_len == 0 {
         return Err(corrupt(
@@ -2023,7 +2070,7 @@ fn decode_string_prefix(
             .ok_or_else(|| corrupt("string prefix decoded size overflows".to_string()))?;
         common_lens.push(len);
     }
-    validate_readable_decoded_bytes(count, total_common, "string prefix")?;
+    validate_readable_decoded_bytes(row_count, total_common, "string prefix")?;
     let mut offsets = Vec::with_capacity(count as usize + 1);
     let mut prev = 0u32;
     for index in 0..=count {
@@ -2040,7 +2087,7 @@ fn decode_string_prefix(
     let total_payload = total_common
         .checked_add(total_suffix as u64)
         .ok_or_else(|| corrupt("string prefix decoded size overflows".to_string()))?;
-    validate_readable_decoded_bytes(count, total_payload, "string prefix")?;
+    validate_readable_decoded_bytes(row_count, total_payload, "string prefix")?;
     let decoded_suffix;
     let suffix_bytes: &[u8] = if alphabet_len == 0 {
         cursor.read_bytes(total_suffix, "string prefix suffix bytes")?
@@ -3048,5 +3095,73 @@ mod tests {
             let err = decode_chunk(&body, ChunkEncoding::StringPrefix, false).unwrap_err();
             assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
         }
+
+        // 6. RunLength with a single run repeating a 100 KiB string 4,096 times (~409.6 MiB).
+        {
+            let count = 4_096u32;
+            let mut body = build_all_valid_prelude(count);
+            body.extend(1u32.to_le_bytes()); // run_count = 1
+            body.extend(count.to_le_bytes()); // run length = 4,096
+            let big = Value::String("r".repeat(100 * 1024));
+            encode_scalar(&big, &mut body).unwrap();
+            let err = decode_chunk(&body, ChunkEncoding::RunLength, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
+
+        // 7. Dictionary with 1 entry of 100 KiB string referenced 4,096 times (~409.6 MiB).
+        {
+            let count = 4_096u32;
+            let mut body = build_all_valid_prelude(count);
+            body.extend(1u32.to_le_bytes()); // table_len = 1
+            let big = Value::String("d".repeat(100 * 1024));
+            encode_scalar(&big, &mut body).unwrap();
+            body.push(0); // width = 0 (all codes 0)
+            let err = decode_chunk(&body, ChunkEncoding::Dictionary, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn encode_chunk_auto_enforces_decoded_footprint_consistently_across_all_codecs() {
+        // 4,096 identical 100 KiB strings (~409.6 MiB materialized > 256 MiB ceiling):
+        // auto selection must refuse with Unsupported rather than bypassing Const via
+        // RunLength or Dictionary.
+        let identical = vec![Value::String("a".repeat(100 * 1024)); 4_096];
+        for compress in [false, true] {
+            let err = encode_chunk_auto(&identical, compress).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+        }
+        for encoding in [
+            ChunkEncoding::Const,
+            ChunkEncoding::RunLength,
+            ChunkEncoding::Dictionary,
+        ] {
+            let err = encode_chunk_with(&identical, encoding, false).unwrap_err();
+            assert!(
+                matches!(err, ColumnGroupError::Unsupported(_)),
+                "{encoding:?}: {err:?}"
+            );
+        }
+
+        // 4,096 alternating 100 KiB strings (2 distinct values -> Dictionary candidate):
+        // auto selection and explicit Dictionary encoding must both refuse consistently.
+        let s0 = Value::String("a".repeat(100 * 1024));
+        let s1 = Value::String("b".repeat(100 * 1024));
+        let alternating: Vec<Value> = (0..4_096)
+            .map(|i| if i % 2 == 0 { s0.clone() } else { s1.clone() })
+            .collect();
+        let err = encode_chunk_auto(&alternating, false).unwrap_err();
+        assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+        let err = encode_chunk_with(&alternating, ChunkEncoding::Dictionary, false).unwrap_err();
+        assert!(matches!(err, ColumnGroupError::Unsupported(_)), "{err:?}");
+
+        // Within-budget repeated and alternating strings still round-trip cleanly via auto.
+        let small_identical = vec![Value::String("ok-payload-".repeat(8)); 128];
+        let encoded = encode_chunk_auto(&small_identical, true).unwrap();
+        assert_eq!(encoded.encoding, ChunkEncoding::Const);
+        assert_eq!(
+            decode_chunk(&encoded.bytes, encoded.encoding, encoded.compressed).unwrap(),
+            small_identical
+        );
     }
 }
