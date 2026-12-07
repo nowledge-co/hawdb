@@ -46,6 +46,7 @@ pub(super) unsafe fn run_four<const EUCLIDEAN: bool>(
         )
     };
     let exponent = vdupq_n_u32(0x7f80_0000);
+    let mut any_invalid = vdupq_n_u32(0);
     let is_invalid =
         |value: float32x4_t| vceqq_u32(vandq_u32(vreinterpretq_u32_f32(value), exponent), exponent);
     let mut index = 0;
@@ -65,9 +66,7 @@ pub(super) unsafe fn run_four<const EUCLIDEAN: bool>(
             ),
             is_invalid(l),
         );
-        if vmaxvq_u32(invalid) != 0 {
-            return false;
-        }
+        any_invalid = vorrq_u32(any_invalid, invalid);
         // Transpose pairs (r0, r1) and (r2, r3) so low/high halves feed
         // vcvt_f64_f32 / vcvt_high_f64_f32 directly without a second shuffle stage:
         //   t0 = [r0[0], r1[0], r0[2], r1[2]], t2 = [r2[0], r3[0], r2[2], r3[2]]
@@ -118,6 +117,9 @@ pub(super) unsafe fn run_four<const EUCLIDEAN: bool>(
         }
         index += 4;
     }
+    if vmaxvq_u32(any_invalid) != 0 {
+        return false;
+    }
     // SAFETY: each two-element slice holds one float64x2_t register.
     unsafe {
         vst1q_f64(first.as_mut_ptr(), first_lo);
@@ -162,6 +164,7 @@ unsafe fn run_mode<const MODE: u8>(left: Input<'_>, right: Input<'_>, sums: &mut
     let mut left_norm = sums.left;
     let mut squared = sums.squared;
     let exponent4 = vdupq_n_u32(0x7f80_0000);
+    let mut any_invalid = vdupq_n_u32(0);
     while index + 4 <= left.len() {
         // SAFETY: complete four-coordinate unaligned loads are inside both inputs.
         let (l, r) = unsafe {
@@ -174,9 +177,7 @@ unsafe fn run_mode<const MODE: u8>(left: Input<'_>, right: Input<'_>, sums: &mut
             vceqq_u32(vandq_u32(vreinterpretq_u32_f32(l), exponent4), exponent4),
             vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r), exponent4), exponent4),
         );
-        if vmaxvq_u32(invalid) != 0 {
-            return false;
-        }
+        any_invalid = vorrq_u32(any_invalid, invalid);
         let halves = [
             (vcvt_f64_f32(vget_low_f32(l)), vcvt_f64_f32(vget_low_f32(r))),
             (vcvt_high_f64_f32(l), vcvt_high_f64_f32(r)),
@@ -201,6 +202,9 @@ unsafe fn run_mode<const MODE: u8>(left: Input<'_>, right: Input<'_>, sums: &mut
             }
         }
         index += 4;
+    }
+    if vmaxvq_u32(any_invalid) != 0 {
+        return false;
     }
     if MODE == 0 || MODE == 1 {
         sums.dot = vgetq_lane_f64::<0>(pair);
