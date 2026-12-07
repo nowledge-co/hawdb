@@ -237,12 +237,35 @@ pub(super) struct StagedDirectoryLease {
 }
 
 impl StagedDirectoryLease {
-    pub(super) fn acquire(slot: &Arc<std::sync::Mutex<Option<PathBuf>>>, path: PathBuf) -> Self {
-        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
-        Self {
-            slot: Arc::clone(slot),
+    /// Runs atomic staging-directory creation while holding the custody slot
+    /// mutex and publishes custody only after creation succeeds (#2274).
+    ///
+    /// Holding the slot mutex across `create()` prevents both races:
+    /// - If a leaked same-generation `.checkpoint.<gen>.prepare` already
+    ///   exists, `create()` fails and the slot stays `None` throughout, so a
+    ///   scanner can never attribute that leaked directory to this owner.
+    /// - If `create()` succeeds, any scanner sampling the slot after seeing
+    ///   the new directory on disk blocks until `Some(reported)` is stored,
+    ///   preventing unreported-creation false positives.
+    pub(super) fn create_with<F, E>(
+        slot: &Arc<std::sync::Mutex<Option<PathBuf>>>,
+        create: F,
+    ) -> std::result::Result<(PathBuf, Self), E>
+    where
+        F: FnOnce() -> std::result::Result<PathBuf, E>,
+    {
+        let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+        let path = create()?;
+        let reported = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        *guard = Some(reported.clone());
+        drop(guard);
+        Ok((
             path,
-        }
+            Self {
+                slot: Arc::clone(slot),
+                path: reported,
+            },
+        ))
     }
 }
 

@@ -1343,12 +1343,14 @@ impl GraphStore {
             } else {
                 None
             };
-            let expected_path = durable.checkpoint_staging_path(generation);
-            let staging_lease = plan
-                .staging_slot
-                .as_ref()
-                .map(|slot| durable::StagedDirectoryLease::acquire(slot, expected_path));
-            let path = durable.prepare_checkpoint_staging(generation)?;
+            let (path, staging_lease) = if let Some(slot) = plan.staging_slot.as_ref() {
+                let (path, lease) = durable::StagedDirectoryLease::create_with(slot, || {
+                    durable.prepare_checkpoint_staging(generation)
+                })?;
+                (path, Some(lease))
+            } else {
+                (durable.prepare_checkpoint_staging(generation)?, None)
+            };
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
