@@ -228,9 +228,21 @@ export async function openOpfsStore({
   let closed = false;
   let generation = 0n;
   let activeSlot = null;
+  let salvagedReadOnly = false;
 
   function ensureOpen() {
     if (closed) throw new Error("OPFS store is closed.");
+  }
+
+  function readVerifiedSlot(record) {
+    const slotBytes = readHandleBytes(slotHandles[record.activeSlot]);
+    if (
+      slotBytes.byteLength === record.payloadLength &&
+      crc32(slotBytes) === record.payloadCrc32
+    ) {
+      return slotBytes;
+    }
+    return null;
   }
 
   return {
@@ -243,13 +255,17 @@ export async function openOpfsStore({
     get closed() {
       return closed;
     },
-    load() {
+    get readOnly() {
+      return salvagedReadOnly;
+    },
+    load({ allowSalvagePrevious = false } = {}) {
       ensureOpen();
       const manifestBytes = readHandleBytes(manifestHandle);
       if (manifestBytes.byteLength === 0) {
         generation = 0n;
         activeSlot = null;
-        return { snapshot: null, generation, activeSlot };
+        salvagedReadOnly = false;
+        return { snapshot: null, generation, activeSlot, salvaged: false };
       }
 
       const candidates = [];
@@ -265,25 +281,83 @@ export async function openOpfsStore({
         left.generation === right.generation ? 0 : (right.generation > left.generation ? 1 : -1)
       ));
 
-      for (const candidate of candidates) {
-        const slotBytes = readHandleBytes(slotHandles[candidate.activeSlot]);
-        if (
-          slotBytes.byteLength === candidate.payloadLength &&
-          crc32(slotBytes) === candidate.payloadCrc32
-        ) {
-          generation = candidate.generation;
-          activeSlot = candidate.activeSlot;
-          return { snapshot: slotBytes, generation, activeSlot };
+      if (candidates.length === 0) {
+        const error = new Error(
+          "OPFS manifest is non-empty, but no valid manifest record could be decoded. " +
+            "Data was not wiped; choose Clear OPFS to reset persistent storage.",
+        );
+        error.code = "OPFS_MANIFEST_CORRUPT";
+        throw error;
+      }
+
+      const newest = candidates[0];
+      const newestBytes = readVerifiedSlot(newest);
+      if (newestBytes !== null) {
+        generation = newest.generation;
+        activeSlot = newest.activeSlot;
+        salvagedReadOnly = false;
+        return { snapshot: newestBytes, generation, activeSlot, salvaged: false };
+      }
+
+      // The newest checksum-valid manifest record points to a missing, truncated,
+      // or corrupt slot. Never silently open an older generation because corruption
+      // of an acknowledged generation cannot be distinguished from a torn write.
+      let validOlder = null;
+      for (const older of candidates.slice(1)) {
+        const olderBytes = readVerifiedSlot(older);
+        if (olderBytes !== null) {
+          validOlder = { record: older, bytes: olderBytes };
+          break;
         }
       }
 
-      throw new Error(
-        "OPFS manifest is non-empty, but no valid snapshot slot could be recovered. " +
-          "Data was not wiped; choose Clear OPFS to reset persistent storage.",
+      if (allowSalvagePrevious) {
+        if (!validOlder) {
+          const error = new Error(
+            `OPFS generation ${newest.generation} (${SLOT_FILENAMES[newest.activeSlot]}) failed validation ` +
+              "and no valid older snapshot is available to salvage. Both slots and manifest were retained.",
+          );
+          error.code = "OPFS_NO_SALVAGEABLE_SNAPSHOT";
+          error.failedGeneration = newest.generation.toString();
+          error.failedSlot = newest.activeSlot;
+          throw error;
+        }
+        generation = validOlder.record.generation;
+        activeSlot = validOlder.record.activeSlot;
+        salvagedReadOnly = true;
+        return {
+          snapshot: validOlder.bytes,
+          generation,
+          activeSlot,
+          salvaged: true,
+          readOnly: true,
+          corruptGeneration: newest.generation,
+        };
+      }
+
+      const salvageHint = validOlder
+        ? ` Older generation ${validOlder.record.generation} is intact and can only be opened via explicit read-only salvage.`
+        : " No older valid snapshot is available.";
+      const error = new Error(
+        `OPFS published generation ${newest.generation} (${SLOT_FILENAMES[newest.activeSlot]}) failed payload validation. ` +
+          `Refusing to silently fall back to an older generation; both slots and manifest were retained.${salvageHint}`,
       );
+      error.code = "OPFS_NEWEST_SLOT_CORRUPT";
+      error.failedGeneration = newest.generation.toString();
+      error.failedSlot = newest.activeSlot;
+      error.salvageableGeneration = validOlder ? validOlder.record.generation.toString() : null;
+      throw error;
     },
     commit(snapshotBytes) {
       ensureOpen();
+      if (salvagedReadOnly) {
+        const error = new Error(
+          "OPFS store is open in explicit read-only salvage mode to preserve corrupt newer generation artifacts. " +
+            "Copy out recovered data or choose Clear OPFS before writing.",
+        );
+        error.code = "OPFS_SALVAGE_READ_ONLY";
+        throw error;
+      }
       if (!(snapshotBytes instanceof Uint8Array)) {
         throw new Error("OPFS commit expects a Uint8Array snapshot.");
       }

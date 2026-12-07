@@ -29,7 +29,9 @@ conditional `304` without `Content-Length`, and `406 Not Acceptable` for
 playground, packager, or `docs/WASM.md`. It covers queued initialization,
 fail-closed traps, `application/wasm` streaming vs `arrayBuffer()` fallback,
 cached `WebAssembly.Module` reuse, `EventTarget` Workers, a real Node
-`worker_threads` round-trip, dual-slot OPFS commits and torn-slot recovery,
+`worker_threads` round-trip, dual-slot OPFS commits, fail-closed reopen on
+corrupt newer slot with artifact retention and explicit read-only salvage,
+torn manifest-record recovery,
 Chrome `NoModificationAllowedError` / Safari `InvalidStateError` lock retries,
 Cleanup Worker directory isolation, Web Locks single-writer exclusion across
 `close()` and `discard()`, and `commitEpoch`-gated OPFS commits in

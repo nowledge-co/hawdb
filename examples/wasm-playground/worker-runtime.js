@@ -27,8 +27,15 @@ export function createQueryHandler({
   let storageMode = "memory";
   let store;
   let restoredFromStore = false;
+  let salvagedFromStore = false;
+  let corruptGeneration = null;
   let storeGeneration = 0n;
   let queue = Promise.resolve();
+
+  function captureFailure(error) {
+    if (error instanceof Error) return error;
+    return new Error(String(error));
+  }
 
   function closeStoreQuietly() {
     if (!store) return;
@@ -41,7 +48,7 @@ export function createQueryHandler({
     }
   }
 
-  function ensureReady({ compiledModule, storage, directory } = {}) {
+  function ensureReady({ compiledModule, storage, directory, recoverOlder = false } = {}) {
     if (!ready) {
       const requestedStorage = storage ?? "memory";
       ready = Promise.resolve()
@@ -61,8 +68,10 @@ export function createQueryHandler({
               throw new Error("OPFS storage backend is not configured in this Worker.");
             }
             store = await openStore({ directory });
-            const loaded = await store.load();
+            const loaded = await store.load({ allowSalvagePrevious: Boolean(recoverOlder) });
             storeGeneration = loaded.generation ?? 0n;
+            salvagedFromStore = Boolean(loaded.salvaged);
+            corruptGeneration = loaded.corruptGeneration ?? null;
             if (loaded.snapshot) {
               if (typeof createBridgeFromSnapshot !== "function") {
                 throw new Error("Snapshot restore is not configured in this Worker.");
@@ -72,11 +81,13 @@ export function createQueryHandler({
             }
           }
           restoredFromStore = false;
+          salvagedFromStore = false;
+          corruptGeneration = null;
           return createBridge();
         })
         .catch((error) => {
           closeStoreQuietly();
-          failure = new Error(String(error));
+          failure = captureFailure(error);
           return null;
         });
     }
@@ -87,14 +98,25 @@ export function createQueryHandler({
     const lossNote = storageMode === "opfs"
       ? "Unpersisted changes may be lost; prior committed OPFS snapshots remain intact."
       : "Start a new instance or reload to restart; in-memory data will be lost.";
+    const errorPayload = {
+      kind,
+      message: `Worker stopped: ${String(failure)}. Query outcome may be unknown. ${lossNote}`,
+    };
+    if (failure?.code) errorPayload.code = failure.code;
+    if (failure?.failedGeneration !== undefined) {
+      errorPayload.failed_generation = failure.failedGeneration;
+    }
+    if (failure?.failedSlot !== undefined) {
+      errorPayload.failed_slot = failure.failedSlot;
+    }
+    if (failure?.salvageableGeneration !== undefined) {
+      errorPayload.salvageable_generation = failure.salvageableGeneration;
+    }
     postMessage({
       id,
       status: "error",
       restart_required: true,
-      error: {
-        kind,
-        message: `Worker stopped: ${String(failure)}. Query outcome may be unknown. ${lossNote}`,
-      },
+      error: errorPayload,
     });
   }
 
@@ -131,6 +153,7 @@ export function createQueryHandler({
           compiledModule: data?.compiledModule,
           storage: data?.storage,
           directory: data?.directory,
+          recoverOlder: data?.recoverOlder,
         });
         if (failure) return stopped(data?.id, "worker_unavailable");
         if (data?.type === "initialize") {
@@ -142,6 +165,13 @@ export function createQueryHandler({
           };
           if (storageMode === "opfs") {
             response.generation = storeGeneration.toString();
+            if (salvagedFromStore) {
+              response.salvaged = true;
+              response.read_only = true;
+              if (corruptGeneration !== null) {
+                response.corrupt_generation = corruptGeneration.toString();
+              }
+            }
           }
           if (cachedModule !== undefined) response.compiledModule = cachedModule;
           postMessage(response);
@@ -150,6 +180,14 @@ export function createQueryHandler({
           const result = JSON.parse(bridge.execute(data.query));
           const afterEpoch = typeof bridge.commitEpoch === "function" ? bridge.commitEpoch() : null;
           if (store && beforeEpoch !== null && afterEpoch !== beforeEpoch) {
+            if (salvagedFromStore || store.readOnly) {
+              const error = new Error(
+                "Mutations are refused in OPFS read-only salvage mode; both slots and manifest remain untouched. " +
+                  "Copy recovered data or choose Clear OPFS before writing.",
+              );
+              error.code = "OPFS_SALVAGE_READ_ONLY";
+              throw error;
+            }
             const snapshot = bridge.exportSnapshot();
             const committed = await store.commit(snapshot);
             storeGeneration = committed.generation;
@@ -170,7 +208,7 @@ export function createQueryHandler({
         // A WASM trap, OPFS commit error, or unexpected bridge exception leaves
         // database invariants uncertain. Close handles and refuse further queries.
         closeStoreQuietly();
-        failure = new Error(String(error));
+        failure = captureFailure(error);
         stopped(data?.id, "worker");
       }
     });

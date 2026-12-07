@@ -29,6 +29,7 @@ const query = document.querySelector("textarea");
 const storageSelect = document.querySelector("#storage-mode");
 const button = document.querySelector("button[type=submit]");
 const resetButton = document.querySelector("#reset");
+const recoverOpfsButton = document.querySelector("#recover-opfs");
 const clearOpfsButton = document.querySelector("#clear-opfs");
 const status = document.querySelector("#status");
 const result = document.querySelector("#result");
@@ -44,6 +45,7 @@ if (storageSelect && !opfsSupported) {
 
 let session;
 let openingId = 0;
+let salvageableGeneration = null;
 
 function selectedStorage() {
   return storageSelect?.value === "opfs" ? "opfs" : "memory";
@@ -52,14 +54,19 @@ function selectedStorage() {
 function setBusy(busy) {
   button.disabled = busy || !session || session.failed;
   if (resetButton) resetButton.disabled = busy;
+  if (recoverOpfsButton) {
+    recoverOpfsButton.hidden = !salvageableGeneration;
+    recoverOpfsButton.disabled = busy || !opfsSupported || !salvageableGeneration;
+  }
   if (clearOpfsButton) clearOpfsButton.disabled = busy || !opfsSupported;
   if (storageSelect) storageSelect.disabled = busy;
 }
 
-async function openInstance({ isReset = false, storage = selectedStorage() } = {}) {
+async function openInstance({ isReset = false, storage = selectedStorage(), recoverOlder = false } = {}) {
   const myOpening = ++openingId;
   const previous = session;
   session = undefined;
+  salvageableGeneration = null;
   setBusy(true);
   if (previous) {
     await previous.close(new Error("Replaced by a new instance."));
@@ -68,9 +75,13 @@ async function openInstance({ isReset = false, storage = selectedStorage() } = {
 
   const cachedModule = moduleCache.get(wasmUrl);
   if (storage === "opfs") {
-    status.textContent = isReset
-      ? "Reopening OPFS persistent database…"
-      : "Opening OPFS persistent database…";
+    if (recoverOlder) {
+      status.textContent = "Opening older OPFS snapshot in explicit read-only salvage mode…";
+    } else {
+      status.textContent = isReset
+        ? "Reopening OPFS persistent database…"
+        : "Opening OPFS persistent database…";
+    }
   } else {
     status.textContent = isReset
       ? (cachedModule ? "Starting new instance from cached WASM module…" : "Starting new instance…")
@@ -81,6 +92,7 @@ async function openInstance({ isReset = false, storage = selectedStorage() } = {
   try {
     nextSession = await openPlaygroundSession({
       storage,
+      recoverOlder,
       compiledModule: cachedModule,
       onFailure() {
         if (session !== nextSession) return;
@@ -98,13 +110,22 @@ async function openInstance({ isReset = false, storage = selectedStorage() } = {
     if (nextSession.compiledModule) moduleCache.set(wasmUrl, nextSession.compiledModule);
 
     if (storage === "opfs") {
-      status.textContent = nextSession.restored
-        ? `Ready · OPFS restored (gen ${nextSession.generation}, single-writer Web Lock)`
-        : "Ready · empty OPFS database (single-writer Web Lock)";
-      if (isReset) {
-        result.textContent = nextSession.restored
-          ? `Reopened persisted OPFS snapshot (generation ${nextSession.generation}).`
-          : "Opened an empty OPFS database.";
+      if (nextSession.salvaged) {
+        status.textContent =
+          `Salvage (read-only) · OPFS gen ${nextSession.generation} ` +
+          `(gen ${nextSession.corruptGeneration} corrupt; artifacts retained)`;
+        result.textContent =
+          `Opened older OPFS snapshot (generation ${nextSession.generation}) in read-only salvage mode. ` +
+          `Corrupt generation ${nextSession.corruptGeneration} and both slots were left untouched.`;
+      } else {
+        status.textContent = nextSession.restored
+          ? `Ready · OPFS restored (gen ${nextSession.generation}, single-writer Web Lock)`
+          : "Ready · empty OPFS database (single-writer Web Lock)";
+        if (isReset) {
+          result.textContent = nextSession.restored
+            ? `Reopened persisted OPFS snapshot (generation ${nextSession.generation}).`
+            : "Opened an empty OPFS database.";
+        }
       }
     } else {
       status.textContent = isReset && cachedModule
@@ -115,7 +136,17 @@ async function openInstance({ isReset = false, storage = selectedStorage() } = {
     setBusy(false);
   } catch (error) {
     if (myOpening !== openingId) return;
-    status.textContent = storage === "opfs" ? "Could not open OPFS storage" : "Could not load HawDB";
+    if (storage === "opfs" && error?.code === "OPFS_NEWEST_SLOT_CORRUPT") {
+      salvageableGeneration = error.salvageableGeneration || null;
+      if (recoverOpfsButton && salvageableGeneration) {
+        recoverOpfsButton.textContent = `Recover older snapshot (gen ${salvageableGeneration}, read-only)`;
+      }
+      status.textContent = salvageableGeneration
+        ? `OPFS gen ${error.failedGeneration} corrupt · artifacts retained (gen ${salvageableGeneration} available for read-only salvage)`
+        : `OPFS gen ${error.failedGeneration} corrupt · artifacts retained`;
+    } else {
+      status.textContent = storage === "opfs" ? "Could not open OPFS storage" : "Could not load HawDB";
+    }
     result.textContent = String(error);
     setBusy(false);
   }
@@ -156,6 +187,13 @@ form.addEventListener("submit", async (event) => {
 if (resetButton) {
   resetButton.addEventListener("click", () => {
     void openInstance({ isReset: true });
+  });
+}
+
+if (recoverOpfsButton) {
+  recoverOpfsButton.addEventListener("click", () => {
+    if (!salvageableGeneration) return;
+    void openInstance({ isReset: true, storage: "opfs", recoverOlder: true });
   });
 }
 

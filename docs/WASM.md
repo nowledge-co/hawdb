@@ -144,10 +144,18 @@ or COOP/COEP headers:
   payload CRC32, and header CRC32). Mutations only export and commit when
   `QueryBridge.commitEpoch()` advances; read-only queries write zero bytes.
   Each commit writes and flushes the inactive slot before flushing the next
-  alternating manifest slot. On reopen, recovery selects the highest-generation
-  valid slot, falls back to the previous generation if the newer slot or record
-  was torn, and **fails closed** (never wiping data) if a non-empty manifest
-  has no recoverable slot.
+  alternating manifest slot. On reopen, recovery validates the highest
+  checksum-valid manifest record: if the newer 32-byte manifest record itself
+  was torn (invalid header CRC32), recovery opens the intact older record. If
+  the newest manifest record is checksum-valid but its referenced slot fails
+  length or CRC32 validation, normal open **fails closed**
+  (`OPFS_NEWEST_SLOT_CORRUPT`) rather than silently falling back to an older
+  generation, retaining `manifest.hawdb` and both slots untouched. An intact
+  older generation is exposed only via an explicit read-only salvage action
+  (`recoverOlder: true` / **Recover older snapshot**), which refuses mutations
+  (`OPFS_SALVAGE_READ_ONLY`) so retained evidence is never overwritten. If a
+  non-empty manifest has no valid record at all, open fails closed
+  (`OPFS_MANIFEST_CORRUPT`) without wiping data.
 - **Single-writer Web Locks exclusion**: `opfs-session.js` acquires a
   non-blocking exclusive Web Lock (`navigator.locks.request("hawdb-wasm-opfs-playground", { ifAvailable: true })`)
   before starting an OPFS Worker or running cleanup. A second tab, window, or

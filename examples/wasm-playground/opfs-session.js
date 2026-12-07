@@ -192,6 +192,7 @@ export async function openPlaygroundSession({
   directoryName = OPFS_DIRECTORY,
   lockName = OPFS_LOCK_NAME,
   lockWaitMs = DEFAULT_CLEANUP_LOCK_WAIT_MS,
+  recoverOlder = false,
   locks = globalThis.navigator?.locks,
   createWorker = defaultCreateMainWorker,
   createCleanupWorker = defaultCreateCleanupWorker,
@@ -222,10 +223,22 @@ export async function openPlaygroundSession({
       type: "initialize",
       storage,
       directory: storage === "opfs" ? directoryName : undefined,
+      recoverOlder: storage === "opfs" ? Boolean(recoverOlder) : undefined,
       compiledModule,
     });
     if (ready.status !== "ready") {
-      throw new Error(ready.error?.message || "Initialization failed.");
+      const error = new Error(ready.error?.message || "Initialization failed.");
+      if (ready.error?.code) error.code = ready.error.code;
+      if (ready.error?.failed_generation !== undefined) {
+        error.failedGeneration = ready.error.failed_generation;
+      }
+      if (ready.error?.failed_slot !== undefined) {
+        error.failedSlot = ready.error.failed_slot;
+      }
+      if (ready.error?.salvageable_generation !== undefined) {
+        error.salvageableGeneration = ready.error.salvageable_generation;
+      }
+      throw error;
     }
 
     return {
@@ -233,6 +246,9 @@ export async function openPlaygroundSession({
       directoryName: storage === "opfs" ? directoryName : null,
       compiledModule: ready.compiledModule,
       restored: Boolean(ready.restored),
+      salvaged: Boolean(ready.salvaged),
+      readOnly: Boolean(ready.read_only),
+      corruptGeneration: ready.corrupt_generation ?? null,
       generation: ready.generation ?? null,
       get failed() {
         return client.failed;

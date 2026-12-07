@@ -539,7 +539,7 @@ function createFakeLocks() {
   };
 }
 
-test("OPFS dual-slot store commits atomically, recovers from torn newer slot, and fails closed on total corruption", async () => {
+test("OPFS dual-slot store fails closed on valid newer manifest with corrupt slot, supports explicit read-only salvage, and recovers from torn manifest record", async () => {
   const { rootNode, root } = createFakeOpfsRoot();
 
   // Manifest slot codec rejects header corruption and invalid slots.
@@ -560,7 +560,7 @@ test("OPFS dual-slot store commits atomically, recovers from torn newer slot, an
   assert.equal(decodeManifestSlot(corruptedHeader), null);
 
   const store1 = await openOpfsStore({ rootDirectory: root });
-  assert.deepEqual(store1.load(), { snapshot: null, generation: 0n, activeSlot: null });
+  assert.deepEqual(store1.load(), { snapshot: null, generation: 0n, activeSlot: null, salvaged: false });
   const snap1 = new TextEncoder().encode("HWDUMP01-gen1");
   const snap2 = new TextEncoder().encode("HWDUMP01-gen2-longer");
   const commit1 = store1.commit(snap1);
@@ -576,24 +576,70 @@ test("OPFS dual-slot store commits atomically, recovers from torn newer slot, an
   const loaded2 = store2.load();
   assert.equal(loaded2.generation, 2n);
   assert.equal(loaded2.activeSlot, 1);
+  assert.equal(loaded2.salvaged, false);
   assert.deepEqual(loaded2.snapshot, snap2);
   store2.close();
 
-  // Simulate a torn newer payload (gen 2 slot 1 corrupted): must fall back to gen 1!
+  // Corrupt gen 2's payload while gen 2's manifest record remains checksum-valid:
+  // default load() MUST fail closed (never silently fall back to gen 1) and retain all 3 files.
   const dirNode = rootNode.children.get("hawdb-playground");
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
   const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
   const savedSlotB = slotBNode.bytes.slice();
   slotBNode.bytes[0] ^= 0xff;
-  const storeFallback = await openOpfsStore({ rootDirectory: root });
-  const recovered = storeFallback.load();
-  assert.equal(recovered.generation, 1n);
-  assert.equal(recovered.activeSlot, 0);
-  assert.deepEqual(recovered.snapshot, snap1);
-  storeFallback.close();
+  const beforeManifest = manifestNode.bytes.slice();
+  const beforeSlotA = slotANode.bytes.slice();
+  const beforeSlotB = slotBNode.bytes.slice();
 
-  // Simulate torn newer manifest record (offset 0 = gen 2): still falls back to gen 1 at offset 32.
+  const storeCorruptSlot = await openOpfsStore({ rootDirectory: root });
+  assert.throws(
+    () => storeCorruptSlot.load(),
+    (error) =>
+      error.code === "OPFS_NEWEST_SLOT_CORRUPT" &&
+      error.failedGeneration === "2" &&
+      error.failedSlot === 1 &&
+      error.salvageableGeneration === "1",
+  );
+  assert.deepEqual(manifestNode.bytes, beforeManifest);
+  assert.deepEqual(slotANode.bytes, beforeSlotA);
+  assert.deepEqual(slotBNode.bytes, beforeSlotB);
+
+  // Truncated newer payload also fails closed without overwriting evidence.
+  slotBNode.bytes = savedSlotB.subarray(0, 4).slice();
+  const truncatedSlotB = slotBNode.bytes.slice();
+  assert.throws(
+    () => storeCorruptSlot.load(),
+    (error) =>
+      error.code === "OPFS_NEWEST_SLOT_CORRUPT" &&
+      error.failedGeneration === "2" &&
+      error.salvageableGeneration === "1",
+  );
+  assert.deepEqual(manifestNode.bytes, beforeManifest);
+  assert.deepEqual(slotANode.bytes, beforeSlotA);
+  assert.deepEqual(slotBNode.bytes, truncatedSlotB);
+
+  // Explicit read-only salvage opens gen 1, refuses commits, and leaves all 3 files untouched.
+  const salvaged = storeCorruptSlot.load({ allowSalvagePrevious: true });
+  assert.equal(salvaged.generation, 1n);
+  assert.equal(salvaged.activeSlot, 0);
+  assert.equal(salvaged.salvaged, true);
+  assert.equal(salvaged.readOnly, true);
+  assert.equal(salvaged.corruptGeneration, 2n);
+  assert.deepEqual(salvaged.snapshot, snap1);
+  assert.equal(storeCorruptSlot.readOnly, true);
+  assert.throws(
+    () => storeCorruptSlot.commit(new TextEncoder().encode("must-not-write")),
+    (error) => error.code === "OPFS_SALVAGE_READ_ONLY",
+  );
+  assert.deepEqual(manifestNode.bytes, beforeManifest);
+  assert.deepEqual(slotANode.bytes, beforeSlotA);
+  assert.deepEqual(slotBNode.bytes, truncatedSlotB);
+  storeCorruptSlot.close();
+
+  // Simulate torn newer manifest record (offset 0 = gen 2): gen 2 was never validly published,
+  // so gen 1 at offset 32 is the newest valid manifest record and opens cleanly.
   slotBNode.bytes = savedSlotB;
-  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
   manifestNode.bytes[0] ^= 0xff;
   const storeManifestFallback = await openOpfsStore({ rootDirectory: root });
   assert.equal(storeManifestFallback.load().generation, 1n);
@@ -602,7 +648,10 @@ test("OPFS dual-slot store commits atomically, recovers from torn newer slot, an
   // Corrupt BOTH manifest slots: must fail closed and NOT wipe or return empty.
   manifestNode.bytes[MANIFEST_RECORD_BYTES] ^= 0xff;
   const storeCorrupt = await openOpfsStore({ rootDirectory: root });
-  assert.throws(() => storeCorrupt.load(), /no valid snapshot slot could be recovered/);
+  assert.throws(
+    () => storeCorrupt.load(),
+    (error) => error.code === "OPFS_MANIFEST_CORRUPT",
+  );
   storeCorrupt.close();
 });
 
@@ -851,4 +900,123 @@ test("worker-runtime persists OPFS snapshots only when commitEpoch advances and 
   assert.deepEqual(out2[1].rows, [[["alpha"]]]);
   assert.equal(out2[2].status, "closed");
   assert.equal(crc32(encoder.encode("123456789")), 0xcbf43926);
+});
+
+test("OPFS session commits two acknowledged generations, fails closed on newer slot corruption, retains artifacts, and exposes gen 1 only via explicit read-only salvage", async () => {
+  const { rootNode, root } = createFakeOpfsRoot();
+  const locks = createFakeLocks();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function makeFakeBridge(initialItems = []) {
+    const items = [...initialItems];
+    let epoch = BigInt(items.length);
+    return {
+      commitEpoch: () => epoch,
+      exportSnapshot: () => encoder.encode(JSON.stringify(items)),
+      execute(query) {
+        if (query.startsWith("WRITE:")) {
+          items.push(query.slice(6));
+          epoch += 1n;
+          return JSON.stringify({ status: "ok", columns: [], rows: [] });
+        }
+        return JSON.stringify({ status: "ok", columns: ["items"], rows: [[items]] });
+      },
+    };
+  }
+
+  function createSessionWorker() {
+    let terminated = false;
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(data) {
+        if (terminated) return;
+        queueMicrotask(() => {
+          void handler({ data });
+        });
+      },
+      terminate() {
+        terminated = true;
+      },
+    };
+    const handler = createQueryHandler({
+      initialize: () => {},
+      createBridge: () => makeFakeBridge(),
+      createBridgeFromSnapshot: (bytes) => makeFakeBridge(JSON.parse(decoder.decode(bytes))),
+      openStore: ({ directory }) => openOpfsStore({ rootDirectory: root, directoryName: directory }),
+      postMessage: (msg) => {
+        if (!terminated) worker.onmessage?.({ data: msg });
+      },
+    });
+    return worker;
+  }
+
+  // 1. Commit and acknowledge generation 1 and generation 2.
+  const session1 = await openPlaygroundSession({
+    storage: "opfs",
+    locks,
+    createWorker: createSessionWorker,
+  });
+  const w1 = await session1.request({ type: "execute", query: "WRITE:gen1" });
+  assert.equal(w1.status, "ok");
+  assert.equal(w1.persisted.generation, "1");
+  const w2 = await session1.request({ type: "execute", query: "WRITE:gen2" });
+  assert.equal(w2.status, "ok");
+  assert.equal(w2.persisted.generation, "2");
+  await session1.close();
+  assert.equal(locks.held.size, 0);
+
+  // 2. Corrupt generation 2's slot payload while manifest remains checksum-valid.
+  const dirNode = rootNode.children.get("hawdb-playground");
+  const manifestNode = dirNode.children.get(MANIFEST_FILENAME);
+  const slotANode = dirNode.children.get(SLOT_FILENAMES[0]);
+  const slotBNode = dirNode.children.get(SLOT_FILENAMES[1]);
+  slotBNode.bytes[slotBNode.bytes.byteLength - 1] ^= 0xff;
+  const manifestSnapshot = manifestNode.bytes.slice();
+  const slotASnapshot = slotANode.bytes.slice();
+  const slotBSnapshot = slotBNode.bytes.slice();
+
+  // 3. Normal reopen must fail closed (never silently return gen 1) and leave every artifact intact.
+  await assert.rejects(
+    openPlaygroundSession({
+      storage: "opfs",
+      locks,
+      createWorker: createSessionWorker,
+    }),
+    (error) =>
+      error.code === "OPFS_NEWEST_SLOT_CORRUPT" &&
+      error.failedGeneration === "2" &&
+      error.salvageableGeneration === "1",
+  );
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
+
+  // 4. Explicit salvage opens generation 1 read-only, allows reads, refuses writes, and retains all artifacts.
+  const salvagedSession = await openPlaygroundSession({
+    storage: "opfs",
+    recoverOlder: true,
+    locks,
+    createWorker: createSessionWorker,
+  });
+  assert.equal(salvagedSession.restored, true);
+  assert.equal(salvagedSession.salvaged, true);
+  assert.equal(salvagedSession.readOnly, true);
+  assert.equal(salvagedSession.generation, "1");
+  assert.equal(salvagedSession.corruptGeneration, "2");
+
+  const salvagedRead = await salvagedSession.request({ type: "execute", query: "READ" });
+  assert.equal(salvagedRead.status, "ok");
+  assert.deepEqual(salvagedRead.rows, [[["gen1"]]]);
+
+  const refusedWrite = await salvagedSession.request({ type: "execute", query: "WRITE:gen3" });
+  assert.equal(refusedWrite.status, "error");
+  assert.equal(refusedWrite.error.code, "OPFS_SALVAGE_READ_ONLY");
+  await salvagedSession.close();
+  assert.equal(locks.held.size, 0);
+  assert.deepEqual(manifestNode.bytes, manifestSnapshot);
+  assert.deepEqual(slotANode.bytes, slotASnapshot);
+  assert.deepEqual(slotBNode.bytes, slotBSnapshot);
 });
