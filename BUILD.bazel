@@ -672,6 +672,22 @@ py_test(
 )
 
 py_test(
+    name = "workflow_triggers_script_test",
+    size = "small",
+    srcs = ["scripts/check-workflow-triggers.test.py"],
+    data = [
+        ".github/workflows/ci.yml",
+        ".github/workflows/moonbit-native.yml",
+        ".github/workflows/native-bindings.yml",
+        ".github/workflows/native-cache-main.yml",
+        ".github/workflows/node-bindings.yml",
+        ".github/workflows/swift-apple.yml",
+    ],
+    legacy_create_init = False,
+    main = "scripts/check-workflow-triggers.test.py",
+)
+
+py_test(
     name = "native_release_mode_script_test",
     size = "small",
     srcs = [
@@ -945,6 +961,7 @@ test_suite(
         ":root_test_support_script_test",
         ":native_release_package_script_test",
         ":wasm_playground_package_script_test",
+        ":workflow_triggers_script_test",
         ":native_release_mode_script_test",
         ":pypi_publish_script_test",
         ":storage_tla_evidence_script_test",

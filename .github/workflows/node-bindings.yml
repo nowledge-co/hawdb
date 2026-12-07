@@ -1,19 +1,22 @@
 name: Node Bindings
 
 on:
-  # Engine PRs already validate the C ABI via Native Bindings
-  # (//bindings/ffi:hawdb_ffi_tests). Gate PRs on the 5-platform Node/Electron
-  # matrix (including macos-26 and macos-26-intel) when Node/FFI/npm/toolchain
-  # files change; push to main and releases keep full 5-platform validation and
-  # GCS cache updates.
   pull_request:
     paths:
       - "bindings/node/**"
       - "bindings/ffi/**"
       - "bindings/bun/src/json.ts"
       - "bindings/bun/src/platform.ts"
+      - "src/**"
+      - "crates/**"
+      - "Cargo.*"
       - "rust-toolchain.toml"
       - ".cargo/**"
+      - ".bazelrc"
+      - ".bazelversion"
+      - "MODULE.bazel"
+      - "BUILD.bazel"
+      - "*.bzl"
       - "scripts/native-release-mode.py"
       - "scripts/npm/**"
       - ".github/workflows/node-bindings.yml"
