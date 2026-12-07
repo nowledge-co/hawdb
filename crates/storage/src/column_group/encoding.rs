@@ -32,6 +32,10 @@ use std::io::{Read, Write};
 pub const MAX_CHUNK_ROWS: u32 = 1 << 24;
 /// Hard ceiling on a decompressed chunk body.
 pub const MAX_CHUNK_BODY_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard ceiling on materialized bytes (`Vec<Value>` slots + cloned/duplicated
+/// per-row heap payloads) produced by amplifying codecs (`Const`, `HexString`,
+/// `StringDiff`, `StringPrefix`).
+pub const MAX_CHUNK_DECODED_BYTES: u64 = MAX_CHUNK_BODY_BYTES;
 /// Bodies smaller than this are never worth compressing.
 const MIN_COMPRESS_BYTES: usize = 64;
 const ZSTD_LEVEL: i32 = 3;
@@ -357,6 +361,54 @@ fn validate_readable_chunk_body_len(body_len: usize) -> Result<(), ColumnGroupEr
     Ok(())
 }
 
+fn scalar_heap_bytes(value: &Value) -> u64 {
+    match value {
+        Value::String(s) => s.len() as u64,
+        Value::Binary(b) => b.len() as u64,
+        _ => 0,
+    }
+}
+
+fn decoded_materialized_bytes(count: u32, payload_bytes: u64) -> Option<u64> {
+    u64::from(count)
+        .checked_mul(std::mem::size_of::<Value>() as u64)?
+        .checked_add(payload_bytes)
+}
+
+fn validate_writable_decoded_bytes(
+    count: usize,
+    payload_bytes: u64,
+    encoding: &str,
+) -> Result<(), ColumnGroupError> {
+    let total = u32::try_from(count)
+        .ok()
+        .and_then(|c| decoded_materialized_bytes(c, payload_bytes));
+    match total {
+        Some(bytes) if bytes <= MAX_CHUNK_DECODED_BYTES => Ok(()),
+        Some(bytes) => Err(unsupported(format!(
+            "{encoding} decoded footprint {bytes} bytes exceeds the {MAX_CHUNK_DECODED_BYTES} byte limit"
+        ))),
+        None => Err(unsupported(format!(
+            "{encoding} decoded footprint overflows the {MAX_CHUNK_DECODED_BYTES} byte limit"
+        ))),
+    }
+}
+
+fn validate_readable_decoded_bytes(
+    count: u32,
+    payload_bytes: u64,
+    encoding: &str,
+) -> Result<(), ColumnGroupError> {
+    let total = decoded_materialized_bytes(count, payload_bytes)
+        .ok_or_else(|| corrupt(format!("{encoding} decoded size overflows")))?;
+    if total > MAX_CHUNK_DECODED_BYTES {
+        return Err(corrupt(format!(
+            "{encoding} decoded size {total} bytes exceeds the {MAX_CHUNK_DECODED_BYTES} byte limit"
+        )));
+    }
+    Ok(())
+}
+
 /// Reads and validates the shared chunk-body prelude: row count, value
 /// count, and the validity bitmap whose set bits must match the declared
 /// value count.
@@ -672,8 +724,16 @@ fn select_and_encode(
     let mut best_size = usize::MAX;
     let mut best_plan: Option<SelectedPlan> = None;
 
-    // 1. Const is optimal whenever all non-null values are identical.
-    if stats.all_equal {
+    // 1. Const is optimal whenever all non-null values are identical and the
+    //    decoded footprint stays within the decode amplification ceiling.
+    if stats.all_equal
+        && validate_writable_decoded_bytes(
+            dense.len(),
+            (dense.len() as u64).saturating_mul(scalar_heap_bytes(dense[0])),
+            "const",
+        )
+        .is_ok()
+    {
         let const_size = scalar_encoded_len(dense[0])?;
         best_size = const_size;
         best_plan = Some(SelectedPlan::Encoding(ChunkEncoding::Const));
@@ -743,7 +803,15 @@ fn select_and_encode(
     }
 
     // 5. Specialized UTF-8 string encodings: HexString, StringDiff, StringPrefix.
-    if stats.all_string && !stats.all_equal {
+    if stats.all_string
+        && !stats.all_equal
+        && validate_writable_decoded_bytes(
+            dense.len(),
+            stats.total_string_bytes as u64,
+            "specialized string",
+        )
+        .is_ok()
+    {
         if let Some(hex_plan) = HexStringPlan::build(dense)?
             && hex_plan.payload_len() < best_size
         {
@@ -1224,6 +1292,10 @@ fn encode_const(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
         return Ok(Vec::new());
     }
     let first = dense[0];
+    let payload_bytes = (dense.len() as u64)
+        .checked_mul(scalar_heap_bytes(first))
+        .ok_or_else(|| unsupported("const decoded footprint overflows".to_string()))?;
+    validate_writable_decoded_bytes(dense.len(), payload_bytes, "const")?;
     for value in dense.iter().skip(1) {
         if !scalar_eq_exact(first, value) {
             return Err(unsupported(
@@ -1240,7 +1312,12 @@ fn decode_const(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, Colum
     if count == 0 {
         return Ok(Vec::new());
     }
+    validate_readable_decoded_bytes(count, 0, "const")?;
     let value = decode_scalar(cursor)?;
+    let payload_bytes = u64::from(count)
+        .checked_mul(scalar_heap_bytes(&value))
+        .ok_or_else(|| corrupt("const decoded size overflows".to_string()))?;
+    validate_readable_decoded_bytes(count, payload_bytes, "const")?;
     Ok(vec![value; count as usize])
 }
 
@@ -1415,6 +1492,7 @@ fn encode_hex_string(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     let plan = HexStringPlan::build(dense)?.ok_or_else(|| {
         unsupported("hex string encoding requires at most 16 distinct bytes".to_string())
     })?;
+    validate_writable_decoded_bytes(dense.len(), plan.total_bytes as u64, "hex string")?;
     Ok(plan.encode(dense))
 }
 
@@ -1422,6 +1500,7 @@ fn decode_hex_string(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
     if count == 0 {
         return Ok(Vec::new());
     }
+    validate_readable_decoded_bytes(count, 0, "hex string")?;
     let alphabet_len = usize::from(cursor.read_u8("hex string alphabet length")?);
     if alphabet_len > 16 {
         return Err(corrupt(format!(
@@ -1430,10 +1509,19 @@ fn decode_hex_string(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>, 
     }
     let alphabet = cursor.read_bytes(alphabet_len, "hex string alphabet")?;
     let mut offsets = Vec::with_capacity(count as usize + 1);
-    for _ in 0..=count {
-        offsets.push(cursor.read_u32("hex string offset")?);
+    let mut prev = 0u32;
+    for index in 0..=count {
+        let offset = cursor.read_u32("hex string offset")?;
+        if index > 0 && offset < prev {
+            return Err(corrupt(
+                "hex string offsets are not monotonically increasing".to_string(),
+            ));
+        }
+        prev = offset;
+        offsets.push(offset);
     }
     let total = *offsets.last().expect("offsets holds count + 1 entries") as usize;
+    validate_readable_decoded_bytes(count, total as u64, "hex string")?;
     let packed = cursor.read_bytes(total.div_ceil(2), "hex string nibbles")?;
     let bytes = decode_nibbles(packed, total, alphabet, "hex string")?;
     offsets
@@ -1626,6 +1714,10 @@ fn encode_string_diff(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
                 .to_string(),
         )
     })?;
+    let payload_bytes = (dense.len() as u64)
+        .checked_mul(plan.string_len as u64)
+        .ok_or_else(|| unsupported("string diff decoded footprint overflows".to_string()))?;
+    validate_writable_decoded_bytes(dense.len(), payload_bytes, "string diff")?;
     Ok(plan.encode(dense))
 }
 
@@ -1639,6 +1731,10 @@ fn decode_string_diff(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>,
             "string diff length must be greater than zero".to_string(),
         ));
     }
+    let decoded_payload = u64::from(count)
+        .checked_mul(string_len as u64)
+        .ok_or_else(|| corrupt("string diff decoded size overflows".to_string()))?;
+    validate_readable_decoded_bytes(count, decoded_payload, "string diff")?;
     let descriptor_count = usize::from(cursor.read_u8("string diff descriptor count")?);
     let descriptors = cursor.read_bytes(descriptor_count, "string diff descriptors")?;
     let mut total_len = 0usize;
@@ -1882,6 +1978,12 @@ fn encode_string_prefix(dense: &[&Value]) -> Result<Vec<u8>, ColumnGroupError> {
     let plan = StringPrefixPlan::build(dense)?.ok_or_else(|| {
         unsupported("string prefix encoding requires >= 2 strings sharing a prefix".to_string())
     })?;
+    let payload_bytes = dense.iter().try_fold(0u64, |acc, value| {
+        let s = expect_str(value, "string prefix")?;
+        acc.checked_add(s.len() as u64)
+            .ok_or_else(|| unsupported("string prefix decoded footprint overflows".to_string()))
+    })?;
+    validate_writable_decoded_bytes(dense.len(), payload_bytes, "string prefix")?;
     Ok(plan.encode(dense))
 }
 
@@ -1892,6 +1994,7 @@ fn decode_string_prefix(
     if count == 0 {
         return Ok(Vec::new());
     }
+    validate_readable_decoded_bytes(count, 0, "string prefix")?;
     let prefix_len = usize::from(cursor.read_u16("string prefix length")?);
     if prefix_len == 0 {
         return Err(corrupt(
@@ -1907,6 +2010,7 @@ fn decode_string_prefix(
     }
     let alphabet = cursor.read_bytes(alphabet_len, "string prefix alphabet")?;
     let mut common_lens = Vec::with_capacity(count as usize);
+    let mut total_common = 0u64;
     for _ in 0..count {
         let len = usize::from(cursor.read_u16("string prefix common length")?);
         if len > prefix_len {
@@ -1914,13 +2018,29 @@ fn decode_string_prefix(
                 "string prefix common length {len} exceeds prefix length {prefix_len}"
             )));
         }
+        total_common = total_common
+            .checked_add(len as u64)
+            .ok_or_else(|| corrupt("string prefix decoded size overflows".to_string()))?;
         common_lens.push(len);
     }
+    validate_readable_decoded_bytes(count, total_common, "string prefix")?;
     let mut offsets = Vec::with_capacity(count as usize + 1);
-    for _ in 0..=count {
-        offsets.push(cursor.read_u32("string prefix suffix offset")?);
+    let mut prev = 0u32;
+    for index in 0..=count {
+        let offset = cursor.read_u32("string prefix suffix offset")?;
+        if index > 0 && offset < prev {
+            return Err(corrupt(
+                "string prefix suffix offsets are not monotonically increasing".to_string(),
+            ));
+        }
+        prev = offset;
+        offsets.push(offset);
     }
     let total_suffix = *offsets.last().expect("offsets holds count + 1 entries") as usize;
+    let total_payload = total_common
+        .checked_add(total_suffix as u64)
+        .ok_or_else(|| corrupt("string prefix decoded size overflows".to_string()))?;
+    validate_readable_decoded_bytes(count, total_payload, "string prefix")?;
     let decoded_suffix;
     let suffix_bytes: &[u8] = if alphabet_len == 0 {
         cursor.read_bytes(total_suffix, "string prefix suffix bytes")?
@@ -2853,5 +2973,80 @@ mod tests {
             auto_p.bytes.len(),
             auto_pz.bytes.len(),
         );
+    }
+
+    fn build_all_valid_prelude(count: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(count.to_le_bytes());
+        body.extend(count.to_le_bytes());
+        let full_bytes = (count / 8) as usize;
+        body.resize(body.len() + full_bytes, 0xff);
+        let rem = count % 8;
+        if rem != 0 {
+            body.push(((1u16 << rem) - 1) as u8);
+        }
+        body
+    }
+
+    #[test]
+    fn decoded_size_amplification_is_refused_before_materialization() {
+        // 1. Const with a 100 KiB string repeated 4,096 times (~409.6 MiB > 256 MiB).
+        {
+            let count = 4_096u32;
+            let mut body = build_all_valid_prelude(count);
+            let big = Value::String("x".repeat(100 * 1024));
+            encode_scalar(&big, &mut body).unwrap();
+            let err = decode_chunk(&body, ChunkEncoding::Const, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
+
+        // 2. Const with a small integer repeated beyond MAX_CHUNK_DECODED_BYTES / size_of::<Value>().
+        {
+            let count = (MAX_CHUNK_DECODED_BYTES / std::mem::size_of::<Value>() as u64) as u32 + 1;
+            let mut body = build_all_valid_prelude(count);
+            encode_scalar(&Value::Int(7), &mut body).unwrap();
+            let err = decode_chunk(&body, ChunkEncoding::Const, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
+
+        // 3. HexString claiming a decoded byte total beyond MAX_CHUNK_DECODED_BYTES.
+        {
+            let count = 1u32;
+            let mut body = build_all_valid_prelude(count);
+            body.push(1); // alphabet_len = 1
+            body.push(b'a');
+            body.extend(0u32.to_le_bytes());
+            body.extend(((MAX_CHUNK_DECODED_BYTES as u32) + 1).to_le_bytes());
+            let err = decode_chunk(&body, ChunkEncoding::HexString, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
+
+        // 4. StringDiff with 65,535-byte common template and 1-byte diff repeated 4,200 times (~275 MiB).
+        {
+            let count = 4_200u32;
+            let mut body = build_all_valid_prelude(count);
+            body.extend(65_535u16.to_le_bytes());
+            // descriptors won't even be reached because decoded size fails immediately after string_len.
+            let err = decode_chunk(&body, ChunkEncoding::StringDiff, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
+
+        // 5. StringPrefix with 65,535-byte prefix duplicated 4,200 times (~275 MiB from ~84 KiB body).
+        {
+            let count = 4_200u32;
+            let prefix_len = 65_535u16;
+            let mut body = build_all_valid_prelude(count);
+            body.extend(prefix_len.to_le_bytes());
+            body.resize(body.len() + usize::from(prefix_len), b'p');
+            body.push(0); // alphabet_len = 0 (raw suffixes)
+            for _ in 0..count {
+                body.extend(prefix_len.to_le_bytes());
+            }
+            for _ in 0..=count {
+                body.extend(0u32.to_le_bytes());
+            }
+            let err = decode_chunk(&body, ChunkEncoding::StringPrefix, false).unwrap_err();
+            assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+        }
     }
 }

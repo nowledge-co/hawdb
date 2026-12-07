@@ -2016,4 +2016,183 @@ mod tests {
             .all(|extent| *extent == requested_extent));
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn new_codecs_persist_reopen_with_nulls_compression_and_fail_closed_corruption() {
+        let rows = 256usize;
+        let ids: Vec<u64> = (1..=rows as u64).collect();
+        let const_str: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 7 == 0 {
+                    Value::Null
+                } else {
+                    // Long enough (>= 64 B) and repetitive so zstd compresses the Const body.
+                    Value::String("tenant-prod-".repeat(12))
+                }
+            })
+            .collect();
+        let const_neg_zero: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(-0.0)
+                }
+            })
+            .collect();
+        let hex_strings: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 9 == 0 {
+                    Value::Null
+                } else {
+                    // Variable-length <= 16-byte hex alphabet with distinct prefixes and repetitive suffix so HexString wins and zstd shrinks it.
+                    let pad = "0000aaaa".repeat(2 + (i % 3));
+                    Value::String(format!(
+                        "{:02x}{:02x}{pad}{:04x}",
+                        (i * 19 + 3) & 0xff,
+                        (i * 7 + 1) & 0xff,
+                        i & 0x0fff
+                    ))
+                }
+            })
+            .collect();
+        let diff_timestamps: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 11 == 0 {
+                    Value::Null
+                } else {
+                    // Fixed-length ISO-8601 timestamps: StringDiff + compressible sequential digits.
+                    Value::String(format!(
+                        "2026-12-{:02}T{:02}:{:02}:{:02}.000Z",
+                        1 + (i % 28),
+                        (i / 60) % 24,
+                        i % 60,
+                        (i * 3) % 60
+                    ))
+                }
+            })
+            .collect();
+        let prefix_paths: Vec<Value> = (0..rows)
+            .map(|i| {
+                if i % 13 == 0 {
+                    Value::Null
+                } else {
+                    Value::String(format!(
+                        "/nowledge/workspaces/default/memories/item_{i:06}{}.md",
+                        if i % 2 == 0 { "_v2" } else { "" }
+                    ))
+                }
+            })
+            .collect();
+
+        let columns = vec![
+            (PropertyId(1), const_str.clone()),
+            (PropertyId(2), const_neg_zero.clone()),
+            (PropertyId(3), hex_strings.clone()),
+            (PropertyId(4), diff_timestamps.clone()),
+            (PropertyId(5), prefix_paths.clone()),
+        ];
+        let expected_encodings = [
+            (PropertyId(1), ChunkEncoding::Const, true),
+            (PropertyId(2), ChunkEncoding::Const, false),
+            (PropertyId(3), ChunkEncoding::HexString, true),
+            (PropertyId(4), ChunkEncoding::StringDiff, true),
+            (PropertyId(5), ChunkEncoding::StringPrefix, true),
+        ];
+
+        for compress in [false, true] {
+            let path = unique_path(if compress {
+                "new_codecs_compressed"
+            } else {
+                "new_codecs_uncompressed"
+            });
+            let writer = ColumnGroupWriter::new(ColumnGroupConfig {
+                row_capacity: 512,
+                compress,
+            });
+            writer
+                .write(&path, 1, ManifestGeneration(3), &ids, &columns)
+                .unwrap();
+
+            let reader = ColumnGroupReader::open_path(&path).unwrap();
+            assert_eq!(reader.read_ids().unwrap(), ids);
+
+            for (prop, expected_encoding, expect_zstd_when_enabled) in expected_encodings {
+                let desc = reader.directory().column(prop).unwrap();
+                assert_eq!(
+                    desc.encoding, expected_encoding,
+                    "property {prop:?} (compress={compress}) selected {:?}",
+                    desc.encoding
+                );
+                if !compress {
+                    assert!(!desc.compressed);
+                } else if expect_zstd_when_enabled {
+                    assert!(
+                        desc.compressed,
+                        "expected property {prop:?} ({expected_encoding:?}) to persist compressed when compress=true"
+                    );
+                }
+            }
+
+            // Full column reads match bit-for-bit, including NULLs and -0.0 sign bit.
+            for (prop, expected) in &columns {
+                let actual = reader.read_column(*prop, None).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                for (a, e) in actual.iter().zip(expected.iter()) {
+                    match (a, e) {
+                        (Value::Float(af), Value::Float(ef)) => {
+                            assert_eq!(af.to_bits(), ef.to_bits());
+                        }
+                        _ => assert_eq!(a, e),
+                    }
+                }
+            }
+
+            // Spot-check point reads across NULL and non-NULL rows.
+            let all_props = [
+                PropertyId(1),
+                PropertyId(2),
+                PropertyId(3),
+                PropertyId(4),
+                PropertyId(5),
+            ];
+            for row_idx in [0usize, 1, 7, 13, rows - 1] {
+                let row = reader.read_row(row_idx as u32, &all_props).unwrap();
+                for (col_idx, (_, expected)) in columns.iter().enumerate() {
+                    match (&row[col_idx], &expected[row_idx]) {
+                        (Value::Float(af), Value::Float(ef)) => {
+                            assert_eq!(af.to_bits(), ef.to_bits());
+                        }
+                        (a, e) => assert_eq!(a, e),
+                    }
+                }
+            }
+
+            // Corrupting a byte inside each persisted new-codec chunk must fail closed.
+            let original_bytes = fs::read(&path).unwrap();
+            for (prop, _, _) in expected_encodings {
+                let desc = reader.directory().column(prop).unwrap();
+                let mut corrupted = original_bytes.clone();
+                let flip_at = (desc.offset + desc.length / 2) as usize;
+                corrupted[flip_at] ^= 0x5a;
+                let corrupt_path = unique_path(&format!("corrupt_{compress}_{}", prop.0));
+                fs::write(&corrupt_path, &corrupted).unwrap();
+                let reopen = ColumnGroupReader::open_path(&corrupt_path).unwrap();
+                let err = reopen.read_column(prop, None).unwrap_err();
+                assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+                fs::remove_file(&corrupt_path).unwrap();
+            }
+
+            // Truncating at header, mid-chunk, and footer boundaries must fail closed.
+            for cut in [4usize, original_bytes.len() / 2, original_bytes.len() - 4] {
+                let trunc_path = unique_path(&format!("trunc_{compress}_{cut}"));
+                fs::write(&trunc_path, &original_bytes[..cut]).unwrap();
+                let err = ColumnGroupReader::open_path(&trunc_path).unwrap_err();
+                assert!(matches!(err, ColumnGroupError::Corrupt(_)), "{err:?}");
+                fs::remove_file(&trunc_path).unwrap();
+            }
+
+            fs::remove_file(&path).unwrap();
+        }
+    }
 }

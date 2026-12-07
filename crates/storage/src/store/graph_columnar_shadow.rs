@@ -2646,4 +2646,137 @@ mod tests {
         assert_shadow_equivalence(&root, &store);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn shadow_checkpoint_and_reopen_round_trips_new_column_group_codecs_and_rejects_corruption() {
+        use hawdb_storage::column_group::encoding::ChunkEncoding;
+
+        let root = unique_shadow_dir("new_codecs_checkpoint_reopen");
+        let mut catalog = Catalog::default();
+        let mut store = open_shadow_store(&root, &mut catalog);
+
+        let rows = 128usize;
+        for i in 0..rows {
+            let mut props = BTreeMap::new();
+            if i % 7 != 0 {
+                props.insert("const_tag".to_string(), Value::String("tenant-prod".into()));
+            }
+            if i % 5 != 0 {
+                props.insert("neg_zero".to_string(), Value::Float(-0.0));
+            }
+            if i % 9 != 0 {
+                let base = format!(
+                    "{:08x}{:08x}{:08x}",
+                    (i as u32).wrapping_mul(0x9e37_79b9),
+                    (i as u32).wrapping_mul(0x85eb_ca6b),
+                    (i as u32).wrapping_mul(0xc2b2_ae35),
+                );
+                props.insert(
+                    "hex_trace".to_string(),
+                    Value::String(base[..8 + (i % 17)].to_string()),
+                );
+            }
+            if i % 11 != 0 {
+                let n = i as u32;
+                props.insert(
+                    "uuid_id".to_string(),
+                    Value::String(format!(
+                        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                        n.wrapping_mul(0x9e37_79b9),
+                        (n * 13) & 0xffff,
+                        (n * 7) & 0x0fff,
+                        (n * 29) & 0x0fff,
+                        u64::from(n).wrapping_mul(0x1000_0000_01b3) & 0xffff_ffff_ffff
+                    )),
+                );
+            }
+            if i % 13 != 0 {
+                props.insert(
+                    "doc_path".to_string(),
+                    Value::String(format!(
+                        "/nowledge/workspaces/default/memories/doc_{i:06}{}.md",
+                        if i % 2 == 0 { "_v2" } else { "" }
+                    )),
+                );
+            }
+            store.create_node(&mut catalog, "Memory", props).unwrap();
+        }
+
+        store.checkpoint(&catalog).unwrap();
+        let report = store.columnar_shadow_checkpoint_report().unwrap();
+        assert_eq!(report.status, ColumnarShadowCheckpointStatus::Published);
+        drop(store);
+
+        // Reopen from disk and verify shadow validation, codec selection, and exact values.
+        let mut reopened_catalog = Catalog::default();
+        let reopened = open_shadow_store(&root, &mut reopened_catalog);
+        let recovery = reopened.columnar_shadow_recovery_status();
+        assert!(recovery.validated, "recovery={recovery:?}");
+        assert!(!recovery.discarded, "recovery={recovery:?}");
+        assert!(recovery.error.is_none(), "recovery={recovery:?}");
+
+        let shadow_root = root.join(COLUMN_GROUP_SHADOW_DIR);
+        let published = ColumnGroupManifest::open(&shadow_root).unwrap().unwrap();
+        let (dictionary, _) =
+            ShadowKeyDictionary::load(&shadow_root, DEFAULT_SHADOW_METADATA_BUDGET_BYTES).unwrap();
+        let mut seen_by_key: BTreeMap<String, ChunkEncoding> = BTreeMap::new();
+        let mut first_group_path = None;
+        for directory in published.directories() {
+            for descriptor in directory.groups() {
+                let group_path = shadow_root.join(descriptor.group_file());
+                if first_group_path.is_none() {
+                    first_group_path = Some(group_path.clone());
+                }
+                let reader = ColumnGroupReader::open_path(&group_path).unwrap();
+                for column in &reader.directory().columns {
+                    if column.property_id.0 < FIRST_DICTIONARY_COLUMN {
+                        continue;
+                    }
+                    let key = dictionary.key(column.property_id).unwrap().to_string();
+                    seen_by_key.insert(key, column.encoding);
+                }
+            }
+        }
+        assert_eq!(seen_by_key.get("const_tag"), Some(&ChunkEncoding::Const));
+        assert_eq!(seen_by_key.get("neg_zero"), Some(&ChunkEncoding::Const));
+        assert_eq!(
+            seen_by_key.get("hex_trace"),
+            Some(&ChunkEncoding::HexString)
+        );
+        assert_eq!(seen_by_key.get("uuid_id"), Some(&ChunkEncoding::StringDiff));
+        assert_eq!(
+            seen_by_key.get("doc_path"),
+            Some(&ChunkEncoding::StringPrefix)
+        );
+
+        assert_shadow_equivalence(&root, &reopened);
+        let (reconstructed_nodes, _, _) = reconstruct_shadow(&root);
+        let mut neg_zero_checked = 0usize;
+        for node in reconstructed_nodes.values() {
+            if let Some(Value::Float(value)) = node.properties.get("neg_zero") {
+                assert_eq!(value.to_bits(), (-0.0f64).to_bits());
+                neg_zero_checked += 1;
+            }
+        }
+        assert!(neg_zero_checked > 0);
+        drop(reopened);
+
+        // Truncating a persisted shadow group artifact must fail closed on reopen
+        // (discarding the corrupt rebuildable shadow while preserving canonical data).
+        let group_path = first_group_path.expect("at least one published shadow group");
+        let original = fs::read(&group_path).unwrap();
+        fs::write(&group_path, &original[..original.len() / 2]).unwrap();
+        let mut corrupt_catalog = Catalog::default();
+        let after_corrupt = open_shadow_store(&root, &mut corrupt_catalog);
+        let corrupt_recovery = after_corrupt.columnar_shadow_recovery_status();
+        assert!(!corrupt_recovery.validated, "recovery={corrupt_recovery:?}");
+        assert!(corrupt_recovery.discarded, "recovery={corrupt_recovery:?}");
+        assert!(
+            corrupt_recovery.error.is_some(),
+            "recovery={corrupt_recovery:?}"
+        );
+        assert_eq!(canonical_scan(&after_corrupt).0.len(), rows);
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }
