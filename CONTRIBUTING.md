@@ -310,7 +310,20 @@ per affected target:
 When the change adds a new property or invariant, also name it and confirm it
 is listed in the `.cfg`.
 
+## Local macOS verification
+
+Run affected macOS checks on a development Mac before requesting review. Use the
+owning workflow and test index to select the commands, features and build profile.
+For example, Python bindings use `bazel build //bindings/python:hawdb` and
+`bazel test //bindings/python/...`. With MoonBit on `PATH`, run
+`bazel test --test_output=errors --test_env=PATH --test_env=HOME //bindings/moonbit:hawdb_moonbit_tests`.
+For Swift/iOS, follow the device and simulator replay in `bindings/swift/README.md`.
+
 ## Review and merge
+
+For macOS changes, verify the local commands and results against the reviewed
+revision, OS, architecture and SDK. Replay them locally if needed. Record any
+missing coverage and use manual dispatch when another runner is needed.
 
 Before approving a PR, verify that its `Issue Number:` line references an
 existing, relevant issue and that each `close` or `ref` relationship matches

@@ -70,6 +70,16 @@
 - Stacking causes real problems in this repo's merge flow: a PR merged into a non-`main` base only lands in that feature branch, not in `main`, even though it shows as `MERGED`. If the upstream PR later gets retargeted straight to `main` and merges there, the downstream branch is silently orphaned — it no longer has any path back to `main` until someone notices and retargets it by hand.
 - If work is naturally sequential, land each piece as its own PR against `main` before starting the next one, or keep it as commits within a single PR instead of a chain of branches.
 
+## Local macOS verification
+
+- Run affected macOS checks on a development Mac before requesting review. Use
+  the commands, features and profile from the owning workflow or test index.
+  Record the revision, commands, macOS version, architecture and results in the
+  PR. Identify any platform or SDK coverage the machine could not exercise.
+- Review prompts must ask for reproducible local evidence and its coverage.
+  Reviewers may replay checks locally. Use manual Actions dispatch for additional
+  runner or architecture coverage. Release publication requires explicit dispatch.
+
 ## Required Pre-commit Lint Checks
 
 - The pinned HawkEye 7.2.0 pre-commit hook checks staged license headers against `licenserc.toml` before the Rust checks. The read-only wrapper also accepts canonical Nowledge Apache-2.0 SPDX short headers through HawkEye, without requiring unrelated header rewrites. It is read-only and uses an isolated environment. Preserve existing copyright evidence; full-tree historical header debt is distinct from staged-file validation.
