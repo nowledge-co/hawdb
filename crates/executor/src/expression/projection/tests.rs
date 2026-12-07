@@ -157,3 +157,135 @@ fn byte_boundary_stop_releases_preparation_without_repeating_it() {
     assert!(batch.is_empty());
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn filtered_projection_byte_boundary_stop_skips_next_row_preparation_and_filter() {
+    let items = items(&[Value::String("x".repeat(64))]);
+    let row = run(&items, false, 65536).unwrap().pop().unwrap();
+    let payload = crate::binding::binding_memory_bytes(&row) * 2 - 1;
+    for small in [true, false] {
+        let ledger = QueryMemoryLedger::new(size(65536));
+        let working = ledger.account(QueryMemoryClass::ExternalRead, "projection", size(16384));
+        let mut batch =
+            AccountedBindingBatch::with_ledger("projection", 16, size(payload), &ledger);
+        let small_projection = SmallBorrowedProjection::new(&items).unwrap();
+        let eval_calls = Cell::new(0);
+        let filter_calls = Cell::new(0);
+        let mut emit = |rows: BindingBatch| {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            Ok(BatchControl::Stop)
+        };
+        let mut filter = |_binding: &Binding| {
+            filter_calls.set(filter_calls.get() + 1);
+            Ok(true)
+        };
+        let first = if small {
+            small_projection
+                .push_filtered(
+                    &mut batch,
+                    &working,
+                    |expression| {
+                        eval_calls.set(eval_calls.get() + 1);
+                        evaluate(expression)
+                    },
+                    &mut filter,
+                    None,
+                    &mut emit,
+                )
+                .unwrap()
+        } else {
+            push_borrowed_projection_filtered(
+                &mut batch,
+                || {
+                    prepare_borrowed_projection(&items, &working, None, |expression| {
+                        eval_calls.set(eval_calls.get() + 1);
+                        evaluate(expression)
+                    })
+                },
+                &mut filter,
+                None,
+                &mut emit,
+            )
+            .unwrap()
+        };
+        assert_eq!(first, FilteredBatchControl::Accepted);
+        assert_eq!(filter_calls.get(), 1);
+
+        let second = if small {
+            small_projection
+                .push_filtered(
+                    &mut batch,
+                    &working,
+                    |expression| {
+                        eval_calls.set(eval_calls.get() + 1);
+                        evaluate(expression)
+                    },
+                    &mut filter,
+                    None,
+                    &mut emit,
+                )
+                .unwrap()
+        } else {
+            push_borrowed_projection_filtered(
+                &mut batch,
+                || {
+                    prepare_borrowed_projection(&items, &working, None, |expression| {
+                        eval_calls.set(eval_calls.get() + 1);
+                        evaluate(expression)
+                    })
+                },
+                &mut filter,
+                None,
+                &mut emit,
+            )
+            .unwrap()
+        };
+        assert_eq!(second, FilteredBatchControl::Stop);
+        assert_eq!(eval_calls.get(), 2, "must not re-prepare row after Stop");
+        assert_eq!(filter_calls.get(), 1, "must not filter row after Stop");
+        assert!(batch.is_empty());
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+}
+
+#[test]
+fn filtered_projection_rejection_releases_reserved_output_bytes() {
+    let items = items(&[Value::String("x".repeat(512))]);
+    let row = run(&items, false, 65536).unwrap().pop().unwrap();
+    let row_bytes = crate::binding::binding_memory_bytes(&row);
+    for small in [true, false] {
+        let ledger = QueryMemoryLedger::new(size(65536));
+        let working = ledger.account(QueryMemoryClass::ExternalRead, "projection", size(16384));
+        let mut batch =
+            AccountedBindingBatch::with_ledger("projection", 16, size(row_bytes * 2), &ledger);
+        let small_projection = SmallBorrowedProjection::new(&items).unwrap();
+        let mut emit = |_rows: BindingBatch| Ok(BatchControl::Continue);
+        let mut reject = |_binding: &Binding| {
+            assert!(
+                ledger.snapshot().used_bytes >= row_bytes,
+                "row must be admitted in ledger while filter evaluates"
+            );
+            Ok(false)
+        };
+        for _ in 0..8 {
+            let outcome = if small {
+                small_projection
+                    .push_filtered(&mut batch, &working, evaluate, &mut reject, None, &mut emit)
+                    .unwrap()
+            } else {
+                push_borrowed_projection_filtered(
+                    &mut batch,
+                    || prepare_borrowed_projection(&items, &working, None, evaluate),
+                    &mut reject,
+                    None,
+                    &mut emit,
+                )
+                .unwrap()
+            };
+            assert_eq!(outcome, FilteredBatchControl::Rejected);
+            assert!(batch.is_empty());
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+        }
+    }
+}
