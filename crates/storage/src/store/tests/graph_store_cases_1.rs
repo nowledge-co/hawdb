@@ -8016,3 +8016,78 @@ fn out_of_core_index_reads_find_materialized_base_nodes() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn prepare_checkpoint_wal_tail_rechunks_large_suffix_transaction() {
+    use crate::artifact_files::wal_generation_file;
+    use crate::wal::{WalCursorEvent, WalOpenOutcome, WalRecordCursor};
+    let path = unique_test_dir("checkpoint_wal_tail_chunked");
+    let record_limit = 8 * 1024;
+    let replay_config = WalReplayConfig {
+        max_record_bytes: Some(record_limit),
+        ..WalReplayConfig::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::open_with_durability_and_replay_config(
+        &path,
+        &mut catalog,
+        DurabilityPolicy::default(),
+        replay_config,
+    )
+    .unwrap();
+    store
+        .create_node(&mut catalog, "Memory", properties([("id", Value::Int(0))]))
+        .unwrap();
+    let source = store.checkpoint_source();
+    let prepared = source.prepare_checkpoint(&catalog).unwrap().unwrap();
+
+    // Commit a single multi-op transaction whose encoded WAL batch (~44 KiB)
+    // far exceeds the 8 KiB `max_record_bytes`, forcing multi-chunk WAL framing.
+    let batch_size = 40i64;
+    let mutations: Vec<GraphMutation> = (1..=batch_size)
+        .map(|id| GraphMutation::CreateNode {
+            label: "Memory".to_string(),
+            properties: properties([
+                ("id", Value::Int(id)),
+                ("body", Value::String("x".repeat(1024))),
+            ]),
+        })
+        .collect();
+    store.commit_mutations(&mut catalog, mutations).unwrap();
+
+    let captured = store.checkpoint_source();
+    let receipt = captured.prepare_checkpoint_wal_tail(&prepared).unwrap();
+    assert_eq!(receipt.entries, 1);
+
+    // Reopening the reframed generation WAL under the exact `Some(record_limit)`
+    // proves `prepare_checkpoint_wal_tail` re-chunked the suffix transaction
+    // instead of emitting a single oversized `RECORD_KIND_BATCH`.
+    let candidate_wal = path.join(wal_generation_file(prepared.generation));
+    let WalOpenOutcome::Cursor(mut cursor) =
+        WalRecordCursor::open(&candidate_wal, Some(record_limit)).unwrap()
+    else {
+        panic!("reframed candidate WAL has no valid header");
+    };
+    assert_eq!(cursor.generation(), prepared.generation);
+    assert_eq!(cursor.start_lsn(), prepared.source_next_lsn);
+    let WalCursorEvent::Entry {
+        entry, payload_len, ..
+    } = cursor.next().unwrap()
+    else {
+        panic!("reframed candidate WAL failed to decode chunked suffix transaction");
+    };
+    assert!(
+        payload_len > record_limit as u64,
+        "expected multi-chunk suffix payload > {record_limit}, got {payload_len}"
+    );
+    let WalOp::Batch(ops) = entry.op else {
+        panic!("expected reassembled Batch");
+    };
+    assert_eq!(ops.len(), batch_size as usize);
+    assert!(matches!(cursor.next().unwrap(), WalCursorEvent::Eof));
+
+    drop(captured);
+    drop(source);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}

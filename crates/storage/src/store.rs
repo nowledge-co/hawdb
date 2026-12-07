@@ -220,6 +220,8 @@ pub use hawdb_storage::column_group::shadow::{
 use hawdb_storage::cow::COW_MAP_TARGET_SEGMENT_BYTES;
 #[doc(hidden)]
 pub use hawdb_storage::durability::{WalSyncGroupFlush, WalSyncGroupProgress};
+#[cfg(test)]
+use hawdb_storage::graph_constraints::validate_unique_constraints_for_records;
 use hawdb_storage::graph_constraints::{
     validate_node_property_exists, validate_node_property_exists_constraints,
     validate_node_property_exists_constraints_for_records, validate_node_record_constraints,
@@ -228,9 +230,8 @@ use hawdb_storage::graph_constraints::{
     validate_relationship_property_exists_constraints,
     validate_relationship_property_exists_constraints_for_records,
     validate_relationship_record_constraints, validate_relationship_unique_constraints,
-    validate_relationship_unique_constraints_for_records, validate_unique_constraints,
-    validate_unique_constraints_for_records, validate_unique_property,
-    validate_unique_relationship_property, wal_ops_touched_records,
+    validate_unique_constraints, validate_unique_property, validate_unique_relationship_property,
+    wal_ops_touched_records,
 };
 use hawdb_storage::graph_index_metrics::GraphIndexReadMetrics;
 #[doc(hidden)]
@@ -3431,11 +3432,15 @@ fn validate_changed_node_uniqueness(
     catalog: &Catalog,
     changes: &BTreeMap<NodeId, Option<NodeRecord>>,
 ) -> Result<()> {
+    let cold_projection = store
+        .canonical_base
+        .as_ref()
+        .zip(store.persistent_property_projection.as_ref());
     for constraint in catalog.unique_constraints() {
         let crate::schema::ConstraintSubject::Node(label_id) = constraint.subject else {
             continue;
         };
-        let mut changed_values = BTreeMap::<Value, NodeId>::new();
+        let mut changed_values = BTreeMap::<&Value, NodeId>::new();
         for node in changes.values().flatten() {
             if !node.labels.contains(&label_id) {
                 continue;
@@ -3446,7 +3451,7 @@ fn validate_changed_node_uniqueness(
             if value == &Value::Null {
                 continue;
             }
-            if let Some(previous) = changed_values.insert(value.clone(), node.id) {
+            if let Some(previous) = changed_values.insert(value, node.id) {
                 let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "unique constraint violation on :{label}({}) for nodes {} and {}",
@@ -3454,20 +3459,97 @@ fn validate_changed_node_uniqueness(
                 )));
             }
         }
-        for (value, changed_id) in changed_values {
-            let mut violation = None;
+        if changed_values.is_empty() {
+            continue;
+        }
+        let resident_indexed = catalog.has_scalar_property_index(label_id, &constraint.property);
+        let cold_indexed = store.canonical_base.is_none()
+            || cold_projection.is_some_and(|(_, projection)| {
+                !projection.is_poisoned()
+                    && projection.manifest().supports(
+                        label_id,
+                        &constraint.property,
+                        PersistentPropertyProjectionKind::Equality,
+                    )
+            });
+        if resident_indexed && cold_indexed {
+            let mut first_violation: Option<(NodeId, NodeId)> = None;
+            for (value, changed_id) in &changed_values {
+                let key = (label_id, constraint.property.clone(), (*value).clone());
+                if let Some(posting) = store.property_index.get(&key) {
+                    for existing_id in posting.iter() {
+                        if changes.contains_key(existing_id)
+                            || store.node_tombstones.contains(existing_id)
+                        {
+                            continue;
+                        }
+                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                            first_violation = Some((*existing_id, *changed_id));
+                        }
+                        break;
+                    }
+                }
+                if let Some((reader, projection)) = cold_projection {
+                    let mut cold_match: Option<NodeId> = None;
+                    let (report, _) = projection
+                        .scan_equality_candidates(label_id, &constraint.property, value, |node_id| {
+                            if changes.contains_key(&node_id)
+                                || store.node_tombstones.contains(&node_id)
+                                || store.nodes.contains_key(&node_id)
+                            {
+                                return Ok(CanonicalScanControl::Continue);
+                            }
+                            let node = reader.get_node(node_id)?.ok_or_else(|| {
+                                PersistentPropertyProjectionError::Corrupt(format!(
+                                    "property projection references missing canonical node {}",
+                                    node_id.0
+                                ))
+                            })?;
+                            if !node.labels.contains(&label_id)
+                                || node.properties.get(&constraint.property) != Some(*value)
+                            {
+                                return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                                    "property projection candidate {} fails its canonical equality predicate",
+                                    node_id.0
+                                )));
+                            }
+                            cold_match = Some(node_id);
+                            Ok(CanonicalScanControl::Stop)
+                        })
+                        .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+                    store
+                        .graph_index_read_metrics
+                        .record_property(PersistentGraphIndexClass::NodeEquality, report);
+                    if let Some(existing_id) = cold_match
+                        && first_violation.is_none_or(|(best, _)| existing_id < best)
+                    {
+                        first_violation = Some((existing_id, *changed_id));
+                    }
+                }
+            }
+            if let Some((existing_id, changed_id)) = first_violation {
+                let label = catalog.label_name(label_id).unwrap_or("<unknown>");
+                return Err(HawDBError::Storage(format!(
+                    "unique constraint violation on :{label}({}) for nodes {} and {}",
+                    constraint.property, existing_id.0, changed_id.0
+                )));
+            }
+        } else {
+            let mut violation: Option<(NodeId, NodeId)> = None;
             store.visit_nodes_owned(Some(label_id), |node| {
                 if changes.contains_key(&node.id) {
                     return GraphScanControl::Continue;
                 }
-                if node.properties.get(&constraint.property) == Some(&value) {
-                    violation = Some(node.id);
+                if let Some(value) = node.properties.get(&constraint.property)
+                    && let Some(changed_id) = changed_values.get(value)
+                {
+                    violation = Some((node.id, *changed_id));
                     GraphScanControl::Stop
                 } else {
                     GraphScanControl::Continue
                 }
             })?;
-            if let Some(existing_id) = violation {
+            if let Some((existing_id, changed_id)) = violation {
                 let label = catalog.label_name(label_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "unique constraint violation on :{label}({}) for nodes {} and {}",
@@ -3484,11 +3566,15 @@ fn validate_changed_relationship_uniqueness(
     catalog: &Catalog,
     changes: &BTreeMap<RelId, Option<RelRecord>>,
 ) -> Result<()> {
+    let cold_projection = store
+        .canonical_base
+        .as_ref()
+        .zip(store.persistent_property_projection.as_ref());
     for constraint in catalog.relationship_unique_constraints() {
         let crate::schema::ConstraintSubject::Relationship(rel_type_id) = constraint.subject else {
             continue;
         };
-        let mut changed_values = BTreeMap::<Value, RelId>::new();
+        let mut changed_values = BTreeMap::<&Value, RelId>::new();
         for relationship in changes.values().flatten() {
             if relationship.rel_type != rel_type_id {
                 continue;
@@ -3499,7 +3585,7 @@ fn validate_changed_relationship_uniqueness(
             if value == &Value::Null {
                 continue;
             }
-            if let Some(previous) = changed_values.insert(value.clone(), relationship.id) {
+            if let Some(previous) = changed_values.insert(value, relationship.id) {
                 let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
@@ -3507,20 +3593,102 @@ fn validate_changed_relationship_uniqueness(
                 )));
             }
         }
-        for (value, changed_id) in changed_values {
-            let mut violation = None;
+        if changed_values.is_empty() {
+            continue;
+        }
+        let cold_indexed = store.canonical_base.is_none()
+            || cold_projection.is_some_and(|(_, projection)| {
+                !projection.is_poisoned()
+                    && projection.manifest().supports_relationship(
+                        rel_type_id,
+                        &constraint.property,
+                        PersistentPropertyProjectionKind::RelationshipEquality,
+                    )
+            });
+        if cold_indexed {
+            let mut first_violation: Option<(RelId, RelId)> = None;
+            for (value, changed_id) in &changed_values {
+                let key = (rel_type_id, constraint.property.clone(), (*value).clone());
+                if let Some(posting) = store.relationship_property_index.get(&key) {
+                    for existing_id in posting.iter() {
+                        if changes.contains_key(existing_id)
+                            || store.relationship_tombstones.contains(existing_id)
+                        {
+                            continue;
+                        }
+                        if first_violation.is_none_or(|(best, _)| *existing_id < best) {
+                            first_violation = Some((*existing_id, *changed_id));
+                        }
+                        break;
+                    }
+                }
+                if let Some((reader, projection)) = cold_projection {
+                    let mut cold_match: Option<RelId> = None;
+                    let (report, _) = projection
+                        .scan_relationship_equality_candidates(
+                            rel_type_id,
+                            &constraint.property,
+                            value,
+                            |rel_id| {
+                                if changes.contains_key(&rel_id)
+                                    || store.relationship_tombstones.contains(&rel_id)
+                                    || store.relationships.contains_key(&rel_id)
+                                {
+                                    return Ok(CanonicalScanControl::Continue);
+                                }
+                                let relationship = reader.get_relationship(rel_id)?.ok_or_else(|| {
+                                    PersistentPropertyProjectionError::Corrupt(format!(
+                                        "property projection references missing canonical relationship {}",
+                                        rel_id.0
+                                    ))
+                                })?;
+                                if relationship.rel_type != rel_type_id
+                                    || relationship.properties.get(&constraint.property)
+                                        != Some(*value)
+                                {
+                                    return Err(PersistentPropertyProjectionError::Corrupt(format!(
+                                        "property projection candidate {} fails its canonical relationship equality predicate",
+                                        rel_id.0
+                                    )));
+                                }
+                                cold_match = Some(rel_id);
+                                Ok(CanonicalScanControl::Stop)
+                            },
+                        )
+                        .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))?;
+                    store
+                        .graph_index_read_metrics
+                        .record_property(PersistentGraphIndexClass::RelationshipEquality, report);
+                    if let Some(existing_id) = cold_match
+                        && first_violation.is_none_or(|(best, _)| existing_id < best)
+                    {
+                        first_violation = Some((existing_id, *changed_id));
+                    }
+                }
+            }
+            if let Some((existing_id, changed_id)) = first_violation {
+                let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
+                return Err(HawDBError::Storage(format!(
+                    "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",
+                    constraint.property, existing_id.0, changed_id.0
+                )));
+            }
+        } else {
+            let mut violation: Option<(RelId, RelId)> = None;
             store.visit_relationships_owned(Some(rel_type_id), |relationship| {
                 if changes.contains_key(&relationship.id) {
                     return GraphScanControl::Continue;
                 }
-                if relationship.properties.get(&constraint.property) == Some(&value) {
-                    violation = Some(relationship.id);
+                if let Some(value) = relationship.properties.get(&constraint.property)
+                    && let Some(changed_id) = changed_values.get(value)
+                {
+                    violation = Some((relationship.id, *changed_id));
                     GraphScanControl::Stop
                 } else {
                     GraphScanControl::Continue
                 }
             })?;
-            if let Some(existing_id) = violation {
+            if let Some((existing_id, changed_id)) = violation {
                 let rel_type = catalog.rel_type_name(rel_type_id).unwrap_or("<unknown>");
                 return Err(HawDBError::Storage(format!(
                     "relationship unique constraint violation on :{rel_type}({}) for relationships {} and {}",

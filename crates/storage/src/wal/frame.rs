@@ -69,7 +69,8 @@ use std::io::Read;
 
 mod checkpoint;
 pub(crate) use checkpoint::{
-    CheckpointBinaryWalReader, CheckpointWalFrameStream, CheckpointWalReadEvent,
+    framed_record_encoded_len, CheckpointBinaryWalReader, CheckpointWalFrameStream,
+    CheckpointWalReadEvent,
 };
 
 pub const WAL_BINARY_MAGIC: &[u8; 8] = b"SKWALB01";
