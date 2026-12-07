@@ -29,7 +29,8 @@ pub mod scan;
 pub mod snapshot;
 
 pub use crdt::{
-    CausalRowClock, ColumnLwwState, GraphEndpointVisibility, Hlc, HlcClockError, SiteId,
+    CausalRowClock, ColumnLwwState, CrdtMergeError, GraphEndpointVisibility, Hlc, HlcClockError,
+    RowCompactionDisposition, SiteId,
 };
 pub use object::{
     identity_digest, identity_hasher, BlockIoBudget, BlockReader, BlockReaderError, BlockRequest,
