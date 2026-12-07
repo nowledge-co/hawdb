@@ -17,8 +17,8 @@
 pub mod binary;
 mod checkpoint;
 pub(crate) use checkpoint::{
-    update_integrity_with_work, CheckpointWalCursorEvent, CheckpointWalRecordCursor,
-    CheckpointWalRecordPayloads,
+    open_validated_wal_range_reader, update_integrity_with_work, CheckpointWalCursorEvent,
+    CheckpointWalRecordCursor, CheckpointWalRecordPayloads,
 };
 pub mod frame;
 pub mod group_commit;

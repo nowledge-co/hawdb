@@ -1602,13 +1602,11 @@ impl CheckpointCandidate {
                         // `sync_all()` or state advancement.
                         let txn_start = spans.first().expect("non-empty spans").start_offset;
                         let txn_end = spans.last().expect("non-empty spans").end_offset;
-                        let open_reread_wave = replay_io_wave(work)?;
-                        let source_wal = std::fs::File::open(&original.wal_path)?;
-                        drop(open_reread_wave);
-                        let reread = crate::wal::frame::CheckpointBinaryWalReader::range(
-                            source_wal,
-                            original.wal_generation,
+                        let reread = crate::wal::open_validated_wal_range_reader(
+                            &original.wal_path,
                             original.checkpoint_tail_record_limit(),
+                            original.wal_generation,
+                            original.wal_replay_start_lsn,
                             txn_start,
                             txn_end,
                             work,

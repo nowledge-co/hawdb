@@ -65,6 +65,58 @@ pub(crate) struct CheckpointWalRecordCursor {
     work: CheckpointWorkContext,
 }
 
+pub(crate) fn open_validated_wal_range_reader(
+    path: &Path,
+    max_record_bytes: Option<usize>,
+    generation: u64,
+    start_lsn: u64,
+    from_offset: u64,
+    to_offset: u64,
+    work: &CheckpointWorkContext,
+) -> Result<frame::CheckpointBinaryWalReader<File>> {
+    let wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
+    let mut file = File::open(path)?;
+    let mut header = [0; frame::WAL_BINARY_FILE_HEADER_BYTES];
+    let mut filled = 0;
+    while filled < header.len() {
+        let read = file.read(&mut header[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    if filled != header.len() {
+        return Err(HawDBError::StorageIntegrity(
+            "captured WAL has an invalid header".into(),
+        ));
+    }
+    let identity = frame::decode_binary_wal_header(&header).map_err(|error| match error {
+        error @ HawDBError::UnsupportedStorageFormat(_) => error,
+        _ => HawDBError::StorageIntegrity("captured WAL has an invalid header".into()),
+    })?;
+    if identity != (generation, start_lsn) {
+        return Err(HawDBError::StorageIntegrity(
+            "captured WAL header identity changed".into(),
+        ));
+    }
+    if file.metadata()?.len() < to_offset {
+        return Err(HawDBError::StorageIntegrity(
+            "captured WAL interval lost previously committed bytes".into(),
+        ));
+    }
+    drop(wave);
+    // Reuse the validated handle. No BufReader introduces an unaccounted
+    // buffer; the physical reader admits its complete 32 KiB allocation.
+    frame::CheckpointBinaryWalReader::range(
+        file,
+        generation,
+        max_record_bytes,
+        from_offset,
+        to_offset,
+        work,
+    )
+}
+
 impl CheckpointWalRecordCursor {
     pub(crate) fn open_range(
         path: &Path,
@@ -75,44 +127,12 @@ impl CheckpointWalRecordCursor {
         to_offset: u64,
         work: &CheckpointWorkContext,
     ) -> Result<Self> {
-        let wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-        let mut file = File::open(path)?;
-        let mut header = [0; frame::WAL_BINARY_FILE_HEADER_BYTES];
-        let mut filled = 0;
-        while filled < header.len() {
-            let read = file.read(&mut header[filled..])?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-        }
-        if filled != header.len() {
-            return Err(HawDBError::StorageIntegrity(
-                "captured WAL has an invalid header".into(),
-            ));
-        }
-        let identity = frame::decode_binary_wal_header(&header).map_err(|error| match error {
-            error @ HawDBError::UnsupportedStorageFormat(_) => error,
-            _ => HawDBError::StorageIntegrity("captured WAL has an invalid header".into()),
-        })?;
-        if identity != (generation, start_lsn) {
-            return Err(HawDBError::StorageIntegrity(
-                "captured WAL header identity changed".into(),
-            ));
-        }
-        if file.metadata()?.len() < to_offset {
-            return Err(HawDBError::StorageIntegrity(
-                "captured WAL interval lost previously committed bytes".into(),
-            ));
-        }
-        drop(wave);
-        // Reuse the validated handle. No BufReader introduces an unaccounted
-        // buffer; the physical reader admits its complete 32 KiB allocation.
         Ok(Self {
-            reader: frame::CheckpointBinaryWalReader::range(
-                file,
-                generation,
+            reader: open_validated_wal_range_reader(
+                path,
                 max_record_bytes,
+                generation,
+                start_lsn,
                 from_offset,
                 to_offset,
                 work,
