@@ -16,7 +16,10 @@ use crate::binding::value_payload_bytes;
 use crate::columnar::ColumnarRowRef;
 use crate::QueryMemoryLease;
 use hawdb_core::{HawDBError, Result, Value, ValueRef};
-use hawdb_plan_cypher::{PhysicalOperatorId, PhysicalPlanKind};
+pub use hawdb_plan_cypher::execution_reports::{
+    BlockingOperatorMemoryReport, OperatorCardinalityProfile, PipelineMemoryReport,
+    ReadExecutionProfile,
+};
 use std::collections::BTreeMap;
 use std::ops::Index;
 use std::sync::{Arc, OnceLock};
@@ -1043,124 +1046,6 @@ impl<'a> Iterator for RowRefIter<'a> {
                 Some(column)
             }
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockingOperatorMemoryReport {
-    pub operator: String,
-    pub budget_bytes: usize,
-    pub peak_tracked_bytes: usize,
-    pub input_rows: usize,
-    /// Equal-hash candidate pairs examined before domain-specific filtering.
-    pub candidate_rows: usize,
-    /// Records decoded from spill runs, including repartition and hot-key replay.
-    pub replay_rows: usize,
-    /// Successful spill-run partition splits.
-    pub repartitions: usize,
-    pub max_spill_bytes: u64,
-    pub max_spill_runs: usize,
-    pub spilled_bytes: u64,
-    pub spill_run_count: usize,
-    pub spilled_rows: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PipelineMemoryReport {
-    /// Query-owned runtime ledger budget across pipeline and blocking state.
-    pub query_memory_budget_bytes: usize,
-    /// Highest aggregate tracked resident bytes charged to the query ledger.
-    pub query_memory_peak_bytes: usize,
-    /// Tracked bytes still owned at the execution completion boundary.
-    pub query_memory_completion_bytes: usize,
-    /// Number of operator or transfer accounts created by the query.
-    pub query_memory_account_count: usize,
-    /// Sum of rows emitted at every physical operator boundary.
-    pub intermediate_rows: usize,
-    /// Sum of retained payload estimates emitted at every physical operator boundary.
-    pub intermediate_payload_bytes: usize,
-    pub peak_batch_rows: usize,
-    pub peak_batch_payload_bytes: usize,
-    /// Rows projected from source property references before owned output admission.
-    /// This counter does not claim source-to-host zero-copy delivery.
-    pub borrowed_node_projection_rows: usize,
-    /// Query-owned string CASE dispatch tables prepared from the bound plan.
-    pub simple_case_dispatch_tables: usize,
-    /// CASE evaluations served by prepared key lookup (including misses/NULL).
-    pub simple_case_dispatch_lookups: usize,
-    /// Native projected row views delivered without constructing a row map.
-    /// Owned/validated consumers may still copy admitted values for retention.
-    pub native_projection_rows: usize,
-    /// Number of typed columnar batches evaluated by eligible pipeline fragments.
-    pub columnar_batches: usize,
-    /// Rows loaded into typed columns before selection.
-    pub columnar_input_rows: usize,
-    /// Rows retained by columnar selections.
-    pub columnar_selected_rows: usize,
-    /// Morsels consumed by columnar fragments.
-    pub morsel_count: usize,
-    /// Highest resource-admitted worker count across morsel pipelines.
-    pub morsel_max_admitted_workers: usize,
-    /// Highest worker count actually used by a morsel scheduler.
-    pub morsel_peak_active_workers: usize,
-    /// Highest number of completed morsel outputs awaiting or crossing the
-    /// coordinator's ordered consumer boundary.
-    pub morsel_peak_buffered_outputs: usize,
-    /// Highest estimated resident bytes held by those completed outputs.
-    pub morsel_peak_buffered_output_bytes: usize,
-    /// Highest number of out-of-order outputs held by the ordinal merger.
-    pub morsel_peak_reorder_entries: usize,
-    pub output_rows: usize,
-    pub output_payload_bytes: usize,
-    /// Resident memory before execution, when process sampling is supported.
-    pub start_resident_bytes: Option<u64>,
-    /// Process high-water resident memory before execution.
-    pub start_peak_resident_bytes: Option<u64>,
-    /// Resident memory after the output rows have been materialized.
-    pub steady_resident_bytes: Option<u64>,
-    /// Process high-water resident memory at completion.
-    pub peak_resident_bytes: Option<u64>,
-    /// Positive resident-memory delta retained at completion.
-    pub steady_resident_growth_bytes: Option<u64>,
-    /// Positive process high-water delta observed during execution.
-    pub lifetime_peak_resident_growth_bytes: Option<u64>,
-    /// Aggregate page-fault delta when the platform exposes it.
-    pub total_page_faults: Option<u64>,
-    /// Split page-fault deltas only on platforms that expose this distinction.
-    pub minor_page_faults: Option<u64>,
-    pub major_page_faults: Option<u64>,
-}
-
-/// The observed output cardinality for one physical operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperatorCardinalityProfile {
-    pub operator_id: PhysicalOperatorId,
-    pub operator: PhysicalPlanKind,
-    /// `None` means the operator was not invoked, while `Some(0)` means it ran
-    /// and produced no output rows.
-    pub actual_rows: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadExecutionProfile<TScanPruningReport> {
-    pub max_rows: Option<usize>,
-    pub detection_row_cap: Option<usize>,
-    pub row_limit_enforced_before_output: bool,
-    pub operator_row_cap_enabled: bool,
-    pub operator_cardinality_profiles: Vec<OperatorCardinalityProfile>,
-    pub blocking_operator_kinds: Vec<String>,
-    pub scan_pruning_reports: Vec<TScanPruningReport>,
-    pub vector_execution_reports: Vec<crate::VectorExecutionReport>,
-    pub graph_expansion_reports: Vec<crate::GraphExpansionExecutionReport>,
-    pub text_seed_execution_reports: Vec<crate::TextSeedExecutionReport>,
-    pub grouped_evidence_reports: Vec<crate::GroupedEvidenceExecutionReport>,
-    pub blocking_operator_memory_reports: Vec<BlockingOperatorMemoryReport>,
-    pub pipeline_memory_report: PipelineMemoryReport,
-}
-
-impl<TScanPruningReport> ReadExecutionProfile<TScanPruningReport> {
-    pub fn blocking_operator_count(&self) -> usize {
-        self.blocking_operator_kinds.len()
     }
 }
 
