@@ -20,6 +20,7 @@
 //! that maintains both totals; per-commit checkpoint sizing then reads the
 //! totals instead of walking every resident row (nowledge-co/hawdb#1519).
 
+use super::RelationalKeyCheckpointExt;
 use super::{
     relational_row_entry_bytes, RelationalError, RelationalKey, RelationalPrimaryKeyRange,
     RelationalRow, RelationalRowDirectory, RelationalRowPage, RelationalValue,

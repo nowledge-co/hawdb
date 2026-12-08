@@ -15,7 +15,7 @@
 use super::*;
 use crate::blocking::hash_oracle::{values, Fixture};
 use hawdb_core::{RuntimeCancellationToken, RuntimeTaskContext};
-use hawdb_storage::{NodeId, NodeRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord};
 use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 

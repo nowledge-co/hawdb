@@ -7,7 +7,7 @@ use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, Aggregation, NodeProjectionAccess, Predicate, Projection,
     ProjectionExpression,
 };
-use hawdb_storage::RelId;
+use hawdb_storage_contracts::RelId;
 
 fn nz(bytes: usize) -> NonZeroUsize {
     NonZeroUsize::new(bytes).unwrap()
@@ -488,7 +488,7 @@ fn prepared_predicate_in_set_contains_lower_and_relationship_exists_semantics() 
                 properties: BTreeMap::from([("code".into(), Value::Int(100))]),
             },
         ],
-        relationships: vec![hawdb_storage::RelRecord {
+        relationships: vec![hawdb_storage_contracts::RelRecord {
             id: RelId(0),
             source: NodeId(0),
             target: NodeId(2),

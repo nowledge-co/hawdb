@@ -5,8 +5,8 @@ use super::*;
 use crate::binding::value_memory_bytes;
 use crate::store::admit_graph_read;
 use crate::{ExecutionMemoryConfig, QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger};
-use hawdb_storage::mutation::{MatchedRelationshipMerge, PropertyFilter};
-use hawdb_storage::read_view::GraphReadAllocator;
+use hawdb_storage_contracts::mutation::{MatchedRelationshipMerge, PropertyFilter};
+use hawdb_storage_contracts::read_view::GraphReadAllocator;
 use std::collections::BTreeSet;
 use std::mem::size_of;
 
@@ -128,7 +128,7 @@ pub fn resolve_relationship_merge_endpoints(
         let mut admit = |bytes| admit_graph_read(&read_account, task, bytes);
         let mut allocator = GraphReadAllocator::new(&mut admit, task);
         let mut visited = 0usize;
-        let mut consumer = |mut node: hawdb_storage::ProjectedNodeRecord| {
+        let mut consumer = |mut node: hawdb_storage_contracts::ProjectedNodeRecord| {
             visited += 1;
             if visited.is_multiple_of(DEFAULT_EXECUTION_BATCH_ROWS) {
                 runtime_checkpoint(task)?;

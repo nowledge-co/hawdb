@@ -47,7 +47,7 @@ use crate::SharedExecutorPool;
 use crate::{ExecutionLimit, ExecutionMemoryConfig, QueryMemoryAccount, QueryMemoryLedger};
 use hawdb_core::{Catalog, HawDBError, Result, RuntimeTaskContext, Value};
 use hawdb_plan_cypher::{PhysicalPlan, PlanChildren, Predicate, Projection, ProjectionExpression};
-use hawdb_storage::{scan::ScanPruningReport, NodeRecord};
+use hawdb_storage_contracts::{scan::ScanPruningReport, NodeRecord};
 use lending::{
     admitted_numeric_batch_rows, LendingBatchCursor, NumericNodeBatch, NumericNodeBatchCursor,
 };
@@ -760,10 +760,10 @@ impl<'a> NumericFragment<'a> {
         context
             .observer
             .record_scan_pruning_report(ScanPruningReport {
-                target_kind: hawdb_storage::scan::ScanPruningTargetKind::Node,
+                target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
                 label_id: Some(label_id),
                 rel_type_id: None,
-                strategy: hawdb_storage::scan::ScanPruningStrategy::FullLabelScan,
+                strategy: hawdb_storage_contracts::scan::ScanPruningStrategy::FullLabelScan,
                 pruned: false,
                 exact_empty: candidate_count == 0,
                 candidate_count_before_pruning: candidate_count,
@@ -1529,7 +1529,7 @@ mod tests {
     use hawdb_core::Value;
     use hawdb_plan_cypher::ComparisonOp;
     use hawdb_plan_cypher::{Projection, ProjectionExpression};
-    use hawdb_storage::{NodeId, NodeRecord};
+    use hawdb_storage_contracts::{NodeId, NodeRecord};
     use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroUsize;
 
@@ -1718,20 +1718,20 @@ mod tests {
     #[test]
     pub(super) fn parallel_resource_failure_preserves_parent_context_and_original_error() {
         use super::*;
-        use hawdb_storage::store::GraphStore;
 
         let mut catalog = Catalog::default();
-        let mut store = GraphStore::in_memory();
-        for value in 0..8 {
-            store
-                .create_node(
-                    &mut catalog,
-                    "Item",
-                    BTreeMap::from([("score".into(), Value::Int(value))]),
-                )
-                .unwrap();
-        }
         let label_id = catalog.get_or_create_label("Item");
+        let mut store = crate::batch::tests::store::ReadFixture {
+            allow_borrowed_scan: true,
+            ..Default::default()
+        };
+        for value in 0..8 {
+            store.nodes.push(NodeRecord {
+                id: NodeId(value as u64),
+                labels: BTreeSet::from([label_id]),
+                properties: BTreeMap::from([("score".into(), Value::Int(value))]),
+            });
+        }
         let fragment = NumericFragment {
             label: "Item",
             property: "score",

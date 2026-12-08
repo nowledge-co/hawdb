@@ -437,6 +437,10 @@ impl DurableStore {
         self.project_files.io_context()
     }
 
+    pub(super) fn spill_io_context(&self) -> crate::file_descriptors::SpillIoContext {
+        self.project_files.spill_io_context()
+    }
+
     pub(super) fn file_descriptor_metrics(&self) -> crate::file_descriptors::FileDescriptorMetrics {
         self.project_files.metrics()
     }

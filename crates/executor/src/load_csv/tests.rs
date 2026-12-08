@@ -450,7 +450,7 @@ mod mutations {
     use crate::mutation::materialize_load_csv_mutations;
     use hawdb_core::ConversionFunction;
     use hawdb_plan_cypher::{BatchMatchedRelationship, BatchMutationOperation, BatchMutationValue};
-    use hawdb_storage::mutation::{GraphMutation, MutationLimits};
+    use hawdb_storage_contracts::mutation::{GraphMutation, MutationLimits};
     use std::num::NonZeroUsize;
 
     fn ledger() -> crate::QueryMemoryLedger {

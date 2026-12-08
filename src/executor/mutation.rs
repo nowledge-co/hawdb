@@ -73,13 +73,14 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
             Ok(())
         },
     )?;
+    let read_store = store.as_execution_read();
     hawdb_executor::mutation::resolve_match_set(
         set,
         rows,
         catalog,
         &mut |entity| match entity {
             MutationEntity::Node(id) => {
-                hawdb_executor::store::GraphExecutionRead::node_owned(store, id)
+                hawdb_executor::store::GraphExecutionRead::node_owned(&read_store, id)
                     .map(|node| node.map(MatchSetRecord::Node))
             }
             MutationEntity::Relationship(id) => {
@@ -121,15 +122,16 @@ pub(crate) fn execute_match_set<S: ExecutionStore>(
     runtime_checkpoint(task_context)?;
     let mutations = std::mem::take(&mut outcome.mutations);
     let committed = if mutations.is_empty() {
-        hawdb_storage::mutation::MutationSummary::default()
+        hawdb_executor::store::GraphMutationOutcome::default()
     } else {
         let staging_limits = if set.returns.is_some() {
             hawdb_executor::mutation::mutation_return_staging_limits(limits)
         } else {
             limits
         };
+        let mut write_store = store.as_execution_write();
         hawdb_executor::store::GraphExecutionWrite::commit_mutations_with_limits(
-            store,
+            &mut write_store,
             catalog,
             mutations,
             staging_limits,

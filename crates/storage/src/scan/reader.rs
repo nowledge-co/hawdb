@@ -430,13 +430,7 @@ pub struct SegmentReadPayload {
     pub bytes: SegmentBytes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentReadExecutionReport {
-    pub wave_count: usize,
-    pub range_count: usize,
-    pub bytes_read: u64,
-    pub max_wave_bytes_read: u64,
-}
+pub use hawdb_storage_contracts::scan::SegmentReadExecutionReport;
 
 #[derive(Clone)]
 pub struct SegmentReadPool {

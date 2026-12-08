@@ -13,10 +13,10 @@ use crate::store::{admit_graph_read, ScanControl};
 use crate::{ExecutionLimit, QueryMemoryAccount, QueryMemoryClass};
 use hawdb_core::{LabelId, Result};
 use hawdb_plan_cypher::{Projection, ProjectionExpression};
-use hawdb_storage::read_view::{
+use hawdb_storage_contracts::read_view::{
     AdmittedProjectedNode, AdmittedVec, GraphReadAdmission, GraphReadAllocation,
 };
-use hawdb_storage::NodeRecord;
+use hawdb_storage_contracts::NodeRecord;
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -148,7 +148,7 @@ pub(super) fn stream_owned_numeric_nodes_with_output<'plan>(
     context.store.visit_projected_nodes_with_allocation(
         Some(label_id),
         &properties,
-        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
             &mut |bytes| {
                 runtime_checkpoint(context.task_context)?;
                 let mut state = state.borrow_mut();
@@ -249,7 +249,7 @@ pub(super) fn stream_owned_typed_numeric_nodes_with_output(
     context.store.visit_projected_nodes_with_allocation(
         Some(label_id),
         &properties,
-        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
             &mut |bytes| admit_graph_read(&input_account, context.task_context, bytes).map(Some),
             context.task_context,
         ),

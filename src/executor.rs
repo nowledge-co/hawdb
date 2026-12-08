@@ -46,7 +46,7 @@ use std::num::NonZeroUsize;
 pub trait ExecutionStore:
     hawdb_storage::graph_engine::GraphReadEngine
     + hawdb_storage::graph_engine::GraphMutationEngine
-    + hawdb_executor::store::GraphExecutionWrite
+    + store_adapter::GraphExecutionBridge
     + crate::store::InternalGraphEngine
     + hawdb_relational::row_runtime::RelationalRowStoreReader
     + hawdb_relational::index_runtime::RelationalIndexStoreReader
@@ -56,7 +56,7 @@ pub trait ExecutionStore:
 impl<T> ExecutionStore for T where
     T: hawdb_storage::graph_engine::GraphReadEngine
         + hawdb_storage::graph_engine::GraphMutationEngine
-        + hawdb_executor::store::GraphExecutionWrite
+        + store_adapter::GraphExecutionBridge
         + crate::store::InternalGraphEngine
         + hawdb_relational::row_runtime::RelationalRowStoreReader
         + hawdb_relational::index_runtime::RelationalIndexStoreReader
@@ -76,6 +76,8 @@ mod mutation;
 mod observer;
 mod read;
 mod scan;
+#[doc(hidden)]
+pub mod store_adapter;
 #[cfg(test)]
 mod traversal;
 mod vector;

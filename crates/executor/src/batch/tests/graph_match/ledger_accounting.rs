@@ -65,22 +65,26 @@ fn fixture_context<T>(
     let relationships = (0..NODES)
         .flat_map(|id| [(id, (id + 1) % NODES), (id, (id + 5) % NODES)])
         .enumerate()
-        .map(|(index, (source, target))| hawdb_storage::RelRecord {
-            id: hawdb_storage::RelId(index as u64),
-            source: NodeId(source),
-            target: NodeId(target),
-            rel_type,
-            properties: BTreeMap::from([("weight".to_string(), Value::Int(index as i64))]),
-        })
+        .map(
+            |(index, (source, target))| hawdb_storage_contracts::RelRecord {
+                id: hawdb_storage_contracts::RelId(index as u64),
+                source: NodeId(source),
+                target: NodeId(target),
+                rel_type,
+                properties: BTreeMap::from([("weight".to_string(), Value::Int(index as i64))]),
+            },
+        )
         .collect();
     let store = store::ReadFixture {
         nodes,
         relationships,
-        definition: Some(hawdb_storage::projection::ProjectedGraphDefinition {
-            node_labels: vec!["Memory".into()],
-            rel_types: vec!["MENTIONS".into()],
-            relationship_predicates: BTreeMap::new(),
-        }),
+        definition: Some(
+            hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+                node_labels: vec!["Memory".into()],
+                rel_types: vec!["MENTIONS".into()],
+                relationship_predicates: BTreeMap::new(),
+            },
+        ),
         out_of_core: false,
         ..store::ReadFixture::default()
     };

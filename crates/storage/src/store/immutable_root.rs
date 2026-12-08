@@ -974,6 +974,23 @@ impl GraphStore {
             .or_else(|| self.snapshot_file_context.clone())
     }
 
+    #[doc(hidden)]
+    pub fn spill_io_context(&self) -> Option<crate::file_descriptors::SpillIoContext> {
+        self.durable
+            .as_ref()
+            .map(|durable| durable.spill_io_context())
+            .or_else(|| {
+                self.branch_runtime_owner
+                    .as_ref()
+                    .map(|owner| owner.spill_io_context())
+            })
+            .or_else(|| {
+                self.snapshot_file_context
+                    .as_ref()
+                    .map(crate::file_descriptors::FileOpenContext::spill_io_context)
+            })
+    }
+
     pub(super) fn internal_descriptor_operation(
         &self,
     ) -> Result<Option<crate::file_descriptors::DescriptorReservation>> {

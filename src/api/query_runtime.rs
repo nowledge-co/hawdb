@@ -592,10 +592,12 @@ impl RuntimePlanningContext<'_> {
                         self.catalog,
                     );
                 let morsel_parallelism = if parallel_morsel_eligible {
+                    let read_store =
+                        crate::executor::store_adapter::GraphStoreExecutionAdapter(self.store);
                     executor::default_morsel_parallelism(
                         &optimized.physical_plan,
                         self.catalog,
-                        self.store,
+                        &read_store,
                         &self.config.execution_memory,
                     )
                 } else {
@@ -1043,9 +1045,13 @@ impl Database {
                         )?
                         .map(|mut staged| {
                             let runtime = self.runtime.get()?;
+                            let read_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &runtime.store,
+                                );
                             staged.resolve_endpoints(
                                 &runtime.catalog,
-                                &runtime.store,
+                                &read_store,
                                 mutation_limits,
                                 &self.config.execution_memory,
                                 task_context,
@@ -1081,20 +1087,28 @@ impl Database {
                                 task_context,
                             )
                         } else if let Some(staged) = staged_mutations {
+                            let mut write_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &mut branch_runtime.store,
+                                );
                             executor::commit_staged_mutations_counted(
                                 &optimized.physical_plan,
                                 staged,
                                 &mut branch_runtime.catalog,
-                                &mut branch_runtime.store,
+                                &mut write_store,
                                 mutation_limits,
                                 output_limits,
                                 task_context,
                             )
                         } else {
+                            let mut write_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &mut branch_runtime.store,
+                                );
                             executor::execute_mutation_counted(
                                 &optimized.physical_plan,
                                 &mut branch_runtime.catalog,
-                                &mut branch_runtime.store,
+                                &mut write_store,
                                 mutation_limits,
                                 output_limits,
                                 &self.config.execution_memory,

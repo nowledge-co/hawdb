@@ -180,8 +180,10 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
     let memory = request.memory();
     let task_context = request.task_context();
 
-    let memory_ledger = QueryMemoryLedger::for_query(memory, task_context)?
-        .with_file_descriptors(store.file_descriptor_context());
+    let read_store = store.as_execution_read();
+    let memory_ledger = QueryMemoryLedger::for_query(memory, task_context)?.with_file_descriptors(
+        hawdb_executor::store::GraphExecutionRead::file_descriptor_context(&read_store),
+    );
     let (result_memory_budget, budget_option) =
         enforced_result_memory_budget_with_option(memory, task_context)?;
     let mut output = match target {
@@ -218,10 +220,10 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
     let process_memory_start = hawdb_qos::ProcessMemorySnapshot::capture().ok();
     let execution_limit = ExecutionLimit::from_user_max_rows(output_limits.max_rows)?;
     let profile = ExecutionProfileBuilder::start(plan, output_limits.max_rows)?;
-    let prepared_plan = PreparedPhysicalPlan::prepare(plan, store, memory);
+    let prepared_plan = PreparedPhysicalPlan::prepare(plan, &read_store, memory);
     debug_assert_eq!(
         prepared_plan.storage_capability(),
-        if store.is_out_of_core() {
+        if hawdb_executor::store::GraphExecutionRead::is_out_of_core(&read_store) {
             PreparedStorageCapability::OutOfCore
         } else {
             PreparedStorageCapability::InMemory
@@ -250,7 +252,7 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
             .with_csv_import(context.csv_import);
         let batch_context = BatchReadContext {
             catalog,
-            store,
+            store: &read_store,
             parameters: context.parameters,
             external: &external,
             memory,
@@ -284,6 +286,7 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
             )?;
         }
     } else {
+        drop(read_store);
         let ExecutionAccess::Mutable { catalog, store } = &mut access else {
             return Err(crate::HawDBError::Execution(
                 "materialized execution requires a private query workspace".into(),

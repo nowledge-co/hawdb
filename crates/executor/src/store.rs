@@ -16,9 +16,9 @@
 
 use hawdb_core::{Catalog, LabelId, QueryCounters, RelTypeId, Result};
 use hawdb_plan_cypher::{CompositeRangeSeek, NodeProjectionAccess};
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     adjacency::{AdjacencyDirection, OrderedAdjacencyEntry},
-    mutation::{GraphMutation, MutationLimits, MutationSummary, NodeSetAssignment, PropertyFilter},
+    mutation::{GraphMutation, MutationLimits, NodeSetAssignment, PropertyFilter},
     projection::ProjectedGraphDefinition,
     scan::{ScanPredicate, ScanPruningReport, ScanSegmentFallback, SegmentReadExecutionReport},
     NodeId, NodeRecord, ProjectedNodeRecord, RelRecord,
@@ -48,13 +48,23 @@ pub struct PrunedNodeScan<'a> {
     pub report: ScanPruningReport,
 }
 
+impl hawdb_storage_contracts::read_view::GraphReadAllocation for crate::QueryMemoryLease {
+    fn bytes(&self) -> usize {
+        self.bytes()
+    }
+
+    fn grow(&mut self, bytes: usize) -> hawdb_core::Result<()> {
+        crate::QueryMemoryLease::grow(self, bytes)
+    }
+}
+
 struct QueryGraphReadAllocation {
     allocation: crate::QueryMemoryLease,
     task_context: Option<hawdb_core::RuntimeTaskContext>,
     retained_state: Option<std::sync::Arc<QueryMemoryAccount>>,
 }
 
-impl hawdb_storage::read_view::GraphReadAllocation for QueryGraphReadAllocation {
+impl hawdb_storage_contracts::read_view::GraphReadAllocation for QueryGraphReadAllocation {
     fn bytes(&self) -> usize {
         self.allocation.bytes()
     }
@@ -88,7 +98,7 @@ pub fn admit_graph_read(
     account: &QueryMemoryAccount,
     task_context: Option<&hawdb_core::RuntimeTaskContext>,
     bytes: usize,
-) -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> {
+) -> Result<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> {
     crate::pipeline::runtime_checkpoint(task_context)?;
     Ok(Box::new(QueryGraphReadAllocation {
         allocation: account.reserve(bytes)?,
@@ -139,7 +149,7 @@ struct LocalGraphReadAllocation {
     task_context: Option<hawdb_core::RuntimeTaskContext>,
 }
 
-impl hawdb_storage::read_view::GraphReadAllocation for LocalGraphReadAllocation {
+impl hawdb_storage_contracts::read_view::GraphReadAllocation for LocalGraphReadAllocation {
     fn bytes(&self) -> usize {
         self.bytes
     }
@@ -163,12 +173,13 @@ impl hawdb_storage::read_view::GraphReadAllocation for LocalGraphReadAllocation 
 impl AdjacencyReadMemory<'_> {
     /// Standalone traversal keeps its explicit local bound even without a
     /// query ledger. Query callers additionally own the admitted source lease.
-    pub(crate) fn admit_node(
+    #[doc(hidden)]
+    pub fn admit_node(
         self,
         bytes: usize,
         related_bytes: usize,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
-    ) -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> {
+    ) -> Result<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> {
         crate::pipeline::runtime_checkpoint(task_context)?;
         let limit = self
             .budget_bytes
@@ -205,8 +216,16 @@ impl AdjacencyReadMemory<'_> {
 pub trait GraphExecutionRead {
     /// Query-owned files outside the store directory use the same project cap.
     #[doc(hidden)]
-    fn file_descriptor_context(&self) -> Option<hawdb_storage::file_descriptors::FileOpenContext> {
+    /// Optional project-wide spill file and descriptor-admission context.
+    fn file_descriptor_context(&self) -> Option<hawdb_storage_contracts::spill_io::SpillIoContext> {
         None
+    }
+
+    /// Runs `body` within an optional per-execution read scope (e.g. embedded
+    /// canonical point-read and descriptor-leaf cache pin scopes) without heap
+    /// allocating the scope guard.
+    fn with_batch_read_scope(&self, body: &mut dyn FnMut()) {
+        body();
     }
 
     fn is_out_of_core(&self) -> bool;
@@ -215,7 +234,7 @@ pub trait GraphExecutionRead {
 
     /// One whole relationship by id, for projecting mutation `RETURN` rows.
     /// Readers without owned relationship point reads fail closed.
-    fn relationship_owned(&self, _id: hawdb_storage::RelId) -> Result<Option<RelRecord>> {
+    fn relationship_owned(&self, _id: hawdb_storage_contracts::RelId) -> Result<Option<RelRecord>> {
         Err(hawdb_core::HawDBError::Execution(
             "storage reader does not support owned relationship point reads".into(),
         ))
@@ -227,8 +246,8 @@ pub trait GraphExecutionRead {
         &self,
         _id: NodeId,
         _label_ids: Option<&[LabelId]>,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
-    ) -> Result<hawdb_storage::read_view::AdmittedNodeRead> {
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+    ) -> Result<hawdb_storage_contracts::read_view::AdmittedNodeRead> {
         Err(hawdb_core::HawDBError::Execution(
             "storage reader does not support admitted full node point reads".into(),
         ))
@@ -243,24 +262,24 @@ pub trait GraphExecutionRead {
     fn relationship_property_endpoint_candidates(
         &self,
         _rel_type: RelTypeId,
-        _constraints: hawdb_storage::store::RelationshipSeedConstraints<'_>,
-        _endpoints: hawdb_storage::store::RelationshipEndpoints,
+        _constraints: hawdb_storage_contracts::scan::RelationshipSeedConstraints<'_>,
+        _endpoints: hawdb_storage_contracts::scan::RelationshipEndpoints,
         _max_relationships: usize,
         _admit: &mut dyn FnMut(
             usize,
         ) -> Result<
-            Option<Box<dyn hawdb_storage::read_view::GraphReadAllocation>>,
+            Option<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>>,
         >,
-    ) -> Result<Option<hawdb_storage::store::EndpointCandidates>> {
+    ) -> Result<Option<hawdb_storage_contracts::scan::EndpointCandidates>> {
         Ok(None)
     }
 
     /// Full relationship point ownership with a transferable before-copy permit.
     fn relationship_with_allocation(
         &self,
-        _id: hawdb_storage::RelId,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
-    ) -> Result<hawdb_storage::read_view::AdmittedRelationshipRead> {
+        _id: hawdb_storage_contracts::RelId,
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+    ) -> Result<hawdb_storage_contracts::read_view::AdmittedRelationshipRead> {
         Err(hawdb_core::HawDBError::Execution(
             "storage reader does not support admitted relationship point reads".into(),
         ))
@@ -272,13 +291,14 @@ pub trait GraphExecutionRead {
     /// admission, and drop the rest.
     fn projected_relationship_with_allocation(
         &self,
-        id: hawdb_storage::RelId,
+        id: hawdb_storage_contracts::RelId,
         required_properties: &BTreeSet<String>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
-    ) -> Result<hawdb_storage::read_view::AdmittedRelationshipRead> {
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+    ) -> Result<hawdb_storage_contracts::read_view::AdmittedRelationshipRead> {
         let mut read = self.relationship_with_allocation(id, admit)?;
-        if let hawdb_storage::read_view::AdmittedRelationshipRead::Relationship(relationship) =
-            &mut read
+        if let hawdb_storage_contracts::read_view::AdmittedRelationshipRead::Relationship(
+            relationship,
+        ) = &mut read
         {
             relationship.retain_properties(|name| required_properties.contains(name));
         }
@@ -326,7 +346,7 @@ pub trait GraphExecutionRead {
         _property: &str,
         _values: &[hawdb_core::Value],
         _properties: &BTreeSet<String>,
-        _admit: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<Option<ScanControl>> {
         Ok(None)
@@ -347,9 +367,9 @@ pub trait GraphExecutionRead {
     fn visit_nodes_with_allocation(
         &self,
         _label_id: Option<LabelId>,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedNodeRecord,
+            hawdb_storage_contracts::read_view::AdmittedNodeRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -362,9 +382,9 @@ pub trait GraphExecutionRead {
         &self,
         _label_id: LabelId,
         _access: &NodeProjectionAccess,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedNodeRecord,
+            hawdb_storage_contracts::read_view::AdmittedNodeRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -385,9 +405,9 @@ pub trait GraphExecutionRead {
     fn visit_relationships_with_allocation(
         &self,
         _rel_type: Option<RelTypeId>,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -401,7 +421,7 @@ pub trait GraphExecutionRead {
         &self,
         _label_id: Option<LabelId>,
         _properties: &BTreeSet<String>,
-        _admit: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -415,9 +435,9 @@ pub trait GraphExecutionRead {
         &self,
         _label_id: Option<LabelId>,
         _properties: &BTreeSet<String>,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedProjectedNode,
+            hawdb_storage_contracts::read_view::AdmittedProjectedNode,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -432,7 +452,7 @@ pub trait GraphExecutionRead {
         _label_id: LabelId,
         _access: &NodeProjectionAccess,
         _properties: &BTreeSet<String>,
-        _admit: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -448,7 +468,7 @@ pub trait GraphExecutionRead {
         _property: &str,
         _values: &[hawdb_core::Value],
         _properties: &BTreeSet<String>,
-        _admit: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -579,7 +599,7 @@ pub trait GraphExecutionRead {
             rel_type,
             direction,
             memory,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut |bytes| memory.admit_node(bytes, 0, None).map(Some),
                 None,
             ),
@@ -598,9 +618,9 @@ pub trait GraphExecutionRead {
         _rel_type: Option<RelTypeId>,
         _direction: AdjacencyDirection,
         _memory: AdjacencyReadMemory<'_>,
-        _admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        _admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         _consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         Err(hawdb_core::HawDBError::Execution(
@@ -617,9 +637,9 @@ pub trait GraphExecutionRead {
         adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
         required_properties: &BTreeSet<String>,
         memory: AdjacencyReadMemory<'_>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         let (node_id, rel_type, direction) = adjacency;
@@ -644,7 +664,7 @@ pub trait GraphExecutionRead {
         &self,
         adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
         memory: AdjacencyReadMemory<'_>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(OrderedAdjacencyEntry) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         let (node_id, rel_type, direction) = adjacency;
@@ -674,9 +694,9 @@ pub trait GraphExecutionRead {
         adjacency: (NodeId, Option<RelTypeId>, AdjacencyDirection),
         filter: &PropertyFilter,
         memory: AdjacencyReadMemory<'_>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<(ScanControl, Option<ScanPruningReport>)> {
         self.visit_ordered_adjacent_relationships_with_allocation(
@@ -761,8 +781,9 @@ pub trait GraphExecutionRead {
         _filter: Option<&PropertyFilter>,
         _admit: &mut dyn FnMut(
             usize,
-        )
-            -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>>,
+        ) -> Result<
+            Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+        >,
     ) -> Result<PrunedNodeScan<'a>> {
         Err(hawdb_core::HawDBError::Execution(
             "graph store does not support admitted pruning reads".into(),
@@ -781,8 +802,15 @@ pub struct MutationReturnStores<'a> {
 /// Projects a mutation's `RETURN` rows from the working catalog, the stores
 /// before and after the mutation and the storage summary, before the
 /// mutation is published.
-pub type MutationOutputProjector<'a> =
-    dyn FnMut(&Catalog, MutationReturnStores<'_>, &MutationSummary) -> Result<Vec<crate::Row>> + 'a;
+/// Storage-neutral rows and counters returned by a committed graph mutation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GraphMutationOutcome {
+    pub rows: Vec<crate::Row>,
+    pub counters: QueryCounters,
+}
+
+pub type MutationOutputProjector<'a> = dyn FnMut(&Catalog, MutationReturnStores<'_>, &GraphMutationOutcome) -> Result<Vec<crate::Row>>
+    + 'a;
 
 /// The mutation operations required by storage-independent executor preflight.
 ///
@@ -795,14 +823,14 @@ pub trait GraphExecutionWrite: GraphExecutionRead {
         catalog: &mut Catalog,
         mutation: GraphMutation,
         limits: MutationLimits,
-    ) -> Result<MutationSummary>;
+    ) -> Result<GraphMutationOutcome>;
 
     fn commit_mutations_with_limits(
         &mut self,
         catalog: &mut Catalog,
         mutations: Vec<GraphMutation>,
         limits: MutationLimits,
-    ) -> Result<MutationSummary>;
+    ) -> Result<GraphMutationOutcome>;
 
     /// Sets `assignments` on every node in `ids` and returns the counters of
     /// the writes executed.

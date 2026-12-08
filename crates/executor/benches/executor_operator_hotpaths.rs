@@ -19,7 +19,8 @@ use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, Aggregation, PhysicalPlan, Predicate, Projection,
     ProjectionExpression,
 };
-use hawdb_storage::store::GraphStore;
+mod common;
+use common::BenchGraphStore as GraphStore;
 
 fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
     for &byte in bytes {

@@ -482,8 +482,11 @@ fn cypher_graph_seed_relevance_matches_the_existing_graph_retriever_for_typed_pr
             let Value::Int(id) = row["node_id"] else {
                 panic!("canonical node id")
             };
+            let runtime = database.runtime.get().unwrap();
+            let read_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(&runtime.store);
             let node = hawdb_executor::store::GraphExecutionRead::node_owned(
-                &database.runtime.get().unwrap().store,
+                &read_store,
                 hawdb_storage::NodeId(u64::try_from(id).unwrap()),
             )
             .unwrap()

@@ -14,20 +14,19 @@
 
 //! Root storage adapter for executor-owned graph read contracts.
 
-use crate::store::{
-    AdjacencyReadMemory, GraphExecutionRead, GraphExecutionWrite, PrunedNodeScan,
-    PrunedRelationshipScan, ScanControl, SourceScanCandidateRow, SourceScanCandidateVisit,
-    SourceScanReadLimits,
-};
-use crate::QueryMemoryLease;
 use hawdb_core::error::Result;
 use hawdb_core::schema::Catalog;
 use hawdb_core::{LabelId, RelTypeId};
+use hawdb_executor::store::{
+    AdjacencyReadMemory, GraphExecutionRead, GraphExecutionWrite, GraphMutationOutcome,
+    PrunedNodeScan, PrunedRelationshipScan, ScanControl, SourceScanCandidateRow,
+    SourceScanCandidateVisit, SourceScanReadLimits,
+};
 use hawdb_plan_cypher::NodeProjectionAccess;
 use hawdb_storage::store::{GraphScanControl, GraphStore};
 use hawdb_storage::{
     adjacency::{AdjacencyDirection, OrderedAdjacencyEntry},
-    mutation::{GraphMutation, MutationLimits, MutationSummary, NodeSetAssignment, PropertyFilter},
+    mutation::{GraphMutation, MutationLimits, NodeSetAssignment, PropertyFilter},
     NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord,
 };
 use std::collections::BTreeSet;
@@ -64,22 +63,60 @@ fn adapt_node_consumer(
     }
 }
 
-impl hawdb_storage::read_view::GraphReadAllocation for QueryMemoryLease {
-    fn bytes(&self) -> usize {
-        self.bytes()
+/// Zero-cost adapter exposing `GraphStore` through `hawdb-executor`'s
+/// storage-neutral read/write traits without creating a dependency from
+/// `hawdb-executor` on `hawdb-storage`.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct GraphStoreExecutionAdapter<S>(pub S);
+
+/// Internal bridge implemented by embedded stores so `ExecutionStore` can
+/// drive `hawdb-executor` without `hawdb-executor` depending on `hawdb-storage`.
+pub(crate) trait GraphExecutionBridge {
+    type ReadAdapter<'a>: GraphExecutionRead + 'a
+    where
+        Self: 'a;
+    type WriteAdapter<'a>: GraphExecutionWrite + 'a
+    where
+        Self: 'a;
+
+    fn as_execution_read(&self) -> Self::ReadAdapter<'_>;
+    fn as_execution_write(&mut self) -> Self::WriteAdapter<'_>;
+}
+
+impl GraphExecutionBridge for GraphStore {
+    type ReadAdapter<'a> = GraphStoreExecutionAdapter<&'a GraphStore>;
+    type WriteAdapter<'a> = GraphStoreExecutionAdapter<&'a mut GraphStore>;
+
+    #[inline]
+    fn as_execution_read(&self) -> Self::ReadAdapter<'_> {
+        GraphStoreExecutionAdapter(self)
     }
-    fn grow(&mut self, bytes: usize) -> hawdb_core::Result<()> {
-        QueryMemoryLease::grow(self, bytes)
+
+    #[inline]
+    fn as_execution_write(&mut self) -> Self::WriteAdapter<'_> {
+        GraphStoreExecutionAdapter(self)
     }
 }
 
-impl GraphExecutionRead for GraphStore {
-    fn file_descriptor_context(&self) -> Option<hawdb_storage::file_descriptors::FileOpenContext> {
-        GraphStore::file_descriptor_context(self)
+impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreExecutionAdapter<S> {
+    fn file_descriptor_context(&self) -> Option<hawdb_storage::file_descriptors::SpillIoContext> {
+        GraphStore::spill_io_context(&self.0)
+    }
+
+    fn with_batch_read_scope(&self, body: &mut dyn FnMut()) {
+        // Consecutive canonical point reads of this execution reuse their selected
+        // segments; consecutive adjacency endpoint seeks reuse their verified
+        // descriptor leaves; retained cache pins are released when dropped.
+        let _point_read_scope = hawdb_storage::canonical::CanonicalPointReadScope::enter();
+        let _descriptor_leaf_scope =
+            hawdb_storage::graph_descriptor_tree::DescriptorLeafScope::enter();
+        body();
     }
 
     fn is_out_of_core(&self) -> bool {
-        GraphStore::is_out_of_core(self)
+        GraphStore::is_out_of_core(&self.0)
     }
 
     fn projected_node_owned_admitted(
@@ -90,7 +127,7 @@ impl GraphExecutionRead for GraphStore {
         admit: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<ProjectedNodeRecord>> {
         GraphStore::projected_node_for_labels_owned_admitted(
-            self,
+            &self.0,
             id,
             label_ids,
             required_properties,
@@ -99,11 +136,11 @@ impl GraphExecutionRead for GraphStore {
     }
 
     fn node_owned(&self, id: NodeId) -> Result<Option<NodeRecord>> {
-        GraphStore::node_owned(self, id)
+        GraphStore::node_owned(&self.0, id)
     }
 
     fn relationship_owned(&self, id: RelId) -> Result<Option<RelRecord>> {
-        GraphStore::relationship_owned(self, id)
+        GraphStore::relationship_owned(&self.0, id)
     }
 
     fn node_with_allocation(
@@ -112,7 +149,7 @@ impl GraphExecutionRead for GraphStore {
         label_ids: Option<&[LabelId]>,
         admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
     ) -> Result<hawdb_storage::read_view::AdmittedNodeRead> {
-        GraphStore::node_with_allocation(self, id, label_ids, admit)
+        GraphStore::node_with_allocation(&self.0, id, label_ids, admit)
     }
 
     fn relationship_property_endpoint_candidates(
@@ -128,7 +165,7 @@ impl GraphExecutionRead for GraphStore {
         >,
     ) -> Result<Option<hawdb_storage::store::EndpointCandidates>> {
         GraphStore::relationship_property_endpoint_candidates(
-            self,
+            &self.0,
             rel_type,
             constraints,
             endpoints,
@@ -142,7 +179,7 @@ impl GraphExecutionRead for GraphStore {
         id: RelId,
         admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
     ) -> Result<hawdb_storage::read_view::AdmittedRelationshipRead> {
-        GraphStore::relationship_with_allocation(self, id, admit)
+        GraphStore::relationship_with_allocation(&self.0, id, admit)
     }
 
     fn projected_relationship_with_allocation(
@@ -151,14 +188,14 @@ impl GraphExecutionRead for GraphStore {
         required_properties: &BTreeSet<String>,
         admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
     ) -> Result<hawdb_storage::read_view::AdmittedRelationshipRead> {
-        GraphStore::projected_relationship_with_allocation(self, id, required_properties, admit)
+        GraphStore::projected_relationship_with_allocation(&self.0, id, required_properties, admit)
     }
 
     fn scan_nodes_borrowed<'a>(
         &'a self,
         label_id: Option<LabelId>,
     ) -> Box<dyn Iterator<Item = &'a NodeRecord> + 'a> {
-        Box::new(GraphStore::scan_nodes(self, label_id))
+        Box::new(GraphStore::scan_nodes(&self.0, label_id))
     }
 
     fn scan_indexed_nodes_borrowed<'a>(
@@ -168,12 +205,12 @@ impl GraphExecutionRead for GraphStore {
         value: &hawdb_core::Value,
     ) -> Option<Box<dyn Iterator<Item = &'a NodeRecord> + 'a>> {
         Some(Box::new(GraphStore::seek_nodes_by_property(
-            self, label_id, property, value,
+            &self.0, label_id, property, value,
         )))
     }
 
     fn node_count_for_label(&self, label_id: Option<LabelId>) -> usize {
-        GraphStore::node_count_for_label(self, label_id)
+        GraphStore::node_count_for_label(&self.0, label_id)
     }
 
     fn visit_indexed_projected_nodes_by_property_admitted(
@@ -186,7 +223,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<Option<ScanControl>> {
         GraphStore::visit_indexed_projected_nodes_by_property_admitted(
-            self,
+            &self.0,
             label_id,
             property,
             values,
@@ -198,7 +235,7 @@ impl GraphExecutionRead for GraphStore {
     }
 
     fn relationship_count_for_type(&self, rel_type: Option<RelTypeId>) -> usize {
-        GraphStore::relationship_count_for_type(self, rel_type)
+        GraphStore::relationship_count_for_type(&self.0, rel_type)
     }
 
     fn visit_nodes_owned(
@@ -206,7 +243,7 @@ impl GraphExecutionRead for GraphStore {
         label_id: Option<LabelId>,
         consumer: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
-        GraphStore::try_visit_nodes_owned(self, label_id, |node| {
+        GraphStore::try_visit_nodes_owned(&self.0, label_id, |node| {
             consumer(node).map(to_store_control)
         })
         .map(to_execution_control)
@@ -220,7 +257,7 @@ impl GraphExecutionRead for GraphStore {
             hawdb_storage::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
-        GraphStore::visit_relationships_with_allocation(self, rel_type, admit, &mut |record| {
+        GraphStore::visit_relationships_with_allocation(&self.0, rel_type, admit, &mut |record| {
             consumer(record).map(to_store_control)
         })
         .map(to_execution_control)
@@ -234,7 +271,7 @@ impl GraphExecutionRead for GraphStore {
             hawdb_storage::read_view::AdmittedNodeRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
-        GraphStore::visit_nodes_with_allocation(self, label_id, admit, &mut |node| {
+        GraphStore::visit_nodes_with_allocation(&self.0, label_id, admit, &mut |node| {
             consumer(node).map(to_store_control)
         })
         .map(to_execution_control)
@@ -250,7 +287,7 @@ impl GraphExecutionRead for GraphStore {
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_nodes_by_access_with_allocation(
-            self,
+            &self.0,
             label_id,
             access,
             admit,
@@ -266,9 +303,13 @@ impl GraphExecutionRead for GraphStore {
         admit: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
-        GraphStore::visit_projected_nodes_admitted(self, label_id, properties, admit, &mut |node| {
-            consumer(node).map(to_store_control)
-        })
+        GraphStore::visit_projected_nodes_admitted(
+            &self.0,
+            label_id,
+            properties,
+            admit,
+            &mut |node| consumer(node).map(to_store_control),
+        )
         .map(to_execution_control)
     }
 
@@ -282,7 +323,7 @@ impl GraphExecutionRead for GraphStore {
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_projected_nodes_with_allocation(
-            self,
+            &self.0,
             label_id,
             properties,
             admit,
@@ -300,7 +341,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_projected_nodes_by_access_admitted(
-            self,
+            &self.0,
             label_id,
             access,
             properties,
@@ -320,7 +361,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_projected_nodes_by_property_admitted(
-            self,
+            &self.0,
             label_id,
             property,
             values,
@@ -338,16 +379,18 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         let mut consumer_error = None;
-        let control =
-            GraphStore::visit_projected_nodes_owned(self, label_id, required_properties, |node| {
-                match consumer(node) {
-                    Ok(control) => to_store_control(control),
-                    Err(error) => {
-                        consumer_error = Some(error);
-                        GraphScanControl::Stop
-                    }
+        let control = GraphStore::visit_projected_nodes_owned(
+            &self.0,
+            label_id,
+            required_properties,
+            |node| match consumer(node) {
+                Ok(control) => to_store_control(control),
+                Err(error) => {
+                    consumer_error = Some(error);
+                    GraphScanControl::Stop
                 }
-            })?;
+            },
+        )?;
         match consumer_error {
             Some(error) => Err(error),
             None => Ok(to_execution_control(control)),
@@ -363,7 +406,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<ScanControl> {
         let mut consumer_error = None;
         let control = GraphStore::visit_projected_nodes_by_access_owned(
-            self,
+            &self.0,
             label_id,
             access,
             required_properties,
@@ -391,7 +434,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<ScanControl> {
         let mut consumer_error = None;
         let control = GraphStore::visit_projected_nodes_by_property_owned(
-            self,
+            &self.0,
             label_id,
             property,
             values,
@@ -418,16 +461,19 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         let mut consumer_error = None;
-        let control =
-            GraphStore::visit_nodes_by_property_owned(self, label_id, property, values, |node| {
-                match consumer(node) {
-                    Ok(control) => to_store_control(control),
-                    Err(error) => {
-                        consumer_error = Some(error);
-                        GraphScanControl::Stop
-                    }
+        let control = GraphStore::visit_nodes_by_property_owned(
+            &self.0,
+            label_id,
+            property,
+            values,
+            |node| match consumer(node) {
+                Ok(control) => to_store_control(control),
+                Err(error) => {
+                    consumer_error = Some(error);
+                    GraphScanControl::Stop
                 }
-            })?;
+            },
+        )?;
         match consumer_error {
             Some(error) => Err(error),
             None => Ok(to_execution_control(control)),
@@ -442,7 +488,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<ScanControl> {
         adapt_node_consumer(consumer, |consumer| {
             GraphStore::visit_nodes_by_composite_property_owned(
-                self, label_id, predicates, consumer,
+                &self.0, label_id, predicates, consumer,
             )
         })
     }
@@ -454,7 +500,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(NodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         adapt_node_consumer(consumer, |consumer| {
-            GraphStore::visit_nodes_by_composite_range_owned(self, label_id, seek, consumer)
+            GraphStore::visit_nodes_by_composite_range_owned(&self.0, label_id, seek, consumer)
         })
     }
 
@@ -468,7 +514,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<ScanControl> {
         adapt_node_consumer(consumer, |consumer| {
             GraphStore::visit_nodes_by_property_range_owned(
-                self, label_id, property, lower, upper, consumer,
+                &self.0, label_id, property, lower, upper, consumer,
             )
         })
     }
@@ -482,7 +528,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<ScanControl> {
         adapt_node_consumer(consumer, |consumer| {
             GraphStore::visit_nodes_by_full_text_property_owned(
-                self, label_id, property, query, consumer,
+                &self.0, label_id, property, query, consumer,
             )
         })
     }
@@ -491,7 +537,7 @@ impl GraphExecutionRead for GraphStore {
         &self,
         name: &str,
     ) -> Option<hawdb_storage::projection::ProjectedGraphDefinition> {
-        GraphStore::projected_graph_definition(self, name).cloned()
+        GraphStore::projected_graph_definition(&self.0, name).cloned()
     }
 
     fn visit_source_scan_candidates(
@@ -503,7 +549,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<SourceScanCandidateVisit> {
         let mut consumer_error = None;
         let visit = GraphStore::visit_published_source_scan_candidates_bounded(
-            self,
+            &self.0,
             predicate,
             hawdb_storage::store::SourceScanCandidateLimits::bounded(
                 limits.io_depth,
@@ -552,7 +598,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::try_visit_adjacent_relationships_owned(
-            self,
+            &self.0,
             node_id,
             rel_type,
             direction,
@@ -598,7 +644,7 @@ impl GraphExecutionRead for GraphStore {
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_ordered_adjacent_relationships_with_allocation(
-            self,
+            &self.0,
             node_id,
             rel_type,
             direction,
@@ -620,7 +666,7 @@ impl GraphExecutionRead for GraphStore {
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_ordered_projected_relationships_with_allocation(
-            self,
+            &self.0,
             adjacency,
             required_properties,
             memory.budget_bytes,
@@ -638,7 +684,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(OrderedAdjacencyEntry) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         GraphStore::visit_ordered_adjacency_entries_with_allocation(
-            self,
+            &self.0,
             adjacency,
             memory.budget_bytes,
             admit,
@@ -658,7 +704,7 @@ impl GraphExecutionRead for GraphStore {
         ) -> Result<ScanControl>,
     ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
         GraphStore::visit_filtered_ordered_relationships_with_allocation(
-            self,
+            &self.0,
             adjacency,
             filter,
             memory.budget_bytes,
@@ -678,7 +724,7 @@ impl GraphExecutionRead for GraphStore {
     ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
         let mut consumer_error = None;
         let (control, report) = GraphStore::visit_adjacent_relationships_with_filter_owned(
-            self,
+            &self.0,
             node_id,
             rel_type,
             direction,
@@ -707,7 +753,7 @@ impl GraphExecutionRead for GraphStore {
         consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
     ) -> Result<(ScanControl, Option<hawdb_storage::scan::ScanPruningReport>)> {
         GraphStore::visit_filtered_ordered_relationships_with_allocation(
-            self,
+            &self.0,
             (node_id, rel_type, direction),
             filter,
             memory.budget_bytes,
@@ -728,7 +774,7 @@ impl GraphExecutionRead for GraphStore {
         rel_type: Option<RelTypeId>,
         consumer: &mut dyn FnMut(RelRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
-        GraphStore::try_visit_relationships_owned(self, rel_type, |relationship| {
+        GraphStore::try_visit_relationships_owned(&self.0, rel_type, |relationship| {
             consumer(relationship).map(to_store_control)
         })
         .map(to_execution_control)
@@ -739,7 +785,7 @@ impl GraphExecutionRead for GraphStore {
         rel_type: Option<RelTypeId>,
         filter: Option<&PropertyFilter>,
     ) -> Result<PrunedRelationshipScan<'a>> {
-        let scan = GraphStore::scan_relationships_with_filter_pruning(self, rel_type, filter);
+        let scan = GraphStore::scan_relationships_with_filter_pruning(&self.0, rel_type, filter);
         Ok(PrunedRelationshipScan {
             relationships: Box::new(scan.relationships.into_iter().cloned()),
             report: scan.report,
@@ -752,7 +798,7 @@ impl GraphExecutionRead for GraphStore {
         label_id: Option<LabelId>,
         filter: Option<&PropertyFilter>,
     ) -> Result<PrunedNodeScan<'a>> {
-        let scan = GraphStore::scan_nodes_with_filter_pruning(self, catalog, label_id, filter);
+        let scan = GraphStore::scan_nodes_with_filter_pruning(&self.0, catalog, label_id, filter);
         Ok(PrunedNodeScan {
             nodes: Box::new(scan.nodes.into_iter().map(std::borrow::Cow::Borrowed)),
             report: scan.report,
@@ -770,7 +816,7 @@ impl GraphExecutionRead for GraphStore {
             -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>>,
     ) -> Result<PrunedNodeScan<'a>> {
         let (scan, allocation) = GraphStore::scan_nodes_with_filter_pruning_admitted(
-            self, catalog, label_id, filter, admit,
+            &self.0, catalog, label_id, filter, admit,
         )?;
         Ok(PrunedNodeScan {
             nodes: Box::new(scan.nodes.into_iter().map(move |node| {
@@ -782,14 +828,21 @@ impl GraphExecutionRead for GraphStore {
     }
 }
 
-impl GraphExecutionWrite for GraphStore {
+impl<S: std::ops::DerefMut<Target = GraphStore>> GraphExecutionWrite
+    for GraphStoreExecutionAdapter<S>
+{
     fn commit_mutation_with_limits(
         &mut self,
         catalog: &mut Catalog,
         mutation: GraphMutation,
         limits: MutationLimits,
-    ) -> Result<MutationSummary> {
-        GraphStore::commit_mutation_with_limits(self, catalog, mutation, limits)
+    ) -> Result<GraphMutationOutcome> {
+        let summary =
+            GraphStore::commit_mutation_with_limits(&mut self.0, catalog, mutation, limits)?;
+        Ok(GraphMutationOutcome {
+            rows: summary.rows,
+            counters: summary.counters,
+        })
     }
 
     fn commit_mutations_with_limits(
@@ -797,8 +850,13 @@ impl GraphExecutionWrite for GraphStore {
         catalog: &mut Catalog,
         mutations: Vec<GraphMutation>,
         limits: MutationLimits,
-    ) -> Result<MutationSummary> {
-        GraphStore::commit_mutations_with_limits(self, catalog, mutations, limits)
+    ) -> Result<GraphMutationOutcome> {
+        let summary =
+            GraphStore::commit_mutations_with_limits(&mut self.0, catalog, mutations, limits)?;
+        Ok(GraphMutationOutcome {
+            rows: summary.rows,
+            counters: summary.counters,
+        })
     }
 
     fn set_node_properties_by_ids_with_limits(
@@ -808,7 +866,13 @@ impl GraphExecutionWrite for GraphStore {
         assignments: &[NodeSetAssignment],
         limits: MutationLimits,
     ) -> Result<hawdb_core::QueryCounters> {
-        GraphStore::set_node_properties_by_ids_counted(self, catalog, ids, assignments, limits)
+        GraphStore::set_node_properties_by_ids_counted(
+            &mut self.0,
+            catalog,
+            ids,
+            assignments,
+            limits,
+        )
     }
 
     fn delete_node_ids_with_limits(
@@ -818,7 +882,7 @@ impl GraphExecutionWrite for GraphStore {
         detach: bool,
         limits: MutationLimits,
     ) -> Result<hawdb_core::QueryCounters> {
-        GraphStore::delete_node_ids_counted(self, catalog, ids, detach, limits)
+        GraphStore::delete_node_ids_counted(&mut self.0, catalog, ids, detach, limits)
     }
 
     fn commit_mutations_with_output(
@@ -826,19 +890,25 @@ impl GraphExecutionWrite for GraphStore {
         catalog: &mut Catalog,
         mutations: Vec<GraphMutation>,
         limits: MutationLimits,
-        project: &mut crate::store::MutationOutputProjector<'_>,
-    ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
-        let mut transaction = self.begin_mutation_transaction(catalog);
+        project: &mut hawdb_executor::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<hawdb_executor::Row>, hawdb_core::QueryCounters)> {
+        let mut transaction = self.0.begin_mutation_transaction(catalog);
         let summary = transaction.stage_mutations_without_commit_rows(mutations, limits)?;
+        let outcome = GraphMutationOutcome {
+            rows: summary.rows,
+            counters: summary.counters,
+        };
+        let before = GraphStoreExecutionAdapter(&*self.0);
+        let after = GraphStoreExecutionAdapter(transaction.store());
         let rows = project(
             transaction.catalog(),
-            crate::store::MutationReturnStores {
-                before: self,
-                after: transaction.store(),
+            hawdb_executor::store::MutationReturnStores {
+                before: &before,
+                after: &after,
             },
-            &summary,
+            &outcome,
         )?;
-        self.commit_mutation_transaction_and_relational(
+        self.0.commit_mutation_transaction_and_relational(
             catalog,
             transaction,
             hawdb_storage::relational::RelationalTransaction::default(),
@@ -852,8 +922,8 @@ impl GraphExecutionWrite for GraphStore {
         catalog: &mut Catalog,
         mutation: GraphMutation,
         limits: MutationLimits,
-        project: &mut crate::store::MutationOutputProjector<'_>,
-    ) -> Result<(Vec<crate::Row>, hawdb_core::QueryCounters)> {
+        project: &mut hawdb_executor::store::MutationOutputProjector<'_>,
+    ) -> Result<(Vec<hawdb_executor::Row>, hawdb_core::QueryCounters)> {
         self.commit_mutations_with_output(catalog, vec![mutation], limits, project)
     }
 }

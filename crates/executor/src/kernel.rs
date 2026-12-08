@@ -272,7 +272,7 @@ pub struct SpillBudgetTracker {
 
 struct SpillPoolAdmission {
     memory: ExecutionMemoryConfig,
-    file_descriptors: Option<hawdb_storage::file_descriptors::FileOpenContext>,
+    file_descriptors: Option<hawdb_storage_contracts::spill_io::SpillIoContext>,
     admitted: Mutex<Option<SpillPool>>,
 }
 
@@ -327,7 +327,7 @@ impl SpillBudgetTracker {
     fn with_file_descriptors(
         operator: &'static str,
         memory: &ExecutionMemoryConfig,
-        file_descriptors: Option<hawdb_storage::file_descriptors::FileOpenContext>,
+        file_descriptors: Option<hawdb_storage_contracts::spill_io::SpillIoContext>,
     ) -> Self {
         Self {
             operator,
@@ -426,21 +426,24 @@ impl SpillBudgetTracker {
         &self,
         count: usize,
     ) -> Result<(
-        hawdb_storage::file_descriptors::DescriptorReservation,
-        hawdb_storage::file_descriptors::FileOpenContext,
+        hawdb_storage_contracts::spill_io::SpillDescriptorReservation,
+        hawdb_storage_contracts::spill_io::SpillIoContext,
     )> {
         let pool = self.pool.get().map_err(|error| self.pool_error(error))?;
-        let descriptors =
-            hawdb_storage::file_descriptors::ProjectFileDescriptors::from_open_context(
-                pool.file_descriptors(),
-            );
-        let reservation = descriptors.reserve(count).map_err(|error| {
-            hawdb_core::error::file_descriptor_error(&error).map_or_else(
-                || HawDBError::Execution(format!("failed to reserve merge descriptors: {error}")),
-                HawDBError::FileDescriptors,
-            )
-        })?;
-        Ok((reservation, descriptors.io_context()))
+        let (reservation, context) =
+            pool.file_descriptors()
+                .reserve_descriptors(count)
+                .map_err(|error| {
+                    hawdb_core::error::file_descriptor_error(&error).map_or_else(
+                        || {
+                            HawDBError::Execution(format!(
+                                "failed to reserve merge descriptors: {error}"
+                            ))
+                        },
+                        HawDBError::FileDescriptors,
+                    )
+                })?;
+        Ok((reservation, context))
     }
 
     pub fn create_run(&self, file_operator: &str) -> Result<(SpillRun, SpillWriter)> {
@@ -463,7 +466,7 @@ impl SpillBudgetTracker {
         &self,
         file_operator: &str,
         buffer_bytes: NonZeroUsize,
-        context: Option<&hawdb_storage::file_descriptors::FileOpenContext>,
+        context: Option<&hawdb_storage_contracts::spill_io::SpillIoContext>,
     ) -> Result<(SpillRun, SpillWriter)> {
         let mut pool = self.pool.get().map_err(|error| self.pool_error(error))?;
         if let Some(context) = context {
