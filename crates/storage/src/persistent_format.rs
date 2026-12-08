@@ -41,4 +41,10 @@
 /// generations. Earlier binaries reject that manifest revision.
 /// Version 8 (#1960): outer manifest v3 separates adjacency origins from the
 /// canonical graph bundle while preserving one checkpoint replay boundary.
-pub const PERSISTENT_FORMAT_VERSION: u32 = 9;
+/// Version 9 (#2161/#2221): canonical adjacency entries reference canonical
+/// relationships without copying inline payloads.
+/// Version 10 (#2161): compact CSR adjacency blocks (~16 KiB) with varint-delta
+/// neighbor lists and last-keyed descriptors, plus compact varint canonical
+/// records with persisted segment offset indexes. Earlier stores are refused
+/// with `HawDBError::UnsupportedStorageFormat`.
+pub const PERSISTENT_FORMAT_VERSION: u32 = 10;

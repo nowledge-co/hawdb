@@ -53,10 +53,10 @@ impl CanonicalNodeLabelCursor {
             if let Some(frame) = segment.records.next(&segment.bytes, &segment.descriptor)? {
                 let payload = &segment.bytes[frame.payload_start..frame.payload_end];
                 let mut labels = SliceCursor::new(payload);
-                let count = labels.read_u32()? as usize;
-                labels.read_exact(count.checked_mul(4).ok_or_else(|| {
-                    CanonicalSegmentError::Corrupt("canonical label extent overflow".into())
-                })?)?;
+                let count = labels.read_varint_u32()? as usize;
+                for _ in 0..count {
+                    labels.read_varint_u32()?;
+                }
                 return Ok(CanonicalLabelAction::Record {
                     id: NodeId(frame.id),
                     labels: count,

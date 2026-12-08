@@ -83,14 +83,20 @@ pub enum LockTarget {
     GraphRelationshipType {
         rel_type: String,
     },
+    GraphAllNodes,
     GraphNode {
         node_id: u64,
     },
+    GraphAllRelationships,
     GraphRelationship {
         relationship_id: u64,
     },
+    GraphAllNodeDeleteGuards,
     GraphNodeDeleteGuard {
         node_id: u64,
+    },
+    GraphAllAdjacency {
+        direction: GraphAdjacencyDirection,
     },
     GraphAdjacency {
         node_id: u64,
@@ -171,6 +177,13 @@ impl LockRequest {
         }
     }
 
+    pub fn graph_all_nodes(mode: LockMode) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllNodes,
+        }
+    }
+
     pub fn graph_label(mode: LockMode, label: impl Into<String>) -> Self {
         Self {
             mode,
@@ -196,10 +209,31 @@ impl LockRequest {
         }
     }
 
+    pub fn graph_all_relationships(mode: LockMode) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllRelationships,
+        }
+    }
+
     pub fn graph_node_delete_guard(mode: LockMode, node_id: u64) -> Self {
         Self {
             mode,
             target: LockTarget::GraphNodeDeleteGuard { node_id },
+        }
+    }
+
+    pub fn graph_all_node_delete_guards(mode: LockMode) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllNodeDeleteGuards,
+        }
+    }
+
+    pub fn graph_all_adjacency(mode: LockMode, direction: GraphAdjacencyDirection) -> Self {
+        Self {
+            mode,
+            target: LockTarget::GraphAllAdjacency { direction },
         }
     }
 
@@ -298,11 +332,22 @@ impl LockTable {
                 let mode = covering_mode(request.mode, &narrow_locks);
                 LockRequest::relational_table(mode, table.to_string())
             }
-            LockTarget::GraphAdjacency {
-                node_id,
-                rel_type: Some(_),
-                direction,
-            } => {
+            LockTarget::GraphNode { .. } => {
+                let narrow_locks = self
+                    .locks
+                    .iter()
+                    .filter(|held| {
+                        held.transaction_id == transaction_id
+                            && matches!(held.request.target, LockTarget::GraphNode { .. })
+                    })
+                    .collect::<Vec<_>>();
+                if narrow_locks.len().saturating_add(1) <= self.limits.escalation_entries_per_table
+                {
+                    return request;
+                }
+                LockRequest::graph_all_nodes(covering_mode(request.mode, &narrow_locks))
+            }
+            LockTarget::GraphNodeDeleteGuard { .. } => {
                 let narrow_locks = self
                     .locks
                     .iter()
@@ -310,11 +355,7 @@ impl LockTable {
                         held.transaction_id == transaction_id
                             && matches!(
                                 held.request.target,
-                                LockTarget::GraphAdjacency {
-                                    node_id: held_node_id,
-                                    rel_type: Some(_),
-                                    direction: held_direction,
-                                } if held_node_id == *node_id && held_direction == *direction
+                                LockTarget::GraphNodeDeleteGuard { .. }
                             )
                     })
                     .collect::<Vec<_>>();
@@ -322,12 +363,87 @@ impl LockTable {
                 {
                     return request;
                 }
-                LockRequest::graph_adjacency(
-                    covering_mode(request.mode, &narrow_locks),
-                    *node_id,
-                    None,
-                    *direction,
-                )
+                LockRequest::graph_all_node_delete_guards(covering_mode(
+                    request.mode,
+                    &narrow_locks,
+                ))
+            }
+            LockTarget::GraphRelationship { .. } => {
+                let narrow_locks = self
+                    .locks
+                    .iter()
+                    .filter(|held| {
+                        held.transaction_id == transaction_id
+                            && matches!(held.request.target, LockTarget::GraphRelationship { .. })
+                    })
+                    .collect::<Vec<_>>();
+                if narrow_locks.len().saturating_add(1) <= self.limits.escalation_entries_per_table
+                {
+                    return request;
+                }
+                LockRequest::graph_all_relationships(covering_mode(request.mode, &narrow_locks))
+            }
+            LockTarget::GraphAdjacency {
+                node_id,
+                rel_type,
+                direction,
+            } => {
+                let direction_locks = self
+                    .locks
+                    .iter()
+                    .filter(|held| {
+                        held.transaction_id == transaction_id
+                            && matches!(
+                                held.request.target,
+                                LockTarget::GraphAdjacency {
+                                    direction: held_direction,
+                                    ..
+                                } if held_direction == *direction
+                            )
+                    })
+                    .collect::<Vec<_>>();
+                let mut distinct_nodes = BTreeSet::from([*node_id]);
+                for held in &direction_locks {
+                    if let LockTarget::GraphAdjacency {
+                        node_id: held_node_id,
+                        ..
+                    } = held.request.target
+                    {
+                        distinct_nodes.insert(held_node_id);
+                    }
+                }
+                if distinct_nodes.len() > self.limits.escalation_entries_per_table {
+                    return LockRequest::graph_all_adjacency(
+                        covering_mode(request.mode, &direction_locks),
+                        *direction,
+                    );
+                }
+                if rel_type.is_some() {
+                    let narrow_locks = direction_locks
+                        .into_iter()
+                        .filter(|held| {
+                            matches!(
+                                held.request.target,
+                                LockTarget::GraphAdjacency {
+                                    node_id: held_node_id,
+                                    rel_type: Some(_),
+                                    ..
+                                } if held_node_id == *node_id
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if narrow_locks.len().saturating_add(1)
+                        > self.limits.escalation_entries_per_table
+                    {
+                        return LockRequest::graph_adjacency(
+                            covering_mode(request.mode, &narrow_locks),
+                            *node_id,
+                            None,
+                            *direction,
+                        );
+                    }
+                }
+                request
             }
             _ => request,
         }
@@ -453,9 +569,13 @@ fn lock_request_estimated_bytes(request: &LockRequest) -> usize {
             .saturating_add(bound_estimated_bytes(lower))
             .saturating_add(bound_estimated_bytes(upper)),
         LockTarget::GraphAllocation { .. }
+        | LockTarget::GraphAllNodes
         | LockTarget::GraphNode { .. }
+        | LockTarget::GraphAllRelationships
         | LockTarget::GraphRelationship { .. }
+        | LockTarget::GraphAllNodeDeleteGuards
         | LockTarget::GraphNodeDeleteGuard { .. }
+        | LockTarget::GraphAllAdjacency { .. }
         | LockTarget::GraphAdjacency { .. } => 0,
         LockTarget::GraphLabel { label } => label.len(),
         LockTarget::GraphRelationshipType { rel_type } => rel_type.len(),
@@ -714,6 +834,29 @@ fn target_covers(held: &LockTarget, requested: &LockTarget) -> bool {
                 rel_type: requested,
             },
         ) => held == requested,
+        (LockTarget::GraphAllNodes, LockTarget::GraphAllNodes | LockTarget::GraphNode { .. }) => {
+            true
+        }
+        (
+            LockTarget::GraphAllNodeDeleteGuards,
+            LockTarget::GraphAllNodeDeleteGuards | LockTarget::GraphNodeDeleteGuard { .. },
+        ) => true,
+        (
+            LockTarget::GraphAllRelationships,
+            LockTarget::GraphAllRelationships | LockTarget::GraphRelationship { .. },
+        ) => true,
+        (
+            LockTarget::GraphAllAdjacency {
+                direction: held_direction,
+            },
+            LockTarget::GraphAllAdjacency {
+                direction: requested_direction,
+            }
+            | LockTarget::GraphAdjacency {
+                direction: requested_direction,
+                ..
+            },
+        ) => held_direction == requested_direction,
         (LockTarget::GraphNode { node_id: held }, LockTarget::GraphNode { node_id: requested })
         | (
             LockTarget::GraphNodeDeleteGuard { node_id: held },
@@ -807,6 +950,39 @@ fn targets_overlap(left: &LockTarget, right: &LockTarget) -> bool {
             LockTarget::GraphRelationshipType { rel_type: left },
             LockTarget::GraphRelationshipType { rel_type: right },
         ) => left == right,
+        (LockTarget::GraphAllNodes, LockTarget::GraphAllNodes | LockTarget::GraphNode { .. })
+        | (LockTarget::GraphNode { .. }, LockTarget::GraphAllNodes) => true,
+        (
+            LockTarget::GraphAllNodeDeleteGuards,
+            LockTarget::GraphAllNodeDeleteGuards | LockTarget::GraphNodeDeleteGuard { .. },
+        )
+        | (LockTarget::GraphNodeDeleteGuard { .. }, LockTarget::GraphAllNodeDeleteGuards) => true,
+        (
+            LockTarget::GraphAllRelationships,
+            LockTarget::GraphAllRelationships | LockTarget::GraphRelationship { .. },
+        )
+        | (LockTarget::GraphRelationship { .. }, LockTarget::GraphAllRelationships) => true,
+        (
+            LockTarget::GraphAllAdjacency {
+                direction: left_direction,
+            },
+            LockTarget::GraphAllAdjacency {
+                direction: right_direction,
+            }
+            | LockTarget::GraphAdjacency {
+                direction: right_direction,
+                ..
+            },
+        )
+        | (
+            LockTarget::GraphAdjacency {
+                direction: left_direction,
+                ..
+            },
+            LockTarget::GraphAllAdjacency {
+                direction: right_direction,
+            },
+        ) => left_direction == right_direction,
         (LockTarget::GraphNode { node_id: left }, LockTarget::GraphNode { node_id: right })
         | (
             LockTarget::GraphNodeDeleteGuard { node_id: left },
@@ -905,6 +1081,10 @@ fn lock_target_cmp(left: &LockTarget, right: &LockTarget) -> Ordering {
             LockTarget::GraphNodeDeleteGuard { node_id: right },
         ) => left.cmp(right),
         (
+            LockTarget::GraphAllAdjacency { direction: left },
+            LockTarget::GraphAllAdjacency { direction: right },
+        ) => left.cmp(right),
+        (
             LockTarget::GraphAdjacency {
                 node_id: left_node,
                 rel_type: left_type,
@@ -931,10 +1111,14 @@ fn lock_target_rank(target: &LockTarget) -> u8 {
         LockTarget::GraphAllocation { .. } => 3,
         LockTarget::GraphLabel { .. } => 4,
         LockTarget::GraphRelationshipType { .. } => 5,
-        LockTarget::GraphNode { .. } => 6,
-        LockTarget::GraphNodeDeleteGuard { .. } => 7,
-        LockTarget::GraphRelationship { .. } => 8,
-        LockTarget::GraphAdjacency { .. } => 9,
+        LockTarget::GraphAllNodes => 6,
+        LockTarget::GraphNode { .. } => 7,
+        LockTarget::GraphAllNodeDeleteGuards => 8,
+        LockTarget::GraphNodeDeleteGuard { .. } => 9,
+        LockTarget::GraphAllRelationships => 10,
+        LockTarget::GraphRelationship { .. } => 11,
+        LockTarget::GraphAllAdjacency { .. } => 12,
+        LockTarget::GraphAdjacency { .. } => 13,
     }
 }
 
@@ -1631,5 +1815,87 @@ mod tests {
         assert_eq!(graph.edges, BTreeMap::from([(1, BTreeSet::from([3]))]));
         graph.remove_transaction(3);
         assert!(graph.edges.is_empty());
+    }
+
+    #[test]
+    fn graph_entity_locks_escalate_to_domain_locks_and_stay_bounded() {
+        let mut table = LockTable::default();
+        // Exceed the 65,536 lock-table hard cap in node count: domain escalation
+        // collapses narrow GraphNode locks into one GraphAllNodes lock at entry 65.
+        for node_id in 1u64..=70_000 {
+            let req = LockRequest::graph_node(LockMode::Exclusive, node_id);
+            if !table.covers_all(1, std::slice::from_ref(&req)) {
+                let normalized = table.normalized_request(1, req);
+                table.grant(1, normalized).unwrap();
+            }
+        }
+        assert_eq!(table.lock_count(), 1);
+        assert!(table.covers_all(1, &[LockRequest::graph_node(LockMode::Exclusive, 999_999)]));
+        assert_eq!(
+            table.blockers(2, &LockRequest::graph_node(LockMode::Shared, 42)),
+            BTreeSet::from([1])
+        );
+        // GraphAllNodes must remain orthogonal to relational and relationship locks.
+        assert!(table
+            .blockers(
+                2,
+                &LockRequest::relational_table(LockMode::Exclusive, "messages")
+            )
+            .is_empty());
+        assert!(table
+            .blockers(2, &LockRequest::graph_relationship(LockMode::Exclusive, 1))
+            .is_empty());
+
+        // Relationship, delete-guard, and cross-node adjacency locks escalate
+        // independently while keeping directions orthogonal.
+        for id in 1u64..=(DEFAULT_LOCK_ESCALATION_ENTRIES_PER_TABLE as u64 + 1) {
+            let rel = table
+                .normalized_request(2, LockRequest::graph_relationship(LockMode::Exclusive, id));
+            table.grant(2, rel).unwrap();
+            let guard = table.normalized_request(
+                2,
+                LockRequest::graph_node_delete_guard(LockMode::Shared, id),
+            );
+            table.grant(2, guard).unwrap();
+            let adj = table.normalized_request(
+                2,
+                LockRequest::graph_adjacency(
+                    LockMode::Exclusive,
+                    id,
+                    Some(1),
+                    GraphAdjacencyDirection::Outgoing,
+                ),
+            );
+            table.grant(2, adj).unwrap();
+        }
+        assert_eq!(table.lock_count(), 4);
+        assert!(table.covers_all(
+            2,
+            &[LockRequest::graph_relationship(LockMode::Exclusive, 9999)]
+        ));
+        assert!(table.covers_all(
+            2,
+            &[LockRequest::graph_node_delete_guard(LockMode::Shared, 9999)]
+        ));
+        assert!(table.covers_all(
+            2,
+            &[LockRequest::graph_adjacency(
+                LockMode::Exclusive,
+                9999,
+                Some(7),
+                GraphAdjacencyDirection::Outgoing,
+            )]
+        ));
+        assert!(table
+            .blockers(
+                3,
+                &LockRequest::graph_adjacency(
+                    LockMode::Exclusive,
+                    9999,
+                    Some(7),
+                    GraphAdjacencyDirection::Incoming,
+                )
+            )
+            .is_empty());
     }
 }

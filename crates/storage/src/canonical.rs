@@ -112,15 +112,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const ARTIFACT_HEADER: &[u8; 16] = b"HAWDBCANONICAL01";
-const MANIFEST_HEADER_V1: &str = "HAWDB_CANONICAL_MANIFEST_V1";
-const SEGMENT_HEADER: &[u8; 8] = b"SKNSEG01";
+const ARTIFACT_MAGIC: &[u8; 16] = b"HAWDBCANONICAL02";
+const ARTIFACT_FORMAT_VERSION: u16 = 2;
+const MANIFEST_FORMAT: &str = "HAWDB_CANONICAL_MANIFEST_V2";
+const MANIFEST_FORMAT_VERSION: u16 = 2;
+const SEGMENT_MAGIC: &[u8; 8] = b"SKNSEG02";
+const SEGMENT_FORMAT_VERSION: u16 = 2;
+pub(crate) const SEGMENT_OFFSET_INDEX_STRIDE: u32 = 64;
 const ARTIFACT_ID: u64 = 0x534b_4341_4e4f_4e31;
 pub(crate) const MAX_VALUE_DEPTH: usize = 32;
 const DECIMAL_VALUE_TAG: u8 = 16;
-/// Canonical value tags 11..=15 hold temporal values, followed by their
-/// fixed-width `hawdb_core::temporal::codec` payload. Older binaries reject
-/// these tags as unknown, so they fail closed instead of misreading data.
+/// Compact DateTime with non-zero sub-microsecond nanoseconds (1..=999).
+const DATETIME_NANO_VALUE_TAG: u8 = 17;
+/// Canonical value tags 11..=15 hold temporal values: Date (11) and DateTime (14)
+/// use compact zigzag-varint payloads in v10; LocalTime (12), LocalDateTime (13),
+/// and Duration (15) keep fixed-width `hawdb_core::temporal::codec` payloads.
 const TEMPORAL_VALUE_TAGS: [(u8, hawdb_core::temporal::codec::TemporalValueKind); 5] = [
     (11, hawdb_core::temporal::codec::TemporalValueKind::Date),
     (
@@ -162,13 +168,62 @@ fn canonical_temporal_tag(kind: hawdb_core::temporal::codec::TemporalValueKind) 
         .expect("every temporal kind has a canonical tag")
 }
 
-/// Appends a temporal value as its canonical tag and payload.
+/// Appends a temporal value in its compact v10 canonical representation.
 fn encode_temporal_value(value: &Value, output: &mut Vec<u8>) {
-    let tag_at = output.len();
-    output.push(0);
-    let kind = hawdb_core::temporal::codec::encode_payload(value, output)
-        .expect("temporal values have a payload");
-    output[tag_at] = canonical_temporal_tag(kind);
+    match value {
+        Value::Date(date) => {
+            output.push(11);
+            let days = hawdb_core::temporal::codec::unix_days(*date);
+            encode_varint_u64(zigzag_encode_i32(days), output);
+        }
+        Value::DateTime(dt) => {
+            let (epoch_micros, sub_micro_nanos, offset_seconds) =
+                hawdb_core::temporal::codec::datetime_parts(*dt);
+            if sub_micro_nanos == 0 {
+                output.push(14);
+                encode_varint_u64(zigzag_encode_i64(epoch_micros), output);
+                encode_varint_u64(zigzag_encode_i32(offset_seconds), output);
+            } else {
+                output.push(DATETIME_NANO_VALUE_TAG);
+                encode_varint_u64(zigzag_encode_i64(epoch_micros), output);
+                encode_varint_u32(sub_micro_nanos, output);
+                encode_varint_u64(zigzag_encode_i32(offset_seconds), output);
+            }
+        }
+        _ => {
+            let tag_at = output.len();
+            output.push(0);
+            let kind = hawdb_core::temporal::codec::encode_payload(value, output)
+                .expect("temporal values have a payload");
+            output[tag_at] = canonical_temporal_tag(kind);
+        }
+    }
+}
+
+fn encoded_temporal_value_len(value: &Value) -> u64 {
+    match value {
+        Value::Date(date) => {
+            let days = hawdb_core::temporal::codec::unix_days(*date);
+            1 + varint_u64_len(zigzag_encode_i32(days)) as u64
+        }
+        Value::DateTime(dt) => {
+            let (epoch_micros, sub_micro_nanos, offset_seconds) =
+                hawdb_core::temporal::codec::datetime_parts(*dt);
+            if sub_micro_nanos == 0 {
+                1 + varint_u64_len(zigzag_encode_i64(epoch_micros)) as u64
+                    + varint_u64_len(zigzag_encode_i32(offset_seconds)) as u64
+            } else {
+                1 + varint_u64_len(zigzag_encode_i64(epoch_micros)) as u64
+                    + varint_u32_len(sub_micro_nanos) as u64
+                    + varint_u64_len(zigzag_encode_i32(offset_seconds)) as u64
+            }
+        }
+        _ => {
+            1 + hawdb_core::temporal::codec::TemporalValueKind::of(value)
+                .expect("temporal value")
+                .payload_len() as u64
+        }
+    }
 }
 
 /// Reads and validates a temporal payload after its tag.
@@ -176,15 +231,48 @@ fn read_temporal_value(
     cursor: &mut SliceCursor<'_>,
     kind: hawdb_core::temporal::codec::TemporalValueKind,
 ) -> Result<Value, CanonicalSegmentError> {
-    hawdb_core::temporal::codec::decode_payload(kind, cursor.read_exact(kind.payload_len())?)
+    match kind {
+        hawdb_core::temporal::codec::TemporalValueKind::Date => {
+            let days = cursor.read_zigzag_i32()?;
+            hawdb_core::temporal::codec::date_from_unix_days(days)
+                .map(Value::Date)
+                .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string()))
+        }
+        hawdb_core::temporal::codec::TemporalValueKind::DateTime => {
+            let epoch_micros = cursor.read_zigzag_i64()?;
+            let offset_seconds = cursor.read_zigzag_i32()?;
+            hawdb_core::temporal::codec::datetime_from_parts(epoch_micros, 0, offset_seconds)
+                .map(Value::DateTime)
+                .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string()))
+        }
+        _ => hawdb_core::temporal::codec::decode_payload(
+            kind,
+            cursor.read_exact(kind.payload_len())?,
+        )
+        .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string())),
+    }
+}
+
+fn read_datetime_nano_value(cursor: &mut SliceCursor<'_>) -> Result<Value, CanonicalSegmentError> {
+    let epoch_micros = cursor.read_zigzag_i64()?;
+    let sub_micro_nanos = cursor.read_varint_u32()?;
+    if sub_micro_nanos == 0 {
+        return Err(CanonicalSegmentError::Corrupt(
+            "canonical nanosecond datetime must have non-zero sub-microsecond nanoseconds"
+                .to_string(),
+        ));
+    }
+    let offset_seconds = cursor.read_zigzag_i32()?;
+    hawdb_core::temporal::codec::datetime_from_parts(epoch_micros, sub_micro_nanos, offset_seconds)
+        .map(Value::DateTime)
         .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string()))
 }
 const BLOOM_MIN_WORDS: usize = 4;
 pub(crate) const BLOOM_MAX_WORDS: usize = 16 * 1024;
 const BLOOM_BITS_PER_ITEM: usize = 10;
 const BLOOM_HASHES: u8 = 7;
-const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKCNSDS1";
-const DESCRIPTOR_VALUE_VERSION: u16 = 2;
+const DESCRIPTOR_VALUE_MAGIC: &[u8; 8] = b"SKCNSDS2";
+const DESCRIPTOR_VALUE_VERSION: u16 = 3;
 const DESCRIPTOR_VALUE_FIXED_BYTES: usize = 84;
 const DESCRIPTOR_SCAN_BATCH: u64 = 256;
 pub const CANONICAL_SEGMENT_DESCRIPTOR_ARTIFACT_ID: u64 = 0x534b_4341_4e44_5331;
@@ -464,19 +552,33 @@ impl CanonicalSegmentDescriptor {
                     .map(|_| CanonicalEndpointBloom::default())
             }
         };
-        if key.len() != 17
-            || encoded.len() < DESCRIPTOR_VALUE_FIXED_BYTES
-            || &encoded[..8] != DESCRIPTOR_VALUE_MAGIC
-        {
+        if encoded.len() >= 8 && &encoded[..8] != DESCRIPTOR_VALUE_MAGIC {
+            if let Some(found) = parse_canonical_single_digit_magic(&encoded[..8], b"SKCNSDS") {
+                return Err(unsupported_canonical_version(
+                    found,
+                    DESCRIPTOR_VALUE_VERSION,
+                ));
+            }
             return Err(CanonicalSegmentError::Corrupt(
-                "canonical descriptor tree entry has an invalid header or length".to_string(),
+                "canonical descriptor tree entry has an invalid header".to_string(),
+            ));
+        }
+        if key.len() != 17 || encoded.len() < DESCRIPTOR_VALUE_FIXED_BYTES {
+            return Err(CanonicalSegmentError::Corrupt(
+                "canonical descriptor tree entry has an invalid length".to_string(),
             ));
         }
         let version = u16::from_le_bytes(encoded[8..10].try_into().expect("fixed version"));
+        if version != DESCRIPTOR_VALUE_VERSION {
+            return Err(unsupported_canonical_version(
+                version,
+                DESCRIPTOR_VALUE_VERSION,
+            ));
+        }
         let flags = u16::from_le_bytes(encoded[10..12].try_into().expect("fixed flags"));
-        if version != DESCRIPTOR_VALUE_VERSION || flags != 0 || encoded[21..24] != [0u8; 3] {
+        if flags != 0 || encoded[21..24] != [0u8; 3] {
             return Err(CanonicalSegmentError::Corrupt(format!(
-                "canonical descriptor has unsupported version {version}, flags {flags}, or reserved fields"
+                "canonical descriptor has unsupported flags {flags} or reserved fields"
             )));
         }
         let source_len = read_u32_at(encoded, 68) as usize;
@@ -648,7 +750,7 @@ impl CanonicalSegmentManifest {
                     "canonical manifest segment count overflows u64".to_string(),
                 )
             })?;
-        if self.artifact_len < ARTIFACT_HEADER.len() as u64 + 8
+        if self.artifact_len < ARTIFACT_MAGIC.len() as u64 + 8
             || self.segment_count != declared_segment_count
             || self.node_segment_count > self.node_count
             || self.relationship_segment_count > self.relationship_count
@@ -678,7 +780,7 @@ impl CanonicalSegmentManifest {
             let mut body = crate::background::CheckpointText::new();
             let source =
                 |error: hawdb_core::HawDBError| CanonicalSegmentError::Source(error.to_string());
-            body.append(MANIFEST_HEADER_V1, work).map_err(source)?;
+            body.append(MANIFEST_FORMAT, work).map_err(source)?;
             body.append("\nrecord_layout\tproperty_key_ids\n", work)
                 .map_err(source)?;
             for (name, value) in [
@@ -785,7 +887,7 @@ impl CanonicalSegmentManifest {
         let mut saw_header = false;
         let mut saw_record_layout = false;
         for line in body.lines() {
-            if line == MANIFEST_HEADER_V1 {
+            if line == MANIFEST_FORMAT {
                 if saw_header {
                     return Err(CanonicalSegmentError::Corrupt(
                         "canonical manifest has a duplicate format header".to_string(),
@@ -793,6 +895,19 @@ impl CanonicalSegmentManifest {
                 }
                 saw_header = true;
                 continue;
+            }
+            if !saw_header
+                && let Some(found) = line
+                    .strip_prefix("HAWDB_CANONICAL_MANIFEST_V")
+                    .filter(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                    .and_then(|digits| digits.parse::<u16>().ok())
+            {
+                return Err(unsupported_canonical_version(
+                    found,
+                    MANIFEST_FORMAT_VERSION,
+                ));
             }
             let fields = line.split('\t').collect::<Vec<_>>();
             match fields.as_slice() {
@@ -994,6 +1109,7 @@ pub enum CanonicalSegmentError {
     DescriptorTree(GraphDescriptorTreeError),
     PropertySpill(PropertySpillError),
     Work(CheckpointWorkError),
+    UnsupportedFormat(hawdb_core::StorageFormatError),
     RecordTooLarge { record_bytes: u64, max_bytes: u64 },
     SegmentTooLarge { segment_bytes: u64, max_bytes: u64 },
     Source(String),
@@ -1006,6 +1122,9 @@ impl CanonicalSegmentError {
     pub(crate) fn into_checkpoint_read_error(self) -> hawdb_core::HawDBError {
         match self {
             Self::Work(error) => hawdb_core::HawDBError::from_storage_error(error),
+            Self::UnsupportedFormat(error) => {
+                hawdb_core::HawDBError::UnsupportedStorageFormat(error)
+            }
             error => hawdb_core::HawDBError::StorageIntegrity(error.to_string()),
         }
     }
@@ -1019,6 +1138,7 @@ impl Display for CanonicalSegmentError {
             Self::DescriptorTree(error) => Display::fmt(error, formatter),
             Self::PropertySpill(error) => Display::fmt(error, formatter),
             Self::Work(error) => Display::fmt(error, formatter),
+            Self::UnsupportedFormat(error) => Display::fmt(error, formatter),
             Self::RecordTooLarge {
                 record_bytes,
                 max_bytes,
@@ -1046,6 +1166,7 @@ impl Error for CanonicalSegmentError {
             Self::DescriptorTree(error) => Some(error),
             Self::PropertySpill(error) => Some(error),
             Self::Work(error) => Some(error),
+            Self::UnsupportedFormat(error) => Some(error),
             _ => None,
         }
     }
@@ -1493,6 +1614,8 @@ struct SegmentAccumulator {
     segment_id: u64,
     config: CanonicalSegmentConfig,
     records: Vec<u8>,
+    /// Persisted relative byte offsets in `records` for records `64, 128, 192, ...`.
+    offset_index: Vec<u32>,
     min_record_id: Option<u64>,
     max_record_id: u64,
     record_count: u32,
@@ -1516,6 +1639,7 @@ impl SegmentAccumulator {
             segment_id,
             config,
             records: Vec::new(),
+            offset_index: Vec::new(),
             min_record_id: None,
             max_record_id: 0,
             record_count: 0,
@@ -1530,11 +1654,47 @@ impl SegmentAccumulator {
         self.record_count == 0
     }
 
-    fn would_exceed(&self, _record_id: u64, payload_bytes: usize) -> bool {
+    fn offset_index_bytes_len(&self) -> usize {
+        self.offset_index.len().saturating_mul(4)
+    }
+
+    fn encoded_frame_id(&self, record_id: u64) -> Result<u64, CanonicalSegmentError> {
+        if self
+            .record_count
+            .is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE)
+        {
+            Ok(record_id)
+        } else {
+            if record_id <= self.max_record_id {
+                return Err(CanonicalSegmentError::Corrupt(
+                    "canonical records must be strictly ordered by id".to_string(),
+                ));
+            }
+            Ok(record_id - self.max_record_id)
+        }
+    }
+
+    fn would_exceed(&self, record_id: u64, payload_bytes: usize) -> bool {
+        let encoded_id = if self
+            .record_count
+            .is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE)
+        {
+            record_id
+        } else {
+            record_id.saturating_sub(self.max_record_id)
+        };
+        let frame_header = varint_u64_len(encoded_id)
+            + varint_u32_len(u32::try_from(payload_bytes).unwrap_or(u32::MAX));
+        let adds_index_entry = self.record_count > 0
+            && self
+                .record_count
+                .is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE);
         segment_header_len()
             .saturating_add(self.records.len())
-            .saturating_add(8 + 4)
+            .saturating_add(self.offset_index_bytes_len())
+            .saturating_add(frame_header)
             .saturating_add(payload_bytes)
+            .saturating_add(if adds_index_entry { 4 } else { 0 })
             > usize::try_from(self.config.target_segment_bytes.get()).unwrap_or(usize::MAX)
     }
 
@@ -1544,24 +1704,34 @@ impl SegmentAccumulator {
         payload: &[u8],
         endpoints: Option<(u64, u64)>,
     ) -> Result<(), CanonicalSegmentError> {
-        let record_bytes = 8u64.saturating_add(4).saturating_add(payload.len() as u64);
+        let payload_len = u32_len(payload.len(), "canonical record")?;
+        if self.record_count > 0 && record_id <= self.max_record_id {
+            return Err(CanonicalSegmentError::Corrupt(
+                "canonical records must be strictly ordered by id".to_string(),
+            ));
+        }
+        let encoded_id = self.encoded_frame_id(record_id)?;
+        let frame_header_len = (varint_u64_len(encoded_id) + varint_u32_len(payload_len)) as u64;
+        let record_bytes = frame_header_len.saturating_add(payload.len() as u64);
         if record_bytes > self.config.max_record_bytes.get() {
             return Err(CanonicalSegmentError::RecordTooLarge {
                 record_bytes,
                 max_bytes: self.config.max_record_bytes.get(),
             });
         }
-        let payload_len = u32_len(payload.len(), "canonical record")?;
         let next_count = self.record_count.checked_add(1).ok_or_else(|| {
             CanonicalSegmentError::Corrupt("canonical segment record count overflow".to_string())
         })?;
-        if record_id < self.max_record_id && self.record_count > 0 {
-            return Err(CanonicalSegmentError::Corrupt(
-                "canonical records must be ordered by id".to_string(),
-            ));
+        if self.record_count > 0
+            && self
+                .record_count
+                .is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE)
+        {
+            let offset = u32_len(self.records.len(), "canonical segment offset index")?;
+            self.offset_index.push(offset);
         }
-        self.records.extend_from_slice(&record_id.to_le_bytes());
-        self.records.extend_from_slice(&payload_len.to_le_bytes());
+        encode_varint_u64(encoded_id, &mut self.records);
+        encode_varint_u32(payload_len, &mut self.records);
         self.records.extend_from_slice(payload);
         self.min_record_id.get_or_insert(record_id);
         self.max_record_id = record_id;
@@ -1738,7 +1908,13 @@ impl CanonicalSegmentReader {
         }
         let mut header = [0u8; 24];
         File::open(&path)?.read_exact(&mut header)?;
-        if &header[..16] != ARTIFACT_HEADER {
+        if &header[..16] != ARTIFACT_MAGIC {
+            if let Some(found) = parse_canonical_u16_magic(&header[..16], b"HAWDBCANONICAL") {
+                return Err(unsupported_canonical_version(
+                    found,
+                    ARTIFACT_FORMAT_VERSION,
+                ));
+            }
             return Err(CanonicalSegmentError::Corrupt(
                 "canonical artifact has an invalid header".to_string(),
             ));
@@ -1866,11 +2042,11 @@ impl CanonicalSegmentReader {
         }
         let mut block_hasher = self.blocks.as_ref().map(|_| {
             let mut hasher = IntegrityHasher::new();
-            hasher.update(ARTIFACT_HEADER);
+            hasher.update(ARTIFACT_MAGIC);
             hasher.update(&self.manifest.generation.0.to_le_bytes());
             hasher
         });
-        let mut block_bytes_hashed = (ARTIFACT_HEADER.len() + 8) as u64;
+        let mut block_bytes_hashed = (ARTIFACT_MAGIC.len() + 8) as u64;
         let mut file_bytes_hashed = None;
         let mut artifact = if self.blocks.is_some() {
             None
@@ -1878,7 +2054,7 @@ impl CanonicalSegmentReader {
             file_bytes_hashed = Some(self.verify_whole_artifact()?);
             Some(File::open(&self.path)?)
         };
-        let mut expected_offset = (ARTIFACT_HEADER.len() + 8) as u64;
+        let mut expected_offset = (ARTIFACT_MAGIC.len() + 8) as u64;
         let mut expected_segment_id = 1u64;
         let mut previous_kind = None;
         let mut previous_node_max = None;
@@ -2624,9 +2800,9 @@ impl CanonicalSegmentReader {
         self.ensure_healthy()?;
         let result = (|| {
             let mut cursor = SliceCursor::new(payload);
-            let source = NodeId(cursor.read_u64()?);
-            let target = NodeId(cursor.read_u64()?);
-            let rel_type = RelTypeId(cursor.read_u32()?);
+            let source = NodeId(cursor.read_varint_u64()?);
+            let target = NodeId(cursor.read_varint_u64()?);
+            let rel_type = RelTypeId(cursor.read_varint_u32()?);
             let properties = decode_projected_record_properties(
                 &mut cursor,
                 self.record_property_spills(),
@@ -2981,7 +3157,7 @@ impl CanonicalSegmentReader {
         descriptor: &CanonicalSegmentDescriptor,
     ) -> Result<(), CanonicalSegmentError> {
         descriptor.validate_identity()?;
-        let minimum_offset = (ARTIFACT_HEADER.len() + 8) as u64;
+        let minimum_offset = (ARTIFACT_MAGIC.len() + 8) as u64;
         let end = descriptor
             .offset
             .checked_add(descriptor.length.get())
@@ -3412,15 +3588,15 @@ fn validate_canonical_record_payload(
     let mut cursor = SliceCursor::new(payload);
     match kind {
         CanonicalSegmentKind::Nodes => {
-            let label_count = cursor.read_u32()?;
+            let label_count = cursor.read_varint_u32()?;
             for _ in 0..label_count {
-                cursor.read_u32()?;
+                cursor.read_varint_u32()?;
             }
         }
         CanonicalSegmentKind::Relationships => {
-            cursor.read_u64()?;
-            cursor.read_u64()?;
-            cursor.read_u32()?;
+            cursor.read_varint_u64()?;
+            cursor.read_varint_u64()?;
+            cursor.read_varint_u32()?;
         }
     }
     validate_record_property_payload(&mut cursor, property_keys, property_spill_count)?;
@@ -3437,20 +3613,24 @@ fn validate_record_property_payload(
     property_keys: Option<&[String]>,
     property_spill_count: Option<u64>,
 ) -> Result<(), CanonicalSegmentError> {
-    let property_count = cursor.read_u32()?;
-    let mut seen = BTreeSet::new();
-    for _ in 0..property_count {
-        match property_keys {
-            Some(keys) => {
-                let key_id = cursor.read_u32()?;
-                if keys.get(key_id as usize).is_none() || !seen.insert(key_id.to_string()) {
+    let property_count = cursor.read_varint_u32()?;
+    match property_keys {
+        Some(keys) => {
+            let mut seen = BTreeSet::new();
+            for _ in 0..property_count {
+                let key_id = cursor.read_varint_u32()?;
+                if keys.get(key_id as usize).is_none() || !seen.insert(key_id) {
                     return Err(CanonicalSegmentError::Corrupt(format!(
                         "canonical record has an unknown or duplicate property key id {key_id}"
                     )));
                 }
+                validate_encoded_value(cursor, 1, property_spill_count)?;
             }
-            None => {
-                let length = cursor.read_u32()? as usize;
+        }
+        None => {
+            let mut seen = BTreeSet::new();
+            for _ in 0..property_count {
+                let length = cursor.read_varint_u32()? as usize;
                 let key = std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
                     CanonicalSegmentError::Corrupt(
                         "invalid UTF-8 property key in canonical record".to_string(),
@@ -3461,9 +3641,9 @@ fn validate_record_property_payload(
                         "canonical record has a duplicate property key".to_string(),
                     ));
                 }
+                validate_encoded_value(cursor, 1, property_spill_count)?;
             }
         }
-        validate_encoded_value(cursor, 1, property_spill_count)?;
     }
     Ok(())
 }
@@ -3482,20 +3662,24 @@ fn validate_encoded_value(
                 "invalid canonical boolean {value}"
             ))),
         },
-        2 | 3 => {
+        2 => {
+            cursor.read_zigzag_i64()?;
+            Ok(())
+        }
+        3 => {
             cursor.read_u64()?;
             Ok(())
         }
         4 => validate_encoded_string(cursor),
         5 => {
-            let count = cursor.read_u32()?;
+            let count = cursor.read_varint_u32()?;
             for _ in 0..count {
                 validate_encoded_value(cursor, depth.saturating_add(1), property_spill_count)?;
             }
             Ok(())
         }
         6 => {
-            let count = cursor.read_u32()?;
+            let count = cursor.read_varint_u32()?;
             let mut seen = BTreeSet::new();
             for _ in 0..count {
                 let key = read_encoded_string(cursor)?;
@@ -3526,7 +3710,7 @@ fn validate_encoded_value(
             Ok(())
         }
         8 => {
-            let length = cursor.read_u32()? as usize;
+            let length = cursor.read_varint_u32()? as usize;
             cursor.read_exact(length)?;
             Ok(())
         }
@@ -3535,12 +3719,13 @@ fn validate_encoded_value(
             Ok(())
         }
         10 => {
-            let length = cursor.read_u32()? as usize;
+            let length = cursor.read_varint_u32()? as usize;
             hawdb_core::VectorRef::from_encoded(cursor.read_exact(length)?)
                 .map(|_| ())
                 .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string()))
         }
         DECIMAL_VALUE_TAG => read_decimal_value(cursor).map(|_| ()),
+        DATETIME_NANO_VALUE_TAG => read_datetime_nano_value(cursor).map(|_| ()),
         tag if canonical_temporal_kind(tag).is_some() => {
             read_temporal_value(cursor, canonical_temporal_kind(tag).expect("checked tag"))
                 .map(|_| ())
@@ -3564,21 +3749,41 @@ fn skip_validated_value(
     let length = match cursor.read_u8()? {
         0 => 0,
         1 => 1,
-        2 | 3 | 7 => 8,
+        2 => {
+            cursor.skip_varint_u64()?;
+            0
+        }
+        3 | 7 => 8,
         9 => 16,
-        4 | 8 | 10 => cursor.read_u32()? as usize,
+        DECIMAL_VALUE_TAG => hawdb_core::Decimal::ENCODED_LEN,
+        DATETIME_NANO_VALUE_TAG => {
+            cursor.skip_varint_u64()?;
+            cursor.skip_varint_u64()?;
+            cursor.skip_varint_u64()?;
+            0
+        }
+        4 | 8 | 10 => cursor.read_varint_u32()? as usize,
         5 => {
-            for _ in 0..cursor.read_u32()? {
+            for _ in 0..cursor.read_varint_u32()? {
                 skip_validated_value(cursor, depth.saturating_add(1))?;
             }
             0
         }
         6 => {
-            for _ in 0..cursor.read_u32()? {
-                let key_length = cursor.read_u32()? as usize;
+            for _ in 0..cursor.read_varint_u32()? {
+                let key_length = cursor.read_varint_u32()? as usize;
                 cursor.read_exact(key_length)?;
                 skip_validated_value(cursor, depth.saturating_add(2))?;
             }
+            0
+        }
+        11 => {
+            cursor.skip_varint_u64()?;
+            0
+        }
+        14 => {
+            cursor.skip_varint_u64()?;
+            cursor.skip_varint_u64()?;
             0
         }
         tag => match canonical_temporal_kind(tag) {
@@ -3595,7 +3800,7 @@ fn skip_validated_value(
 }
 
 fn validate_encoded_string(cursor: &mut SliceCursor<'_>) -> Result<(), CanonicalSegmentError> {
-    let length = cursor.read_u32()? as usize;
+    let length = cursor.read_varint_u32()? as usize;
     std::str::from_utf8(cursor.read_exact(length)?).map_err(|error| {
         CanonicalSegmentError::Corrupt(format!("canonical string is not UTF-8: {error}"))
     })?;
@@ -3603,7 +3808,7 @@ fn validate_encoded_string(cursor: &mut SliceCursor<'_>) -> Result<(), Canonical
 }
 
 fn read_encoded_string(cursor: &mut SliceCursor<'_>) -> Result<String, CanonicalSegmentError> {
-    let length = cursor.read_u32()? as usize;
+    let length = cursor.read_varint_u32()? as usize;
     let encoded = cursor.read_exact(length)?;
     std::str::from_utf8(encoded)
         .map(str::to_owned)
@@ -3625,6 +3830,7 @@ fn canonical_error_requires_poison(error: &CanonicalSegmentError) -> bool {
                 | GraphDescriptorTreeError::Corrupt(_)
         ),
         CanonicalSegmentError::PropertySpill(_)
+        | CanonicalSegmentError::UnsupportedFormat(_)
         | CanonicalSegmentError::RecordTooLarge { .. }
         | CanonicalSegmentError::SegmentTooLarge { .. }
         | CanonicalSegmentError::Source(_)
@@ -3686,9 +3892,14 @@ struct SegmentRecordFrame {
 #[derive(Debug)]
 struct SegmentRecordCursor {
     offset: usize,
+    records_end: usize,
     index: u32,
     record_count: u32,
     previous_id: Option<u64>,
+}
+
+const fn persisted_offset_index_entries(record_count: u32) -> usize {
+    record_count.saturating_sub(1) as usize / SEGMENT_OFFSET_INDEX_STRIDE as usize
 }
 
 impl SegmentRecordCursor {
@@ -3698,7 +3909,11 @@ impl SegmentRecordCursor {
         descriptor: &CanonicalSegmentDescriptor,
     ) -> Result<Self, CanonicalSegmentError> {
         let mut cursor = SliceCursor::new(bytes);
-        if cursor.read_exact(8)? != SEGMENT_HEADER {
+        let magic = cursor.read_exact(8)?;
+        if magic != SEGMENT_MAGIC {
+            if let Some(found) = parse_canonical_u16_magic(magic, b"SKNSEG") {
+                return Err(unsupported_canonical_version(found, SEGMENT_FORMAT_VERSION));
+            }
             return Err(CanonicalSegmentError::Corrupt(format!(
                 "canonical segment {} has an invalid header",
                 descriptor.segment_id
@@ -3712,27 +3927,208 @@ impl SegmentRecordCursor {
             || generation != expected_generation.0
             || segment_id != descriptor.segment_id
             || record_count != descriptor.record_count
+            || record_count == 0
         {
             return Err(CanonicalSegmentError::Corrupt(format!(
                 "canonical segment {} metadata does not match its manifest",
                 descriptor.segment_id
             )));
         }
+        let index_bytes = persisted_offset_index_entries(record_count)
+            .checked_mul(4)
+            .ok_or_else(|| {
+                CanonicalSegmentError::Corrupt(format!(
+                    "canonical segment {} offset index size overflow",
+                    descriptor.segment_id
+                ))
+            })?;
+        let records_end = bytes.len().checked_sub(index_bytes).ok_or_else(|| {
+            CanonicalSegmentError::Corrupt(format!(
+                "canonical segment {} is shorter than its persisted offset index",
+                descriptor.segment_id
+            ))
+        })?;
+        if records_end < cursor.offset {
+            return Err(CanonicalSegmentError::Corrupt(format!(
+                "canonical segment {} offset index overlaps its header",
+                descriptor.segment_id
+            )));
+        }
         Ok(Self {
             offset: cursor.offset,
+            records_end,
             index: 0,
             record_count,
             previous_id: None,
         })
     }
 
+    fn persisted_offset_entry(&self, bytes: &[u8], entry_idx: usize) -> Option<usize> {
+        let base = self.records_end.checked_add(entry_idx.checked_mul(4)?)?;
+        let raw = u32::from_le_bytes(bytes.get(base..base + 4)?.try_into().ok()?);
+        segment_header_len().checked_add(raw as usize)
+    }
+
+    /// Seeks to the nearest persisted 64-record checkpoint at or below `id`
+    /// without scanning preceding records. Caller must have checked
+    /// `min_record_id <= id <= max_record_id`.
+    fn seek_persisted_index(
+        &mut self,
+        bytes: &[u8],
+        descriptor: &CanonicalSegmentDescriptor,
+        id: u64,
+    ) -> Result<(), CanonicalSegmentError> {
+        let index_entries = persisted_offset_index_entries(self.record_count);
+        if index_entries == 0 {
+            return Ok(());
+        }
+        let corrupt = || {
+            CanonicalSegmentError::Corrupt(format!(
+                "canonical segment {} persisted offset index is malformed",
+                descriptor.segment_id
+            ))
+        };
+        let bucket_id = |bucket: usize| -> Result<(usize, u64), CanonicalSegmentError> {
+            let offset = if bucket == 0 {
+                segment_header_len()
+            } else {
+                self.persisted_offset_entry(bytes, bucket - 1)
+                    .ok_or_else(corrupt)?
+            };
+            if offset < segment_header_len() || offset >= self.records_end {
+                return Err(corrupt());
+            }
+            let mut probe = SliceCursor {
+                bytes: &bytes[..self.records_end],
+                offset,
+            };
+            let first_id = probe.read_varint_u64()?;
+            Ok((offset, first_id))
+        };
+        let is_dense = descriptor
+            .max_record_id
+            .checked_sub(descriptor.min_record_id)
+            .and_then(|span| span.checked_add(1))
+            == Some(u64::from(descriptor.record_count));
+        let (bucket, offset, first_id) = if is_dense {
+            let ordinal = id
+                .checked_sub(descriptor.min_record_id)
+                .ok_or_else(corrupt)?;
+            let bucket = usize::try_from(ordinal / u64::from(SEGMENT_OFFSET_INDEX_STRIDE))
+                .map_err(|_| corrupt())?;
+            if bucket > index_entries {
+                return Err(corrupt());
+            }
+            let (offset, first_id) = bucket_id(bucket)?;
+            let expected = descriptor
+                .min_record_id
+                .checked_add((bucket as u64) * u64::from(SEGMENT_OFFSET_INDEX_STRIDE))
+                .ok_or_else(corrupt)?;
+            if first_id != expected {
+                return Err(corrupt());
+            }
+            (bucket, offset, first_id)
+        } else {
+            let mut lo = 0usize;
+            let mut hi = index_entries + 1;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (_, mid_id) = bucket_id(mid)?;
+                if mid_id <= id {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let bucket = lo.checked_sub(1).ok_or_else(corrupt)?;
+            let (offset, first_id) = bucket_id(bucket)?;
+            (bucket, offset, first_id)
+        };
+        let _ = first_id;
+        self.offset = offset;
+        self.index = (bucket as u32)
+            .checked_mul(SEGMENT_OFFSET_INDEX_STRIDE)
+            .ok_or_else(corrupt)?;
+        self.previous_id = None;
+        Ok(())
+    }
+
+    #[inline(always)]
     fn next(
         &self,
         bytes: &[u8],
         descriptor: &CanonicalSegmentDescriptor,
     ) -> Result<Option<SegmentRecordFrame>, CanonicalSegmentError> {
+        if self.index < self.record_count
+            && !self.index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE)
+            && let Some(previous) = self.previous_id
+        {
+            let slice = &bytes[..self.records_end];
+            let mut cursor = SliceCursor {
+                bytes: slice,
+                offset: self.offset,
+            };
+            let delta = cursor.read_varint_u64()?;
+            if delta == 0 {
+                return Self::corrupt_not_increasing(descriptor.segment_id);
+            }
+            let Some(id) = previous.checked_add(delta) else {
+                return Self::corrupt_delta_overflow(descriptor.segment_id);
+            };
+            let payload_len = cursor.read_varint_u32()? as usize;
+            let payload_start = cursor.offset;
+            let Some(payload_end) = payload_start.checked_add(payload_len) else {
+                return Self::corrupt_truncated();
+            };
+            if payload_end > slice.len() {
+                return Self::corrupt_truncated();
+            }
+            return Ok(Some(SegmentRecordFrame {
+                id,
+                payload_start,
+                payload_end,
+            }));
+        }
+        self.next_slow(bytes, descriptor)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn corrupt_not_increasing(
+        segment_id: u64,
+    ) -> Result<Option<SegmentRecordFrame>, CanonicalSegmentError> {
+        Err(CanonicalSegmentError::Corrupt(format!(
+            "canonical segment {segment_id} record ids are not strictly increasing",
+        )))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn corrupt_delta_overflow(
+        segment_id: u64,
+    ) -> Result<Option<SegmentRecordFrame>, CanonicalSegmentError> {
+        Err(CanonicalSegmentError::Corrupt(format!(
+            "canonical segment {segment_id} record id delta overflow",
+        )))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn corrupt_truncated() -> Result<Option<SegmentRecordFrame>, CanonicalSegmentError> {
+        Err(CanonicalSegmentError::Corrupt(
+            "canonical record is truncated".to_string(),
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_slow(
+        &self,
+        bytes: &[u8],
+        descriptor: &CanonicalSegmentDescriptor,
+    ) -> Result<Option<SegmentRecordFrame>, CanonicalSegmentError> {
         if self.index == self.record_count {
-            if self.offset != bytes.len()
+            if self.offset != self.records_end
                 || self.previous_id.is_none()
                 || self.previous_id != Some(descriptor.max_record_id)
             {
@@ -3743,18 +4139,57 @@ impl SegmentRecordCursor {
             }
             return Ok(None);
         }
+        if self.index > 0 && self.index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+            let entry_idx = (self.index / SEGMENT_OFFSET_INDEX_STRIDE) as usize - 1;
+            let expected_offset =
+                self.persisted_offset_entry(bytes, entry_idx)
+                    .ok_or_else(|| {
+                        CanonicalSegmentError::Corrupt(format!(
+                            "canonical segment {} persisted offset index is truncated",
+                            descriptor.segment_id,
+                        ))
+                    })?;
+            if expected_offset != self.offset {
+                return Err(CanonicalSegmentError::Corrupt(format!(
+                    "canonical segment {} persisted offset index disagrees with frame offset",
+                    descriptor.segment_id,
+                )));
+            }
+        }
         let mut cursor = SliceCursor {
-            bytes,
+            bytes: &bytes[..self.records_end],
             offset: self.offset,
         };
-        let id = cursor.read_u64()?;
-        if self.previous_id.is_some_and(|previous| id <= previous) {
-            return Err(CanonicalSegmentError::Corrupt(format!(
-                "canonical segment {} record ids are not strictly increasing",
-                descriptor.segment_id,
-            )));
-        }
-        let payload_len = cursor.read_u32()? as usize;
+        let raw_id = cursor.read_varint_u64()?;
+        let id = if self.index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+            if self.previous_id.is_some_and(|previous| raw_id <= previous) {
+                return Err(CanonicalSegmentError::Corrupt(format!(
+                    "canonical segment {} record ids are not strictly increasing",
+                    descriptor.segment_id,
+                )));
+            }
+            raw_id
+        } else {
+            let previous = self.previous_id.ok_or_else(|| {
+                CanonicalSegmentError::Corrupt(format!(
+                    "canonical segment {} delta frame missing preceding id",
+                    descriptor.segment_id,
+                ))
+            })?;
+            if raw_id == 0 {
+                return Err(CanonicalSegmentError::Corrupt(format!(
+                    "canonical segment {} record ids are not strictly increasing",
+                    descriptor.segment_id,
+                )));
+            }
+            previous.checked_add(raw_id).ok_or_else(|| {
+                CanonicalSegmentError::Corrupt(format!(
+                    "canonical segment {} record id delta overflow",
+                    descriptor.segment_id,
+                ))
+            })?
+        };
+        let payload_len = cursor.read_varint_u32()? as usize;
         let payload_start = cursor.offset;
         cursor.read_exact(payload_len)?;
         Ok(Some(SegmentRecordFrame {
@@ -3764,11 +4199,97 @@ impl SegmentRecordCursor {
         }))
     }
 
+    #[inline(always)]
     fn accept(&mut self, frame: SegmentRecordFrame) {
         self.offset = frame.payload_end;
         self.previous_id = Some(frame.id);
         self.index += 1;
     }
+}
+
+/// Fuzzing entry point for raw canonical segment bytes (header + compact frames
+/// + persisted offset index + inline record payload validation). Must return
+/// `Err` on malformed input and never panic or read out of bounds.
+#[doc(hidden)]
+pub fn decode_canonical_segment_for_fuzz(
+    bytes: &[u8],
+    property_keys: Option<&[String]>,
+) -> Result<u64, CanonicalSegmentError> {
+    let mut cursor = SliceCursor::new(bytes);
+    let magic = cursor.read_exact(8)?;
+    if magic != SEGMENT_MAGIC {
+        if let Some(found) = parse_canonical_u16_magic(magic, b"SKNSEG") {
+            return Err(unsupported_canonical_version(found, SEGMENT_FORMAT_VERSION));
+        }
+        return Err(CanonicalSegmentError::Corrupt(
+            "canonical segment has an invalid header".to_string(),
+        ));
+    }
+    let kind = CanonicalSegmentKind::from_tag(cursor.read_u8()?)?;
+    let _generation = cursor.read_u64()?;
+    let _segment_id = cursor.read_u64()?;
+    let record_count = cursor.read_u32()?;
+    if record_count == 0 {
+        return Err(CanonicalSegmentError::Corrupt(
+            "canonical segment has zero records".to_string(),
+        ));
+    }
+    let index_bytes = persisted_offset_index_entries(record_count)
+        .checked_mul(4)
+        .ok_or_else(|| {
+            CanonicalSegmentError::Corrupt("canonical segment offset index overflow".to_string())
+        })?;
+    let records_end = bytes.len().checked_sub(index_bytes).ok_or_else(|| {
+        CanonicalSegmentError::Corrupt(
+            "canonical segment shorter than persisted offset index".to_string(),
+        )
+    })?;
+    if records_end < cursor.offset {
+        return Err(CanonicalSegmentError::Corrupt(
+            "canonical segment offset index overlaps header".to_string(),
+        ));
+    }
+    let mut frame_cursor = SegmentRecordCursor {
+        offset: cursor.offset,
+        records_end,
+        index: 0,
+        record_count,
+        previous_id: None,
+    };
+    let dummy_descriptor = CanonicalSegmentDescriptor {
+        segment_id: 1,
+        kind,
+        offset: 0,
+        length: NonZeroU64::new(bytes.len() as u64).unwrap(),
+        content_digest: ContentDigest(0),
+        min_record_id: 0,
+        max_record_id: u64::MAX,
+        record_count,
+        source_endpoint_bloom: CanonicalEndpointBloom::default(),
+        target_endpoint_bloom: CanonicalEndpointBloom::default(),
+        node_property_bloom: CanonicalEndpointBloom::default(),
+        node_label_bloom: CanonicalEndpointBloom::default(),
+    };
+    let mut decoded = 0u64;
+    while frame_cursor.index < frame_cursor.record_count {
+        let frame = frame_cursor
+            .next(bytes, &dummy_descriptor)?
+            .expect("index < record_count");
+        validate_canonical_record_payload(
+            kind,
+            &bytes[frame.payload_start..frame.payload_end],
+            property_keys,
+            None,
+        )?;
+        frame_cursor.accept(frame);
+        decoded += 1;
+    }
+    if frame_cursor.offset != frame_cursor.records_end {
+        return Err(CanonicalSegmentError::Corrupt(
+            "canonical segment has trailing bytes before offset index".to_string(),
+        ));
+    }
+    Ok(decoded)
 }
 
 /// Interns each distinct top-level record property key into a `u32` id in
@@ -3825,9 +4346,9 @@ fn encode_node_with_property_spills(
     property_keys: Option<&mut PropertyKeyDictionary>,
 ) -> Result<Vec<u8>, CanonicalSegmentError> {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&u32_len(node.labels.len(), "node labels")?.to_le_bytes());
+    encode_varint_u32(u32_len(node.labels.len(), "node labels")?, &mut bytes);
     for label in &node.labels {
-        bytes.extend_from_slice(&label.0.to_le_bytes());
+        encode_varint_u32(label.0, &mut bytes);
     }
     encode_properties_with_property_spills(
         &node.properties,
@@ -3874,10 +4395,12 @@ fn node_payload_has_any_label(
     labels: &[LabelId],
 ) -> Result<bool, CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
-    let count = cursor.read_u32()?;
+    let count = cursor.read_varint_u32()?;
     let mut matches = false;
     for _ in 0..count {
-        matches |= labels.binary_search(&LabelId(cursor.read_u32()?)).is_ok();
+        matches |= labels
+            .binary_search(&LabelId(cursor.read_varint_u32()?))
+            .is_ok();
     }
     Ok(matches)
 }
@@ -3992,17 +4515,17 @@ impl<'k> SelectedNodeValues<'k> {
         required: &BTreeSet<String>,
     ) -> Result<Option<Self>, CanonicalSegmentError> {
         let mut cursor = SliceCursor::new(payload);
-        let label_count = cursor.read_u32()? as usize;
-        cursor.read_exact(label_count.checked_mul(4).ok_or_else(|| {
-            CanonicalSegmentError::Corrupt("node label allocation overflow".into())
-        })?)?;
+        let label_count = cursor.read_varint_u32()? as usize;
+        for _ in 0..label_count {
+            cursor.read_varint_u32()?;
+        }
         let mut values = [("", 0); LOCATED_SELECTION_CAPACITY];
         let mut selected = 0usize;
         let mut bytes = 0usize;
-        for _ in 0..cursor.read_u32()? {
+        for _ in 0..cursor.read_varint_u32()? {
             let key = match property_keys {
                 Some(keys) => keys
-                    .get(cursor.read_u32()? as usize)
+                    .get(cursor.read_varint_u32()? as usize)
                     .ok_or_else(|| {
                         CanonicalSegmentError::Corrupt(
                             "unknown property key in allocation preflight".into(),
@@ -4010,7 +4533,7 @@ impl<'k> SelectedNodeValues<'k> {
                     })?
                     .as_str(),
                 None => {
-                    let length = cursor.read_u32()? as usize;
+                    let length = cursor.read_varint_u32()? as usize;
                     std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
                         CanonicalSegmentError::Corrupt(
                             "invalid UTF-8 property key in allocation preflight".into(),
@@ -4062,10 +4585,10 @@ impl<'k> SelectedNodeValues<'k> {
         property_spills: Option<&PropertySpillReader>,
     ) -> Result<ProjectedNodeRecord, CanonicalSegmentError> {
         let mut cursor = SliceCursor::new(payload);
-        cursor.read_u32()?;
+        cursor.read_varint_u32()?;
         let mut labels = BTreeSet::new();
         for _ in 0..self.label_count {
-            labels.insert(LabelId(cursor.read_u32()?));
+            labels.insert(LabelId(cursor.read_varint_u32()?));
         }
         let mut properties = BTreeMap::new();
         for &(key, offset) in &self.values[..self.selected] {
@@ -4092,10 +4615,10 @@ fn node_payload_allocation_bytes(
     values_validated: bool,
 ) -> Result<usize, CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
-    let labels = cursor.read_u32()? as usize;
-    cursor.read_exact(labels.checked_mul(4).ok_or_else(|| {
-        CanonicalSegmentError::Corrupt("node label allocation overflow".into())
-    })?)?;
+    let labels = cursor.read_varint_u32()? as usize;
+    for _ in 0..labels {
+        cursor.read_varint_u32()?;
+    }
     let bytes =
         std::mem::size_of::<ProjectedNodeRecord>().saturating_add(labels.saturating_mul(128));
     record_properties_allocation_bytes(
@@ -4153,9 +4676,9 @@ fn selected_relationship_payload_layout(
     required_properties: Option<&BTreeSet<String>>,
 ) -> Result<CanonicalRelationshipLayout, CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
-    let source = NodeId(cursor.read_u64()?);
-    let target = NodeId(cursor.read_u64()?);
-    let rel_type = RelTypeId(cursor.read_u32()?);
+    let source = NodeId(cursor.read_varint_u64()?);
+    let target = NodeId(cursor.read_varint_u64()?);
+    let rel_type = RelTypeId(cursor.read_varint_u32()?);
     let properties = record_properties_allocation_bytes(
         &mut cursor,
         property_keys,
@@ -4182,9 +4705,9 @@ fn record_properties_allocation_bytes(
 ) -> Result<usize, CanonicalSegmentError> {
     let mut bytes = 0usize;
     let mut selected = 0usize;
-    for _ in 0..cursor.read_u32()? {
+    for _ in 0..cursor.read_varint_u32()? {
         let key = if let Some(keys) = property_keys {
-            keys.get(cursor.read_u32()? as usize)
+            keys.get(cursor.read_varint_u32()? as usize)
                 .ok_or_else(|| {
                     CanonicalSegmentError::Corrupt(
                         "unknown property key in allocation preflight".into(),
@@ -4192,7 +4715,7 @@ fn record_properties_allocation_bytes(
                 })?
                 .as_str()
         } else {
-            let length = cursor.read_u32()? as usize;
+            let length = cursor.read_varint_u32()? as usize;
             std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
                 CanonicalSegmentError::Corrupt(
                     "invalid UTF-8 property key in allocation preflight".into(),
@@ -4235,10 +4758,10 @@ fn decode_projected_node_with_property_spills(
     values_validated: bool,
 ) -> Result<ProjectedNodeRecord, CanonicalSegmentError> {
     let mut cursor = SliceCursor::new(payload);
-    let label_count = cursor.read_u32()? as usize;
+    let label_count = cursor.read_varint_u32()? as usize;
     let mut labels = BTreeSet::new();
     for _ in 0..label_count {
-        labels.insert(LabelId(cursor.read_u32()?));
+        labels.insert(LabelId(cursor.read_varint_u32()?));
     }
     let properties = decode_projected_record_properties(
         &mut cursor,
@@ -4271,9 +4794,9 @@ fn encode_relationship_with_property_spills(
     property_keys: Option<&mut PropertyKeyDictionary>,
 ) -> Result<Vec<u8>, CanonicalSegmentError> {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&relationship.source.0.to_le_bytes());
-    bytes.extend_from_slice(&relationship.target.0.to_le_bytes());
-    bytes.extend_from_slice(&relationship.rel_type.0.to_le_bytes());
+    encode_varint_u64(relationship.source.0, &mut bytes);
+    encode_varint_u64(relationship.target.0, &mut bytes);
+    encode_varint_u32(relationship.rel_type.0, &mut bytes);
     encode_properties_with_property_spills(
         &relationship.properties,
         &mut bytes,
@@ -4304,18 +4827,23 @@ pub(crate) fn block_node_payload_len(
     work: &CheckpointWorkContext,
 ) -> Result<u64, CanonicalSegmentError> {
     let unit = work.start_unit()?;
-    u32_len(node.labels.len(), "node labels")?;
-    let fixed = 4 + 4 * node.labels.len() as u64;
+    let label_count = u32_len(node.labels.len(), "node labels")?;
+    let mut prefix = varint_u32_len(label_count) as u64;
+    for label in &node.labels {
+        prefix = prefix.saturating_add(varint_u32_len(label.0) as u64);
+    }
     unit.finish();
-    Ok(fixed.saturating_add(block_properties_payload_len(&node.properties, work)?))
+    Ok(prefix.saturating_add(block_properties_payload_len(&node.properties, work)?))
 }
 
 pub(crate) fn block_relationship_payload_len(
     relationship: &RelRecord,
     work: &CheckpointWorkContext,
 ) -> Result<u64, CanonicalSegmentError> {
-    // Two u64 endpoints and one u32 relationship type.
-    Ok(20u64.saturating_add(block_properties_payload_len(
+    let prefix = (varint_u64_len(relationship.source.0)
+        + varint_u64_len(relationship.target.0)
+        + varint_u32_len(relationship.rel_type.0)) as u64;
+    Ok(prefix.saturating_add(block_properties_payload_len(
         &relationship.properties,
         work,
     )?))
@@ -4326,15 +4854,15 @@ fn block_properties_payload_len(
     work: &CheckpointWorkContext,
 ) -> Result<u64, CanonicalSegmentError> {
     let unit = work.start_unit()?;
-    u32_len(properties.len(), "property map")?;
+    let count = u32_len(properties.len(), "property map")?;
     unit.finish();
-    let mut length = 4u64;
+    let mut length = varint_u32_len(count) as u64;
     for (key, value) in properties {
         let unit = work.start_unit()?;
-        u32_len(key.len(), "string")?;
+        let key_len = u32_len(key.len(), "string")?;
         unit.finish();
         length = length
-            .saturating_add(4 + key.len() as u64)
+            .saturating_add(varint_u32_len(key_len) as u64 + key.len() as u64)
             .saturating_add(encoded_value_len_with_work(value, 1, Some(work))?);
     }
     Ok(length)
@@ -4385,7 +4913,7 @@ fn encode_properties(
     output: &mut Vec<u8>,
     depth: usize,
 ) -> Result<(), CanonicalSegmentError> {
-    output.extend_from_slice(&u32_len(properties.len(), "property map")?.to_le_bytes());
+    encode_varint_u32(u32_len(properties.len(), "property map")?, output);
     for (key, value) in properties {
         encode_string(key, output)?;
         encode_value(value, output, depth.saturating_add(1))?;
@@ -4399,14 +4927,14 @@ fn encode_properties_with_property_spills(
     mut property_spills: Option<&mut PropertySpillWriter>,
     mut property_keys: Option<&mut PropertyKeyDictionary>,
 ) -> Result<(), CanonicalSegmentError> {
-    output.extend_from_slice(&u32_len(properties.len(), "property map")?.to_le_bytes());
+    encode_varint_u32(u32_len(properties.len(), "property map")?, output);
     for (key, value) in properties {
         let work = property_keys
             .as_deref()
             .and_then(PropertyKeyDictionary::checkpoint_work)
             .cloned();
         match property_keys.as_deref_mut() {
-            Some(dictionary) => output.extend_from_slice(&dictionary.intern(key)?.to_le_bytes()),
+            Some(dictionary) => encode_varint_u32(dictionary.intern(key)?, output),
             None => encode_string(key, output)?,
         }
         if let Some(work) = work {
@@ -4447,13 +4975,13 @@ fn decode_projected_record_properties(
     required_properties: &BTreeSet<String>,
     values_validated: bool,
 ) -> Result<BTreeMap<String, Value>, CanonicalSegmentError> {
-    let count = cursor.read_u32()? as usize;
+    let count = cursor.read_varint_u32()? as usize;
     let spill_count = property_spills.map(|reader| reader.manifest().value_count);
     let mut properties = BTreeMap::new();
     if let Some(keys) = property_keys {
         let mut seen = BTreeSet::new();
         for _ in 0..count {
-            let key_id = cursor.read_u32()?;
+            let key_id = cursor.read_varint_u32()?;
             let key = keys.get(key_id as usize).ok_or_else(|| {
                 CanonicalSegmentError::Corrupt(format!(
                     "canonical record references unknown property key id {key_id}"
@@ -4512,7 +5040,7 @@ fn encode_value(
         }
         Value::Int(value) => {
             output.push(2);
-            output.extend_from_slice(&value.to_le_bytes());
+            encode_varint_u64(zigzag_encode_i64(*value), output);
         }
         Value::Float(value) => {
             output.push(3);
@@ -4524,12 +5052,12 @@ fn encode_value(
         }
         Value::Binary(value) => {
             output.push(8);
-            output.extend_from_slice(&u32_len(value.len(), "binary")?.to_le_bytes());
+            encode_varint_u32(u32_len(value.len(), "binary")?, output);
             output.extend_from_slice(value);
         }
         Value::Vector(value) => {
             output.push(10);
-            output.extend_from_slice(&u32_len(value.encoded().len(), "vector")?.to_le_bytes());
+            encode_varint_u32(u32_len(value.encoded().len(), "vector")?, output);
             output.extend_from_slice(value.encoded());
         }
         Value::Decimal(value) => {
@@ -4547,7 +5075,7 @@ fn encode_value(
         | Value::Duration(_) => encode_temporal_value(value, output),
         Value::List(values) => {
             output.push(5);
-            output.extend_from_slice(&u32_len(values.len(), "value list")?.to_le_bytes());
+            encode_varint_u32(u32_len(values.len(), "value list")?, output);
             for value in values {
                 encode_value(value, output, depth.saturating_add(1))?;
             }
@@ -4632,18 +5160,19 @@ fn encoded_value_len_with_work(
     let length = match value {
         Value::Null => 1,
         Value::Bool(_) => 2,
-        Value::Int(_) | Value::Float(_) => 9,
+        Value::Int(value) => 1 + varint_u64_len(zigzag_encode_i64(*value)) as u64,
+        Value::Float(_) => 9,
         Value::String(value) => {
-            u32_len(value.len(), "string")?;
-            1 + 4 + value.len() as u64
+            let len = u32_len(value.len(), "string")?;
+            1 + varint_u32_len(len) as u64 + value.len() as u64
         }
         Value::Binary(value) => {
-            u32_len(value.len(), "binary")?;
-            1 + 4 + value.len() as u64
+            let len = u32_len(value.len(), "binary")?;
+            1 + varint_u32_len(len) as u64 + value.len() as u64
         }
         Value::Vector(value) => {
-            u32_len(value.encoded().len(), "vector")?;
-            1 + 4 + value.encoded().len() as u64
+            let len = u32_len(value.encoded().len(), "vector")?;
+            1 + varint_u32_len(len) as u64 + value.encoded().len() as u64
         }
         Value::Uuid(_) => 17,
         Value::Decimal(_) => 18,
@@ -4651,19 +5180,13 @@ fn encoded_value_len_with_work(
         | Value::LocalTime(_)
         | Value::LocalDateTime(_)
         | Value::DateTime(_)
-        | Value::Duration(_) => {
-            1 + hawdb_core::temporal::codec::TemporalValueKind::of(value)
-                .expect("temporal value")
-                .payload_len() as u64
-        }
+        | Value::Duration(_) => encoded_temporal_value_len(value),
         Value::List(values) => {
-            u32_len(values.len(), "value list")?;
-            // Finish collection metadata before descending. Nested values
-            // have their own permits, including under a one-operation limit.
+            let count = u32_len(values.len(), "value list")?;
             if let Some(unit) = unit.take() {
                 unit.finish();
             }
-            let mut total = 1u64 + 4;
+            let mut total = 1u64 + varint_u32_len(count) as u64;
             for value in values {
                 total = total.saturating_add(encoded_value_len_with_work(
                     value,
@@ -4674,20 +5197,24 @@ fn encoded_value_len_with_work(
             total
         }
         Value::Map(entries) => {
-            u32_len(entries.len(), "property map")?;
+            let count = u32_len(entries.len(), "property map")?;
             if let Some(unit) = unit.take() {
                 unit.finish();
             }
-            let mut total = 1u64 + 4;
+            let mut total = 1u64 + varint_u32_len(count) as u64;
             for (key, value) in entries {
                 let unit = work.map(CheckpointWorkContext::start_unit).transpose()?;
-                u32_len(key.len(), "string")?;
+                let key_len = u32_len(key.len(), "string")?;
                 if let Some(unit) = unit {
                     unit.finish();
                 }
-                total = total.saturating_add(4 + key.len() as u64).saturating_add(
-                    encoded_value_len_with_work(value, depth.saturating_add(2), work)?,
-                );
+                total = total
+                    .saturating_add(varint_u32_len(key_len) as u64 + key.len() as u64)
+                    .saturating_add(encoded_value_len_with_work(
+                        value,
+                        depth.saturating_add(2),
+                        work,
+                    )?);
             }
             total
         }
@@ -4725,7 +5252,7 @@ fn write_value_streaming<W: Write + ?Sized>(
         Value::Bool(value) => out.write_all(&[1, u8::from(*value)])?,
         Value::Int(value) => {
             out.write_all(&[2])?;
-            out.write_all(&value.to_le_bytes())?;
+            write_varint_u64(out, zigzag_encode_i64(*value))?;
         }
         Value::Float(value) => {
             out.write_all(&[3])?;
@@ -4733,17 +5260,17 @@ fn write_value_streaming<W: Write + ?Sized>(
         }
         Value::String(value) => {
             out.write_all(&[4])?;
-            out.write_all(&u32_len(value.len(), "string")?.to_le_bytes())?;
+            write_varint_u32(out, u32_len(value.len(), "string")?)?;
             out.write_all(value.as_bytes())?;
         }
         Value::Binary(value) => {
             out.write_all(&[8])?;
-            out.write_all(&u32_len(value.len(), "binary")?.to_le_bytes())?;
+            write_varint_u32(out, u32_len(value.len(), "binary")?)?;
             out.write_all(value)?;
         }
         Value::Vector(value) => {
             out.write_all(&[10])?;
-            out.write_all(&u32_len(value.encoded().len(), "vector")?.to_le_bytes())?;
+            write_varint_u32(out, u32_len(value.encoded().len(), "vector")?)?;
             out.write_all(value.encoded())?;
         }
         Value::Decimal(value) => {
@@ -4765,16 +5292,16 @@ fn write_value_streaming<W: Write + ?Sized>(
         }
         Value::List(values) => {
             out.write_all(&[5])?;
-            out.write_all(&u32_len(values.len(), "value list")?.to_le_bytes())?;
+            write_varint_u32(out, u32_len(values.len(), "value list")?)?;
             for value in values {
                 write_value_streaming(out, value, depth.saturating_add(1))?;
             }
         }
         Value::Map(entries) => {
             out.write_all(&[6])?;
-            out.write_all(&u32_len(entries.len(), "property map")?.to_le_bytes())?;
+            write_varint_u32(out, u32_len(entries.len(), "property map")?)?;
             for (key, value) in entries {
-                out.write_all(&u32_len(key.len(), "string")?.to_le_bytes())?;
+                write_varint_u32(out, u32_len(key.len(), "string")?)?;
                 out.write_all(key.as_bytes())?;
                 write_value_streaming(out, value, depth.saturating_add(2))?;
             }
@@ -4970,12 +5497,16 @@ fn encoded_value_allocation_bytes(
                 };
                 0
             }
-            2 | 3 => {
+            2 => {
+                cursor.read_zigzag_i64()?;
+                0
+            }
+            3 => {
                 cursor.read_u64()?;
                 0
             }
             4 => {
-                let length = cursor.read_u32()? as usize;
+                let length = cursor.read_varint_u32()? as usize;
                 std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
                     CanonicalSegmentError::Corrupt(
                         "invalid UTF-8 value in allocation preflight".into(),
@@ -4984,12 +5515,12 @@ fn encoded_value_allocation_bytes(
                 length
             }
             8 => {
-                let length = cursor.read_u32()? as usize;
+                let length = cursor.read_varint_u32()? as usize;
                 cursor.read_exact(length)?;
                 length
             }
             5 => {
-                let count = cursor.read_u32()?;
+                let count = cursor.read_varint_u32()?;
                 let mut bytes = 32usize;
                 for _ in 0..count {
                     bytes = bytes.saturating_add(
@@ -5000,11 +5531,11 @@ fn encoded_value_allocation_bytes(
                 bytes
             }
             6 => {
-                let count = cursor.read_u32()?;
+                let count = cursor.read_varint_u32()?;
                 let mut bytes =
                     hawdb_core::ids::property_container_allocation_bytes(count as usize);
                 for _ in 0..count {
-                    let length = cursor.read_u32()? as usize;
+                    let length = cursor.read_varint_u32()? as usize;
                     std::str::from_utf8(cursor.read_exact(length)?).map_err(|_| {
                         CanonicalSegmentError::Corrupt(
                             "invalid UTF-8 map key in allocation preflight".into(),
@@ -5040,7 +5571,7 @@ fn encoded_value_allocation_bytes(
                 16
             }
             10 => {
-                let length = cursor.read_u32()? as usize;
+                let length = cursor.read_varint_u32()? as usize;
                 hawdb_core::VectorRef::from_encoded(cursor.read_exact(length)?)
                     .map_err(|error| CanonicalSegmentError::Corrupt(error.to_string()))?;
                 length
@@ -5048,6 +5579,10 @@ fn encoded_value_allocation_bytes(
             DECIMAL_VALUE_TAG => {
                 read_decimal_value(cursor)?;
                 hawdb_core::Decimal::ENCODED_LEN
+            }
+            DATETIME_NANO_VALUE_TAG => {
+                read_datetime_nano_value(cursor)?;
+                hawdb_core::temporal::codec::TemporalValueKind::DateTime.payload_len()
             }
             tag if canonical_temporal_kind(tag).is_some() => {
                 let kind = canonical_temporal_kind(tag).expect("checked tag");
@@ -5077,9 +5612,130 @@ fn decode_value_with_property_spills(
 }
 
 fn encode_string(value: &str, output: &mut Vec<u8>) -> Result<(), CanonicalSegmentError> {
-    output.extend_from_slice(&u32_len(value.len(), "string")?.to_le_bytes());
+    encode_varint_u32(u32_len(value.len(), "string")?, output);
     output.extend_from_slice(value.as_bytes());
     Ok(())
+}
+
+const fn zigzag_encode_i64(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+const fn zigzag_decode_i64(encoded: u64) -> i64 {
+    ((encoded >> 1) as i64) ^ (-((encoded & 1) as i64))
+}
+
+const fn zigzag_encode_i32(value: i32) -> u64 {
+    ((value << 1) ^ (value >> 31)) as u32 as u64
+}
+
+const fn zigzag_decode_i32(encoded: u32) -> i32 {
+    ((encoded >> 1) as i32) ^ (-((encoded & 1) as i32))
+}
+
+const fn varint_u64_len(value: u64) -> usize {
+    if value == 0 {
+        1
+    } else {
+        ((64 - value.leading_zeros()) as usize).div_ceil(7)
+    }
+}
+
+const fn varint_u32_len(value: u32) -> usize {
+    if value == 0 {
+        1
+    } else {
+        ((32 - value.leading_zeros()) as usize).div_ceil(7)
+    }
+}
+
+fn encode_varint_u64(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn encode_varint_u32(mut value: u32, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn encode_varint_u64_array(mut value: u64) -> ([u8; 10], usize) {
+    let mut buf = [0u8; 10];
+    let mut len = 0;
+    while value >= 0x80 {
+        buf[len] = (value as u8) | 0x80;
+        len += 1;
+        value >>= 7;
+    }
+    buf[len] = value as u8;
+    len += 1;
+    (buf, len)
+}
+
+fn encode_varint_u32_array(mut value: u32) -> ([u8; 5], usize) {
+    let mut buf = [0u8; 5];
+    let mut len = 0;
+    while value >= 0x80 {
+        buf[len] = (value as u8) | 0x80;
+        len += 1;
+        value >>= 7;
+    }
+    buf[len] = value as u8;
+    len += 1;
+    (buf, len)
+}
+
+fn write_varint_u64<W: Write + ?Sized>(
+    out: &mut W,
+    value: u64,
+) -> Result<(), CanonicalSegmentError> {
+    let (buf, len) = encode_varint_u64_array(value);
+    out.write_all(&buf[..len])?;
+    Ok(())
+}
+
+fn write_varint_u32<W: Write + ?Sized>(
+    out: &mut W,
+    value: u32,
+) -> Result<(), CanonicalSegmentError> {
+    let (buf, len) = encode_varint_u32_array(value);
+    out.write_all(&buf[..len])?;
+    Ok(())
+}
+
+fn parse_canonical_u16_magic(actual: &[u8], prefix: &[u8]) -> Option<u16> {
+    if actual.len() != prefix.len() + 2 || &actual[..prefix.len()] != prefix {
+        return None;
+    }
+    let tens = actual[prefix.len()];
+    let ones = actual[prefix.len() + 1];
+    if tens.is_ascii_digit() && ones.is_ascii_digit() {
+        Some(u16::from(tens - b'0') * 10 + u16::from(ones - b'0'))
+    } else {
+        None
+    }
+}
+
+fn parse_canonical_single_digit_magic(actual: &[u8], prefix: &[u8]) -> Option<u16> {
+    if actual.len() != prefix.len() + 1 || &actual[..prefix.len()] != prefix {
+        return None;
+    }
+    let digit = actual[prefix.len()];
+    digit.is_ascii_digit().then(|| u16::from(digit - b'0'))
+}
+
+const fn unsupported_canonical_version(found: u16, supported: u16) -> CanonicalSegmentError {
+    CanonicalSegmentError::UnsupportedFormat(hawdb_core::StorageFormatError::UnsupportedVersion {
+        format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+        found,
+        supported,
+    })
 }
 
 fn ensure_depth(depth: usize) -> Result<(), CanonicalSegmentError> {
@@ -5179,7 +5835,20 @@ impl<'a> SliceCursor<'a> {
         self.offset == self.bytes.len()
     }
 
+    #[inline(always)]
     fn read_exact(&mut self, length: usize) -> Result<&'a [u8], CanonicalSegmentError> {
+        if let Some(end) = self.offset.checked_add(length)
+            && let Some(bytes) = self.bytes.get(self.offset..end)
+        {
+            self.offset = end;
+            return Ok(bytes);
+        }
+        self.read_exact_slow(length)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_exact_slow(&mut self, length: usize) -> Result<&'a [u8], CanonicalSegmentError> {
         let end = self.offset.checked_add(length).ok_or_else(|| {
             CanonicalSegmentError::Corrupt("canonical decode offset overflow".to_string())
         })?;
@@ -5190,30 +5859,159 @@ impl<'a> SliceCursor<'a> {
         Ok(bytes)
     }
 
+    #[inline(always)]
     fn read_u8(&mut self) -> Result<u8, CanonicalSegmentError> {
-        Ok(self.read_exact(1)?[0])
+        if let Some(&byte) = self.bytes.get(self.offset) {
+            self.offset += 1;
+            return Ok(byte);
+        }
+        Self::corrupt_truncated_u8()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn corrupt_truncated_u8() -> Result<u8, CanonicalSegmentError> {
+        Err(CanonicalSegmentError::Corrupt(
+            "canonical record is truncated".to_string(),
+        ))
+    }
+
+    #[inline(always)]
     fn read_u32(&mut self) -> Result<u32, CanonicalSegmentError> {
         Ok(u32::from_le_bytes(
             self.read_exact(4)?.try_into().expect("fixed-width u32"),
         ))
     }
 
+    #[inline(always)]
     fn read_u64(&mut self) -> Result<u64, CanonicalSegmentError> {
         Ok(u64::from_le_bytes(
             self.read_exact(8)?.try_into().expect("fixed-width u64"),
         ))
     }
 
-    fn read_i64(&mut self) -> Result<i64, CanonicalSegmentError> {
-        Ok(i64::from_le_bytes(
-            self.read_exact(8)?.try_into().expect("fixed-width i64"),
-        ))
+    #[inline(always)]
+    fn read_varint_u64(&mut self) -> Result<u64, CanonicalSegmentError> {
+        let bytes = self.bytes;
+        let offset = self.offset;
+        if let Some(&first) = bytes.get(offset) {
+            if first < 0x80 {
+                self.offset = offset + 1;
+                return Ok(u64::from(first));
+            }
+            if let Some(&second) = bytes.get(offset + 1)
+                && second < 0x80
+            {
+                self.offset = offset + 2;
+                return Ok(u64::from(first & 0x7f) | (u64::from(second) << 7));
+            }
+        }
+        self.read_varint_u64_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varint_u64_slow(&mut self) -> Result<u64, CanonicalSegmentError> {
+        let first = *self.bytes.get(self.offset).ok_or_else(|| {
+            CanonicalSegmentError::Corrupt("canonical record is truncated".into())
+        })?;
+        self.offset += 1;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        let mut value = u64::from(first & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            let byte = *self.bytes.get(self.offset).ok_or_else(|| {
+                CanonicalSegmentError::Corrupt("canonical record is truncated".into())
+            })?;
+            self.offset += 1;
+            if shift == 63 {
+                if byte > 1 {
+                    return Err(CanonicalSegmentError::Corrupt(
+                        "canonical u64 varint overflow".into(),
+                    ));
+                }
+                return Ok(value | (u64::from(byte) << 63));
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline(always)]
+    fn read_varint_u32(&mut self) -> Result<u32, CanonicalSegmentError> {
+        let bytes = self.bytes;
+        let offset = self.offset;
+        if let Some(&first) = bytes.get(offset) {
+            if first < 0x80 {
+                self.offset = offset + 1;
+                return Ok(u32::from(first));
+            }
+            if let Some(&second) = bytes.get(offset + 1)
+                && second < 0x80
+            {
+                self.offset = offset + 2;
+                return Ok(u32::from(first & 0x7f) | (u32::from(second) << 7));
+            }
+        }
+        self.read_varint_u32_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_varint_u32_slow(&mut self) -> Result<u32, CanonicalSegmentError> {
+        let first = *self.bytes.get(self.offset).ok_or_else(|| {
+            CanonicalSegmentError::Corrupt("canonical record is truncated".into())
+        })?;
+        self.offset += 1;
+        if first < 0x80 {
+            return Ok(u32::from(first));
+        }
+        let mut value = u32::from(first & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            let byte = *self.bytes.get(self.offset).ok_or_else(|| {
+                CanonicalSegmentError::Corrupt("canonical record is truncated".into())
+            })?;
+            self.offset += 1;
+            if shift == 28 {
+                if byte > 0x0f {
+                    return Err(CanonicalSegmentError::Corrupt(
+                        "canonical u32 varint overflow".into(),
+                    ));
+                }
+                return Ok(value | (u32::from(byte) << 28));
+            }
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+
+    #[inline]
+    fn read_zigzag_i64(&mut self) -> Result<i64, CanonicalSegmentError> {
+        self.read_varint_u64().map(zigzag_decode_i64)
+    }
+
+    #[inline]
+    fn read_zigzag_i32(&mut self) -> Result<i32, CanonicalSegmentError> {
+        self.read_varint_u32().map(zigzag_decode_i32)
+    }
+
+    #[inline]
+    fn skip_varint_u64(&mut self) -> Result<(), CanonicalSegmentError> {
+        let _ = self.read_varint_u64()?;
+        Ok(())
     }
 
     fn read_string(&mut self) -> Result<String, CanonicalSegmentError> {
-        let length = self.read_u32()? as usize;
+        let length = self.read_varint_u32()? as usize;
         String::from_utf8(self.read_exact(length)?.to_vec()).map_err(|error| {
             CanonicalSegmentError::Corrupt(format!("canonical string is not UTF-8: {error}"))
         })
@@ -6701,7 +7499,7 @@ mod tests {
                 .to_vec()
         );
         let encoded = manifest.encode().unwrap();
-        assert!(encoded.starts_with(MANIFEST_HEADER_V1));
+        assert!(encoded.starts_with(MANIFEST_FORMAT));
         assert_eq!(
             CanonicalSegmentManifest::decode(&encoded).unwrap(),
             manifest
@@ -6717,14 +7515,31 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("invalid canonical manifest line"));
-        let old_header = reseal_manifest(&encoded, |line| {
-            if line == MANIFEST_HEADER_V1 {
-                "HAWDB_CANONICAL_MANIFEST_V2".to_string()
+        let v1_header = reseal_manifest(&encoded, |line| {
+            if line == MANIFEST_FORMAT {
+                "HAWDB_CANONICAL_MANIFEST_V1".to_string()
             } else {
                 line.to_string()
             }
         });
-        assert!(CanonicalSegmentManifest::decode(&old_header)
+        assert!(matches!(
+            CanonicalSegmentManifest::decode(&v1_header),
+            Err(CanonicalSegmentError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+                    found: 1,
+                    supported: 2,
+                }
+            ))
+        ));
+        let bad_header = reseal_manifest(&encoded, |line| {
+            if line == MANIFEST_FORMAT {
+                "HAWDB_CANONICAL_MANIFEST_BAD".to_string()
+            } else {
+                line.to_string()
+            }
+        });
+        assert!(CanonicalSegmentManifest::decode(&bad_header)
             .unwrap_err()
             .to_string()
             .contains("invalid canonical manifest line"));
@@ -6950,6 +7765,415 @@ mod tests {
         fn as_ref(&self) -> &Path {
             &self.0
         }
+    }
+
+    #[test]
+    fn v9_canonical_surfaces_return_typed_unsupported_format() {
+        let path = unique_path("v9_refusal");
+        let nodes = vec![NodeRecord {
+            id: NodeId(1),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([("name".to_string(), Value::String("alice".to_string()))]),
+        }];
+        let manifest = CanonicalSegmentWriter::new(CanonicalSegmentConfig::default())
+            .write(
+                &path,
+                ManifestGeneration(1),
+                &nodes,
+                std::iter::empty::<RelRecord>(),
+            )
+            .unwrap();
+        let encoded_manifest = manifest.encode().unwrap();
+
+        // 1. v9 manifest header ("HAWDB_CANONICAL_MANIFEST_V1")
+        let v1_manifest = reseal_manifest(&encoded_manifest, |line| {
+            if line == MANIFEST_FORMAT {
+                "HAWDB_CANONICAL_MANIFEST_V1".to_string()
+            } else {
+                line.to_string()
+            }
+        });
+        let err = CanonicalSegmentManifest::decode(&v1_manifest).unwrap_err();
+        assert!(matches!(
+            err,
+            CanonicalSegmentError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+                    found: 1,
+                    supported: 2,
+                }
+            )
+        ));
+        assert!(!canonical_error_requires_poison(&err));
+        let hawdb_err = hawdb_core::HawDBError::from_storage_error(err);
+        assert!(matches!(
+            hawdb_err,
+            hawdb_core::HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+                    found: 1,
+                    supported: 2,
+                }
+            )
+        ));
+        assert_eq!(hawdb_err.code(), "unsupported_storage_format");
+        assert!(!hawdb_err.is_retryable());
+
+        // 2. v9 artifact magic ("HAWDBCANONICAL01")
+        let mut artifact_bytes = std::fs::read(&path).unwrap();
+        artifact_bytes[..16].copy_from_slice(b"HAWDBCANONICAL01");
+        std::fs::write(&path, &artifact_bytes).unwrap();
+        let mut v1_artifact_manifest = manifest.clone();
+        let digest = hawdb_integrity::integrity_digest(&artifact_bytes);
+        v1_artifact_manifest.artifact_digest = ContentDigest(u64::from(digest.crc32c.get()));
+        v1_artifact_manifest.artifact_sha256 = digest.sha256;
+        let err = CanonicalSegmentReader::open(
+            &path,
+            v1_artifact_manifest,
+            Arc::new(SegmentCache::new(0)),
+            StoreId(91),
+            NonZeroU64::new(1024 * 1024).unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CanonicalSegmentError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+                    found: 1,
+                    supported: 2,
+                }
+            )
+        ));
+
+        // 3. v9 segment magic ("SKNSEG01")
+        let mut v1_seg = vec![0u8; 64];
+        v1_seg[..8].copy_from_slice(b"SKNSEG01");
+        let dummy_desc = CanonicalSegmentDescriptor {
+            kind: CanonicalSegmentKind::Nodes,
+            segment_id: 1,
+            offset: 24,
+            length: NonZeroU64::new(64).unwrap(),
+            content_digest: ContentDigest(0),
+            record_count: 1,
+            min_record_id: 1,
+            max_record_id: 1,
+            source_endpoint_bloom: CanonicalEndpointBloom::default(),
+            target_endpoint_bloom: CanonicalEndpointBloom::default(),
+            node_property_bloom: CanonicalEndpointBloom::default(),
+            node_label_bloom: CanonicalEndpointBloom::default(),
+        };
+        let err =
+            SegmentRecordCursor::new(&v1_seg, ManifestGeneration(1), &dummy_desc).unwrap_err();
+        assert!(matches!(
+            err,
+            CanonicalSegmentError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+                    found: 1,
+                    supported: 2,
+                }
+            )
+        ));
+
+        // 4. v9 descriptor magic ("SKCNSDS1")
+        let mut v1_desc_value = Vec::new();
+        v1_desc_value.extend_from_slice(b"SKCNSDS1");
+        v1_desc_value.extend_from_slice(&2u16.to_le_bytes());
+        v1_desc_value.extend_from_slice(&[0u8; 64]);
+        let key = dummy_desc.descriptor_tree_key();
+        let err = CanonicalSegmentDescriptor::decode_descriptor_tree_entry_selected(
+            &key,
+            &v1_desc_value,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CanonicalSegmentError::UnsupportedFormat(
+                hawdb_core::StorageFormatError::UnsupportedVersion {
+                    format: hawdb_core::CANONICAL_SEGMENT_FORMAT,
+                    found: 1,
+                    supported: 3,
+                }
+            )
+        ));
+
+        remove_fixture(&path, ManifestGeneration(1));
+    }
+
+    #[test]
+    fn compact_v10_canonical_round_trip_property_all_types_persisted_offset_index_and_boundaries() {
+        use hawdb_core::temporal;
+        let path = unique_path("v10_roundtrip_all");
+        let all_values = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int(i64::MIN),
+            Value::Int(-1_000_000_000_000),
+            Value::Int(-65),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(63),
+            Value::Int(64),
+            Value::Int(i64::MAX),
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(f64::MIN_POSITIVE),
+            Value::Float(f64::MAX),
+            Value::Decimal("-9007199254740993.0100".parse().unwrap()),
+            Value::String(String::new()),
+            Value::String("ascii".to_string()),
+            Value::String("多字节UTF8🚀".repeat(25)),
+            Value::Binary(vec![]),
+            Value::Binary(vec![0, 127, 128, 255]),
+            Value::Uuid(hawdb_core::Uuid::from_bytes([0xab; 16])),
+            Value::Vector(hawdb_core::Vector::new(&[0.0, -1.5, 3.25, 42.0]).unwrap()),
+            Value::Date(temporal::Date::MIN),
+            Value::Date(temporal::parse_date("1970-01-01").unwrap()),
+            Value::Date(temporal::parse_date("2026-10-30").unwrap()),
+            Value::Date(temporal::Date::MAX),
+            Value::LocalTime(temporal::parse_local_time("00:00:00.000000001").unwrap()),
+            Value::LocalDateTime(temporal::parse_local_datetime("-0001-12-31T23:59:59").unwrap()),
+            Value::DateTime(temporal::parse_datetime("2026-10-30T10:00:00Z").unwrap()),
+            Value::DateTime(temporal::parse_datetime("2026-10-30T12:00:00+02:00").unwrap()),
+            Value::DateTime(
+                temporal::parse_datetime("2026-10-30T12:00:00.000000001+02:00").unwrap(),
+            ),
+            Value::DateTime(
+                temporal::parse_datetime("1969-12-31T23:59:59.999999999-14:00").unwrap(),
+            ),
+            Value::duration(temporal::parse_duration("P1Y2M3DT4H5M6.000000007S").unwrap()),
+            Value::List(vec![
+                Value::Int(-7),
+                Value::String("nested".to_string()),
+                Value::DateTime(
+                    temporal::parse_datetime("2026-10-30T12:00:00.123456789Z").unwrap(),
+                ),
+            ]),
+            Value::Map(BTreeMap::from([
+                ("k1".to_string(), Value::Int(i64::MIN)),
+                ("k2".to_string(), Value::Bool(true)),
+            ])),
+        ];
+
+        // 210 dense + sparse + u64::MAX nodes crossing 3 persisted offset index boundaries (64, 128, 192).
+        let mut nodes = Vec::new();
+        for i in 0..207u64 {
+            let id = if i < 140 {
+                1000 + i // dense run crossing 64 and 128
+            } else {
+                10_000 + (i - 140) * 17 // sparse run crossing 192
+            };
+            let v1 = all_values[(i as usize) % all_values.len()].clone();
+            let v2 = all_values[((i as usize) * 7 + 3) % all_values.len()].clone();
+            nodes.push(NodeRecord {
+                id: NodeId(id),
+                labels: BTreeSet::from([LabelId((i % 5) as u32 + 1), LabelId(100)]),
+                properties: BTreeMap::from([
+                    ("primary".to_string(), v1),
+                    ("secondary".to_string(), v2),
+                    ("seq".to_string(), Value::Int(i as i64 - 100)),
+                ]),
+            });
+        }
+        for id in [u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+            nodes.push(NodeRecord {
+                id: NodeId(id),
+                labels: BTreeSet::from([LabelId(u32::MAX)]),
+                properties: BTreeMap::from([("max".to_string(), Value::Int(i64::MAX))]),
+            });
+        }
+
+        // 150 relationships crossing 2 persisted offset index boundaries (64, 128).
+        let mut rels = Vec::new();
+        for i in 0..150u64 {
+            let id = if i < 147 {
+                500 + i
+            } else {
+                u64::MAX - (149 - i)
+            };
+            rels.push(RelRecord {
+                id: RelId(id),
+                source: nodes[(i as usize) % nodes.len()].id,
+                target: nodes[((i as usize) * 3 + 1) % nodes.len()].id,
+                rel_type: RelTypeId((i % 4) as u32 + 1),
+                properties: BTreeMap::from([(
+                    "val".to_string(),
+                    all_values[(i as usize) % all_values.len()].clone(),
+                )]),
+            });
+        }
+
+        // Large target_segment_bytes so all 210 nodes live in ONE segment (> 3x 64-record stride).
+        let config = CanonicalSegmentConfig {
+            target_segment_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
+            ..CanonicalSegmentConfig::default()
+        };
+        let manifest = CanonicalSegmentWriter::new(config)
+            .write(&path, ManifestGeneration(7), &nodes, &rels)
+            .unwrap();
+        assert_eq!(manifest.node_segment_count, 1);
+        assert_eq!(manifest.relationship_segment_count, 1);
+
+        // Verify both uncached (forces persisted offset index seek directly) and cached (adaptive directory).
+        for cache_bytes in [0u64, 8 * 1024 * 1024] {
+            let reader = CanonicalSegmentReader::open(
+                &path,
+                manifest.clone(),
+                Arc::new(SegmentCache::new(cache_bytes)),
+                StoreId(92),
+                NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+            )
+            .unwrap();
+            reader.deep_scrub().unwrap();
+
+            // Check every node (including boundaries 0, 63, 64, 65, 127, 128, 191, 192, u64::MAX)
+            for expected in &nodes {
+                let actual = reader.get_node(expected.id).unwrap().unwrap();
+                assert_eq!(actual.id, expected.id);
+                assert_eq!(actual.labels, expected.labels);
+                assert_eq!(actual.properties, expected.properties);
+            }
+            // Check absent keys around boundaries
+            for missing in [0, 999, 1140, 10_001, u64::MAX - 3] {
+                assert!(reader.get_node(NodeId(missing)).unwrap().is_none());
+            }
+            // Check every relationship
+            for expected in &rels {
+                let actual = reader.get_relationship(expected.id).unwrap().unwrap();
+                assert_eq!(actual, *expected);
+            }
+            assert!(reader.get_relationship(RelId(499)).unwrap().is_none());
+            assert!(reader.get_relationship(RelId(700)).unwrap().is_none());
+
+            // Full scan parity
+            let mut scanned_nodes = Vec::new();
+            reader
+                .scan_nodes(|n| {
+                    scanned_nodes.push(n);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(scanned_nodes.len(), nodes.len());
+            for (a, e) in scanned_nodes.iter().zip(&nodes) {
+                assert_eq!(a.id, e.id);
+                assert_eq!(a.labels, e.labels);
+                assert_eq!(a.properties, e.properties);
+            }
+        }
+
+        remove_fixture(&path, ManifestGeneration(7));
+    }
+
+    #[test]
+    fn compact_v10_canonical_corruption_and_decoder_fuzz_fail_closed_without_panic() {
+        let path = unique_path("v10_fuzz");
+        let nodes: Vec<NodeRecord> = (0..135u64)
+            .map(|i| NodeRecord {
+                id: NodeId(10 + i * 2),
+                labels: BTreeSet::from([LabelId(1)]),
+                properties: BTreeMap::from([
+                    ("i".to_string(), Value::Int(i as i64 - 50)),
+                    ("s".to_string(), Value::String(format!("row-{i}"))),
+                ]),
+            })
+            .collect();
+        let config = CanonicalSegmentConfig {
+            target_segment_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+            ..CanonicalSegmentConfig::default()
+        };
+        let manifest = CanonicalSegmentWriter::new(config)
+            .write(
+                &path,
+                ManifestGeneration(3),
+                &nodes,
+                std::iter::empty::<RelRecord>(),
+            )
+            .unwrap();
+        let artifact = std::fs::read(&path).unwrap();
+        let valid_segment = artifact[24..].to_vec();
+        let key_table = Some(manifest.property_keys.as_slice());
+
+        // Sanity: valid segment decodes cleanly via fuzz entry point.
+        assert_eq!(
+            decode_canonical_segment_for_fuzz(&valid_segment, key_table).unwrap(),
+            nodes.len() as u64
+        );
+
+        // 1. Corrupt persisted offset index entry (last 4 bytes of segment).
+        let mut bad_offset_index = valid_segment.clone();
+        let last = bad_offset_index.len() - 1;
+        bad_offset_index[last] ^= 0x01;
+        assert!(matches!(
+            decode_canonical_segment_for_fuzz(&bad_offset_index, key_table),
+            Err(CanonicalSegmentError::Corrupt(_))
+        ));
+
+        // 2. Trailing byte after persisted offset index.
+        let mut trailing = valid_segment.clone();
+        trailing.push(0x00);
+        assert!(matches!(
+            decode_canonical_segment_for_fuzz(&trailing, key_table),
+            Err(CanonicalSegmentError::Corrupt(_))
+        ));
+
+        // 3. Truncated at every header/body/index boundary prefix.
+        for cut in [
+            0usize,
+            1,
+            8,
+            28,
+            29,
+            30,
+            valid_segment.len() - 8,
+            valid_segment.len() - 1,
+        ] {
+            assert!(decode_canonical_segment_for_fuzz(&valid_segment[..cut], key_table).is_err());
+        }
+
+        // 4. Deterministic 2,000-case fuzz: arbitrary bytes + mutated valid segments.
+        let mut seed = 0x51a7_c0de_2026_1030u64;
+        let next_u64 = |state: &mut u64| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        };
+        let mut arbitrary_rejected = 0usize;
+        for _ in 0..1_000 {
+            let len = (next_u64(&mut seed) % 256) as usize;
+            let mut buf = vec![0u8; len];
+            for byte in &mut buf {
+                *byte = (next_u64(&mut seed) & 0xff) as u8;
+            }
+            if decode_canonical_segment_for_fuzz(&buf, key_table).is_err() {
+                arbitrary_rejected += 1;
+            }
+        }
+        assert_eq!(arbitrary_rejected, 1_000);
+
+        let mut mutated_rejected = 0usize;
+        for _ in 0..1_000 {
+            let mut mutated = valid_segment.clone();
+            let flips = 1 + (next_u64(&mut seed) % 4) as usize;
+            for _ in 0..flips {
+                let pos = (next_u64(&mut seed) as usize) % mutated.len();
+                let mask = 1u8 << ((next_u64(&mut seed) % 8) as u8);
+                mutated[pos] ^= mask;
+            }
+            if decode_canonical_segment_for_fuzz(&mutated, key_table).is_err() {
+                mutated_rejected += 1;
+            }
+        }
+        assert!(
+            mutated_rejected > 700,
+            "expected most mutated segments to fail closed, rejected {mutated_rejected}/1000"
+        );
+
+        remove_fixture(&path, ManifestGeneration(3));
     }
 
     impl From<&CanonicalFixturePath> for PathBuf {

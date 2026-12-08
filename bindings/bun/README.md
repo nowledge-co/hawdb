@@ -74,7 +74,7 @@ packages from that library, packs them, installs the tarballs into a fresh
 
 The [Native Release workflow](../../.github/workflows/native-release.yml)
 publishes `@nowledge/hawdb-bun` and the platform packages with npm trusted
-publishing for every release, at the release version: stable releases under
+publishing when manually dispatched for a release, at the release version: stable releases under
 `latest`, development prereleases under `dev` or `nightly` (see
 [release modes](../../docs/PREBUILT_LIBRARIES.md#release-modes)).
 [`scripts/assemble-npm.ts`](scripts/assemble-npm.ts) derives the publishable
