@@ -42,6 +42,10 @@ pub const SEARCH_PROJECTION_MANIFEST_FORMAT: &str = "search projection manifest"
 /// The graph/relational WAL file header (`SKWALB<NN>`), refused before any
 /// WAL record is read or any torn-tail repair is considered.
 pub const WAL_FILE_FORMAT: &str = "WAL file";
+/// Canonical adjacency artifact, CSR blocks, descriptors, and manifests.
+pub const CANONICAL_ADJACENCY_FORMAT: &str = "canonical adjacency";
+/// Canonical graph segment artifact, frames, descriptors, and manifests.
+pub const CANONICAL_SEGMENT_FORMAT: &str = "canonical segment";
 
 /// An intact storage envelope requires a different reader capability.
 /// Refusal does not authorize repair, truncation, or database recreation.
@@ -134,6 +138,8 @@ mod tests {
             LOGICAL_DUMP_FORMAT,
             SEARCH_PROJECTION_MANIFEST_FORMAT,
             WAL_FILE_FORMAT,
+            CANONICAL_ADJACENCY_FORMAT,
+            CANONICAL_SEGMENT_FORMAT,
         ];
         let unique = names.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), names.len());

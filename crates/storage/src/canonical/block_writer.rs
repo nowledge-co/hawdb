@@ -137,7 +137,7 @@ impl BlockPreparation {
             work.clone(),
         )?;
         let mut artifact_digest = IntegrityHasher::new();
-        artifact_digest.update(ARTIFACT_HEADER);
+        artifact_digest.update(ARTIFACT_MAGIC);
         artifact_digest.update(&generation.0.to_le_bytes());
         let bucket_keys = CheckpointBlockPlanConfig::default().bucket_keys.get();
         assert_eq!(bucket_keys, DEFAULT_CHECKPOINT_BLOCK_BUCKET_KEYS);
@@ -157,7 +157,7 @@ impl BlockPreparation {
             part: 0,
             accumulator,
             artifact_digest,
-            artifact_len: ARTIFACT_HEADER.len() as u64 + 8,
+            artifact_len: ARTIFACT_MAGIC.len() as u64 + 8,
             descriptors: Vec::new(),
             descriptor_tree: None,
             descriptor_cursor: 0,
@@ -475,7 +475,7 @@ impl BlockPreparation {
             .accumulator
             .records
             .len()
-            .saturating_add(12)
+            .saturating_add(15)
             .saturating_add(payload_len);
         reserve_checkpoint_vector(
             &mut self.accumulator.records,
@@ -574,6 +574,7 @@ impl BlockPreparation {
             .accumulator
             .records
             .len()
+            .saturating_add(self.accumulator.offset_index_bytes_len())
             .saturating_add(segment_header_len())
             .saturating_mul(2)
             .saturating_add(crate::checkpoint_block::BLOCK_HEADER_BYTES)

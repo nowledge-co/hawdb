@@ -24,18 +24,19 @@ const MIN_TABLES: usize = 2;
 const MAX_TABLES: usize = 8;
 const WARMUPS: usize = 3;
 const SAMPLES: usize = 31;
-// Expressions include admitted physical implementations: three for the first
-// filtered edge, then two for each additional edge. Forward probes cost
+// Expressions include admitted physical implementations: four for the first
+// filtered edge (both directions can now use the filtered base access on inner
+// hash joins), then two for each additional edge. Forward probes cost
 // 4 + 5 * (tables - 1); reverse primary-key probes cost 7 + 4 * (tables - 1).
 // The reverse chain becomes cheaper at five tables.
 const EXPECTED_PLAN_SIGNATURES: [(usize, usize, u64); MAX_TABLES - MIN_TABLES + 1] = [
-    (3, 7, 9),
-    (6, 16, 14),
-    (10, 31, 19),
-    (15, 54, 23),
-    (21, 87, 27),
-    (28, 132, 31),
-    (36, 191, 35),
+    (3, 8, 9),
+    (6, 17, 14),
+    (10, 32, 19),
+    (15, 55, 23),
+    (21, 88, 27),
+    (28, 133, 31),
+    (36, 192, 35),
 ];
 
 fn main() {

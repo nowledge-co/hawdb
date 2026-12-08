@@ -40,7 +40,9 @@ impl EmbeddedStore {
     /// search change log for `(S, T]`. The log must cover the whole range, and
     /// every commit in it must have an empty projection capture:
     /// - no node that exists at `T` with a label that maps to a search
-    ///   projection kind;
+    ///   projection kind, unless that kind was declared with
+    ///   [`EmbeddedStoreOpenOptions::with_externally_owned_search_kinds`]
+    ///   (deletions of externally owned nodes are still refused);
     /// - no search document deletion;
     /// - no relational primary-key change, except to tables declared with
     ///   [`EmbeddedStoreOpenOptions::with_non_projection_relational_tables`]
@@ -150,10 +152,11 @@ impl EmbeddedStore {
         }
         self.graph
             .database()
-            .verify_search_projection_epoch_advance(
+            .verify_search_projection_epoch_advance_excluding(
                 source,
                 target,
                 &self.non_projection_relational_tables,
+                &self.externally_owned_search_kinds,
             )
     }
 }
