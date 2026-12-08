@@ -115,3 +115,46 @@ fn facade_and_reexported_contract_paths_remain_source_compatible() {
     let _vector_score: Option<hawdb_executor::VectorScoreSource> = None;
     let _vector_scan: Option<hawdb_executor::VectorCandidateScanMetrics> = None;
 }
+
+fn require_graph_execution_read<R: hawdb_executor::store::GraphExecutionRead>(store: &R) -> bool {
+    store.is_out_of_core()
+}
+
+fn require_graph_execution_write<W: hawdb_executor::store::GraphExecutionWrite>(
+    _store: &mut W,
+) -> Option<hawdb_executor::store::GraphMutationOutcome> {
+    None
+}
+
+#[test]
+fn graph_store_execution_adapter_satisfies_executor_store_contracts() {
+    let mut store = hawdb_storage::store::GraphStore::in_memory();
+    let read_adapter = hawdb::executor::store_adapter::GraphStoreExecutionAdapter(&store);
+    assert!(!require_graph_execution_read(&read_adapter));
+
+    let mut write_adapter = hawdb::executor::store_adapter::GraphStoreExecutionAdapter(&mut store);
+    assert!(require_graph_execution_write(&mut write_adapter).is_none());
+
+    // Downstream storage-neutral spill I/O context migration path.
+    let spill_dir =
+        std::env::temp_dir().join(format!("hawdb-compat-adapter-fd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    let project =
+        hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_with_capacity_limit(
+            &spill_dir, 4, true,
+        )
+        .expect("project file descriptor domain should open");
+    let memory = hawdb_executor::ExecutionMemoryConfig {
+        spill_directory: spill_dir.join("spill"),
+        ..hawdb_executor::ExecutionMemoryConfig::default()
+    };
+    let ledger = hawdb_executor::QueryMemoryLedger::new(memory.query_memory_bytes)
+        .with_file_descriptors(Some(project.spill_io_context()));
+    let tracker =
+        hawdb_executor::kernel::SpillBudgetTracker::with_ledger("Compat", &memory, &ledger);
+    assert_eq!(tracker.run_count(), 0);
+    drop(tracker);
+    drop(ledger);
+    drop(project);
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}

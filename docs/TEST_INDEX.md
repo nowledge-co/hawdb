@@ -5664,3 +5664,27 @@ PR/release/manual identities must receive HTTP 403 on writes. Fork PRs retain
 full local build/runtime acceptance without requesting Google credentials.
 Dependency caches remain separate; large action and Cargo target archives are
 not added to GitHub's 10 GiB quota.
+
+## Executor storage decoupling and real spill descriptor admission (#2313)
+
+- `//:hawdb_unit_general_tests` (`executor::tests::spill_descriptors`): retains
+  behavioral spill descriptor admission coverage against the real
+  `hawdb_storage::file_descriptors::ProjectFileDescriptors` and production
+  `FileOpenContext` `SpillIoBackend` adapter (`external_spill_descriptor_exhaustion_preserves_runs_and_retries_on_workers`,
+  `shared_spill_directory_charges_each_queries_project`, and
+  `project_spill_io_reserve_descriptors_transfers_inventory_and_boxed_handle_lifetime`).
+  Covers pre-effect admission exhaustion, retry across a worker thread,
+  reader/run lifetime pinning, cross-project isolation over a shared spill
+  directory, and `reserve_descriptors` inventory transfer across boxed file
+  handles. `//crates/executor:hawdb_executor_unit_tests` (`spill::tests`) keeps
+  its storage-neutral `TestSpillDescriptors` unit tests as additional coverage.
+  Replay: `cargo test --locked -p hawdb --lib executor::tests::spill_descriptors`.
+- `//:hawdb_explain_public_api_compat_tests`
+  (`tests/explain_public_api_compat.rs::graph_store_execution_adapter_satisfies_executor_store_contracts`):
+  downstream external-crate compile guard verifying the supported migration
+  from removed direct `GraphStore` impls to
+  `hawdb::executor::store_adapter::GraphStoreExecutionAdapter` for
+  `hawdb_executor::store::{GraphExecutionRead, GraphExecutionWrite}` and
+  `ProjectFileDescriptors::spill_io_context()` -> `QueryMemoryLedger::with_file_descriptors`.
+  Replay: `cargo test --locked -p hawdb --test explain_public_api_compat`.
+
