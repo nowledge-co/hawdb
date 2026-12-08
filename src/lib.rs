@@ -246,7 +246,10 @@ pub use api::{
 pub use api::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
 };
-pub use api::{GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState};
+pub use api::{
+    GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
+    GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
 pub use api::{
     OptimizerQualificationAttemptLimits, OptimizerQualificationCandidateKind,
     OptimizerQualificationCandidateOutput, OptimizerQualificationCandidateRequest,

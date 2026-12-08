@@ -330,3 +330,64 @@ fn resident_charge_never_refuses_and_holds_admission_until_released() {
     drop(owner);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+#[test]
+fn retained_memory_grows_and_shrinks_dynamically_with_process_policy() {
+    let policy =
+        ProcessMemoryPolicy::new(ProcessMemoryPolicyConfig::new(NonZeroU64::new(90).unwrap()));
+    policy.update(ProcessMemorySnapshot {
+        capabilities: ProcessMemoryCapabilities {
+            resident_memory: true,
+            ..Default::default()
+        },
+        resident_bytes: 0,
+        peak_resident_bytes: 0,
+        total_page_faults: None,
+        minor_page_faults: None,
+        major_page_faults: None,
+    });
+    let governor = governor(Some(policy.clone()));
+    let competing = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(40, 0))
+        .unwrap();
+    let mut retained = governor
+        .reserve_retained_memory(RuntimeWorkPriority::Foreground, 30)
+        .unwrap();
+    assert_eq!(retained.bytes(), 30);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 70);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 70);
+    // Exceeding available memory while competing work is active is retryable.
+    let retryable = retained
+        .try_grow(RuntimeWorkPriority::Foreground, 25)
+        .unwrap_err();
+    assert_eq!(retryable.code, RuntimeAdmissionCode::MemorySaturated);
+    assert!(retryable.is_retryable());
+    assert_eq!(retained.bytes(), 30);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 70);
+    // Exceeding hard policy capacity including already-held bytes is non-retryable.
+    let too_large = retained
+        .try_grow(RuntimeWorkPriority::Foreground, 61)
+        .unwrap_err();
+    assert_eq!(too_large.code, RuntimeAdmissionCode::MemorySaturated);
+    assert!(!too_large.is_retryable());
+    assert_eq!(retained.bytes(), 30);
+    // Growing within available headroom succeeds and updates both ledgers.
+    retained
+        .try_grow(RuntimeWorkPriority::Foreground, 20)
+        .unwrap();
+    assert_eq!(retained.bytes(), 50);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 90);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 90);
+    // Shrinking above current bytes is rejected; shrinking below releases headroom.
+    assert!(!retained.try_shrink_to(51));
+    assert!(retained.try_shrink_to(15));
+    assert_eq!(retained.bytes(), 15);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 55);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 55);
+    drop(competing);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 15);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 15);
+    drop(retained);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 0);
+}

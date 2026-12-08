@@ -526,3 +526,760 @@ fn graph_fold_embedded_admission_is_independent_of_ordinary_output_ceiling() {
         );
     }
 }
+
+fn governed_handle(
+    rows: usize,
+    cpus: usize,
+    memory_budget_bytes: u64,
+    policy: Option<hawdb_qos::ProcessMemoryPolicy>,
+) -> (EmbeddedStoreHandle, hawdb_qos::RuntimeGovernor) {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    let db = database(rows);
+    let config = RuntimeGovernorConfig {
+        memory_budget_bytes: Some(memory_budget_bytes),
+        result_budget_bytes: 1024 * 1024,
+        ..RuntimeGovernorConfig::shared_host()
+    };
+    let resources = RuntimeResourceSnapshot::from_parts(
+        RuntimeResourceBudget::from_limits(NonZeroUsize::new(cpus).unwrap(), None, None),
+        RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+    );
+    let io = IoConcurrencyBudget::new(8, 2);
+    let governor = match policy {
+        Some(policy) => {
+            RuntimeGovernor::new_with_process_memory_policy(config, resources, io, policy)
+        }
+        None => RuntimeGovernor::new(config, resources, io),
+    };
+    let handle = EmbeddedStoreHandle::new(EmbeddedStore::new(
+        EmbeddedGraph::from_database_with_runtime_governor(
+            db,
+            GraphMode::WritableCutover,
+            governor.clone(),
+        ),
+        None,
+    ))
+    .unwrap();
+    (handle, governor)
+}
+
+#[derive(Debug, Default)]
+struct AccountedAggregate {
+    simulated_bytes: usize,
+    rows: usize,
+}
+
+impl GraphReadFoldState for AccountedAggregate {
+    fn retained_bytes(&self) -> Option<usize> {
+        Some(self.simulated_bytes)
+    }
+}
+
+#[test]
+fn graph_fold_admitted_preflight_refuses_before_allocation_on_state_cap_and_governor_limit() {
+    use hawdb_qos::RuntimeWorkRequest;
+
+    let (handle, governor) = governed_handle(5, 4, 8 * 1024 * 1024, None);
+    let params = BTreeMap::new();
+    let mut query = request("MATCH (m:Memory) RETURN m.rank AS rank", &params);
+    query.limits.memory_bytes = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+    query.limits.state_bytes = NonZeroUsize::new(4096).unwrap();
+
+    // 1. Per-fold state_bytes refusal happens BEFORE host allocation.
+    let mut host_allocations = 0usize;
+    let error = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                let needed = if agg.rows == 0 { 2048 } else { 3000 };
+                lease.reserve(needed)?;
+                host_allocations += 1;
+                agg.simulated_bytes += needed;
+                agg.rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HawDBError::ResourceBudgetExceeded(ref e)
+                if e.budget_option == "GraphReadFoldLimits.state_bytes" && !e.retryable
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        host_allocations, 1,
+        "second allocation must be prevented by preflight refusal"
+    );
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // 2. Runtime governor contention refusal happens BEFORE host allocation
+    //    and leaks zero admitted bytes.
+    query.limits.memory_bytes = NonZeroUsize::new(4 * 1024 * 1024 + 512 * 1024).unwrap();
+    query.limits.state_bytes = NonZeroUsize::new(512 * 1024).unwrap();
+    // Hold 3.75 MiB so execution (4 MiB + 16 KiB) fits, leaving ~240 KiB headroom.
+    let held_bytes = 3 * 1024 * 1024 + 768 * 1024;
+    let held = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(held_bytes, 0))
+        .unwrap();
+    let mut governor_allocations = 0usize;
+    let error = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                let needed = if agg.rows == 0 { 64 * 1024 } else { 256 * 1024 };
+                lease.reserve(needed)?;
+                governor_allocations += 1;
+                agg.simulated_bytes += needed;
+                agg.rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HawDBError::RuntimeAdmissionRefused(ref cause)
+                if cause.code == hawdb_core::RuntimeAdmissionCode::MemorySaturated.as_str()
+                    && cause.retryable
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        governor_allocations, 1,
+        "governor refusal must occur before host allocation"
+    );
+    assert_eq!(governor.snapshot().admitted_memory_bytes, held_bytes);
+    drop(held);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // 3. Exceeding total governor capacity including already-reserved bytes
+    //    reports non-retryable refusal before host allocation and leaks nothing.
+    query.limits.memory_bytes = NonZeroUsize::new(20 * 1024 * 1024).unwrap();
+    query.limits.state_bytes = NonZeroUsize::new(16 * 1024 * 1024).unwrap();
+    let mut cap_allocations = 0usize;
+    let error = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                let needed = if agg.rows == 0 { 1024 } else { 9 * 1024 * 1024 };
+                lease.reserve(needed)?;
+                cap_allocations += 1;
+                agg.simulated_bytes += needed;
+                agg.rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HawDBError::RuntimeAdmissionRefused(ref cause)
+                if cause.code == hawdb_core::RuntimeAdmissionCode::MemorySaturated.as_str()
+                    && !cause.retryable
+        ),
+        "{error}"
+    );
+    assert_eq!(cap_allocations, 1);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn graph_fold_admitted_dynamic_growth_release_and_large_state_cap_on_small_governor() {
+    // Small 8 MiB governor with a 64 MiB state_bytes ceiling: execution only
+    // reserves 4 MiB + batch_bytes upfront rather than demanding 64 MiB upfront.
+    let (handle, governor) = governed_handle(6, 4, 8 * 1024 * 1024, None);
+    let params = BTreeMap::new();
+    let query = GraphReadFoldRequest {
+        cypher: "MATCH (m:Memory) RETURN m.source AS source",
+        parameters: &params,
+        limits: GraphReadFoldLimits {
+            batch_rows: NonZeroUsize::new(1).unwrap(),
+            batch_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+            memory_bytes: NonZeroUsize::new(68 * 1024 * 1024).unwrap(),
+            state_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            work_units: NonZeroUsize::new(20_000_000).unwrap(),
+        },
+    };
+    let expected_exec = (4 * 1024 * 1024 + 16 * 1024) as u64;
+    let admitted = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                // Transient per-row conversion buffer grows then releases cleanly.
+                let before_reserved = lease.reserved_bytes();
+                let before_admitted = governor.snapshot().admitted_memory_bytes;
+                assert_eq!(before_admitted, expected_exec + before_reserved as u64);
+
+                lease.reserve(16 * 1024)?;
+                assert_eq!(lease.reserved_bytes(), before_reserved + 16 * 1024);
+                assert_eq!(
+                    governor.snapshot().admitted_memory_bytes,
+                    expected_exec + (before_reserved + 16 * 1024) as u64
+                );
+                lease.release(16 * 1024);
+                assert_eq!(lease.reserved_bytes(), before_reserved);
+                assert_eq!(governor.snapshot().admitted_memory_bytes, before_admitted);
+
+                // Permanent aggregate growth stays charged.
+                lease.reserve(512)?;
+                agg.simulated_bytes += 512;
+                agg.rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert_eq!(admitted.state().rows, 6);
+    assert_eq!(admitted.state().simulated_bytes, 6 * 512);
+    assert_eq!(admitted.memory_lease().reserved_bytes(), 6 * 512);
+    assert_eq!(admitted.memory_lease().limit_bytes(), 64 * 1024 * 1024);
+    assert!(admitted.memory_lease().is_runtime_governed());
+    // Peak includes the last row's transient 16 KiB buffer on top of prior 5*512 bytes.
+    assert_eq!(
+        admitted.memory_lease().peak_reserved_bytes(),
+        5 * 512 + 16 * 1024
+    );
+    assert_eq!(admitted.peak_state_bytes(), 5 * 512 + 16 * 1024);
+
+    // Execution slots and buffers dropped, while retained aggregate bytes remain charged.
+    let snap = governor.snapshot();
+    assert_eq!(snap.active_foreground_tasks, 0);
+    assert_eq!(snap.active_cpu_slots, 0);
+    assert_eq!(snap.admitted_memory_bytes, (6 * 512) as u64);
+
+    drop(admitted);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn graph_fold_admitted_retains_admission_through_serialization_drops_state_first_and_unblocks_one_cpu(
+) {
+    use hawdb_qos::{
+        ProcessMemoryCapabilities, ProcessMemoryPolicy, ProcessMemoryPolicyConfig,
+        ProcessMemorySnapshot,
+    };
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex};
+
+    let policy = ProcessMemoryPolicy::new(ProcessMemoryPolicyConfig::new(
+        NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+    ));
+    policy.update(ProcessMemorySnapshot {
+        capabilities: ProcessMemoryCapabilities {
+            resident_memory: true,
+            ..Default::default()
+        },
+        resident_bytes: 0,
+        peak_resident_bytes: 0,
+        total_page_faults: None,
+        minor_page_faults: None,
+        major_page_faults: None,
+    });
+    // Single-CPU governor proves retained output does not hold CPU/I/O slots.
+    let (handle, governor) = governed_handle(3, 1, 8 * 1024 * 1024, Some(policy.clone()));
+
+    #[derive(Debug)]
+    struct DropWitnessState {
+        bytes: usize,
+        items: Vec<String>,
+        governor: hawdb_qos::RuntimeGovernor,
+        observed_on_drop: Arc<Mutex<Option<u64>>>,
+    }
+    impl GraphReadFoldState for DropWitnessState {
+        fn retained_bytes(&self) -> Option<usize> {
+            Some(self.bytes)
+        }
+    }
+    impl Drop for DropWitnessState {
+        fn drop(&mut self) {
+            *self.observed_on_drop.lock().unwrap() =
+                Some(self.governor.snapshot().admitted_memory_bytes);
+        }
+    }
+
+    let params = BTreeMap::new();
+    let query = request("MATCH (m:Memory) RETURN m.source AS source", &params);
+
+    // Part A: Direct drop of GraphReadFoldAdmittedOutput drops state BEFORE lease.
+    let observed_direct = Arc::new(Mutex::new(None));
+    let admitted = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            DropWitnessState {
+                bytes: 0,
+                items: Vec::new(),
+                governor: governor.clone(),
+                observed_on_drop: Arc::clone(&observed_direct),
+            },
+            |state, row, lease| {
+                let source = row.get("source").and_then(|v| v.as_str()).unwrap();
+                lease.reserve(1024)?;
+                state.bytes += 1024;
+                state.items.push(source.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(admitted.state().items.len(), 3);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 3072);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 3072);
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    assert_eq!(governor.snapshot().active_foreground_io_slots, 0);
+
+    // Another fold can run immediately on the 1-CPU governor while `admitted` is held.
+    let concurrent = handle
+        .fold_graph_query_context(query, &RuntimeTaskContext::default(), 0usize, |n, _| {
+            *n += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(concurrent.state, 3);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 3072);
+
+    drop(admitted);
+    assert_eq!(
+        *observed_direct.lock().unwrap(),
+        Some(3072),
+        "state must be dropped while admission lease is still live"
+    );
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 0);
+
+    // Part B: Serialization via map_state retains & adjusts live admission through response lifetime.
+    let observed_map = Arc::new(Mutex::new(None));
+    let admitted = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            DropWitnessState {
+                bytes: 0,
+                items: Vec::new(),
+                governor: governor.clone(),
+                observed_on_drop: Arc::clone(&observed_map),
+            },
+            |state, row, lease| {
+                let source = row.get("source").and_then(|v| v.as_str()).unwrap();
+                lease.reserve(1024)?;
+                state.bytes += 1024;
+                state.items.push(source.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+    let serialized = admitted
+        .map_state(|state, lease| {
+            // Preflight serialization buffer while aggregate is still live.
+            lease.reserve(2048)?;
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 5120);
+            assert_eq!(policy.snapshot().unobserved_reserved_bytes, 5120);
+            let payload = state.items.join(",");
+            drop(state);
+            // Shrink admission down to retained serialized payload bytes.
+            let retained = payload.len().max(1);
+            lease.shrink_to(retained);
+            Ok(payload)
+        })
+        .unwrap();
+    assert_eq!(
+        *observed_map.lock().unwrap(),
+        Some(5120),
+        "aggregate state must drop before serialization lease shrinks"
+    );
+    let expected_payload_bytes = serialized.state().len() as u64;
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        expected_payload_bytes
+    );
+    assert_eq!(
+        policy.snapshot().unobserved_reserved_bytes,
+        expected_payload_bytes
+    );
+
+    // Explicit destructuring via into_parts keeps lease alive until dropped.
+    let (output, mut lease) = serialized.into_parts();
+    assert_eq!(output.state.split(',').count(), 3);
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        expected_payload_bytes
+    );
+    drop(output);
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        expected_payload_bytes
+    );
+    lease.release_all();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(policy.snapshot().unobserved_reserved_bytes, 0);
+    drop(lease);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn graph_fold_admitted_cancellation_deadline_errors_and_reconciliation_never_leak() {
+    let (handle, governor) = governed_handle(3, 4, 8 * 1024 * 1024, None);
+    let params = BTreeMap::new();
+    let query = request("MATCH (m:Memory) RETURN m.source AS source", &params);
+
+    // Work-unit exhaustion after reserving state bytes releases cleanly.
+    let mut work_query = query;
+    work_query.limits.work_units = NonZeroUsize::new(1).unwrap();
+    let error = handle
+        .fold_graph_query_admitted_context(
+            work_query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(1024)?;
+                agg.simulated_bytes += 1024;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, HawDBError::ResourceBudgetExceeded(ref e) if e.resource == ResourceBudgetKind::WorkUnits),
+        "{error}"
+    );
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Cancellation and deadline after reserving state bytes release cleanly.
+    for deadline in [false, true] {
+        let token = RuntimeCancellationToken::new();
+        let task = RuntimeTaskContext::new(
+            token.clone(),
+            deadline.then(|| Instant::now() + Duration::from_millis(20)),
+        );
+        let error = handle
+            .fold_graph_query_admitted_context(
+                query,
+                &task,
+                AccountedAggregate::default(),
+                |agg, _, lease| {
+                    lease.reserve(2048)?;
+                    agg.simulated_bytes += 2048;
+                    if deadline {
+                        std::thread::sleep(Duration::from_millis(25));
+                    } else {
+                        token.cancel();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                HawDBError::RuntimeTaskStopped(reason)
+                    if reason
+                        == if deadline {
+                            RuntimeCancellationReason::DeadlineExceeded
+                        } else {
+                            RuntimeCancellationReason::Cancelled
+                        }
+            ),
+            "{error}"
+        );
+        assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    }
+
+    // Callback error after reserving releases cleanly.
+    let error = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(4096)?;
+                agg.simulated_bytes += 4096;
+                Err(HawDBError::Execution("decoder failed".into()))
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("decoder failed"));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Post-fold map_state error releases all admitted bytes cleanly.
+    let admitted = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(1024)?;
+                agg.simulated_bytes += 1024;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 3072);
+    let err = admitted
+        .map_state::<String>(|_, lease| {
+            lease.reserve(2048)?;
+            assert_eq!(governor.snapshot().admitted_memory_bytes, 5120);
+            Err(HawDBError::Execution("serialization failed".into()))
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("serialization failed"));
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Post-callback reconciliation closes any under-reservation or premature release loophole.
+    let reconciled = handle
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                agg.simulated_bytes += 700;
+                // Deliberately try to drop reservation while keeping state allocated.
+                lease.release_all();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(reconciled.memory_lease().reserved_bytes(), 2100);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 2100);
+    drop(reconciled);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Zero-row query still admits initial state bytes and releases them on drop.
+    let empty_query = request(
+        "MATCH (m:Memory) WHERE m.rank < 0 RETURN m.source AS source",
+        &params,
+    );
+    let empty_output = handle
+        .fold_graph_query_admitted_context(
+            empty_query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate {
+                simulated_bytes: 512,
+                rows: 0,
+            },
+            |_, _, _| panic!("zero-row query must not invoke callback"),
+        )
+        .unwrap();
+    assert_eq!(empty_output.memory_lease().reserved_bytes(), 512);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 512);
+    drop(empty_output);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Batch-bytes refusal after reserving on an earlier row leaks zero bytes.
+    let mut wide_db = database(2);
+    wide_db
+        .query("CREATE (:Memory {rank:10, source:'a very long variable width source payload'})")
+        .unwrap();
+    let (wide_handle, wide_governor) = {
+        use hawdb_qos::{
+            IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+            RuntimeResourceBudget, RuntimeResourceSnapshot,
+        };
+        let gov = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(8 * 1024 * 1024),
+                result_budget_bytes: 1024 * 1024,
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(4).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(8, 2),
+        );
+        let h = EmbeddedStoreHandle::new(EmbeddedStore::new(
+            EmbeddedGraph::from_database_with_runtime_governor(
+                wide_db,
+                GraphMode::WritableCutover,
+                gov.clone(),
+            ),
+            None,
+        ))
+        .unwrap();
+        (h, gov)
+    };
+    let mut small_batch = query;
+    small_batch.limits.batch_bytes = NonZeroUsize::new(24).unwrap();
+    let err = wide_handle
+        .fold_graph_query_admitted_context(
+            small_batch,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(1024)?;
+                agg.simulated_bytes += 1024;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, HawDBError::ReadBudgetExceeded(ref e) if e.resource == crate::ReadBudgetResource::PayloadBytes)
+            || matches!(err, HawDBError::ResourceBudgetExceeded(ref e) if e.resource == ResourceBudgetKind::MemoryBytes),
+        "{err}"
+    );
+    assert_eq!(wide_governor.snapshot().admitted_memory_bytes, 0);
+
+    // Terminal storage failure on the final row discards admitted state and leaks zero bytes.
+    let mut poisoned_db = database(3);
+    let poisoned_governor = {
+        use hawdb_qos::{
+            IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+            RuntimeResourceBudget, RuntimeResourceSnapshot,
+        };
+        let gov = RuntimeGovernor::new(
+            RuntimeGovernorConfig {
+                memory_budget_bytes: Some(8 * 1024 * 1024),
+                ..RuntimeGovernorConfig::shared_host()
+            },
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+                RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+            ),
+            IoConcurrencyBudget::new(4, 1),
+        );
+        poisoned_db.set_runtime_governor(gov.clone());
+        gov
+    };
+    let mut poisoned_read = poisoned_db.begin_read_transaction().unwrap();
+    let mut visited = 0usize;
+    let err = poisoned_read
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(1024)?;
+                agg.simulated_bytes += 1024;
+                visited += 1;
+                if visited == 3 {
+                    poisoned_db
+                        .runtime
+                        .get()
+                        .unwrap()
+                        .store
+                        .poison_on_storage_error::<()>(&Err(HawDBError::StorageIntegrity(
+                            "injected terminal storage failure".into(),
+                        )));
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(visited, 3);
+    assert_eq!(
+        err,
+        poisoned_db
+            .runtime
+            .get()
+            .unwrap()
+            .store
+            .ensure_usable()
+            .unwrap_err()
+    );
+    assert_eq!(poisoned_governor.snapshot().admitted_memory_bytes, 0);
+}
+
+#[test]
+fn graph_fold_admitted_direct_read_transaction_governed_and_ungoverned() {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+
+    let params = BTreeMap::new();
+    let mut query = request("MATCH (m:Memory) RETURN m.rank AS rank", &params);
+    query.limits.state_bytes = NonZeroUsize::new(2048).unwrap();
+
+    // Ungoverned DatabaseReadTransaction enforces state_bytes preflight before allocation.
+    let db = database(3);
+    let mut read = db.begin_read_transaction().unwrap();
+    let mut allocations = 0usize;
+    let err = read
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(1500)?;
+                allocations += 1;
+                agg.simulated_bytes += 1500;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HawDBError::ResourceBudgetExceeded(ref e)
+            if e.budget_option == "GraphReadFoldLimits.state_bytes"
+    ));
+    assert_eq!(allocations, 1);
+
+    let ungoverned = read
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(512)?;
+                agg.simulated_bytes += 512;
+                agg.rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(!ungoverned.memory_lease().is_runtime_governed());
+    assert_eq!(ungoverned.memory_lease().reserved_bytes(), 1536);
+    assert_eq!(ungoverned.state().rows, 3);
+    drop(ungoverned);
+    drop(read);
+
+    // Governed DatabaseReadTransaction charges Database's runtime governor and
+    // keeps the charge alive even after the read transaction itself is dropped.
+    let mut db = database(3);
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(8 * 1024 * 1024),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    db.set_runtime_governor(governor.clone());
+    let mut read = db.begin_read_transaction().unwrap();
+    let governed = read
+        .fold_graph_query_admitted_context(
+            query,
+            &RuntimeTaskContext::default(),
+            AccountedAggregate::default(),
+            |agg, _, lease| {
+                lease.reserve(512)?;
+                agg.simulated_bytes += 512;
+                agg.rows += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(governed.memory_lease().is_runtime_governed());
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 1536);
+    drop(read);
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        1536,
+        "retained host aggregate stays admitted after read transaction drops"
+    );
+    drop(governed);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

@@ -108,7 +108,8 @@ mod graph_fold;
 mod logical_dump_access;
 mod read;
 pub use graph_fold::{
-    GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+    GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
+    GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
 };
 
 mod artifact_jobs;

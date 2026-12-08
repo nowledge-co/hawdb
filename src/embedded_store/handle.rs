@@ -2595,6 +2595,54 @@ impl EmbeddedStoreHandle {
         self.finish_canonical_read(result)
     }
 
+    /// Admits execution buffers and one batch slot for a dynamically charged
+    /// graph fold without reserving `limits.state_bytes` upfront. The caller's
+    /// fold state charges `RuntimeRetainedMemory` against the same governor as
+    /// it grows and keeps that lease alive after the execution permit drops.
+    pub(crate) fn with_admitted_fold_read_transaction_context<T>(
+        &self,
+        limits: crate::GraphReadFoldLimits,
+        task_context: &RuntimeTaskContext,
+        operation: impl FnOnce(
+            &mut crate::DatabaseReadTransaction,
+            hawdb_qos::RuntimeGovernor,
+            hawdb_qos::RuntimeWorkPriority,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        task_context.checkpoint()?;
+        let (permit, mut transaction, _) =
+            self.canonical_read_transaction_for_request(None, task_context, |config| {
+                let requested_execution = limits
+                    .memory_bytes
+                    .get()
+                    .saturating_sub(limits.state_bytes.get());
+                if requested_execution == 0 {
+                    return Err(HawDBError::Execution(
+                        "graph fold memory must leave capacity beyond its state allowance".into(),
+                    ));
+                }
+                let working =
+                    requested_execution.min(config.execution_memory.query_memory_bytes.get());
+                let result = limits.batch_bytes.get().min(working);
+                Ok(
+                    RuntimeWorkRequest::foreground_query(working as u64, result as u64)
+                        .with_io_slots(1)
+                        .with_blocking(true),
+                )
+            })?;
+        let governor = permit.governor();
+        let priority = permit.request().priority;
+        task_context.checkpoint()?;
+        let result = operation(&mut transaction, governor, priority).and_then(|output| {
+            task_context.checkpoint()?;
+            Ok(output)
+        });
+        let result = self.finish_canonical_read(result);
+        drop(transaction);
+        drop(permit);
+        result
+    }
+
     fn canonical_read_transaction_for_request(
         &self,
         max_rows: Option<usize>,
