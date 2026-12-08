@@ -11,11 +11,11 @@ homepage.workspace = true
 [dependencies]
 serde = "1"
 serde_json = "1"
-hawdb-analytics = { path = "../analytics", version = "0.45.0" }
-hawdb-core = { path = "../core", version = "0.45.0" }
-hawdb-evidence = { path = "../evidence", version = "0.45.0" }
-hawdb-executor = { path = "../executor", version = "0.45.0" }
-hawdb-storage = { path = "../storage", version = "0.45.0", default-features = false }
+hawdb-analytics = { path = "../analytics", version = "0.46.0" }
+hawdb-core = { path = "../core", version = "0.46.0" }
+hawdb-evidence = { path = "../evidence", version = "0.46.0" }
+hawdb-executor = { path = "../executor", version = "0.46.0" }
+hawdb-storage = { path = "../storage", version = "0.46.0", default-features = false }
 
 [dev-dependencies]
-hawdb-storage = { path = "../storage", version = "0.45.0", default-features = false, features = ["test-zstd"] }
+hawdb-storage = { path = "../storage", version = "0.46.0", default-features = false, features = ["test-zstd"] }

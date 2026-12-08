@@ -569,7 +569,14 @@ impl EmbeddedStore {
                     &self.externally_owned_search_kinds,
                 )?;
             drop(snapshot);
-            self.apply_incremental_search_delta(delta, permit.clone(), caller)?;
+            if delta.operation_count() == 0
+                && let Some(target) = delta.source_graph_commit_epoch
+                && self.try_advance_incremental_search_epoch_for_empty_delta(target, &task)?
+            {
+                // Metadata-only selector advance: avoids staging and empty mutation runs.
+            } else {
+                self.apply_incremental_search_delta(delta, permit.clone(), caller)?;
+            }
             batch_count = batch_count.saturating_add(1);
             operation_count = operation_count.saturating_add(count);
         }
@@ -583,6 +590,40 @@ impl EmbeddedStore {
             batch_count,
             operation_count,
         ))
+    }
+
+    /// Publishes an empty catch-up delta as a metadata-only selector advance
+    /// when the out-of-core projection already has a durable source epoch
+    /// (`source <= target`). Returns `Ok(false)` when no source epoch exists
+    /// yet (or `target < source`) so the caller falls back to full delta
+    /// publication.
+    fn try_advance_incremental_search_epoch_for_empty_delta(
+        &mut self,
+        target: u64,
+        task: &RuntimeTaskContext,
+    ) -> Result<bool> {
+        self.graph.check_runtime_context(task)?;
+        // A previous response may have been lost after publication.
+        self.refresh_incremental_search_reader()?;
+        let projection = self.out_of_core_search_projection.as_ref().ok_or_else(|| {
+            HawDBError::Semantic("incremental search maintenance is not configured".into())
+        })?;
+        if projection.maintenance.is_none() {
+            return Err(HawDBError::Semantic(
+                "qualified search cannot publish maintenance deltas".into(),
+            ));
+        }
+        let Some(source) = projection.reader.source_graph_commit_epoch() else {
+            return Ok(false);
+        };
+        if target < source {
+            return Ok(false);
+        }
+        let result = projection.reader.advance_source_graph_commit_epoch(target);
+        // Refresh even on error: never infer rollback from an error alone.
+        self.refresh_incremental_search_reader()?;
+        result?;
+        Ok(true)
     }
 
     pub(super) fn admit_incremental_search_maintenance(
