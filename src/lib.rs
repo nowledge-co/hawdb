@@ -673,6 +673,7 @@ pub use search_route_ownership::{
     SEARCH_ROUTE_OWNERSHIP_PROTOCOL, SEARCH_ROUTE_SOURCE, SEARCH_ROUTE_SOURCE_CHUNK,
 };
 pub use storage_recovery_evidence::nowledge_storage_recovery_evidence_json;
+pub use store::{probe_storage, BranchStorageProbe, StorageCompatibility, StorageLayout};
 pub use store::{
     restore_storage_backup, storage_pressure_defer_bytes, AdjacencyConsistencyReport,
     AdjacencyConsolidationPlan, AdjacencyConsolidationReport, AdjacencyDirection,
@@ -707,10 +708,10 @@ pub use store::{
     SegmentReadPayload, SegmentReadRange, SegmentReadSchedule, SegmentReadScheduler,
     SegmentReadWave, StorageBackupReport, StorageDebtController, StorageOpenTimings,
     StoragePressureReasonCode, StoragePressureSignals, StoragePressureSnapshot,
-    StoragePressureState, StorageReclamationWatermark, StorageRecoveryReport, StorageResidencyMode,
-    StorageResidencyReport, StorageRestoreReport, StorageScrubReport, UnservedGraphPropertyIndex,
-    WalDoctorOptions, WalRepairAcknowledgement, WalReplayConfig, WalTailRepairPlan,
-    WalTailRepairReason, WalTailRepairReport, DENSE_ADJACENCY_DEGREE_THRESHOLD,
+    StoragePressureState, StorageProbe, StorageReclamationWatermark, StorageRecoveryReport,
+    StorageResidencyMode, StorageResidencyReport, StorageRestoreReport, StorageScrubReport,
+    UnservedGraphPropertyIndex, WalDoctorOptions, WalRepairAcknowledgement, WalReplayConfig,
+    WalTailRepairPlan, WalTailRepairReason, WalTailRepairReport, DENSE_ADJACENCY_DEGREE_THRESHOLD,
     DERIVED_ARTIFACT_REPAIR_PROTOCOL, RELATIONAL_CONSTRAINT_QUALIFICATION_PROTOCOL,
     RELATIONAL_INDEX_VIEW_QUALIFICATION_PROTOCOL, STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION,
     STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION, SYNC_STATISTICS_MAX_RECORDS,

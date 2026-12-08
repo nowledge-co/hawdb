@@ -22,8 +22,12 @@ mod value;
 #[path = "../../benchmarks/native_profile.rs"]
 mod boundary_profile;
 
+use std::path::PathBuf;
+
+use hawdb::{StorageCompatibility, StorageLayout, StorageProbe};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 pub use database::{open, Database, QueryCounters, QueryResult, ReadTransaction, Transaction};
 pub use errors::register_exceptions;
@@ -73,6 +77,76 @@ fn capabilities(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
         .call1((flags,))
 }
 
+fn storage_compatibility_to_py<'py>(
+    py: Python<'py>,
+    compatibility: StorageCompatibility,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match compatibility {
+        StorageCompatibility::Current => {
+            dict.set_item("status", "current")?;
+        }
+        StorageCompatibility::WouldUpgrade { from, to } => {
+            dict.set_item("status", "would_upgrade")?;
+            dict.set_item("from", from)?;
+            dict.set_item("to", to)?;
+        }
+        StorageCompatibility::Unsupported { found, supported } => {
+            dict.set_item("status", "unsupported")?;
+            dict.set_item("found", found)?;
+            dict.set_item("supported", supported)?;
+        }
+    }
+    Ok(dict)
+}
+
+fn storage_probe_to_py<'py>(py: Python<'py>, probe: &StorageProbe) -> PyResult<Bound<'py, PyDict>> {
+    let layout = match probe.layout {
+        StorageLayout::Missing => "missing",
+        StorageLayout::Legacy => "legacy",
+        StorageLayout::BranchProject => "branch_project",
+    };
+    let branches = PyList::empty(py);
+    for branch in &probe.branches {
+        let entry = PyDict::new(py);
+        entry.set_item("id", branch.id.to_string())?;
+        entry.set_item("name", &branch.name)?;
+        entry.set_item("is_main", branch.is_main)?;
+        entry.set_item("manifest_revision", branch.manifest_revision)?;
+        entry.set_item(
+            "compatibility",
+            storage_compatibility_to_py(py, branch.compatibility)?,
+        )?;
+        branches.append(entry)?;
+    }
+    let result = PyDict::new(py);
+    result.set_item("layout", layout)?;
+    result.set_item("manifest_revision", probe.manifest_revision)?;
+    result.set_item(
+        "compatibility",
+        storage_compatibility_to_py(py, probe.compatibility)?,
+    )?;
+    result.set_item("branches", branches)?;
+    Ok(result)
+}
+
+/// Inspect a HawDB storage directory using read-only file access only.
+///
+/// Never creates directories, opens files for writing, takes branch or catalog
+/// leases, replays WAL files, or mutates any file on disk. Safe while another
+/// handle or process holds the writer lease on `path`.
+#[pyfunction]
+#[pyo3(signature = (path))]
+fn probe_storage(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {
+    if path.as_os_str().is_empty() {
+        return Err(PyValueError::new_err("database path must not be empty"));
+    }
+    let probe = py
+        .detach(|| hawdb::probe_storage(&path))
+        .map_err(|error| errors::format_hawdb_error(&error))?;
+    storage_probe_to_py(py, &probe)
+}
+
 // The `hawdb` Python package is a mixed layout: the public package is the
 // hand-written `python/hawdb/` directory, and this native module is built as
 // the private `hawdb._hawdb` submodule (`module-name` in pyproject.toml).
@@ -96,6 +170,7 @@ fn _hawdb(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<retained::node::RetainedNodeView>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
     module.add_function(wrap_pyfunction!(capabilities, module)?)?;
+    module.add_function(wrap_pyfunction!(probe_storage, module)?)?;
 
     let exceptions = PyModule::new(py, "hawdb.exceptions")?;
     register_exceptions(py, &exceptions)?;

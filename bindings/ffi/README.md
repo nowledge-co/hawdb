@@ -269,6 +269,16 @@ preserve their precision) or fills `err_out`:
   error and a message naming the mismatch, and poisons that handle: later
   statements fail until it is closed and the database reopened, or restored
   from a backup. Read-only handles can be scrubbed.
+- `hawdb_probe_storage(path, path_len, &report, &err)` needs no handle and
+  inspects `path` using read-only file access only (no directory creation, no
+  locks, no WAL replay, zero writes). Safe while another handle or process
+  holds the writer lease. Report: `layout` (`"missing"`, `"legacy"`, or
+  `"branch_project"`), `manifest_revision` (integer or `null`),
+  `compatibility` (`{"status": "current"}`, `{"status": "would_upgrade",
+  "from": <n>, "to": <n>}`, or `{"status": "unsupported", "found": <n>,
+  "supported": <n>}`), and `branches` (array of `{id, name, is_main,
+  manifest_revision, compatibility}` for ready branches). Torn or missing
+  reachable objects fail with `storage_integrity` without mutating disk.
 
 ## Options
 

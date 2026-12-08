@@ -136,6 +136,53 @@ fn scrub(db: *mut HawdbDatabase) -> Outcome {
     finish(ok, report, error)
 }
 
+fn probe_storage(path: &Path) -> Outcome {
+    let path = path.to_str().unwrap();
+    let mut report = empty_buffer();
+    let mut error = empty_buffer();
+    let ok =
+        unsafe { hawdb_probe_storage(path.as_ptr().cast(), path.len(), &mut report, &mut error) };
+    finish(ok, report, error)
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (bool, u64, i128)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (bool, u64, i128)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            let modified = metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(-1, |duration| duration.as_nanos() as i128);
+            out.insert(
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                (metadata.is_dir(), metadata.len(), modified),
+            );
+            if metadata.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    let root_meta = std::fs::metadata(root).unwrap();
+    out.insert(
+        PathBuf::new(),
+        (
+            true,
+            0,
+            root_meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(-1, |duration| duration.as_nanos() as i128),
+        ),
+    );
+    walk(root, root, &mut out);
+    out
+}
+
 fn ids(db: *mut HawdbDatabase) -> serde_json::Value {
     sql(db, "SELECT id FROM events ORDER BY id").unwrap()["rows"].clone()
 }
@@ -396,4 +443,61 @@ fn maintenance_refusals_leave_state_unchanged() {
     );
     assert_eq!(ids(db), json!([[1], [2], [3]]));
     unsafe { hawdb_close(db) };
+}
+
+#[test]
+fn probe_storage_reports_missing_live_writer_and_damage_without_writing() {
+    let directory = TestDirectory::new("probe");
+
+    // 1. Missing directory is reported as missing and is never created.
+    let missing = directory.join("absent");
+    let report = probe_storage(&missing).unwrap();
+    assert_eq!(report["layout"], "missing");
+    assert_eq!(report["manifest_revision"], serde_json::Value::Null);
+    assert_eq!(report["compatibility"], json!({ "status": "current" }));
+    assert_eq!(report["branches"], json!([]));
+    assert!(!missing.exists());
+
+    // 2. Branch project while an active writer holds the branch lease.
+    let db_path = directory.join("database");
+    let db = seeded(&db_path);
+    let before = snapshot_tree(&db_path);
+    let report = probe_storage(&db_path).unwrap();
+    assert_eq!(before, snapshot_tree(&db_path));
+    assert_eq!(report["layout"], "branch_project");
+    assert_eq!(report["manifest_revision"], 3);
+    assert_eq!(report["compatibility"], json!({ "status": "current" }));
+    let branches = report["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0]["name"], "main");
+    assert_eq!(branches[0]["is_main"], true);
+    assert_eq!(branches[0]["manifest_revision"], 3);
+    assert_eq!(branches[0]["compatibility"], json!({ "status": "current" }));
+    unsafe { hawdb_close(db) };
+
+    // 3. Torn reachable durable-manifest object returns a typed error and writes nothing.
+    let manifest_dir = db_path.join("branches/objects/objects/durable-manifest");
+    for entry in std::fs::read_dir(&manifest_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    }
+    let before = snapshot_tree(&db_path);
+    let error = probe_storage(&db_path).unwrap_err();
+    assert_eq!(error["kind"], "storage_integrity", "{error}");
+    assert_eq!(before, snapshot_tree(&db_path));
+
+    // 4. NULL and empty paths fail with invalid_argument.
+    let mut error = empty_buffer();
+    assert!(!unsafe { hawdb_probe_storage(ptr::null(), 0, ptr::null_mut(), &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
+    let empty = "";
+    assert!(!unsafe { hawdb_probe_storage(empty.as_ptr().cast(), 0, ptr::null_mut(), &mut error) });
+    assert_eq!(
+        unsafe { take(&mut error) }.unwrap()["kind"],
+        "invalid_argument"
+    );
 }

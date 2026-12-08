@@ -1,0 +1,7 @@
+# File-only storage version probe (#2004)
+
+Owner: hawdb_storage::probe::tests; hawdb::api::tests::storage_probe; hawdb_ffi::maintenance_tests::probe_storage_reports_missing_live_writer_and_damage_without_writing; bindings/python/tests/test_probe.py
+Lane: `//crates/storage:hawdb_storage_tests`; `//:hawdb_unit_general_tests`; `//bindings/ffi:hawdb_ffi_tests`; `//bindings/python:hawdb_python_tests` (all existing required lanes)
+Replay: `cargo test --locked -p hawdb-storage --lib probe::tests`; `cargo test --locked -p hawdb --lib storage_probe`; `cargo test --locked --manifest-path bindings/ffi/Cargo.toml probe_storage`; `pytest bindings/python/tests/test_probe.py`
+
+Verifies pure read-only, file-only probing via `probe_storage` (Rust), `hawdb_probe_storage` (C ABI), and `hawdb.probe_storage` (Python) without creating directories, acquiring branch/catalog leases, replaying WALs, or mutating any file on disk. Covers missing/empty directories, legacy and branch-project layouts across revisions v0, v1 (0.37), v2 (0.40), v3 (current), and future v4+, uncheckpointed v1 directories opened read-only or writable, active concurrent writer lease compatibility with byte-identical directory snapshots (file list, sizes, mtimes), unreferenced older and newer objects left in `objects/durable-manifest/` being ignored in favor of reachable branch heads, multi-branch aggregation with deleted branches skipped, and typed `StorageIntegrity` refusal with zero writes on torn, corrupt, or missing reachable objects.

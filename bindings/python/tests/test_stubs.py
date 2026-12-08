@@ -30,6 +30,7 @@ STUB_PATH = Path(hawdb.__file__).with_name("_hawdb.pyi")
 
 SIGNATURES = [
     ("open", hawdb.open),
+    ("probe_storage", hawdb.probe_storage),
     ("Database.__init__", hawdb.Database),
     ("Database.execute", hawdb.Database.execute),
     ("Database.explain", hawdb.Database.explain),

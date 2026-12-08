@@ -626,6 +626,35 @@ bool hawdb_scrub(struct HawdbDatabase *db,
                  struct HawdbBuffer *err_out);
 
 /**
+ * Inspect the on-disk storage layout and reachable durable-manifest revision
+ * of the database directory at `path` using read-only file access only.
+ *
+ * Never creates directories, opens files for writing, acquires branch or
+ * catalog leases, replays WAL records or mutates any file on disk. Safe to
+ * call while another handle or process holds the writer lease on `path`.
+ *
+ * On success returns true and `report_out` receives a JSON object with
+ * `layout` (`"missing"`, `"legacy"`, or `"branch_project"`),
+ * `manifest_revision` (highest reachable integer revision or `null`),
+ * `compatibility` (`{"status": "current"}`,
+ * `{"status": "would_upgrade", "from": <n>, "to": <n>}`, or
+ * `{"status": "unsupported", "found": <n>, "supported": <n>}`), and
+ * `branches` (one entry per ready branch in a branch project, each with
+ * `id`, `name`, `is_main`, `manifest_revision`, and `compatibility`).
+ *
+ * On failure (for example NULL/empty path, or a torn, corrupt or missing
+ * reachable object) returns false and fills `err_out`, still writing nothing.
+ *
+ * # Safety
+ * `path` must be readable for `path_len` bytes or NULL; `report_out` and
+ * `err_out` must be NULL or writable [`HawdbBuffer`] storage.
+ */
+bool hawdb_probe_storage(const char *path,
+                         uintptr_t path_len,
+                         struct HawdbBuffer *report_out,
+                         struct HawdbBuffer *err_out);
+
+/**
  * Return the additive experimental retained descriptor ABI version.
  */
 uint32_t hawdb_retained_abi_version(void);

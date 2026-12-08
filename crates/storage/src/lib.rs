@@ -122,6 +122,7 @@ pub mod power_loss;
 #[doc(hidden)]
 pub mod predicate;
 pub mod pressure;
+pub mod probe;
 pub mod projection;
 mod reader_failure;
 #[doc(hidden)]
