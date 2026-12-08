@@ -14,8 +14,9 @@
 
 //! Record framing inside an immutable checkpoint block.
 //!
-//! A block payload is an ordered sequence of
-//! `record key (u64 LE) | payload length (u32 LE) | record payload` frames,
+//! A block payload is an ordered sequence of compact varint record frames
+//! (`varint_u64(key or delta) | varint_u32(payload length) | record payload`)
+//! followed by a persisted `u32` LE offset index trailer for every 64th record,
 //! matching the canonical segment framing so a block can carry canonical node
 //! or relationship record payloads without a second record encoding. The
 //! outer block header owns the codec version; this module only owns the
@@ -25,10 +26,12 @@
 //! planning and the checkpoint writer. See
 //! `docs/specs/BLOCK_COW_CHECKPOINT_SPEC.md`.
 
+use crate::canonical::SEGMENT_OFFSET_INDEX_STRIDE;
 use crate::checkpoint_block::{BLOCK_DIGEST_BYTES, BLOCK_HEADER_BYTES, MAX_CHECKPOINT_BLOCK_BYTES};
 use std::fmt::{self, Display, Formatter};
 
-pub const CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES: usize = 12;
+/// Maximum varint prefix size per record (`varint_u64` <= 10 bytes + `varint_u32` <= 5 bytes).
+pub const CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES: usize = 15;
 pub const MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES: u64 =
     MAX_CHECKPOINT_BLOCK_BYTES - (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES) as u64;
 
@@ -51,13 +54,132 @@ impl<'a> CheckpointBlockRecord<'a> {
         self.payload
     }
 
-    /// Encoded frame length, or `None` when the payload length cannot be
-    /// represented by the frame.
+    /// Encoded frame length when written as an un-delta-encoded record (or upper
+    /// bound when written after a previous key), or `None` when the payload
+    /// length cannot be represented by the frame.
     pub fn framed_len(&self) -> Option<u64> {
-        CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES
-            .checked_add(self.payload.len())?
-            .try_into()
-            .ok()
+        self.framed_len_at(0, None)
+    }
+
+    /// Exact encoded frame length for this record at `record_index` after
+    /// `previous_key`, excluding any persisted offset index trailer entry.
+    pub(crate) fn framed_len_at(
+        &self,
+        record_index: u32,
+        previous_key: Option<u64>,
+    ) -> Option<u64> {
+        let payload_len = u32::try_from(self.payload.len()).ok()?;
+        let encoded_key = if record_index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+            self.key
+        } else {
+            self.key.checked_sub(previous_key?)?
+        };
+        let prefix_len = varint_u64_len(encoded_key) + varint_u32_len(payload_len);
+        prefix_len.checked_add(self.payload.len())?.try_into().ok()
+    }
+}
+
+pub(crate) const fn offset_index_entries(record_count: u32) -> usize {
+    (record_count.saturating_sub(1) / SEGMENT_OFFSET_INDEX_STRIDE) as usize
+}
+
+pub(crate) const fn varint_u64_len(value: u64) -> usize {
+    if value == 0 {
+        1
+    } else {
+        (64 - value.leading_zeros() as usize).div_ceil(7)
+    }
+}
+
+pub(crate) const fn varint_u32_len(value: u32) -> usize {
+    if value == 0 {
+        1
+    } else {
+        (32 - value.leading_zeros() as usize).div_ceil(7)
+    }
+}
+
+fn push_varint_u64(output: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        output.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn push_varint_u32(output: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        output.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint_u64(payload: &[u8], offset: &mut usize) -> Result<u64, CheckpointBlockPayloadError> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = payload.get(*offset) else {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record prefix is truncated",
+            ));
+        };
+        *offset += 1;
+        if shift == 63 && byte > 1 {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record prefix overflows u64",
+            ));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record prefix overflows u64",
+            ));
+        }
+    }
+}
+
+fn read_varint_u32(payload: &[u8], offset: &mut usize) -> Result<u32, CheckpointBlockPayloadError> {
+    let mut value = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let Some(&byte) = payload.get(*offset) else {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record prefix is truncated",
+            ));
+        };
+        *offset += 1;
+        if shift == 28 && byte > 0x0f {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record length overflows u32",
+            ));
+        }
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift >= 32 {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record length overflows u32",
+            ));
+        }
     }
 }
 
@@ -95,22 +217,26 @@ pub fn encode(
             "checkpoint block payload contains no records",
         ));
     }
-    if records.len() > u32::MAX as usize {
-        return Err(CheckpointBlockPayloadError::TooManyRecords {
+    let record_count =
+        u32::try_from(records.len()).map_err(|_| CheckpointBlockPayloadError::TooManyRecords {
             count: records.len(),
             max: u32::MAX,
-        });
-    }
-    let mut total = 0u64;
+        })?;
+    let mut total = (offset_index_entries(record_count) as u64)
+        .checked_mul(4)
+        .ok_or(CheckpointBlockPayloadError::TooLarge {
+            bytes: u64::MAX,
+            max: MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES,
+        })?;
     let mut previous_key = None;
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
         validate_record(*record, previous_key)?;
-        let frame_len = record
-            .framed_len()
-            .ok_or(CheckpointBlockPayloadError::TooLarge {
+        let frame_len = record.framed_len_at(index as u32, previous_key).ok_or(
+            CheckpointBlockPayloadError::TooLarge {
                 bytes: u64::MAX,
                 max: MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES,
-            })?;
+            },
+        )?;
         total = total
             .checked_add(frame_len)
             .ok_or(CheckpointBlockPayloadError::TooLarge {
@@ -127,9 +253,20 @@ pub fn encode(
     }
 
     let mut payload = Vec::with_capacity(total as usize);
-    for record in records {
-        write_record(&mut payload, *record)?;
+    let mut offset_index = Vec::with_capacity(offset_index_entries(record_count));
+    let mut previous_key = None;
+    for (index, record) in records.iter().enumerate() {
+        write_record(
+            &mut payload,
+            &mut offset_index,
+            *record,
+            index as u32,
+            previous_key,
+        )?;
+        previous_key = Some(record.key());
     }
+    append_offset_index(&mut payload, &offset_index);
+    debug_assert_eq!(payload.len(), total as usize);
     Ok(payload)
 }
 
@@ -138,7 +275,10 @@ pub fn encode(
 /// never diverge.
 pub(crate) fn write_record(
     payload: &mut Vec<u8>,
+    offset_index: &mut Vec<u32>,
     record: CheckpointBlockRecord<'_>,
+    record_index: u32,
+    previous_key: Option<u64>,
 ) -> Result<(), CheckpointBlockPayloadError> {
     let length = u32::try_from(record.payload().len()).map_err(|_| {
         CheckpointBlockPayloadError::TooLarge {
@@ -146,10 +286,38 @@ pub(crate) fn write_record(
             max: MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES,
         }
     })?;
-    payload.extend_from_slice(&record.key().to_le_bytes());
-    payload.extend_from_slice(&length.to_le_bytes());
+    if record_index > 0 && record_index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+        let offset =
+            u32::try_from(payload.len()).map_err(|_| CheckpointBlockPayloadError::TooLarge {
+                bytes: payload.len() as u64,
+                max: MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES,
+            })?;
+        offset_index.push(offset);
+    }
+    let encoded_key = if record_index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+        record.key()
+    } else {
+        let previous = previous_key.ok_or(CheckpointBlockPayloadError::Corrupt(
+            "checkpoint block record missing previous key for delta",
+        ))?;
+        record
+            .key()
+            .checked_sub(previous)
+            .filter(|delta| *delta > 0)
+            .ok_or(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block record keys are not strictly increasing",
+            ))?
+    };
+    push_varint_u64(payload, encoded_key);
+    push_varint_u32(payload, length);
     payload.extend_from_slice(record.payload());
     Ok(())
+}
+
+pub(crate) fn append_offset_index(payload: &mut Vec<u8>, offset_index: &[u32]) {
+    for &offset in offset_index {
+        payload.extend_from_slice(&offset.to_le_bytes());
+    }
 }
 
 pub(crate) fn validate_record(
@@ -169,11 +337,12 @@ pub(crate) fn validate_record(
     Ok(())
 }
 
-/// A validated payload view. Construction validates every frame, key ordering
-/// and the declared record count, so iteration cannot fail.
+/// A validated payload view. Construction validates every frame, key ordering,
+/// persisted offset index and the declared record count, so iteration cannot
+/// fail.
 #[derive(Debug, Clone, Copy)]
 pub struct CheckpointBlockPayload<'a> {
-    payload: &'a [u8],
+    frames: &'a [u8],
     record_count: u32,
 }
 
@@ -198,40 +367,83 @@ impl<'a> CheckpointBlockPayload<'a> {
                 max: MAX_CHECKPOINT_BLOCK_PAYLOAD_BYTES,
             });
         }
+        let index_entries = offset_index_entries(declared_record_count);
+        let index_bytes =
+            index_entries
+                .checked_mul(4)
+                .ok_or(CheckpointBlockPayloadError::Corrupt(
+                    "checkpoint block offset index overflows usize",
+                ))?;
+        if index_bytes > payload.len() {
+            return Err(CheckpointBlockPayloadError::Corrupt(
+                "checkpoint block offset index is truncated",
+            ));
+        }
+        let frames_end = payload.len() - index_bytes;
+        let frames = &payload[..frames_end];
+        let index_trailer = &payload[frames_end..];
         let mut offset = 0usize;
         let mut previous_key = None;
-        for _ in 0..declared_record_count {
-            let (key, length) = read_prefix(payload, offset)?;
-            if previous_key.is_some_and(|previous| key <= previous) {
-                return Err(CheckpointBlockPayloadError::Corrupt(
-                    "checkpoint block record keys are not strictly increasing",
-                ));
+        for record_index in 0..declared_record_count {
+            if record_index > 0 && record_index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+                let slot = ((record_index / SEGMENT_OFFSET_INDEX_STRIDE) - 1) as usize;
+                let expected_offset = u32::from_le_bytes(
+                    index_trailer[slot * 4..slot * 4 + 4]
+                        .try_into()
+                        .expect("offset index entry is four bytes"),
+                ) as usize;
+                if offset != expected_offset {
+                    return Err(CheckpointBlockPayloadError::Corrupt(
+                        "checkpoint block offset index does not match frame boundary",
+                    ));
+                }
             }
+            let raw_key = read_varint_u64(frames, &mut offset)?;
+            let key = if record_index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+                if previous_key.is_some_and(|previous| raw_key <= previous) {
+                    return Err(CheckpointBlockPayloadError::Corrupt(
+                        "checkpoint block record keys are not strictly increasing",
+                    ));
+                }
+                raw_key
+            } else {
+                if raw_key == 0 {
+                    return Err(CheckpointBlockPayloadError::Corrupt(
+                        "checkpoint block record keys are not strictly increasing",
+                    ));
+                }
+                previous_key
+                    .expect("non-anchor record has previous key")
+                    .checked_add(raw_key)
+                    .ok_or(CheckpointBlockPayloadError::Corrupt(
+                        "checkpoint block record key overflows u64",
+                    ))?
+            };
+            let length = read_varint_u32(frames, &mut offset)? as usize;
             if length == 0 {
                 return Err(CheckpointBlockPayloadError::Corrupt(
                     "checkpoint block record payload is empty",
                 ));
             }
             offset = offset
-                .checked_add(CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES)
-                .and_then(|offset| offset.checked_add(length))
+                .checked_add(length)
                 .ok_or(CheckpointBlockPayloadError::Corrupt(
                     "checkpoint block record length overflows the payload",
                 ))?;
-            if offset > payload.len() {
+            if offset > frames_end {
                 return Err(CheckpointBlockPayloadError::Corrupt(
                     "checkpoint block record length exceeds the payload",
                 ));
             }
             previous_key = Some(key);
         }
-        if offset != payload.len() {
+        if offset != frames_end {
             return Err(CheckpointBlockPayloadError::Corrupt(
                 "checkpoint block payload has trailing bytes",
             ));
         }
         Ok(Self {
-            payload,
+            frames,
             record_count: declared_record_count,
         })
     }
@@ -242,42 +454,22 @@ impl<'a> CheckpointBlockPayload<'a> {
 
     pub fn records(&self) -> CheckpointBlockRecords<'a> {
         CheckpointBlockRecords {
-            payload: self.payload,
+            frames: self.frames,
             offset: 0,
+            index: 0,
             remaining: self.record_count,
+            previous_key: None,
         }
     }
 }
 
-fn read_prefix(payload: &[u8], offset: usize) -> Result<(u64, usize), CheckpointBlockPayloadError> {
-    let end = offset
-        .checked_add(CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES)
-        .ok_or(CheckpointBlockPayloadError::Corrupt(
-            "checkpoint block record prefix overflows the payload",
-        ))?;
-    let prefix = payload
-        .get(offset..end)
-        .ok_or(CheckpointBlockPayloadError::Corrupt(
-            "checkpoint block record prefix is truncated",
-        ))?;
-    let key = u64::from_le_bytes(
-        prefix[..8]
-            .try_into()
-            .expect("checkpoint block record key is eight bytes"),
-    );
-    let length = u32::from_le_bytes(
-        prefix[8..12]
-            .try_into()
-            .expect("checkpoint block record length is four bytes"),
-    );
-    Ok((key, length as usize))
-}
-
 #[derive(Debug, Clone)]
 pub struct CheckpointBlockRecords<'a> {
-    payload: &'a [u8],
+    frames: &'a [u8],
     offset: usize,
+    index: u32,
     remaining: u32,
+    previous_key: Option<u64>,
 }
 
 impl<'a> Iterator for CheckpointBlockRecords<'a> {
@@ -287,14 +479,19 @@ impl<'a> Iterator for CheckpointBlockRecords<'a> {
         if self.remaining == 0 {
             return None;
         }
-        let (key, length) = read_prefix(self.payload, self.offset).ok()?;
-        let start = self
-            .offset
-            .checked_add(CHECKPOINT_BLOCK_RECORD_PREFIX_BYTES)?;
-        let end = start.checked_add(length)?;
-        let payload = self.payload.get(start..end)?;
+        let raw_key = read_varint_u64(self.frames, &mut self.offset).ok()?;
+        let key = if self.index.is_multiple_of(SEGMENT_OFFSET_INDEX_STRIDE) {
+            raw_key
+        } else {
+            self.previous_key?.checked_add(raw_key)?
+        };
+        let length = read_varint_u32(self.frames, &mut self.offset).ok()? as usize;
+        let end = self.offset.checked_add(length)?;
+        let payload = self.frames.get(self.offset..end)?;
         self.offset = end;
+        self.index += 1;
         self.remaining -= 1;
+        self.previous_key = Some(key);
         Some(CheckpointBlockRecord::new(key, payload))
     }
 

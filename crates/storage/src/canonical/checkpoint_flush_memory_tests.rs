@@ -56,15 +56,15 @@ impl Fixture {
             CanonicalSegmentKind::Relationships => encode_relationship(&relationship).unwrap(),
         };
         // Independent established framing, prepared outside observation.
-        let mut expected = b"HAWDBCANONICAL01".to_vec();
+        let mut expected = ARTIFACT_MAGIC.to_vec();
         expected.extend_from_slice(&31u64.to_le_bytes());
-        expected.extend_from_slice(b"SKNSEG01");
+        expected.extend_from_slice(SEGMENT_MAGIC);
         expected.push(kind.tag());
         expected.extend_from_slice(&31u64.to_le_bytes());
         expected.extend_from_slice(&5u64.to_le_bytes());
         expected.extend_from_slice(&1u32.to_le_bytes());
-        expected.extend_from_slice(&17u64.to_le_bytes());
-        expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        encode_varint_u64(17, &mut expected);
+        encode_varint_u32(payload.len() as u32, &mut expected);
         expected.extend_from_slice(&payload);
         Self {
             directory,

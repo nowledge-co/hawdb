@@ -150,7 +150,11 @@ pub(super) fn stream_filter_batches(
     let predicate_account = context
         .kernel_context()
         .source_account("FilterExec relationship predicate");
-    let prepared_predicate = crate::expression::PreparedPredicate::new(predicate, context.catalog);
+    let prepared_predicate = crate::expression::PreparedPredicate::with_memory_account(
+        predicate,
+        context.catalog,
+        Some(&predicate_account),
+    );
     let mut eval_filter = |binding: &Binding| {
         prepared_predicate.evaluate_with_context(
             context.catalog,

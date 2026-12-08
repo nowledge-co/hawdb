@@ -4706,3 +4706,383 @@ fn grouped_evidence_reuses_a_wide_scalar_group_key_without_recopying_it() {
     assert_eq!(reports.grouped_evidence[0].borrowed_group_key_rows, 7);
     assert_eq!(reports.grouped_evidence[0].input_rows, 8);
 }
+
+#[test]
+fn filtered_node_projection_scan_admits_repeated_large_value_before_copying() {
+    let payload_size = 12 * 1024;
+    let payload = "p".repeat(payload_size);
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    for id in 0..2_i64 {
+        store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                BTreeMap::from([
+                    ("id".into(), Value::Int(id)),
+                    ("body".into(), Value::String(payload.clone())),
+                ]),
+            )
+            .unwrap();
+    }
+
+    let repeated_items = |include_dup_alias: bool| {
+        let mut items = vec![
+            Projection {
+                name: "id".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "id".into(),
+                },
+            },
+            Projection {
+                name: "body_a".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "body".into(),
+                },
+            },
+            Projection {
+                name: "body_b".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "body".into(),
+                },
+            },
+            Projection {
+                name: "body_c".into(),
+                expression: ProjectionExpression::Property {
+                    variable: "n".into(),
+                    property: "body".into(),
+                },
+            },
+        ];
+        if include_dup_alias {
+            // Forces general borrowed projection path (duplicate alias naming).
+            items[2].name = "body_a".into();
+        }
+        items
+    };
+
+    // Cover both small-projection and general-projection paths, both simple
+    // borrowed scan and general visit paths (`with_scan_predicate`), both
+    // matching and rejecting pushed-down filters, and both batch_payload_bytes
+    // and tight query_memory_bytes refusals.
+    for with_scan_predicate in [false, true] {
+        for dup_alias in [false, true] {
+            for filter_matches in [true, false] {
+                for tight_ledger_only in [false, true] {
+                    let plan =
+                        PhysicalPlan::FilterExec {
+                            predicate: Predicate::ExpressionEq {
+                                expression: ProjectionExpression::Column("id".into()),
+                                value: ProjectionExpression::Literal(Value::Int(
+                                    if filter_matches { 0 } else { 999 },
+                                )),
+                            },
+                            input: Box::new(PhysicalPlan::NodeProjectionScanExec {
+                                variable: "n".into(),
+                                label: "Memory".into(),
+                                access: NodeProjectionAccess::LabelScan,
+                                required_properties: vec!["id".into(), "body".into()],
+                                predicate: with_scan_predicate.then(|| Predicate::PropertyEq {
+                                    variable: "n".into(),
+                                    property: "id".into(),
+                                    value: Value::Int(0),
+                                }),
+                                items: repeated_items(dup_alias),
+                            }),
+                        };
+                    let memory = if tight_ledger_only {
+                        // batch_payload_bytes fits 3 * 12 KiB = 36 KiB, but the
+                        // query ledger (24 KiB) cannot admit the projected row.
+                        ExecutionMemoryConfig {
+                            query_memory_bytes: nz(24 * 1024),
+                            blocking_operator_bytes: nz(24 * 1024),
+                            batch_payload_bytes: nz(64 * 1024),
+                            batch_rows: nz(16),
+                            ..Default::default()
+                        }
+                    } else {
+                        // batch_payload_bytes (16 KiB) rejects the ~36 KiB row.
+                        ExecutionMemoryConfig {
+                            query_memory_bytes: nz(128 * 1024),
+                            blocking_operator_bytes: nz(32 * 1024),
+                            batch_payload_bytes: nz(16 * 1024),
+                            batch_rows: nz(16),
+                            ..Default::default()
+                        }
+                    };
+                    let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+                    let observer = QueryExecutionObserver::new(&plan);
+                    let parameters = BTreeMap::new();
+                    let external = TextSource {
+                        external_id: String::new(),
+                        calls: Cell::new(0),
+                    };
+                    let callbacks = Cell::new(0);
+                    let window = AllocationWindow::start(payload_size);
+                    let result = execute_binding_batches(
+                        &plan,
+                        BatchReadContext {
+                            catalog: &catalog,
+                            store: &store,
+                            parameters: &parameters,
+                            external: &external,
+                            memory: &memory,
+                            memory_ledger: &ledger,
+                            task_context: None,
+                            observer: &observer,
+                            host_scorer: None,
+                        },
+                        ExecutionLimit::unlimited(),
+                        &mut |_| {
+                            callbacks.set(callbacks.get() + 1);
+                            Ok(BatchControl::Continue)
+                        },
+                    );
+                    let copies = window.allocations();
+                    drop(window);
+                    let expected_copies = usize::from(with_scan_predicate);
+                    assert_eq!(
+                        copies, expected_copies,
+                        "filtered projection copied unadmitted payload (with_scan_predicate={with_scan_predicate}, dup_alias={dup_alias}, filter_matches={filter_matches}, tight_ledger_only={tight_ledger_only})"
+                    );
+                    assert!(
+                        matches!(
+                            result,
+                            Err(HawDBError::Execution(_) | HawDBError::ResourceBudgetExceeded(_))
+                        ),
+                        "expected budget refusal, got {result:?}"
+                    );
+                    assert_eq!(callbacks.get(), 0);
+                    assert_eq!(ledger.snapshot().used_bytes, 0);
+                    assert!(ledger.snapshot().peak_bytes <= memory.query_memory_bytes.get());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_node_projection_scan_tight_ledger_rejection_and_byte_boundary_stop() {
+    let payload_size = 10 * 1024;
+    let payload = "r".repeat(payload_size);
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    // 4 rows: rows 0 and 2 match the filter; rows 1 and 3 are rejected.
+    for id in 0..4_i64 {
+        store
+            .create_node(
+                &mut catalog,
+                "Memory",
+                BTreeMap::from([
+                    ("id".into(), Value::Int(id)),
+                    ("body".into(), Value::String(payload.clone())),
+                ]),
+            )
+            .unwrap();
+    }
+
+    let make_plan = |dup_alias: bool, filter_id: Option<i64>| PhysicalPlan::FilterExec {
+        predicate: match filter_id {
+            Some(id) => Predicate::ExpressionEq {
+                expression: ProjectionExpression::Column("id".into()),
+                value: ProjectionExpression::Literal(Value::Int(id)),
+            },
+            None => Predicate::ExpressionIn {
+                expression: ProjectionExpression::Column("id".into()),
+                values: vec![Value::Int(0), Value::Int(2)],
+            },
+        },
+        input: Box::new(PhysicalPlan::NodeProjectionScanExec {
+            variable: "n".into(),
+            label: "Memory".into(),
+            access: NodeProjectionAccess::LabelScan,
+            required_properties: vec!["id".into(), "body".into()],
+            predicate: None,
+            items: vec![
+                Projection {
+                    name: "id".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "id".into(),
+                    },
+                },
+                Projection {
+                    name: "a".into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "body".into(),
+                    },
+                },
+                Projection {
+                    name: if dup_alias { "a" } else { "b" }.into(),
+                    expression: ProjectionExpression::Property {
+                        variable: "n".into(),
+                        property: "body".into(),
+                    },
+                },
+            ],
+        }),
+    };
+
+    // Measure exact single projected row size first.
+    let probe_memory = ExecutionMemoryConfig::default();
+    let probe_ledger = QueryMemoryLedger::new(probe_memory.query_memory_bytes);
+    let probe_plan = make_plan(false, Some(0));
+    let probe_observer = QueryExecutionObserver::new(&probe_plan);
+    let parameters = BTreeMap::new();
+    let external = TextSource {
+        external_id: String::new(),
+        calls: Cell::new(0),
+    };
+    let mut probe_rows = Vec::new();
+    execute_binding_batches(
+        &probe_plan,
+        BatchReadContext {
+            catalog: &catalog,
+            store: &store,
+            parameters: &parameters,
+            external: &external,
+            memory: &probe_memory,
+            memory_ledger: &probe_ledger,
+            task_context: None,
+            observer: &probe_observer,
+            host_scorer: None,
+        },
+        ExecutionLimit::unlimited(),
+        &mut |batch| {
+            probe_rows.extend(batch);
+            Ok(BatchControl::Continue)
+        },
+    )
+    .unwrap();
+    assert_eq!(probe_rows.len(), 1);
+    let one_row_bytes = binding_memory_bytes(&probe_rows[0]);
+
+    // 1. Tight ledger where batch_payload_bytes fits 1 row (2 * 10 KiB) but not 2.
+    // Returning Stop on the first emitted batch (triggered when row 1 hits the
+    // byte boundary) must release preparation before emit and must NOT clone
+    // row 1's repeated payloads.
+    for dup_alias in [false, true] {
+        let plan = make_plan(dup_alias, None);
+        let payload_budget = one_row_bytes * 2 - 1;
+        let query_budget = one_row_bytes + 4096;
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: nz(query_budget),
+            blocking_operator_bytes: nz(query_budget),
+            batch_payload_bytes: nz(payload_budget),
+            batch_rows: nz(16),
+            ..Default::default()
+        };
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = QueryExecutionObserver::new(&plan);
+        let mut emitted_ids = Vec::new();
+        let window = AllocationWindow::start(payload_size);
+        let control = execute_binding_batches(
+            &plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                parameters: &parameters,
+                external: &external,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                host_scorer: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                // Only the emitted batch (PipelineBatch) and the 4-node scan
+                // handle list (ExternalRead) may be charged across the consumer
+                // boundary; next-row preparation must be released.
+                let emitted_bytes: usize = batch.iter().map(binding_memory_bytes).sum();
+                let snapshot = ledger.snapshot();
+                let pipeline_used = snapshot
+                    .classes
+                    .iter()
+                    .find(|class| class.class == hawdb_executor::QueryMemoryClass::PipelineBatch)
+                    .map_or(0, |class| class.used_bytes);
+                let external_used = snapshot
+                    .classes
+                    .iter()
+                    .find(|class| class.class == hawdb_executor::QueryMemoryClass::ExternalRead)
+                    .map_or(0, |class| class.used_bytes);
+                assert_eq!(
+                    pipeline_used, emitted_bytes,
+                    "extra batch bytes leaked across consumer boundary"
+                );
+                assert_eq!(
+                    external_used,
+                    4 * std::mem::size_of::<usize>(),
+                    "next-row projection preparation leaked across consumer boundary"
+                );
+                for row in batch {
+                    emitted_ids.push(row.values["id"].clone());
+                }
+                Ok(BatchControl::Stop)
+            },
+        )
+        .unwrap();
+        let copies = window.allocations();
+        drop(window);
+        assert_eq!(control, BatchControl::Stop);
+        assert_eq!(emitted_ids, vec![Value::Int(0)]);
+        // Only row 0's 2 alias copies occurred; row 1 was stopped before owning.
+        assert_eq!(
+            copies, 2,
+            "byte-boundary Stop must not clone next row's payloads (dup_alias={dup_alias})"
+        );
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert!(ledger.snapshot().peak_bytes <= query_budget);
+
+        // 2. Continuing through all 4 rows under the same tight ledger succeeds:
+        // rejected rows release their admitted bytes immediately and never
+        // exceed the single-row query budget.
+        let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
+        let observer = QueryExecutionObserver::new(&plan);
+        let mut all_ids = Vec::new();
+        let control = execute_binding_batches(
+            &plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &store,
+                parameters: &parameters,
+                external: &external,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: None,
+                observer: &observer,
+                host_scorer: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                let emitted_bytes: usize = batch.iter().map(binding_memory_bytes).sum();
+                let snapshot = ledger.snapshot();
+                let pipeline_used = snapshot
+                    .classes
+                    .iter()
+                    .find(|class| class.class == hawdb_executor::QueryMemoryClass::PipelineBatch)
+                    .map_or(0, |class| class.used_bytes);
+                let external_used = snapshot
+                    .classes
+                    .iter()
+                    .find(|class| class.class == hawdb_executor::QueryMemoryClass::ExternalRead)
+                    .map_or(0, |class| class.used_bytes);
+                assert_eq!(pipeline_used, emitted_bytes);
+                assert_eq!(external_used, 4 * std::mem::size_of::<usize>());
+                for row in batch {
+                    all_ids.push(row.values["id"].clone());
+                }
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(control, BatchControl::Continue);
+        assert_eq!(all_ids, vec![Value::Int(0), Value::Int(2)]);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert!(ledger.snapshot().peak_bytes <= query_budget);
+    }
+}

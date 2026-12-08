@@ -607,14 +607,20 @@ impl RelationalPhysicalJoinNode {
                                 "hash join requires two relation inputs".to_string(),
                             ));
                         };
-                        if !matches!(left.access, RelationalPhysicalAccess::Base(_))
-                            || !matches!(
+                        let right_compatible = match kind {
+                            SqlJoinKind::Inner => {
+                                matches!(right.access, RelationalPhysicalAccess::Base(_))
+                            }
+                            SqlJoinKind::Left => matches!(
                                 right.access,
                                 RelationalPhysicalAccess::Base(RelationalAccessCandidate {
                                     access: RelationalBaseAccess::FullScan,
                                     ..
                                 })
-                            )
+                            ),
+                        };
+                        if !matches!(left.access, RelationalPhysicalAccess::Base(_))
+                            || !right_compatible
                             || equi_join_keys
                                 .as_ref()
                                 .is_none_or(|keys| keys.columns.is_empty())
@@ -790,6 +796,21 @@ pub fn materialized_join_index_access(
     })
 }
 
+pub fn hash_join_equi_keys(
+    predicate: &SqlPredicate,
+    right_table: &str,
+    right_qualifier: &str,
+) -> Option<RelationalEquiJoinKeys> {
+    let mut columns = BTreeMap::new();
+    collect_conjunctive_join_equalities(predicate, right_table, right_qualifier, &mut columns);
+    if columns.is_empty() {
+        return None;
+    }
+    Some(RelationalEquiJoinKeys {
+        columns: columns.into_iter().collect(),
+    })
+}
+
 pub fn hash_join_inputs(
     predicate: &SqlPredicate,
     right: &RelationalJoinAccessCandidate,
@@ -799,19 +820,13 @@ pub fn hash_join_inputs(
     if !matches!(right.access, RelationalJoinAccess::FullScan) {
         return None;
     }
-    let mut columns = BTreeMap::new();
-    collect_conjunctive_join_equalities(predicate, right_table, right_qualifier, &mut columns);
-    if columns.is_empty() {
-        return None;
-    }
+    let keys = hash_join_equi_keys(predicate, right_table, right_qualifier)?;
     Some((
         RelationalAccessCandidate {
             descriptor: right.descriptor.clone(),
             access: RelationalBaseAccess::FullScan,
         },
-        RelationalEquiJoinKeys {
-            columns: columns.into_iter().collect(),
-        },
+        keys,
     ))
 }
 
@@ -1019,7 +1034,7 @@ impl PreparedRelationalAccessPlan {
                 BindingId::new(1),
                 join.table.name.clone(),
                 right_qualifier.to_string(),
-                RelationalPhysicalAccess::Base(right_access.clone()),
+                RelationalPhysicalAccess::Base(right_access),
             );
             let selectivity = materialized_equi_join_selectivity(
                 state,
