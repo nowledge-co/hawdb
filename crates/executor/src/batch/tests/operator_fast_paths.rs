@@ -1188,6 +1188,46 @@ fn complete_query_simd_filter_and_contains_benchmark() {
         ),
     ];
 
+    fn fnv_bytes(digest: &mut u64, bytes: &[u8]) {
+        for &byte in bytes {
+            *digest ^= u64::from(byte);
+            *digest = digest.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+
+    fn fnv_value(digest: &mut u64, value: &Value) {
+        match value {
+            Value::Null => fnv_bytes(digest, &[0]),
+            Value::Bool(b) => fnv_bytes(digest, &[1, u8::from(*b)]),
+            Value::Int(i) => {
+                fnv_bytes(digest, &[2]);
+                fnv_bytes(digest, &i.to_le_bytes());
+            }
+            Value::Float(f) => {
+                fnv_bytes(digest, &[3]);
+                fnv_bytes(digest, &f.to_bits().to_le_bytes());
+            }
+            Value::String(s) => {
+                fnv_bytes(digest, &[4]);
+                fnv_bytes(digest, &(s.len() as u64).to_le_bytes());
+                fnv_bytes(digest, s.as_bytes());
+            }
+            Value::List(items) => {
+                fnv_bytes(digest, &[5]);
+                fnv_bytes(digest, &(items.len() as u64).to_le_bytes());
+                for item in items {
+                    fnv_value(digest, item);
+                }
+            }
+            other => {
+                let rendered = format!("{other:?}");
+                fnv_bytes(digest, &[9]);
+                fnv_bytes(digest, &(rendered.len() as u64).to_le_bytes());
+                fnv_bytes(digest, rendered.as_bytes());
+            }
+        }
+    }
+
     println!();
     for (name, expect_numeric_fast_path, plan) in cases {
         if expect_numeric_fast_path {
@@ -1208,10 +1248,13 @@ fn complete_query_simd_filter_and_contains_benchmark() {
             let (out, _) = collect_rows(&plan, &catalog, &store, &memory);
             rows = out.len();
             digest = 0xcbf2_9ce4_8422_2325u64;
+            fnv_bytes(&mut digest, &(out.len() as u64).to_le_bytes());
             for row in &out {
-                if let Some(Value::Int(id)) = row.values.get("id") {
-                    digest ^= *id as u64;
-                    digest = digest.wrapping_mul(0x1000_0000_01b3);
+                fnv_bytes(&mut digest, &(row.values.len() as u64).to_le_bytes());
+                for (col, val) in &row.values {
+                    fnv_bytes(&mut digest, &(col.len() as u64).to_le_bytes());
+                    fnv_bytes(&mut digest, col.as_bytes());
+                    fnv_value(&mut digest, val);
                 }
             }
             black_box(out);
