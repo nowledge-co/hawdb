@@ -48,7 +48,7 @@ Or build the default library from a checkout:
 cargo build --locked -p hawdb
 ```
 
-The default build includes full-text search, vector search, graph analytics, background maintenance, and the Tokio adapter. Rust hosts must [install a compression backend](#host-provided-compression) before compressed operations; language bindings supply their own adapter. A capability left out of the build cannot be turned back on at runtime. See [Build](#build).
+The default build includes full-text search, vector search, graph analytics, background maintenance, and the Tokio adapter. Starting with the next release after `0.46.0` (and on the repository tip), Rust hosts must [install a compression backend](#host-provided-compression) before compressed operations; language bindings supply their own adapter. A capability left out of the build cannot be turned back on at runtime. See [Build](#build).
 
 ## Language bindings
 

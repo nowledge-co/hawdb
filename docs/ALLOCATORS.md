@@ -133,9 +133,14 @@ reads, writes or full-text dictionary loading. Without one, compression returns
 an error and installation remains possible. A failed dictionary load does not
 poison the process cache. Ordinary uncompressed operations can still run.
 
+Host-provided compression (`hawdb::compression::install_compression_backend`) is
+absent from `hawdb 0.46.0` and earlier crates.io releases. Until the next
+release after `0.46.0` is published, depend on the unreleased repository source
+(or a local checkout `path`):
+
 ```toml
 [dependencies]
-hawdb = "0.41"
+hawdb = { git = "https://github.com/nowledge-co/hawdb" }
 ```
 
 `test-zstd` enables the old custom-memory implementation only as a test fixture.
