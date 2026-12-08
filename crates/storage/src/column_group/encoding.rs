@@ -25,7 +25,6 @@
 use super::{corrupt, unsupported, ColumnGroupError};
 use crate::compression::FrameEncoder;
 use hawdb_core::Value;
-use std::collections::HashMap;
 use std::io::{Read, Write};
 
 /// Hard ceiling on rows in one chunk, defending decode-time allocations.
@@ -822,20 +821,14 @@ fn select_and_encode(
         }
     }
 
-    // 4. Dictionary: skip building when best_size already beats minimum
-    //    possible dictionary overhead (e.g. Const or small BoolBitmap).
-    if best_size > 5 && !stats.all_equal {
-        let dict_plan = DictPlan::build(dense)?;
-        let dict_size = dict_plan.payload_len();
-        if dict_size < best_size {
-            best_size = dict_size;
-            best_plan = Some(SelectedPlan::Dictionary(dict_plan));
-        }
-    }
-
-    // 5. Specialized UTF-8 string encodings: HexString, StringDiff, StringPrefix.
+    // 4. Specialized UTF-8 string encodings: HexString, StringDiff, StringPrefix.
+    //    Evaluate these lightweight linear-scan codecs before dictionary interning
+    //    so `best_size` tightens first and high-cardinality string columns abort
+    //    dictionary probing early without interning every row.
     if stats.all_string && !stats.all_equal {
-        if let Some(hex_plan) = HexStringPlan::build(dense)?
+        let hex_min_size = 1 + 1 + 4 * (dense.len() + 1) + stats.total_string_bytes.div_ceil(2);
+        if hex_min_size < best_size
+            && let Some(hex_plan) = HexStringPlan::build(dense)?
             && hex_plan.payload_len() < best_size
         {
             best_size = hex_plan.payload_len();
@@ -850,7 +843,21 @@ fn select_and_encode(
         if let Some(prefix_plan) = StringPrefixPlan::build(dense)?
             && prefix_plan.payload_len() < best_size
         {
+            best_size = prefix_plan.payload_len();
             best_plan = Some(SelectedPlan::StringPrefix(prefix_plan));
+        }
+    }
+
+    // 5. Dictionary: skip building when best_size already beats minimum
+    //    possible dictionary overhead, and early-abort as soon as the exact
+    //    monotonically growing lower bound reaches best_size.
+    if best_size > 5
+        && !stats.all_equal
+        && let Some(dict_plan) = DictPlan::build_bounded(dense, best_size)?
+    {
+        let dict_size = dict_plan.payload_len();
+        if dict_size < best_size {
+            best_plan = Some(SelectedPlan::Dictionary(dict_plan));
         }
     }
 
@@ -998,6 +1005,16 @@ fn decode_bool_bitmap(cursor: &mut Cursor<'_>, count: u32) -> Result<Vec<Value>,
         .collect())
 }
 
+#[inline]
+fn hash_scalar_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
 struct DictPlan {
     slab: Vec<u8>,
     entries: Vec<(usize, usize)>,
@@ -1006,32 +1023,91 @@ struct DictPlan {
 
 impl DictPlan {
     fn build(dense: &[&Value]) -> Result<Self, ColumnGroupError> {
+        Self::build_bounded(dense, usize::MAX)?
+            .ok_or_else(|| unsupported("dictionary plan exceeded budget".to_string()))
+    }
+
+    /// Interns distinct encoded scalars into a contiguous byte slab indexed by
+    /// an open-addressed table (zero per-entry `Vec<u8>` allocations). Returns
+    /// `Ok(None)` as soon as the exact monotonically non-decreasing lower bound
+    /// on the final payload length reaches `max_payload_len`.
+    fn build_bounded(
+        dense: &[&Value],
+        max_payload_len: usize,
+    ) -> Result<Option<Self>, ColumnGroupError> {
+        const EMPTY_SLOT: u32 = u32::MAX;
         let mut slab = Vec::new();
         let mut entries: Vec<(usize, usize)> = Vec::new();
-        let mut raw_codes = Vec::with_capacity(dense.len());
-        let mut index_by_bytes: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut entry_hashes: Vec<u64> = Vec::new();
+        let mut raw_codes = Vec::with_capacity(dense.len().min(512));
+        let mut slots = vec![EMPTY_SLOT; 64];
         let mut scratch = Vec::new();
 
         for value in dense {
             scratch.clear();
             encode_scalar(value, &mut scratch)?;
-            if let Some(&code) = index_by_bytes.get(scratch.as_slice()) {
+            let hash = hash_scalar_bytes(&scratch);
+            let mask = slots.len() - 1;
+            let mut slot_idx = (hash as usize) & mask;
+            let mut found = None;
+            loop {
+                let existing = slots[slot_idx];
+                if existing == EMPTY_SLOT {
+                    break;
+                }
+                let idx = existing as usize;
+                if entry_hashes[idx] == hash {
+                    let (start, end) = entries[idx];
+                    if &slab[start..end] == scratch.as_slice() {
+                        found = Some(existing);
+                        break;
+                    }
+                }
+                slot_idx = (slot_idx + 1) & mask;
+            }
+            if let Some(code) = found {
                 raw_codes.push(code);
             } else {
                 let code = u32::try_from(entries.len())
-                    .map_err(|_| unsupported("dictionary table exceeds u32 entries".to_string()))?;
+                    .ok()
+                    .filter(|&c| c != EMPTY_SLOT)
+                    .ok_or_else(|| {
+                        unsupported("dictionary table exceeds u32 entries".to_string())
+                    })?;
                 let start = slab.len();
                 slab.extend_from_slice(&scratch);
                 entries.push((start, slab.len()));
-                index_by_bytes.insert(scratch.clone(), code);
+                entry_hashes.push(hash);
+                let width = bits_for(entries.len().saturating_sub(1) as u64);
+                let min_payload_len = 4usize
+                    .saturating_add(slab.len())
+                    .saturating_add(1)
+                    .saturating_add((dense.len().saturating_mul(usize::from(width))).div_ceil(8));
+                if min_payload_len >= max_payload_len {
+                    return Ok(None);
+                }
+                slots[slot_idx] = code;
+                if entries.len() * 2 >= slots.len() {
+                    let new_cap = slots.len() * 2;
+                    let new_mask = new_cap - 1;
+                    let mut new_slots = vec![EMPTY_SLOT; new_cap];
+                    for (idx, &entry_hash) in entry_hashes.iter().enumerate() {
+                        let mut pos = (entry_hash as usize) & new_mask;
+                        while new_slots[pos] != EMPTY_SLOT {
+                            pos = (pos + 1) & new_mask;
+                        }
+                        new_slots[pos] = idx as u32;
+                    }
+                    slots = new_slots;
+                }
                 raw_codes.push(code);
             }
         }
-        Ok(Self {
+        Ok(Some(Self {
             slab,
             entries,
             raw_codes,
-        })
+        }))
     }
 
     fn payload_len(&self) -> usize {
@@ -1437,21 +1513,36 @@ fn decode_nibbles(
             )))
         };
     }
-    let mut out = Vec::with_capacity(total_nibbles);
+    if alphabet.len() > 16 {
+        return Err(corrupt(format!(
+            "{what} alphabet length {} exceeds 16",
+            alphabet.len()
+        )));
+    }
+    let mut lut = [0u8; 16];
+    lut[..alphabet.len()].copy_from_slice(alphabet);
+    let mut out = vec![0u8; total_nibbles];
     let full_pairs = total_nibbles / 2;
-    for &byte in &packed[..full_pairs] {
-        let lo = usize::from(byte & 0x0f);
-        let hi = usize::from(byte >> 4);
-        let (&b0, &b1) = (
-            alphabet
-                .get(lo)
-                .ok_or_else(|| corrupt(format!("{what} nibble {lo} out of alphabet range")))?,
-            alphabet
-                .get(hi)
-                .ok_or_else(|| corrupt(format!("{what} nibble {hi} out of alphabet range")))?,
-        );
-        out.push(b0);
-        out.push(b1);
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    if alphabet.len() == 16 {
+        for (&byte, pair) in packed[..full_pairs].iter().zip(pairs.iter_mut()) {
+            pair[0] = lut[usize::from(byte & 0x0f)];
+            pair[1] = lut[usize::from(byte >> 4)];
+        }
+    } else {
+        let len = alphabet.len();
+        for (&byte, pair) in packed[..full_pairs].iter().zip(pairs.iter_mut()) {
+            let lo = usize::from(byte & 0x0f);
+            let hi = usize::from(byte >> 4);
+            if lo >= len {
+                return Err(corrupt(format!("{what} nibble {lo} out of alphabet range")));
+            }
+            if hi >= len {
+                return Err(corrupt(format!("{what} nibble {hi} out of alphabet range")));
+            }
+            pair[0] = lut[lo];
+            pair[1] = lut[hi];
+        }
     }
     if total_nibbles % 2 == 1 {
         let byte = packed[full_pairs];
@@ -1461,10 +1552,10 @@ fn decode_nibbles(
                 "{what} sets non-zero trailing padding nibble"
             )));
         }
-        let &b0 = alphabet
-            .get(lo)
-            .ok_or_else(|| corrupt(format!("{what} nibble {lo} out of alphabet range")))?;
-        out.push(b0);
+        if lo >= alphabet.len() {
+            return Err(corrupt(format!("{what} nibble {lo} out of alphabet range")));
+        }
+        out[full_pairs * 2] = lut[lo];
     }
     Ok(out)
 }
@@ -1582,6 +1673,22 @@ fn decode_hex_string(
     validate_readable_decoded_bytes(row_count, total as u64, "hex string")?;
     let packed = cursor.read_bytes(total.div_ceil(2), "hex string nibbles")?;
     let bytes = decode_nibbles(packed, total, alphabet, "hex string")?;
+    if alphabet.iter().all(u8::is_ascii)
+        && let Ok(all_str) = std::str::from_utf8(&bytes)
+    {
+        return offsets
+            .windows(2)
+            .map(|window| {
+                let (start, end) = (window[0] as usize, window[1] as usize);
+                if window[0] > window[1] || end > all_str.len() {
+                    return Err(corrupt(
+                        "hex string offsets are not monotonically increasing".to_string(),
+                    ));
+                }
+                Ok(Value::String(all_str[start..end].to_owned()))
+            })
+            .collect();
+    }
     offsets
         .windows(2)
         .map(|window| {
@@ -1843,7 +1950,49 @@ fn decode_string_diff(
         decoded_diff.as_slice()
     };
 
-    // Build reusable template pre-populated with common bytes.
+    // Fast path for ASCII common + diff bytes: validate UTF-8 once over the
+    // contiguous buffers and assemble each row directly into a String without
+    // per-row template cloning or per-row UTF-8 re-validation.
+    let diff_is_ascii = if alphabet_len > 0 {
+        alphabet.iter().all(u8::is_ascii)
+    } else {
+        diff_bytes.is_ascii()
+    };
+    if common.is_ascii()
+        && diff_is_ascii
+        && let (Ok(common_str), Ok(diff_str)) =
+            (std::str::from_utf8(common), std::str::from_utf8(diff_bytes))
+    {
+        let mut segments = Vec::with_capacity(descriptors.len());
+        let mut c_pos = 0usize;
+        let mut d_pos = 0usize;
+        for &desc in descriptors {
+            let run_len = usize::from(desc >> 1);
+            if desc & 1 != 0 {
+                segments.push((true, d_pos, d_pos + run_len));
+                d_pos += run_len;
+            } else {
+                segments.push((false, c_pos, c_pos + run_len));
+                c_pos += run_len;
+            }
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for row in 0..count as usize {
+            let row_diff = &diff_str[row * diff_len..(row + 1) * diff_len];
+            let mut s = String::with_capacity(string_len);
+            for &(is_diff, start, end) in &segments {
+                if is_diff {
+                    s.push_str(&row_diff[start..end]);
+                } else {
+                    s.push_str(&common_str[start..end]);
+                }
+            }
+            out.push(Value::String(s));
+        }
+        return Ok(out);
+    }
+
+    // General UTF-8 path (handles multi-byte codepoints spanning common/diff runs).
     let mut template = vec![0u8; string_len];
     let mut pos = 0usize;
     let mut common_pos = 0usize;
@@ -2112,6 +2261,35 @@ fn decode_string_prefix(
         decoded_suffix = decode_nibbles(packed, total_suffix, alphabet, "string prefix")?;
         decoded_suffix.as_slice()
     };
+
+    let suffix_is_ascii = if alphabet_len > 0 {
+        alphabet.iter().all(u8::is_ascii)
+    } else {
+        suffix_bytes.is_ascii()
+    };
+    if prefix.is_ascii()
+        && suffix_is_ascii
+        && let (Ok(prefix_str), Ok(suffix_str)) = (
+            std::str::from_utf8(prefix),
+            std::str::from_utf8(suffix_bytes),
+        )
+    {
+        let mut out = Vec::with_capacity(count as usize);
+        for (row, window) in offsets.windows(2).enumerate() {
+            let (start, end) = (window[0] as usize, window[1] as usize);
+            if window[0] > window[1] || end > suffix_str.len() {
+                return Err(corrupt(
+                    "string prefix suffix offsets are not monotonically increasing".to_string(),
+                ));
+            }
+            let common = common_lens[row];
+            let mut s = String::with_capacity(common + (end - start));
+            s.push_str(&prefix_str[..common]);
+            s.push_str(&suffix_str[start..end]);
+            out.push(Value::String(s));
+        }
+        return Ok(out);
+    }
 
     let mut out = Vec::with_capacity(count as usize);
     for (row, window) in offsets.windows(2).enumerate() {
