@@ -158,6 +158,7 @@ sh_test(
         "docs/query-limit-reports.json",
         "//crates/core:query_limit_inventory_sources",
         "//crates/executor:query_limit_inventory_sources",
+        "//crates/plan-cypher:query_limit_inventory_sources",
         "//crates/search:query_limit_inventory_sources",
         "//crates/relational:query_limit_inventory_sources",
         "//crates/vector-projection:query_limit_inventory_sources",
