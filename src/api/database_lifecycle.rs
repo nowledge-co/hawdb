@@ -154,7 +154,26 @@ impl Database {
                 "persistent storage is unavailable in browser WASM; use Database::new()".into(),
             ));
         }
-        let config = effective_database_config(config);
+        let mut config = effective_database_config(config);
+        if config.relational_only_v9_recovery {
+            if !config.read_only {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires read_only = true".into(),
+                ));
+            }
+            if config.recovery_mode != RecoveryMode::Strict {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires RecoveryMode::Strict".into(),
+                ));
+            }
+            if config
+                .relational_index_mode
+                .requires_authoritative_indexes()
+            {
+                config.relational_index_mode =
+                    hawdb_storage::config::RelationalIndexMode::Materialized;
+            }
+        }
         if config.read_only && !hawdb_storage::file_io::try_exists(path.as_ref())? {
             return Err(HawDBError::Storage(format!(
                 "read-only database path does not exist: {}",
@@ -246,7 +265,9 @@ impl Database {
             branch_create_recovery: None,
         };
         if database.config.read_only {
-            database.apply_engine_system_schema()?;
+            if !database.config.relational_only_v9_recovery {
+                database.apply_engine_system_schema()?;
+            }
             return Ok(database);
         }
         let proposed = hawdb_storage::branch_project::ProjectSelector::new(

@@ -540,6 +540,7 @@ impl Database {
         options: RetainedQueryOptions,
     ) -> Result<RetainedQueryCursor> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         require_materialized_source(&runtime.store, options.require_source_reuse, None)?;
         let prepared = query_runtime::parse_runtime_execution(cypher)?;
         super::query_work_request_for_statement(&self.system_variables, &prepared.statement)?;
