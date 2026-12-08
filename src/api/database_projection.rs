@@ -326,6 +326,25 @@ impl Database {
         target_commit_epoch: u64,
         non_projection_tables: &BTreeSet<String>,
     ) -> Result<SearchProjectionEpochAdvanceVerification> {
+        self.verify_search_projection_epoch_advance_excluding(
+            source_commit_epoch,
+            target_commit_epoch,
+            non_projection_tables,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// Like [`Self::verify_search_projection_epoch_advance`], skipping upserted
+    /// nodes whose projected kind is in `externally_owned` (#1814). Document
+    /// deletions are unaffected and still refuse the advance because catch-up
+    /// still removes externally owned documents on node deletion.
+    pub(crate) fn verify_search_projection_epoch_advance_excluding(
+        &self,
+        source_commit_epoch: u64,
+        target_commit_epoch: u64,
+        non_projection_tables: &BTreeSet<String>,
+        externally_owned: &BTreeSet<SearchProjectionKind>,
+    ) -> Result<SearchProjectionEpochAdvanceVerification> {
         use hawdb_core::SearchProjectionEpochAdvanceRefusal as Refusal;
         let refused = |reason, message: String| HawDBError::SearchProjectionEpochAdvanceRefused {
             reason,
@@ -411,6 +430,12 @@ impl Database {
                     &runtime.catalog,
                     &node,
                 ) {
+                    if let Some(kind_name) = document.split(':').next()
+                        && let Some(kind) = SearchProjectionKind::from_name(kind_name)
+                        && externally_owned.contains(&kind)
+                    {
+                        continue;
+                    }
                     return Err(changed(format!(
                         "changed node {node_id}, projected as search document {document}"
                     )));
