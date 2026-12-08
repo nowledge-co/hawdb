@@ -42,8 +42,6 @@ on:
       - ".github/workflows/node-bindings.yml"
       - ".github/actions/native-bazel/**"
       - ".github/actions/native-cargo-cache/**"
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -76,13 +74,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+          ref: ${{ inputs.tag || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: source
         env:
-          EVENT: ${{ github.event_name }}
-          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -94,7 +91,7 @@ jobs:
           assert engine == node == package, (engine, node, package)
           PY
           version="$(python3 -c 'import json; print(json.load(open("bindings/node/package.json"))["version"])')"
-          if [[ "$EVENT" == release || -n "$TAG" ]]; then
+          if [[ -n "$TAG" ]]; then
             gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease > "$RUNNER_TEMP/release.json"
             python3 scripts/native-release-mode.py --event release --version "$version" --tag "$TAG" --release "$RUNNER_TEMP/release.json" >> "$GITHUB_OUTPUT"
             git merge-base --is-ancestor HEAD origin/main
@@ -107,25 +104,27 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    name: Node and Electron (${{ matrix.platform }})
+    name: Node and Electron (${{ matrix.host.platform }})
     needs: source
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.host.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-26, platform: darwin-arm64, library: libhawdb_node.dylib }
-          - { os: macos-26-intel, platform: darwin-x64, library: libhawdb_node.dylib }
-          - { os: ubuntu-24.04, platform: linux-x64-gnu, library: libhawdb_node.so }
-          - { os: ubuntu-24.04-arm, platform: linux-arm64-gnu, library: libhawdb_node.so }
-          - { os: windows-2025, platform: win32-x64-msvc, library: hawdb_node.dll }
+        host:
+          - {"os": "ubuntu-24.04", "platform": "linux-x64-gnu", "library": "libhawdb_node.so"}
+          - {"os": "ubuntu-24.04-arm", "platform": "linux-arm64-gnu", "library": "libhawdb_node.so"}
+          - {"os": "windows-2025", "platform": "win32-x64-msvc", "library": "hawdb_node.dll"}
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
+              '[{"host": {"os": "macos-26", "platform": "darwin-arm64", "library": "libhawdb_node.dylib"}},
+                {"host": {"os": "macos-26-intel", "platform": "darwin-x64", "library": "libhawdb_node.dylib"}}]' || '[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
@@ -171,7 +170,7 @@ jobs:
           npm run build -- --native "$NODE_ADDON"
           npm run typecheck
           npm test
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Verify the same addon on the supported Node 22 line
@@ -211,7 +210,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: node-bazel-${{ matrix.platform }}-${{ github.sha }}
+          name: node-bazel-${{ matrix.host.platform }}-${{ github.sha }}
           path: ${{ runner.temp }}/node.bep.json
           if-no-files-found: warn
       - name: Save updated Windows disk actions
@@ -222,11 +221,11 @@ jobs:
           key: ${{ steps.windows-bazel.outputs.disk-cache-key }}
       - name: Retain the qualified native artifact
         run: |
-          mkdir -p "artifacts/${{ matrix.platform }}"
-          cp "$NODE_ADDON" "artifacts/${{ matrix.platform }}/hawdb.node"
+          mkdir -p "artifacts/${{ matrix.host.platform }}"
+          cp "$NODE_ADDON" "artifacts/${{ matrix.host.platform }}/hawdb.node"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: node-${{ matrix.platform }}
+          name: node-${{ matrix.host.platform }}
           path: artifacts/
           if-no-files-found: error
 
@@ -244,7 +243,7 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

@@ -16,7 +16,10 @@
 
 pub mod binary;
 mod checkpoint;
-pub(crate) use checkpoint::{CheckpointWalCursorEvent, CheckpointWalRecordCursor};
+pub(crate) use checkpoint::{
+    open_validated_wal_range_reader, update_integrity_with_work, CheckpointWalCursorEvent,
+    CheckpointWalRecordCursor, CheckpointWalRecordPayloads,
+};
 pub mod frame;
 pub mod group_commit;
 use crate::file_io::{self as fs, File, OpenOptions};
@@ -393,41 +396,182 @@ impl WalRecordCursor {
         reason = "the fallible WAL event API reports an explicit Eof event"
     )]
     pub fn next(&mut self) -> Result<WalCursorEvent> {
-        match self.reader.next_event()? {
-            frame::BinaryWalReadEvent::Record {
-                payload,
-                start_offset,
-                end_offset,
-            } => {
-                let payload_len = payload.len() as u64;
-                let payload_sha256 = hawdb_integrity::sha256(&payload);
-                match binary::decode_binary_wal_record(&payload)? {
-                    binary::BinaryWalRecordDecode::Entry { entry, .. } => {
-                        Ok(WalCursorEvent::Entry {
-                            entry,
-                            start_offset,
-                            encoded_len: end_offset - start_offset,
-                            payload_len,
-                            payload_sha256,
-                        })
+        struct PendingChunkedTxn {
+            lsn: u64,
+            commit_epoch: u64,
+            next_chunk_index: u32,
+            start_offset: u64,
+            payload_len: u64,
+            hasher: hawdb_integrity::IntegrityHasher,
+            ops: Vec<WalOp>,
+        }
+
+        let mut pending: Option<PendingChunkedTxn> = None;
+        loop {
+            match self.reader.next_event()? {
+                frame::BinaryWalReadEvent::Record {
+                    payload,
+                    start_offset,
+                    end_offset,
+                } => {
+                    let chunk_len = payload.len() as u64;
+                    if let Some(active) = pending.as_mut() {
+                        match binary::decode_binary_wal_frame_into(&payload, &mut active.ops)? {
+                            binary::BinaryWalFrameDecode::BatchChunk {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if lsn != active.lsn
+                                    || commit_epoch != active.commit_epoch
+                                    || chunk_index != active.next_chunk_index
+                                {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL sequence mismatch: expected lsn={} epoch={} chunk={}, got lsn={lsn} epoch={commit_epoch} chunk={chunk_index}",
+                                            active.lsn, active.commit_epoch, active.next_chunk_index
+                                        ),
+                                    });
+                                }
+                                let Some(next_chunk_index) = active.next_chunk_index.checked_add(1)
+                                else {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: "chunked WAL chunk_index overflow".to_string(),
+                                    });
+                                };
+                                active.next_chunk_index = next_chunk_index;
+                                active.payload_len = active.payload_len.saturating_add(chunk_len);
+                                active.hasher.update(&payload);
+                            }
+                            binary::BinaryWalFrameDecode::BatchCommit {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if lsn != active.lsn
+                                    || commit_epoch != active.commit_epoch
+                                    || chunk_index != active.next_chunk_index
+                                {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL commit mismatch: expected lsn={} epoch={} chunk={}, got lsn={lsn} epoch={commit_epoch} chunk={chunk_index}",
+                                            active.lsn, active.commit_epoch, active.next_chunk_index
+                                        ),
+                                    });
+                                }
+                                let mut completed = pending.take().expect("open chunked txn");
+                                completed.payload_len =
+                                    completed.payload_len.saturating_add(chunk_len);
+                                completed.hasher.update(&payload);
+                                let payload_sha256 = completed.hasher.finish().sha256;
+                                return Ok(WalCursorEvent::Entry {
+                                    entry: WalEntry {
+                                        lsn: completed.lsn,
+                                        op: WalOp::Batch(completed.ops),
+                                    },
+                                    start_offset: completed.start_offset,
+                                    encoded_len: end_offset - completed.start_offset,
+                                    payload_len: completed.payload_len,
+                                    payload_sha256,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Entry { .. } => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason:
+                                        "non-chunk WAL record interrupts an open chunked transaction"
+                                            .to_string(),
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Corrupt(reason) => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason,
+                                });
+                            }
+                        }
+                    } else {
+                        let mut chunk_ops = Vec::new();
+                        match binary::decode_binary_wal_frame_into(&payload, &mut chunk_ops)? {
+                            binary::BinaryWalFrameDecode::Entry { entry, .. } => {
+                                let payload_sha256 = hawdb_integrity::sha256(&payload);
+                                return Ok(WalCursorEvent::Entry {
+                                    entry,
+                                    start_offset,
+                                    encoded_len: end_offset - start_offset,
+                                    payload_len: chunk_len,
+                                    payload_sha256,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::BatchChunk {
+                                lsn,
+                                commit_epoch,
+                                chunk_index,
+                            } => {
+                                if chunk_index != 0 {
+                                    return Ok(WalCursorEvent::Corrupt {
+                                        offset: start_offset,
+                                        reason: format!(
+                                            "chunked WAL transaction starts with chunk_index {chunk_index}"
+                                        ),
+                                    });
+                                }
+                                let mut hasher = hawdb_integrity::IntegrityHasher::new();
+                                hasher.update(&payload);
+                                pending = Some(PendingChunkedTxn {
+                                    lsn,
+                                    commit_epoch,
+                                    next_chunk_index: 1,
+                                    start_offset,
+                                    payload_len: chunk_len,
+                                    hasher,
+                                    ops: chunk_ops,
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::BatchCommit { .. } => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason: "chunked WAL commit record without preceding chunks"
+                                        .to_string(),
+                                });
+                            }
+                            binary::BinaryWalFrameDecode::Corrupt(reason) => {
+                                return Ok(WalCursorEvent::Corrupt {
+                                    offset: start_offset,
+                                    reason,
+                                });
+                            }
+                        }
                     }
-                    binary::BinaryWalRecordDecode::Corrupt(reason) => Ok(WalCursorEvent::Corrupt {
-                        offset: start_offset,
+                }
+                frame::BinaryWalReadEvent::TornTail {
+                    valid_prefix_len,
+                    reason,
+                } => {
+                    let valid_prefix_len = pending
+                        .as_ref()
+                        .map_or(valid_prefix_len, |active| active.start_offset);
+                    return Ok(WalCursorEvent::TornTail {
+                        valid_prefix_len,
                         reason,
-                    }),
+                    });
+                }
+                frame::BinaryWalReadEvent::Corrupt { offset, reason } => {
+                    return Ok(WalCursorEvent::Corrupt { offset, reason });
+                }
+                frame::BinaryWalReadEvent::Eof => {
+                    if let Some(active) = pending {
+                        return Ok(WalCursorEvent::TornTail {
+                            valid_prefix_len: active.start_offset,
+                            reason: "incomplete chunked WAL transaction at end of file".to_string(),
+                        });
+                    }
+                    return Ok(WalCursorEvent::Eof);
                 }
             }
-            frame::BinaryWalReadEvent::TornTail {
-                valid_prefix_len,
-                reason,
-            } => Ok(WalCursorEvent::TornTail {
-                valid_prefix_len,
-                reason,
-            }),
-            frame::BinaryWalReadEvent::Corrupt { offset, reason } => {
-                Ok(WalCursorEvent::Corrupt { offset, reason })
-            }
-            frame::BinaryWalReadEvent::Eof => Ok(WalCursorEvent::Eof),
         }
     }
 }

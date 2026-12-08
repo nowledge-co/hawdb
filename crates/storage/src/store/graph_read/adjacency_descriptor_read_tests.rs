@@ -397,8 +397,8 @@ fn scoped_adjacency_reads_reuse_retained_leaves_and_match_unscoped_reads() {
         descriptor_retained_leaf_hits_for_test, DescriptorLeafScope,
     };
     let (_directory, mut store, mut catalog, nodes) = fixture(true);
-    // The adjacency descriptor tree has interior pages: a cold seek reads
-    // more than one descriptor page.
+    // A cold seek reads at least one descriptor page (CSR block packing reduces
+    // descriptor count dramatically compared to per-endpoint blocks).
     let (report, _) = store
         .canonical_adjacency
         .as_ref()
@@ -407,7 +407,7 @@ fn scoped_adjacency_reads_reuse_retained_leaves_and_match_unscoped_reads() {
             Ok(CanonicalScanControl::Continue)
         })
         .unwrap();
-    assert!(report.descriptor_pages_visited >= 2, "{report:?}");
+    assert!(report.descriptor_pages_visited >= 1, "{report:?}");
     assert_eq!(report.descriptor_retained_leaf_hits, 0);
 
     for overlay in [false, true] {

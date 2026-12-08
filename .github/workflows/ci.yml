@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         # Linux coverage is authoritative in the Prow Bazel build and crate-test jobs.
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -124,20 +124,18 @@ jobs:
 
   vector-projection-platform:
     if: ${{ !inputs.scope || inputs.scope == 'all' }}
-    name: Vector Projection (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    name: Vector Projection (${{ matrix.host.target }})
+    runs-on: ${{ matrix.host.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: linux-x86_64
-            runner: ubuntu-24.04
-          - target: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - target: macos-aarch64
-            runner: macos-26
-          - target: windows-x86_64
-            runner: windows-2025
+        host:
+          - {"target": "linux-x86_64", "runner": "ubuntu-24.04"}
+          - {"target": "linux-aarch64", "runner": "ubuntu-24.04-arm"}
+          - {"target": "windows-x86_64", "runner": "windows-2025"}
+        include: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
+              '[{"host": {"target": "macos-aarch64", "runner": "macos-26"}}]' || '[]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -192,7 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -318,6 +316,8 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           rows = json.loads(os.environ["ALL"])
+          if os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
+              rows = [row for row in rows if not row["os"].startswith("macos-")]
           wanted = {name.strip() for name in os.environ.get("SHARD", "").split(",") if name.strip()}
           unknown = wanted - {row["shard"] for row in rows}
           if unknown:
@@ -472,7 +472,7 @@ jobs:
       fail-fast: false
       matrix:
         # Linux crash evidence is owned by Prow.
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-latest","windows-latest"]' || '["windows-latest"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7

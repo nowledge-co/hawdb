@@ -3299,7 +3299,7 @@ fn live_overlay_limit(pairs: [(u64, Option<u64>); 4]) -> Option<AutomaticCheckpo
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "background-maintenance", not(target_arch = "wasm32")))]
 fn live_overlay_needs_capacity(pairs: [(u64, Option<u64>); 4]) -> bool {
     live_overlay_limit(pairs).is_some()
 }

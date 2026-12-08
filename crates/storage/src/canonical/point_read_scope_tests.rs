@@ -522,8 +522,8 @@ fn unselected_malformed_values_fail_closed() {
             .windows(needle.len())
             .position(|window| window == needle.as_slice())
             .unwrap();
-        // Tag byte and u32 length precede the string bytes.
-        segment[start - 5] = 0xee;
+        // Tag byte and varint u32 length (< 128 bytes -> 1 byte) precede the string bytes.
+        segment[start - 2] = 0xee;
     });
     let reader = open(path.as_ref(), &manifest, &cache());
     let _scope = CanonicalPointReadScope::enter();

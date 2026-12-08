@@ -310,7 +310,7 @@ impl<I> CheckpointBlockPlanner<I> {
             finished = self.flush()?;
         }
         if let Some(current) = self.pending.as_ref()
-            && current.encoded_len_with(frame_len) > target_bytes
+            && current.encoded_len_with(record)? > target_bytes
         {
             let done = self.flush()?.expect("pending checkpoint block");
             let next_part =
@@ -372,6 +372,7 @@ struct PendingBlock {
     bucket_end: u64,
     part: u32,
     payload: Vec<u8>,
+    offset_index: Vec<u32>,
     record_count: u32,
     first_key: Option<u64>,
     last_key: u64,
@@ -384,19 +385,36 @@ impl PendingBlock {
             bucket_end,
             part,
             payload: Vec::new(),
+            offset_index: Vec::new(),
             record_count: 0,
             first_key: None,
             last_key: 0,
         }
     }
 
-    fn encoded_len_with(&self, frame_len: u64) -> u64 {
-        ((BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES) as u64)
+    fn encoded_len_with(
+        &self,
+        record: CheckpointBlockRecord<'_>,
+    ) -> Result<u64, CheckpointBlockPlanError> {
+        let previous = (self.record_count > 0).then_some(self.last_key);
+        let frame_len = record.framed_len_at(self.record_count, previous).ok_or(
+            CheckpointBlockPlanError::RecordTooLarge {
+                record_bytes: u64::MAX,
+                max_bytes: MAX_CHECKPOINT_BLOCK_BYTES,
+            },
+        )?;
+        let next_count = self.record_count.saturating_add(1);
+        let next_index_bytes =
+            (checkpoint_block_payload::offset_index_entries(next_count) as u64).saturating_mul(4);
+        Ok(((BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES) as u64)
             .saturating_add(self.payload.len() as u64)
             .saturating_add(frame_len)
+            .saturating_add(next_index_bytes))
     }
 
     fn push(&mut self, record: CheckpointBlockRecord<'_>) -> Result<(), CheckpointBlockPlanError> {
+        let record_index = self.record_count;
+        let previous = (record_index > 0).then_some(self.last_key);
         self.record_count =
             self.record_count
                 .checked_add(1)
@@ -405,15 +423,22 @@ impl PendingBlock {
                 ))?;
         self.first_key.get_or_insert(record.key());
         self.last_key = record.key();
-        checkpoint_block_payload::write_record(&mut self.payload, record)?;
+        checkpoint_block_payload::write_record(
+            &mut self.payload,
+            &mut self.offset_index,
+            record,
+            record_index,
+            previous,
+        )?;
         Ok(())
     }
 
     fn finish(
-        self,
+        mut self,
         kind: CheckpointBlockKind,
         spill_namespace: Option<Sha256Digest>,
     ) -> Result<PlannedCheckpointBlock, CheckpointBlockPlanError> {
+        checkpoint_block_payload::append_offset_index(&mut self.payload, &self.offset_index);
         let encoded = checkpoint_block::encode(CheckpointBlockSpec {
             kind,
             bucket_start: self.bucket_start,

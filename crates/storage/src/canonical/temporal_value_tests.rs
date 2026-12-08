@@ -38,10 +38,10 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn temporal_canonical_tags_have_golden_bytes() {
     let golden = [
-        // tag 11 + i32 days since 0001-01-01 (day 1)
+        // tag 11 + zigzag varint i32 Unix days since 1970-01-01
         (
             Value::Date(temporal::parse_date("2026-10-30").unwrap()),
-            "0b4f4a0b00",
+            "0ba8c402",
         ),
         // tag 12 + u64 nanoseconds of day (12:00 = 43_200e9)
         (
@@ -53,10 +53,17 @@ fn temporal_canonical_tags_have_golden_bytes() {
             Value::LocalDateTime(temporal::parse_local_datetime("2026-10-30T12:00").unwrap()),
             "0d4f4a0b000080a7484a270000",
         ),
-        // tag 14 + UTC date + UTC time + i32 offset seconds
+        // tag 14 + zigzag varint i64 epoch microseconds + zigzag varint i32 offset seconds
         (
             Value::DateTime(temporal::parse_datetime("2026-10-30T12:00:00+02:00").unwrap()),
-            "0e4f4a0b00004036e7bd200000201c0000",
+            "0e80a0bfbffbc2af06c070",
+        ),
+        // tag 17 + zigzag varint i64 epoch microseconds + varint u32 sub-microsecond nanos (1..=999) + zigzag varint i32 offset seconds
+        (
+            Value::DateTime(
+                temporal::parse_datetime("2026-10-30T12:00:00.000000123+02:00").unwrap(),
+            ),
+            "1180a0bfbffbc2af067bc070",
         ),
         // tag 15 + i64 months + i64 days + i64 seconds + u32 nanoseconds
         (
@@ -103,17 +110,24 @@ fn temporal_canonical_payloads_fail_closed() {
     let date =
         encode_standalone_value(&Value::Date(temporal::parse_date("2026-10-30").unwrap())).unwrap();
     // Truncated payload, out-of-range day, bad sub-day nanoseconds, bad
-    // offset and bad duration nanoseconds are corruption on every path.
-    let mut corrupt = vec![date[..4].to_vec()];
-    corrupt.push([&[11u8][..], &i32::MAX.to_le_bytes()].concat());
+    // offset, bad sub-microsecond nanos, and bad duration nanoseconds are
+    // corruption on every path.
+    let mut corrupt = vec![date[..date.len() - 1].to_vec()];
+    let mut bad_date = vec![11u8];
+    encode_varint_u64(zigzag_encode_i32(i32::MAX), &mut bad_date);
+    corrupt.push(bad_date);
     corrupt.push([&[12u8][..], &(86_400u64 * 1_000_000_000).to_le_bytes()].concat());
-    let mut zoned = encode_standalone_value(&Value::DateTime(
-        temporal::parse_datetime("2026-10-30T12:00:00Z").unwrap(),
-    ))
-    .unwrap();
-    // Native time offsets stop before 26 hours.
-    zoned[13..].copy_from_slice(&(26 * 3_600i32).to_le_bytes());
-    corrupt.push(zoned);
+    let mut bad_offset = vec![14u8];
+    encode_varint_u64(zigzag_encode_i64(0), &mut bad_offset);
+    encode_varint_u64(zigzag_encode_i32(26 * 3_600), &mut bad_offset);
+    corrupt.push(bad_offset);
+    for bad_sub_micro in [0u32, 1_000u32] {
+        let mut bad_nano = vec![17u8];
+        encode_varint_u64(zigzag_encode_i64(0), &mut bad_nano);
+        encode_varint_u32(bad_sub_micro, &mut bad_nano);
+        encode_varint_u64(zigzag_encode_i32(0), &mut bad_nano);
+        corrupt.push(bad_nano);
+    }
     let mut duration = vec![15u8];
     duration.extend_from_slice(&[0; 24]);
     duration.extend_from_slice(&1_000_000_000u32.to_le_bytes());
@@ -130,8 +144,8 @@ fn temporal_canonical_payloads_fail_closed() {
     // The next unassigned tag is unknown: a binary that predates a value tag
     // rejects it instead of misreading the record, as binaries older than
     // these temporal tags reject tags 11..=15.
-    // Tag 16 is assigned to Decimal.
-    for unknown in [17u8, 255] {
+    // Tag 16 is assigned to Decimal and tag 17 to sub-microsecond DateTime.
+    for unknown in [18u8, 255] {
         let bytes = [unknown, 0, 0, 0, 0];
         let error = decode_standalone_value(&bytes).unwrap_err().to_string();
         assert!(error.contains("unknown canonical value tag"), "{error}");
