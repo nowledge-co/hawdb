@@ -88,7 +88,16 @@ and advances only if:
      These are counted in `allowed_relational_change_count`;
    - every captured node that exists at `T` has no label that maps to a search
      projection kind (`Memory`, `Message`, `Entity`, `Source`, `SourceChunk`,
-     `Community`).
+     `Community`), unless that kind was declared with
+     `EmbeddedStoreOpenOptions::with_externally_owned_search_kinds` (#1814).
+     Deletions of externally owned nodes still record document deletions and
+     therefore still refuse the advance so catch-up can remove those documents.
+
+Incremental out-of-core catch-up (`catch_up_search_projection_with_batch_hydrator`)
+uses the same metadata-only selector advance whenever a hydrated batch reduces to
+zero search operations (for example, externally owned node updates or relational
+table changes whose hydrator emits no search rows) and the projection already
+has a durable source epoch at or below the batch's target epoch.
 
 Commits that create or update nodes of other labels pass, and so do
 additive schema statements, whose captures are empty since
