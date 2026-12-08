@@ -22,6 +22,8 @@ resolved Cargo dependency graph (`Cargo.lock`) or the Bazel `rust_library`
 target graph (`crates/*/BUILD.bazel`).
 """
 
+from __future__ import annotations
+
 from collections import deque
 import os
 from pathlib import Path

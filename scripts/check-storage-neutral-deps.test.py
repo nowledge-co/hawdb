@@ -15,6 +15,8 @@
 
 """Positive and negative controls for check-storage-neutral-deps.py."""
 
+from __future__ import annotations
+
 import importlib.util
 import os
 from pathlib import Path

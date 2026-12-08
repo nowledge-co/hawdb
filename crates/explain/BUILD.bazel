@@ -33,3 +33,11 @@ rust_test(
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
 )
+
+rust_test(
+    name = "hawdb_explain_api_compat_tests",
+    srcs = ["tests/storage_neutral_api_compat.rs"],
+    crate_root = "tests/storage_neutral_api_compat.rs",
+    edition = "2024",
+    deps = [":hawdb_explain"],
+)

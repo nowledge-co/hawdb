@@ -946,6 +946,7 @@ test_suite(
         ":hawdb_acl_capability_tests",
         ":hawdb_minimal_native_vector_boundary_test",
         ":hawdb_pgq_create_binder_tests",
+        ":hawdb_explain_public_api_compat_tests",
         ":hawdb_fallible_search_contract_tests",
         ":hawdb_fallible_search_contract_minimal_tests",
         ":hawdb_logical_dump_tests",
@@ -1049,6 +1050,21 @@ rust_test(
     srcs = ["tests/pgq_create_binder.rs"],
     edition = "2024",
     deps = [":hawdb"],
+)
+
+# Downstream compile-compatibility checks across the root facade and
+# storage-neutral/re-exported contracts.
+rust_test(
+    name = "hawdb_explain_public_api_compat_tests",
+    crate_root = "tests/explain_public_api_compat.rs",
+    srcs = ["tests/explain_public_api_compat.rs"],
+    edition = "2024",
+    deps = [
+        ":hawdb",
+        "//crates/executor:hawdb_executor",
+        "//crates/explain:hawdb_explain",
+        "//crates/storage:hawdb_storage",
+    ],
 )
 
 # External embedded-library consumer for the host-owned RSS policy contract.

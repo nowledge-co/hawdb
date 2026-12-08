@@ -39,6 +39,16 @@ pub struct ExplainOutput {
     pub statement_kind: &'static str,
 }
 
+/// Combined execution output, runtime profile, physical plan, and optimizer trace
+/// returned by `EXPLAIN ANALYZE`.
+///
+/// `TOutput` is parameterized so `hawdb-explain` stays independent of
+/// `hawdb-executor` and `hawdb-storage` (pre-1.0 breaking change from the
+/// earlier concrete `hawdb_explain::ExplainAnalyzeOutput` type). Downstream
+/// callers targeting the embedded database facade should use the concrete
+/// `hawdb::ExplainAnalyzeOutput` / `hawdb::api::ExplainAnalyzeOutput` alias, or
+/// instantiate `hawdb_explain::ExplainAnalyzeOutput<hawdb_executor::QueryOutput>`
+/// directly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExplainAnalyzeOutput<TOutput> {
     pub output: TOutput,
