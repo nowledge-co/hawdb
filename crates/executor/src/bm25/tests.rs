@@ -714,33 +714,35 @@ fn term_upper_bound_and_accumulated_bounds_stay_strict_under_extreme_floats() {
 
 #[test]
 fn wide_query_frequent_heap_updates_match_oracle_bit_for_bit() {
-    // 64 distinct terms with monotonically rising frequencies across 384 docs
-    // force frequent top-k heap floor updates across all 64 terms.
+    // Exercise both the inline u64 GroupMask path (<= 64 terms) and the wide
+    // word-packed GroupMask fallback (> 64 terms) with monotonically rising
+    // frequencies across 384 docs forcing frequent top-k heap floor updates.
     let documents = 384usize;
-    let term_count = 64usize;
-    let mut postings = vec![Vec::new(); term_count];
-    for ordinal in 0..documents as u64 {
-        let tf = 1 + (ordinal / 16);
-        for (term_idx, list) in postings.iter_mut().enumerate() {
-            if (ordinal as usize + term_idx).is_multiple_of(3) {
-                list.push((ordinal, tf));
+    for term_count in [64usize, 72usize] {
+        let mut postings = vec![Vec::new(); term_count];
+        for ordinal in 0..documents as u64 {
+            let tf = 1 + (ordinal / 16);
+            for (term_idx, list) in postings.iter_mut().enumerate() {
+                if (ordinal as usize + term_idx).is_multiple_of(3) {
+                    list.push((ordinal, tf));
+                }
             }
         }
+        let corpus = Corpus {
+            lengths: vec![32; documents],
+            keys: (0..documents as u64)
+                .map(|o| o.to_be_bytes().to_vec())
+                .collect(),
+            postings,
+        };
+        let query: Vec<usize> = (0..term_count).collect();
+        let mut rng = Rng(42 + term_count as u64);
+        let (top, _, _, _) = run_with_metrics(&corpus, &query, 10, 32, &mut rng, false);
+        assert_bit_exact(&top.hits, &corpus.oracle(&query, 10));
+        assert!(
+            top.stats.heap_insertions > 40,
+            "term_count={term_count}: expected frequent heap floor updates, got {}",
+            top.stats.heap_insertions
+        );
     }
-    let corpus = Corpus {
-        lengths: vec![32; documents],
-        keys: (0..documents as u64)
-            .map(|o| o.to_be_bytes().to_vec())
-            .collect(),
-        postings,
-    };
-    let query: Vec<usize> = (0..term_count).collect();
-    let mut rng = Rng(42);
-    let (top, _, _, _) = run_with_metrics(&corpus, &query, 10, 32, &mut rng, false);
-    assert_bit_exact(&top.hits, &corpus.oracle(&query, 10));
-    assert!(
-        top.stats.heap_insertions > 40,
-        "expected frequent heap floor updates, got {}",
-        top.stats.heap_insertions
-    );
 }
