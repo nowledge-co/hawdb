@@ -19,6 +19,7 @@ use crate::{
     RuntimeTaskContext, SearchProjectionCatchUpReport, SearchProjectionEpochAdvanceRefusal,
     SearchProjectionRebuildOptions,
 };
+use std::collections::BTreeSet;
 use std::path::Path;
 
 const SELECTOR: &str = "search_projection.out_of_core.manifest.hawdb";
@@ -797,6 +798,332 @@ fn concurrent_writers_never_slip_past_an_advance() {
         projection_epochs(&handle).1
     );
     assert_agrees_with_rebuild(&handle, &search, &root.join("rebuilt"));
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Externally owned search kinds (#1814): the host is the sole writer for their
+/// projection rows, so graph-only creates and property edits on those labels
+/// produce no derived search upserts and qualify for metadata-only epoch advance
+/// in both incremental and resident modes. Non-owned projected kinds and node
+/// deletions (which still emit `delete_document_ids` for externally owned kinds)
+/// must still be refused with `ProjectionChanged`.
+#[test]
+fn externally_owned_kinds_allow_upsert_advance_but_refuse_deletes_and_non_owned_kinds() {
+    let owned = BTreeSet::from([SearchProjectionKind::Memory]);
+
+    // 1. Incremental out-of-core path.
+    let (root, handle, _) = super::incremental_maintenance_fixture(
+        "epoch_advance_ext_owned_incremental",
+        IncrementalSearchMaintenanceOptions::default(),
+    );
+    create_corpus(&handle);
+    create_memories(&handle, &["m1"]);
+    let search = root.join("projection");
+    handle
+        .rebuild_out_of_core_search_projection(
+            &search,
+            SearchProjectionRebuildOptions::default(),
+            &mut GraphOnlySearchProjectionRebuild,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    drop(handle);
+
+    let inc_options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        search.clone(),
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds(owned.clone());
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(inc_options).unwrap();
+    let base_epoch = graph_epoch(&handle);
+    assert_eq!(
+        projection_epochs(&handle),
+        (Some(base_epoch), Some(base_epoch))
+    );
+
+    // Graph-only create and update on an externally owned kind (`Memory`) must
+    // advance metadata-only without rewriting or adding any content/mutation file.
+    handle
+        .query_with_report(
+            "CREATE (:Memory {id: 'ext1', title: 'ext', content: 'host owned', space_id: 'default'})",
+        )
+        .unwrap();
+    handle
+        .query_with_report(
+            "MATCH (m:Memory {id: 'ext1'}) SET m.title = 'ext updated', m.access_count = 3",
+        )
+        .unwrap();
+    let target = graph_epoch(&handle);
+    assert_eq!(target, base_epoch + 2);
+    let before = files(&search);
+    let counts_before = handle.search_projection_segment_counts().unwrap().unwrap();
+    let report = handle
+        .advance_search_projection_source_epoch(target)
+        .unwrap();
+    assert_metadata_only(&before, &files(&search), &report);
+    assert_eq!(report.source_graph_commit_epoch_before, base_epoch);
+    assert_eq!(report.source_graph_commit_epoch_after, target);
+    assert_eq!(report.checked_change_log_entries, 2);
+    let counts_after = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert_eq!(counts_after.generation(), counts_before.generation() + 1);
+    assert_eq!(counts_after.segment_count(), counts_before.segment_count());
+    assert_eq!(
+        counts_after.segments_by_level(),
+        counts_before.segments_by_level()
+    );
+    assert_eq!(counts_after.total_bytes(), counts_before.total_bytes());
+    assert_eq!(
+        counts_after.document_count(),
+        counts_before.document_count()
+    );
+    assert_eq!(projection_epochs(&handle), (Some(target), Some(target)));
+
+    // Negative control 1: a non-owned projected kind (`Entity`) is still refused.
+    handle
+        .query_with_report("CREATE (:Entity {id: 'e1', name: 'HawDB', space_id: 'default'})")
+        .unwrap();
+    let unchanged = files(&search);
+    let error = handle
+        .advance_search_projection_source_epoch(graph_epoch(&handle))
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        SearchProjectionEpochAdvanceRefusal::ProjectionChanged
+    );
+    assert!(error.to_string().contains("entity:e1"), "{error}");
+    assert_eq!(files(&search), unchanged);
+
+    catch_up(&handle).unwrap();
+    let after_entity = graph_epoch(&handle);
+    assert_eq!(projection_epochs(&handle).1, Some(after_entity));
+
+    // Negative control 2: deleting an externally owned node still records
+    // `delete_document_ids` and MUST still refuse epoch advance (#1814).
+    handle
+        .query_with_report("MATCH (m:Memory {id: 'ext1'}) DETACH DELETE m")
+        .unwrap();
+    let unchanged = files(&search);
+    let error = handle
+        .advance_search_projection_source_epoch(graph_epoch(&handle))
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        SearchProjectionEpochAdvanceRefusal::ProjectionChanged
+    );
+    assert!(error.to_string().contains("memory:ext1"), "{error}");
+    assert_eq!(files(&search), unchanged);
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+
+    // 2. Resident projection path with externally owned `Memory`.
+    let root = unique_embedded_store_test_dir("epoch_advance_ext_owned_resident");
+    let search = root.join("search");
+    let res_options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        search.clone(),
+        GraphMode::WritableCutover,
+    )
+    .with_externally_owned_search_kinds(owned);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(res_options).unwrap();
+    create_corpus(&handle);
+    handle
+        .query_with_report("CREATE (:Entity {id: 'e0', name: 'Seed', space_id: 'default'})")
+        .unwrap();
+    {
+        let mut store = handle.write_store().unwrap();
+        let store = &mut *store;
+        store
+            .graph
+            .database()
+            .rebuild_search_projection(
+                store.search_projection.as_mut().unwrap().index_mut(),
+                SearchRebuildOptions::default(),
+            )
+            .unwrap();
+    }
+    // Seed large enough content files in the resident snapshot for `assert_metadata_only`.
+    let rows = (0..300)
+        .map(|number| SearchProjectionRow {
+            kind: SearchProjectionKind::Memory,
+            external_id: format!("host{number:03}"),
+            title: format!("host memory {number}"),
+            body: "host-owned memory content that checkpoint would rewrite ".repeat(8),
+            embedding: None,
+            source_id: None,
+            metadata: BTreeMap::from([("space_id".to_string(), "default".to_string())]),
+        })
+        .collect::<Vec<_>>();
+    handle
+        .apply_initial_import_projection_delta_and_checkpoint(
+            SearchProjectionDelta {
+                upserts: rows,
+                deletes: Vec::new(),
+                max_operations: None,
+                source_graph_commit_epoch: None,
+            },
+            graph_epoch(&handle),
+        )
+        .unwrap();
+    let res_base = graph_epoch(&handle);
+    handle
+        .query_with_report(
+            "CREATE (:Memory {id: 'res_ext', title: 'res', content: 'host owned', space_id: 'default'})",
+        )
+        .unwrap();
+    let res_target = graph_epoch(&handle);
+    let before = files(&search);
+    let report = handle
+        .advance_search_projection_source_epoch(res_target)
+        .unwrap();
+    assert_metadata_only(&before, &files(&search), &report);
+    assert_eq!(report.source_graph_commit_epoch_before, res_base);
+    assert_eq!(report.source_graph_commit_epoch_after, res_target);
+
+    // Deleting an externally owned node on the resident path still refuses.
+    handle
+        .query_with_report("MATCH (m:Memory {id: 'res_ext'}) DETACH DELETE m")
+        .unwrap();
+    let error = handle
+        .advance_search_projection_source_epoch(graph_epoch(&handle))
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        SearchProjectionEpochAdvanceRefusal::ProjectionChanged
+    );
+    drop(handle);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Incremental catch-up whose filtered graph+relational delta has zero
+/// operations must advance via the metadata-only selector fast path instead of
+/// publishing an empty incremental mutation run.
+#[test]
+fn incremental_catch_up_empty_delta_uses_metadata_only_epoch_advance() {
+    let (root, handle, _) = super::incremental_maintenance_fixture(
+        "catch_up_empty_delta_fast_path",
+        IncrementalSearchMaintenanceOptions::default(),
+    );
+    create_corpus(&handle);
+    create_memories(&handle, &["m1"]);
+    let search = root.join("projection");
+    handle
+        .rebuild_out_of_core_search_projection(
+            &search,
+            SearchProjectionRebuildOptions::default(),
+            &mut GraphOnlySearchProjectionRebuild,
+            RuntimeTaskContext::default(),
+        )
+        .unwrap();
+    drop(handle);
+
+    let options = EmbeddedStoreOpenOptions::with_search_projection(
+        root.join("graph"),
+        search.clone(),
+        GraphMode::WritableCutover,
+    )
+    .with_incremental_search_maintenance(IncrementalSearchMaintenanceOptions::default())
+    .with_externally_owned_search_kinds([SearchProjectionKind::Memory]);
+    let (handle, _) = EmbeddedStoreHandle::open_with_options(options).unwrap();
+    sql(
+        &handle,
+        "CREATE TABLE thread_messages (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+    );
+    handle.settle_pending_schema_checkpoints().unwrap();
+    catch_up(&handle).unwrap();
+
+    let base_epoch = graph_epoch(&handle);
+    assert_eq!(
+        projection_epochs(&handle),
+        (Some(base_epoch), Some(base_epoch))
+    );
+    let counts_before = handle.search_projection_segment_counts().unwrap().unwrap();
+    let files_before = files(&search);
+
+    // Commit 1: externally owned `Memory` property edit (filtered to 0 upserts).
+    // Commit 2: relational table write whose host hydrator emits 0 search ops.
+    // Commit 3: non-projection bookkeeping label write.
+    handle
+        .query_with_report("MATCH (m:Memory {id: 'm1'}) SET m.title = 'host-owned edit'")
+        .unwrap();
+    sql(
+        &handle,
+        "INSERT INTO thread_messages (id, body) VALUES ('tm-1', 'no search op')",
+    );
+    import_state_commits(&handle, 1);
+
+    let target_epoch = graph_epoch(&handle);
+    assert!(target_epoch > base_epoch);
+
+    let report = handle
+        .catch_up_search_projection_with_batch_hydrator(64, 64, 8, |_snapshot, batch| {
+            let processed = batch
+                .relational_primary_key_changes()
+                .iter()
+                .map(|table| table.primary_keys.len())
+                .sum();
+            Ok(SearchProjectionRelationalDelta {
+                delta: SearchProjectionDelta::default(),
+                processed_primary_key_count: processed,
+            })
+        })
+        .unwrap();
+    assert_eq!(report.applied_batch_count, 1);
+    assert_eq!(
+        projection_epochs(&handle),
+        (Some(target_epoch), Some(target_epoch))
+    );
+
+    // Zero new segments, zero new mutation runs, and every non-selector file
+    // kept its exact inode and length.
+    let counts_after = handle.search_projection_segment_counts().unwrap().unwrap();
+    assert_eq!(counts_after.generation(), counts_before.generation() + 1);
+    assert_eq!(counts_after.segment_count(), counts_before.segment_count());
+    assert_eq!(
+        counts_after.segments_by_level(),
+        counts_before.segments_by_level()
+    );
+    assert_eq!(counts_after.total_bytes(), counts_before.total_bytes());
+    assert_eq!(
+        counts_after.document_count(),
+        counts_before.document_count()
+    );
+    // Also verify the manifest has zero mutation runs added by empty catch-up.
+    let manifest_text = std::fs::read_to_string(search.join(SELECTOR)).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+    assert_eq!(
+        manifest_json["mutation_runs"]
+            .as_array()
+            .map_or(0, Vec::len),
+        0,
+        "empty catch-up delta must not add mutation runs: {manifest_text}"
+    );
+    let files_after = files(&search);
+    assert_eq!(
+        files_before.keys().collect::<Vec<_>>(),
+        files_after.keys().collect::<Vec<_>>(),
+        "empty catch-up delta must not create new generation or mutation files"
+    );
+    for (name, entry) in &files_before {
+        if name != SELECTOR {
+            assert_eq!(&files_after[name], entry, "{name} was rewritten");
+        }
+    }
+
+    // Subsequent non-empty catch-up (`Entity` create) still applies cleanly on
+    // top of the metadata-only advanced selector and passes cleanup verification.
+    handle
+        .query_with_report("CREATE (:Entity {id: 'e-after', name: 'After', space_id: 'default'})")
+        .unwrap();
+    let entity_epoch = graph_epoch(&handle);
+    catch_up(&handle).unwrap();
+    assert_eq!(
+        projection_epochs(&handle),
+        (Some(entity_epoch), Some(entity_epoch))
+    );
+    assert_cleanup_verifies(&handle, &search);
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }

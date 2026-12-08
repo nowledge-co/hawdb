@@ -107,19 +107,42 @@ impl DurableStore {
                         HawDBError::StorageIntegrity("checkpoint suffix epoch overflow".into())
                     })?;
                     let payload = encode_binary_wal_record(&entry, epoch)?;
-                    let framed = frame_binary_wal_record(
-                        prepared.generation,
-                        &payload,
-                        bytes - WAL_BINARY_FILE_HEADER_BYTES as u64,
-                    );
-                    output.write_all(&framed)?;
-                    bytes = bytes.checked_add(framed.len() as u64).ok_or_else(|| {
-                        HawDBError::Storage("checkpoint suffix byte count overflow".into())
-                    })?;
-                    if self.max_wal_bytes.is_some_and(|limit| bytes > limit) {
-                        return Err(HawDBError::Storage(
-                            "reframed checkpoint suffix exceeds the configured WAL budget".into(),
-                        ));
+                    let chunks = match crate::wal::binary::split_encoded_batch_into_chunks(
+                        payload,
+                        self.max_record_bytes,
+                    ) {
+                        Ok(crate::wal::binary::EncodedWalCommit::SingleRecord(record)) => {
+                            vec![record]
+                        }
+                        Ok(crate::wal::binary::EncodedWalCommit::ChunkedRecords(records)) => {
+                            records
+                        }
+                        Err((requested, maximum)) => {
+                            return Err(HawDBError::WalRecordLimitExceeded(Box::new(
+                                hawdb_core::WalRecordLimitError {
+                                    limit: hawdb_core::WalRecordLimit::RecordBytes,
+                                    requested: u64::try_from(requested).unwrap_or(u64::MAX),
+                                    maximum: u64::try_from(maximum).unwrap_or(u64::MAX),
+                                },
+                            )));
+                        }
+                    };
+                    for chunk in chunks {
+                        let framed = frame_binary_wal_record(
+                            prepared.generation,
+                            &chunk,
+                            bytes - WAL_BINARY_FILE_HEADER_BYTES as u64,
+                        );
+                        output.write_all(&framed)?;
+                        bytes = bytes.checked_add(framed.len() as u64).ok_or_else(|| {
+                            HawDBError::Storage("checkpoint suffix byte count overflow".into())
+                        })?;
+                        if self.max_wal_bytes.is_some_and(|limit| bytes > limit) {
+                            return Err(HawDBError::Storage(
+                                "reframed checkpoint suffix exceeds the configured WAL budget"
+                                    .into(),
+                            ));
+                        }
                     }
                     expected_lsn = expected_lsn.checked_add(1).ok_or_else(|| {
                         HawDBError::StorageIntegrity("checkpoint suffix LSN overflow".into())

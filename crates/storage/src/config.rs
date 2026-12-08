@@ -82,7 +82,12 @@ pub const DEFAULT_SEGMENT_CACHE_CAPACITY_BYTES: u64 = 256 * 1024 * 1024;
 /// non-evictable descriptor manifests from consuming the storage cache or the
 /// process memory budget before a query is admitted.
 pub const DEFAULT_MAX_GRAPH_MANIFEST_OPEN_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+/// Automatic residency crossover in encoded canonical checkpoint bytes.
+///
+/// Format v10 compact canonical segments are roughly 2x smaller on disk than v9
+/// for the same in-memory graph, so 32 MiB keeps the materialized RAM crossover
+/// comparable to v9's 64 MiB default.
+pub const DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Canonical checkpoint representation selected for new generations.

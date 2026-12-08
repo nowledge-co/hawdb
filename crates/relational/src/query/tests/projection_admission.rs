@@ -361,3 +361,120 @@ fn ordinary_projection_preserves_nulls_duplicates_and_exact_payload_limits() {
     assert_eq!(result.rows.len(), 1);
     assert_eq!(ledger.snapshot().used_bytes, 0);
 }
+
+#[test]
+fn streaming_scan_variable_width_in_list_falls_back_under_small_budget() {
+    let mut state = RelationalState::default();
+    let hit = format!("hit-{}", "x".repeat(4096));
+    let miss = format!("miss-{}", "y".repeat(4096));
+    let create = compile_relational_statement_sql(
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, tag TEXT)",
+        &[],
+        &state,
+    )
+    .unwrap();
+    state = state
+        .stage_transaction(create, Default::default(), Default::default())
+        .unwrap();
+    let empty_state = state.clone();
+
+    let insert = compile_relational_statement_sql(
+        "INSERT INTO items (id, tag) VALUES (1, $1), (2, $2), (3, NULL)",
+        &[Value::String(hit.clone()), Value::String(miss.clone())],
+        &state,
+    )
+    .unwrap();
+    state = state
+        .stage_transaction(insert, Default::default(), Default::default())
+        .unwrap();
+
+    // 16 x 4 KiB = 64 KiB of IN constants, far above the 8 KiB query budget.
+    let mut params: Vec<Value> = (0..15)
+        .map(|i| Value::String(format!("other-{i:02}-{}", "z".repeat(4096))))
+        .collect();
+    params.push(Value::String(hit));
+    let placeholders = (1..=16)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql_in = format!("SELECT id FROM items WHERE tag IN ({placeholders}, NULL)");
+    let sql_not_in = format!("SELECT id FROM items WHERE tag NOT IN ({placeholders}, NULL)");
+    let sql_not_in_no_null = format!("SELECT id FROM items WHERE tag NOT IN ({placeholders})");
+
+    // 32 KiB exceeds prepared-query overhead (12 KiB) while staying well below
+    // the 64 KiB variable-width IN list, forcing linear InList fallback.
+    let tight_memory = hawdb_executor::ExecutionMemoryConfig {
+        query_memory_bytes: NonZeroUsize::new(32 * 1024).unwrap(),
+        blocking_operator_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        batch_payload_bytes: NonZeroUsize::new(8 * 1024).unwrap(),
+        batch_rows: NonZeroUsize::new(16).unwrap(),
+        ..Default::default()
+    };
+
+    // Empty table under tight budget must not allocate an unaccounted IN set.
+    let empty_output = execute_relational_query_sql_with_runtime(
+        &sql_in,
+        &params,
+        &empty_state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        ),
+        batched_index_join_limits(),
+        &tight_memory,
+        None,
+    )
+    .unwrap();
+    assert!(empty_output.rows.is_empty());
+
+    let in_output = execute_relational_query_sql_with_runtime(
+        &sql_in,
+        &params,
+        &state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        ),
+        batched_index_join_limits(),
+        &tight_memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        in_output.rows,
+        vec![Row::from([("id".into(), Value::Int(1))])]
+    );
+
+    let not_in_output = execute_relational_query_sql_with_runtime(
+        &sql_not_in,
+        &params,
+        &state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        ),
+        batched_index_join_limits(),
+        &tight_memory,
+        None,
+    )
+    .unwrap();
+    assert!(not_in_output.rows.is_empty());
+
+    let not_in_no_null_output = execute_relational_query_sql_with_runtime(
+        &sql_not_in_no_null,
+        &params,
+        &state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::<crate::RelationalMaterializedReader>::Materialized,
+            RelationalRowReadMode::<crate::RelationalMaterializedReader>::CanonicalMemory,
+        ),
+        batched_index_join_limits(),
+        &tight_memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        not_in_no_null_output.rows,
+        vec![Row::from([("id".into(), Value::Int(2))])]
+    );
+}

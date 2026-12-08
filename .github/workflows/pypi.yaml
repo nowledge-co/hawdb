@@ -1,8 +1,6 @@
 name: Publish Python to PyPI
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -14,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pypi-${{ github.event.release.tag_name || inputs.tag }}
+  group: pypi-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -40,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: refs/tags/${{ github.event.release.tag_name || inputs.tag }}
+          ref: refs/tags/${{ inputs.tag }}
           path: release-source
           fetch-depth: 0
           persist-credentials: false
@@ -50,7 +48,7 @@ jobs:
       - name: Validate the release tag and source
         id: release
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          RELEASE_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$RELEASE_TAG" --json isDraft --jq 'if .isDraft then error("draft release") else . end'

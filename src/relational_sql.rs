@@ -4355,7 +4355,10 @@ mod tests {
                      ('doc-3', 'owner-b', 'body-3')",
                 )
                 .expect("insert join documents");
-            for id in 0..16 {
+            // Enough non-matching rows that an indexed probe over 3 outer keys
+            // stays cheaper than scanning all of `join_documents` for HashJoin
+            // while still fitting in one checkpoint page.
+            for id in 0..64 {
                 database
                     .query_sql_with_params(
                         "INSERT INTO join_documents (id, owner, body) VALUES ($1, $2, 'unused')",

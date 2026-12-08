@@ -116,7 +116,7 @@ fn plans_stable_buckets_and_parts() {
 
 #[test]
 fn splits_oversized_buckets_into_contiguous_parts() {
-    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 22 * 2) as u64;
+    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 12 * 2) as u64;
     let plan = plan_records(
         CheckpointBlockKind::CanonicalRelationships,
         &[(0, b"0123456789"), (1, b"0123456789"), (2, b"0123456789")],
@@ -157,7 +157,7 @@ fn single_record_may_exceed_the_soft_target() {
     let encoded = plan.blocks()[0].encoded();
     assert_eq!(
         encoded.len() as u64,
-        (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES) as u64 + 12 + payload.len() as u64
+        (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES) as u64 + 3 + payload.len() as u64
     );
     assert!(encoded.len() as u64 > target);
     assert!(encoded.len() as u64 <= MAX_CHECKPOINT_BLOCK_BYTES);
@@ -167,7 +167,7 @@ fn single_record_may_exceed_the_soft_target() {
 #[test]
 fn enforces_the_exact_maximum_record_size() {
     let max_payload =
-        MAX_CHECKPOINT_BLOCK_BYTES as usize - BLOCK_HEADER_BYTES - BLOCK_DIGEST_BYTES - 12;
+        MAX_CHECKPOINT_BLOCK_BYTES as usize - BLOCK_HEADER_BYTES - BLOCK_DIGEST_BYTES - 5;
     let payload = vec![0x5a; max_payload];
     let plan = plan_records(
         CheckpointBlockKind::CanonicalNodes,
@@ -495,7 +495,7 @@ fn streams_blocks_without_draining_the_input() {
 
 #[test]
 fn keeps_only_one_part_in_flight() {
-    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 22 * 2) as u64;
+    let target = (BLOCK_HEADER_BYTES + BLOCK_DIGEST_BYTES + 12 * 2) as u64;
     let mut planner = CheckpointBlockPlanner::new(
         CheckpointBlockKind::CanonicalRelationships,
         [
