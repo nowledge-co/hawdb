@@ -163,9 +163,14 @@ fn property_projection_early_exit_skips_trailing_blocks_stops_mid_block_and_skip
         .unwrap();
     assert_eq!(first_only, vec![1]);
     assert_eq!(stop_control, CanonicalScanControl::Stop);
+    assert_eq!(eq_report.blocks_read, 1);
     assert_eq!(stop_report.blocks_read, 1);
     assert_eq!(stop_report.candidates_returned, 1);
-    assert_eq!(stop_report.entries_decoded, 10);
+    assert_eq!(stop_report.entries_decoded, eq_report.entries_decoded);
+    assert!(
+        stop_report.entries_decoded > stop_report.candidates_returned,
+        "selected block should decode trailing entries after Stop for full structural validation"
+    );
 
     // 3. String range scan stops past upper bound.
     let lower = (Value::String("str-0005".to_string()), true);
