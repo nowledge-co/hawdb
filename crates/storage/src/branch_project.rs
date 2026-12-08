@@ -234,6 +234,23 @@ impl CapturedProject {
         self.with_locked_catalog(|_, _, catalog| Ok(catalog))
     }
 
+    /// Reads the ready catalog without creating a missing metadata lock file.
+    /// If the lock file already exists, acquires it read-only and waits within
+    /// the same bound as [`Self::locked_catalog`].
+    pub(crate) fn locked_catalog_read_only(&self) -> Result<branch_catalog::Catalog> {
+        let _descriptor_operation = self.files.io_context().internal_operation()?;
+        let context = self.files.io_context();
+        let branches = self.root.open_directory(&context, BRANCH_DIRECTORY)?;
+        let _lease = acquire_catalog_metadata_waiting_read_only(&branches)?;
+        if read_captured_selector(&self.root, &context)? != self.selector {
+            return Err(integrity("published project identity changed"));
+        }
+        let catalog =
+            branch_catalog::read_catalog_file(branches.open_child(&context, CATALOG_FILE)?)?;
+        validate_ready_catalog(self.selector, &catalog)?;
+        Ok(catalog)
+    }
+
     pub(crate) fn allocation_identity(&self) -> ProjectSelector {
         self.selector
     }
@@ -636,6 +653,23 @@ pub fn with_catalog_lock_wait<T>(
 /// Takes the catalog metadata lock, waiting for a holder within the bound
 /// described by [`with_catalog_lock_wait`]. No other lock is taken here.
 fn acquire_catalog_metadata_waiting(branches: &SourceDirectory) -> Result<CatalogMetadataLease> {
+    acquire_catalog_metadata_waiting_with(branches, || {
+        CatalogMetadataLease::acquire_captured(branches)
+    })
+}
+
+fn acquire_catalog_metadata_waiting_read_only(
+    branches: &SourceDirectory,
+) -> Result<Option<CatalogMetadataLease>> {
+    acquire_catalog_metadata_waiting_with(branches, || {
+        CatalogMetadataLease::acquire_captured_read_only(branches)
+    })
+}
+
+fn acquire_catalog_metadata_waiting_with<T>(
+    _branches: &SourceDirectory,
+    mut try_acquire: impl FnMut() -> io::Result<T>,
+) -> Result<T> {
     let task = CATALOG_LOCK_TASK.with(|task| task.borrow().clone());
     let stopped = |task: &Option<hawdb_core::RuntimeTaskContext>| {
         task.as_ref().map_or(Ok(()), |task| {
@@ -646,7 +680,7 @@ fn acquire_catalog_metadata_waiting(branches: &SourceDirectory) -> Result<Catalo
     let mut bound = None;
     let mut pause = std::time::Duration::from_millis(1);
     loop {
-        match CatalogMetadataLease::acquire_captured(branches) {
+        match try_acquire() {
             Ok(lease) => return Ok(lease),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error.into()),
