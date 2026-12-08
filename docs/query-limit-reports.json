@@ -4,6 +4,7 @@
     "src",
     "crates/core/src",
     "crates/executor/src",
+    "crates/plan-cypher/src",
     "crates/search/src",
     "crates/relational/src",
     "crates/vector-projection/src",
@@ -24,7 +25,16 @@
       "kind": "field",
       "path": "crates/executor/src/graph.rs",
       "name": "truncation_reason",
-      "count": 2,
+      "count": 1,
+      "classification": "resource_failure",
+      "stage": "graph-expansion",
+      "rationale": "Candidate/payload admission returns typed errors; a successful expansion has no truncation reason."
+    },
+    {
+      "kind": "field",
+      "path": "crates/plan-cypher/src/execution_reports.rs",
+      "name": "truncation_reason",
+      "count": 1,
       "classification": "resource_failure",
       "stage": "graph-expansion",
       "rationale": "Candidate/payload admission returns typed errors; a successful expansion has no truncation reason."
@@ -229,7 +239,7 @@
     },
     {
       "kind": "enum",
-      "path": "crates/executor/src/graph.rs",
+      "path": "crates/plan-cypher/src/execution_reports.rs",
       "name": "GraphExpansionTruncationReason",
       "variants": [
         "CandidateLimit",
