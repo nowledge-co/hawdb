@@ -529,12 +529,11 @@ name = "hawdb-explain"
 version = "0.46.0"
 dependencies = [
  "hawdb-core",
- "hawdb-executor",
  "hawdb-optimizer",
  "hawdb-plan-cache",
  "hawdb-plan-cypher",
  "hawdb-qos",
- "hawdb-storage",
+ "hawdb-storage-contracts",
  "unicode-width",
 ]
 
@@ -774,6 +773,7 @@ dependencies = [
  "hawdb-core",
  "hawdb-integrity",
  "hawdb-qos",
+ "hawdb-storage-contracts",
  "hawdb-telemetry",
  "libc",
  "memmap2",
@@ -781,6 +781,14 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hawdb-storage-contracts"
+version = "0.46.0"
+dependencies = [
+ "hawdb-core",
+ "hawdb-integrity",
 ]
 
 [[package]]

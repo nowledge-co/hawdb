@@ -134,6 +134,7 @@ members = [
   "crates/sql",
   "crates/sql-syntax",
   "crates/storage",
+  "crates/storage-contracts",
   "crates/system-sql",
   "crates/telemetry",
   "crates/runtime-tokio",

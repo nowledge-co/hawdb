@@ -72,6 +72,7 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/sql",
     "crates/sql-syntax",
     "crates/storage",
+    "crates/storage-contracts",
     "crates/system-sql",
     "crates/telemetry",
     "crates/util",
@@ -108,6 +109,26 @@ sh_test(
     size = "small",
     srcs = ["scripts/check-cargo-bazel-package-parity.test.sh"],
     data = ["scripts/check-cargo-bazel-package-parity.sh"],
+)
+
+sh_test(
+    name = "storage_neutral_deps_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.py"],
+    data = [
+        "BUILD.bazel",
+        "Cargo.lock",
+    ] + [
+        "//%s:BUILD.bazel" % package
+        for package in _CARGO_WORKSPACE_PACKAGES
+    ],
+)
+
+sh_test(
+    name = "storage_neutral_deps_script_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.test.py"],
+    data = ["scripts/check-storage-neutral-deps.py"],
 )
 
 sh_test(
@@ -148,6 +169,7 @@ sh_test(
         "docs/query-limit-reports.json",
         "//crates/core:query_limit_inventory_sources",
         "//crates/executor:query_limit_inventory_sources",
+        "//crates/plan-cypher:query_limit_inventory_sources",
         "//crates/search:query_limit_inventory_sources",
         "//crates/relational:query_limit_inventory_sources",
         "//crates/vector-projection:query_limit_inventory_sources",
@@ -935,6 +957,7 @@ test_suite(
         ":hawdb_acl_capability_tests",
         ":hawdb_minimal_native_vector_boundary_test",
         ":hawdb_pgq_create_binder_tests",
+        ":hawdb_explain_public_api_compat_tests",
         ":hawdb_fallible_search_contract_tests",
         ":hawdb_fallible_search_contract_minimal_tests",
         ":hawdb_logical_dump_tests",
@@ -1038,6 +1061,21 @@ rust_test(
     srcs = ["tests/pgq_create_binder.rs"],
     edition = "2024",
     deps = [":hawdb"],
+)
+
+# Downstream compile-compatibility checks across the root facade and
+# storage-neutral/re-exported contracts.
+rust_test(
+    name = "hawdb_explain_public_api_compat_tests",
+    crate_root = "tests/explain_public_api_compat.rs",
+    srcs = ["tests/explain_public_api_compat.rs"],
+    edition = "2024",
+    deps = [
+        ":hawdb",
+        "//crates/executor:hawdb_executor",
+        "//crates/explain:hawdb_explain",
+        "//crates/storage:hawdb_storage",
+    ],
 )
 
 # External embedded-library consumer for the host-owned RSS policy contract.
