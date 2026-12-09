@@ -63,6 +63,9 @@ struct PreparationPlan {
     // Completed plan buffers can outlive the execution attempt. Keep its
     // memory controller alive; this context is never executed after pause.
     memory_owner: Option<crate::background::CheckpointWorkContext>,
+    // Optional owner slot reporting the exact `.checkpoint.<gen>.prepare`
+    // directory created by this preparation (#2274).
+    staging_slot: Option<Arc<std::sync::Mutex<Option<PathBuf>>>>,
     // Drop the owned writers/readers before cleaning the private generation.
     stage: Option<PreparationStage>,
 }
@@ -74,6 +77,8 @@ struct PreparationStage {
     path: PathBuf,
     armed: bool,
     unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
+    // Last: Drop::drop discards `path` before this lease clears the slot.
+    staging_lease: Option<durable::StagedDirectoryLease>,
 }
 
 impl Drop for PreparationStage {
@@ -87,6 +92,14 @@ impl Drop for PreparationStage {
 }
 
 impl CheckpointPreparation {
+    /// Attaches a custody slot that records the exact `.checkpoint.<gen>.prepare`
+    /// directory path once created and clears it only after publication or
+    /// discard removes that directory (#2274).
+    #[doc(hidden)]
+    pub fn attach_staging_slot(&mut self, slot: Arc<std::sync::Mutex<Option<PathBuf>>>) {
+        self.plan.staging_slot = Some(slot);
+    }
+
     /// Identity of the immutable source captured before any preparation work.
     pub fn source_identity(&self) -> CheckpointSourceIdentity {
         self.source
@@ -1330,13 +1343,21 @@ impl GraphStore {
             } else {
                 None
             };
-            let path = durable.prepare_checkpoint_staging(generation)?;
+            let (path, staging_lease) = if let Some(slot) = plan.staging_slot.as_ref() {
+                let (path, lease) = durable::StagedDirectoryLease::create_with(slot, || {
+                    durable.prepare_checkpoint_staging(generation)
+                })?;
+                (path, Some(lease))
+            } else {
+                (durable.prepare_checkpoint_staging(generation)?, None)
+            };
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
                 path,
                 armed: true,
                 unpublished,
+                staging_lease,
             });
         }
         let stage = plan.stage.as_ref().expect("owned preparation generation");
@@ -1838,15 +1859,14 @@ impl GraphStore {
                     append: append_report.generation_artifacts,
                 },
                 staging_path: staging_path.clone(),
+                staging_lease: None,
             })
         });
         match prepared {
-            Ok(prepared) => {
-                plan.stage
-                    .as_mut()
-                    .expect("owned preparation generation")
-                    .armed = false;
-                plan.stage = None;
+            Ok(mut prepared) => {
+                let mut stage = plan.stage.take().expect("owned preparation generation");
+                stage.armed = false;
+                prepared.staging_lease = stage.staging_lease.take();
                 Ok(Some(prepared))
             }
             Err(crate::background::CheckpointOperationError::Work(error)) => {

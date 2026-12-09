@@ -232,6 +232,54 @@ pub(super) struct ObjectReclamationDebt {
 pub(super) use hawdb_storage::checkpoint::CheckpointImage;
 
 #[derive(Debug)]
+pub(super) struct StagedDirectoryLease {
+    slot: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl StagedDirectoryLease {
+    /// Runs atomic staging-directory creation while holding the custody slot
+    /// mutex and publishes custody only after creation succeeds (#2274).
+    ///
+    /// Holding the slot mutex across `create()` prevents both races:
+    /// - If a leaked same-generation `.checkpoint.<gen>.prepare` already
+    ///   exists, `create()` fails and the slot stays `None` throughout, so a
+    ///   scanner can never attribute that leaked directory to this owner.
+    /// - If `create()` succeeds, any scanner sampling the slot after seeing
+    ///   the new directory on disk blocks until `Some(reported)` is stored,
+    ///   preventing unreported-creation false positives.
+    pub(super) fn create_with<F, E>(
+        slot: &Arc<std::sync::Mutex<Option<PathBuf>>>,
+        create: F,
+    ) -> std::result::Result<(PathBuf, Self), E>
+    where
+        F: FnOnce() -> std::result::Result<PathBuf, E>,
+    {
+        let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+        let path = create()?;
+        let reported = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        *guard = Some(reported.clone());
+        drop(guard);
+        Ok((
+            path,
+            Self {
+                slot: Arc::clone(slot),
+                path: reported,
+            },
+        ))
+    }
+}
+
+impl Drop for StagedDirectoryLease {
+    fn drop(&mut self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.as_ref() == Some(&self.path) {
+            *guard = None;
+        }
+    }
+}
+
+#[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedCheckpoint {
     pub(super) reclamation_work: crate::background::CheckpointWorkContext,
@@ -258,6 +306,8 @@ pub struct PreparedCheckpoint {
     pub(super) relational_row_compaction_report: Option<super::RelationalRowPageCompactionReport>,
     pub(super) manifest_artifacts: CheckpointManifestArtifacts,
     pub(super) staging_path: PathBuf,
+    // Last: cleared only after publication or discard removes staging_path.
+    pub(super) staging_lease: Option<StagedDirectoryLease>,
 }
 
 pub(super) use hawdb_storage::derived_repair::DerivedArtifactBuildConfig;
