@@ -38,6 +38,7 @@ struct PoolOccupancy {
 }
 
 impl PoolOccupancy {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn new(pool_threads: usize) -> Self {
         Self {
             state: CachePadded(AtomicUsize::new(0)),

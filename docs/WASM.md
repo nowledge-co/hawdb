@@ -265,8 +265,8 @@ console errors. JavaScript regressions (Node.js 22 or newer, owned by
 available with:
 
 ```sh
-cargo test --locked -p hawdb --no-default-features --lib logical_dump::
-cargo test --locked -p hawdb --no-default-features --example wasm_playground
+cargo test --locked -p hawdb --no-default-features --features test-zstd --lib logical_dump::
+cargo test --locked -p hawdb --no-default-features --features test-zstd --example wasm_playground
 bazel test //:hawdb_wasm_playground_bridge_tests //:hawdb_in_memory_portable_tests //:wasm_playground_package_script_test
 node --test examples/wasm-playground/worker.test.js
 python3 scripts/package-wasm-playground.test.py -v
@@ -326,7 +326,7 @@ Use the repository's pinned Rust toolchain and lockfile:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo build --locked -p hawdb --lib --no-default-features --target wasm32-unknown-unknown
+cargo build --locked -p hawdb --lib --no-default-features --features test-zstd --target wasm32-unknown-unknown
 ```
 
 This builds a Rust library for a consuming WASM package; the consumer owns its
@@ -363,7 +363,7 @@ Install the CLI version matching wasm-bindgen in `Cargo.lock` (currently
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   WASM_BINDGEN_USE_BROWSER=1 \
-  cargo test --locked -p hawdb --no-default-features \
+  cargo test --locked -p hawdb --no-default-features --features test-zstd \
     --target wasm32-unknown-unknown --test in_memory_portable
 ```
 
@@ -372,7 +372,7 @@ path. This is a runtime smoke test, not a comprehensive cross-browser promise.
 The common tests also run natively:
 
 ```sh
-cargo test --locked -p hawdb --no-default-features --test in_memory_portable
+cargo test --locked -p hawdb --no-default-features --features test-zstd --test in_memory_portable
 bazel test //:hawdb_in_memory_portable_tests
 ```
 
@@ -385,7 +385,7 @@ preserves the target-default allocator coverage in `in_memory_portable`.
 ```sh
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   WASM_BINDGEN_USE_BROWSER=1 \
-  cargo test --locked -p hawdb --no-default-features \
+  cargo test --locked -p hawdb --no-default-features --features test-zstd \
     --target wasm32-unknown-unknown --test host_allocator
 ```
 
@@ -409,7 +409,8 @@ native regression or recovery coverage.
   background maintenance, Tokio, and multi-tab writers are outside this target.
   The playground's optional OPFS mode persists portable `HWDUMP01` logical-dump
   snapshots across reloads for a single writer tab via Web Locks and is not a
-  native power-loss durability guarantee. Use `--no-default-features`; native
+  native power-loss durability guarantee. Use `--no-default-features --features test-zstd`
+  for tests; production hosts install their own compression backend, and native
   defaults remain unchanged.
 - Panic recovery, bundle-size targets, native performance parity, and production
   compatibility are not promised. This work does not authorize HawDB in stable

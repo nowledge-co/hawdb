@@ -553,8 +553,9 @@ impl CheckpointWorkContext {
         }
     }
 
+    /// Preserve a provider failure, including cleanup failures, in the active work scope.
     #[cold]
-    pub(crate) fn record_failure(&self, error: CheckpointWorkError) -> CheckpointWorkError {
+    pub fn record_failure(&self, error: CheckpointWorkError) -> CheckpointWorkError {
         if let Some(recorded) = &self.recorded_failure {
             let mut first = recorded
                 .lock()
@@ -742,7 +743,11 @@ impl CheckpointWorkContext {
             .ok()
     }
 
-    pub(crate) fn reserve_memory(
+    /// Admit backend-owned memory before allocation. Keep the returned permit
+    /// until after physical release. `None` means no host controller is attached;
+    /// cancellation and any configured task ceiling are still checked.
+    /// Refusals retain their typed cause and are recorded on this checkpoint.
+    pub fn reserve_memory(
         &self,
         bytes: usize,
     ) -> Result<Option<Box<dyn RuntimeMemoryPermit>>, CheckpointWorkError> {

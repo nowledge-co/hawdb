@@ -444,7 +444,16 @@ fn writer_record_term_is_reachable() {
         ledger.totals(CheckpointChargeSource::WriterKeys).peak_bytes
     );
     assert!(records * 100 >= 285 * target, "{records}");
-    assert!(fixed + OWNER_MEMORY_BYTES <= CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES);
+    assert!(
+        fixed + OWNER_MEMORY_BYTES <= CHECKPOINT_WORKING_MEMORY_FLOOR_BYTES,
+        "fixed source peaks: {:?}; governor snapshot: {:?}",
+        CheckpointChargeSource::ALL
+            .into_iter()
+            .filter(|source| source.scaling() == CheckpointChargeScaling::Fixed)
+            .map(|source| (source, ledger.totals(source).peak_bytes))
+            .collect::<Vec<_>>(),
+        resources.snapshot()
+    );
 }
 
 /// Properties of the oversized node, each just under the spill threshold so
