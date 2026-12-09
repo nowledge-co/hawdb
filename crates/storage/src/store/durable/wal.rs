@@ -48,7 +48,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub(in crate::store) struct WalAppendFile {
     file: File,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     identity: std::sync::OnceLock<crate::native_file_identity::NativeIdentity>,
 }
 
@@ -56,7 +56,7 @@ impl WalAppendFile {
     pub(in crate::store) fn new(file: File) -> Self {
         Self {
             file,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             identity: std::sync::OnceLock::new(),
         }
     }
@@ -66,7 +66,7 @@ impl WalAppendFile {
     }
 
     /// Follow symlinks to compare the target object's identity with the held file.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn matches_native_path_in(
         &self,
         path: &std::path::Path,
@@ -84,7 +84,15 @@ impl WalAppendFile {
         })?;
         // Only the held identity is stable. Always admit and observe the named
         // file again through the original operation's descriptor domain.
-        Ok(identity == crate::native_file_identity::of_metadata(&context.metadata(path)?))
+        #[cfg(unix)]
+        {
+            Ok(identity == crate::native_file_identity::of_metadata(&context.metadata(path)?))
+        }
+        #[cfg(windows)]
+        {
+            let (named, _permit) = crate::file_io::open_windows_attributes_only(path, context)?;
+            Ok(identity == crate::native_file_identity::of_file(&named)?)
+        }
     }
 }
 
@@ -859,14 +867,14 @@ impl DurableStore {
                 HawDBError::StorageIntegrity("captured WAL has no directory".into())
             })?;
             let matches = owner.owns_directory(parent)? && {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     file.matches_native_path_in(
                         &self.wal_path,
                         &owner.captured_directory().operation_context(),
                     )?
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 file.file().matches_native_path(&self.wal_path)?
             };
             if !matches {

@@ -626,7 +626,7 @@ fn publish_file(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         Ok(())
     })?;
-    durability::durable_replace_file(&candidate, path)?;
+    durability::durable_replace_file_retrying(&candidate, path)?;
     Ok(())
 }
 
@@ -678,7 +678,7 @@ fn copy_evidence(directory: &Path, archive: &Path, manifest: &Manifest) -> Resul
             }
             Ok(())
         })?;
-        durability::durable_replace_file(&candidate, &destination)?;
+        durability::durable_replace_file_retrying(&candidate, &destination)?;
     }
     verify_archive(archive, manifest)?;
     Ok(())

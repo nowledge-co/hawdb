@@ -131,6 +131,9 @@ impl RuntimeResourceDetector {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return *scripted.current.lock().unwrap();
         }
+        #[cfg(windows)]
+        let host_parallelism = crate::windows_job::detect_host_parallelism();
+        #[cfg(not(windows))]
         let host_parallelism = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         let (host_total_bytes, host_available_bytes) =
             detect_host_memory(&mut self.host_memory, HostMemoryDetector::new);
@@ -146,7 +149,26 @@ impl RuntimeResourceDetector {
             )
         };
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let mut snapshot = {
+            let job = crate::windows_job::detect_job_limits(host_parallelism);
+            RuntimeResourceSnapshot::from_parts(
+                RuntimeResourceBudget::from_limits(
+                    host_parallelism,
+                    job.cpu_quota_parallelism,
+                    job.affinity_parallelism,
+                ),
+                RuntimeMemorySnapshot::from_limits(
+                    host_total_bytes,
+                    host_available_bytes,
+                    job.memory_limit_bytes,
+                    None,
+                    job.memory_current_bytes,
+                ),
+            )
+        };
+
+        #[cfg(not(any(target_os = "linux", windows)))]
         let mut snapshot = RuntimeResourceSnapshot::from_parts(
             RuntimeResourceBudget::from_limits(host_parallelism, None, None),
             RuntimeMemorySnapshot::from_limits(
@@ -186,10 +208,18 @@ fn test_background_slots() -> Option<NonZeroUsize> {
 
 impl RuntimeResourceBudget {
     pub fn detect() -> Self {
+        #[cfg(windows)]
+        let host = crate::windows_job::detect_host_parallelism();
+        #[cfg(not(windows))]
         let host = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         #[cfg(target_os = "linux")]
         let (quota, cpuset) = linux_cgroup_cpu_limits();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (quota, cpuset) = {
+            let job = crate::windows_job::detect_job_limits(host);
+            (job.cpu_quota_parallelism, job.affinity_parallelism)
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let (quota, cpuset) = (None, None);
         Self::from_limits(host, quota, cpuset).with_test_background_slots()
     }
@@ -238,7 +268,13 @@ impl RuntimeMemorySnapshot {
         #[cfg(target_os = "linux")]
         let (cgroup_limit_bytes, cgroup_high_bytes, cgroup_current_bytes) =
             linux_cgroup_memory_limits();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (cgroup_limit_bytes, cgroup_high_bytes, cgroup_current_bytes) = {
+            let host = crate::windows_job::detect_host_parallelism();
+            let job = crate::windows_job::detect_job_limits(host);
+            (job.memory_limit_bytes, None, job.memory_current_bytes)
+        };
+        #[cfg(not(any(target_os = "linux", windows)))]
         let (cgroup_limit_bytes, cgroup_high_bytes, cgroup_current_bytes) = (None, None, None);
 
         Self::from_limits(
