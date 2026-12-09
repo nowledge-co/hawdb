@@ -2461,3 +2461,83 @@ Production Search activation is governed by
 `specs/PRODUCTION_READINESS_SPEC.md`. Routes may move to
 `OutOfCoreSearchProjection` only after generation-bound differential
 parity and representative resource qualification pass.
+
+## Opt-in disk capacity admission
+
+`DatabaseConfig::disk_capacity_policy` accepts a validated `DiskCapacityPolicy`.
+The default is `None`: existing WAL/checkpoint temporary-space estimates still
+apply, without adding a percentage reserve. No placeholder file, preallocation,
+background polling thread or process exit is introduced.
+
+```rust
+use hawdb::{DatabaseConfig, DiskCapacityPolicy};
+
+let config = DatabaseConfig {
+    disk_capacity_policy: Some(DiskCapacityPolicy::new(
+        1, 2, 3, Some(512 * 1024 * 1024),
+    ).expect("ordered percentages and a nonzero cap")),
+    ..DatabaseConfig::default()
+};
+```
+
+The arguments are stop, warning and recovery **free-space** percentages, then
+an optional byte cap. Require `0 < stop < warning < recovery <= 100`. Capacity
+uses bytes available to the caller, rather than privileged filesystem reserve.
+With a cap, scale the whole band proportionally: the recovery threshold is
+`min(total * recovery_percent / 100, cap)` and the other thresholds are that
+value times their percentage divided by the recovery percentage. Integer bytes
+round down; zero available bytes always stops admission, even when a tiny cap
+rounds the stop threshold to zero. In the example the three thresholds on a large volume are roughly
+171, 341 and 512 MiB, not three independent 512 MiB reserves.
+
+WAL admission measures the volume and subtracts the pending WAL bytes before
+evaluating the policy. Low capacity is advisory; stopped capacity refuses the
+append before opening/writing the WAL. Both low and stopped states persist until
+the recovery threshold is reached. A failed probe is explicitly unknown,
+retains the last state, and refuses admission. A pressure snapshot refreshes the
+observation; no timer is required. The opt-in policy performs a filesystem
+capacity probe per WAL admission; it has no measured throughput qualification.
+It does not govern every filesystem user or prevent other processes filling the
+volume. Checkpoint/recovery work keeps its own space requirements and is not
+blanket-blocked by this foreground policy. Percentages are not a substitute for
+its temporary-space estimates. No space is reserved from other processes.
+
+`HawDBError::DiskCapacity` (stable code `disk_capacity`) preserves native full/quota classification and the
+recovery requirement, without matching diagnostics. Admission refusal and a
+verified WAL append rollback permit retry after space is available. An uncertain
+write/sync or failed rollback requires reopening; a missing acknowledgement is
+not evidence of rollback. Existing poison gates are retained, including for old
+snapshots, and a later healthy capacity sample never clears them. Other I/O
+errors retain their existing categories. Publication-unknown and WAL-recovery
+errors keep their stronger existing outcome/evidence contracts.
+
+Hosts inspect `StoragePressureSnapshot::disk_capacity` and typed errors through
+the `hawdb` facade. They decide notifications and process lifecycle. Reopening
+uses the existing recovery mode and retains incomplete-tail evidence before any
+permitted repair. Do not replay application writes automatically or delete WALs
+in response to a capacity error. Default synchronous commit and explicit relaxed
+mode semantics are unchanged; this policy adds no new power-loss guarantee.
+
+### SQLSTATE resource classification
+
+`HawDBError::sqlstate()` exposes a deliberately partial mapping using
+[PostgreSQL resource error codes](https://www.postgresql.org/docs/18/errcodes-appendix.html).
+`code()` remains HawDB's stable variant code; `sqlstate()` is an additional
+cause classification, not a wire-protocol compatibility promise.
+
+| Condition | SQLSTATE | Meaning |
+| --- | --- | --- |
+| Capacity admission refusal before effects | `53000` | Insufficient resources |
+| Native storage full or quota exhausted | `53100` | Disk full |
+| Configured WAL, WAL-record, live-overlay, checkpoint-capture or out-of-core delta limit | `53400` | Configuration limit exceeded |
+| Capacity probe unavailable | `58030` | I/O observation unavailable, not evidence of a full disk |
+
+Unmapped errors return `None`; diagnostic text is never classified. `53200`
+(out of memory) and `53300` (too many connections) are not substituted for disk
+pressure or file-descriptor limits. This PR does not add a connection service.
+Hosts may reject affected requests using the code, while consulting the typed
+recovery requirement separately. A verified rollback and an uncertain write
+can both have `53100`, but only the first permits retry after space recovery.
+Reads remain available after a pre-effect capacity refusal; uncertain effects
+retain the existing fail-closed handle behavior. No process exit is imposed by
+the embedded library.

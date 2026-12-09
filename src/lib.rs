@@ -24,6 +24,11 @@
 //! Zstd contexts also use that selection through explicit allocation callbacks.
 //! Mappings and independently linked native dependencies have separate ownership.
 
+pub use hawdb_core::error::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
+pub use hawdb_storage::pressure::{
+    DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,
+};
+
 pub mod analytics;
 pub mod api;
 pub mod compat;
