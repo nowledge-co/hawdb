@@ -4,6 +4,7 @@
 //! Parameter-free numeric mutation expressions. Resolve columns once and run a
 //! bounded instruction stream against each original row before publishing writes.
 
+use super::RelationalValueRefCheckpointExt;
 use super::{
     RelationalError, RelationalRow, RelationalScalarType, RelationalTableSchema, RelationalValue,
     RelationalValueRef,

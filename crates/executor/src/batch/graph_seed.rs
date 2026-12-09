@@ -7,7 +7,7 @@
 use super::*;
 use crate::graph_seed::GraphSeedScorer;
 use crate::store::admit_graph_read;
-use hawdb_storage::read_view::{AdmittedVec, GraphReadAdmission, GraphReadAllocation};
+use hawdb_storage_contracts::read_view::{AdmittedVec, GraphReadAdmission, GraphReadAllocation};
 use std::cmp::Ordering;
 
 pub(super) struct GraphSeedScanSpec<'a> {
@@ -69,7 +69,7 @@ impl GraphSeedScanSpec<'_> {
         let mut visited = 0usize;
         context.store.visit_nodes_with_allocation(
             Some(label_id),
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut |bytes| {
                     runtime_checkpoint(context.task_context)?;
                     // Maps, aliases, private annotations, and overlapping output row

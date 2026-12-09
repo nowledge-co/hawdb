@@ -326,7 +326,8 @@ pub use concurrent::{
 pub use hawdb_core::QueryAccessControlContext;
 pub use hawdb_evidence::AccessControlPolicyReadiness;
 pub use hawdb_executor::{BoundedReadQueryOutput, QueryStreamOptions, QueryStreamReport};
-pub use hawdb_explain::{ExplainAnalyzeOutput, ExplainOutput, NowledgeGraphExplainOutput};
+pub use hawdb_explain::{ExplainOutput, NowledgeGraphExplainOutput};
+pub type ExplainAnalyzeOutput = hawdb_explain::ExplainAnalyzeOutput<QueryOutput>;
 pub use hawdb_system_sql::{
     SlowQueryLogExportOptions, SlowQueryLogRecordSummary, SLOW_QUERY_LOG_EVENT_PROTOCOL,
 };

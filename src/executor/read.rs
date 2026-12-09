@@ -24,9 +24,11 @@ pub(super) fn execute_bindings_with_limit(
     execution_limit: ExecutionLimit,
 ) -> Result<Vec<Binding>> {
     runtime_checkpoint(context.task_context)?;
-    if let Some(plan) = PreparedPhysicalPlan::prepare(plan, store, context.memory).batch() {
-        return collect_batch_pipeline(plan, catalog, store, context, execution_limit);
+    let read_store = store.as_execution_read();
+    if let Some(plan) = PreparedPhysicalPlan::prepare(plan, &read_store, context.memory).batch() {
+        return collect_batch_pipeline(plan, catalog, &read_store, context, execution_limit);
     }
+    drop(read_store);
     let mut contains_scoring = false;
     hawdb_plan_cypher::visit_plan(plan, &mut |node| {
         contains_scoring |= matches!(
@@ -50,9 +52,10 @@ pub(super) fn execute_bindings_with_limit(
                 hawdb_executor::analytics::bind_projected_relationship_predicates(
                     relationship_predicates,
                 )?;
+            let read_store = store.as_execution_read();
             let graph = hawdb_executor::analytics::try_projected_graph_with_filters(
                 catalog,
-                store,
+                &read_store,
                 hawdb_executor::analytics::ProjectedGraphFilters {
                     node_labels,
                     rel_types,
@@ -62,6 +65,7 @@ pub(super) fn execute_bindings_with_limit(
                 ProjectionLayout::Outgoing,
                 ProjectionMemoryBudget::new(context.memory.blocking_operator_bytes),
             )?;
+            drop(read_store);
             store.register_projected_graph(
                 name,
                 ProjectedGraphDefinition {
@@ -163,10 +167,11 @@ pub(super) fn execute_bindings_with_limit(
         | PhysicalPlan::DeleteRelationship { .. }
         | PhysicalPlan::DeleteRelationshipTargetNodes { .. }
         | PhysicalPlan::CreateRelationship { .. } => {
+            let mut write_store = store.as_execution_write();
             let rows = execute_mutation_with_store_output_limits(
                 plan,
                 catalog,
-                store,
+                &mut write_store,
                 MutationLimits::default(),
                 hawdb_executor::result_delivery::OutputLimits::default(),
                 context.memory,

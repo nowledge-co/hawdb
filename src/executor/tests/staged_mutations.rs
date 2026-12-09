@@ -13,12 +13,17 @@
 // limitations under the License.
 
 use super::*;
-use crate::mutation::{materialize_unwind_mutations, stage_unwind_mutations};
-use crate::Row;
+use crate::executor::store_adapter::GraphStoreExecutionAdapter;
 use hawdb_core::{HawDBError, RuntimeCancellationToken};
+use hawdb_executor::mutation::{
+    execute_mutation_with_store, materialize_unwind_mutations, stage_unwind_mutations,
+    StagedMutations,
+};
+use hawdb_executor::Row;
 use hawdb_plan_cypher::{BatchMatchedRelationship, BatchMutationOperation, BatchMutationValue};
-use hawdb_storage::mutation::MutationLimits;
+use hawdb_storage::mutation::{GraphMutation, MutationLimits, PropertyFilter};
 use hawdb_storage::store::GraphStore;
+use std::mem::size_of;
 use std::num::NonZeroUsize;
 
 const PEOPLE: i64 = 3_000;
@@ -194,7 +199,12 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
             )
             .unwrap();
             let report = staged
-                .resolve_matched_endpoints(&catalog, &store, MutationLimits::default(), None)
+                .resolve_matched_endpoints(
+                    &catalog,
+                    &GraphStoreExecutionAdapter(&store),
+                    MutationLimits::default(),
+                    None,
+                )
                 .unwrap();
             assert_eq!(report.patterns, patterns, "{operation:?}");
             // One pass per pattern, independent of the row count.
@@ -238,7 +248,12 @@ fn resolved_endpoints_create_exactly_what_per_row_scans_create() {
     )
     .unwrap();
     let report = staged
-        .resolve_matched_endpoints(&catalog, &store, MutationLimits::default(), None)
+        .resolve_matched_endpoints(
+            &catalog,
+            &GraphStoreExecutionAdapter(&store),
+            MutationLimits::default(),
+            None,
+        )
         .unwrap();
     assert_eq!(
         (report.index_lookups, report.label_scans),
@@ -266,7 +281,12 @@ fn duplicate_endpoints_keep_the_cartesian_product() {
     )
     .unwrap();
     staged
-        .resolve_matched_endpoints(&catalog, &store, MutationLimits::default(), None)
+        .resolve_matched_endpoints(
+            &catalog,
+            &GraphStoreExecutionAdapter(&store),
+            MutationLimits::default(),
+            None,
+        )
         .unwrap();
     let (mutations, _charge) = staged.into_parts();
     // Two `id: 7` nodes on each side.
@@ -289,7 +309,12 @@ fn endpoint_resolution_stops_when_cancelled() {
     token.cancel();
     let task = RuntimeTaskContext::new(token, None);
     let error = staged
-        .resolve_matched_endpoints(&catalog, &store, MutationLimits::default(), Some(&task))
+        .resolve_matched_endpoints(
+            &catalog,
+            &GraphStoreExecutionAdapter(&store),
+            MutationLimits::default(),
+            Some(&task),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("cancel"), "{error}");
 }
@@ -316,7 +341,12 @@ fn unwind_lists_stay_uncharged_and_endpoint_maps_fail_closed_on_the_ledger() {
     // The scans and id maps built by endpoint resolution are charged.
     let (catalog, store) = graph(false);
     let error = staged
-        .resolve_matched_endpoints(&catalog, &store, MutationLimits::default(), None)
+        .resolve_matched_endpoints(
+            &catalog,
+            &GraphStoreExecutionAdapter(&store),
+            MutationLimits::default(),
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(error, HawDBError::ResourceBudgetExceeded(_)),
@@ -384,7 +414,12 @@ fn fan_out_beyond_the_affected_row_limit_fails_before_copying_ids() {
         let ledger = ledger(256 * 1024 * 1024);
         let mut staged =
             stage_unwind_mutations(&rows, "r", &operation, limits, &ledger, None).unwrap();
-        let resolved = staged.resolve_matched_endpoints(&catalog, &store, limits, None);
+        let resolved = staged.resolve_matched_endpoints(
+            &catalog,
+            &GraphStoreExecutionAdapter(&store),
+            limits,
+            None,
+        );
         let id_led = |mutation: &GraphMutation| {
             let GraphMutation::CreateRelationshipsBetweenMatches(request) = mutation else {
                 panic!("{mutation:?}");
@@ -459,7 +494,7 @@ fn unwind_id_copies_are_charged_and_fail_closed_on_the_ledger() {
     )
     .unwrap();
     staged
-        .resolve_matched_endpoints(&catalog, &store, limits, None)
+        .resolve_matched_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
         .unwrap();
     drop(staged);
 
@@ -470,7 +505,7 @@ fn unwind_id_copies_are_charged_and_fail_closed_on_the_ledger() {
         stage_unwind_mutations(&rows, "r", &operation, limits, &ledger_small, None).unwrap();
     assert_eq!(staged.charged_bytes(), size_of::<StagedMutations>());
     let error = staged
-        .resolve_matched_endpoints(&catalog, &store, limits, None)
+        .resolve_matched_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
         .unwrap_err();
     assert!(
         matches!(error, HawDBError::ResourceBudgetExceeded(_)),
@@ -488,7 +523,7 @@ fn unwind_id_copies_are_charged_and_fail_closed_on_the_ledger() {
     )
     .unwrap();
     staged
-        .resolve_matched_endpoints(&catalog, &store, limits, None)
+        .resolve_matched_endpoints(&catalog, &GraphStoreExecutionAdapter(&store), limits, None)
         .unwrap();
     assert!(
         staged.charged_bytes() > rows.len() * ODD_PEOPLE * size_of::<Value>(),
@@ -505,23 +540,24 @@ fn store_unwind_mutations_charge_the_configured_execution_memory() {
         operation: relationship(&[("kind", "kind")], "Person", &[("id", "dst")]),
     };
     let limits = affected_rows(10_000_000);
-    let execute = |memory: &crate::ExecutionMemoryConfig| {
+    let execute = |memory: &hawdb_executor::ExecutionMemoryConfig| {
         let (mut catalog, mut store) = graph(false);
-        let result = crate::mutation::execute_mutation_with_store_output_limits(
+        let mut write_store = GraphStoreExecutionAdapter(&mut store);
+        let result = hawdb_executor::mutation::execute_mutation_with_store_output_limits(
             &plan,
             &mut catalog,
-            &mut store,
+            &mut write_store,
             limits,
-            crate::result_delivery::OutputLimits::default(),
+            hawdb_executor::result_delivery::OutputLimits::default(),
             memory,
             None,
         );
         (result, store.relationship_records_owned().count())
     };
     // The host's budget, not the default one, bounds endpoint resolution.
-    let tight = crate::ExecutionMemoryConfig {
+    let tight = hawdb_executor::ExecutionMemoryConfig {
         query_memory_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
-        ..crate::ExecutionMemoryConfig::default()
+        ..hawdb_executor::ExecutionMemoryConfig::default()
     };
     let (result, relationships) = execute(&tight);
     assert!(
@@ -529,19 +565,59 @@ fn store_unwind_mutations_charge_the_configured_execution_memory() {
         "{result:?}"
     );
     assert_eq!(relationships, 0);
-    let (result, relationships) = execute(&crate::ExecutionMemoryConfig::default());
+    let (result, relationships) = execute(&hawdb_executor::ExecutionMemoryConfig::default());
     assert_eq!(result.unwrap().len(), 50 * ODD_PEOPLE);
     assert_eq!(relationships, 50 * ODD_PEOPLE);
 }
 
 #[test]
-fn create_node_copy_refusal_keeps_staged_batch_empty() {
-    let ledger = ledger(1024);
-    let mut staged = StagedMutations::charged(&ledger).unwrap();
-    let before = staged.charged_bytes();
-    let properties = BTreeMap::from([("payload".to_owned(), Value::String("x".repeat(64 * 1024)))]);
-    assert!(staged.push_create_node("Probe", &properties).is_err());
-    assert!(staged.is_empty());
-    assert_eq!(staged.mutations.capacity(), 0);
-    assert_eq!(staged.charged_bytes(), before);
+fn create_node_lists_execute_through_the_storage_neutral_batch_contract() {
+    use hawdb_plan_cypher::{MutationReturn, MutationReturnState, NodeCreate};
+    let mut store = hawdb_storage::store::GraphStore::default();
+    let mut catalog = hawdb_core::Catalog::default();
+    let create = || PhysicalPlan::CreateNodes {
+        nodes: vec![
+            NodeCreate {
+                label: "A".into(),
+                properties: BTreeMap::new(),
+            },
+            NodeCreate {
+                label: "B".into(),
+                properties: BTreeMap::new(),
+            },
+        ],
+    };
+    let rows = execute_mutation_with_store(
+        &create(),
+        &mut catalog,
+        &mut GraphStoreExecutionAdapter(&mut store),
+        hawdb_storage::mutation::MutationLimits::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    let plan = PhysicalPlan::MutationReturn {
+        mutation: Box::new(create()),
+        returns: MutationReturn {
+            state: MutationReturnState::Written,
+            bindings: Vec::new(),
+            mode: SetNodePropertiesReturnMode::Count {
+                name: "total".into(),
+            },
+            offset: 0,
+            limit: None,
+        },
+    };
+    let rows = execute_mutation_with_store(
+        &plan,
+        &mut catalog,
+        &mut GraphStoreExecutionAdapter(&mut store),
+        hawdb_storage::mutation::MutationLimits::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![BTreeMap::from([("total".into(), Value::Int(1))])]
+    );
 }

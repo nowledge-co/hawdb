@@ -39,13 +39,16 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use crate::model::{encoded_vector_bytes, RaBitQBitWidth};
+#[cfg(test)]
+use crate::model::encoded_vector_bytes;
+use crate::model::RaBitQBitWidth;
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(test)]
 pub(super) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
     // Keep this function pointer safe even if called without select_kernel.
     assert!(super::avx2_available());
@@ -60,12 +63,13 @@ pub(super) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
+pub(super) unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
     let (signs, refinement) = codes.split_at(query.len().div_ceil(8));
     let positions = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     let shifts = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
     let weight = _mm256_set1_ps(if FOUR_BIT { 8.0 } else { 1.0 });
-    // Iterator::sum uses negative zero as the floating-point additive identity.
+    let refinement_mask = _mm256_set1_epi32(7);
+    // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
     let mut sum = -0.0f32;
     let (chunks, tail) = query.as_chunks::<8>();
     for (block, chunk) in chunks.iter().enumerate() {
@@ -88,7 +92,7 @@ unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
             // bits lets AVX2 extract lanes directly, without BMI2 PEXT.
             let extra = _mm256_and_si256(
                 _mm256_srlv_epi32(_mm256_set1_epi32(packed), shifts),
-                _mm256_set1_epi32(7),
+                refinement_mask,
             );
             values = _mm256_add_ps(values, _mm256_cvtepi32_ps(extra));
         }
@@ -101,8 +105,8 @@ unsafe fn score<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
                 _mm256_mul_ps(_mm256_loadu_ps(chunk.as_ptr()), values),
             );
         }
-        // Preserve the scalar accumulation order, including rounding and ties.
-        // Faiss's FMA and horizontal reduction would change candidate scores.
+        // Preserve legacy left-to-right scalar accumulation order, including
+        // rounding and near-tie boundaries.
         for product in products {
             sum += product;
         }

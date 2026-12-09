@@ -23,20 +23,107 @@ use super::{
     RelationalOverflowRootManifest, RELATIONAL_OVERFLOW_MANIFEST_FILE,
 };
 use crate::file_io::{self as fs, File};
+use crate::io::read_exact_at;
 use crate::relational::{RelationalError, RelationalScalarType, RelationalValue};
 use hawdb_integrity::{integrity_digest, IntegrityHasher, Sha256Digest};
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub(super) const DESCRIPTOR_BYTES: usize = 120;
 const DESCRIPTOR_BINDING_OFFSET: usize = 88;
+const MAX_CACHED_OVERFLOW_DESCRIPTORS: usize = 4096;
+
+#[derive(Debug, Default)]
+struct BoundedOverflowDescriptorCache {
+    by_ordinal: HashMap<u64, RelationalOverflowExtentDescriptor>,
+    by_digest: HashMap<Sha256Digest, RelationalOverflowExtentDescriptor>,
+    eviction_order: VecDeque<u64>,
+}
+
+impl BoundedOverflowDescriptorCache {
+    fn get_by_digest(&self, digest: &Sha256Digest) -> Option<RelationalOverflowExtentDescriptor> {
+        self.by_digest.get(digest).copied()
+    }
+
+    fn get_by_ordinal(&self, ordinal: u64) -> Option<RelationalOverflowExtentDescriptor> {
+        self.by_ordinal.get(&ordinal).copied()
+    }
+
+    fn insert(&mut self, ordinal: u64, descriptor: RelationalOverflowExtentDescriptor) {
+        if self.by_ordinal.contains_key(&ordinal) {
+            return;
+        }
+        while self.by_ordinal.len() >= MAX_CACHED_OVERFLOW_DESCRIPTORS
+            && let Some(evicted_ordinal) = self.eviction_order.pop_front()
+        {
+            if let Some(evicted) = self.by_ordinal.remove(&evicted_ordinal) {
+                self.by_digest.remove(&evicted.reference.digest);
+            }
+        }
+        self.by_ordinal.insert(ordinal, descriptor);
+        self.by_digest
+            .insert(descriptor.reference.digest, descriptor);
+        self.eviction_order.push_back(ordinal);
+    }
+}
+
+#[derive(Debug, Default)]
+struct OverflowReaderCache {
+    immutable_descriptors: OnceLock<Arc<File>>,
+    immutable_extents: Mutex<BTreeMap<u64, Arc<File>>>,
+    descriptors: RwLock<BoundedOverflowDescriptorCache>,
+}
+
+impl OverflowReaderCache {
+    fn open_descriptors(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<File>, RelationalOverflowPublicationError> {
+        if let Some(file) = self.immutable_descriptors.get() {
+            return Ok(Arc::clone(file));
+        }
+        let opened = File::open(path).map_err(durability("open overflow descriptor artifact"))?;
+        let handle = Arc::new(opened);
+        if handle.is_immutable() {
+            let _ = self.immutable_descriptors.set(Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
+
+    fn open_extent(
+        &self,
+        physical_generation: u64,
+        path: &Path,
+    ) -> Result<Arc<File>, RelationalOverflowPublicationError> {
+        if let Some(file) = self
+            .immutable_extents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&physical_generation)
+            .cloned()
+        {
+            return Ok(file);
+        }
+        let opened = File::open(path).map_err(durability("open overflow extent artifact"))?;
+        let handle = Arc::new(opened);
+        if handle.is_immutable() {
+            self.immutable_extents
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(physical_generation)
+                .or_insert_with(|| Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RelationalOverflowRootReader {
     directory: PathBuf,
     manifest: Arc<RelationalOverflowRootManifest>,
     config: RelationalOverflowPublicationConfig,
+    cache: Arc<OverflowReaderCache>,
 }
 
 impl RelationalOverflowRootReader {
@@ -123,6 +210,7 @@ impl RelationalOverflowRootReader {
             directory: directory.to_path_buf(),
             manifest: Arc::new(manifest),
             config,
+            cache: Arc::new(OverflowReaderCache::default()),
         })
     }
 
@@ -187,8 +275,76 @@ impl RelationalOverflowRootReader {
         work: Option<&crate::background::CheckpointWorkContext>,
     ) -> Result<Option<RelationalOverflowExtentDescriptor>, RelationalOverflowPublicationError>
     {
+        if work.is_none() {
+            if self.manifest.extent_count == 0 {
+                return Ok(None);
+            }
+            if let Some(cached) = self
+                .cache
+                .descriptors
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .get_by_digest(digest)
+            {
+                return Ok(Some(cached));
+            }
+            let mut descriptors_file: Option<Arc<File>> = None;
+            let mut read_cached = |ordinal: u64| -> Result<
+                RelationalOverflowExtentDescriptor,
+                RelationalOverflowPublicationError,
+            > {
+                if let Some(cached) = self
+                    .cache
+                    .descriptors
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_by_ordinal(ordinal)
+                {
+                    return Ok(cached);
+                }
+                let file = match &descriptors_file {
+                    Some(file) => Arc::clone(file),
+                    None => {
+                        let opened = self.cache.open_descriptors(&self.descriptor_path())?;
+                        descriptors_file = Some(Arc::clone(&opened));
+                        opened
+                    }
+                };
+                let descriptor = self.read_descriptor_at(&file, ordinal)?;
+                self.cache
+                    .descriptors
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(ordinal, descriptor);
+                Ok(descriptor)
+            };
+            let mut lower = 0u64;
+            let mut upper = self.manifest.extent_count;
+            while lower < upper {
+                let middle = lower + (upper - lower) / 2;
+                let descriptor = read_cached(middle)?;
+                if descriptor.reference.digest < *digest {
+                    lower = middle.checked_add(1).ok_or_else(|| {
+                        RelationalOverflowPublicationError::Corrupt(
+                            "overflow descriptor search overflow".to_string(),
+                        )
+                    })?;
+                } else {
+                    upper = middle;
+                }
+            }
+            if lower == self.manifest.extent_count {
+                return Ok(None);
+            }
+            let descriptor = read_cached(lower)?;
+            if descriptor.reference.digest != *digest {
+                return Ok(None);
+            }
+            return Ok(Some(descriptor));
+        }
+
         use super::publisher::checkpoint::{check, cpu, io};
-        let mut descriptors = io(work, || {
+        let descriptors = io(work, || {
             File::open(self.descriptor_path())
                 .map_err(durability("open overflow descriptor artifact"))
         })?;
@@ -196,7 +352,7 @@ impl RelationalOverflowRootReader {
         let mut upper = self.manifest.extent_count;
         while lower < upper {
             let middle = lower + (upper - lower) / 2;
-            let descriptor = io(work, || self.read_descriptor_from(&mut descriptors, middle))?;
+            let descriptor = io(work, || self.read_descriptor_at(&descriptors, middle))?;
             cpu(work, || {
                 if descriptor.reference.digest < *digest {
                     lower = middle.checked_add(1).ok_or_else(|| {
@@ -213,7 +369,7 @@ impl RelationalOverflowRootReader {
         if lower == self.manifest.extent_count {
             return Ok(None);
         }
-        let descriptor = io(work, || self.read_descriptor_from(&mut descriptors, lower))?;
+        let descriptor = io(work, || self.read_descriptor_at(&descriptors, lower))?;
         if descriptor.reference.digest != *digest {
             return Ok(None);
         }
@@ -284,7 +440,11 @@ impl RelationalOverflowRootReader {
                     "overflow extent range overflow".to_string(),
                 )
             })?;
-        let artifact_bytes = fs::metadata(&path)
+        let artifact = self
+            .cache
+            .open_extent(descriptor.physical_generation, &path)?;
+        let artifact_bytes = artifact
+            .metadata()
             .map_err(durability("read overflow extent artifact metadata"))?
             .len();
         if end > artifact_bytes {
@@ -299,12 +459,7 @@ impl RelationalOverflowRootReader {
             )
         })?;
         let mut encoded = vec![0u8; envelope_bytes];
-        let mut artifact = File::open(path).map_err(durability("open overflow extent artifact"))?;
-        artifact
-            .seek(SeekFrom::Start(descriptor.physical_offset))
-            .map_err(durability("seek overflow extent"))?;
-        artifact
-            .read_exact(&mut encoded)
+        read_exact_at(&artifact, &mut encoded, descriptor.physical_offset)
             .map_err(durability("read overflow extent"))?;
         let digest = integrity_digest(&encoded);
         if digest.crc32c.get() != descriptor.envelope_crc32c || digest.sha256 != reference.digest {
@@ -351,8 +506,13 @@ impl RelationalOverflowRootReader {
                     )
                 })
         })?;
+        let artifact = checkpoint::io(Some(work), || {
+            self.cache
+                .open_extent(descriptor.physical_generation, &path)
+        })?;
         let artifact_bytes = checkpoint::io(Some(work), || {
-            fs::metadata(&path)
+            artifact
+                .metadata()
                 .map(|metadata| metadata.len())
                 .map_err(durability("read overflow extent artifact metadata"))
         })?;
@@ -375,15 +535,6 @@ impl RelationalOverflowRootReader {
                 .map_err(RelationalOverflowPublicationError::from_admission)?,
             None => checkpoint::cpu(Some(work), || Ok(Vec::with_capacity(envelope_bytes)))?,
         };
-        let mut artifact = checkpoint::io(Some(work), || {
-            File::open(path).map_err(durability("open overflow extent artifact"))
-        })?;
-        checkpoint::io(Some(work), || {
-            artifact
-                .seek(SeekFrom::Start(descriptor.physical_offset))
-                .map_err(durability("seek overflow extent"))
-                .map(|_| ())
-        })?;
         let mut hasher = IntegrityHasher::new();
         while encoded.len() < envelope_bytes {
             let start = encoded.len();
@@ -393,9 +544,12 @@ impl RelationalOverflowRootReader {
                 Ok(())
             })?;
             checkpoint::io(Some(work), || {
-                artifact
-                    .read_exact(&mut encoded[start..])
-                    .map_err(durability("read overflow extent"))
+                read_exact_at(
+                    &artifact,
+                    &mut encoded[start..],
+                    descriptor.physical_offset + start as u64,
+                )
+                .map_err(durability("read overflow extent"))
             })?;
             checkpoint::cpu(Some(work), || {
                 hasher.update(&encoded[start..]);
@@ -486,6 +640,14 @@ impl RelationalOverflowRootReader {
         descriptors: &mut File,
         ordinal: u64,
     ) -> Result<RelationalOverflowExtentDescriptor, RelationalOverflowPublicationError> {
+        self.read_descriptor_at(descriptors, ordinal)
+    }
+
+    fn read_descriptor_at(
+        &self,
+        descriptors: &File,
+        ordinal: u64,
+    ) -> Result<RelationalOverflowExtentDescriptor, RelationalOverflowPublicationError> {
         if ordinal >= self.manifest.extent_count {
             return Err(RelationalOverflowPublicationError::Admission(format!(
                 "overflow descriptor ordinal {ordinal} exceeds extent count {}",
@@ -499,12 +661,8 @@ impl RelationalOverflowRootReader {
                     "overflow descriptor offset overflow".to_string(),
                 )
             })?;
-        descriptors
-            .seek(SeekFrom::Start(offset))
-            .map_err(durability("seek overflow descriptor"))?;
         let mut encoded = [0u8; DESCRIPTOR_BYTES];
-        descriptors
-            .read_exact(&mut encoded)
+        read_exact_at(descriptors, &mut encoded, offset)
             .map_err(durability("read overflow descriptor"))?;
         decode_descriptor(&encoded, self.manifest.generation, ordinal, self.config)
     }

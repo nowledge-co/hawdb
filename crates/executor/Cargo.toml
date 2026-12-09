@@ -16,7 +16,7 @@ hawdb-core = { path = "../core", version = "0.46.0" }
 hawdb-ddl = { path = "../ddl", version = "0.46.0" }
 hawdb-plan-cypher = { path = "../plan-cypher", version = "0.46.0" }
 hawdb-qos = { path = "../qos", version = "0.46.0" }
-hawdb-storage = { path = "../storage", version = "0.46.0" }
+hawdb-storage-contracts = { path = "../storage-contracts", version = "0.46.0" }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 fs2 = "0.4.3"
@@ -27,4 +27,8 @@ harness = false
 
 [[bench]]
 name = "executor_operator_hotpaths"
+harness = false
+
+[[bench]]
+name = "morsel_concurrent_hotpaths"
 harness = false

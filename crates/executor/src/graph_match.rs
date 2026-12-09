@@ -31,11 +31,11 @@ use hawdb_plan_cypher::{
     GraphBindingImport, GraphEntityKind, GraphMatchNode, GraphMatchProgram, GraphMatchShortestPath,
     GraphMatchStep, PhysicalPlan, Predicate, ShortestPathSelection,
 };
-use hawdb_storage::read_view::{
+use hawdb_storage_contracts::read_view::{
     AdmittedNodeRead, AdmittedRelationshipRead, AdmittedVec, GraphReadAdmission,
     GraphReadAllocation,
 };
-use hawdb_storage::{adjacency::AdjacencyDirection, NodeId, NodeRecord, RelId};
+use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId, NodeRecord, RelId};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -510,7 +510,7 @@ impl MatchRuntime<'_> {
         match self.store.node_with_allocation(
             id,
             label_ids,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut admit,
                 task_context,
             ),
@@ -616,7 +616,7 @@ impl MatchRuntime<'_> {
                     let AdmittedNodeRead::Node(node) = self.store.node_with_allocation(
                         NodeId(id),
                         None,
-                        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                             &mut admit_node,
                             self.context.task_context,
                         ),
@@ -638,7 +638,7 @@ impl MatchRuntime<'_> {
                     // adjacency would list under this id (#1644).
                     let read = self.store.relationship_with_allocation(
                         RelId(id),
-                        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                             &mut |bytes| {
                                 admit_graph_read(
                                     self.source_account,
@@ -797,10 +797,11 @@ impl MatchRuntime<'_> {
                     )
                     .map(Some)
                 };
-                let mut allocator = hawdb_storage::read_view::ControlledGraphReadAllocator::new(
-                    &mut admit,
-                    self.context.task_context,
-                );
+                let mut allocator =
+                    hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+                        &mut admit,
+                        self.context.task_context,
+                    );
                 let visited = Cell::new(0usize);
                 let matched = Cell::new(0usize);
                 let mut bind = |node: NodeRecord| {
@@ -832,11 +833,12 @@ impl MatchRuntime<'_> {
                                 bytes.saturating_add(1024 + pattern.variable.len()),
                             )
                         };
-                        let mut allocator = hawdb_storage::read_view::GraphReadAllocator::new(
-                            &mut admit,
-                            self.context.task_context,
-                        );
-                        let mut visit = |node: hawdb_storage::ProjectedNodeRecord| {
+                        let mut allocator =
+                            hawdb_storage_contracts::read_view::GraphReadAllocator::new(
+                                &mut admit,
+                                self.context.task_context,
+                            );
+                        let mut visit = |node: hawdb_storage_contracts::ProjectedNodeRecord| {
                             bind(NodeRecord {
                                 id: node.id,
                                 labels: node.labels,
@@ -1347,7 +1349,7 @@ impl MatchRuntime<'_> {
                 self.store.visit_ordered_adjacency_entries_with_allocation(
                     (node, rel_type_id, direction),
                     memory,
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
                         task_context,
                     ),
@@ -1411,7 +1413,7 @@ impl MatchRuntime<'_> {
             let AdmittedNodeRead::Node(node) = self.store.node_with_allocation(
                 id,
                 None,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut admit,
                     task_context,
                 ),
@@ -1431,7 +1433,7 @@ impl MatchRuntime<'_> {
             let AdmittedRelationshipRead::Relationship(relationship) =
                 self.store.relationship_with_allocation(
                     id,
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         task_context,
                     ),

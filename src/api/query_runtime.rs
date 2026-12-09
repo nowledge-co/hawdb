@@ -430,6 +430,7 @@ impl Database {
         parameters: &BTreeMap<String, Value>,
     ) -> Result<PreparedRuntimeQuery> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         self.runtime_planning_context(&runtime)?.prepare(
             cypher_text,
             parameters,
@@ -443,6 +444,7 @@ impl Database {
         request: QueryRequest<'_>,
     ) -> Result<PreparedRuntimeQuery> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         self.runtime_planning_context(&runtime)?.prepare(
             request.cypher.to_string(),
             request.parameters.unwrap_or(&BTreeMap::new()),
@@ -592,10 +594,12 @@ impl RuntimePlanningContext<'_> {
                         self.catalog,
                     );
                 let morsel_parallelism = if parallel_morsel_eligible {
+                    let read_store =
+                        crate::executor::store_adapter::GraphStoreExecutionAdapter(self.store);
                     executor::default_morsel_parallelism(
                         &optimized.physical_plan,
                         self.catalog,
-                        self.store,
+                        &read_store,
                         &self.config.execution_memory,
                     )
                 } else {
@@ -1043,9 +1047,13 @@ impl Database {
                         )?
                         .map(|mut staged| {
                             let runtime = self.runtime.get()?;
+                            let read_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &runtime.store,
+                                );
                             staged.resolve_endpoints(
                                 &runtime.catalog,
-                                &runtime.store,
+                                &read_store,
                                 mutation_limits,
                                 &self.config.execution_memory,
                                 task_context,
@@ -1081,20 +1089,28 @@ impl Database {
                                 task_context,
                             )
                         } else if let Some(staged) = staged_mutations {
+                            let mut write_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &mut branch_runtime.store,
+                                );
                             executor::commit_staged_mutations_counted(
                                 &optimized.physical_plan,
                                 staged,
                                 &mut branch_runtime.catalog,
-                                &mut branch_runtime.store,
+                                &mut write_store,
                                 mutation_limits,
                                 output_limits,
                                 task_context,
                             )
                         } else {
+                            let mut write_store =
+                                crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                    &mut branch_runtime.store,
+                                );
                             executor::execute_mutation_counted(
                                 &optimized.physical_plan,
                                 &mut branch_runtime.catalog,
-                                &mut branch_runtime.store,
+                                &mut write_store,
                                 mutation_limits,
                                 output_limits,
                                 &self.config.execution_memory,
@@ -1161,7 +1177,7 @@ impl Database {
                     statement,
                     optimizer_cardinality_estimate_scope: capture_trace
                         .then_some(optimized.cardinality_estimate_scope),
-                    optimizer_trace: capture_trace.then_some(optimized.trace),
+                    optimizer_trace: capture_trace.then(|| optimized.take_trace()),
                     plan_cache_lookup: Some(optimized.plan_cache_lookup),
                     execution_profile,
                 },

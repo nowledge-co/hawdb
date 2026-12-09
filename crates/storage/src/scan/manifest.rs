@@ -55,14 +55,7 @@ pub enum ScanSegmentManifestError {
     PayloadRangeOverflow { segment_id: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanSegmentFallback {
-    NoManifest,
-    SnapshotEpochMismatch {
-        reader_epoch: u64,
-        manifest_epoch: u64,
-    },
-}
+pub use hawdb_storage_contracts::scan::ScanSegmentFallback;
 
 #[derive(Debug, Clone)]
 pub enum ScanSegmentAccessPlan {

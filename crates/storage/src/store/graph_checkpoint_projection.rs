@@ -190,7 +190,11 @@ fn build(
                 continue;
             }
             if let Some(predicate) = predicate
-                && !predicate.matches_with_work_context(&relationship.properties, work)?
+                && !crate::projection::predicate_matches_with_work_context(
+                    predicate,
+                    &relationship.properties,
+                    work,
+                )?
             {
                 continue;
             }

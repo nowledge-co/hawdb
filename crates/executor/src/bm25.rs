@@ -49,9 +49,83 @@ pub fn term_score(idf: f64, frequency: f64, document_length: f64, average_length
 /// An upper bound on [`term_score`] for every posting with a frequency of at
 /// most `max_frequency` in a document of at least `min_length` tokens. BM25
 /// grows with frequency and falls with length, so the corner is the bound.
+/// Positive finite bounds are bumped by 1 ULP with [`f64::next_up`] in addition
+/// to [`BM25_UPPER_BOUND_MARGIN`] so subnormal scores cannot round back down.
 pub fn term_upper_bound(idf: f64, max_frequency: u64, min_length: u64, average_length: f64) -> f64 {
-    term_score(idf, max_frequency as f64, min_length as f64, average_length)
-        * (1.0 + BM25_UPPER_BOUND_MARGIN)
+    let bound = term_score(idf, max_frequency as f64, min_length as f64, average_length)
+        * (1.0 + BM25_UPPER_BOUND_MARGIN);
+    if bound > 0.0 && bound.is_finite() {
+        bound.next_up()
+    } else {
+        bound
+    }
+}
+
+/// Adds a non-negative upper-bound contribution and rounds up by 1 ULP so
+/// accumulated bounds never fall below the exact sum regardless of summation
+/// order or term count.
+#[inline]
+fn add_upper_bound(sum: f64, contribution: f64) -> f64 {
+    if contribution > 0.0 {
+        (sum + contribution).next_up()
+    } else {
+        sum
+    }
+}
+
+/// Cached per-term block upper bound covering `[first, last]`.
+#[derive(Clone, Copy)]
+struct CachedBlockBound {
+    first: u64,
+    last: u64,
+    bound: f64,
+}
+
+/// Compact membership set for the active WAND pivot group.
+/// Uses an inline `u64` bitmask for up to 64 query terms (zero heap indirection
+/// on every pivot check) and falls back to a word-packed bitset for wider queries.
+#[derive(PartialEq, Eq)]
+enum GroupMask {
+    Inline(u64),
+    Wide(Vec<u64>),
+}
+
+impl GroupMask {
+    fn new(term_count: usize) -> Self {
+        if term_count <= u64::BITS as usize {
+            Self::Inline(0)
+        } else {
+            Self::Wide(vec![0; term_count.div_ceil(u64::BITS as usize)])
+        }
+    }
+
+    #[inline]
+    fn set_from_order(&mut self, group: &[(u64, usize)]) {
+        match self {
+            Self::Inline(bits) => {
+                let mut mask = 0u64;
+                for &(_, term) in group {
+                    mask |= 1u64 << term;
+                }
+                *bits = mask;
+            }
+            Self::Wide(words) => {
+                words.fill(0);
+                for &(_, term) in group {
+                    words[term / 64] |= 1u64 << (term % 64);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn copy_from(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Inline(dst), Self::Inline(src)) => *dst = *src,
+            (Self::Wide(dst), Self::Wide(src)) => dst.copy_from_slice(src),
+            _ => unreachable!("GroupMask variants always match for a fixed term count"),
+        }
+    }
 }
 
 /// The skip entry of the block that serves a cursor's next posting.
@@ -205,108 +279,161 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
     let capacity = k.min(1 << 20);
     documents.admit(capacity.saturating_mul(std::mem::size_of::<Worst>()))?;
     let mut heap = BinaryHeap::<Worst>::with_capacity(capacity);
-    let mut order: Vec<usize> = Vec::with_capacity(terms.len());
-    let mut in_group = vec![false; terms.len()];
-    let total_bound = terms.iter().fold(0.0, |sum, term| sum + term.max_bound);
+    let mut order: Vec<(u64, usize)> = Vec::with_capacity(terms.len());
+    let mut group_mask = GroupMask::new(terms.len());
+    let mut cached_group = GroupMask::new(terms.len());
+    let mut term_blocks: Vec<Option<CachedBlockBound>> = vec![None; terms.len()];
+    let mut unprunable: Option<(u64, f64)> = None;
+    // Conservative sum of all other terms' max bounds, precomputed once in O(n)
+    // via prefix + suffix upper-bound sums (zero subtraction/cancellation, and
+    // O(n) per heap-floor update instead of O(n^2)).
+    let mut other_term_bounds = vec![0.0; terms.len()];
+    let mut prefix = 0.0;
+    for (slot, term) in other_term_bounds.iter_mut().zip(terms.iter()) {
+        *slot = prefix;
+        prefix = add_upper_bound(prefix, term.max_bound);
+    }
+    let mut suffix = 0.0;
+    for (slot, term) in other_term_bounds.iter_mut().zip(terms.iter()).rev() {
+        *slot = add_upper_bound(*slot, suffix);
+        suffix = add_upper_bound(suffix, term.max_bound);
+    }
     loop {
         documents.checkpoint()?;
         order.clear();
-        order.extend((0..terms.len()).filter(|&term| terms[term].cursor.position().is_some()));
+        for (term, entry) in terms.iter().enumerate() {
+            if let Some(pos) = entry.cursor.position() {
+                order.push((pos, term));
+            }
+        }
         if order.is_empty() {
             break;
         }
-        let position = |terms: &[Bm25Term<C>], term: usize| {
-            terms[term]
-                .cursor
-                .position()
-                .expect("active cursors have a position")
-        };
-        order.sort_by_key(|&term| (position(terms, term), term));
+        order.sort_unstable();
         let floor = (heap.len() >= k).then(|| heap.peek().map(|worst| worst.0.score));
         let floor = floor.flatten();
-        let pivot = match floor {
-            None => position(terms, order[0]),
+        // The pivot and its pivot group (every cursor at or before the pivot).
+        let (pivot, group_len) = match floor {
+            None => {
+                let pivot = order[0].0;
+                let mut len = 1;
+                while len < order.len() && order[len].0 == pivot {
+                    len += 1;
+                }
+                (pivot, len)
+            }
             Some(floor) => {
-                // WAND pivot: the first candidate whose cursors (all those at
-                // or before it) can together reach the floor. Every document
-                // before it scores below the floor. Bounds are summed in term
-                // order, like scores.
-                let reach = |candidate: u64| {
-                    terms
-                        .iter()
-                        .fold(0.0, |sum, term| match term.cursor.position() {
-                            Some(position) if position <= candidate => sum + term.max_bound,
-                            _ => sum,
-                        })
-                };
-                let pivot_index =
-                    order.partition_point(|&term| reach(position(terms, term)) < floor);
-                let Some(&pivot_term) = order.get(pivot_index) else {
+                // WAND pivot: single linear scan over position-sorted cursors.
+                // Every document before the pivot scores below the floor; bounds
+                // are accumulated with .next_up() so rounding cannot under-estimate
+                // reach regardless of summation order.
+                let mut sum = 0.0;
+                let mut index = 0;
+                let mut found = None;
+                while index < order.len() {
+                    let candidate = order[index].0;
+                    while index < order.len() && order[index].0 == candidate {
+                        sum = add_upper_bound(sum, terms[order[index].1].max_bound);
+                        index += 1;
+                    }
+                    if sum >= floor {
+                        found = Some((candidate, index));
+                        break;
+                    }
+                }
+                let Some(pivot_and_group) = found else {
                     stats.terminated_early = true;
                     break;
                 };
-                position(terms, pivot_term)
+                pivot_and_group
             }
         };
-        // The pivot group: every cursor at or before the pivot.
-        let group_len = order.partition_point(|&term| position(terms, term) <= pivot);
         if let Some(floor) = floor {
-            // Block-max check: the blocks that hold the group's postings at
-            // the pivot bound every document from the pivot up to the end of
-            // the first of those blocks.
-            let mut bound = 0.0;
-            let mut boundary = u64::MAX;
-            for flag in in_group.iter_mut() {
-                *flag = false;
-            }
-            for &term in &order[..group_len] {
-                in_group[term] = true;
-            }
-            for (term, &member) in terms.iter_mut().zip(&in_group) {
-                if !member {
+            group_mask.set_from_order(&order[..group_len]);
+            // Fast path: if the active pivot group, block window and floor are
+            // still covered by the cached unprunable window, every term in the
+            // group remains in the same block with the same upper bound >= floor.
+            let skip_check = unprunable.is_some_and(|(boundary, bound)| {
+                pivot < boundary && floor <= bound && group_mask == cached_group
+            });
+            if !skip_check {
+                // Block-max check: the blocks that hold the group's postings at
+                // the pivot bound every document from the pivot up to the end of
+                // the first of those blocks.
+                let mut bound = 0.0;
+                let mut boundary = u64::MAX;
+                for &(_, term_idx) in &order[..group_len] {
+                    let cached = &mut term_blocks[term_idx];
+                    if let Some(entry) = *cached
+                        && entry.first <= pivot
+                        && pivot <= entry.last
+                    {
+                        bound = add_upper_bound(bound, entry.bound);
+                        boundary = boundary.min(entry.last.saturating_add(1));
+                        continue;
+                    }
+                    let term = &mut terms[term_idx];
+                    if let Some(block) = term.cursor.block_at(pivot)? {
+                        let block_bound = term_upper_bound(
+                            term.idf,
+                            block.max_frequency,
+                            block.min_length,
+                            average_length,
+                        );
+                        if pivot <= block.last {
+                            *cached = Some(CachedBlockBound {
+                                first: pivot,
+                                last: block.last,
+                                bound: block_bound,
+                            });
+                        } else {
+                            *cached = None;
+                        }
+                        bound = add_upper_bound(bound, block_bound);
+                        boundary = boundary.min(block.last.saturating_add(1));
+                    } else {
+                        *cached = None;
+                    }
+                }
+                if bound < floor {
+                    unprunable = None;
+                    // No document in [pivot, boundary) can reach the floor, nor
+                    // any before the next cursor outside the group.
+                    let target = order
+                        .get(group_len)
+                        .map_or(boundary, |&(next_pos, _)| boundary.min(next_pos));
+                    if target <= pivot {
+                        return Err(HawDBError::StorageIntegrity(
+                            "BM25 block bounds do not advance past their pivot".into(),
+                        ));
+                    }
+                    for &(_, term_idx) in &order[..group_len] {
+                        terms[term_idx].cursor.skip_to(target)?;
+                    }
+                    stats.block_skips = stats.block_skips.saturating_add(1);
                     continue;
                 }
-                if let Some(block) = term.cursor.block_at(pivot)? {
-                    bound += term_upper_bound(
-                        term.idf,
-                        block.max_frequency,
-                        block.min_length,
-                        average_length,
-                    );
-                    boundary = boundary.min(block.last.saturating_add(1));
+                if pivot < boundary {
+                    unprunable = Some((boundary, bound));
+                    cached_group.copy_from(&group_mask);
+                } else {
+                    unprunable = None;
                 }
-            }
-            if bound < floor {
-                // No document in [pivot, boundary) can reach the floor, nor
-                // any before the next cursor outside the group.
-                let target = order
-                    .get(group_len)
-                    .map_or(boundary, |&next| boundary.min(position(terms, next)));
-                if target <= pivot {
-                    return Err(HawDBError::StorageIntegrity(
-                        "BM25 block bounds do not advance past their pivot".into(),
-                    ));
-                }
-                for &term in &order[..group_len] {
-                    terms[term].cursor.skip_to(target)?;
-                }
-                stats.block_skips = stats.block_skips.saturating_add(1);
-                continue;
             }
         }
-        if position(terms, order[0]) < pivot {
+        if order[0].0 < pivot {
             // Documents before the pivot cannot reach the floor.
-            for &term in &order[..group_len] {
-                if position(terms, term) < pivot {
-                    terms[term].cursor.skip_to(pivot)?;
+            for &(pos, term_idx) in &order[..group_len] {
+                if pos < pivot {
+                    terms[term_idx].cursor.skip_to(pivot)?;
                 }
             }
             continue;
         }
         // Every group cursor is at the pivot; make that exact before scoring.
         let mut moved = false;
-        for &term in &order[..group_len] {
-            let cursor = &mut terms[term].cursor;
+        for &(_, term_idx) in &order[..group_len] {
+            let cursor = &mut terms[term_idx].cursor;
             if !cursor.is_exact() {
                 cursor.materialize()?;
                 moved |= cursor.position() != Some(pivot);
@@ -316,17 +443,13 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
             continue;
         }
         let length = documents.length(pivot)?;
+        // Every entry in order[..group_len] has position == pivot, and order is
+        // sorted by (position, term_idx), so order[..group_len] is already in
+        // strictly ascending query-term order (bit-exact summation order).
+        debug_assert!(order[..group_len].windows(2).all(|w| w[0].1 < w[1].1));
         let mut score = 0.0;
-        for flag in in_group.iter_mut() {
-            *flag = false;
-        }
-        for &term in &order[..group_len] {
-            in_group[term] = true;
-        }
-        for (term, &member) in terms.iter().zip(&in_group) {
-            if !member {
-                continue;
-            }
+        for &(_, term_idx) in &order[..group_len] {
+            let term = &terms[term_idx];
             let (frequency, block) = term.cursor.current()?;
             if frequency > block.max_frequency || length < block.min_length {
                 return Err(HawDBError::StorageIntegrity(
@@ -371,9 +494,14 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
                     && let Some(worst) = heap.peek()
                 {
                     let floor = worst.0.score;
-                    for term in terms.iter_mut() {
-                        let others = total_bound - term.max_bound;
-                        term.cursor.competitive_threshold(floor - others);
+                    for (term, &others) in terms.iter_mut().zip(&other_term_bounds) {
+                        let threshold = floor - others;
+                        let threshold = if threshold.is_finite() {
+                            threshold.next_down()
+                        } else {
+                            threshold
+                        };
+                        term.cursor.competitive_threshold(threshold);
                     }
                 }
             }
@@ -381,8 +509,8 @@ pub fn block_max_wand<C: Bm25PostingCursor, D: Bm25Documents>(
         let next = pivot
             .checked_add(1)
             .ok_or_else(|| HawDBError::StorageIntegrity("BM25 ordinal overflow".into()))?;
-        for &term in &order[..group_len] {
-            terms[term].cursor.skip_to(next)?;
+        for &(_, term_idx) in &order[..group_len] {
+            terms[term_idx].cursor.skip_to(next)?;
         }
     }
     let mut hits = heap.into_iter().map(|worst| worst.0).collect::<Vec<_>>();

@@ -141,6 +141,10 @@ impl File {
         }
     }
 
+    pub(crate) fn is_immutable(&self) -> bool {
+        self.immutable().is_some()
+    }
+
     pub fn options() -> OpenOptions {
         OpenOptions::new()
     }

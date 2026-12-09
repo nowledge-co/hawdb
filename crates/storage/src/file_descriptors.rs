@@ -340,6 +340,14 @@ static STANDALONE: LazyLock<Arc<BudgetState>> = LazyLock::new(|| {
 pub struct ProjectFileDescriptors {
     pub(crate) state: Arc<BudgetState>,
     pub(crate) immutable_handles: Arc<crate::immutable_files::ImmutableFileHandles>,
+    spill_io: SpillIoContext,
+}
+
+fn new_project_spill_io(state: &Arc<BudgetState>) -> SpillIoContext {
+    SpillIoContext::new(FileOpenContext {
+        state: Arc::clone(state),
+        inventory: None,
+    })
 }
 
 impl ProjectFileDescriptors {
@@ -433,9 +441,11 @@ impl ProjectFileDescriptors {
     #[doc(hidden)]
     pub fn from_open_context(context: &FileOpenContext) -> Self {
         let state = Arc::clone(&context.state);
+        let spill_io = new_project_spill_io(&state);
         Self {
             immutable_handles: state.immutable_handles(),
             state,
+            spill_io,
         }
     }
 
@@ -461,9 +471,11 @@ impl ProjectFileDescriptors {
         if context.state.root.as_os_str().is_empty() {
             return Ok(None);
         }
+        let spill_io = new_project_spill_io(&context.state);
         Ok(Some(Self {
             immutable_handles: context.state.immutable_handles(),
             state: context.state,
+            spill_io,
         }))
     }
 
@@ -568,9 +580,11 @@ impl ProjectFileDescriptors {
             .root = canonical.clone();
         projects.insert(canonical, Arc::downgrade(&state));
         projects.insert(lexical, Arc::downgrade(&state));
+        let spill_io = new_project_spill_io(&state);
         Ok(Self {
             immutable_handles: state.immutable_handles(),
             state,
+            spill_io,
         })
     }
 
@@ -594,6 +608,13 @@ impl ProjectFileDescriptors {
         FileOpenContext::from_state(self.state.clone())
     }
 
+    /// Reuse the pre-allocated storage-neutral spill I/O handle for this domain
+    /// so query execution incurs zero heap allocation when attaching it.
+    #[doc(hidden)]
+    pub fn spill_io_context(&self) -> SpillIoContext {
+        self.spill_io.clone()
+    }
+
     pub(crate) fn retain_admitted_runtime(&self) -> Arc<AdmittedRuntimeOwner> {
         self.state
             .counts
@@ -602,6 +623,7 @@ impl ProjectFileDescriptors {
             .admitted_runtimes += 1;
         Arc::new(AdmittedRuntimeOwner {
             state: self.state.clone(),
+            spill_io: self.spill_io.clone(),
         })
     }
 
@@ -758,6 +780,7 @@ fn create_project_directory(path: &Path) -> io::Result<bool> {
 #[derive(Debug)]
 pub(crate) struct AdmittedRuntimeOwner {
     state: Arc<BudgetState>,
+    spill_io: SpillIoContext,
 }
 
 impl AdmittedRuntimeOwner {
@@ -767,6 +790,10 @@ impl AdmittedRuntimeOwner {
 
     pub(crate) fn io_context(&self) -> FileOpenContext {
         FileOpenContext::from_state(self.state.clone())
+    }
+
+    pub(crate) fn spill_io_context(&self) -> SpillIoContext {
+        self.spill_io.clone()
     }
 }
 
@@ -792,9 +819,11 @@ fn configured_state(
             },
         ))
     } else {
+        let spill_io = new_project_spill_io(&state);
         Ok(ProjectFileDescriptors {
             immutable_handles: state.immutable_handles(),
             state,
+            spill_io,
         })
     }
 }
@@ -1216,6 +1245,88 @@ impl Drop for DescriptorPermit {
         } else {
             os_limit::release(1);
         }
+    }
+}
+
+impl FileOpenContext {
+    #[doc(hidden)]
+    pub fn spill_io_context(&self) -> hawdb_storage_contracts::spill_io::SpillIoContext {
+        hawdb_storage_contracts::spill_io::SpillIoContext::new(self.clone())
+    }
+}
+
+#[doc(hidden)]
+pub use hawdb_storage_contracts::spill_io::SpillIoContext;
+
+impl hawdb_storage_contracts::spill_io::SpillIoBackend for FileOpenContext {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        FileOpenContext::create_dir_all(self, path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        FileOpenContext::canonicalize(self, path)
+    }
+
+    fn open_create_new_write(&self, path: &Path) -> io::Result<Box<dyn io::Write + Send>> {
+        let file = FileOpenContext::open(
+            self,
+            crate::file_io::OpenOptions::new()
+                .create_new(true)
+                .write(true),
+            path,
+        )?;
+        Ok(Box::new(file))
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn io::Read + Send>> {
+        let file =
+            FileOpenContext::open(self, crate::file_io::OpenOptions::new().read(true), path)?;
+        Ok(Box::new(file))
+    }
+
+    fn read_dir(
+        &self,
+        path: &Path,
+    ) -> io::Result<Vec<io::Result<hawdb_storage_contracts::spill_io::SpillDirEntry>>> {
+        let mut entries = Vec::new();
+        for entry in FileOpenContext::read_dir(self, path)? {
+            match entry {
+                Ok(entry) => match entry.metadata() {
+                    Ok(metadata) => {
+                        entries.push(Ok(hawdb_storage_contracts::spill_io::SpillDirEntry {
+                            path: entry.path(),
+                            file_name: entry.file_name(),
+                            is_file: metadata.is_file(),
+                            len: metadata.len(),
+                            modified: metadata.modified().ok(),
+                        }))
+                    }
+                    Err(error) => entries.push(Err(error)),
+                },
+                Err(error) => entries.push(Err(error)),
+            }
+        }
+        Ok(entries)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        FileOpenContext::remove_file(self, path)
+    }
+
+    fn reserve_descriptors(
+        &self,
+        count: usize,
+    ) -> io::Result<(
+        hawdb_storage_contracts::spill_io::SpillDescriptorReservation,
+        hawdb_storage_contracts::spill_io::SpillIoContext,
+    )> {
+        let descriptors = ProjectFileDescriptors::from_open_context(self);
+        let reservation = descriptors.reserve(count)?;
+        let io_context = descriptors.io_context().spill_io_context();
+        Ok((
+            hawdb_storage_contracts::spill_io::SpillDescriptorReservation::new(reservation),
+            io_context,
+        ))
     }
 }
 

@@ -20,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hawdb-core = { path = "../core", version = "0.46.0" }
 hawdb-integrity = { path = "../integrity", version = "0.46.0" }
+hawdb-storage-contracts = { path = "../storage-contracts", version = "0.46.0" }
 hawdb-analytics = { path = "../analytics", version = "0.46.0" }
 hawdb-telemetry = { path = "../telemetry", version = "0.46.0" }
 hawdb-qos = { path = "../qos", version = "0.46.0" }
@@ -58,6 +59,10 @@ harness = false
 
 [[bench]]
 name = "ooc_resident_index_probe"
+harness = false
+
+[[bench]]
+name = "relational_row_and_overflow_read"
 harness = false
 
 [[bench]]

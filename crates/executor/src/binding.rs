@@ -19,7 +19,7 @@ pub use graph_slots::GraphSlots;
 
 use hawdb_core::{LabelId, Value};
 use hawdb_plan_cypher::SortDirection;
-use hawdb_storage::{NodeRecord, RelRecord};
+use hawdb_storage_contracts::{NodeRecord, RelRecord};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -515,7 +515,7 @@ pub fn value_ref_payload_bytes(value: hawdb_core::ValueRef<'_>) -> usize {
 mod tests {
     use super::*;
     use hawdb_core::RelTypeId;
-    use hawdb_storage::{NodeId, RelId};
+    use hawdb_storage_contracts::{NodeId, RelId};
     use std::collections::BTreeSet;
 
     #[test]

@@ -570,14 +570,16 @@ fn source_memory_lookup_pending_rows_keep_their_source_grants() {
 #[test]
 fn source_memory_source_fallback_releases_unused_wave_reservation() {
     let mut catalog = Catalog::default();
-    let mut store = hawdb_storage::store::GraphStore::default();
-    store
-        .create_node(
-            &mut catalog,
-            "Source",
-            BTreeMap::from([("body".into(), Value::String("x".repeat(20 * 1024)))]),
-        )
-        .unwrap();
+    let label_id = catalog.get_or_create_label("Source");
+    let mut store = super::store::ReadFixture {
+        source_fallback: Some(hawdb_storage_contracts::scan::ScanSegmentFallback::NoManifest),
+        ..Default::default()
+    };
+    store.nodes.push(NodeRecord {
+        id: NodeId(0),
+        labels: std::collections::BTreeSet::from([label_id]),
+        properties: BTreeMap::from([("body".into(), Value::String("x".repeat(20 * 1024)))]),
+    });
     let memory = ExecutionMemoryConfig {
         query_memory_bytes: nz(64 * 1024),
         batch_payload_bytes: nz(32 * 1024),
@@ -622,54 +624,6 @@ fn source_memory_source_fallback_releases_unused_wave_reservation() {
     .unwrap();
     assert_eq!(rows, 1);
     assert_eq!(ledger.snapshot().used_bytes, 0);
-}
-
-#[test]
-fn source_memory_ordered_adjacency_keys_keep_the_retained_cap() {
-    use hawdb_storage::{
-        adjacency::AdjacencyDirection,
-        store::{GraphScanControl, GraphStore},
-    };
-    let mut catalog = Catalog::default();
-    let mut store = GraphStore::default();
-    let source = store
-        .create_node(&mut catalog, "Memory", BTreeMap::new())
-        .unwrap();
-    for _ in 0..10 {
-        let target = store
-            .create_node(&mut catalog, "Memory", BTreeMap::new())
-            .unwrap();
-        store
-            .create_relationship(&mut catalog, source, target, "LINK", BTreeMap::new())
-            .unwrap();
-    }
-    for cap in [8, 512] {
-        let ledger = QueryMemoryLedger::new(nz(64 * 1024));
-        let source_account = ledger.source_account("ordered adjacency", nz(64 * 1024), nz(cap));
-        let mut rows = 0;
-        let result = store.visit_ordered_adjacent_relationships_with_allocation(
-            source,
-            None,
-            AdjacencyDirection::Outgoing,
-            64 * 1024,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
-                &mut |bytes| crate::store::admit_graph_read(&source_account, None, bytes).map(Some),
-                None,
-            ),
-            |_| {
-                rows += 1;
-                Ok(GraphScanControl::Continue)
-            },
-        );
-        if cap == 8 {
-            assert!(result.unwrap_err().to_string().contains("8-byte budget"));
-            assert_eq!(rows, 0);
-        } else {
-            assert_eq!(result.unwrap(), GraphScanControl::Continue);
-            assert_eq!(rows, 10);
-        }
-        assert_eq!(ledger.snapshot().used_bytes, 0);
-    }
 }
 
 #[test]
@@ -724,13 +678,15 @@ fn source_memory_peer_lease_refuses_before_copy_and_same_ledger_recovers() {
 fn source_memory_shortest_path_output_uses_root_without_expanding_state_cap() {
     let (mut catalog, mut store) = fixture(2);
     let rel_type = catalog.get_or_create_rel_type("LINK");
-    store.relationships.push(hawdb_storage::RelRecord {
-        id: hawdb_storage::RelId(0),
-        source: NodeId(0),
-        target: NodeId(1),
-        rel_type,
-        properties: BTreeMap::new(),
-    });
+    store
+        .relationships
+        .push(hawdb_storage_contracts::RelRecord {
+            id: hawdb_storage_contracts::RelId(0),
+            source: NodeId(0),
+            target: NodeId(1),
+            rel_type,
+            properties: BTreeMap::new(),
+        });
     let plan = PhysicalPlan::ShortestPathExec {
         source_variable: "s".into(),
         source_label: "Memory".into(),
@@ -794,11 +750,13 @@ fn source_memory_shortest_path_output_uses_root_without_expanding_state_cap() {
 #[test]
 fn source_memory_graph_algorithm_visibility_reads_above_retained_cap() {
     let (catalog, mut store) = fixture(2);
-    store.definition = Some(hawdb_storage::projection::ProjectedGraphDefinition {
-        node_labels: vec!["Memory".into()],
-        rel_types: vec![],
-        relationship_predicates: BTreeMap::new(),
-    });
+    store.definition = Some(
+        hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+            node_labels: vec!["Memory".into()],
+            rel_types: vec![],
+            relationship_predicates: BTreeMap::new(),
+        },
+    );
     let plan = PhysicalPlan::GraphAlgorithm {
         algorithm: GraphAlgorithmKind::PageRank,
         graph_name: "MemoryGraph".into(),

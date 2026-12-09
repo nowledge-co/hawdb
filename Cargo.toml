@@ -129,6 +129,7 @@ members = [
   "crates/sql",
   "crates/sql-syntax",
   "crates/storage",
+  "crates/storage-contracts",
   "crates/system-sql",
   "crates/telemetry",
   "crates/runtime-tokio",
@@ -153,6 +154,10 @@ harness = false
 
 [[bench]]
 name = "property_proofs"
+harness = false
+
+[[bench]]
+name = "plan_cache_hit_hotpath"
 harness = false
 
 [[example]]
