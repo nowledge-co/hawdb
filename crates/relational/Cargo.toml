@@ -27,3 +27,7 @@ harness = false
 [[bench]]
 name = "relational_hash_join"
 harness = false
+
+[[bench]]
+name = "relational_bound_fast_paths"
+harness = false
