@@ -27,43 +27,11 @@ use crate::background::{
 };
 use crate::scan::{CheckpointRangeReadError, CheckpointRangeReadProgress};
 
-/// Bound decoded payload bytes held in one canonical segment batch when the
+/// Bound retained admitted bytes held in one canonical segment batch when the
 /// segment references spilled properties, so a compact segment of spill
-/// pointers cannot inflate into hundreds of MiB of decoded values at once.
+/// pointers (including large scalar lists/maps) cannot inflate into hundreds
+/// of MiB of decoded allocations at once.
 const SPILLED_SEGMENT_BATCH_DECODED_BYTES: usize = 4 * 1024 * 1024;
-
-fn value_payload_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::Decimal(_)
-        | Value::Uuid(_)
-        | Value::Date(_)
-        | Value::LocalTime(_)
-        | Value::LocalDateTime(_)
-        | Value::DateTime(_)
-        | Value::Duration(_) => 0,
-        Value::String(text) => text.len(),
-        Value::Binary(bytes) => bytes.len(),
-        Value::Vector(values) => values.retained_capacity(),
-        Value::List(items) => items.iter().fold(0usize, |acc, item| {
-            acc.saturating_add(value_payload_bytes(item))
-        }),
-        Value::Map(entries) => entries.iter().fold(0usize, |acc, (key, item)| {
-            acc.saturating_add(key.len())
-                .saturating_add(value_payload_bytes(item))
-        }),
-    }
-}
-
-fn properties_payload_bytes(properties: &BTreeMap<String, Value>) -> usize {
-    properties.iter().fold(0usize, |acc, (key, value)| {
-        acc.saturating_add(key.len())
-            .saturating_add(value_payload_bytes(value))
-    })
-}
 
 pub(crate) trait CheckpointCanonicalRecord: Sized {
     const KIND: CanonicalSegmentKind;
@@ -73,7 +41,6 @@ pub(crate) trait CheckpointCanonicalRecord: Sized {
         payload: &[u8],
         work: &CheckpointWorkContext,
     ) -> Result<CheckpointRecord<Self>, CanonicalSegmentError>;
-    fn decoded_payload_bytes(record: &Self) -> usize;
 }
 
 impl CheckpointCanonicalRecord for NodeRecord {
@@ -92,9 +59,6 @@ impl CheckpointCanonicalRecord for NodeRecord {
             work,
         )
     }
-    fn decoded_payload_bytes(record: &Self) -> usize {
-        properties_payload_bytes(&record.properties)
-    }
 }
 
 impl CheckpointCanonicalRecord for RelRecord {
@@ -112,9 +76,6 @@ impl CheckpointCanonicalRecord for RelRecord {
             reader.record_property_keys(),
             work,
         )
-    }
-    fn decoded_payload_bytes(record: &Self) -> usize {
-        properties_payload_bytes(&record.properties)
     }
 }
 
@@ -536,7 +497,7 @@ impl<T: CheckpointCanonicalRecord> SegmentLoad<T> {
                 if bound_spilled_batches && let Some(last) = self.records.last() {
                     self.decoded_batch_bytes = self
                         .decoded_batch_bytes
-                        .saturating_add(T::decoded_payload_bytes(last));
+                        .saturating_add(last.retained_admitted_bytes());
                 }
             }
             result.map_err(|error| CanonicalSegmentError::Source(error.to_string()))?;

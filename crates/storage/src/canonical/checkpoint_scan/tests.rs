@@ -908,3 +908,152 @@ fn spilled_segment_decode_bounds_batch_memory_and_validates_framing_upfront() {
     drop(reader);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn spilled_segment_decode_bounds_batch_memory_for_large_scalar_lists_and_maps() {
+    use crate::graph_descriptor_tree::{GraphDescriptorTreeBuildConfig, GraphDescriptorTreePaths};
+    use crate::property_spill::{
+        PersistentPropertySpillDescriptorTree, PropertySpillConfig, PropertySpillReader,
+        PropertySpillWriteOptions,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+        "hawdb-checkpoint-scan-spill-containers-{}",
+        hawdb_core::generate_uuidv7().unwrap()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("canonical.hawdb");
+    let spill_path = directory.join("properties.hawdb");
+    let tree = || {
+        PersistentPropertySpillDescriptorTree::new(
+            GraphDescriptorTreePaths::new(
+                directory.join("spill-descriptors-pages.hawdb"),
+                directory.join("spill-descriptors-root.hawdb"),
+            ),
+            GraphDescriptorTreeBuildConfig::default(),
+        )
+    };
+
+    // Each node holds a spilled list of 65,536 scalar NULLs (> 64 KiB encoded,
+    // > 2 MiB retained Vec<Value>) plus a spilled map of 1,500 scalar ints.
+    // Under the old payload-only heuristic, the scalar list contributed 0 bytes
+    // so all 8 nodes would decode into one batch (~20 MiB) and fail admission.
+    let null_list = Value::List(vec![Value::Null; 65_536]);
+    let scalar_map = Value::Map(
+        (0..1_500usize)
+            .map(|i| (format!("k{i:04}"), Value::Int(i as i64)))
+            .collect(),
+    );
+    let nodes: Vec<NodeRecord> = (0..8u64)
+        .map(|id| NodeRecord {
+            id: NodeId(id),
+            labels: BTreeSet::from([LabelId(1)]),
+            properties: BTreeMap::from([
+                ("nulls".into(), null_list.clone()),
+                ("scalars".into(), scalar_map.clone()),
+            ]),
+        })
+        .collect();
+
+    let (manifest, spill_output) = CanonicalSegmentWriter::new(CanonicalSegmentConfig::default())
+        .write_fallible_with_property_spills(
+            &path,
+            ManifestGeneration(52),
+            nodes.iter().cloned().map(Ok::<_, CanonicalSegmentError>),
+            std::iter::empty::<Result<RelRecord, CanonicalSegmentError>>(),
+            PropertySpillWriteOptions {
+                artifact_path: &spill_path,
+                source_commit_epoch: 52,
+                config: PropertySpillConfig::default(),
+                descriptor_tree: tree(),
+            },
+        )
+        .unwrap();
+    assert_eq!(manifest.node_segment_count, 1);
+
+    let cache = Arc::new(SegmentCache::new(0));
+    let spills = PropertySpillReader::open(
+        &spill_path,
+        spill_output.manifest,
+        tree(),
+        cache.clone(),
+        StoreId(52),
+        NonZeroU64::new(32 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    let reader = CanonicalSegmentReader::open_with_property_spills(
+        &path,
+        manifest,
+        cache,
+        StoreId(52),
+        NonZeroU64::new(32 * 1024 * 1024).unwrap(),
+        spills,
+    )
+    .unwrap();
+
+    // 10 MiB ceiling is strictly smaller than the ~20 MiB total retained
+    // container memory across all 8 nodes in this single segment, forcing
+    // multiple bounded batches while succeeding cleanly.
+    let ceiling = 10 * 1024 * 1024;
+    let governor = governor(ceiling);
+    let permit = governor
+        .try_admit(RuntimeWorkRequest::background_maintenance(ceiling).with_io_wave_slots(1))
+        .unwrap();
+    let task = permit.bind_task_context(RuntimeTaskContext::default());
+    let work = CheckpointWorkContext::new(task.clone());
+
+    let mut cursor = CheckpointCanonicalCursor::<NodeRecord>::new(&reader);
+    let mut batches = 0usize;
+    let mut count = 0usize;
+    while let Some(record) = cursor.next_record(&reader, &work).unwrap() {
+        if cursor.current.records.len() == 0 {
+            // Reached the end of one loaded batch.
+            batches += 1;
+        }
+        assert!(
+            record.retained_admitted_bytes() >= 65_536 * std::mem::size_of::<Value>(),
+            "retained_admitted_bytes must include Vec<Value> container capacity: {}",
+            record.retained_admitted_bytes()
+        );
+        assert_eq!(*record, nodes[count]);
+        count += 1;
+    }
+    assert_eq!(count, nodes.len());
+    assert!(
+        batches > 1,
+        "large scalar list/map segment must yield multiple batches under 4 MiB threshold, got {batches}"
+    );
+    drop(cursor);
+    assert_eq!(used(&task, ceiling), 0);
+
+    // End-to-end GraphStore checkpoint and reopen with large spilled scalar lists/maps.
+    let store_dir = directory.join("store");
+    let mut catalog = hawdb_core::schema::Catalog::default();
+    {
+        let mut store = crate::store::GraphStore::open(&store_dir, &mut catalog).unwrap();
+        for node in &nodes[..3] {
+            store
+                .create_node(&mut catalog, "ContainerItem", node.properties.clone())
+                .unwrap();
+        }
+        store.checkpoint(&catalog).unwrap();
+    }
+    let mut reopened_catalog = hawdb_core::schema::Catalog::default();
+    let reopened = crate::store::GraphStore::open(&store_dir, &mut reopened_catalog).unwrap();
+    let label = reopened_catalog.label_id("ContainerItem").unwrap();
+    let mut recovered = 0usize;
+    for node in reopened.scan_nodes(Some(label)) {
+        assert_eq!(node.properties.get("nulls"), Some(&null_list));
+        assert_eq!(node.properties.get("scalars"), Some(&scalar_map));
+        recovered += 1;
+    }
+    assert_eq!(recovered, 3);
+    drop(reopened);
+
+    drop(work);
+    drop(task);
+    drop(permit);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    drop(reader);
+    std::fs::remove_dir_all(directory).unwrap();
+}
