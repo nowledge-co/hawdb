@@ -38,8 +38,8 @@ use hawdb_plan_cypher::{
     RelationshipCountFilter, RelationshipCountLeg, ShortestPathProjection,
     ShortestPathProjectionExpression, THREAD_REPAIR_STATS_COLUMNS,
 };
-use hawdb_storage::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
-use hawdb_storage::{
+use hawdb_storage_contracts::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
+use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection, mutation::PropertyFilter, NodeId, NodeRecord, RelId, RelRecord,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -229,7 +229,7 @@ fn find_node_by_id_property(
 ) -> Result<
     Option<(
         NodeRecord,
-        Box<dyn hawdb_storage::read_view::GraphReadAllocation>,
+        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
     )>,
 > {
     let label_id = if label.is_empty() {
@@ -254,7 +254,10 @@ fn find_node_by_id_property(
     };
     store.visit_nodes_with_allocation(
         label_id,
-        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(&mut admit, task_context),
+        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut admit,
+            task_context,
+        ),
         &mut visit,
     )?;
     Ok(matched)
@@ -326,7 +329,7 @@ fn shortest_path_binding(
                     match store.node_with_allocation(
                         *node_id,
                         None,
-                        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                             &mut admit,
                             task_context,
                         ),
@@ -423,7 +426,7 @@ pub(crate) fn visit_one_hop_adjacency_entries(
         store.visit_ordered_adjacency_entries_with_allocation(
             (source, rel_type_id, adjacency_direction),
             memory,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
                 task_context,
             ),
@@ -455,12 +458,16 @@ pub(crate) fn projected_node_with_allocation(
     id: NodeId,
     label_ids: Option<&[LabelId]>,
     properties: &BTreeSet<String>,
-    admit: &mut dyn FnMut(usize) -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>>,
+    admit: &mut dyn FnMut(
+        usize,
+    ) -> Result<
+        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+    >,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<
     Option<(
         NodeRecord,
-        Box<dyn hawdb_storage::read_view::GraphReadAllocation>,
+        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
     )>,
 > {
     if let Some(task) = task_context {
@@ -541,7 +548,7 @@ fn visit_one_hop_relationships_selected(
         match store.node_with_allocation(
             target_id,
             spec.target_label_ids,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut admit_node,
                 task_context,
             ),
@@ -557,7 +564,7 @@ fn visit_one_hop_relationships_selected(
     let mut visit_direction = |adjacency_direction: AdjacencyDirection,
                                skip_undirected_self_loops: bool|
      -> Result<ScanControl> {
-        let mut visit = |input: hawdb_storage::read_view::AdmittedRelationshipRecord| {
+        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
             let (relationship, _allocation) = input.into_parts();
             crate::pipeline::runtime_checkpoint(task_context)?;
             if skip_undirected_self_loops
@@ -573,7 +580,7 @@ fn visit_one_hop_relationships_selected(
                 (spec.source, spec.rel_type_id, adjacency_direction),
                 filter,
                 memory,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
                     task_context,
                 ),
@@ -589,7 +596,7 @@ fn visit_one_hop_relationships_selected(
                 spec.rel_type_id,
                 adjacency_direction,
                 memory,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
                     task_context,
                 ),
@@ -641,7 +648,7 @@ pub(crate) fn visit_one_hop_relationship_records(
                                skip_undirected_self_loops: bool|
      -> Result<ScanControl> {
         let selection = (spec.source, spec.rel_type_id, adjacency_direction);
-        let mut visit = |input: hawdb_storage::read_view::AdmittedRelationshipRecord| {
+        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
             crate::pipeline::runtime_checkpoint(task_context)?;
             let (mut relationship, _allocation) = input.into_parts();
             if skip_undirected_self_loops
@@ -670,8 +677,10 @@ pub(crate) fn visit_one_hop_relationship_records(
             consumer(relationship, target_id)
         };
         let mut admit = |bytes| memory.admit_node(bytes, 0, task_context).map(Some);
-        let mut allocator =
-            hawdb_storage::read_view::ControlledGraphReadAllocator::new(&mut admit, task_context);
+        let mut allocator = hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut admit,
+            task_context,
+        );
         if let Some(filter) = relationship_filter.as_ref() {
             let (control, report) = store.visit_filtered_ordered_relationships_with_allocation(
                 selection,
@@ -952,7 +961,7 @@ fn visit_bounded_expand_inner(
                     match self.store.node_with_allocation(
                         current,
                         self.spec.target_label_ids,
-                        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                             &mut admit_node,
                             task_context,
                         ),
@@ -1018,42 +1027,43 @@ fn visit_bounded_expand_inner(
             let store = self.store;
             let memory = self.memory;
             let task_context = self.task_context;
-            let mut visit = |input: hawdb_storage::read_view::AdmittedRelationshipRecord| {
-                let (relationship, _allocation) = input.into_parts();
-                if (skip_self_loops && relationship.source == relationship.target)
-                    || self.relationships.contains(&relationship.id)
-                    || self
-                        .spec
-                        .excluded
-                        .is_some_and(|excluded| excluded.contains(&relationship.id))
-                {
-                    return Ok(ScanControl::Continue);
-                }
-                let next = match direction {
-                    AdjacencyDirection::Outgoing => relationship.target,
-                    AdjacencyDirection::Incoming => relationship.source,
-                };
-                if self
-                    .unbounded_depth_limit
-                    .is_some_and(|limit| self.relationships.len() == limit)
-                {
-                    return Err(HawDBError::Execution(format!(
-                        "unbounded variable-length pattern has a trail longer than \
+            let mut visit =
+                |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
+                    let (relationship, _allocation) = input.into_parts();
+                    if (skip_self_loops && relationship.source == relationship.target)
+                        || self.relationships.contains(&relationship.id)
+                        || self
+                            .spec
+                            .excluded
+                            .is_some_and(|excluded| excluded.contains(&relationship.id))
+                    {
+                        return Ok(ScanControl::Continue);
+                    }
+                    let next = match direction {
+                        AdjacencyDirection::Outgoing => relationship.target,
+                        AdjacencyDirection::Incoming => relationship.source,
+                    };
+                    if self
+                        .unbounded_depth_limit
+                        .is_some_and(|limit| self.relationships.len() == limit)
+                    {
+                        return Err(HawDBError::Execution(format!(
+                            "unbounded variable-length pattern has a trail longer than \
                          {MAX_STREAMING_EXPAND_RECURSION_DEPTH} relationships; give the \
                          pattern an upper bound"
-                    )));
-                }
-                self.relationships.push(relationship.id);
-                let control = self.visit_depth(next);
-                self.relationships.pop();
-                control
-            };
+                        )));
+                    }
+                    self.relationships.push(relationship.id);
+                    let control = self.visit_depth(next);
+                    self.relationships.pop();
+                    control
+                };
             store.visit_ordered_adjacent_relationships_with_allocation(
                 current,
                 Some(rel_type_id),
                 direction,
                 memory,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
                     task_context,
                 ),
@@ -1253,7 +1263,7 @@ fn thread_repair_properties(
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<(
     BTreeSet<String>,
-    Box<dyn hawdb_storage::read_view::GraphReadAllocation>,
+    Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
 )> {
     // Admit field-selector scratch separately from retained summary state;
     // both classes still share the same query root before any key is cloned.
@@ -1291,7 +1301,7 @@ fn visit_thread_repair_nodes(
         store.visit_projected_nodes_with_allocation(
             label_id,
             properties,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut admit,
                 task_context,
             ),

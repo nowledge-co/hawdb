@@ -60,7 +60,7 @@ fn admit_access_copy<'a>(
     context: BatchReadContext<'_>,
     properties: impl Iterator<Item = &'a str>,
     values: impl Iterator<Item = &'a Value>,
-) -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> {
+) -> Result<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> {
     let account = context
         .kernel_context()
         .source_account("IndexNodeAccess keys");

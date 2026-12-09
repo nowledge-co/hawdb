@@ -2,18 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use hawdb_storage::file_descriptors::{DescriptorReservation, FileOpenContext};
+use hawdb_storage_contracts::spill_io::{SpillDescriptorReservation, SpillIoContext};
 
 pub(super) struct Buffers {
     pub buffer: NonZeroUsize,
-    pub files: FileOpenContext,
+    pub files: SpillIoContext,
     pub bytes: usize,
     _memory: Option<crate::QueryMemoryLease>,
 }
 
 pub(super) struct Workspace {
     buffers: Buffers,
-    descriptors: DescriptorReservation,
+    descriptors: SpillDescriptorReservation,
 }
 
 impl std::ops::Deref for Workspace {
@@ -36,7 +36,7 @@ impl Workspace {
         Self::metadata_bytes(readers).saturating_add(readers.saturating_add(1))
     }
 
-    pub fn into_parts(self) -> (Buffers, DescriptorReservation) {
+    pub fn into_parts(self) -> (Buffers, SpillDescriptorReservation) {
         (self.buffers, self.descriptors)
     }
 

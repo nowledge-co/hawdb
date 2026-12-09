@@ -58,8 +58,10 @@ use hawdb_core::{Catalog, HawDBError, RelationshipDirection, Result, RuntimeTask
 use hawdb_plan_cypher::{
     Aggregation, PhysicalPlan, PlanChildren, Predicate, Projection, RelationshipCountLeg, SortItem,
 };
-use hawdb_storage::scan::{ScanPruningStrategy, ScanPruningTargetKind};
-use hawdb_storage::{mutation::PropertyFilter, scan::ScanPruningReport, NodeId, NodeRecord};
+use hawdb_storage_contracts::scan::{ScanPruningStrategy, ScanPruningTargetKind};
+use hawdb_storage_contracts::{
+    mutation::PropertyFilter, scan::ScanPruningReport, NodeId, NodeRecord,
+};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -433,12 +435,29 @@ pub fn execute_prepared_binding_batches(
     execution_limit: ExecutionLimit,
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
-    // Consecutive canonical point reads of this execution reuse their selected
-    // segments; the retained cache pins are released when it returns (#1482).
-    let _point_reads = hawdb_storage::canonical::CanonicalPointReadScope::enter();
-    // Consecutive adjacency endpoint seeks reuse their verified descriptor
-    // leaves; the retained cache pins are released when it returns (#1615).
-    let _descriptor_leaves = hawdb_storage::graph_descriptor_tree::DescriptorLeafScope::enter();
+    let mut outcome = None;
+    let store = context.store;
+    let mut emit_slot = Some(emit);
+    store.with_batch_read_scope(&mut || {
+        let emit = emit_slot
+            .take()
+            .expect("batch read scope executes body once");
+        outcome = Some(execute_prepared_binding_batches_in_scope(
+            plan,
+            context,
+            execution_limit,
+            emit,
+        ));
+    });
+    outcome.expect("batch read scope executes body once")
+}
+
+fn execute_prepared_binding_batches_in_scope(
+    plan: BatchPlanRef<'_>,
+    context: BatchReadContext<'_>,
+    execution_limit: ExecutionLimit,
+    emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+) -> Result<BatchControl> {
     let memory_ledger = context
         .memory_ledger
         .clone()
@@ -1217,4 +1236,4 @@ fn dispatch_batch_operator<D: BatchDispatch>(plan: &PhysicalPlan, dispatch: D) -
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

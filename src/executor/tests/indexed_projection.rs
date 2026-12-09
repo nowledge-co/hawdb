@@ -268,6 +268,7 @@ fn indexed_projection_stop_error_limit_and_cancellation_release_source_leases() 
         }
         let task = RuntimeTaskContext::without_deadline(token);
         let mut calls = 0;
+        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
         let result = stream_node_projection_scan_batches(
             NodeProjectionScanSpec {
                 variable: "n",
@@ -279,7 +280,7 @@ fn indexed_projection_stop_error_limit_and_cancellation_release_source_leases() 
             },
             NodeScanContext {
                 catalog: &catalog,
-                store: &store,
+                store: &read_store,
                 execution_limit: ExecutionLimit::unlimited()
                     .child_for_limit(0, (case == "limit").then_some(1)),
                 memory_budget: budget,
@@ -308,5 +309,92 @@ fn indexed_projection_stop_error_limit_and_cancellation_release_source_leases() 
         // Fetching the next candidate would reject its selected 128 KiB field.
         assert_eq!(calls, usize::from(case != "cancel"));
         assert_eq!(ledger.snapshot().used_bytes, 0, "{case}");
+    }
+}
+
+#[test]
+fn source_memory_ordered_adjacency_keys_keep_the_retained_cap() {
+    use hawdb_storage::{
+        adjacency::AdjacencyDirection,
+        store::{GraphScanControl, GraphStore},
+    };
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::default();
+    let source = store
+        .create_node(&mut catalog, "Memory", BTreeMap::new())
+        .unwrap();
+    for _ in 0..10 {
+        let target = store
+            .create_node(&mut catalog, "Memory", BTreeMap::new())
+            .unwrap();
+        store
+            .create_relationship(&mut catalog, source, target, "LINK", BTreeMap::new())
+            .unwrap();
+    }
+    for cap in [8, 512] {
+        struct RetainingAllocation {
+            lease: hawdb_executor::QueryMemoryLease,
+            retained: Option<hawdb_executor::QueryMemoryAccount>,
+        }
+        impl hawdb_storage::read_view::GraphReadAllocation for RetainingAllocation {
+            fn bytes(&self) -> usize {
+                self.lease.bytes()
+            }
+            fn grow(&mut self, bytes: usize) -> Result<()> {
+                if bytes == 0 {
+                    Ok(())
+                } else {
+                    self.lease.grow(bytes)
+                }
+            }
+            fn retain_state(&mut self) -> Result<()> {
+                let Some(account) = self.retained.take() else {
+                    return Ok(());
+                };
+                let bytes = self.lease.bytes();
+                let retained = account.reserve(bytes)?;
+                self.lease = retained;
+                Ok(())
+            }
+        }
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(64 * 1024).unwrap());
+        let source_account = ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "ordered adjacency",
+            NonZeroUsize::new(64 * 1024).unwrap(),
+        );
+        let retained_account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "ordered adjacency",
+            NonZeroUsize::new(cap).unwrap(),
+        );
+        let mut rows = 0;
+        let result = store.visit_ordered_adjacent_relationships_with_allocation(
+            source,
+            None,
+            AdjacencyDirection::Outgoing,
+            64 * 1024,
+            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut |bytes| {
+                    Ok(Some(Box::new(RetainingAllocation {
+                        lease: source_account.reserve(bytes)?,
+                        retained: Some(retained_account.clone()),
+                    })))
+                },
+                None,
+            ),
+            |_| {
+                rows += 1;
+                Ok(GraphScanControl::Continue)
+            },
+        );
+        if cap == 8 {
+            assert!(result.unwrap_err().to_string().contains("8-byte budget"));
+            assert_eq!(rows, 0);
+        } else {
+            assert_eq!(result.unwrap(), GraphScanControl::Continue);
+            assert_eq!(rows, 10);
+        }
+        assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }

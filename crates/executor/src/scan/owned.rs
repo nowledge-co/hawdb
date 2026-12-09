@@ -7,7 +7,7 @@
 use super::*;
 use crate::store::admit_graph_read;
 use crate::QueryMemoryClass;
-use hawdb_storage::read_view::{
+use hawdb_storage_contracts::read_view::{
     AdmittedVec, ControlledGraphReadAllocator, GraphReadAdmission, GraphReadAllocation,
 };
 use std::cell::RefCell;
@@ -336,7 +336,9 @@ pub(super) fn stream_visited(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     visit: impl FnOnce(
         &mut ControlledGraphReadAllocator<'_>,
-        &mut dyn FnMut(hawdb_storage::read_view::AdmittedNodeRecord) -> Result<ScanControl>,
+        &mut dyn FnMut(
+            hawdb_storage_contracts::read_view::AdmittedNodeRecord,
+        ) -> Result<ScanControl>,
     ) -> Result<ScanControl>,
 ) -> Result<BatchControl> {
     let source_account = context.source_account();

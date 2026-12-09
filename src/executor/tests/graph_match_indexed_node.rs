@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::executor::store_adapter::GraphStoreExecutionAdapter;
 use hawdb_core::{PropertyType, RuntimeCancellationToken, TableKind};
+use hawdb_executor::batch::{execute_binding_batches, BatchReadContext};
+use hawdb_executor::external::seed::BatchExternalReadAdapter;
+use hawdb_executor::observer::QueryExecutionObserver;
 use hawdb_storage::store::GraphStore;
 
 #[test]
@@ -65,10 +69,28 @@ fn indexed_node_lookup_releases_admission_on_stop_error_cancellation_and_refusal
     store
         .create_property_index(&mut catalog, "Item", "id")
         .unwrap();
-    let plan = lower(hawdb_plan_cypher::plan_pipeline_query(
-        "MATCH (source:Key) OPTIONAL MATCH (n:Item {id: source.id, active: true}) RETURN n.id AS id",
-        &BTreeMap::new(),
-    ).unwrap());
+    fn lower_plan(plan: hawdb_plan_cypher::LogicalPlan) -> PhysicalPlan {
+        match plan {
+            hawdb_plan_cypher::LogicalPlan::GraphMatch { program, input } => {
+                PhysicalPlan::GraphMatchExec {
+                    program,
+                    input: input.map(|input| Box::new(lower_plan(*input))),
+                }
+            }
+            hawdb_plan_cypher::LogicalPlan::Project { items, input } => PhysicalPlan::ProjectExec {
+                items,
+                input: Box::new(lower_plan(*input)),
+            },
+            other => panic!("unexpected logical plan in indexed_node test: {other:?}"),
+        }
+    }
+    let plan = lower_plan(
+        hawdb_plan_cypher::plan_pipeline_query(
+            "MATCH (source:Key) OPTIONAL MATCH (n:Item {id: source.id, active: true}) RETURN n.id AS id",
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+    );
     for mode in ["complete", "stop", "error", "cancel", "refuse"] {
         let token = RuntimeCancellationToken::new();
         let task = RuntimeTaskContext::without_deadline(token.clone());
@@ -85,32 +107,38 @@ fn indexed_node_lookup_releases_admission_on_stop_error_cancellation_and_refusal
         };
         let ledger = QueryMemoryLedger::new(memory.query_memory_bytes);
         let mut emitted = 0;
-        let result = with_context(None, |context| {
-            execute_binding_batches(
-                &plan,
-                BatchReadContext {
-                    catalog: &catalog,
-                    store: &store,
-                    memory: &memory,
-                    memory_ledger: &ledger,
-                    task_context: Some(&task),
-                    ..context
-                },
-                ExecutionLimit::unlimited(),
-                &mut |batch| {
-                    emitted += batch.len();
-                    match mode {
-                        "stop" => Ok(BatchControl::Stop),
-                        "error" => Err(HawDBError::Execution("consumer refused".into())),
-                        "cancel" => {
-                            token.cancel();
-                            Ok(BatchControl::Continue)
-                        }
-                        _ => Ok(BatchControl::Continue),
+        let parameters = BTreeMap::new();
+        let mut external = NoExternalReadOperator;
+        let external = BatchExternalReadAdapter::new(&mut external);
+        let observer = QueryExecutionObserver::default();
+        let read_store = GraphStoreExecutionAdapter(&store);
+        let result = execute_binding_batches(
+            &plan,
+            BatchReadContext {
+                catalog: &catalog,
+                store: &read_store,
+                parameters: &parameters,
+                external: &external,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: Some(&task),
+                observer: &observer,
+                host_scorer: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                emitted += batch.len();
+                match mode {
+                    "stop" => Ok(BatchControl::Stop),
+                    "error" => Err(HawDBError::Execution("consumer refused".into())),
+                    "cancel" => {
+                        token.cancel();
+                        Ok(BatchControl::Continue)
                     }
-                },
-            )
-        });
+                    _ => Ok(BatchControl::Continue),
+                }
+            },
+        );
         match mode {
             "complete" => {
                 result.unwrap();

@@ -273,9 +273,9 @@ fn point_statistics<'plan, S: crate::executor::ExecutionStore>(
     parameters: &BTreeMap<String, Value>,
     has_parameter_slots: bool,
 ) -> Result<Option<PointStatistics<'plan>>> {
-    if context.access_control.is_some()
-        || context.scoring.is_some()
-        || context.store.is_out_of_core()
+    use hawdb_executor::store::GraphExecutionRead;
+    let read_store = context.store.as_execution_read();
+    if context.access_control.is_some() || context.scoring.is_some() || read_store.is_out_of_core()
     {
         return Ok(None);
     }
@@ -334,10 +334,7 @@ fn point_statistics<'plan, S: crate::executor::ExecutionStore>(
     {
         return Ok(None);
     }
-    let Some(nodes) = context
-        .store
-        .scan_indexed_nodes_borrowed(label_id, property, value)
-    else {
+    let Some(nodes) = read_store.scan_indexed_nodes_borrowed(label_id, property, value) else {
         return Ok(None);
     };
     // This is a bounded candidate probe, without materializing graph payloads.
@@ -348,7 +345,7 @@ fn point_statistics<'plan, S: crate::executor::ExecutionStore>(
     if matched_rows > NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD {
         return Ok(None);
     }
-    let label_count = context.store.node_count_for_label(Some(label_id)) as u64;
+    let label_count = read_store.node_count_for_label(Some(label_id)) as u64;
     Ok(Some(PointStatistics {
         label,
         property,

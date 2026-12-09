@@ -174,8 +174,8 @@ fn check(parent: Parent) {
                     properties: BTreeMap::from([("id".into(), Value::String(external_id.into()))]),
                 })
                 .collect(),
-            relationships: vec![hawdb_storage::RelRecord {
-                id: hawdb_storage::RelId(0),
+            relationships: vec![hawdb_storage_contracts::RelRecord {
+                id: hawdb_storage_contracts::RelId(0),
                 source: NodeId(0),
                 target: NodeId(1),
                 rel_type,

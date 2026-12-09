@@ -949,6 +949,7 @@ test_suite(
         ":hawdb_acl_capability_tests",
         ":hawdb_minimal_native_vector_boundary_test",
         ":hawdb_pgq_create_binder_tests",
+        ":hawdb_projection_allocation_tests",
         ":hawdb_explain_public_api_compat_tests",
         ":hawdb_fallible_search_contract_tests",
         ":hawdb_fallible_search_contract_minimal_tests",
@@ -1015,6 +1016,23 @@ rust_test(
         ("_minimal", ":hawdb_minimal"),
     ]
 ]
+
+rust_test(
+    name = "hawdb_projection_allocation_tests",
+    srcs = ["tests/projection_allocation.rs"],
+    crate_root = "tests/projection_allocation.rs",
+    size = "small",
+    edition = "2024",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True) + [
+        ":hawdb",
+        "//crates/core:hawdb_core",
+        "//crates/executor:hawdb_executor",
+        "//crates/plan-cypher:hawdb_plan_cypher",
+        "//crates/storage:hawdb_storage",
+    ],
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+)
 
 rust_test(
     name = "hawdb_wasm_playground_bridge_tests",

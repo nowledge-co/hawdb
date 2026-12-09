@@ -76,7 +76,7 @@ pub struct QueryMemoryLedgerSnapshot {
 #[derive(Debug, Clone)]
 pub struct QueryMemoryLedger {
     inner: Arc<QueryMemoryLedgerInner>,
-    file_descriptors: Option<hawdb_storage::file_descriptors::FileOpenContext>,
+    file_descriptors: Option<hawdb_storage_contracts::spill_io::SpillIoContext>,
 }
 
 #[derive(Debug)]
@@ -256,7 +256,7 @@ impl QueryMemoryLedger {
     #[doc(hidden)]
     pub fn with_file_descriptors(
         mut self,
-        context: Option<hawdb_storage::file_descriptors::FileOpenContext>,
+        context: Option<hawdb_storage_contracts::spill_io::SpillIoContext>,
     ) -> Self {
         self.file_descriptors = context.or(self.file_descriptors);
         self
@@ -264,7 +264,7 @@ impl QueryMemoryLedger {
 
     pub(crate) fn file_descriptor_context(
         &self,
-    ) -> Option<&hawdb_storage::file_descriptors::FileOpenContext> {
+    ) -> Option<&hawdb_storage_contracts::spill_io::SpillIoContext> {
         self.file_descriptors.as_ref()
     }
 

@@ -30,6 +30,7 @@ use super::{
     RelationalRowPageReadViewIdentity, RelationalRowPageRecoveredValue,
 };
 use crate::cache::{SegmentCache, StoreId};
+use crate::relational::RelationalValueRefCheckpointExt;
 use crate::relational::{
     ordered_key::encode_ordered_relational_key, RelationalHydrationBudget, RelationalKey,
     RelationalOverflowRootReader, RelationalRowPageError, RelationalRowPagePublicationError,

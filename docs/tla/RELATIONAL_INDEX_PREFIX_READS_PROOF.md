@@ -166,6 +166,6 @@ relational_prefix -- --nocapture`; Bazel targets
 `//:hawdb_mvcc_publication_owner_minimal_tests`,
 `//crates/storage:hawdb_storage_tests`,
 `//crates/relational:hawdb_relational_tests`, and
-`//crates/executor:hawdb_projection_allocation_tests`. The same filtered Bazel
+`//:hawdb_projection_allocation_tests`. The same filtered Bazel
 facade target reproduces the baseline failures. PR validation separately records
 the full local fuzz matrix and any adverse timing outcome.

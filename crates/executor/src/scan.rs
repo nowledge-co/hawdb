@@ -17,10 +17,6 @@
 pub(crate) mod owned;
 
 #[cfg(test)]
-#[path = "scan/indexed_tests.rs"]
-mod indexed_tests;
-
-#[cfg(test)]
 #[path = "scan/binding_tests.rs"]
 mod binding_tests;
 
@@ -56,7 +52,7 @@ use hawdb_plan_cypher::{
     ComparisonOp, ExactPropertySeekBranch, NodeProjectionAccess, Predicate, Projection,
     ProjectionExpression,
 };
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection,
     mutation::PropertyFilter,
     scan::{
@@ -162,7 +158,7 @@ impl<'a> NodeScanContext<'a> {
         property: &str,
         values: &[Value],
         properties: &BTreeSet<String>,
-        admit: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         if !self.store.is_out_of_core()
@@ -650,7 +646,7 @@ pub(crate) fn adjacency_exists_with_memory(
     runtime_checkpoint(task_context)?;
     let mut found = false;
     let mut visit_direction = |adjacency_direction: AdjacencyDirection| {
-        let mut visit = |input: hawdb_storage::read_view::AdmittedRelationshipRecord| {
+        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedRelationshipRecord| {
             let (relationship, _allocation) = input.into_parts();
             runtime_checkpoint(task_context)?;
             let matches = match adjacency_direction {
@@ -673,7 +669,7 @@ pub(crate) fn adjacency_exists_with_memory(
             Some(rel_type_id),
             adjacency_direction,
             memory,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut |bytes| memory.admit_node(bytes, 0, task_context).map(Some),
                 task_context,
             ),
@@ -984,26 +980,19 @@ pub fn stream_node_projection_scan_batches_filtered(
             BatchControl::Continue
         });
     }
-    let mut admit =
-        |bytes: usize| -> Result<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> {
-            runtime_checkpoint(context.task_context)?;
-            if bytes == 0 {
-                return crate::store::admit_graph_read(
-                    context.memory_account,
-                    context.task_context,
-                    0,
-                );
-            }
-            let owned_bytes = bytes
-                .saturating_add(std::mem::size_of::<crate::binding::Binding>())
-                .saturating_add(spec.variable.len())
-                .saturating_add(crate::binding::graph_slot_memory_bytes(1));
-            crate::store::admit_graph_read(
-                context.memory_account,
-                context.task_context,
-                owned_bytes,
-            )
-        };
+    let mut admit = |bytes: usize| -> Result<
+        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
+    > {
+        runtime_checkpoint(context.task_context)?;
+        if bytes == 0 {
+            return crate::store::admit_graph_read(context.memory_account, context.task_context, 0);
+        }
+        let owned_bytes = bytes
+            .saturating_add(std::mem::size_of::<crate::binding::Binding>())
+            .saturating_add(spec.variable.len())
+            .saturating_add(crate::binding::graph_slot_memory_bytes(1));
+        crate::store::admit_graph_read(context.memory_account, context.task_context, owned_bytes)
+    };
     let control = match (exact_label_id, spec.access) {
         (_, NodeProjectionAccess::IdSeek) => {
             let value = spec
@@ -1034,7 +1023,7 @@ pub fn stream_node_projection_scan_batches_filtered(
         (_, NodeProjectionAccess::LabelScan) => context.store.visit_projected_nodes_admitted(
             exact_label_id,
             &required_properties,
-            &mut hawdb_storage::read_view::GraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::GraphReadAllocator::new(
                 &mut admit,
                 context.task_context,
             ),
@@ -1045,8 +1034,8 @@ pub fn stream_node_projection_scan_batches_filtered(
             let mut allocate_keys =
                 |bytes| crate::store::admit_graph_read(&key_account, context.task_context, bytes);
             let key_admission =
-                hawdb_storage::read_view::GraphReadAdmission::new(&mut allocate_keys);
-            let mut seen = hawdb_storage::read_view::AdmittedKeySet::new(&key_admission)?;
+                hawdb_storage_contracts::read_view::GraphReadAdmission::new(&mut allocate_keys);
+            let mut seen = hawdb_storage_contracts::read_view::AdmittedKeySet::new(&key_admission)?;
             let mut control = ScanControl::Continue;
             for branch in branches {
                 control = context.visit_projected_property(
@@ -1054,7 +1043,7 @@ pub fn stream_node_projection_scan_batches_filtered(
                     &branch.property,
                     &branch.values,
                     &required_properties,
-                    &mut hawdb_storage::read_view::GraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::GraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),
@@ -1077,7 +1066,7 @@ pub fn stream_node_projection_scan_batches_filtered(
                 property,
                 values,
                 &required_properties,
-                &mut hawdb_storage::read_view::GraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::GraphReadAllocator::new(
                     &mut admit,
                     context.task_context,
                 ),
@@ -1087,7 +1076,7 @@ pub fn stream_node_projection_scan_batches_filtered(
             label_id,
             access,
             &required_properties,
-            &mut hawdb_storage::read_view::GraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::GraphReadAllocator::new(
                 &mut admit,
                 context.task_context,
             ),
@@ -1480,8 +1469,9 @@ pub fn stream_index_node_union_seek_batches_filtered(
     let key_account = context.retained_account("IndexNodeUnionSeekExec union keys");
     let mut allocate_keys =
         |bytes| crate::store::admit_graph_read(&key_account, context.task_context, bytes);
-    let key_admission = hawdb_storage::read_view::GraphReadAdmission::new(&mut allocate_keys);
-    let mut seen = hawdb_storage::read_view::AdmittedKeySet::new(&key_admission)?;
+    let key_admission =
+        hawdb_storage_contracts::read_view::GraphReadAdmission::new(&mut allocate_keys);
+    let mut seen = hawdb_storage_contracts::read_view::AdmittedKeySet::new(&key_admission)?;
     let mut emitted = 0usize;
     let control = owned::stream_visited(
         NodeScanSpec {
@@ -1553,8 +1543,8 @@ pub struct NodeColumnLookupSpec<'a> {
 
 pub(crate) struct OwnedLookupBindings {
     pub bindings: Vec<Binding>,
-    pub allocations: hawdb_storage::read_view::AdmittedVec<
-        Box<dyn hawdb_storage::read_view::GraphReadAllocation>,
+    pub allocations: hawdb_storage_contracts::read_view::AdmittedVec<
+        Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
     >,
 }
 
@@ -1583,7 +1573,7 @@ pub(crate) fn execute_node_column_lookup_owned(
     let key_account = context.retained_account("NodeColumnLookupExec keys");
     let mut allocate_keys =
         |bytes| crate::store::admit_graph_read(&key_account, context.task_context, bytes);
-    let admission = hawdb_storage::read_view::GraphReadAdmission::new(&mut allocate_keys);
+    let admission = hawdb_storage_contracts::read_view::GraphReadAdmission::new(&mut allocate_keys);
     // A row limit keeps the per-row path, which stops reading at the limit;
     // the batched access reads every match of the batch first (#1545).
     if let Some(label_id) = exact_label
@@ -1602,7 +1592,7 @@ pub(crate) fn execute_node_column_lookup_owned(
         );
     }
     let lookup_value_count = {
-        let mut values = hawdb_storage::read_view::AdmittedKeySet::new(&admission)?;
+        let mut values = hawdb_storage_contracts::read_view::AdmittedKeySet::new(&admission)?;
         for binding in &input {
             let value = binding.values.get(spec.column).ok_or_else(|| {
                 HawDBError::Execution(format!(
@@ -1616,7 +1606,7 @@ pub(crate) fn execute_node_column_lookup_owned(
         }
         values.len()
     };
-    let mut unique_ids = hawdb_storage::read_view::AdmittedKeySet::new(&admission)?;
+    let mut unique_ids = hawdb_storage_contracts::read_view::AdmittedKeySet::new(&admission)?;
     let mut output = Vec::new();
     let mut allocations = owned::allocation_vector(context)?;
     let mut tracker = OperatorMemoryTracker::new(context.memory_account.budget_bytes());
@@ -1636,7 +1626,7 @@ pub(crate) fn execute_node_column_lookup_owned(
             )
             .map(Some)
         };
-        let mut visit = |input: hawdb_storage::read_view::AdmittedNodeRecord| {
+        let mut visit = |input: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
             runtime_checkpoint(context.task_context)?;
             let (node, allocation) = input.into_parts();
             if !node_matches_label_pattern(&node, label_ids.as_deref())
@@ -1687,7 +1677,7 @@ pub(crate) fn execute_node_column_lookup_owned(
                 context.store.visit_nodes_by_access_with_allocation(
                     label_id,
                     &access,
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),
@@ -1696,7 +1686,7 @@ pub(crate) fn execute_node_column_lookup_owned(
             } else {
                 context.store.visit_nodes_with_allocation(
                     None,
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),
@@ -1739,13 +1729,13 @@ pub(crate) fn execute_node_column_lookup_owned(
 struct BatchedLookup<'a, 'b> {
     label_id: LabelId,
     label_ids: Option<&'a [LabelId]>,
-    admission: &'a hawdb_storage::read_view::GraphReadAdmission<'b>,
+    admission: &'a hawdb_storage_contracts::read_view::GraphReadAdmission<'b>,
 }
 
 /// A matched record and its scan admission, kept until the join completes.
 struct LookupMatch {
     node: NodeRecord,
-    _allocation: Box<dyn hawdb_storage::read_view::GraphReadAllocation>,
+    _allocation: Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>,
     sequence: usize,
 }
 
@@ -1765,7 +1755,7 @@ fn execute_batched_node_column_lookup(
     observer: &dyn ExecutionObserver,
     lookup: BatchedLookup<'_, '_>,
 ) -> Result<OwnedLookupBindings> {
-    let mut values = hawdb_storage::read_view::AdmittedKeySet::new(lookup.admission)?;
+    let mut values = hawdb_storage_contracts::read_view::AdmittedKeySet::new(lookup.admission)?;
     for binding in &input {
         let value = binding
             .values
@@ -1775,7 +1765,7 @@ fn execute_batched_node_column_lookup(
             values.try_insert(value)?;
         }
     }
-    let mut matches = hawdb_storage::read_view::AdmittedVec::new(lookup.admission)?;
+    let mut matches = hawdb_storage_contracts::read_view::AdmittedVec::new(lookup.admission)?;
     if !values.is_empty() {
         let _access_copy = owned::admit_access_copy(
             context.memory_account,
@@ -1791,7 +1781,7 @@ fn execute_batched_node_column_lookup(
             crate::store::admit_graph_read(context.memory_account, context.task_context, bytes)
                 .map(Some)
         };
-        let mut visit = |record: hawdb_storage::read_view::AdmittedNodeRecord| {
+        let mut visit = |record: hawdb_storage_contracts::read_view::AdmittedNodeRecord| {
             runtime_checkpoint(context.task_context)?;
             let (node, allocation) = record.into_parts();
             let matched = node_matches_label_pattern(&node, lookup.label_ids)
@@ -1812,7 +1802,7 @@ fn execute_batched_node_column_lookup(
         context.store.visit_nodes_by_access_with_allocation(
             lookup.label_id,
             &access,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut admit,
                 context.task_context,
             ),
@@ -1835,7 +1825,7 @@ fn execute_batched_node_column_lookup(
             .then(left.sequence.cmp(&right.sequence))
     });
     let matched = matches.as_slice();
-    let mut unique_ids = hawdb_storage::read_view::AdmittedKeySet::new(lookup.admission)?;
+    let mut unique_ids = hawdb_storage_contracts::read_view::AdmittedKeySet::new(lookup.admission)?;
     for record in matched {
         unique_ids.try_insert(record.node.id)?;
     }
@@ -2102,7 +2092,7 @@ mod tests {
     use super::*;
     use crate::observer::NoopExecutionObserver;
     use crate::store::{PrunedNodeScan, PrunedRelationshipScan};
-    use hawdb_storage::{adjacency::AdjacencyDirection, RelId, RelRecord};
+    use hawdb_storage_contracts::{adjacency::AdjacencyDirection, RelId, RelRecord};
     use std::cell::Cell;
 
     struct HighDegreeStore {
@@ -2127,9 +2117,9 @@ mod tests {
             &self,
             id: NodeId,
             label_ids: Option<&[LabelId]>,
-            admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
-        ) -> Result<hawdb_storage::read_view::AdmittedNodeRead> {
-            use hawdb_storage::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
+            admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
+        ) -> Result<hawdb_storage_contracts::read_view::AdmittedNodeRead> {
+            use hawdb_storage_contracts::read_view::{AdmittedNodeRead, AdmittedNodeRecord};
             let node = NodeRecord {
                 id,
                 labels: BTreeSet::new(),
@@ -2220,7 +2210,7 @@ mod tests {
         fn projected_graph_definition(
             &self,
             _name: &str,
-        ) -> Option<hawdb_storage::projection::ProjectedGraphDefinition> {
+        ) -> Option<hawdb_storage_contracts::projection::ProjectedGraphDefinition> {
             panic!("graph projections are not used by adjacency expansion tests")
         }
 
@@ -2277,9 +2267,9 @@ mod tests {
             rel_type: Option<RelTypeId>,
             direction: AdjacencyDirection,
             memory: AdjacencyReadMemory<'_>,
-            admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+            admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
             consumer: &mut dyn FnMut(
-                hawdb_storage::read_view::AdmittedRelationshipRecord,
+                hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
             ) -> Result<ScanControl>,
         ) -> Result<ScanControl> {
             let _ = memory;
@@ -2298,7 +2288,7 @@ mod tests {
                         return Ok(ScanControl::Stop);
                     };
                     consumer(
-                        hawdb_storage::read_view::AdmittedRelationshipRecord::clone_admitted(
+                        hawdb_storage_contracts::read_view::AdmittedRelationshipRecord::clone_admitted(
                             &relationship,
                             allocation,
                         )?,

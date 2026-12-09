@@ -73,13 +73,7 @@ impl Default for RelationalOverflowConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RelationalOverflowRef {
-    pub digest: Sha256Digest,
-    pub scalar_type: RelationalScalarType,
-    pub compressed_bytes: u64,
-    pub uncompressed_bytes: u64,
-}
+pub use hawdb_storage_contracts::relational::RelationalOverflowRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelationalHydrationBudget {

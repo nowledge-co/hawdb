@@ -10,7 +10,7 @@ use crate::expression::with_legacy_map_keys;
 use crate::observer::NoopExecutionObserver;
 use hawdb_core::{LabelId, RelTypeId};
 use hawdb_plan_cypher::ProjectionExpression;
-use hawdb_storage::{NodeId, NodeRecord, RelId, RelRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
 use std::sync::Arc;
 
 struct Rows(Vec<BindingBatch>);
