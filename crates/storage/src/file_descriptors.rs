@@ -30,6 +30,12 @@ mod os_limit;
 /// Native Unix acquisition observes OS capacity without changing process limits.
 pub const DEFAULT_MAX_OPEN_FILES: usize = 1024;
 
+/// Returns the current process's native OS handle count on Windows, or `None`
+/// on platforms that track descriptor limits through `os_soft_limit`.
+pub fn current_process_handle_count() -> Option<u64> {
+    os_limit::current_process_handle_count()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DescriptorKind {
     OwnershipLock,

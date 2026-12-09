@@ -68,3 +68,7 @@ harness = false
 [[bench]]
 name = "storage_projection_overlay_cache"
 harness = false
+
+[[bench]]
+name = "relational_index_shadow_read"
+harness = false

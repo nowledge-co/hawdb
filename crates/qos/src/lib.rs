@@ -20,6 +20,7 @@ mod process_memory;
 mod refusal;
 mod resource;
 mod runtime;
+mod windows_job;
 
 use hawdb_core::time::Instant;
 use std::fmt::Debug;

@@ -602,7 +602,7 @@ fn publish_identity_file(path: &Path, selector: ProjectSelector, header: &str) -
     drop(file);
     // Retain candidates on failure. A failed directory durability barrier may
     // already have installed the complete intent; reopening resolves identity.
-    durability::durable_replace_file(&candidate, path)?;
+    durability::durable_replace_file_retrying(&candidate, path)?;
     Ok(())
 }
 

@@ -34,7 +34,7 @@ use crate::store::{
 use hawdb_storage::{
     cache::ManifestGeneration,
     config::{DurableCompression, WalReplayConfig},
-    durability::durable_replace_file,
+    durability::durable_replace_file_retrying,
     projection::SearchProjectionGraphChange,
     relational::{
         encode_relational_checkpoint_with_work_context, CheckpointOutputIo, RelationalDecodeLimits,
@@ -168,7 +168,7 @@ impl DurableStore {
         {
             let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
             let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-            durable_replace_file(&tmp_path, &path)?;
+            durable_replace_file_retrying(&tmp_path, &path)?;
             temporary.0 = None;
             unit.finish();
         }
@@ -210,10 +210,13 @@ impl DurableStore {
         Ok(metadata)
     }
 
+    pub(in crate::store) fn checkpoint_staging_path(&self, generation: u64) -> PathBuf {
+        self.root_path
+            .join(format!(".checkpoint.{generation}.prepare"))
+    }
+
     pub(in crate::store) fn prepare_checkpoint_staging(&self, generation: u64) -> Result<PathBuf> {
-        let staging_path = self
-            .root_path
-            .join(format!(".checkpoint.{generation}.prepare"));
+        let staging_path = self.checkpoint_staging_path(generation);
         // Another retained preparation may own this generation. Atomic
         // creation must fail rather than delete its private recovery files.
         fs::create_dir(&staging_path)?;
@@ -258,7 +261,7 @@ impl DurableStore {
         source_scan_publication: Option<source_scan::SourceScanPublication>,
     ) -> Result<()> {
         if publish_projected_graph_artifacts {
-            durable_replace_file(
+            durable_replace_file_retrying(
                 &staging_path.join(PROJECTED_GRAPHS_FILE),
                 &self.projected_graphs_path,
             )?;
@@ -272,7 +275,10 @@ impl DurableStore {
                 source_scan::SOURCE_SCAN_PAYLOAD_FILE,
                 source_scan::SOURCE_SCAN_DESCRIPTOR_FILE,
             ] {
-                durable_replace_file(&staging_path.join(file), &self.root_path.join(file))?;
+                durable_replace_file_retrying(
+                    &staging_path.join(file),
+                    &self.root_path.join(file),
+                )?;
             }
         } else {
             remove_source_scan_artifacts(&self.root_path)?;

@@ -6060,12 +6060,7 @@ pub(super) fn same_file(left: &Path, right: &Path) -> Result<bool> {
 
 #[cfg(windows)]
 pub(super) fn same_file(left: &Path, right: &Path) -> Result<bool> {
-    let left = File::open(left)?;
-    match left.matches_native_path(right) {
-        Ok(same) => Ok(same),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    hawdb_storage::file_io::same_native_file(left, right).map_err(Into::into)
 }
 
 #[cfg(not(any(unix, windows)))]

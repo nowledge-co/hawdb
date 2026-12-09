@@ -106,12 +106,80 @@ impl RuntimeRetainedMemory {
         }
     }
 
+    /// Admits `additional_bytes` on the same governor and process-memory policy
+    /// and folds them into this reservation. On failure, existing charges stay
+    /// intact and no admission bytes are leaked.
+    pub fn try_grow(
+        &mut self,
+        priority: RuntimeWorkPriority,
+        additional_bytes: u64,
+    ) -> Result<(), RuntimeAdmissionError> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        if self.bytes.checked_add(additional_bytes).is_none() {
+            self.governor.note_memory_refusal();
+            return Err(admission_error_value(
+                RuntimeAdmissionCode::MemorySaturated,
+                u64::MAX,
+                0,
+                false,
+            ));
+        }
+        let mut extra = self.governor.reserve_retained_memory_with_floor(
+            priority,
+            additional_bytes,
+            self.bytes,
+            false,
+        )?;
+        if !self.merge(&mut extra) {
+            // Only occurs when `self` was created as a resident-only owner
+            // without a process-memory reservation while `extra` carries one.
+            if self.process_memory.is_none() && extra.process_memory.is_some() {
+                self.process_memory = extra.process_memory.take();
+                self.bytes += extra.bytes;
+                extra.bytes = 0;
+            } else {
+                unreachable!("compatible retained reservation from same governor must merge");
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases bytes above `bytes` back to the governor and its process-memory
+    /// policy, waking waiting admissions when capacity frees up. Returns `false`
+    /// without modifying charges if `bytes > self.bytes()`.
+    pub fn try_shrink_to(&mut self, bytes: u64) -> bool {
+        if bytes > self.bytes {
+            return false;
+        }
+        if bytes < self.bytes {
+            self.shrink_to(bytes);
+        }
+        true
+    }
+
     /// Releases the process-memory reservation outside the governor lock and
     /// drains the byte charge so a composite drop (such as `ResultCharge`) can
     /// fold the governor-state update into one critical section.
     pub(super) fn drain_for_fused_drop(&mut self) -> u64 {
         self.process_memory.take();
         std::mem::take(&mut self.bytes)
+    }
+}
+
+impl RuntimeGovernor {
+    /// Admits retained memory without reserving CPU, task or I/O execution slots.
+    ///
+    /// Reserve before allocating state that may outlive or run alongside an
+    /// active operation. Charges are enforced against this governor and its
+    /// process-memory policy, and released when the returned token is dropped.
+    pub fn reserve_retained_memory(
+        &self,
+        priority: RuntimeWorkPriority,
+        bytes: u64,
+    ) -> Result<RuntimeRetainedMemory, RuntimeAdmissionError> {
+        self.inner.reserve_retained_memory(priority, bytes)
     }
 }
 

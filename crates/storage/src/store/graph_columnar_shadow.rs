@@ -100,6 +100,7 @@ use hawdb_storage::column_group::shadow_metadata::{
 use hawdb_storage::{
     canonical::encode_residual_row_properties,
     column_group::{
+        encoding::{value_decoded_footprint_bytes, MAX_CHUNK_DECODED_BYTES},
         group::{ColumnGroupWriter, DEFAULT_GROUP_ROW_CAPACITY},
         manifest::{
             ColumnGroupArtifactDescriptor, ColumnGroupManifest, ColumnGroupTableDirectory,
@@ -280,6 +281,8 @@ struct ShadowGroupBuffer {
     ids: Vec<u64>,
     /// Parallel to the table layout's typed columns.
     typed: Vec<Vec<Value>>,
+    /// Per-column cumulative decoded materialized bytes (`count * size_of::<Value>() + heap_bytes`).
+    typed_decoded_bytes: Vec<u64>,
     /// Node tables only.
     label_sets: Vec<Option<Vec<u8>>>,
     /// Relationship tables only: `(source, target)` as u64-as-i64 values.
@@ -287,6 +290,20 @@ struct ShadowGroupBuffer {
     targets: Vec<Value>,
     residuals: Vec<Option<Vec<u8>>>,
     estimated_bytes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CHUNK_DECODED_BUDGET_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn effective_chunk_decoded_budget_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(override_bytes) = TEST_CHUNK_DECODED_BUDGET_OVERRIDE.get() {
+        return override_bytes;
+    }
+    MAX_CHUNK_DECODED_BYTES
 }
 
 struct BuiltShadowTables {
@@ -314,6 +331,7 @@ struct ShadowCheckpointBuilder {
     generation: ManifestGeneration,
     admission: ColumnarShadowAdmission,
     buffer_budget_bytes: u64,
+    chunk_decoded_budget_bytes: u64,
     writer: ColumnGroupWriter,
     layouts: BTreeMap<ColumnGroupTableKey, ShadowTableLayout>,
     buffers: BTreeMap<ColumnGroupTableKey, ShadowGroupBuffer>,
@@ -343,6 +361,7 @@ impl ShadowCheckpointBuilder {
             generation,
             admission,
             buffer_budget_bytes,
+            chunk_decoded_budget_bytes: effective_chunk_decoded_budget_bytes(),
             writer: ColumnGroupWriter::default(),
             layouts,
             buffers: BTreeMap::new(),
@@ -506,12 +525,47 @@ impl ShadowCheckpointBuilder {
             )
         };
 
+        // Flush this table's buffer before appending if adding this row would
+        // push any column past `chunk_decoded_budget_bytes` (`MAX_CHUNK_DECODED_BYTES`
+        // in production), so large repeated-value tables split cleanly across
+        // bounded groups even when `buffer_budget_bytes` is larger.
+        let would_exceed_decoded_budget = self.buffers.get(&table).is_some_and(|existing| {
+            if existing.ids.is_empty() {
+                return false;
+            }
+            let endpoint_bytes = ((existing.ids.len() + 1) as u64)
+                .saturating_mul(std::mem::size_of::<Value>() as u64);
+            if matches!(table.kind, ColumnGroupTableKind::Relationship)
+                && endpoint_bytes > self.chunk_decoded_budget_bytes
+            {
+                return true;
+            }
+            existing
+                .typed_decoded_bytes
+                .iter()
+                .zip(&typed_cells)
+                .any(|(&used, cell)| {
+                    used.saturating_add(value_decoded_footprint_bytes(cell))
+                        > self.chunk_decoded_budget_bytes
+                })
+        });
+        if would_exceed_decoded_budget {
+            self.flush_table(table)?;
+        }
+
         let buffer = self.buffers.entry(table).or_default();
         if buffer.typed.is_empty() {
             buffer.typed = vec![Vec::new(); layout_typed_len];
+            buffer.typed_decoded_bytes = vec![0u64; layout_typed_len];
         }
         buffer.ids.push(id);
-        for (column, cell) in buffer.typed.iter_mut().zip(typed_cells) {
+        for ((column, decoded_bytes), cell) in buffer
+            .typed
+            .iter_mut()
+            .zip(&mut buffer.typed_decoded_bytes)
+            .zip(typed_cells)
+        {
+            *decoded_bytes = decoded_bytes.saturating_add(value_decoded_footprint_bytes(&cell));
             column.push(cell);
         }
         match table.kind {
@@ -2644,6 +2698,225 @@ mod tests {
         }
         assert!(published, "bounded attempts must converge to publication");
         assert_shadow_equivalence(&root, &store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shadow_checkpoint_and_reopen_round_trips_new_column_group_codecs_and_rejects_corruption() {
+        use hawdb_storage::column_group::encoding::ChunkEncoding;
+
+        let root = unique_shadow_dir("new_codecs_checkpoint_reopen");
+        let mut catalog = Catalog::default();
+        let mut store = open_shadow_store(&root, &mut catalog);
+
+        let rows = 128usize;
+        for i in 0..rows {
+            let mut props = BTreeMap::new();
+            if i % 7 != 0 {
+                props.insert("const_tag".to_string(), Value::String("tenant-prod".into()));
+            }
+            if i % 5 != 0 {
+                props.insert("neg_zero".to_string(), Value::Float(-0.0));
+            }
+            if i % 9 != 0 {
+                let base = format!(
+                    "{:08x}{:08x}{:08x}",
+                    (i as u32).wrapping_mul(0x9e37_79b9),
+                    (i as u32).wrapping_mul(0x85eb_ca6b),
+                    (i as u32).wrapping_mul(0xc2b2_ae35),
+                );
+                props.insert(
+                    "hex_trace".to_string(),
+                    Value::String(base[..8 + (i % 17)].to_string()),
+                );
+            }
+            if i % 11 != 0 {
+                let n = i as u32;
+                props.insert(
+                    "uuid_id".to_string(),
+                    Value::String(format!(
+                        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+                        n.wrapping_mul(0x9e37_79b9),
+                        (n * 13) & 0xffff,
+                        (n * 7) & 0x0fff,
+                        (n * 29) & 0x0fff,
+                        u64::from(n).wrapping_mul(0x1000_0000_01b3) & 0xffff_ffff_ffff
+                    )),
+                );
+            }
+            if i % 13 != 0 {
+                props.insert(
+                    "doc_path".to_string(),
+                    Value::String(format!(
+                        "/nowledge/workspaces/default/memories/doc_{i:06}{}.md",
+                        if i % 2 == 0 { "_v2" } else { "" }
+                    )),
+                );
+            }
+            store.create_node(&mut catalog, "Memory", props).unwrap();
+        }
+
+        store.checkpoint(&catalog).unwrap();
+        let report = store.columnar_shadow_checkpoint_report().unwrap();
+        assert_eq!(report.status, ColumnarShadowCheckpointStatus::Published);
+        drop(store);
+
+        // Reopen from disk and verify shadow validation, codec selection, and exact values.
+        let mut reopened_catalog = Catalog::default();
+        let reopened = open_shadow_store(&root, &mut reopened_catalog);
+        let recovery = reopened.columnar_shadow_recovery_status();
+        assert!(recovery.validated, "recovery={recovery:?}");
+        assert!(!recovery.discarded, "recovery={recovery:?}");
+        assert!(recovery.error.is_none(), "recovery={recovery:?}");
+
+        let shadow_root = root.join(COLUMN_GROUP_SHADOW_DIR);
+        let published = ColumnGroupManifest::open(&shadow_root).unwrap().unwrap();
+        let (dictionary, _) =
+            ShadowKeyDictionary::load(&shadow_root, DEFAULT_SHADOW_METADATA_BUDGET_BYTES).unwrap();
+        let mut seen_by_key: BTreeMap<String, ChunkEncoding> = BTreeMap::new();
+        let mut first_group_path = None;
+        for directory in published.directories() {
+            for descriptor in directory.groups() {
+                let group_path = shadow_root.join(descriptor.group_file());
+                if first_group_path.is_none() {
+                    first_group_path = Some(group_path.clone());
+                }
+                let reader = ColumnGroupReader::open_path(&group_path).unwrap();
+                for column in &reader.directory().columns {
+                    if column.property_id.0 < FIRST_DICTIONARY_COLUMN {
+                        continue;
+                    }
+                    let key = dictionary.key(column.property_id).unwrap().to_string();
+                    seen_by_key.insert(key, column.encoding);
+                }
+            }
+        }
+        assert_eq!(seen_by_key.get("const_tag"), Some(&ChunkEncoding::Const));
+        assert_eq!(seen_by_key.get("neg_zero"), Some(&ChunkEncoding::Const));
+        assert_eq!(
+            seen_by_key.get("hex_trace"),
+            Some(&ChunkEncoding::HexString)
+        );
+        assert_eq!(seen_by_key.get("uuid_id"), Some(&ChunkEncoding::StringDiff));
+        assert_eq!(
+            seen_by_key.get("doc_path"),
+            Some(&ChunkEncoding::StringPrefix)
+        );
+
+        assert_shadow_equivalence(&root, &reopened);
+        let (reconstructed_nodes, _, _) = reconstruct_shadow(&root);
+        let mut neg_zero_checked = 0usize;
+        for node in reconstructed_nodes.values() {
+            if let Some(Value::Float(value)) = node.properties.get("neg_zero") {
+                assert_eq!(value.to_bits(), (-0.0f64).to_bits());
+                neg_zero_checked += 1;
+            }
+        }
+        assert!(neg_zero_checked > 0);
+        drop(reopened);
+
+        // Truncating a persisted shadow group artifact must fail closed on reopen
+        // (discarding the corrupt rebuildable shadow while preserving canonical data).
+        let group_path = first_group_path.expect("at least one published shadow group");
+        let original = fs::read(&group_path).unwrap();
+        fs::write(&group_path, &original[..original.len() / 2]).unwrap();
+        let mut corrupt_catalog = Catalog::default();
+        let after_corrupt = open_shadow_store(&root, &mut corrupt_catalog);
+        let corrupt_recovery = after_corrupt.columnar_shadow_recovery_status();
+        assert!(!corrupt_recovery.validated, "recovery={corrupt_recovery:?}");
+        assert!(corrupt_recovery.discarded, "recovery={corrupt_recovery:?}");
+        assert!(
+            corrupt_recovery.error.is_some(),
+            "recovery={corrupt_recovery:?}"
+        );
+        assert_eq!(canonical_scan(&after_corrupt).0.len(), rows);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shadow_checkpoint_splits_large_repeated_value_table_by_decoded_budget() {
+        use hawdb_storage::column_group::encoding::ChunkEncoding;
+
+        struct ResetBudgetOverride;
+        impl Drop for ResetBudgetOverride {
+            fn drop(&mut self) {
+                TEST_CHUNK_DECODED_BUDGET_OVERRIDE.set(None);
+            }
+        }
+
+        let root = unique_shadow_dir("split_by_decoded_budget");
+        let mut catalog = Catalog::default();
+        let mut store = open_shadow_store(&root, &mut catalog);
+        // Keep buffer_budget_bytes much larger than the per-column decoded chunk
+        // ceiling so splitting is driven strictly by per-column decoded budget.
+        store.columnar_shadow.buffer_budget_bytes = 64 * 1024 * 1024;
+
+        let big_a = "abcdefghijklmnopqrstuvwx01234567".repeat(2048);
+        let big_b = "ABCDEFGHIJKLMNOPQRSTUVWX98765432".repeat(2048);
+        let rows = 24usize;
+        for i in 0..rows {
+            let mut props = BTreeMap::new();
+            props.insert("const_blob".to_string(), Value::String(big_a.clone()));
+            props.insert(
+                "dict_blob".to_string(),
+                Value::String(if i % 2 == 0 {
+                    big_a.clone()
+                } else {
+                    big_b.clone()
+                }),
+            );
+            store.create_node(&mut catalog, "Memory", props).unwrap();
+        }
+
+        // 24 * 64 KiB = 1.5 MiB per column against a 512 KiB decoded budget ->
+        // must split into >= 3 bounded groups and publish cleanly.
+        TEST_CHUNK_DECODED_BUDGET_OVERRIDE.set(Some(512 * 1024));
+        let _reset = ResetBudgetOverride;
+        store.checkpoint(&catalog).unwrap();
+        let report = store.columnar_shadow_checkpoint_report().unwrap();
+        assert_eq!(report.status, ColumnarShadowCheckpointStatus::Published);
+        assert!(
+            report.flushed_group_count >= 3,
+            "expected decoded-budget splitting into >= 3 groups, got {}",
+            report.flushed_group_count
+        );
+        drop(_reset);
+        drop(store);
+
+        let mut reopened_catalog = Catalog::default();
+        let reopened = open_shadow_store(&root, &mut reopened_catalog);
+        let recovery = reopened.columnar_shadow_recovery_status();
+        assert!(recovery.validated, "recovery={recovery:?}");
+        assert!(!recovery.discarded, "recovery={recovery:?}");
+
+        let shadow_root = root.join(COLUMN_GROUP_SHADOW_DIR);
+        let published = ColumnGroupManifest::open(&shadow_root).unwrap().unwrap();
+        let (dictionary, _) =
+            ShadowKeyDictionary::load(&shadow_root, DEFAULT_SHADOW_METADATA_BUDGET_BYTES).unwrap();
+        let mut group_count = 0usize;
+        for directory in published.directories() {
+            for descriptor in directory.groups() {
+                group_count += 1;
+                let reader =
+                    ColumnGroupReader::open_path(&shadow_root.join(descriptor.group_file()))
+                        .unwrap();
+                for column in &reader.directory().columns {
+                    if column.property_id.0 < FIRST_DICTIONARY_COLUMN {
+                        continue;
+                    }
+                    let key = dictionary.key(column.property_id).unwrap();
+                    match key {
+                        "const_blob" => assert_eq!(column.encoding, ChunkEncoding::Const),
+                        "dict_blob" => assert_eq!(column.encoding, ChunkEncoding::Dictionary),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(group_count >= 3);
+        assert_shadow_equivalence(&root, &reopened);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

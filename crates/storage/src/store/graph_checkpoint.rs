@@ -63,6 +63,9 @@ struct PreparationPlan {
     // Completed plan buffers can outlive the execution attempt. Keep its
     // memory controller alive; this context is never executed after pause.
     memory_owner: Option<crate::background::CheckpointWorkContext>,
+    // Optional owner slot reporting the exact `.checkpoint.<gen>.prepare`
+    // directory created by this preparation (#2274).
+    staging_slot: Option<Arc<std::sync::Mutex<Option<PathBuf>>>>,
     // Drop the owned writers/readers before cleaning the private generation.
     stage: Option<PreparationStage>,
 }
@@ -74,6 +77,8 @@ struct PreparationStage {
     path: PathBuf,
     armed: bool,
     unpublished: Option<crate::branch_root_pins::UnpublishedRootGuard>,
+    // Last: Drop::drop discards `path` before this lease clears the slot.
+    staging_lease: Option<durable::StagedDirectoryLease>,
 }
 
 impl Drop for PreparationStage {
@@ -87,6 +92,14 @@ impl Drop for PreparationStage {
 }
 
 impl CheckpointPreparation {
+    /// Attaches a custody slot that records the exact `.checkpoint.<gen>.prepare`
+    /// directory path once created and clears it only after publication or
+    /// discard removes that directory (#2274).
+    #[doc(hidden)]
+    pub fn attach_staging_slot(&mut self, slot: Arc<std::sync::Mutex<Option<PathBuf>>>) {
+        self.plan.staging_slot = Some(slot);
+    }
+
     /// Identity of the immutable source captured before any preparation work.
     pub fn source_identity(&self) -> CheckpointSourceIdentity {
         self.source
@@ -167,7 +180,7 @@ impl CheckpointPreparation {
         error: &HawDBError,
         work: &crate::background::CheckpointWorkContext,
     ) {
-        if matches!(error, HawDBError::StorageIntegrity(_))
+        if error.requires_storage_reopen()
             && let Some(durable) = &self.source.durable
         {
             // Bootstrap has detached poison flags. Preserve live readers only
@@ -437,8 +450,8 @@ impl GraphStore {
             task,
             admission,
         );
-        // Integrity poisons the handle; an unconfirmed publication or a
-        // partly replaced sidecar fences its writes (#2217).
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
         self.poison_on_storage_error(&result);
         result
     }
@@ -624,8 +637,8 @@ impl GraphStore {
             task,
             admission,
         );
-        // Integrity poisons the handle; an unconfirmed publication or a
-        // partly replaced sidecar fences its writes (#2217).
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
         self.poison_on_storage_error(&result);
         result
     }
@@ -1330,13 +1343,21 @@ impl GraphStore {
             } else {
                 None
             };
-            let path = durable.prepare_checkpoint_staging(generation)?;
+            let (path, staging_lease) = if let Some(slot) = plan.staging_slot.as_ref() {
+                let (path, lease) = durable::StagedDirectoryLease::create_with(slot, || {
+                    durable.prepare_checkpoint_staging(generation)
+                })?;
+                (path, Some(lease))
+            } else {
+                (durable.prepare_checkpoint_staging(generation)?, None)
+            };
             plan.stage = Some(PreparationStage {
                 durable: durable.clone(),
                 generation,
                 path,
                 armed: true,
                 unpublished,
+                staging_lease,
             });
         }
         let stage = plan.stage.as_ref().expect("owned preparation generation");
@@ -1838,15 +1859,14 @@ impl GraphStore {
                     append: append_report.generation_artifacts,
                 },
                 staging_path: staging_path.clone(),
+                staging_lease: None,
             })
         });
         match prepared {
-            Ok(prepared) => {
-                plan.stage
-                    .as_mut()
-                    .expect("owned preparation generation")
-                    .armed = false;
-                plan.stage = None;
+            Ok(mut prepared) => {
+                let mut stage = plan.stage.take().expect("owned preparation generation");
+                stage.armed = false;
+                prepared.staging_lease = stage.staging_lease.take();
                 Ok(Some(prepared))
             }
             Err(crate::background::CheckpointOperationError::Work(error)) => {
@@ -1973,15 +1993,19 @@ impl GraphStore {
             || durable.wal_bytes != prepared.source_wal_bytes
         {
             durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path)?;
-            return Err(HawDBError::Storage(format!(
-                "checkpoint source changed before publication: prepared commit/checkpoint/lsn=({},{},{}), current=({},{},{}); retry checkpoint",
-                prepared.source_commit_epoch,
-                prepared.source_checkpoint_epoch,
-                prepared.source_next_lsn,
-                self.commit_epoch,
-                durable.checkpoint_epoch,
-                durable.next_lsn,
-            )));
+            return Err(HawDBError::TransactionConflict {
+                read_epoch: prepared.source_commit_epoch,
+                committed_epoch: self.commit_epoch,
+                key: format!(
+                    "checkpoint source changed before publication: prepared commit/checkpoint/lsn=({},{},{}), current=({},{},{}); retry checkpoint",
+                    prepared.source_commit_epoch,
+                    prepared.source_checkpoint_epoch,
+                    prepared.source_next_lsn,
+                    self.commit_epoch,
+                    durable.checkpoint_epoch,
+                    durable.next_lsn,
+                ),
+            });
         }
         if let Err(error) = durable.publish_checkpoint_sidecars(
             &prepared.staging_path,
@@ -2441,9 +2465,13 @@ impl GraphStore {
             .durable
             .as_ref()
             .and_then(|durable| available_storage_space(durable.root_path()));
-        StorageDebtController.evaluate(
-            self.storage_pressure_signals(oldest_reader_commit_epoch, available_free_space_bytes),
-        )
+        let mut signals =
+            self.storage_pressure_signals(oldest_reader_commit_epoch, available_free_space_bytes);
+        signals.disk_capacity = self
+            .durable
+            .as_ref()
+            .and_then(|durable| durable.disk_capacity_snapshot(0));
+        StorageDebtController.evaluate(signals)
     }
 
     pub(super) fn storage_pressure_signals(
@@ -2552,6 +2580,7 @@ impl GraphStore {
             obsolete_generation_bytes,
             estimated_checkpoint_temporary_bytes,
             available_free_space_bytes,
+            disk_capacity: None,
             cache_capacity_bytes: cache.capacity_bytes,
             cache_resident_bytes: cache.resident_bytes,
             cache_pinned_bytes: cache.pinned_bytes,
