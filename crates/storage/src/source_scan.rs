@@ -25,7 +25,6 @@ use crate::NodeId;
 
 use crate::{
     config::DurableCompression,
-    durability::durable_replace_file,
     scan::{
         DateTimeMinMax, EnumDictionaryStats, FieldSummary, PersistedScanSegment, ScanPredicate,
         ScanSegmentFallback, ScanSegmentManifest, SegmentPayloadRange, SegmentReadExecutionReport,

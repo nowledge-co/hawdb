@@ -24,6 +24,11 @@
 //! Zstd contexts also use that selection through explicit allocation callbacks.
 //! Mappings and independently linked native dependencies have separate ownership.
 
+pub use hawdb_core::error::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
+pub use hawdb_storage::pressure::{
+    DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,
+};
+
 pub mod analytics;
 pub mod api;
 pub mod compat;
@@ -246,7 +251,10 @@ pub use api::{
 pub use api::{
     AutomaticCheckpointBacklog, AutomaticCheckpointCapacityFence, AutomaticCheckpointLimit,
 };
-pub use api::{GraphReadFoldLimits, GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState};
+pub use api::{
+    GraphReadFoldAdmittedOutput, GraphReadFoldLimits, GraphReadFoldMemoryLease,
+    GraphReadFoldOutput, GraphReadFoldRequest, GraphReadFoldState,
+};
 pub use api::{
     OptimizerQualificationAttemptLimits, OptimizerQualificationCandidateKind,
     OptimizerQualificationCandidateOutput, OptimizerQualificationCandidateRequest,
@@ -511,8 +519,9 @@ pub use hawdb_vector_projection::{
 };
 pub use logical_dump::{
     confirm_logical_dump_publication, persistent_format_version, verify_logical_dump,
-    LogicalDumpExportReport, LogicalDumpImportReport, LogicalDumpOptions, LogicalDumpVerifyReport,
-    LOGICAL_DUMP_FORMAT_VERSION, PERSISTENT_FORMAT_VERSION,
+    verify_logical_dump_archive, LogicalDumpExportReport, LogicalDumpImportReport,
+    LogicalDumpOptions, LogicalDumpVerifyReport, LOGICAL_DUMP_FORMAT_VERSION,
+    PERSISTENT_FORMAT_VERSION,
 };
 pub use mem_integration_bundle::{integration_bundle_json, IntegrationBundleInputs};
 pub use mem_integration_readiness::{

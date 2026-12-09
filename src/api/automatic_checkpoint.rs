@@ -189,6 +189,13 @@ const MAX_FINAL_DRAIN_BYTES: u64 = 32 * 1024;
 pub struct AutomaticCheckpointReport {
     pub preparing: bool,
     pub waiting_for_handoff: bool,
+    /// True while the automatic checkpoint owner currently holds a created
+    /// `.checkpoint.<generation>.prepare` directory on disk (#2274).
+    pub staged_candidate: bool,
+    /// Exact `.checkpoint.<generation>.prepare` directory path currently owned
+    /// by the automatic checkpoint owner, set only once that directory is being
+    /// created and cleared only after publication or discard removes it (#2274).
+    pub staged_candidate_dir: Option<std::path::PathBuf>,
     pub completed_checkpoints: u64,
     pub deferred_attempts: u64,
     /// Pressure callers that exhausted one bounded preparation backoff.
@@ -432,6 +439,7 @@ struct PreparationReport {
     discard_cleanup_pending: bool,
     progress: Option<Arc<AtomicU64>>,
     oversized_records: Option<Arc<hawdb_storage::background::CheckpointOversizedRecordLog>>,
+    staged_candidate_dir: Option<Arc<Mutex<Option<std::path::PathBuf>>>>,
     /// The working-memory floor this round admits up front.
     floor: u64,
     /// Attributes this round's working-memory charges by source.
@@ -817,6 +825,9 @@ pub(super) struct Control {
     work_progress: Arc<AtomicU64>,
     /// Oversized canonical records met by this owner's checkpoints (#2081).
     oversized_records: Arc<hawdb_storage::background::CheckpointOversizedRecordLog>,
+    /// Exact `.checkpoint.<generation>.prepare` directory currently owned by
+    /// this automatic checkpoint owner (#2274).
+    staged_candidate_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     state: Mutex<State>,
     changed: Condvar,
     failed: AtomicBool,
@@ -1863,6 +1874,13 @@ impl Control {
                 return Ok(None);
             }
             let mut report = state.report.clone();
+            let staged_dir = self
+                .staged_candidate_dir
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            report.staged_candidate = staged_dir.is_some();
+            report.staged_candidate_dir = staged_dir;
             report.backlog = state
                 .debt
                 .as_ref()
@@ -2477,6 +2495,7 @@ fn run(
             PreparationReport {
                 progress: Some(control.work_progress.clone()),
                 oversized_records: Some(control.oversized_records.clone()),
+                staged_candidate_dir: Some(control.staged_candidate_dir.clone()),
                 floor: checkpoint_floor(&state),
                 #[cfg(test)]
                 charge_ledger: state.charge_ledger.clone(),
@@ -3592,9 +3611,12 @@ fn prepare(
             checkpoint_admission_until(),
         )
         .map_err(|error| queued_admission_error(error, report))?;
-    let Some(frame) = source.store.begin_checkpoint_preparation(&source.catalog)? else {
+    let Some(mut frame) = source.store.begin_checkpoint_preparation(&source.catalog)? else {
         return Ok(None);
     };
+    if let Some(slot) = &report.staged_candidate_dir {
+        frame.attach_staging_slot(Arc::clone(slot));
+    }
     source.preparing = Some(Preparing {
         frame: Box::new(frame),
         admission: Admission { runtime },
@@ -4804,6 +4826,59 @@ mod tests {
             1
         );
         assert!(read_only.automatic_checkpoint_report().unwrap().is_none());
+    }
+
+    #[test]
+    fn report_staged_candidate_tracks_exact_owned_directory_not_preparing_phase() {
+        let control = Control::default();
+        control.lock().unwrap().enabled = true;
+
+        // Entering Phase::Preparing before any staging directory is created
+        // must NOT claim ownership of an unrelated `.checkpoint.*.prepare` dir.
+        control.lock().unwrap().phase = Phase::Preparing;
+        let before_dir = control.report().unwrap().unwrap();
+        assert!(!before_dir.staged_candidate);
+        assert_eq!(before_dir.staged_candidate_dir, None);
+
+        // Once the owner holds a specific staged directory, report() exposes
+        // its exact path across phases (including off-lock Discarding) until cleared.
+        let owned_dir = std::path::PathBuf::from("/tmp/hawdb-owner/.checkpoint.10.prepare");
+        *control.staged_candidate_dir.lock().unwrap() = Some(owned_dir.clone());
+        for phase in [
+            Phase::Preparing,
+            Phase::Draining,
+            Phase::Finalizing,
+            Phase::Discarding,
+            Phase::Handoff,
+            Phase::Retiring,
+        ] {
+            control.lock().unwrap().phase = phase;
+            let report = control.report().unwrap().unwrap();
+            assert!(report.staged_candidate, "missing custody in {phase:?}");
+            assert_eq!(report.staged_candidate_dir.as_ref(), Some(&owned_dir));
+        }
+        *control.staged_candidate_dir.lock().unwrap() = None;
+        let cleared = control.report().unwrap().unwrap();
+        assert!(!cleared.staged_candidate);
+        assert_eq!(cleared.staged_candidate_dir, None);
+
+        // Verify live Database::automatic_checkpoint_report clears
+        // staged_candidate_dir once an explicit checkpoint settles.
+        let fixture = Fixture::new();
+        let mut db = Database::open_with_config(
+            &fixture.0,
+            DatabaseConfig {
+                automatic_checkpoint_max_age: Duration::from_secs(60),
+                ..DatabaseConfig::default()
+            },
+        )
+        .unwrap();
+        db.query("CREATE (:Memory {id: 'staged-candidate'})")
+            .unwrap();
+        db.checkpoint().unwrap();
+        let report = db.automatic_checkpoint_report().unwrap().unwrap();
+        assert!(!report.staged_candidate);
+        assert_eq!(report.staged_candidate_dir, None);
     }
 
     mod headroom;

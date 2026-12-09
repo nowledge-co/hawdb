@@ -15,6 +15,7 @@
  */
 
 import initialize, { QueryBridge } from "./pkg/wasm_playground.js";
+import { openOpfsStore } from "./opfs-storage.js";
 import { loadWasmModule } from "./wasm-loader.js";
 import { createQueryHandler } from "./worker-runtime.js";
 
@@ -24,5 +25,7 @@ const wasmUrl = new URL("./pkg/wasm_playground_bg.wasm", import.meta.url).href;
 self.onmessage = createQueryHandler({
   initialize: (compiledModule) => loadWasmModule({ wasmUrl, compiledModule, initialize }),
   createBridge: () => new QueryBridge(),
+  createBridgeFromSnapshot: (bytes) => QueryBridge.fromSnapshot(bytes),
+  openStore: ({ directory }) => openOpfsStore({ directoryName: directory }),
   postMessage: (message) => self.postMessage(message),
 });

@@ -438,6 +438,13 @@ impl ConcurrentDatabase {
     /// guard or store lock, and the automatic checkpoint is not suspended.
     /// Anyone changing the admission order must keep that (#2070; pinned by
     /// `unbounded_checkpoint_queued_behind_handoff_memory_completes`).
+    pub(crate) fn lock_checkpoint_serial(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.inner
+            .checkpoint_serial
+            .lock()
+            .map_err(|_| checkpoint_coordinator_poisoned_error())
+    }
+
     pub fn checkpoint_context(&self, task: &hawdb_core::RuntimeTaskContext) -> Result<()> {
         task.checkpoint()?;
         let _checkpoint_serial = self

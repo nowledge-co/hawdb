@@ -194,3 +194,26 @@ pub(super) fn current_soft_limit() -> Option<u64> {
     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
     None
 }
+
+/// Returns the current process's open OS handle count on Windows.
+pub(super) fn current_process_handle_count() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessHandleCount(process: *mut c_void, handle_count: *mut u32) -> i32;
+        }
+
+        let mut count: u32 = 0;
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; count is a valid writable u32.
+        let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+        (ok != 0).then_some(u64::from(count))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}

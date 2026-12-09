@@ -13,6 +13,10 @@
 // limitations under the License.
 
 use std::path::Path;
+pub(crate) mod disk_capacity;
+pub use disk_capacity::{
+    DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,
+};
 
 pub const STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION: u32 = 700_000;
 pub const STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION: u32 = 900_000;
@@ -64,6 +68,9 @@ pub enum StoragePressureReasonCode {
     WalHardLimit,
     DeltaHardLimit,
     FreeSpaceReserve,
+    DiskCapacityLow,
+    DiskCapacityStopped,
+    DiskCapacityUnknown,
     WalDeferThreshold,
     DeltaDeferThreshold,
     WalSoftThreshold,
@@ -96,6 +103,9 @@ impl StoragePressureReasonCode {
             Self::WalHardLimit => "wal_hard_limit",
             Self::DeltaHardLimit => "delta_hard_limit",
             Self::FreeSpaceReserve => "free_space_reserve",
+            Self::DiskCapacityLow => "disk_capacity_low",
+            Self::DiskCapacityStopped => "disk_capacity_stopped",
+            Self::DiskCapacityUnknown => "disk_capacity_unknown",
             Self::WalDeferThreshold => "wal_defer_threshold",
             Self::DeltaDeferThreshold => "delta_defer_threshold",
             Self::WalSoftThreshold => "wal_soft_threshold",
@@ -143,6 +153,7 @@ pub struct StoragePressureSignals {
     pub obsolete_generation_bytes: u64,
     pub estimated_checkpoint_temporary_bytes: u64,
     pub available_free_space_bytes: Option<u64>,
+    pub disk_capacity: Option<DiskCapacitySnapshot>,
     pub cache_capacity_bytes: u64,
     pub cache_resident_bytes: u64,
     pub cache_pinned_bytes: u64,
@@ -206,6 +217,7 @@ pub struct StoragePressureSnapshot {
     pub obsolete_generation_bytes: u64,
     pub estimated_checkpoint_temporary_bytes: u64,
     pub available_free_space_bytes: Option<u64>,
+    pub disk_capacity: Option<DiskCapacitySnapshot>,
     pub cache_capacity_bytes: u64,
     pub cache_resident_bytes: u64,
     pub cache_pinned_bytes: u64,
@@ -220,10 +232,15 @@ impl StoragePressureSnapshot {
     }
 
     pub fn recommends_checkpoint(&self) -> bool {
-        if self
-            .reason_codes
-            .contains(&StoragePressureReasonCode::FreeSpaceReserve)
-        {
+        if self.reason_codes.iter().any(|reason| {
+            matches!(
+                reason,
+                StoragePressureReasonCode::FreeSpaceReserve
+                    | StoragePressureReasonCode::DiskCapacityLow
+                    | StoragePressureReasonCode::DiskCapacityStopped
+                    | StoragePressureReasonCode::DiskCapacityUnknown
+            )
+        }) {
             return false;
         }
         self.reason_codes.iter().any(|reason| {
@@ -261,6 +278,18 @@ impl StorageDebtController {
             .saturating_sub(signals.cache_pinned_bytes);
         let mut reasons = Vec::new();
 
+        if let Some(capacity) = signals.disk_capacity {
+            if !capacity.observation_known {
+                reasons.push(StoragePressureReasonCode::DiskCapacityUnknown);
+            }
+            match capacity.state {
+                DiskCapacityState::Low => reasons.push(StoragePressureReasonCode::DiskCapacityLow),
+                DiskCapacityState::Stopped => {
+                    reasons.push(StoragePressureReasonCode::DiskCapacityStopped)
+                }
+                _ => {}
+            }
+        }
         if signals.integrity_poisoned {
             reasons.push(StoragePressureReasonCode::IntegrityPoisoned);
         }
@@ -322,6 +351,8 @@ impl StorageDebtController {
                 StoragePressureReasonCode::WalHardLimit
                     | StoragePressureReasonCode::DeltaHardLimit
                     | StoragePressureReasonCode::FreeSpaceReserve
+                    | StoragePressureReasonCode::DiskCapacityStopped
+                    | StoragePressureReasonCode::DiskCapacityUnknown
             )
         }) {
             StoragePressureState::StopMutation
@@ -333,7 +364,10 @@ impl StorageDebtController {
             )
         }) {
             StoragePressureState::DeferMutation
-        } else if reasons.is_empty() {
+        } else if reasons
+            .iter()
+            .all(|reason| *reason == StoragePressureReasonCode::DiskCapacityLow)
+        {
             StoragePressureState::Healthy
         } else {
             StoragePressureState::SpeedUpMaintenance
@@ -373,6 +407,7 @@ impl StorageDebtController {
             obsolete_generation_bytes: signals.obsolete_generation_bytes,
             estimated_checkpoint_temporary_bytes: signals.estimated_checkpoint_temporary_bytes,
             available_free_space_bytes: signals.available_free_space_bytes,
+            disk_capacity: signals.disk_capacity,
             cache_capacity_bytes: signals.cache_capacity_bytes,
             cache_resident_bytes: signals.cache_resident_bytes,
             cache_pinned_bytes: signals.cache_pinned_bytes,
