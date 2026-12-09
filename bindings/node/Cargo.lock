@@ -460,7 +460,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hawdb"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "getrandom",
  "hawdb-analytics",
@@ -502,14 +502,14 @@ dependencies = [
 
 [[package]]
 name = "hawdb-analytics"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
 ]
 
 [[package]]
 name = "hawdb-artifact"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-executor",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-bootstrap"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-integrity",
@@ -529,11 +529,11 @@ dependencies = [
 
 [[package]]
 name = "hawdb-cascades"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "hawdb-compat"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-analytics",
  "hawdb-core",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-core"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "getrandom",
  "num-bigint",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-cypher"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-ddl",
@@ -569,14 +569,14 @@ dependencies = [
 
 [[package]]
 name = "hawdb-ddl"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
 ]
 
 [[package]]
 name = "hawdb-evidence"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-integrity",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-executor"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "fs2",
  "hawdb-analytics",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-explain"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-optimizer",
@@ -614,14 +614,14 @@ dependencies = [
 
 [[package]]
 name = "hawdb-expression"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
 ]
 
 [[package]]
 name = "hawdb-ffi"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "base64",
  "cbindgen",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-fuzz-contracts"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "serde_json",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-integrity"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "crc32c",
  "sha2",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-node"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-ffi",
  "napi",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-nowledge-contracts"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-qos",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-optimizer"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-cascades",
  "hawdb-optimizer-graph",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-optimizer-graph"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-cascades",
  "hawdb-core",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-optimizer-predicate"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-cascades",
  "serde_json",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-optimizer-relational"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-cascades",
  "hawdb-expression",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-plan-cache"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-cypher",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-plan-cypher"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-cypher",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-qos"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-util",
@@ -738,14 +738,14 @@ dependencies = [
 
 [[package]]
 name = "hawdb-query"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "hawdb-readiness"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-cypher",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-relational"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-executor",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-resource-profile"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-evidence",
@@ -787,14 +787,14 @@ dependencies = [
 
 [[package]]
 name = "hawdb-route-ownership"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "hawdb-runtime-tokio"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-qos",
@@ -805,11 +805,11 @@ dependencies = [
 
 [[package]]
 name = "hawdb-scheduler"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "hawdb-search"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "bitpacking",
  "fst",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-sql"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "caseless",
  "hawdb-core",
@@ -847,11 +847,11 @@ dependencies = [
 
 [[package]]
 name = "hawdb-sql-syntax"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "hawdb-storage"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "fs2",
  "hawdb-analytics",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-storage-contracts"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-integrity",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "hawdb-system-sql"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-core",
  "hawdb-executor",
@@ -892,25 +892,25 @@ dependencies = [
 
 [[package]]
 name = "hawdb-telemetry"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-qos",
 ]
 
 [[package]]
 name = "hawdb-util"
-version = "0.46.0"
+version = "0.47.0"
 
 [[package]]
 name = "hawdb-vector-planning"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "hawdb-cascades",
 ]
 
 [[package]]
 name = "hawdb-vector-projection"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "crc32fast",
  "hawdb-core",

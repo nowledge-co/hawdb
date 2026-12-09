@@ -9,8 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-hawdb-core = { path = "../core", version = "0.46.0" }
-hawdb-util = { path = "../util", version = "0.46.0" }
+hawdb-core = { path = "../core", version = "0.47.0" }
+hawdb-util = { path = "../util", version = "0.47.0" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
