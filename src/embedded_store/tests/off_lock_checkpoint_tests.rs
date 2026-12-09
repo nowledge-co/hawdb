@@ -60,13 +60,6 @@ fn seed_items(handle: &EmbeddedStoreHandle, batches: usize, per_batch: usize) {
     }
 }
 
-fn is_retryable_checkpoint_conflict(error: &crate::HawDBError) -> bool {
-    error.is_retryable_transaction_conflict()
-        || error
-            .to_string()
-            .contains("checkpoint source changed before publication")
-}
-
 #[test]
 fn explicit_checkpoint_allows_concurrent_reads_and_advances_epoch() {
     let root = unique_embedded_store_test_dir("handle_off_lock_checkpoint_reads");
@@ -211,8 +204,19 @@ fn explicit_checkpoint_allows_concurrent_writes_without_deadlock_and_retries_cle
         .unwrap()
         .expect_err("stale off-lock checkpoint must be rejected after concurrent commit");
     assert!(
-        is_retryable_checkpoint_conflict(&stale_err),
-        "unexpected stale-checkpoint error: {stale_err}"
+        stale_err.is_retryable_transaction_conflict(),
+        "stale off-lock checkpoint must return a public retryable conflict: {stale_err}"
+    );
+    assert!(
+        matches!(
+            stale_err,
+            crate::HawDBError::TransactionConflict {
+                read_epoch,
+                committed_epoch,
+                ..
+            } if read_epoch == before_commit_epoch && committed_epoch == after_commit_epoch
+        ),
+        "unexpected stale-checkpoint error variant or epochs: {stale_err:?}"
     );
     let epoch_after_reject = handle
         .read_store()
