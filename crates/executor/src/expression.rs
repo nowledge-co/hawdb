@@ -40,6 +40,7 @@ mod key;
 mod predicate;
 mod projection;
 mod simple_case;
+mod string_search;
 mod value;
 
 #[cfg(test)]
