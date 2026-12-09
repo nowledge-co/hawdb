@@ -347,6 +347,7 @@ pub use hawdb_storage::{
         StoragePressureSignals, StoragePressureSnapshot, StoragePressureState,
         STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION, STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION,
     },
+    probe::{probe_storage, BranchStorageProbe, StorageCompatibility, StorageLayout, StorageProbe},
     projection::{
         ProjectedGraphDefinition, ProjectedGraphStatus, PropertyIndexProjectionRebuildAction,
         SchemaMaintenanceAction, SchemaMaintenancePlanItem, SearchProjectionChangefeedReadiness,

@@ -1,16 +1,18 @@
 // Copyright 2026 Nowledge
 // SPDX-License-Identifier: Apache-2.0
 
-//! Backup, restore and scrub over the library maintenance API
-//! (`Database::backup_to`, `Database::restore_backup`,
-//! `Database::scrub_storage`), each returning a JSON report.
+//! Backup, restore, scrub and file-only storage probing over the library
+//! maintenance API (`Database::backup_to`, `Database::restore_backup`,
+//! `Database::scrub_storage`, `hawdb::probe_storage`), each returning a JSON
+//! report.
 
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 use hawdb::{
-    Database, HawDBEmbedded, StorageBackupReport, StorageRestoreReport, StorageScrubReport,
+    BranchStorageProbe, Database, HawDBEmbedded, StorageBackupReport, StorageCompatibility,
+    StorageLayout, StorageProbe, StorageRestoreReport, StorageScrubReport,
 };
 use serde_json::json;
 
@@ -45,6 +47,49 @@ fn scrub_report_json(report: &StorageScrubReport) -> serde_json::Value {
         "sha256_verified_file_count": report.sha256_verified_file_count,
         "wal_record_count": report.wal_record_count,
         "wal_bytes": report.wal_bytes,
+    })
+}
+
+fn storage_layout_str(layout: StorageLayout) -> &'static str {
+    match layout {
+        StorageLayout::Missing => "missing",
+        StorageLayout::Legacy => "legacy",
+        StorageLayout::BranchProject => "branch_project",
+    }
+}
+
+fn storage_compatibility_json(compatibility: StorageCompatibility) -> serde_json::Value {
+    match compatibility {
+        StorageCompatibility::Current => json!({ "status": "current" }),
+        StorageCompatibility::WouldUpgrade { from, to } => json!({
+            "status": "would_upgrade",
+            "from": from,
+            "to": to,
+        }),
+        StorageCompatibility::Unsupported { found, supported } => json!({
+            "status": "unsupported",
+            "found": found,
+            "supported": supported,
+        }),
+    }
+}
+
+fn branch_probe_json(branch: &BranchStorageProbe) -> serde_json::Value {
+    json!({
+        "id": branch.id.to_string(),
+        "name": branch.name,
+        "is_main": branch.is_main,
+        "manifest_revision": branch.manifest_revision,
+        "compatibility": storage_compatibility_json(branch.compatibility),
+    })
+}
+
+fn probe_report_json(report: &StorageProbe) -> serde_json::Value {
+    json!({
+        "layout": storage_layout_str(report.layout),
+        "manifest_revision": report.manifest_revision,
+        "compatibility": storage_compatibility_json(report.compatibility),
+        "branches": report.branches.iter().map(branch_probe_json).collect::<Vec<_>>(),
     })
 }
 
@@ -229,6 +274,58 @@ pub unsafe extern "C" fn hawdb_scrub(
                     .map(|report| scrub_report_json(&report))
                     .map_err(|error| FfiError::open(&error))
             })
+        })
+    }
+}
+
+/// Inspect the on-disk storage layout and reachable durable-manifest revision
+/// of the database directory at `path` using read-only file access only.
+///
+/// Never creates directories, opens files for writing, acquires branch or
+/// catalog leases, replays WAL records or mutates any file on disk. Safe to
+/// call while another handle or process holds the writer lease on `path`.
+///
+/// On success returns true and `report_out` receives a JSON object with
+/// `layout` (`"missing"`, `"legacy"`, or `"branch_project"`),
+/// `manifest_revision` (highest reachable integer revision or `null`),
+/// `compatibility` (`{"status": "current"}`,
+/// `{"status": "would_upgrade", "from": <n>, "to": <n>}`, or
+/// `{"status": "unsupported", "found": <n>, "supported": <n>}`), and
+/// `branches` (one entry per ready branch in a branch project, each with
+/// `id`, `name`, `is_main`, `manifest_revision`, and `compatibility`).
+///
+/// On failure (for example NULL/empty path, or a torn, corrupt or missing
+/// reachable object) returns false and fills `err_out`, still writing nothing.
+/// When concurrent checkpoints or branch updates prevent a consistent
+/// observation within the bounded retry limit without taking leases, returns
+/// false with retryable error kind `"branch_busy"` rather than
+/// `"storage_integrity"`.
+///
+/// # Safety
+/// `path` must be readable for `path_len` bytes or NULL; `report_out` and
+/// `err_out` must be NULL or writable [`HawdbBuffer`] storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hawdb_probe_storage(
+    path: *const c_char,
+    path_len: usize,
+    report_out: *mut HawdbBuffer,
+    err_out: *mut HawdbBuffer,
+) -> bool {
+    unsafe {
+        report_call(report_out, err_out, || {
+            let path = read_str(
+                FfiStr {
+                    ptr: path,
+                    len: path_len,
+                },
+                "path",
+            )?;
+            if path.is_empty() {
+                return Err(FfiError::invalid("hawdb: path must not be empty"));
+            }
+            hawdb::probe_storage(Path::new(path))
+                .map(|report| probe_report_json(&report))
+                .map_err(|error| FfiError::open(&error))
         })
     }
 }
