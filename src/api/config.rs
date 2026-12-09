@@ -19,6 +19,15 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub read_only: bool,
+    /// Strictly read-only recovery opt-in that tolerates planned format-v9
+    /// graph checkpoint artifacts (canonical segments, canonical adjacency,
+    /// and checkpoint blocks) while still validating the outer manifest,
+    /// relational artifacts, and WAL integrity and replaying non-graph WAL
+    /// records in memory. Requires `read_only = true` and
+    /// `recovery_mode = RecoveryMode::Strict`. Graph/Cypher operations and
+    /// writes fail closed, and no files in the database directory are created
+    /// or modified.
+    pub relational_only_v9_recovery: bool,
     /// An existing, already durable ancestor whose own name and ancestry are
     /// guaranteed by the host. Writable open synchronizes every directory from
     /// the project through this anchor, inclusive. The host must keep that
@@ -217,6 +226,18 @@ impl SessionConfig {
 }
 
 impl DatabaseConfig {
+    /// Enables or disables strictly read-only relational recovery for format-v9
+    /// stores. When enabled, callers must also configure `read_only = true` and
+    /// `recovery_mode = RecoveryMode::Strict`.
+    pub fn with_relational_only_v9_recovery(mut self, enabled: bool) -> Self {
+        self.relational_only_v9_recovery = enabled;
+        self
+    }
+
+    pub fn relational_only_v9_recovery(&self) -> bool {
+        self.relational_only_v9_recovery
+    }
+
     /// Effective host row-count ceiling. Both zero and `None` disable it.
     pub fn read_result_row_limit(&self) -> Option<usize> {
         self.max_read_result_rows.filter(|rows| *rows != 0)
@@ -262,6 +283,7 @@ impl DatabaseConfig {
             relational_index_mode: self.relational_index_mode,
             checkpoint_generation_retention: self.checkpoint_generation_retention,
             checkpoint_block_mode: self.checkpoint_block_mode,
+            relational_only_v9_recovery: self.relational_only_v9_recovery,
         }
     }
 }
@@ -270,6 +292,7 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             read_only: false,
+            relational_only_v9_recovery: false,
             namespace_durability_anchor: None,
             automatic_checkpoint_max_age: std::time::Duration::from_secs(60),
             branch_create_recovery_limits: BranchCreateRecoveryLimits::default(),

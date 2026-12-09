@@ -19,7 +19,7 @@ use crate::store::{
     SourceScanReadLimits,
 };
 use hawdb_plan_cypher::{CompositeRangeSeek, NodeProjectionAccess};
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection,
     scan::{ScanPredicate, ScanPruningReport},
     ProjectedNodeRecord,
@@ -29,9 +29,9 @@ impl GraphExecutionRead for Fixture {
     fn visit_nodes_with_allocation(
         &self,
         label: Option<LabelId>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedNodeRecord,
+            hawdb_storage_contracts::read_view::AdmittedNodeRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         self.node_scans.set(self.node_scans.get() + 1);
@@ -53,7 +53,9 @@ impl GraphExecutionRead for Fixture {
             };
             self.node_visits.set(self.node_visits.get() + 1);
             if consumer(
-                hawdb_storage::read_view::AdmittedNodeRecord::clone_admitted(node, allocation)?,
+                hawdb_storage_contracts::read_view::AdmittedNodeRecord::clone_admitted(
+                    node, allocation,
+                )?,
             )? == ScanControl::Stop
             {
                 return Ok(ScanControl::Stop);
@@ -68,9 +70,9 @@ impl GraphExecutionRead for Fixture {
         &self,
         label: Option<LabelId>,
         properties: &BTreeSet<String>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedProjectedNode,
+            hawdb_storage_contracts::read_view::AdmittedProjectedNode,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         self.node_scans.set(self.node_scans.get() + 1);
@@ -94,7 +96,7 @@ impl GraphExecutionRead for Fixture {
             };
             self.node_visits.set(self.node_visits.get() + 1);
             if consumer(
-                hawdb_storage::read_view::AdmittedProjectedNode::clone_admitted(
+                hawdb_storage_contracts::read_view::AdmittedProjectedNode::clone_admitted(
                     node, properties, allocation,
                 )?,
             )? == ScanControl::Stop
@@ -110,9 +112,9 @@ impl GraphExecutionRead for Fixture {
     fn visit_relationships_with_allocation(
         &self,
         rel_type: Option<RelTypeId>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         self.rel_scans.set(self.rel_scans.get() + 1);
@@ -132,7 +134,7 @@ impl GraphExecutionRead for Fixture {
             };
             self.rel_visits.set(self.rel_visits.get() + 1);
             if consumer(
-                hawdb_storage::read_view::AdmittedRelationshipRecord::clone_admitted(
+                hawdb_storage_contracts::read_view::AdmittedRelationshipRecord::clone_admitted(
                     record, allocation,
                 )?,
             )? == ScanControl::Stop
@@ -148,9 +150,9 @@ impl GraphExecutionRead for Fixture {
         rel_type: Option<RelTypeId>,
         direction: AdjacencyDirection,
         _: crate::store::AdjacencyReadMemory<'_>,
-        admit: &mut hawdb_storage::read_view::ControlledGraphReadAllocator<'_>,
+        admit: &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(
-            hawdb_storage::read_view::AdmittedRelationshipRecord,
+            hawdb_storage_contracts::read_view::AdmittedRelationshipRecord,
         ) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         for record in &self.relationships {
@@ -179,7 +181,7 @@ impl GraphExecutionRead for Fixture {
             };
             self.adjacency_visits.set(ordinal + 1);
             if consumer(
-                hawdb_storage::read_view::AdmittedRelationshipRecord::clone_admitted(
+                hawdb_storage_contracts::read_view::AdmittedRelationshipRecord::clone_admitted(
                     record, allocation,
                 )?,
             )? == ScanControl::Stop

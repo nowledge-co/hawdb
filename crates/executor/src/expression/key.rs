@@ -12,7 +12,7 @@ use crate::binding::{node_memory_bytes, relationship_memory_bytes, value_memory_
 use crate::pipeline::runtime_checkpoint;
 use crate::{QueryMemoryAccount, QueryMemoryClass, QueryMemoryLease};
 use hawdb_plan_cypher::{GraphGroupKeys, ProjectionExpression};
-use hawdb_storage::{NodeRecord, RelRecord};
+use hawdb_storage_contracts::{NodeRecord, RelRecord};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};

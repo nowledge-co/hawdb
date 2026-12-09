@@ -18,7 +18,7 @@ use crate::observer::QueryExecutionReports;
 use hawdb_analytics::{ProjectionScanControl, ProjectionSource};
 use hawdb_core::{LabelId, RelTypeId, RuntimeCancellationToken};
 use hawdb_plan_cypher::GraphAlgorithmOptions;
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     mutation::PropertyFilter, projection::ProjectedGraphDefinition, NodeId, RelId,
 };
 use std::cell::Cell;

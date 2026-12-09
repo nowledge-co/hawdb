@@ -9,14 +9,14 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-hawdb-core = { path = "../core", version = "0.45.0" }
-hawdb-util = { path = "../util", version = "0.45.0" }
+hawdb-core = { path = "../core", version = "0.46.0" }
+hawdb-util = { path = "../util", version = "0.46.0" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_ProcessStatus",
   "Win32_System_SystemInformation",

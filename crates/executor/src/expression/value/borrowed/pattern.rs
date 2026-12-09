@@ -30,8 +30,8 @@ use hawdb_plan_cypher::Predicate;
 use hawdb_plan_cypher::{
     GraphBindingImport, GraphEntityKind, GraphMatchProgram, GraphMatchStep, PatternProjection,
 };
-use hawdb_storage::read_view::{AdmittedNodeRead, AdmittedRelationshipRead};
-use hawdb_storage::{NodeId, RelId, RelRecord};
+use hawdb_storage_contracts::read_view::{AdmittedNodeRead, AdmittedRelationshipRead};
+use hawdb_storage_contracts::{NodeId, RelId, RelRecord};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -550,7 +550,7 @@ fn stored_relationship(
     let read = graph.store.projected_relationship_with_allocation(
         id,
         &BTreeSet::new(),
-        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
             &mut |bytes| crate::store::admit_graph_read(account, task_context, bytes).map(Some),
             task_context,
         ),
@@ -599,7 +599,10 @@ fn read_node<'a>(
     let read = graph.store.node_with_allocation(
         id,
         None,
-        &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(&mut admit, task_context),
+        &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
+            &mut admit,
+            task_context,
+        ),
     )?;
     let AdmittedNodeRead::Node(node) = read else {
         return Err(HawDBError::Execution(format!(

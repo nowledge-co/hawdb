@@ -188,6 +188,65 @@ fn algorithm_validation_rejects_changed_roles_keys_and_join_kinds() {
 }
 
 #[test]
+fn hash_join_validation_allows_base_index_for_inner_build_and_rejects_for_left_build() {
+    let keys = RelationalEquiJoinKeys {
+        columns: vec![(
+            "k".to_string(),
+            SqlColumnRef {
+                qualifier: Some("l".to_string()),
+                name: "k".to_string(),
+            },
+        )],
+    };
+    let left = RelationalPhysicalJoinNode::relation(
+        BindingId::new(0),
+        "l".to_string(),
+        "l".to_string(),
+        RelationalPhysicalAccess::Base(base(3, false)),
+    );
+    let indexed_right = RelationalPhysicalJoinNode::relation(
+        BindingId::new(1),
+        "r".to_string(),
+        "r".to_string(),
+        RelationalPhysicalAccess::Base(base(2, true)),
+    );
+    let inner_root = RelationalPhysicalJoinNode::hash_join(
+        RelationalOperatorId::from_plan_index(1),
+        SqlJoinKind::Inner,
+        vec![statement().joins[0].on.clone()],
+        keys.clone(),
+        RelationalJoinSelectivity::Unknown,
+        left.clone(),
+        indexed_right.clone(),
+    )
+    .unwrap();
+    let inner_cost = inner_root
+        .visit_costs(&RelationalJoinCostContexts::default(), &mut |_, _| Ok(()))
+        .unwrap();
+    RelationalPhysicalJoinPlan::new(inner_root, inner_cost)
+        .validate()
+        .unwrap();
+
+    let left_root = RelationalPhysicalJoinNode::hash_join(
+        RelationalOperatorId::from_plan_index(1),
+        SqlJoinKind::Left,
+        vec![statement().joins[0].on.clone()],
+        keys,
+        RelationalJoinSelectivity::Unknown,
+        left,
+        indexed_right,
+    )
+    .unwrap();
+    let left_cost = left_root
+        .visit_costs(&RelationalJoinCostContexts::default(), &mut |_, _| Ok(()))
+        .unwrap();
+    assert!(
+        error(RelationalPhysicalJoinPlan::new(left_root, left_cost).validate())
+            .contains("hash join has incompatible build input")
+    );
+}
+
+#[test]
 fn profiles_reject_invalid_ids_duplicates_and_cost_drift() {
     let valid = sample(4);
     planned_tree_operator_cardinality_profiles(&valid).unwrap();

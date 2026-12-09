@@ -285,8 +285,9 @@ fn filter_values(
                     hawdb_core::RelationshipDirection::Outgoing,
                     hawdb_core::RelationshipDirection::Incoming,
                 ] {
+                    let read_store = store.as_execution_read();
                     visit_one_hop_relationships_with_budget(
-                        store,
+                        &read_store,
                         OneHopRelationshipSpec {
                             source: node.id,
                             rel_type_id: Some(rel_type),

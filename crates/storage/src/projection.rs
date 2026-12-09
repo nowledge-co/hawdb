@@ -22,42 +22,17 @@ pub mod artifact;
 pub(crate) mod predicate_checkpoint;
 mod predicate_decode;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedGraphDefinition {
-    pub node_labels: Vec<String>,
-    pub rel_types: Vec<String>,
-    pub relationship_predicates: BTreeMap<String, ProjectedRelationshipPredicate>,
-}
+pub use hawdb_storage_contracts::projection::{
+    ProjectedGraphDefinition, ProjectedRelationshipPredicate,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectedRelationshipPredicate {
-    And(Vec<ProjectedRelationshipPredicate>),
-    Eq { property: String, value: Value },
-    Gte { property: String, value: Value },
-}
-
-impl ProjectedRelationshipPredicate {
-    #[doc(hidden)]
-    pub fn matches_with_work_context(
-        &self,
-        properties: &BTreeMap<String, Value>,
-        work: &crate::background::CheckpointWorkContext,
-    ) -> crate::Result<bool> {
-        predicate_checkpoint::evaluate::matches(self, properties, work)
-    }
-
-    pub fn matches(&self, properties: &BTreeMap<String, Value>) -> bool {
-        match self {
-            Self::And(predicates) => predicates
-                .iter()
-                .all(|predicate| predicate.matches(properties)),
-            Self::Eq { property, value } => properties.get(property) == Some(value),
-            Self::Gte { property, value } => properties
-                .get(property)
-                .and_then(|actual| crate::predicate::comparable_value_ordering(actual, value))
-                .is_some_and(|ordering| !ordering.is_lt()),
-        }
-    }
+#[doc(hidden)]
+pub fn predicate_matches_with_work_context(
+    predicate: &ProjectedRelationshipPredicate,
+    properties: &BTreeMap<String, Value>,
+    work: &crate::background::CheckpointWorkContext,
+) -> crate::Result<bool> {
+    predicate_checkpoint::evaluate::matches(predicate, properties, work)
 }
 
 pub(crate) fn encode_projected_relationship_predicates(

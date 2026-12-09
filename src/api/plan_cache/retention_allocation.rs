@@ -147,27 +147,28 @@ fn cached(
             StatisticsParameterValue::Exact(Value::String("hot-value".repeat(64))),
         )]),
         parameters: parameterized.cache_key().clone(),
-        environment: OptimizerEnvironmentKey {
-            schema: OptimizerSchemaKey::from_catalog(&Catalog::default()),
-            proof_schema: Some(ProofSchemaKey {
+        environment: OptimizerEnvironmentKey(Arc::new(OptimizerEnvironmentData::new(
+            Arc::new(OptimizerSchemaKey::from_catalog(&Catalog::default())),
+            Some(Arc::new(ProofSchemaKey {
                 public_tables: vec![hawdb_core::TableId(7); 32],
                 public_properties: vec![hawdb_core::PropertyId(9); 64],
                 exists: vec![(
                     hawdb_core::ConstraintSubject::Node(LabelId(7)),
                     "required".repeat(32),
                 )],
-            }),
-            statistics_generation: Some(42),
-            ordered_range_indexes: vec![("Memory".into(), "updated_at".into())],
-            ordered_composite_indexes: Some(Arc::new(vec![(
+            })),
+            Some(42),
+            Arc::new(vec![("Memory".into(), "updated_at".into())]),
+            Some(Arc::new(vec![(
                 "Memory".into(),
                 vec![
                     ("space_id".into(), PropertyType::String),
                     ("updated_at".into(), PropertyType::Int),
                 ],
             )])),
-            node_index_size_classes: vec![(LabelId(7), true)],
-        },
+            Arc::new(vec![(LabelId(7), true)]),
+            OptimizerEnvironmentStamps::default(),
+        ))),
         max_optimizer_groups: Some(128),
         access_control: Some(AccessControlPlanCacheKey {
             policy_epoch: 9,
@@ -211,6 +212,8 @@ fn cached(
     };
     let value = Arc::new(CachedPlan {
         physical_template,
+        output_columns: output_schema::logical_output_columns(parameterized.logical(), None)
+            .map(Arc::from),
         trace,
         has_parameter_slots: parameterized.slot_count() > 0,
         has_source_regexes: false,

@@ -682,7 +682,9 @@ fn recover_default_branch(
     if !pending.config.read_only {
         candidate.complete_required_relational_row_checkpoint("default branch recovery")?;
     }
-    candidate.apply_engine_system_schema()?;
+    if !pending.config.relational_only_v9_recovery {
+        candidate.apply_engine_system_schema()?;
+    }
     {
         let mut runtime_access = candidate.runtime.get_mut()?;
         let runtime = &mut *runtime_access;

@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod worker_pool;
+
+use worker_pool::WORKER_STACK_BYTES;
+
 use crate::artifact::{FileProjection, SegmentParts};
 use crate::error::{ProjectionError, Result};
-use crate::kernel::{score_function, select_kernel, KernelPreference, ScanKernel};
+use crate::kernel::{
+    dispatch_segment_scorer, select_kernel, KernelPreference, ScanKernel, SegmentScorerConsumer,
+};
 use crate::model::{
     encoded_vector_bytes, InMemoryProjection, ProjectionManifest, ProjectionMetric, RaBitQBitWidth,
 };
@@ -29,7 +35,6 @@ use std::sync::Mutex;
 const SCAN_BLOCK_ROWS: usize = 32;
 const DEFAULT_SEARCH_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const WORKER_FIXED_BYTES: usize = 1_024;
-const WORKER_STACK_BYTES: usize = 512 * 1024;
 const SEARCH_FIXED_BYTES: usize = 1_024;
 const MIN_ALLOWLIST_DOCUMENTS_PER_WORKER: usize = 1_024;
 
@@ -462,34 +467,19 @@ fn search_projection<R: SegmentReader>(
     if worker_count == 1 {
         merged_top_k = run_worker();
     } else {
-        let panic_payload = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for worker in 0..worker_count {
-                match std::thread::Builder::new()
-                    .name(format!("hawdb-rabitq-scan-{worker}"))
-                    .stack_size(WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, run_worker)
-                {
-                    Ok(handle) => handles.push(handle),
-                    Err(error) => {
-                        store_error(&first_error, &stopped, ProjectionError::Io(error));
-                        break;
-                    }
-                }
-            }
-            let mut panic_payload = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(local_top_k) => merged_top_k.extend(local_top_k.into_hits()),
-                    Err(payload) => {
-                        panic_payload.get_or_insert(payload);
-                    }
-                }
-            }
-            panic_payload
+        let partial_top_ks = Mutex::new(Vec::with_capacity(worker_count));
+        worker_pool::run_scoped(worker_count, || {
+            let local_top_k = run_worker();
+            partial_top_ks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(local_top_k);
         });
-        if let Some(payload) = panic_payload {
-            std::panic::resume_unwind(payload);
+        for local_top_k in partial_top_ks
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            merged_top_k.extend(local_top_k.into_hits());
         }
     }
 
@@ -589,89 +579,136 @@ where
         ));
     }
     let mask = allowed_ids.map(|allowed| build_allowed_mask(rows, &id_at, allowed));
-    let score = score_function(kernel);
-    let query_sum = query.transformed.iter().sum::<f32>();
-    let mut top = TopK::new(top_k);
-    let mut scored_document_count = 0usize;
-    let mut scanned_block_count = 0usize;
-    let mut skipped_block_count = 0usize;
-    for block_start in (0..rows).step_by(SCAN_BLOCK_ROWS) {
-        if let Some(context) = context {
-            context.checkpoint()?;
-        }
-        let block_end = (block_start + SCAN_BLOCK_ROWS).min(rows);
-        if mask
-            .as_deref()
-            .is_some_and(|mask| !mask_has_any(mask, block_start, block_end))
-        {
-            skipped_block_count = skipped_block_count.saturating_add(1);
-            continue;
-        }
-        scanned_block_count = scanned_block_count.saturating_add(1);
-        let mut score_row = |row: usize| -> Result<()> {
-            let scale = scale_at(row);
-            if !scale.is_finite() || scale < 0.0 {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} has an invalid RaBitQ reconstruction scale"
-                )));
-            }
-            let offset = offset_at(row);
-            if !offset.is_finite() {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} has an invalid RaBitQ reconstruction offset"
-                )));
-            }
-            let start = row * bytes_per_vector;
-            let norm = norm_at(row);
-            if !norm.is_finite() || norm < 0.0 {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} has an invalid RaBitQ original norm"
-                )));
-            }
-            let similarity = f64::from(score(
-                &codes[start..start + bytes_per_vector],
-                query.transformed,
-                bit_width,
-            )) * f64::from(scale)
-                + f64::from(offset) * f64::from(query_sum);
-            let score = match query.metric {
-                ProjectionMetric::Cosine => similarity,
-                ProjectionMetric::SquaredL2 => {
-                    -(norm * norm + query.norm * query.norm - 2.0 * norm * query.norm * similarity)
+    struct SegmentScanRunner<'a, Id, Scale, Offset, Norm> {
+        rows: usize,
+        bytes_per_vector: usize,
+        id_at: Id,
+        scale_at: Scale,
+        offset_at: Offset,
+        norm_at: Norm,
+        codes: &'a [u8],
+        query: ScanQuery<'a>,
+        top_k: usize,
+        mask: Option<Vec<u64>>,
+        context: Option<&'a RuntimeTaskContext>,
+        payload_bytes_read: u64,
+    }
+    impl<Id, Scale, Offset, Norm> SegmentScorerConsumer<Result<SegmentSearchResult>>
+        for SegmentScanRunner<'_, Id, Scale, Offset, Norm>
+    where
+        Id: Fn(usize) -> u64,
+        Scale: Fn(usize) -> f32,
+        Offset: Fn(usize) -> f32,
+        Norm: Fn(usize) -> f64,
+    {
+        fn consume<F: FnMut(&[u8], &[f32]) -> f32>(
+            self,
+            mut score: F,
+        ) -> Result<SegmentSearchResult> {
+            let query_sum = self.query.transformed.iter().sum::<f32>();
+            let mut top = TopK::new(self.top_k);
+            let mut scored_document_count = 0usize;
+            let mut scanned_block_count = 0usize;
+            let mut skipped_block_count = 0usize;
+            for block_start in (0..self.rows).step_by(SCAN_BLOCK_ROWS) {
+                if let Some(context) = self.context {
+                    context.checkpoint()?;
                 }
-            };
-            if !score.is_finite() {
-                return Err(ProjectionError::CorruptArtifact(format!(
-                    "row {row} produced a non-finite score"
-                )));
-            }
-            top.push(ProjectionHit {
-                id: id_at(row),
-                score,
-            });
-            scored_document_count = scored_document_count.saturating_add(1);
-            Ok(())
-        };
-        match mask.as_deref() {
-            Some(mask) => {
-                for_each_selected_row(mask, block_start, block_end, &mut score_row)?;
-            }
-            None => {
-                for row in block_start..block_end {
-                    score_row(row)?;
+                let block_end = (block_start + SCAN_BLOCK_ROWS).min(self.rows);
+                if self
+                    .mask
+                    .as_deref()
+                    .is_some_and(|mask| !mask_has_any(mask, block_start, block_end))
+                {
+                    skipped_block_count = skipped_block_count.saturating_add(1);
+                    continue;
+                }
+                scanned_block_count = scanned_block_count.saturating_add(1);
+                let mut score_row = |row: usize| -> Result<()> {
+                    let scale = (self.scale_at)(row);
+                    if !scale.is_finite() || scale < 0.0 {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} has an invalid RaBitQ reconstruction scale"
+                        )));
+                    }
+                    let offset = (self.offset_at)(row);
+                    if !offset.is_finite() {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} has an invalid RaBitQ reconstruction offset"
+                        )));
+                    }
+                    let start = row * self.bytes_per_vector;
+                    let norm = (self.norm_at)(row);
+                    if !norm.is_finite() || norm < 0.0 {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} has an invalid RaBitQ original norm"
+                        )));
+                    }
+                    let similarity = f64::from(score(
+                        &self.codes[start..start + self.bytes_per_vector],
+                        self.query.transformed,
+                    )) * f64::from(scale)
+                        + f64::from(offset) * f64::from(query_sum);
+                    let row_score = match self.query.metric {
+                        ProjectionMetric::Cosine => similarity,
+                        ProjectionMetric::SquaredL2 => {
+                            -(norm * norm + self.query.norm * self.query.norm
+                                - 2.0 * norm * self.query.norm * similarity)
+                        }
+                    };
+                    if !row_score.is_finite() {
+                        return Err(ProjectionError::CorruptArtifact(format!(
+                            "row {row} produced a non-finite score"
+                        )));
+                    }
+                    top.push(ProjectionHit {
+                        id: (self.id_at)(row),
+                        score: row_score,
+                    });
+                    scored_document_count = scored_document_count.saturating_add(1);
+                    Ok(())
+                };
+                match self.mask.as_deref() {
+                    Some(mask) => {
+                        for_each_selected_row(mask, block_start, block_end, &mut score_row)?;
+                    }
+                    None => {
+                        for row in block_start..block_end {
+                            score_row(row)?;
+                        }
+                    }
                 }
             }
+            Ok(SegmentSearchResult {
+                hits: top.finish(),
+                scanned_segment_count: 1,
+                scored_document_count,
+                filtered_document_count: self.rows.saturating_sub(scored_document_count),
+                scanned_block_count,
+                skipped_block_count,
+                payload_bytes_read: self.payload_bytes_read,
+            })
         }
     }
-    Ok(SegmentSearchResult {
-        hits: top.finish(),
-        scanned_segment_count: 1,
-        scored_document_count,
-        filtered_document_count: rows.saturating_sub(scored_document_count),
-        scanned_block_count,
-        skipped_block_count,
-        payload_bytes_read,
-    })
+    dispatch_segment_scorer(
+        kernel,
+        bit_width,
+        dimension,
+        SegmentScanRunner {
+            rows,
+            bytes_per_vector,
+            id_at,
+            scale_at,
+            offset_at,
+            norm_at,
+            codes,
+            query,
+            top_k,
+            mask,
+            context,
+            payload_bytes_read,
+        },
+    )
 }
 
 fn mask_has_any(mask: &[u64], start: usize, end: usize) -> bool {

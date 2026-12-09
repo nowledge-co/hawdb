@@ -1173,6 +1173,12 @@ pub struct GraphStore {
     persistent_property_projection: Option<PersistentPropertyProjectionReader>,
     graph_index_read_metrics: Arc<GraphIndexReadMetrics>,
     canonical_base_out_of_core: bool,
+    /// Opened strictly read-only for relational recovery without loading
+    /// graph checkpoint/WAL state. Any graph/Cypher read fails closed.
+    relational_only_recovery: bool,
+    /// Planned v9 graph checkpoint format error tolerated during relational-only
+    /// recovery open, surfaced when callers attempt graph/Cypher reads.
+    skipped_v9_graph_format_error: Option<hawdb_core::StorageFormatError>,
     node_tombstones: CowSegment<BTreeSet<NodeId>>,
     relationship_tombstones: CowSegment<BTreeSet<RelId>>,
     residency_mode: StorageResidencyMode,
@@ -2124,6 +2130,18 @@ impl GraphStore {
                     .to_string(),
             ));
         }
+        if replay_config.relational_only_v9_recovery {
+            if !matches!(mode, DurableOpenMode::ExistingOnly) {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires a read-only store".to_string(),
+                ));
+            }
+            if replay_config.recovery_mode != RecoveryMode::Strict {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires RecoveryMode::Strict".to_string(),
+                ));
+            }
+        }
         if matches!(mode, DurableOpenMode::ExistingOnly)
             && replay_config.recovery_mode == RecoveryMode::AutoRepairTornTail
         {
@@ -2170,6 +2188,7 @@ impl GraphStore {
                 replay_config.max_bytes,
                 replay_config.max_record_bytes,
                 replay_config.max_batch_operations,
+                replay_config.relational_only_v9_recovery,
             )?,
         };
         let durable_manifest_open_micros = elapsed_micros(durable_manifest_open_started);
@@ -2259,6 +2278,8 @@ impl GraphStore {
                 .map_err(HawDBError::from_storage_error)?,
             )
         };
+        let skipped_v9_graph_format_error = durable.skipped_v9_graph_format_error.clone();
+        let relational_only_recovery = replay_config.relational_only_v9_recovery;
         let mut store = Self {
             next_node_id: 0,
             next_rel_id: 0,
@@ -2307,6 +2328,8 @@ impl GraphStore {
             persistent_property_projection: None,
             graph_index_read_metrics: Arc::new(GraphIndexReadMetrics::default()),
             canonical_base_out_of_core: false,
+            relational_only_recovery,
+            skipped_v9_graph_format_error,
             node_tombstones: CowSegment::default(),
             relationship_tombstones: CowSegment::default(),
             residency_mode: replay_config.residency_mode,
@@ -2350,7 +2373,7 @@ impl GraphStore {
         let checkpoint_root_open_started = std::time::Instant::now();
         store.load_checkpoint(catalog, replay_config)?;
         store.mount_append_generation_for_recovery()?;
-        if replay_config.graph_columnar_shadow_checkpoint {
+        if replay_config.graph_columnar_shadow_checkpoint && !store.relational_only_recovery {
             // Mounted between checkpoint load and WAL replay so replayed
             // mutations mark their derived shadow tables dirty.
             store.mount_columnar_shadow_for_recovery()?;
@@ -2364,11 +2387,13 @@ impl GraphStore {
         let wal_replay_micros = elapsed_micros(wal_replay_started);
         let post_replay_open_started = std::time::Instant::now();
         store.validate_authoritative_relational_index_open()?;
-        store.validate_relationship_endpoints()?;
-        store.refresh_basic_statistics_epoch();
-        store.load_projected_graph_artifacts()?;
-        store.load_stable_id_mapping()?;
-        store.load_source_scan_manifest()?;
+        if !store.relational_only_recovery {
+            store.validate_relationship_endpoints()?;
+            store.refresh_basic_statistics_epoch();
+            store.load_projected_graph_artifacts()?;
+            store.load_stable_id_mapping()?;
+            store.load_source_scan_manifest()?;
+        }
         storage_recovery_report.open_timings = StorageOpenTimings {
             durable_manifest_open_micros,
             checkpoint_root_open_micros,
@@ -2473,6 +2498,24 @@ impl GraphStore {
 
     pub fn is_out_of_core(&self) -> bool {
         self.canonical_base_out_of_core
+    }
+
+    pub fn relational_only_recovery(&self) -> bool {
+        self.relational_only_recovery
+    }
+
+    /// Fails closed whenever this store was opened in relational-only recovery
+    /// mode (where graph checkpoint/WAL data is intentionally unavailable).
+    pub fn ensure_graph_data_available(&self) -> Result<()> {
+        if let Some(format_error) = &self.skipped_v9_graph_format_error {
+            return Err(HawDBError::UnsupportedStorageFormat(format_error.clone()));
+        }
+        if self.relational_only_recovery {
+            return Err(HawDBError::Semantic(
+                "graph operations are unavailable on a relational-only recovery handle".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn commit_epoch(&self) -> u64 {
@@ -2856,6 +2899,8 @@ impl GraphStore {
             persistent_property_projection: self.persistent_property_projection.clone(),
             graph_index_read_metrics: Arc::clone(&self.graph_index_read_metrics),
             canonical_base_out_of_core: self.canonical_base_out_of_core,
+            relational_only_recovery: self.relational_only_recovery,
+            skipped_v9_graph_format_error: self.skipped_v9_graph_format_error.clone(),
             node_tombstones: self.node_tombstones.clone(),
             relationship_tombstones: self.relationship_tombstones.clone(),
             residency_mode: self.residency_mode,
@@ -4458,6 +4503,24 @@ impl hawdb_storage::graph_engine::GraphReadEngine for GraphStore {
 
     fn basic_statistics(&self) -> hawdb_core::BasicGraphStatistics {
         GraphStore::basic_statistics(self)
+    }
+
+    fn label_node_count(&self, label: LabelId) -> u64 {
+        self.basic_statistics
+            .label_counts
+            .get(&label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn ordered_index_capability_stamp(&self) -> Option<u64> {
+        Some(if self.canonical_base.is_none() {
+            0
+        } else {
+            self.persistent_property_projection
+                .as_ref()
+                .map_or(1, |projection| projection.capability_stamp())
+        })
     }
 
     fn statistics(&self, catalog: &hawdb_core::Catalog) -> hawdb_core::GraphStatistics {
