@@ -1820,6 +1820,18 @@ impl CatalogMetadataLease {
         Self::try_lock_file(directory.open_catalog_metadata_lock(&directory.operation_context())?)
     }
 
+    /// Acquires an existing catalog metadata lock read-only without creating
+    /// a missing lock file on disk. Returns `Ok(None)` when no lock file exists.
+    pub(crate) fn acquire_captured_read_only(
+        directory: &crate::file_io::SourceDirectory,
+    ) -> io::Result<Option<Self>> {
+        match directory.open_catalog_metadata_lock_existing(&directory.operation_context()) {
+            Ok(file) => Self::try_lock_file(file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn try_lock_file(file: File) -> io::Result<Self> {
         match file.try_lock() {
             Ok(()) => Ok(Self { file }),

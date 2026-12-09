@@ -27,6 +27,7 @@ rust_library(
         "//crates/analytics:hawdb_analytics",
         "//crates/core:hawdb_core",
         "//crates/integrity:hawdb_integrity",
+        "//crates/storage-contracts:hawdb_storage_contracts",
         "//crates/qos:hawdb_qos",
         "//crates/telemetry:hawdb_telemetry",
     ],
