@@ -12,100 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use hawdb_plan_cypher::{VectorBackendSelectionReason, VectorCandidateSource, VectorPhysicalPlan};
+pub use hawdb_plan_cypher::execution_reports::{
+    VectorCandidateScanMetrics, VectorCompressionMode, VectorExecutionBackend,
+    VectorExecutionReport, VectorFallbackReasonCode, VectorScoreSource,
+};
+use hawdb_plan_cypher::{VectorCandidateSource, VectorPhysicalPlan};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorScoreSource {
-    Unavailable,
-    RawVector,
-    AnnApproximate,
-    QuantizedApproximate,
-}
-
-impl VectorScoreSource {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unavailable => "unavailable",
-            Self::RawVector => "raw_vector",
-            Self::AnnApproximate => "ann_approximate",
-            Self::QuantizedApproximate => "quantized_approximate",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorExecutionBackend {
-    ScalarFlat,
-    AnnProjection,
-    QuantizedProjection,
-    Unavailable,
-}
-
-impl VectorExecutionBackend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ScalarFlat => "scalar_flat",
-            Self::AnnProjection => "ann_projection",
-            Self::QuantizedProjection => "quantized_projection",
-            Self::Unavailable => "unavailable",
-        }
-    }
-
-    const fn from_candidate_source(source: VectorCandidateSource) -> Self {
-        match source {
-            VectorCandidateSource::Scalar => Self::ScalarFlat,
-            VectorCandidateSource::Ann => Self::AnnProjection,
-            VectorCandidateSource::Quantized => Self::QuantizedProjection,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorCompressionMode {
-    Unspecified,
-    Disabled,
-    Preferred,
-    Required,
-}
-
-impl VectorCompressionMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unspecified => "unspecified",
-            Self::Disabled => "disabled",
-            Self::Preferred => "preferred",
-            Self::Required => "required",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorFallbackReasonCode {
-    VectorDimensionMismatch,
-    VectorIndexEmpty,
-    CompressedVectorProjectionUnavailable,
-    CompressedVectorBudgetExceeded,
-    DiskAnnCacheBudgetExceeded,
-    QueryEmbeddingMissing,
-}
-
-impl VectorFallbackReasonCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::VectorDimensionMismatch => "vector_dimension_mismatch",
-            Self::VectorIndexEmpty => "vector_index_empty",
-            Self::CompressedVectorProjectionUnavailable => {
-                "compressed_vector_projection_unavailable"
-            }
-            Self::CompressedVectorBudgetExceeded => "compressed_vector_budget_exceeded",
-            Self::DiskAnnCacheBudgetExceeded => "diskann_cache_budget_exceeded",
-            Self::QueryEmbeddingMissing => "query_embedding_missing",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorCandidate {
@@ -174,46 +88,6 @@ pub trait VectorExecutionSource {
     fn capture_candidate_ids(&self) -> bool {
         false
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VectorCandidateScanMetrics {
-    pub kernel: String,
-    pub worker_count: usize,
-    pub segment_count: usize,
-    pub scanned_segment_count: usize,
-    pub scored_document_count: usize,
-    pub filtered_document_count: usize,
-    pub scanned_block_count: usize,
-    pub skipped_block_count: usize,
-    pub adaptive_exact_scan_count: usize,
-    pub payload_bytes_read: u64,
-    pub admitted_working_bytes: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VectorExecutionReport {
-    pub backend: VectorExecutionBackend,
-    pub compression_mode: VectorCompressionMode,
-    pub candidate_source: VectorCandidateSource,
-    pub backend_selection_reason: Option<VectorBackendSelectionReason>,
-    pub estimated_raw_vector_bytes: Option<u64>,
-    pub filter_selectivity_per_million: Option<u32>,
-    pub candidate_score_source: VectorScoreSource,
-    pub final_score_source: VectorScoreSource,
-    pub generated_candidate_count: usize,
-    pub descriptor_pruned_count: usize,
-    pub scalar_filtered_count: usize,
-    pub residual_filtered_count: usize,
-    pub candidate_scan_rounds: usize,
-    pub reranked_candidate_count: usize,
-    pub returned_count: usize,
-    pub raw_vector_bytes_read: u64,
-    pub candidate_scan_metrics: Option<VectorCandidateScanMetrics>,
-    pub index_covered_document_count: Option<usize>,
-    pub index_candidate_document_count: Option<usize>,
-    pub index_coverage_complete: Option<bool>,
-    pub fallback_reason_codes: Vec<VectorFallbackReasonCode>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

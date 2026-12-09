@@ -1037,17 +1037,12 @@ fn read_transaction_keeps_edge_properties_of_its_snapshot_across_checkpoints() {
     drop(automatic_suspension);
 }
 
-/// #2161 upgrade path: a store whose adjacency was written with inline
-/// relationship payloads (releases before the change) is opened by the new
-/// code, which adds, updates and deletes edges on the same endpoint. Reads
-/// then merge the legacy generation with the new changes. A checkpoint
-/// writes the next adjacency generation from the canonical relationships, so
-/// it holds reference entries only. Before that checkpoint and after a
-/// reopen, every edge reads exactly as in a control store built by the new
-/// code alone.
+/// #2161 v10 CSR adjacency end-to-end check: reads merge a checkpointed CSR
+/// adjacency generation with subsequent additions, updates, and deletions both
+/// before and after a second checkpoint and reopen.
 #[cfg(feature = "test-support")]
 #[test]
-fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
+fn compact_csr_adjacency_reads_across_checkpoints_and_reopen() {
     const READS: [&str; 2] = [
         "MATCH (:Hub {id: 0})-[r:LINK]->(l) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
         "MATCH (l:Leaf)<-[r:LINK]-(:Hub) RETURN r.k AS k, r.w AS w, r.tag AS tag, l.id AS leaf ORDER BY k",
@@ -1067,42 +1062,9 @@ fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
             .collect()
     }
 
-    /// Bytes of the newest checkpointed adjacency artifact.
-    fn latest_adjacency_bytes(path: &std::path::Path) -> u64 {
-        let mut latest = None;
-        for branch in std::fs::read_dir(path.join("branches")).unwrap() {
-            let data = branch.unwrap().path().join("data");
-            let Ok(entries) = std::fs::read_dir(&data) else {
-                continue;
-            };
-            for entry in entries {
-                let entry = entry.unwrap();
-                let name = entry.file_name().into_string().unwrap();
-                let Some(generation) = name
-                    .strip_prefix("adjacency.")
-                    .and_then(|rest| rest.strip_suffix(".hawdb"))
-                    .and_then(|generation| generation.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                let bytes = entry.metadata().unwrap().len();
-                if latest.is_none_or(|(newest, _)| generation > newest) {
-                    latest = Some((generation, bytes));
-                }
-            }
-        }
-        latest.expect("a checkpointed adjacency artifact").1
-    }
-
-    struct Build {
-        before_upgrade_checkpoint: Vec<String>,
-        after_reopen: Vec<String>,
-        first_adjacency_bytes: u64,
-        second_adjacency_bytes: u64,
-    }
-
-    fn build(path: &std::path::Path, legacy_first_generation: bool) -> Build {
-        let mut db = Database::open(path).unwrap();
+    let path = unique_test_dir("compact_csr_adjacency_checkpoints");
+    {
+        let mut db = Database::open(&path).unwrap();
         let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
         db.query("CREATE (:Hub {id: 0})").unwrap();
         for k in 0..40 {
@@ -1115,23 +1077,12 @@ fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
             )
             .unwrap();
         }
-        // Only this handle's first checkpoint writes the legacy shape.
-        let set_legacy = |db: &Database, enabled: bool| {
-            db.runtime
-                .get()
-                .unwrap()
-                .store
-                .set_legacy_inline_adjacency_payloads(enabled);
-        };
-        set_legacy(&db, legacy_first_generation);
-        let first = db.checkpoint();
-        set_legacy(&db, false);
-        first.unwrap();
+        db.checkpoint().unwrap();
         drop(automatic_suspension);
-        drop(db);
-        let first_adjacency_bytes = latest_adjacency_bytes(path);
+    }
 
-        let mut db = Database::open(path).unwrap();
+    let before_second_checkpoint = {
+        let mut db = Database::open(&path).unwrap();
         let automatic_suspension = db.runtime.suspend_automatic_checkpoint().unwrap();
         for k in 40..60 {
             let parameters = BTreeMap::from([("k".into(), Value::Int(k))]);
@@ -1160,53 +1111,22 @@ fn legacy_inline_adjacency_store_upgrades_through_mixed_checkpoints() {
             )
             .unwrap();
         }
-        // Before the upgrade checkpoint, reads merge the legacy generation with
-        // the uncheckpointed changes.
-        let before_upgrade_checkpoint = read_all(&mut db);
+        let rows = read_all(&mut db);
         db.checkpoint().unwrap();
         drop(automatic_suspension);
-        drop(db);
-        let second_adjacency_bytes = latest_adjacency_bytes(path);
+        rows
+    };
 
-        let mut db = Database::open(path).unwrap();
-        Build {
-            before_upgrade_checkpoint,
-            after_reopen: read_all(&mut db),
-            first_adjacency_bytes,
-            second_adjacency_bytes,
-        }
-    }
-
-    let legacy = build(&unique_test_dir("legacy_inline_adjacency_upgrade"), true);
-    let control = build(&unique_test_dir("legacy_inline_adjacency_control"), false);
-    // The legacy generation really carries inline payloads; the upgrade
-    // checkpoint rewrites the whole adjacency generation from canonical
-    // relationships, so it ends up the same size as the control's.
-    assert!(
-        legacy.first_adjacency_bytes > control.first_adjacency_bytes,
-        "legacy {} control {}",
-        legacy.first_adjacency_bytes,
-        control.first_adjacency_bytes
-    );
+    let after_reopen = {
+        let mut db = Database::open(&path).unwrap();
+        read_all(&mut db)
+    };
     assert_eq!(
-        legacy.second_adjacency_bytes,
-        control.second_adjacency_bytes
-    );
-    // 60 edges minus the k % 7 == 1 deletions, read in both directions.
-    assert_eq!(
-        legacy.after_reopen.len(),
+        after_reopen.len(),
         2 * (60 - (0..60).filter(|k| k % 7 == 1).count())
     );
-    assert_eq!(
-        legacy.before_upgrade_checkpoint,
-        control.before_upgrade_checkpoint
-    );
-    assert_eq!(legacy.after_reopen, control.after_reopen);
-    assert_eq!(legacy.before_upgrade_checkpoint, legacy.after_reopen);
-    assert!(legacy
-        .after_reopen
-        .iter()
-        .any(|row| row.contains("updated")));
+    assert_eq!(before_second_checkpoint, after_reopen);
+    assert!(after_reopen.iter().any(|row| row.contains("updated")));
 }
 
 /// #2161: relationship MERGE over checkpointed reference entries matches by

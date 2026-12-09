@@ -465,25 +465,27 @@ impl GraphStore {
             .collect();
         self.basic_statistics = decoded.basic_statistics.into();
         self.checkpoint_statistics = decoded.checkpoint_statistics.into();
-        for (name, definition) in decoded.projected_graphs {
-            self.apply_project_graph_definition(name, definition)?;
-        }
-        if !decoded.nodes.is_empty() || !decoded.relationships.is_empty() {
-            // Applying inline records rebuilds the basic counts. The decoded
-            // totals must not be counted again during that reconstruction.
-            self.basic_statistics = BasicStatisticsState::default();
-        }
-        for node in decoded.nodes {
-            self.apply_create_node_with_labels(catalog, node.id, node.labels, node.properties);
-        }
-        for relationship in decoded.relationships {
-            self.apply_create_relationship(
-                relationship.id,
-                relationship.source,
-                relationship.target,
-                relationship.rel_type,
-                relationship.properties,
-            );
+        if !self.relational_only_recovery {
+            for (name, definition) in decoded.projected_graphs {
+                self.apply_project_graph_definition(name, definition)?;
+            }
+            if !decoded.nodes.is_empty() || !decoded.relationships.is_empty() {
+                // Applying inline records rebuilds the basic counts. The decoded
+                // totals must not be counted again during that reconstruction.
+                self.basic_statistics = BasicStatisticsState::default();
+            }
+            for node in decoded.nodes {
+                self.apply_create_node_with_labels(catalog, node.id, node.labels, node.properties);
+            }
+            for relationship in decoded.relationships {
+                self.apply_create_relationship(
+                    relationship.id,
+                    relationship.source,
+                    relationship.target,
+                    relationship.rel_type,
+                    relationship.properties,
+                );
+            }
         }
         let loaded_search_projection_change_log_start_epoch =
             decoded.search_projection_change_log_start_epoch;
@@ -586,7 +588,7 @@ impl GraphStore {
                 ));
             }
         }
-        if canonical_records {
+        if canonical_records && !self.relational_only_recovery {
             let reader = self
                 .durable
                 .as_ref()
@@ -1131,7 +1133,7 @@ impl GraphStore {
         }
         if let Some(work) = work {
             self.ensure_checkpoint_out_of_core_delta_replay_admission(operations, work)?;
-        } else {
+        } else if !self.relational_only_recovery {
             self.ensure_out_of_core_delta_replay_admission(operations)?;
         }
         if let Some(work) = work {
@@ -1155,6 +1157,8 @@ impl GraphStore {
                 &mut relational_records,
                 work,
             )?
+        } else if self.relational_only_recovery {
+            None
         } else {
             self.relational_primary_key_changes_from_wal_ops(operations)?
         };
@@ -1206,6 +1210,8 @@ impl GraphStore {
                 ));
             }
             work.checkpoint().map_err(HawDBError::from_storage_error)?;
+        } else if self.relational_only_recovery {
+            self.apply_non_graph_wal_op(catalog, operation)?;
         } else {
             self.record_search_projection_changes_for_ops(
                 catalog,
@@ -1231,6 +1237,19 @@ impl GraphStore {
         }
         self.advance_relational_row_recovery_epoch(epoch);
         Ok(())
+    }
+
+    fn apply_non_graph_wal_op(&mut self, catalog: &mut Catalog, op: WalOp) -> Result<()> {
+        match op {
+            WalOp::Batch(operations) => {
+                for operation in operations {
+                    self.apply_non_graph_wal_op(catalog, operation)?;
+                }
+                Ok(())
+            }
+            operation if operation.changes_graph() => Ok(()),
+            operation => self.apply_wal_op(catalog, operation),
+        }
     }
 
     fn prepare_replayed_checkpoint_record_copies(

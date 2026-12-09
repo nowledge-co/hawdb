@@ -52,7 +52,6 @@ pub use sealed::set_sealed_inode_sharing_disabled;
 
 const OBJECTS_DIRECTORY: &str = "objects";
 const STAGING_DIRECTORY: &str = ".staging";
-const IDENTITY_DOMAIN: &[u8] = b"HAWDB-IMMUTABLE-OBJECT-V1\0";
 pub(crate) const DEFAULT_MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
 /// Checkpoint data and artifacts are only ever streamed (published, verified
 /// and mounted in bounded buffers), so their size is bounded by the
@@ -118,70 +117,7 @@ impl Drop for StagedFile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum ObjectKind {
-    Checkpoint = 1,
-    SealedWal = 2,
-    SealedRoot = 3,
-    CheckpointArtifact = 4,
-    DurableManifest = 5,
-    CheckpointBlock = 6,
-    CheckpointBlockTable = 7,
-    CheckpointBlockManifest = 8,
-    CheckpointBlockDescriptor = 9,
-}
-
-impl ObjectKind {
-    pub(crate) const fn current_format_version(self) -> u16 {
-        match self {
-            Self::SealedRoot | Self::CheckpointBlockTable | Self::CheckpointBlockManifest => 2,
-            Self::Checkpoint
-            | Self::SealedWal
-            | Self::CheckpointArtifact
-            | Self::DurableManifest
-            | Self::CheckpointBlock
-            | Self::CheckpointBlockDescriptor => 1,
-        }
-    }
-
-    const fn directory(self) -> &'static str {
-        match self {
-            Self::Checkpoint => "checkpoint",
-            Self::SealedWal => "sealed-wal",
-            Self::SealedRoot => "sealed-root",
-            Self::CheckpointArtifact => "checkpoint-artifact",
-            Self::DurableManifest => "durable-manifest",
-            Self::CheckpointBlock => "checkpoint-block",
-            Self::CheckpointBlockTable => "checkpoint-block-table",
-            Self::CheckpointBlockManifest => "checkpoint-block-manifest",
-            Self::CheckpointBlockDescriptor => "checkpoint-block-descriptor",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ObjectReference {
-    pub kind: ObjectKind,
-    pub format_version: u16,
-    pub byte_length: u64,
-    pub sha256: Sha256Digest,
-}
-
-impl ObjectReference {
-    pub fn for_bytes(kind: ObjectKind, format_version: u16, bytes: &[u8]) -> Self {
-        Self {
-            kind,
-            format_version,
-            byte_length: bytes.len() as u64,
-            sha256: identity_digest(kind, format_version, bytes),
-        }
-    }
-
-    fn path_component(self) -> String {
-        self.sha256.to_string()
-    }
-}
+pub use hawdb_storage_contracts::{identity_digest, identity_hasher, ObjectKind, ObjectReference};
 
 /// Streaming kind/version/length-separated identity, with no payload buffer.
 /// A description only: callers own memory/I/O admission, immutable source
@@ -1991,25 +1927,6 @@ fn validate_file(
         return Err(corrupt());
     }
     Ok(())
-}
-
-fn identity_digest(kind: ObjectKind, format_version: u16, bytes: &[u8]) -> Sha256Digest {
-    let mut hasher = identity_hasher(kind, format_version, bytes.len() as u64);
-    hasher.update(bytes);
-    hasher.finish().sha256
-}
-
-pub(crate) fn identity_hasher(
-    kind: ObjectKind,
-    format_version: u16,
-    byte_length: u64,
-) -> IntegrityHasher {
-    let mut hasher = IntegrityHasher::new();
-    hasher.update(IDENTITY_DOMAIN);
-    hasher.update(&[kind as u8]);
-    hasher.update(&format_version.to_le_bytes());
-    hasher.update(&byte_length.to_le_bytes());
-    hasher
 }
 
 fn map_io<T>(operation: &'static str, result: io::Result<T>) -> Result<T, ImmutableObjectError> {

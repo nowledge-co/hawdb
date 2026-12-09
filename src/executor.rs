@@ -168,6 +168,7 @@ pub fn execute_with_request<S: ExecutionStore>(
     request: ExecutionRequest<'_>,
     resources: ExecutionResources<'_, S>,
 ) -> Result<ProfiledQueryRows> {
+    resources.store().ensure_graph_data_available()?;
     execute_profiled_rows(request, resources)
 }
 
@@ -180,6 +181,7 @@ pub fn execute_with_request_consumer<S: ExecutionStore>(
     resources: ExecutionResources<'_, S>,
     consumer: &mut dyn FnMut(Row) -> Result<()>,
 ) -> Result<ProfiledQueryStream> {
+    resources.store().ensure_graph_data_available()?;
     execute_profiled_consumer(
         request,
         resources,
@@ -199,6 +201,7 @@ pub(crate) fn execute_with_request_stream<S: ExecutionStore>(
     delivery: StreamDelivery,
     consumer: QueryStreamConsumer<'_>,
 ) -> Result<ProfiledQueryStream> {
+    resources.store().ensure_graph_data_available()?;
     match consumer {
         QueryStreamConsumer::Owned(consumer) => {
             let limits = request.output_limits();

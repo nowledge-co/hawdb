@@ -59,7 +59,7 @@ main push must write/delete its unique probe, while PR/release/manual jobs must
 receive HTTP 403 on PUT. A failure stops the job before native compilation.
 
 `Native Cache Main` builds Intel prebuilt FFI on the same runner image as Native
-Release. Existing Node and Swift main-push jobs populate their own action graph.
+Release on manual dispatch. All hosted macOS builds use the read-only cache identity.
 First builds have no warm-cache guarantee. BEP is retained for all three lanes;
 compare the same source/toolchain/profile on subsequent runs, separating remote
 hits, analysis, compilation and runtime acceptance. A successful IAM probe does

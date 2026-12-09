@@ -430,6 +430,7 @@ impl Database {
         parameters: &BTreeMap<String, Value>,
     ) -> Result<PreparedRuntimeQuery> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         self.runtime_planning_context(&runtime)?.prepare(
             cypher_text,
             parameters,
@@ -443,6 +444,7 @@ impl Database {
         request: QueryRequest<'_>,
     ) -> Result<PreparedRuntimeQuery> {
         let runtime = self.runtime.get()?;
+        runtime.store.ensure_graph_data_available()?;
         self.runtime_planning_context(&runtime)?.prepare(
             request.cypher.to_string(),
             request.parameters.unwrap_or(&BTreeMap::new()),

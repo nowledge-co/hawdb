@@ -82,7 +82,12 @@ pub const DEFAULT_SEGMENT_CACHE_CAPACITY_BYTES: u64 = 256 * 1024 * 1024;
 /// non-evictable descriptor manifests from consuming the storage cache or the
 /// process memory budget before a query is admitted.
 pub const DEFAULT_MAX_GRAPH_MANIFEST_OPEN_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+/// Automatic residency crossover in encoded canonical checkpoint bytes.
+///
+/// Format v10 compact canonical segments are roughly 2x smaller on disk than v9
+/// for the same in-memory graph, so 32 MiB keeps the materialized RAM crossover
+/// comparable to v9's 64 MiB default.
+pub const DEFAULT_AUTO_MATERIALIZE_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_OUT_OF_CORE_DELTA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Canonical checkpoint representation selected for new generations.
@@ -179,6 +184,12 @@ pub struct WalReplayConfig {
     /// Canonical checkpoint representation for new generations. A generation
     /// already bound to a block manifest keeps the block layout on reopen.
     pub checkpoint_block_mode: CheckpointBlockMode,
+    /// Strictly read-only recovery opt-in that tolerates planned format-v9
+    /// graph checkpoint artifacts (canonical segments, canonical adjacency,
+    /// and checkpoint blocks) while still validating the outer manifest,
+    /// relational artifacts, and WAL integrity and replaying non-graph WAL
+    /// records in memory. Requires read-only open with `RecoveryMode::Strict`.
+    pub relational_only_v9_recovery: bool,
 }
 
 impl Default for WalReplayConfig {
@@ -204,6 +215,7 @@ impl Default for WalReplayConfig {
             relational_index_mode: RelationalIndexMode::default(),
             checkpoint_generation_retention: CheckpointGenerationRetention::default(),
             checkpoint_block_mode: CheckpointBlockMode::default(),
+            relational_only_v9_recovery: false,
         }
     }
 }

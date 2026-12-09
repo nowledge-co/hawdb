@@ -242,15 +242,15 @@ fn aliased_join_contexts_reach_memo_profiles_and_decline_projection_rows() {
         )
         .unwrap();
         // Snapshot probe CPU47/random32/sequential11/output16 costs138.
-        // Hash also re-fetches both snapshot locators for every match: its
-        // CPU126/random64/sequential22/output16 costs292, so the same complete
-        // query uses the probe and stays inside its unchanged 16-page budget.
+        // Since #2248 resident Hash retains projected rows without locator
+        // re-fetches: CPU62/random0/sequential22/output16 costs100, beating
+        // the 8 random point probes on the single-page snapshot table.
         // Projection rows force scans and decline checkpoint context:
         // hash CPU is (8+4)*2+8+8*2+8=56, scalar88.
         let expected = if mode == 2 {
             hawdb_optimizer::PlanCostBreakdown::new(8, 56, 0, 16, 16)
         } else {
-            hawdb_optimizer::PlanCostBreakdown::new(8, 47, 32, 11, 16)
+            hawdb_optimizer::PlanCostBreakdown::new(8, 62, 0, 22, 16)
         };
         assert_eq!(output.join_planning.cost.unwrap(), expected.into());
         assert_eq!(output.rows, canonical.rows);
@@ -554,5 +554,311 @@ fn distinct_snapshot_layouts_stay_with_their_original_bindings_after_reorder() {
             }
         }
     }
+    fixture.remove();
+}
+
+#[test]
+fn high_fanout_prefix_index_with_or_residual_prefers_hash_join() {
+    use hawdb_storage::relational::{RelationalIndexShadowReader, RelationalIndexShadowWriter};
+    use hawdb_storage::relational_index_view::{
+        RelationalIndexReadView, RelationalTransactionIndexView,
+    };
+
+    let mut state = RelationalState::default();
+    for ddl in [
+        "CREATE TABLE thread_messages (
+            content_message_id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            thread_storage_id TEXT NOT NULL,
+            content_doc_id TEXT NOT NULL,
+            order_index INTEGER NOT NULL
+        )",
+        "CREATE INDEX idx_tm_thread ON thread_messages (thread_storage_id)",
+        "CREATE TABLE content_anchors (
+            anchor_id TEXT PRIMARY KEY,
+            owner_kind TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            content_doc_id TEXT NOT NULL,
+            anchor_kind TEXT NOT NULL,
+            content_message_id TEXT,
+            message_id TEXT,
+            order_index INTEGER
+        )",
+        "CREATE INDEX idx_ca_owner ON content_anchors (owner_kind, owner_id)",
+        "CREATE INDEX idx_ca_doc_msg ON content_anchors (content_doc_id, content_message_id)",
+    ] {
+        apply(&mut state, ddl, &[]);
+    }
+
+    let mut tm_values = Vec::new();
+    for i in 0..1100 {
+        tm_values.push(format!("('cm-0-{i}', 'm-{i}', 't-0', 'doc-0', {i})"));
+    }
+    for t in 1..10 {
+        for i in 0..100 {
+            tm_values.push(format!("('cm-{t}-{i}', 'm-{i}', 't-{t}', 'doc-{t}', {i})"));
+        }
+    }
+    apply(
+        &mut state,
+        &format!(
+            "INSERT INTO thread_messages (content_message_id, message_id, thread_storage_id, content_doc_id, order_index) VALUES {}",
+            tm_values.join(", ")
+        ),
+        &[],
+    );
+
+    let mut ca_values = Vec::new();
+    for d in 0..10 {
+        for i in 0..200 {
+            let cm = if i % 10 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'cm-{d}-{i}'")
+            };
+            ca_values.push(format!(
+                "('a-{d}-{i}', 'memory', 'mem-{i}', 'doc-{d}', 'message', {cm}, 'm-{i}', {i})"
+            ));
+        }
+    }
+    apply(
+        &mut state,
+        &format!(
+            "INSERT INTO content_anchors (anchor_id, owner_kind, owner_id, content_doc_id, anchor_kind, content_message_id, message_id, order_index) VALUES {}",
+            ca_values.join(", ")
+        ),
+        &[],
+    );
+
+    let fixture =
+        Fixture::with_table_layouts(state, &[("thread_messages", 128), ("content_anchors", 128)]);
+    let idx_dir = std::env::temp_dir().join(format!(
+        "hawdb-hash-join-idx-{}",
+        hawdb_core::generate_uuidv7().unwrap(),
+    ));
+    std::fs::create_dir(&idx_dir).unwrap();
+    RelationalIndexShadowWriter::new(Default::default())
+        .publish(&idx_dir, &fixture.state, 1, 4, None)
+        .unwrap();
+    let view = std::sync::Arc::new(RelationalIndexReadView::from_base(
+        RelationalIndexShadowReader::open(&idx_dir, 1, 4, Default::default()).unwrap(),
+    ));
+    let tx_index =
+        RelationalTransactionIndexView::new(view, Default::default(), Default::default());
+
+    let sql = "SELECT COUNT(DISTINCT tm.content_message_id) AS covered_messages \
+        FROM thread_messages tm \
+        JOIN content_anchors a ON a.content_doc_id = tm.content_doc_id \
+        AND (a.content_message_id = tm.content_message_id OR \
+            (a.content_message_id IS NULL AND a.message_id = tm.message_id \
+            AND (a.order_index IS NULL OR a.order_index = tm.order_index))) \
+        WHERE tm.thread_storage_id = $1 AND a.owner_kind = 'memory' AND a.anchor_kind = 'message'";
+    let params = [Value::String("t-0".into())];
+    let store_explain = QuerySnapshotStore {
+        reader: RefCell::new(Some(fixture.snapshot())),
+        opens: Cell::new(0),
+    };
+    let mut query_limits = limits();
+    query_limits.max_output_rows = 10_000;
+    query_limits.max_output_payload_bytes = 64 * 1024 * 1024;
+    query_limits.max_intermediate_rows = 1_000_000;
+    query_limits.max_candidate_work = 10_000_000;
+    query_limits.row_read.demand.max_rows = std::num::NonZeroUsize::new(1_000_000).unwrap();
+    query_limits.row_read.demand.max_pages = std::num::NonZeroUsize::new(10_000).unwrap();
+    query_limits.row_read.demand.max_bytes =
+        std::num::NonZeroUsize::new(128 * 1024 * 1024).unwrap();
+    query_limits.index_read.max_rows = std::num::NonZeroUsize::new(1_000_000).unwrap();
+    query_limits.index_read.max_pages = std::num::NonZeroUsize::new(10_000).unwrap();
+    query_limits.index_read.max_bytes = std::num::NonZeroUsize::new(128 * 1024 * 1024).unwrap();
+    let exec_memory = hawdb_executor::ExecutionMemoryConfig {
+        query_memory_bytes: std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        blocking_operator_bytes: std::num::NonZeroUsize::new(16 * 1024 * 1024).unwrap(),
+        batch_payload_bytes: std::num::NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
+        ..Default::default()
+    };
+    let explain = execute_relational_query_sql_with_runtime(
+        &format!("EXPLAIN {sql}"),
+        &params,
+        &fixture.state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::AuthoritativeTransaction(&tx_index),
+            RelationalRowReadMode::Store(&store_explain),
+        ),
+        query_limits,
+        &exec_memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        explain.operator_cardinality_profiles[1].operator,
+        hawdb_optimizer::RelationalOperatorKind::HashJoin,
+        "EXPLAIN for high-fanout prefix index with OR residual must select HashJoin, got {:?}",
+        explain.operator_cardinality_profiles
+    );
+    let store = QuerySnapshotStore {
+        reader: RefCell::new(Some(fixture.snapshot())),
+        opens: Cell::new(0),
+    };
+    let output = execute_relational_query_sql_with_runtime(
+        sql,
+        &params,
+        &fixture.state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::AuthoritativeTransaction(&tx_index),
+            RelationalRowReadMode::Store(&store),
+        ),
+        query_limits,
+        &exec_memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(output.rows.len(), 1);
+    assert_eq!(output.rows[0]["covered_messages"], Value::Int(200));
+    assert_eq!(
+        output.operator_cardinality_profiles[1].operator,
+        hawdb_optimizer::RelationalOperatorKind::HashJoin,
+        "expected HashJoin, got {:?}",
+        output.operator_cardinality_profiles
+    );
+    // Resident HashJoin scans snapshot pages sequentially once without random
+    // per-match locator re-fetches.
+    assert_eq!(output.row_execution_evidence.logical_pages, 32);
+
+    // Filtered inner build side: when `WHERE` filters the right side via a
+    // selective base index (`idx_ca_owner` with `owner_kind = 'rare'`, matching
+    // 10 rows out of 2,000), CSG-CMP feeds `idx_ca_owner` directly into the
+    // HashJoin build input instead of forcing a 2,000-row full scan.
+    let mut selective_state = fixture.state.clone();
+    apply(
+        &mut selective_state,
+        "UPDATE content_anchors SET owner_kind = 'rare' \
+         WHERE anchor_id IN ('a-0-1', 'a-0-2', 'a-0-3', 'a-0-4', 'a-0-5', 'a-0-6', 'a-0-7', 'a-0-8', 'a-0-9', 'a-0-11')",
+        &[],
+    );
+    let selective_fixture = Fixture::with_table_layouts(
+        selective_state,
+        &[("thread_messages", 128), ("content_anchors", 128)],
+    );
+    let sel_idx_dir = std::env::temp_dir().join(format!(
+        "hawdb-hash-join-sel-idx-{}",
+        hawdb_core::generate_uuidv7().unwrap(),
+    ));
+    std::fs::create_dir(&sel_idx_dir).unwrap();
+    RelationalIndexShadowWriter::new(Default::default())
+        .publish(&sel_idx_dir, &selective_fixture.state, 1, 4, None)
+        .unwrap();
+    let sel_view = std::sync::Arc::new(RelationalIndexReadView::from_base(
+        RelationalIndexShadowReader::open(&sel_idx_dir, 1, 4, Default::default()).unwrap(),
+    ));
+    let sel_tx_index =
+        RelationalTransactionIndexView::new(sel_view, Default::default(), Default::default());
+    let rare_sql = "SELECT COUNT(DISTINCT tm.content_message_id) AS covered_messages \
+        FROM thread_messages tm \
+        JOIN content_anchors a ON a.content_doc_id = tm.content_doc_id \
+        AND (a.content_message_id = tm.content_message_id OR \
+            (a.content_message_id IS NULL AND a.message_id = tm.message_id)) \
+        WHERE tm.thread_storage_id = $1 AND a.owner_kind = 'rare'";
+    let sel_store = QuerySnapshotStore {
+        reader: RefCell::new(Some(selective_fixture.snapshot())),
+        opens: Cell::new(0),
+    };
+    let rare_output = execute_relational_query_sql_with_runtime(
+        rare_sql,
+        &params,
+        &selective_fixture.state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::AuthoritativeTransaction(&sel_tx_index),
+            RelationalRowReadMode::Store(&sel_store),
+        ),
+        query_limits,
+        &exec_memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rare_output.rows.len(), 1);
+    assert_eq!(rare_output.rows[0]["covered_messages"], Value::Int(10));
+    assert_eq!(
+        rare_output.operator_cardinality_profiles[1].operator,
+        hawdb_optimizer::RelationalOperatorKind::HashJoin,
+        "filtered inner join should keep HashJoin using selective base index: {:?}",
+        rare_output.operator_cardinality_profiles
+    );
+    assert!(
+        rare_output
+            .operator_cardinality_profiles
+            .iter()
+            .any(|profile| profile.access_path.name == "idx_ca_owner"),
+        "expected idx_ca_owner base access in HashJoin plan, got {:?}",
+        rare_output.operator_cardinality_profiles
+    );
+
+    // LEFT OUTER JOIN safety control: a WHERE filter on the nullable right
+    // side (`a.owner_kind = 'rare'`) must NOT be pushed below the LEFT JOIN
+    // into the right build input (`a.owner_kind IS NULL` must still observe
+    // unmatched outer rows cleanly, and a non-null-rejecting filter must keep
+    // exact outer-join semantics).
+    let left_sql = "SELECT COUNT(*) AS unmatched_count \
+        FROM thread_messages tm \
+        LEFT JOIN content_anchors a ON a.content_doc_id = tm.content_doc_id \
+        AND a.content_message_id = tm.content_message_id \
+        WHERE tm.thread_storage_id = $1 AND a.owner_kind IS NULL";
+    let left_store = QuerySnapshotStore {
+        reader: RefCell::new(Some(selective_fixture.snapshot())),
+        opens: Cell::new(0),
+    };
+    let left_output = execute_relational_query_sql_with_runtime(
+        left_sql,
+        &params,
+        &selective_fixture.state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::AuthoritativeTransaction(&sel_tx_index),
+            RelationalRowReadMode::Store(&left_store),
+        ),
+        query_limits,
+        &exec_memory,
+        None,
+    )
+    .unwrap();
+    // 1,100 messages in t-0; 180 have non-null content_message_id anchors in doc-0
+    // (200 anchors, 20 of which have NULL content_message_id), so 920 are unmatched.
+    assert_eq!(left_output.rows.len(), 1);
+    assert_eq!(left_output.rows[0]["unmatched_count"], Value::Int(920));
+
+    // Negative control: when the outer side is selective (2 rows) and the inner
+    // side has an exact primary-key lookup into 2,000 rows, BatchedIndex probe
+    // remains cheaper than scanning all 2,000 rows for HashJoin.
+    let pk_sql = "SELECT tm.content_message_id \
+        FROM thread_messages tm \
+        JOIN content_anchors a ON a.anchor_id = tm.content_message_id \
+        WHERE tm.content_message_id = 'cm-0-1'";
+    let pk_store = QuerySnapshotStore {
+        reader: RefCell::new(Some(selective_fixture.snapshot())),
+        opens: Cell::new(0),
+    };
+    let pk_explain = execute_relational_query_sql_with_runtime(
+        &format!("EXPLAIN {pk_sql}"),
+        &[],
+        &selective_fixture.state,
+        RelationalQueryReadModes::new(
+            RelationalIndexReadMode::AuthoritativeTransaction(&sel_tx_index),
+            RelationalRowReadMode::Store(&pk_store),
+        ),
+        query_limits,
+        &exec_memory,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        pk_explain.operator_cardinality_profiles[1].operator,
+        hawdb_optimizer::RelationalOperatorKind::BatchedIndexNestedLoopJoin,
+        "selective PK probe must still beat full-table HashJoin: {:?}",
+        pk_explain.operator_cardinality_profiles
+    );
+
+    drop(sel_tx_index);
+    std::fs::remove_dir_all(&sel_idx_dir).unwrap();
+    selective_fixture.remove();
+    drop(tx_index);
+    std::fs::remove_dir_all(&idx_dir).unwrap();
     fixture.remove();
 }

@@ -181,11 +181,6 @@ impl DurableStore {
             ..GraphDescriptorTreeBuildConfig::default()
         };
         let writer = CanonicalAdjacencyWriter::new(config).with_work_context(work.clone());
-        #[cfg(any(test, feature = "test-support"))]
-        let writer = writer.with_legacy_inline_payloads(
-            self.legacy_inline_adjacency_payloads
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
         let output = writer
             .write_checkpoint_steps(
                 &artifact_path,
@@ -528,6 +523,33 @@ fn open_block_reader(
     .map_err(HawDBError::from_storage_error)
 }
 
+/// Returns `Some(format_error)` when `error` is a planned format-v9 graph
+/// checkpoint refusal (canonical segments, canonical adjacency, or canonical
+/// segment descriptors from v9 -> v10 in `#2302`). Future format versions and
+/// integrity errors return `None` so callers still fail closed.
+pub(in crate::store) fn planned_v9_graph_checkpoint_format_error(
+    error: &HawDBError,
+) -> Option<hawdb_core::StorageFormatError> {
+    let HawDBError::UnsupportedStorageFormat(format_error) = error else {
+        return None;
+    };
+    let hawdb_core::StorageFormatError::UnsupportedVersion {
+        format,
+        found,
+        supported,
+    } = format_error
+    else {
+        return None;
+    };
+    let is_planned_v9 = matches!(
+        (*format, *found, *supported),
+        (hawdb_core::CANONICAL_SEGMENT_FORMAT, 1, 2)
+            | (hawdb_core::CANONICAL_SEGMENT_FORMAT, 2, 3)
+            | (hawdb_core::CANONICAL_ADJACENCY_FORMAT, 1, 2)
+    );
+    is_planned_v9.then(|| format_error.clone())
+}
+
 pub(super) fn load_published_canonical_segments(
     root: &Path,
     immutable_object_root: Option<&Path>,
@@ -535,6 +557,7 @@ pub(super) fn load_published_canonical_segments(
     cache: Arc<SegmentCache>,
     store_id: StoreId,
     open_budget: &mut GraphManifestOpenBudget,
+    read_only: bool,
 ) -> Result<Option<CanonicalSegmentReader>> {
     let (Some(expected_len), Some(expected_checksum), Some(expected_sha256)) = (
         durable_manifest.canonical_manifest_encoded_len,
@@ -595,8 +618,15 @@ pub(super) fn load_published_canonical_segments(
             ));
         }
         let object_root = immutable_object_root.unwrap_or(root);
-        let objects = crate::immutable_object::ImmutableObjectStore::open(object_root)
-            .map_err(HawDBError::from_storage_error)?;
+        let objects = if read_only {
+            crate::immutable_object::ImmutableObjectStore::open_existing(
+                object_root.to_path_buf(),
+                crate::immutable_object::DEFAULT_MAX_OBJECT_BYTES,
+            )
+        } else {
+            crate::immutable_object::ImmutableObjectStore::open(object_root)
+                .map_err(HawDBError::from_storage_error)?
+        };
         let references =
             match crate::checkpoint_block_publication::checkpoint_block_generation_references(
                 &objects,
@@ -615,9 +645,15 @@ pub(super) fn load_published_canonical_segments(
                                 "branch artifact path is missing its project root".into(),
                             )
                         })?;
-                    let fallback =
+                    let fallback = if read_only {
+                        crate::immutable_object::ImmutableObjectStore::open_existing(
+                            project_root.to_path_buf(),
+                            crate::immutable_object::DEFAULT_MAX_OBJECT_BYTES,
+                        )
+                    } else {
                         crate::immutable_object::ImmutableObjectStore::open(project_root)
-                            .map_err(HawDBError::from_storage_error)?;
+                            .map_err(HawDBError::from_storage_error)?
+                    };
                     let references =
                         crate::checkpoint_block_publication::checkpoint_block_generation_references(
                             &fallback,
@@ -893,5 +929,10 @@ pub(in crate::store) fn load_published_canonical_adjacency(
         max_block_bytes,
     )
     .map(Some)
-    .map_err(|error| HawDBError::StorageIntegrity(error.to_string()))
+    .map_err(|error| match error {
+        hawdb_storage::canonical_adjacency::CanonicalAdjacencyError::UnsupportedFormat(format) => {
+            HawDBError::UnsupportedStorageFormat(format)
+        }
+        other => HawDBError::StorageIntegrity(other.to_string()),
+    })
 }

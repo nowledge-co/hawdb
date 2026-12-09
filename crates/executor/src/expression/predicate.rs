@@ -14,6 +14,7 @@
 
 use super::value::binding_id;
 use super::*;
+use crate::{QueryMemoryAccount, QueryMemoryLease};
 use hawdb_core::{LabelId, RelTypeId};
 use std::collections::HashSet;
 
@@ -22,6 +23,23 @@ const PREPARED_IN_SET_THRESHOLD: usize = 8;
 struct PreparedInSet<'a> {
     values: HashSet<&'a Value>,
     has_null: bool,
+    _memory: QueryMemoryLease,
+}
+
+fn hash_set_table_bytes<T>(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(std::mem::size_of::<HashSet<T>>());
+    }
+    let buckets = len
+        .checked_mul(8)?
+        .div_ceil(7)
+        .max(4)
+        .checked_next_power_of_two()?;
+    let item_bytes = buckets.checked_mul(std::mem::size_of::<T>())?;
+    let ctrl_bytes = buckets.checked_add(16)?;
+    std::mem::size_of::<HashSet<T>>()
+        .checked_add(item_bytes)?
+        .checked_add(ctrl_bytes)
 }
 
 enum ResolvedRelExists {
@@ -43,14 +61,37 @@ pub struct PreparedPredicate<'a> {
 }
 
 impl<'a> PreparedPredicate<'a> {
+    /// Creates a prepared predicate without a memory account.
+    ///
+    /// Relationship-existence catalog IDs are pre-resolved, while `IN` hash-set
+    /// compilation is declined so no unaccounted set allocations occur.
     pub fn new(predicate: &'a Predicate, catalog: &Catalog) -> Self {
+        Self::with_memory_account(predicate, catalog, None)
+    }
+
+    /// Creates a prepared predicate that charges compiled `IN` hash-set
+    /// allocations to `memory_account` before allocating, declining the hash
+    /// set and falling back to linear `IN` evaluation when admission is
+    /// unavailable or refused.
+    pub fn with_memory_account(
+        predicate: &'a Predicate,
+        catalog: &Catalog,
+        memory_account: Option<&QueryMemoryAccount>,
+    ) -> Self {
         let mut prepared = Self {
             predicate,
             in_sets: Vec::new(),
             rel_exists: Vec::new(),
         };
-        prepared.collect(predicate, catalog);
+        let in_set_account =
+            memory_account.map(|account| account.retained_state().unwrap_or(account));
+        prepared.collect(predicate, catalog, in_set_account);
         prepared
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiled_in_set_count(&self) -> usize {
+        self.in_sets.len()
     }
 
     #[inline]
@@ -75,24 +116,47 @@ impl<'a> PreparedPredicate<'a> {
         self.predicate
     }
 
-    fn collect(&mut self, predicate: &'a Predicate, catalog: &Catalog) {
+    fn collect(
+        &mut self,
+        predicate: &'a Predicate,
+        catalog: &Catalog,
+        in_set_account: Option<&QueryMemoryAccount>,
+    ) {
         match predicate {
             Predicate::And(predicates) | Predicate::Or(predicates) => {
                 for child in predicates {
-                    self.collect(child, catalog);
+                    self.collect(child, catalog, in_set_account);
                 }
             }
-            Predicate::Not(child) => self.collect(child, catalog),
+            Predicate::Not(child) => self.collect(child, catalog, in_set_account),
             Predicate::PropertyIn { values, .. }
             | Predicate::IdIn { values, .. }
             | Predicate::ExpressionIn { values, .. } => {
-                if values.len() > PREPARED_IN_SET_THRESHOLD {
-                    let mut set = HashSet::with_capacity(values.len());
+                if values.len() > PREPARED_IN_SET_THRESHOLD
+                    && let Some(account) = in_set_account
+                {
                     let mut has_null = false;
+                    let mut non_null_count = 0usize;
                     for value in values {
                         if value == &Value::Null {
                             has_null = true;
                         } else {
+                            non_null_count = non_null_count.saturating_add(1);
+                        }
+                    }
+                    let entry_bytes =
+                        std::mem::size_of::<(usize, PreparedInSet<'_>)>().saturating_mul(2);
+                    let Some(needed_bytes) = hash_set_table_bytes::<&Value>(non_null_count)
+                        .and_then(|bytes| bytes.checked_add(entry_bytes))
+                    else {
+                        return;
+                    };
+                    let Ok(memory) = account.reserve(needed_bytes) else {
+                        return;
+                    };
+                    let mut set = HashSet::with_capacity(non_null_count);
+                    for value in values {
+                        if value != &Value::Null {
                             set.insert(value);
                         }
                     }
@@ -101,6 +165,7 @@ impl<'a> PreparedPredicate<'a> {
                         PreparedInSet {
                             values: set,
                             has_null,
+                            _memory: memory,
                         },
                     ));
                 }
