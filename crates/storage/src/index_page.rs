@@ -22,6 +22,12 @@ const PAGE_HEADER_BYTES: usize = 84;
 
 #[cfg(test)]
 mod verified_cache_tests;
+mod view;
+#[cfg(test)]
+mod view_tests;
+pub(crate) use view::{
+    IndexLeafEntryView, IndexLeafView, IndexPageDirectory, IndexPageViewBody, VerifiedIndexPage,
+};
 const FIELD_HEADER_BYTES: usize = 6;
 
 const ROOT_IDENTITY_FIELD: u16 = 1;
@@ -335,6 +341,7 @@ impl ImmutableIndexPage {
         Self::decode_slot_inner(slot, limits, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_cached_slot(
         slot: &crate::cache::SegmentCacheLease,
         limits: ImmutableIndexPageLimits,
