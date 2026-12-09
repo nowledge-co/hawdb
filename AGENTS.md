@@ -13,11 +13,32 @@
 - New readiness, slow-query, blackbox, background-maintenance, and replacement-gate capabilities should expose typed Rust APIs first, then derive JSON or CLI output from those APIs when needed.
 - Avoid environment variables, command arguments, helper processes, or shell-out behavior as production control planes.
 
+## Compatibility and Breaking Changes
+
+- Preserve compatibility with existing supported behavior by default. Consider
+  public APIs, query behavior, configuration, bindings, protocols, and persisted
+  data when designing and reviewing changes.
+- Do not introduce a breaking change without explicitly informing the
+  responsible developers and obtaining their approval. Explain concisely what
+  breaks, which versions or consumers are affected, and the required upgrade or
+  mitigation. An approved break must include the compatibility or upgrade
+  functionality needed by affected consumers, with behavioral coverage; a
+  warning or release note alone is not an implementation.
+- For an incompatible persistent format or schema change, deliver migration
+  logic for the affected old data in the same change. Detect incompatible
+  versions before loading or mutating data; never silently interpret them as
+  the new format, recreate an empty store, or perform a destructive upgrade.
+  Any one-way upgrade requires explicit host authorization. Cover old-version
+  data, data preservation, refusal, and interrupted or failed migration in
+  tests. Describe supported source and target versions and recovery steps.
+- These rules govern future changes; do not claim that an existing migration or
+  historical format compatibility is already implemented without evidence.
+
 ## Mem Release Modes and Full Verification
 
 - During the current development phase, HawDB code must not appear in any stable or GA Mem release. Mem's stable release artifacts and its public release dependency graph must exclude HawDB crates, features, binaries, bundled source, and transitive HawDB dependencies. This rule governs Mem, the product that embeds HawDB, not HawDB's own release artifacts: HawDB crates, PyPI wheels, npm packages, and prebuilt C ABI libraries may be published as stable releases, and their documentation must state that the on-disk format carries no compatibility promise until HawDB declares one.
 - Every Mem App persistence-schema change must update the HawDB integration contract in the same delivery. Canonical data changes require matching HawDB DDL, import or dual-write mapping, and full-verification coverage. Source-only migration or operational tables must be named explicitly with a rationale and an exclusion test; they must not disappear from the contract merely because HawDB does not store them.
-- HawDB has not entered production and has no persisted production compatibility obligation. Until that changes, App schema evolution may replace the greenfield HawDB baseline destructively and require development databases to be recreated. Do not add compatibility migrations solely for earlier development-only HawDB schemas, and do not apply this exception to any authoritative legacy or Cloud datastore.
+- Apply the compatibility and migration requirements above to HawDB App schema evolution, including development databases. Never apply destructive replacement to an authoritative legacy or Cloud datastore.
 - Only nightly or development Mem builds may compile, bundle, or execute HawDB during this phase. The stable dual-write and full-activation rules below remain inactive until a separate explicit release-policy decision authorizes HawDB code in stable Mem artifacts.
 - Nightly or development builds may support three explicit storage modes:
   1. dual-write to the legacy stores and HawDB while legacy reads remain authoritative;
