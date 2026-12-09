@@ -26,7 +26,7 @@ use hawdb_storage::relational::SearchIndexAnalyzer;
 use serde_json::Value as Json;
 
 use super::export::{quote_identifier, table_model, SYSTEM_SCHEMA_REGISTRY_TABLE};
-use super::files::{read_metadata, resolve_entry_path, verify_bytes, RecordReader, Stage};
+use super::files::{read_source_metadata, verify_bytes, DumpSource, RecordReader, Stage};
 use super::model::{
     Column, ColumnDefault, FileEntry, FileKind, GraphConstraintKind, GraphIndexKind, GraphProperty,
     GraphPropertyDefault, GraphSchema, GraphTableKind, IndexComparison, IndexPredicate, Manifest,
@@ -37,7 +37,7 @@ use super::{
     LogicalDumpImportReport, LogicalDumpOptions, LogicalDumpVerifyReport,
     LOGICAL_DUMP_FORMAT_VERSION,
 };
-use crate::api::validate_system_schema_registries;
+use crate::api::{validate_system_schema_registries, Database, DatabaseConfig};
 use crate::embedded::{HawDBEmbedded, HawDBEmbeddedOpenOptions};
 use crate::store::{DurabilityPolicy, KernelWriteBatch};
 use crate::{HawDBError, Result, Value};
@@ -59,8 +59,8 @@ struct OpenedDump {
     schema: Schema,
 }
 
-fn open_dump(source: &Path) -> Result<OpenedDump> {
-    let manifest_bytes = read_metadata(&source.join(MANIFEST_FILE))?;
+fn open_dump(source: DumpSource<'_>) -> Result<OpenedDump> {
+    let manifest_bytes = read_source_metadata(source, MANIFEST_FILE)?;
     let manifest = parse_manifest(&manifest_bytes)?;
     let manifest_sha256 = {
         let mut hasher = hawdb_integrity::IntegrityHasher::new();
@@ -70,7 +70,7 @@ fn open_dump(source: &Path) -> Result<OpenedDump> {
     if manifest.schema.kind != FileKind::Schema {
         return Err(malformed("manifest schema entry must have kind schema"));
     }
-    let schema_bytes = read_metadata(&resolve_entry_path(source, &manifest.schema.path)?)?;
+    let schema_bytes = read_source_metadata(source, &manifest.schema.path)?;
     verify_bytes(&manifest.schema, &schema_bytes)?;
     let schema: Schema = serde_json::from_slice(&schema_bytes)
         .map_err(|error| malformed(format!("schema.json is not a format 1 schema: {error}")))?;
@@ -96,17 +96,44 @@ impl OpenedDump {
             + self.manifest.schema.bytes
             + self.manifest_bytes
     }
+
+    fn import_report(&self) -> LogicalDumpImportReport {
+        LogicalDumpImportReport {
+            dump_format_version: self.manifest.dump_format_version,
+            source_hawdb_version: self.manifest.created_by.hawdb_version.clone(),
+            source_persistent_format_version: self.manifest.created_by.persistent_format_version,
+            persistent_format_version: super::PERSISTENT_FORMAT_VERSION,
+            table_count: self.manifest.counts.tables,
+            table_row_count: self.manifest.counts.table_rows,
+            node_count: self.manifest.counts.nodes,
+            relationship_count: self.manifest.counts.relationships,
+            file_count: self.file_count(),
+            total_bytes: self.total_bytes(),
+            manifest_sha256: self.manifest_sha256.clone(),
+        }
+    }
 }
 
 /// Verifies every file of the dump at `source` against its manifest (length,
 /// SHA-256 and record count) and the manifest against the schema, writing
 /// nothing.
 pub(super) fn verify(source: &Path) -> Result<LogicalDumpVerifyReport> {
+    verify_source(DumpSource::Directory(source))
+}
+
+/// Verifies every file of an in-memory logical dump archive without writing
+/// anything.
+pub(super) fn verify_archive(bytes: &[u8]) -> Result<LogicalDumpVerifyReport> {
+    let files = super::archive::decode_archive(bytes)?;
+    verify_source(DumpSource::Memory(&files))
+}
+
+fn verify_source(source: DumpSource<'_>) -> Result<LogicalDumpVerifyReport> {
     let dump = open_dump(source)?;
     let plan = Plan::new(&dump.manifest, &dump.schema)?;
     read_ledger(source, &dump.schema, &plan)?;
     for entry in &dump.manifest.files {
-        let mut reader = RecordReader::open(source, entry)?;
+        let mut reader = RecordReader::open_source(source, entry)?;
         while reader.next_record()?.is_some() {}
         reader.finish()?;
     }
@@ -136,6 +163,7 @@ pub(super) fn import(
     if let Some(registries) = registries {
         validate_system_schema_registries(registries)?;
     }
+    let source = DumpSource::Directory(source);
     let dump = open_dump(source)?;
     let (manifest, schema) = (&dump.manifest, &dump.schema);
     let plan = Plan::new(manifest, schema)?;
@@ -147,7 +175,52 @@ pub(super) fn import(
 
     let stage = Stage::create(destination, "import")?;
     let mut target = Target::open(stage.path(), options)?;
-    target.restore_ledger(&ledger)?;
+    load_into_target(&mut target, source, manifest, schema, &plan, &ledger)?;
+    target.close()?;
+    stage.publish()?;
+
+    Ok(dump.import_report())
+}
+
+pub(super) fn import_archive(
+    bytes: &[u8],
+    config: DatabaseConfig,
+    options: &LogicalDumpOptions,
+    registries: Option<&[SchemaMigrationRegistry]>,
+) -> Result<(Database, LogicalDumpImportReport)> {
+    if let Some(registries) = registries {
+        validate_system_schema_registries(registries)?;
+    }
+    let files = super::archive::decode_archive(bytes)?;
+    let source = DumpSource::Memory(&files);
+    let dump = open_dump(source)?;
+    let (manifest, schema) = (&dump.manifest, &dump.schema);
+    let plan = Plan::new(manifest, schema)?;
+    refuse_unknown_analyzers(schema)?;
+    let ledger = read_ledger(source, schema, &plan)?;
+    if let Some(registries) = registries {
+        ledger.validate_registries(registries)?;
+    }
+
+    let has_system_schema = schema
+        .tables
+        .iter()
+        .any(|table| table.name == SYSTEM_SCHEMA_REGISTRY_TABLE);
+    let mut target = Target::open_in_memory(config, options, has_system_schema)?;
+    load_into_target(&mut target, source, manifest, schema, &plan, &ledger)?;
+    let database = target.into_database();
+    Ok((database, dump.import_report()))
+}
+
+fn load_into_target(
+    target: &mut Target,
+    source: DumpSource<'_>,
+    manifest: &Manifest,
+    schema: &Schema,
+    plan: &Plan<'_>,
+    ledger: &SystemSchemaLedger,
+) -> Result<()> {
+    target.restore_ledger(ledger)?;
     target.create_tables(&schema.tables)?;
     target.create_search_indexes(&schema.tables)?;
     for table in application_tables(&schema.tables) {
@@ -157,23 +230,7 @@ pub(super) fn import(
     target.create_graph_schema(&schema.graph)?;
     target.load_graph(source, &plan.nodes, &plan.relationships)?;
     target.finish_graph_schema(&schema.graph)?;
-    target.verify(manifest, &ledger)?;
-    target.close()?;
-    stage.publish()?;
-
-    Ok(LogicalDumpImportReport {
-        dump_format_version: manifest.dump_format_version,
-        source_hawdb_version: manifest.created_by.hawdb_version.clone(),
-        source_persistent_format_version: manifest.created_by.persistent_format_version,
-        persistent_format_version: super::PERSISTENT_FORMAT_VERSION,
-        table_count: manifest.counts.tables,
-        table_row_count: manifest.counts.table_rows,
-        node_count: manifest.counts.nodes,
-        relationship_count: manifest.counts.relationships,
-        file_count: dump.file_count(),
-        total_bytes: dump.total_bytes(),
-        manifest_sha256: dump.manifest_sha256.clone(),
-    })
+    target.verify(manifest, ledger)
 }
 
 /// Checks the format name and version before interpreting anything else, so
@@ -326,7 +383,11 @@ fn application_tables(tables: &[Table]) -> impl Iterator<Item = &Table> {
 /// The exact-definition check means that a change of the engine's registry
 /// table makes every earlier dump fail here. Whoever changes that table must
 /// also accept the earlier definitions.
-fn read_ledger(source: &Path, schema: &Schema, plan: &Plan<'_>) -> Result<SystemSchemaLedger> {
+fn read_ledger(
+    source: DumpSource<'_>,
+    schema: &Schema,
+    plan: &Plan<'_>,
+) -> Result<SystemSchemaLedger> {
     let Some(table) = schema
         .tables
         .iter()
@@ -350,7 +411,7 @@ fn read_ledger(source: &Path, schema: &Schema, plan: &Plan<'_>) -> Result<System
     }
     let mut rows = Vec::new();
     for file in files {
-        let mut reader = RecordReader::open(source, file)?;
+        let mut reader = RecordReader::open_source(source, file)?;
         while let Some(record) = reader.next_record()? {
             // The reader compares the count only once the file ends.
             if rows.len() == MAX_LEDGER_RECORDS {
@@ -829,9 +890,35 @@ fn deferred_self_references(table: &Table) -> Result<Option<DeferredSelfReferenc
     }))
 }
 
+enum TargetDb {
+    Embedded(Box<HawDBEmbedded>),
+    InMemory(Box<Database>),
+}
+
+impl TargetDb {
+    fn database(&self) -> &Database {
+        match self {
+            Self::Embedded(embedded) => embedded.database(),
+            Self::InMemory(database) => database,
+        }
+    }
+
+    fn database_mut(&mut self) -> &mut Database {
+        match self {
+            Self::Embedded(embedded) => embedded.database_mut(),
+            Self::InMemory(database) => database,
+        }
+    }
+
+    fn is_in_memory(&self) -> bool {
+        matches!(self, Self::InMemory(_))
+    }
+}
+
 /// The unpublished import database.
 struct Target {
-    database: HawDBEmbedded,
+    database: TargetDb,
+    has_system_schema: bool,
     page_rows: usize,
     checkpoint_records: u64,
     since_checkpoint: u64,
@@ -848,12 +935,41 @@ impl Target {
             HawDBEmbeddedOpenOptions::new(path).with_durability(DurabilityPolicy::SyncOnCheckpoint),
         )?;
         Ok(Self {
-            database,
+            database: TargetDb::Embedded(Box::new(database)),
+            has_system_schema: true,
             page_rows: options.page_rows.get(),
             checkpoint_records: options.import_checkpoint_records.get() as u64,
             since_checkpoint: 0,
             loaded_rows: BTreeMap::new(),
         })
+    }
+
+    fn open_in_memory(
+        config: DatabaseConfig,
+        options: &LogicalDumpOptions,
+        has_system_schema: bool,
+    ) -> Result<Self> {
+        let mut database = Database::new_with_config(config);
+        if has_system_schema {
+            database.apply_engine_system_schema()?;
+        }
+        Ok(Self {
+            database: TargetDb::InMemory(Box::new(database)),
+            has_system_schema,
+            page_rows: options.page_rows.get(),
+            checkpoint_records: options.import_checkpoint_records.get() as u64,
+            since_checkpoint: 0,
+            loaded_rows: BTreeMap::new(),
+        })
+    }
+
+    fn into_database(self) -> Database {
+        match self.database {
+            TargetDb::InMemory(database) => *database,
+            TargetDb::Embedded(_) => {
+                unreachable!("into_database is only used for in-memory targets")
+            }
+        }
     }
 
     fn sql(&mut self, sql: &str, parameters: &[Value]) -> Result<()> {
@@ -876,6 +992,9 @@ impl Target {
     /// Restores the application owners' migration records. The target's own
     /// bootstrap already created the registry table and its engine records.
     fn restore_ledger(&mut self, ledger: &SystemSchemaLedger) -> Result<()> {
+        if !self.has_system_schema {
+            return Ok(());
+        }
         self.database
             .database_mut()
             .restore_system_schema_ledger(ledger)
@@ -955,7 +1074,12 @@ impl Target {
     /// primary key once every row exists. A NOT NULL self-reference is loaded
     /// in primary-key order in one pass and fails (publishing nothing) if a
     /// row references a later one.
-    fn load_table(&mut self, source: &Path, table: &Table, files: &[&FileEntry]) -> Result<()> {
+    fn load_table(
+        &mut self,
+        source: DumpSource<'_>,
+        table: &Table,
+        files: &[&FileEntry],
+    ) -> Result<()> {
         let width = table.columns.len().max(1);
         let batch_rows = self.page_rows.min(MAX_INSERT_PARAMETERS / width).max(1);
         let deferred = deferred_self_references(table)?;
@@ -963,7 +1087,7 @@ impl Target {
         let mut batch = Vec::with_capacity(batch_rows);
         let mut pending_updates = 0u64;
         for file in files {
-            let mut reader = RecordReader::open(source, file)?;
+            let mut reader = RecordReader::open_source(source, file)?;
             while let Some(record) = reader.next_record()? {
                 let mut values = decode_row(&record, table, file)?;
                 if let Some(deferred) = &deferred
@@ -996,7 +1120,7 @@ impl Target {
 
     fn restore_self_references(
         &mut self,
-        source: &Path,
+        source: DumpSource<'_>,
         table: &Table,
         files: &[&FileEntry],
         deferred: &DeferredSelfReferences,
@@ -1032,7 +1156,7 @@ impl Target {
             quote_identifier(&table.name)
         );
         for file in files {
-            let mut reader = RecordReader::open(source, file)?;
+            let mut reader = RecordReader::open_source(source, file)?;
             while let Some(record) = reader.next_record()? {
                 let values = decode_row(&record, table, file)?;
                 if deferred
@@ -1258,7 +1382,7 @@ impl Target {
                 std::mem::take(relationships),
             )?;
         self.since_checkpoint += records;
-        if self.since_checkpoint >= self.checkpoint_records {
+        if !self.database.is_in_memory() && self.since_checkpoint >= self.checkpoint_records {
             self.database.database_mut().checkpoint()?;
             self.since_checkpoint = 0;
         }
@@ -1267,14 +1391,14 @@ impl Target {
 
     fn load_graph(
         &mut self,
-        source: &Path,
+        source: DumpSource<'_>,
         node_files: &[&FileEntry],
         relationship_files: &[&FileEntry],
     ) -> Result<()> {
         let mut nodes = Vec::with_capacity(self.page_rows);
         let mut relationships = Vec::new();
         for file in node_files {
-            let mut reader = RecordReader::open(source, file)?;
+            let mut reader = RecordReader::open_source(source, file)?;
             while let Some(record) = reader.next_record()? {
                 nodes.push((
                     hawdb_core::ids::NodeId(record_u64(&record, "id", file)?),
@@ -1289,7 +1413,7 @@ impl Target {
         }
         self.graph_batch(&mut nodes, &mut relationships)?;
         for file in relationship_files {
-            let mut reader = RecordReader::open(source, file)?;
+            let mut reader = RecordReader::open_source(source, file)?;
             while let Some(record) = reader.next_record()? {
                 relationships.push((
                     hawdb_core::ids::RelId(record_u64(&record, "id", file)?),
@@ -1308,9 +1432,11 @@ impl Target {
     }
 
     fn verify(&mut self, manifest: &Manifest, ledger: &SystemSchemaLedger) -> Result<()> {
-        self.database
-            .database_mut()
-            .verify_restored_system_schema_ledger(ledger)?;
+        if self.has_system_schema {
+            self.database
+                .database_mut()
+                .verify_restored_system_schema_ledger(ledger)?;
+        }
         for (table, expected) in self.loaded_rows.clone() {
             let counted = self.count_rows(&table)?;
             if counted != expected {
@@ -1332,7 +1458,9 @@ impl Target {
 
     /// Makes the complete import durable and releases the directory.
     fn close(mut self) -> Result<()> {
-        self.database.database_mut().checkpoint()?;
+        if !self.database.is_in_memory() {
+            self.database.database_mut().checkpoint()?;
+        }
         drop(self.database);
         Ok(())
     }

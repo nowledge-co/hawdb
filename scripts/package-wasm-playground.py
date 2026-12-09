@@ -44,7 +44,10 @@ SCHEMA_VERSION = 1
 REQUIRED_STATIC_FILES = (
     "app.js",
     "client.js",
+    "opfs-session.js",
+    "opfs-storage.js",
     "smoke.js",
+    "storage-cleanup-worker.js",
     "wasm-loader.js",
     "worker.js",
     "worker-runtime.js",

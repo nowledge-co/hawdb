@@ -588,7 +588,11 @@ impl CommitSequencer {
                     let message = error.to_string();
                     for (_, result) in completed.iter_mut() {
                         if result.is_ok() {
-                            *result = Err(HawDBError::StorageIntegrity(message.clone()));
+                            *result = Err(error.clone().with_storage_outcome(
+                                "wal_group_checkpoint",
+                                crate::error::DiskCapacityRecovery::ReopenRequired,
+                                message.clone(),
+                            ));
                         }
                     }
                 }
@@ -600,7 +604,11 @@ impl CommitSequencer {
                 );
                 for (_, result) in completed.iter_mut() {
                     if result.is_ok() {
-                        *result = Err(HawDBError::StorageIntegrity(message.clone()));
+                        *result = Err(error.clone().with_storage_outcome(
+                            "wal_group_sync",
+                            crate::error::DiskCapacityRecovery::ReopenRequired,
+                            message.clone(),
+                        ));
                     }
                 }
                 Default::default()

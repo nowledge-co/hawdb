@@ -71,9 +71,6 @@ fn checkpoint(db: &ConcurrentDatabase) {
 
 fn retryable_checkpoint(error: &crate::HawDBError) -> bool {
     error.is_retryable_transaction_conflict()
-        || error
-            .to_string()
-            .contains("checkpoint source changed before publication")
 }
 
 #[test]

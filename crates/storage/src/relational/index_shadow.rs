@@ -34,8 +34,8 @@ use crate::{
     index_page::{
         ImmutableIndexPage, ImmutableIndexPageBody, ImmutableIndexPageError,
         ImmutableIndexPageLimits, IndexIdentity, IndexInteriorEntry, IndexInteriorPage,
-        IndexLeafEntry, IndexLeafPage, IndexLeafPosting, IndexPageId, IndexPostingPage,
-        IndexRootPage, IndexRowId,
+        IndexLeafEntry, IndexLeafPage, IndexLeafPosting, IndexPageDirectory, IndexPageId,
+        IndexPostingPage, IndexRootPage, IndexRowId, VerifiedIndexPage,
     },
 };
 use hawdb_integrity::{
@@ -1254,6 +1254,46 @@ impl ShadowPublicationPaths {
     }
 }
 
+const MAX_CACHED_INDEX_PAGE_DIRECTORIES: usize = 2048;
+const MAX_CACHED_INDEX_PAGE_DIRECTORY_BYTES: usize = 4 * 1024 * 1024;
+
+type PageDirectoryCacheKey = (IndexPageId, u32, [u8; SHA256_BYTES]);
+
+#[derive(Default)]
+struct BoundedPageDirectoryCache {
+    entries: std::collections::HashMap<PageDirectoryCacheKey, Arc<IndexPageDirectory>>,
+    eviction_order: std::collections::VecDeque<(PageDirectoryCacheKey, usize)>,
+    resident_bytes: usize,
+}
+
+impl BoundedPageDirectoryCache {
+    fn get(&self, key: &PageDirectoryCacheKey) -> Option<Arc<IndexPageDirectory>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: PageDirectoryCacheKey, directory: Arc<IndexPageDirectory>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let approx_bytes = directory.approx_bytes();
+        if approx_bytes > MAX_CACHED_INDEX_PAGE_DIRECTORY_BYTES {
+            return;
+        }
+        while (self.entries.len() >= MAX_CACHED_INDEX_PAGE_DIRECTORIES
+            || self.resident_bytes.saturating_add(approx_bytes)
+                > MAX_CACHED_INDEX_PAGE_DIRECTORY_BYTES)
+            && let Some((evicted_key, evicted_bytes)) = self.eviction_order.pop_front()
+        {
+            if self.entries.remove(&evicted_key).is_some() {
+                self.resident_bytes = self.resident_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.entries.insert(key, directory);
+        self.eviction_order.push_back((key, approx_bytes));
+        self.resident_bytes = self.resident_bytes.saturating_add(approx_bytes);
+    }
+}
+
 pub struct RelationalIndexShadowReader {
     verified_binding: Option<RelationalIndexGenerationArtifacts>,
     directory: PathBuf,
@@ -1262,12 +1302,13 @@ pub struct RelationalIndexShadowReader {
     page_cache: Option<Arc<SegmentCache>>,
     store_id: StoreId,
     artifact: OnceLock<File>,
+    page_directories: std::sync::RwLock<BoundedPageDirectoryCache>,
     poisoned: AtomicBool,
     _memory: crate::background::CheckpointAllocationOwner,
 }
 
-pub(super) struct RelationalIndexPageRead {
-    pub page: ImmutableIndexPage,
+pub(super) struct RelationalIndexPageViewRead {
+    pub page: VerifiedIndexPage,
     pub file_bytes_read: usize,
     pub cache_hit: bool,
     pub cache_miss: bool,
@@ -1546,6 +1587,7 @@ impl RelationalIndexShadowReader {
             page_cache,
             store_id,
             artifact: OnceLock::new(),
+            page_directories: std::sync::RwLock::new(BoundedPageDirectoryCache::default()),
             poisoned: AtomicBool::new(false),
             verified_binding: None,
             _memory: crate::background::CheckpointAllocationOwner::default(),
@@ -1615,16 +1657,16 @@ impl RelationalIndexShadowReader {
         &self,
         page_id: IndexPageId,
     ) -> Result<ImmutableIndexPage, RelationalIndexShadowError> {
-        self.read_page_accounted(page_id, usize::MAX, IndexReadAdmission::default())
-            .map(|read| read.page)
+        self.read_page_view_accounted(page_id, usize::MAX, IndexReadAdmission::default())
+            .map(|read| read.page.to_owned_page())
     }
 
-    pub(super) fn read_page_accounted(
+    pub(super) fn read_page_view_accounted(
         &self,
         page_id: IndexPageId,
         max_file_bytes: usize,
         read_admission: IndexReadAdmission<'_>,
-    ) -> Result<RelationalIndexPageRead, RelationalIndexShadowError> {
+    ) -> Result<RelationalIndexPageViewRead, RelationalIndexShadowError> {
         if page_id.get() > self.manifest.page_count {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "page {} exceeds published page count {}",
@@ -1633,7 +1675,7 @@ impl RelationalIndexShadowReader {
             )));
         }
         self.check_not_poisoned()?;
-        let result = self.read_page_inner(page_id, max_file_bytes, read_admission);
+        let result = self.read_page_view_inner(page_id, max_file_bytes, read_admission);
         if result.as_ref().is_err_and(|error| {
             !matches!(
                 error,
@@ -1646,12 +1688,12 @@ impl RelationalIndexShadowReader {
         result
     }
 
-    fn read_page_inner(
+    fn read_page_view_inner(
         &self,
         page_id: IndexPageId,
         max_file_bytes: usize,
         read_admission: IndexReadAdmission<'_>,
-    ) -> Result<RelationalIndexPageRead, RelationalIndexShadowError> {
+    ) -> Result<RelationalIndexPageViewRead, RelationalIndexShadowError> {
         let page_bytes = self.config.page_limits.max_page_bytes.get();
         let cache_identity = SegmentCacheIdentity {
             store_id: self.store_id,
@@ -1662,12 +1704,36 @@ impl RelationalIndexShadowReader {
         if let Some(cache) = &self.page_cache
             && let Some(slot) = cache.get_by_identity(&cache_identity)
         {
-            let page = self.validate_selected_page(
-                ImmutableIndexPage::decode_cached_slot(&slot, self.config.page_limits)?,
-                page_id,
-            )?;
-            return Ok(RelationalIndexPageRead {
-                page,
+            let verified = slot.page_integrity_verified();
+            let directory = if verified
+                && let Some((crc, sha256)) = IndexPageDirectory::header_digest(&slot)
+                && let Some(cached) = self
+                    .page_directories
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&(page_id, crc, sha256))
+            {
+                cached.check_limits(slot.len(), self.config.page_limits)?;
+                self.validate_selected_directory(&cached, page_id)?;
+                cached
+            } else {
+                let parsed = Arc::new(IndexPageDirectory::open_slot(
+                    &slot,
+                    self.config.page_limits,
+                    verified,
+                )?);
+                self.validate_selected_directory(&parsed, page_id)?;
+                if verified {
+                    let dir_key = (page_id, parsed.page_crc32c, parsed.page_sha256);
+                    self.page_directories
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(dir_key, Arc::clone(&parsed));
+                }
+                parsed
+            };
+            return Ok(RelationalIndexPageViewRead {
+                page: VerifiedIndexPage::new(slot.into_bytes(), directory),
                 file_bytes_read: 0,
                 cache_hit: true,
                 cache_miss: false,
@@ -1724,12 +1790,14 @@ impl RelationalIndexShadowReader {
                 )
             })?;
 
-        let page = self.validate_selected_page(
-            ImmutableIndexPage::decode_slot(&slot, self.config.page_limits)?,
-            page_id,
-        )?;
+        let directory = Arc::new(IndexPageDirectory::open_slot(
+            &slot,
+            self.config.page_limits,
+            false,
+        )?);
+        self.validate_selected_directory(&directory, page_id)?;
         let mut cache_admission_rejected = false;
-        if let Some(cache) = &self.page_cache {
+        let bytes = if let Some(cache) = &self.page_cache {
             let key = SegmentCacheKey {
                 store_id: cache_identity.store_id,
                 manifest_generation: cache_identity.manifest_generation,
@@ -1738,7 +1806,14 @@ impl RelationalIndexShadowReader {
                 representation: cache_identity.representation,
             };
             match cache.insert_page_verified_prehashed(key, slot) {
-                Ok(_) => {}
+                Ok(lease) => {
+                    let dir_key = (page_id, directory.page_crc32c, directory.page_sha256);
+                    self.page_directories
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(dir_key, Arc::clone(&directory));
+                    lease.into_bytes()
+                }
                 Err(error)
                     if matches!(
                         error.error(),
@@ -1747,6 +1822,7 @@ impl RelationalIndexShadowReader {
                     ) =>
                 {
                     cache_admission_rejected = true;
+                    error.into_parts().1.into()
                 }
                 Err(error) => {
                     return Err(RelationalIndexShadowError::Corrupt(format!(
@@ -1754,9 +1830,11 @@ impl RelationalIndexShadowReader {
                     )));
                 }
             }
-        }
-        Ok(RelationalIndexPageRead {
-            page,
+        } else {
+            slot.into()
+        };
+        Ok(RelationalIndexPageViewRead {
+            page: VerifiedIndexPage::new(bytes, directory),
             file_bytes_read,
             cache_hit: false,
             cache_miss: self.page_cache.is_some(),
@@ -1764,21 +1842,21 @@ impl RelationalIndexShadowReader {
         })
     }
 
-    fn validate_selected_page(
+    fn validate_selected_directory(
         &self,
-        page: ImmutableIndexPage,
+        directory: &IndexPageDirectory,
         page_id: IndexPageId,
-    ) -> Result<ImmutableIndexPage, RelationalIndexShadowError> {
-        if page.generation != self.manifest.generation
-            || page.source_commit_epoch != self.manifest.source_commit_epoch
-            || page.page_id != page_id
+    ) -> Result<(), RelationalIndexShadowError> {
+        if directory.generation != self.manifest.generation
+            || directory.source_commit_epoch != self.manifest.source_commit_epoch
+            || directory.page_id != page_id
         {
             return Err(RelationalIndexShadowError::Corrupt(format!(
                 "page {} does not match the selected generation/epoch/id",
                 page_id.get()
             )));
         }
-        Ok(page)
+        Ok(())
     }
 
     fn artifact(&self) -> Result<&File, RelationalIndexShadowError> {

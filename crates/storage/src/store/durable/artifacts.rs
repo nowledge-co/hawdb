@@ -37,7 +37,7 @@ use hawdb_storage::{
         CanonicalAdjacencyConfig, CanonicalAdjacencyReader, CanonicalAdjacencyWriter,
     },
     config::DurableCompression,
-    durability::durable_replace_file,
+    durability::durable_replace_file_retrying,
     graph_descriptor_page::GraphDescriptorKind,
     graph_descriptor_tree::{
         GraphDescriptorTreeBuildConfig, GraphDescriptorTreeGenerationArtifacts,
@@ -110,7 +110,7 @@ pub(in crate::store) fn publish_checkpoint_metadata(
     {
         let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
         let _wave = work.io_wave().map_err(HawDBError::from_storage_error)?;
-        durable_replace_file(&tmp_path, path)?;
+        durable_replace_file_retrying(&tmp_path, path)?;
         temporary_path.0 = None;
         unit.finish();
     }

@@ -175,13 +175,16 @@ pub(super) fn lock(
         return acquire_publication_lock(directory).map(PublicationLockGuard::new);
     }
     io(work, || {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(directory.join(RELATIONAL_ROW_PAGE_PUBLICATION_LOCK_FILE))
-            .map_err(durability("open row-page publication lock"))?;
+        let lock_path = directory.join(RELATIONAL_ROW_PAGE_PUBLICATION_LOCK_FILE);
+        let lock = crate::durability::retry_windows_transient_io(|| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+        })
+        .map_err(durability("open row-page publication lock"))?;
         match lock.try_lock() {
             Ok(()) => Ok(PublicationLockGuard::new(lock)),
             Err(std::fs::TryLockError::WouldBlock) => {

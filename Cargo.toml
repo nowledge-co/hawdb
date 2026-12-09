@@ -385,3 +385,7 @@ harness = false
 [[bench]]
 name = "concurrent_read_hotpaths"
 harness = false
+
+[[bench]]
+name = "embedded_store_checkpoint_tail"
+harness = false

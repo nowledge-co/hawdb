@@ -3822,7 +3822,9 @@ pub(super) mod tests {
             crate::store::set_wal_append_failpoint(crate::store::WalAppendFailure::PartialWrite);
             assert!(matches!(
                 store.create_node(&mut schema, "Seed", BTreeMap::new()),
-                Err(HawDBError::Storage(_))
+                Err(HawDBError::DiskCapacity(error))
+                    if error.kind == hawdb_core::error::DiskCapacityErrorKind::StorageFull
+                    && error.recovery == hawdb_core::error::DiskCapacityRecovery::RetryAfterSpaceAvailable
             ));
             store.ensure_usable().unwrap();
             assert_eq!(std::fs::read(&wal).unwrap(), before);

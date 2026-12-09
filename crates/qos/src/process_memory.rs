@@ -578,13 +578,103 @@ fn capture_process_memory() -> io::Result<ProcessMemorySnapshot> {
     })
 }
 
+#[cfg(any(windows, test))]
+fn windows_resident_bytes(
+    working_set_bytes: u64,
+    private_working_set_bytes: Option<u64>,
+    private_usage_bytes: Option<u64>,
+) -> u64 {
+    if let Some(private_ws) = private_working_set_bytes
+        && private_ws > 0
+    {
+        return private_ws;
+    }
+    if let Some(private_usage) = private_usage_bytes
+        && private_usage > 0
+    {
+        return working_set_bytes.min(private_usage);
+    }
+    working_set_bytes
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "process-local Windows memory counters FFI")]
 fn capture_process_memory() -> io::Result<ProcessMemorySnapshot> {
     use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        PROCESS_MEMORY_COUNTERS_EX2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: GetCurrentProcess returns a process-local pseudo handle.
+    let process = unsafe { GetCurrentProcess() };
+    let mut counters_ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>())
+            .expect("PROCESS_MEMORY_COUNTERS_EX2 size fits in u32"),
+        ..PROCESS_MEMORY_COUNTERS_EX2::default()
+    };
+    let ex2_size = counters_ex2.cb;
+    // SAFETY: GetProcessMemoryInfo writes at most ex2_size bytes into counters_ex2.
+    if unsafe {
+        GetProcessMemoryInfo(
+            process,
+            std::ptr::from_mut(&mut counters_ex2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            ex2_size,
+        )
+    } != 0
+    {
+        let working_set = u64::try_from(counters_ex2.WorkingSetSize).unwrap_or(u64::MAX);
+        let peak_working_set = u64::try_from(counters_ex2.PeakWorkingSetSize).unwrap_or(u64::MAX);
+        let private_ws = u64::try_from(counters_ex2.PrivateWorkingSetSize).unwrap_or(u64::MAX);
+        let private_usage = u64::try_from(counters_ex2.PrivateUsage).unwrap_or(u64::MAX);
+        let resident_bytes =
+            windows_resident_bytes(working_set, Some(private_ws), Some(private_usage));
+        return Ok(ProcessMemorySnapshot {
+            capabilities: ProcessMemoryCapabilities {
+                resident_memory: true,
+                total_page_faults: true,
+                split_page_faults: false,
+            },
+            resident_bytes,
+            peak_resident_bytes: peak_working_set.max(resident_bytes),
+            total_page_faults: Some(u64::from(counters_ex2.PageFaultCount)),
+            minor_page_faults: None,
+            major_page_faults: None,
+        });
+    }
+
+    let mut counters_ex = PROCESS_MEMORY_COUNTERS_EX {
+        cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>())
+            .expect("PROCESS_MEMORY_COUNTERS_EX size fits in u32"),
+        ..PROCESS_MEMORY_COUNTERS_EX::default()
+    };
+    let ex_size = counters_ex.cb;
+    // SAFETY: GetProcessMemoryInfo writes at most ex_size bytes into counters_ex.
+    if unsafe {
+        GetProcessMemoryInfo(
+            process,
+            std::ptr::from_mut(&mut counters_ex).cast::<PROCESS_MEMORY_COUNTERS>(),
+            ex_size,
+        )
+    } != 0
+    {
+        let working_set = u64::try_from(counters_ex.WorkingSetSize).unwrap_or(u64::MAX);
+        let peak_working_set = u64::try_from(counters_ex.PeakWorkingSetSize).unwrap_or(u64::MAX);
+        let private_usage = u64::try_from(counters_ex.PrivateUsage).unwrap_or(u64::MAX);
+        let resident_bytes = windows_resident_bytes(working_set, None, Some(private_usage));
+        return Ok(ProcessMemorySnapshot {
+            capabilities: ProcessMemoryCapabilities {
+                resident_memory: true,
+                total_page_faults: true,
+                split_page_faults: false,
+            },
+            resident_bytes,
+            peak_resident_bytes: peak_working_set.max(resident_bytes),
+            total_page_faults: Some(u64::from(counters_ex.PageFaultCount)),
+            minor_page_faults: None,
+            major_page_faults: None,
+        });
+    }
 
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS>())
@@ -592,21 +682,20 @@ fn capture_process_memory() -> io::Result<ProcessMemorySnapshot> {
         ..PROCESS_MEMORY_COUNTERS::default()
     };
     let counters_size = counters.cb;
-    // SAFETY: GetCurrentProcess returns a process-local pseudo handle and
-    // GetProcessMemoryInfo writes at most counters.cb bytes into counters.
-    let captured =
-        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters_size) };
-    if captured == 0 {
+    // SAFETY: GetProcessMemoryInfo writes at most counters_size bytes into counters.
+    if unsafe { GetProcessMemoryInfo(process, &mut counters, counters_size) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let resident_bytes = u64::try_from(counters.WorkingSetSize).unwrap_or(u64::MAX);
+    let peak_working_set = u64::try_from(counters.PeakWorkingSetSize).unwrap_or(u64::MAX);
     Ok(ProcessMemorySnapshot {
         capabilities: ProcessMemoryCapabilities {
             resident_memory: true,
             total_page_faults: true,
             split_page_faults: false,
         },
-        resident_bytes: u64::try_from(counters.WorkingSetSize).unwrap_or(u64::MAX),
-        peak_resident_bytes: u64::try_from(counters.PeakWorkingSetSize).unwrap_or(u64::MAX),
+        resident_bytes,
+        peak_resident_bytes: peak_working_set.max(resident_bytes),
         total_page_faults: Some(u64::from(counters.PageFaultCount)),
         minor_page_faults: None,
         major_page_faults: None,
@@ -699,6 +788,18 @@ fn capture_process_memory() -> io::Result<ProcessMemorySnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_resident_bytes_prefers_private_working_set_then_bounded_private_usage() {
+        // EX2 PrivateWorkingSetSize avoids double-counting shared DLLs & OS file cache.
+        assert_eq!(windows_resident_bytes(40, Some(17), Some(21)), 17);
+        // EX fallback bounds WorkingSetSize by PrivateUsage.
+        assert_eq!(windows_resident_bytes(40, None, Some(21)), 21);
+        assert_eq!(windows_resident_bytes(15, None, Some(21)), 15);
+        // Zero private counters degrade cleanly to WorkingSetSize.
+        assert_eq!(windows_resident_bytes(40, Some(0), Some(0)), 40);
+        assert_eq!(windows_resident_bytes(40, None, None), 40);
+    }
 
     #[test]
     #[cfg(unix)]

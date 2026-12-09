@@ -18,6 +18,22 @@ pub struct EmbeddedStoreHandle {
     // concurrent apply is refused at once instead of timing out on the
     // database lease.
     pub(super) system_schema_apply: Arc<Mutex<()>>,
+    // Per-handle test hook shared across clones of this EmbeddedStoreHandle
+    // only, so concurrent checkpoints on unrelated handles never observe or
+    // consume another test's hook.
+    #[cfg(test)]
+    pub(super) off_lock_checkpoint_after_prepare_hook: Arc<OffLockAfterPrepareHookSlot>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct OffLockAfterPrepareHookSlot(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for OffLockAfterPrepareHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OffLockAfterPrepareHookSlot").finish()
+    }
 }
 
 #[derive(Debug)]
@@ -568,6 +584,8 @@ impl EmbeddedStoreHandle {
             published_read,
             read_publication_failed,
             system_schema_apply: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            off_lock_checkpoint_after_prepare_hook: Arc::new(OffLockAfterPrepareHookSlot::default()),
         })
     }
 
@@ -750,10 +768,10 @@ impl EmbeddedStoreHandle {
         // No pre-admitted columnar shadow (#2070): like the automatic owner
         // and `Database::checkpoint_context`, an enabled shadow build admits
         // its own builder reservation once the checkpoint is published.
-        self.write_store()?
-            .graph_mut()
-            .database_mut()
-            .checkpoint_with_admission(crate::api::CheckpointAdmission::Admitted(&mut admission))
+        // Run checkpoint serialization and fsync off `write_store()` (#2203)
+        // so concurrent readers and writers are not blocked during preparation.
+        self.run_off_lock_checkpoint(task_context, &mut admission, false)?;
+        Ok(())
     }
 
     /// Publishes a pending relational schema checkpoint through the admitted
@@ -825,13 +843,68 @@ impl EmbeddedStoreHandle {
         };
         let mut admission = self.admit_explicit_checkpoint(task_context, plan_source)?;
         task_context.checkpoint()?;
-        self.write_store()?
-            .graph_mut()
-            .database_mut()
-            .settle_pending_schema_checkpoints_internal(
-                None,
-                crate::api::CheckpointAdmission::Admitted(&mut admission),
+        self.run_off_lock_checkpoint(task_context, &mut admission, true)
+    }
+
+    /// Runs explicit checkpoint preparation off the exclusive `write_store()`
+    /// lock (#2203): captures an immutable COW source under a brief write
+    /// guard, releases the guard while `source.prepare_with` serializes and
+    /// fsyncs artifacts, then reacquires briefly to publish and refresh
+    /// `PublishedCanonicalRead`.
+    fn run_off_lock_checkpoint(
+        &self,
+        task_context: &RuntimeTaskContext,
+        admission: &mut hawdb_storage::background::ExplicitCheckpointAdmission,
+        only_if_schema_pending: bool,
+    ) -> Result<bool> {
+        let _checkpoint_serial = self.concurrent.lock_checkpoint_serial()?;
+        task_context.checkpoint()?;
+        let started = hawdb_core::time::Instant::now();
+        let (source, durable, pending_epoch, _descriptor_operation) = {
+            let mut store = self.lock_store_for_checkpoint()?;
+            let database = store.graph_mut().database_mut();
+            if only_if_schema_pending && !database.relational_row_schema_checkpoint_required()? {
+                admission.release_unused_floor();
+                return Ok(false);
+            }
+            let (source, durable, commit_epoch, descriptor_operation) =
+                database.begin_off_lock_checkpoint()?;
+            (
+                source,
+                durable,
+                only_if_schema_pending.then_some(commit_epoch),
+                descriptor_operation,
             )
+        };
+        let mut explicit = crate::api::ExplicitCheckpointWork::Admitted(
+            crate::api::ExplicitAdmissionRef::Borrowed(admission),
+        );
+        let prepared = source.prepare_with(&mut explicit)?;
+        #[cfg(test)]
+        self.fire_off_lock_checkpoint_after_prepare_hook();
+        let reclamation_work = explicit.reclamation_work_context();
+
+        let mut store = self.lock_store_for_checkpoint()?;
+        let database = store.graph_mut().database_mut();
+        let result = match prepared {
+            Some(prepared) => database.publish_prepared_checkpoint(prepared),
+            None => {
+                database.finish_noop_checkpoint(&reclamation_work)?;
+                Ok(())
+            }
+        };
+        admission.release_unused_floor();
+        database.record_explicit_maintenance(Some(admission))?;
+        if durable {
+            database.record_checkpoint_telemetry(started, result.is_ok())?;
+        }
+        result?;
+        if let Some(pending_epoch) = pending_epoch
+            && database.current_commit_epoch()? == pending_epoch
+        {
+            database.ensure_schema_checkpoint_settled()?;
+        }
+        Ok(true)
     }
 
     /// The single explicit maintenance admission of a typed checkpoint
@@ -2595,6 +2668,54 @@ impl EmbeddedStoreHandle {
         self.finish_canonical_read(result)
     }
 
+    /// Admits execution buffers and one batch slot for a dynamically charged
+    /// graph fold without reserving `limits.state_bytes` upfront. The caller's
+    /// fold state charges `RuntimeRetainedMemory` against the same governor as
+    /// it grows and keeps that lease alive after the execution permit drops.
+    pub(crate) fn with_admitted_fold_read_transaction_context<T>(
+        &self,
+        limits: crate::GraphReadFoldLimits,
+        task_context: &RuntimeTaskContext,
+        operation: impl FnOnce(
+            &mut crate::DatabaseReadTransaction,
+            hawdb_qos::RuntimeGovernor,
+            hawdb_qos::RuntimeWorkPriority,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        task_context.checkpoint()?;
+        let (permit, mut transaction, _) =
+            self.canonical_read_transaction_for_request(None, task_context, |config| {
+                let requested_execution = limits
+                    .memory_bytes
+                    .get()
+                    .saturating_sub(limits.state_bytes.get());
+                if requested_execution == 0 {
+                    return Err(HawDBError::Execution(
+                        "graph fold memory must leave capacity beyond its state allowance".into(),
+                    ));
+                }
+                let working =
+                    requested_execution.min(config.execution_memory.query_memory_bytes.get());
+                let result = limits.batch_bytes.get().min(working);
+                Ok(
+                    RuntimeWorkRequest::foreground_query(working as u64, result as u64)
+                        .with_io_slots(1)
+                        .with_blocking(true),
+                )
+            })?;
+        let governor = permit.governor();
+        let priority = permit.request().priority;
+        task_context.checkpoint()?;
+        let result = operation(&mut transaction, governor, priority).and_then(|output| {
+            task_context.checkpoint()?;
+            Ok(output)
+        });
+        let result = self.finish_canonical_read(result);
+        drop(transaction);
+        drop(permit);
+        result
+    }
+
     fn canonical_read_transaction_for_request(
         &self,
         max_rows: Option<usize>,
@@ -2808,6 +2929,31 @@ impl EmbeddedStoreHandle {
         })
     }
 
+    /// Acquires the short commit-publication write lock (`self.inner`) without
+    /// taking `exclusive_database_lease()`, matching `MemDatabaseOwner::lock()`
+    /// so concurrent MVCC transactions never wait on or deadlock against a
+    /// database-wide lock during checkpoint capture or publication (#2203).
+    fn lock_store_for_checkpoint(&self) -> Result<EmbeddedStoreWriteGuard<'_>> {
+        let poisoned =
+            || HawDBError::StorageIntegrity("canonical read publication is poisoned".into());
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        let store = self.inner.write().map_err(|_| {
+            HawDBError::Execution("nowledge mem embedded store write lock poisoned".to_string())
+        })?;
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(poisoned());
+        }
+        Ok(EmbeddedStoreWriteGuard {
+            store,
+            _exclusive: None,
+            retired: None,
+            published: &self.published_read,
+            read_publication_failed: &self.read_publication_failed,
+        })
+    }
+
     pub(super) fn write_store(&self) -> Result<EmbeddedStoreWriteGuard<'_>> {
         if self.read_publication_failed.load(Ordering::Acquire) {
             return Err(HawDBError::StorageIntegrity(
@@ -2972,4 +3118,30 @@ pub fn search_projection_delta_bytes(delta: &SearchProjectionDelta) -> usize {
             .saturating_add(size_of::<String>())
             .saturating_add(id.len())
     })
+}
+
+#[cfg(test)]
+impl EmbeddedStoreHandle {
+    pub(super) fn set_off_lock_checkpoint_after_prepare_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self
+            .off_lock_checkpoint_after_prepare_hook
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = hook;
+    }
+
+    fn fire_off_lock_checkpoint_after_prepare_hook(&self) {
+        let hook = self
+            .off_lock_checkpoint_after_prepare_hook
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }

@@ -260,6 +260,104 @@ fn fallback_serializes_shared_cursor_reads_across_file_clones() {
 }
 
 #[test]
+fn overlapped_read_file_supports_concurrent_positioned_reads_and_eof() {
+    let payload: Vec<u8> = (0..16_384).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let fixture = TestFile::new(&payload);
+
+    let reader = std::sync::Arc::new(OverlappedReadFile::open(&fixture.path).unwrap());
+    assert_eq!(reader.metadata().unwrap().len(), payload.len() as u64);
+
+    let threads: Vec<_> = (0..4)
+        .map(|tid| {
+            let reader = std::sync::Arc::clone(&reader);
+            let expected = payload.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                for step in 0..32 {
+                    let offset = ((tid * 17 + step * 37) % 60) * 256;
+                    read_exact_at(&reader, &mut buf, offset as u64).unwrap();
+                    assert_eq!(&buf[..], &expected[offset..offset + 256]);
+                }
+            })
+        })
+        .collect();
+    for handle in threads {
+        handle.join().unwrap();
+    }
+
+    let mut past_eof = [0u8; 32];
+    let error = read_exact_at(&reader, &mut past_eof, (payload.len() - 8) as u64).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    drop(reader);
+}
+
+#[test]
+fn overlapped_read_file_enforces_descriptor_limit_and_releases_on_drop() {
+    use crate::file_descriptors::ProjectFileDescriptors;
+    use hawdb_core::error::{file_descriptor_error, FileDescriptorError};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "hawdb-overlapped-fd-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let payload = b"overlapped-descriptor-admission-check";
+    let path = root.join("data.bin");
+    fs::write(&path, payload).unwrap();
+
+    let project = ProjectFileDescriptors::acquire_with_capacity_limit(&root, 2, true).unwrap();
+    assert_eq!(project.metrics().open, 0);
+
+    // Failed open must not leak its descriptor permit.
+    let missing_err = OverlappedReadFile::open(root.join("missing.bin")).unwrap_err();
+    assert_eq!(missing_err.kind(), ErrorKind::NotFound);
+    assert_eq!(project.metrics().open, 0);
+    assert_eq!(project.metrics().reserved, 0);
+
+    // Opening up to the exact configured limit succeeds and charges the budget.
+    let first = OverlappedReadFile::open(&path).unwrap();
+    assert_eq!(project.metrics().open, 1);
+    assert_eq!(project.metrics().transient_handles, 1);
+    let second = OverlappedReadFile::open(&path).unwrap();
+    assert_eq!(project.metrics().open, 2);
+    assert_eq!(project.metrics().transient_handles, 2);
+
+    // One above the limit is refused before opening a native handle.
+    let refused = OverlappedReadFile::open(&path).unwrap_err();
+    assert!(
+        matches!(
+            file_descriptor_error(&refused),
+            Some(FileDescriptorError::BudgetExceeded { .. })
+        ),
+        "expected descriptor-budget refusal, got: {refused:?}"
+    );
+    assert_eq!(project.metrics().open, 2);
+    assert_eq!(project.metrics().budget_rejections, 1);
+
+    // Dropping one handle releases its permit so a replacement can open and read.
+    drop(first);
+    assert_eq!(project.metrics().open, 1);
+    let third = OverlappedReadFile::open(&path).unwrap();
+    assert_eq!(project.metrics().open, 2);
+    let mut buf = vec![0u8; payload.len()];
+    read_exact_at(&third, &mut buf, 0).unwrap();
+    assert_eq!(buf, payload);
+
+    // Dropping all remaining handles returns open and reserved counts to zero.
+    drop(second);
+    drop(third);
+    assert_eq!(project.metrics().open, 0);
+    assert_eq!(project.metrics().reserved, 0);
+    assert_eq!(project.metrics().transient_handles, 0);
+
+    drop(project);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 #[ignore = "manual local scripted positioned-read differential campaign"]
 fn positioned_read_differential_campaign() {
     let mut cases = 0;

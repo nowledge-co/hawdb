@@ -38,3 +38,15 @@ keeps its existing payload contract. Root integration case
 `api::tests::row_bound_pattern_properties::unwind_read_source_enforces_payload_and_result_budgets`
 asserts the typed intermediate-memory refusal's resource, scope and configured
 limit while retaining its diagnostic check.
+
+Dynamically admitted graph folds (`fold_graph_query_admitted_context`,
+`GraphReadFoldMemoryLease`, `GraphReadFoldAdmittedOutput`) extend the contract
+with preflight host reservations before allocation, dynamic growth/release
+during the fold without reserving `state_bytes` upfront, post-callback
+reconciliation against `state.retained_bytes()`, live `RuntimeRetainedMemory`
+retention through post-fold serialization (`map_state` / `into_parts`) after
+execution CPU/I/O slots drop (verified on a 1-CPU governor with
+`ProcessMemoryPolicy`), strict state-before-lease drop ordering, and zero-leak
+cleanup across cancellation, deadline, work-budget, callback, and serialization
+failures. Matching QoS retained-memory dynamic growth/shrink tests live in
+`hawdb_qos::runtime::retained_memory::tests`.
