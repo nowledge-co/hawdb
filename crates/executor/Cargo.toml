@@ -28,3 +28,7 @@ harness = false
 [[bench]]
 name = "executor_operator_hotpaths"
 harness = false
+
+[[bench]]
+name = "morsel_concurrent_hotpaths"
+harness = false
