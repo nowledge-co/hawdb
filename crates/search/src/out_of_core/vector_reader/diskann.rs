@@ -261,9 +261,14 @@ pub(super) fn open(
         }
         let path = OwnedPath::join(root, Path::new(name), admission.memory, admission.task)?;
         let file = match captured_file {
-            Some(file) => {
-                admission.visit_file_bound(file, length, checksum, max_read_bytes, |_| Ok(()))?
-            }
+            Some(file) => super::validate_captured_vector_file(
+                file,
+                manifest.objects.rabitq.map(|object| object.reference()),
+                length,
+                checksum,
+                admission,
+                max_read_bytes,
+            )?,
             None => admission.visit_bound(&path, length, checksum, max_read_bytes, |_| Ok(()))?,
         };
         let file = admission.pin_bound_file(file, length, max_read_bytes)?;

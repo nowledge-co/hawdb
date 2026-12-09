@@ -439,6 +439,13 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
         admission.map(|admission| admission.task),
     )?;
     drop(bytes);
+    let fd_pool =
+        hawdb_storage::file_io::ReadOnlyFilePool::new(super::DEFAULT_ARTIFACT_FD_POOL_CAPACITY);
+    let root_identity = if admission.is_none() {
+        super::capture_ordinary_root_identity(&root, &project_files.io_context())?
+    } else {
+        None
+    };
     let closure = load_artifact_closure_with_context(
         ClosureLoadContext {
             cleanup_source: None,
@@ -451,6 +458,7 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_source_policy,
             previous: None,
             admission,
+            fd_pool: admission.is_none().then_some((&fd_pool, root_identity)),
             max_artifact_read_bytes,
         },
         manifest,
@@ -473,6 +481,8 @@ pub(super) fn open(context: OpenContext<'_, '_>) -> Result<OpenedRoot> {
             lexical_term_policy,
             runtime_capabilities: crate::compiled_runtime_capabilities(),
             content_cache: super::content_blocks::ContentCache::new(content_cache_bytes),
+            fd_pool,
+            root_identity,
         },
         _root_memory: root_memory,
         _manifest_memory: manifest_memory,

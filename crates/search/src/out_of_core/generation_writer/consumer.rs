@@ -99,7 +99,7 @@ impl SearchOutOfCoreGenerationWriter {
             vector_document_count: snapshot.vector_document_count,
             metadata_only: true,
         });
-        writer.publish_artifacts(generation, true, artifacts, publication)?;
+        writer.publish_artifacts(generation, true, artifacts, publication, None)?;
         Ok(snapshot)
     }
 }

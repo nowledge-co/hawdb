@@ -286,6 +286,7 @@ fn decode_output_and_scratch_admission_precede_manifest_file_creation() {
             &paths,
             artifact.object,
             Default::default(),
+            true,
             &memory,
             &task,
         )

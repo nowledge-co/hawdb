@@ -157,6 +157,10 @@ impl SearchProjectionPublishLease {
         self.root.protects(key)
     }
 
+    pub(crate) fn with_eviction_unlink_lock<T>(&self, action: impl FnOnce() -> T) -> T {
+        self.root.with_eviction_unlink_lock(action)
+    }
+
     pub(crate) fn has_readers(&self) -> bool {
         self.root.has_readers()
     }

@@ -384,14 +384,11 @@ impl SearchProjectionCleanupState {
                 continue;
             }
             report.eligible_files = report.eligible_files.saturating_add(1);
-            if source.is_some_and(|source| source.protects(&candidate)) {
-                defer_candidate(candidate, capacity, &mut pending, &mut report);
-                continue;
-            }
             process_candidate(
                 candidate,
                 capacity,
                 delete_limit,
+                source,
                 &mut pending,
                 &mut report,
                 &mut remove,
@@ -417,14 +414,11 @@ impl SearchProjectionCleanupState {
                 return Ok(());
             }
             report.eligible_files = report.eligible_files.saturating_add(1);
-            if source.is_some_and(|source| source.protects(&candidate)) {
-                defer_candidate(candidate, capacity, &mut pending, &mut report);
-                return Ok(());
-            }
             process_candidate(
                 candidate,
                 capacity,
                 delete_limit,
+                source,
                 &mut pending,
                 &mut report,
                 &mut remove,
@@ -562,6 +556,7 @@ fn process_candidate<F>(
     candidate: CleanupCandidate,
     capacity: usize,
     delete_limit: usize,
+    source: Option<source::CleanupSource<'_>>,
     pending: &mut VecDeque<CleanupCandidate>,
     report: &mut SearchProjectionCleanupReport,
     remove: &mut F,
@@ -572,8 +567,20 @@ fn process_candidate<F>(
         defer_candidate(candidate, capacity, pending, report);
         return;
     }
+    let outcome = match source {
+        Some(source) => {
+            match source.try_remove_if_unprotected(&candidate, || remove(&candidate.name)) {
+                Some(outcome) => outcome,
+                None => {
+                    defer_candidate(candidate, capacity, pending, report);
+                    return;
+                }
+            }
+        }
+        None => remove(&candidate.name),
+    };
     report.delete_attempts = report.delete_attempts.saturating_add(1);
-    match remove(&candidate.name) {
+    match outcome {
         Ok(()) => report.deleted_files = report.deleted_files.saturating_add(1),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             report.already_absent_files = report.already_absent_files.saturating_add(1);

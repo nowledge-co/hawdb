@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct NativeIdentity {
     volume: u64,
     file: [u8; 16],

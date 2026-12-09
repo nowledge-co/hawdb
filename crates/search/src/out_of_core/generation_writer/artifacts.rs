@@ -478,7 +478,13 @@ impl<'a> SegmentArtifactBuilder<'a> {
         }
         let mut temporary_guard = RemoveOnDrop::new(&self.descriptor_temporary);
         checkpoint(&self.task)?;
-        crate::durable_replace_file(&self.descriptor_temporary, &self.descriptor_path)?;
+        // Private staging directory: file data is already synced above, and
+        // publication syncs the live root directory once before committing the
+        // manifest selector.
+        hawdb_storage::durability::replace_file_without_dir_sync(
+            &self.descriptor_temporary,
+            &self.descriptor_path,
+        )?;
         temporary_guard.disarm();
         checkpoint(&self.task)?;
         Ok(descriptor_bytes)

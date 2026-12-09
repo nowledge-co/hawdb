@@ -358,7 +358,7 @@ fn canonical_mutation_checksum_preserves_budget_refusal_type() {
         task: &task,
         execution: Some(&permit),
     };
-    let error = read_encoding::checksum(&run.body, context).unwrap_err();
+    let error = read_encoding::checksum(&run.0.body, context).unwrap_err();
     assert!(
         matches!(&error, HawDBError::ResourceBudgetExceeded(cause)
             if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes

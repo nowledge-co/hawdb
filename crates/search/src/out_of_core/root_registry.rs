@@ -15,10 +15,10 @@ use hawdb_storage::file_descriptors::FileOpenContext;
 use hawdb_storage::file_io::{
     File, SourceDirectory, SourceDirectoryIdentity, SourceDirectoryLockMode,
 };
-use std::collections::LinkedList;
+use std::collections::{BTreeMap, LinkedList};
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 mod gate;
 mod pins;
@@ -29,6 +29,119 @@ static ROOTS: gate::Gate<Registry> = gate::Gate::new(Registry {
     roots: LinkedList::new(),
     publishers: LinkedList::new(),
 });
+
+/// Striped serialization lock paired per root `SourceDirectoryIdentity` to
+/// make pooled descriptor eviction (`acquire_pin + matches_native_path`) atomic
+/// with respect to in-process cleanup (`protects + unlink`). Never nested inside
+/// `ReadOnlyFilePool` or `PooledFile` mutexes.
+const EVICTION_UNLINK_STRIPE_COUNT: usize = 64;
+static EVICTION_UNLINK_STRIPES: [Mutex<()>; EVICTION_UNLINK_STRIPE_COUNT] =
+    [const { Mutex::new(()) }; EVICTION_UNLINK_STRIPE_COUNT];
+
+pub(super) fn with_eviction_unlink_lock<T>(
+    identity: SourceDirectoryIdentity,
+    action: impl FnOnce() -> T,
+) -> T {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    identity.hash(&mut hasher);
+    let stripe = (hasher.finish() as usize) % EVICTION_UNLINK_STRIPE_COUNT;
+    let _guard = EVICTION_UNLINK_STRIPES[stripe]
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    action()
+}
+
+/// Lightweight process-local pin table for ordinary `SearchOutOfCoreReader`
+/// instances backed by the bounded LRU descriptor pool. Holds zero OS file
+/// descriptors; RAII [`OrdinaryReaderPin`] guards release their keys on `Drop`,
+/// preventing concurrent generation cleanup from unlinking an artifact whose
+/// pooled descriptor was evicted while a reader snapshot is still alive.
+static ORDINARY_READER_PINS: LazyLock<
+    Mutex<
+        BTreeMap<
+            SourceDirectoryIdentity,
+            BTreeMap<crate::out_of_core::artifact_key::ArtifactKey, usize>,
+        >,
+    >,
+> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Debug)]
+pub(in crate::out_of_core) struct OrdinaryReaderPin {
+    identity: SourceDirectoryIdentity,
+    keys: Vec<crate::out_of_core::artifact_key::ArtifactKey>,
+}
+
+impl OrdinaryReaderPin {
+    pub(in crate::out_of_core) fn acquire_key(
+        identity: SourceDirectoryIdentity,
+        key: crate::out_of_core::artifact_key::ArtifactKey,
+    ) -> Self {
+        let mut table = ORDINARY_READER_PINS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *table.entry(identity).or_default().entry(key).or_insert(0) += 1;
+        Self {
+            identity,
+            keys: vec![key],
+        }
+    }
+
+    pub(in crate::out_of_core) fn eviction_pin_factory(
+        identity: SourceDirectoryIdentity,
+        key: crate::out_of_core::artifact_key::ArtifactKey,
+    ) -> hawdb_storage::file_io::PooledEvictionPinFactory {
+        Arc::new(move |is_still_linked| {
+            with_eviction_unlink_lock(identity, || {
+                let pin = Self::acquire_key(identity, key);
+                if is_still_linked() {
+                    Some(Box::new(pin) as Box<dyn std::any::Any + Send + Sync>)
+                } else {
+                    drop(pin);
+                    None
+                }
+            })
+        })
+    }
+}
+
+impl Drop for OrdinaryReaderPin {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut table = ORDINARY_READER_PINS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let remove_root = if let Some(root_pins) = table.get_mut(&self.identity) {
+            for &key in &self.keys {
+                if let Some(count) = root_pins.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        root_pins.remove(&key);
+                    }
+                }
+            }
+            root_pins.is_empty()
+        } else {
+            false
+        };
+        if remove_root {
+            table.remove(&self.identity);
+        }
+    }
+}
+
+fn ordinary_reader_protects(
+    identity: SourceDirectoryIdentity,
+    key: crate::out_of_core::artifact_key::ArtifactKey,
+) -> bool {
+    ORDINARY_READER_PINS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&identity)
+        .is_some_and(|root_pins| root_pins.contains_key(&key))
+}
 
 struct Registry {
     roots: LinkedList<Entry>,
@@ -164,11 +277,18 @@ impl PublicationRegistration {
     }
 
     pub(super) fn protects(&self, key: super::artifact_key::ArtifactKey) -> bool {
-        let roots = registry();
-        roots
-            .iter()
-            .find(|entry| entry.state.identity == self._marker.identity)
-            .is_some_and(|entry| entry.phase != Phase::Ready || entry.pins.protects(key))
+        let admitted_protected = {
+            let roots = registry();
+            roots
+                .iter()
+                .find(|entry| entry.state.identity == self._marker.identity)
+                .is_some_and(|entry| entry.phase != Phase::Ready || entry.pins.protects(key))
+        };
+        admitted_protected || ordinary_reader_protects(self._marker.identity, key)
+    }
+
+    pub(super) fn with_eviction_unlink_lock<T>(&self, action: impl FnOnce() -> T) -> T {
+        with_eviction_unlink_lock(self._marker.identity, action)
     }
 
     pub(super) fn has_readers(&self) -> bool {

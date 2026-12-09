@@ -177,7 +177,7 @@ impl SearchOutOfCoreGenerationWriter {
             vector_document_count: summary.vector_document_count,
             metadata_only: true,
         });
-        let published = writer.publish_artifacts(generation, true, artifacts, publication)?;
+        let published = writer.publish_artifacts(generation, true, artifacts, publication, None)?;
         if published.document_count != summary.document_count
             || published.documents_digest != summary.documents_digest
         {

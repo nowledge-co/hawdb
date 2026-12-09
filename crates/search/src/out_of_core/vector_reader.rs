@@ -204,6 +204,189 @@ impl Projection {
 
 pub(super) use crate::diskann_identity::embedding as embedding_identity_digest;
 
+/// Verified artifact checksums keyed by their cryptographic SHA-256
+/// `ObjectReference`. Bounded; a forgotten entry simply restores a full stream
+/// checksum pass.
+static VERIFIED_VECTOR_CHECKSUMS: std::sync::Mutex<
+    std::collections::BTreeMap<hawdb_storage::immutable_object::ObjectReference, u64>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+const MAX_VERIFIED_VECTOR_CHECKSUMS: usize = 512;
+
+pub(super) fn known_vector_checksum(
+    reference: hawdb_storage::immutable_object::ObjectReference,
+) -> Option<u64> {
+    VERIFIED_VECTOR_CHECKSUMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&reference)
+        .copied()
+}
+
+pub(super) fn remember_vector_checksum(
+    reference: hawdb_storage::immutable_object::ObjectReference,
+    checksum: u64,
+) {
+    let mut cache = VERIFIED_VECTOR_CHECKSUMS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(&reference) && cache.len() >= MAX_VERIFIED_VECTOR_CHECKSUMS {
+        cache.pop_first();
+    }
+    cache.insert(reference, checksum);
+}
+
+/// Validates `file` against `(length, checksum)`, reusing an in-process
+/// verified checksum when this exact unmodified inode was already verified
+/// against its cryptographic `ObjectReference`.
+pub(super) fn validate_captured_vector_file(
+    file: hawdb_storage::file_io::File,
+    reference: Option<hawdb_storage::immutable_object::ObjectReference>,
+    length: u64,
+    checksum: u64,
+    admission: &ReadAdmission<'_>,
+    max_read_bytes: u64,
+) -> Result<hawdb_storage::file_io::File> {
+    if let Some(reference) = reference
+        && known_vector_checksum(reference) == Some(checksum)
+        && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+    {
+        crate::build_control::checkpoint(admission.task)?;
+        admission.require_read_limit(length, max_read_bytes)?;
+        if file.metadata()?.len() != length {
+            return Err(HawDBError::StorageIntegrity(
+                "captured vector artifact length mismatch".into(),
+            ));
+        }
+        return Ok(file);
+    }
+    let file = admission.visit_file_bound(file, length, checksum, max_read_bytes, |_| Ok(()))?;
+    if let Some(reference) = reference
+        && hawdb_storage::immutable_object::verified_file_unchanged(reference, &file)
+    {
+        remember_vector_checksum(reference, checksum);
+    }
+    Ok(file)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VerifiedVectorArtifactKey {
+    object: hawdb_storage::immutable_object::ObjectReference,
+    generation: u64,
+    source_graph_commit_epoch: Option<u64>,
+    embedding_model: Option<String>,
+    embedding_version: Option<String>,
+    embedding_dimension: Option<usize>,
+    vector_index_binding: Option<String>,
+    vector_scoring: u8,
+    rabitq_artifact_len: Option<u64>,
+    rabitq_artifact_checksum: Option<u64>,
+    rabitq_source_digest: Option<u64>,
+    diskann_source_digest: Option<[u8; 32]>,
+    rabitq_vector_document_count: Option<usize>,
+    rabitq_payload_checksum: Option<u32>,
+    rabitq_peak_build_working_bytes: Option<usize>,
+    max_working_bytes: usize,
+}
+
+static VERIFIED_VECTOR_ARTIFACTS: std::sync::Mutex<
+    std::collections::BTreeSet<VerifiedVectorArtifactKey>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+const MAX_VERIFIED_VECTOR_ARTIFACTS: usize = 512;
+
+fn build_verified_vector_artifact_key(
+    active: &SearchOutOfCoreManifestBody,
+    manifest: &SearchOutOfCoreSegmentManifest,
+    max_working_bytes: usize,
+) -> Option<VerifiedVectorArtifactKey> {
+    let object = manifest.objects.rabitq?.reference();
+    let vector_scoring = match active.vector_scoring {
+        crate::SearchVectorScoring::ProjectionMetric => 0,
+        crate::SearchVectorScoring::LinearSquaredL2 => 1,
+    };
+    Some(VerifiedVectorArtifactKey {
+        object,
+        generation: manifest.generation,
+        source_graph_commit_epoch: manifest.source_graph_commit_epoch,
+        embedding_model: active.embedding_model.clone(),
+        embedding_version: active.embedding_version.clone(),
+        embedding_dimension: active.embedding_dimension,
+        vector_index_binding: active.vector_index_binding.clone(),
+        vector_scoring,
+        rabitq_artifact_len: manifest.rabitq_artifact_len,
+        rabitq_artifact_checksum: manifest.rabitq_artifact_checksum,
+        rabitq_source_digest: manifest.rabitq_source_digest,
+        diskann_source_digest: manifest.diskann_source_digest,
+        rabitq_vector_document_count: manifest.rabitq_vector_document_count,
+        rabitq_payload_checksum: manifest.rabitq_payload_checksum,
+        rabitq_peak_build_working_bytes: manifest.rabitq_peak_build_working_bytes,
+        max_working_bytes,
+    })
+}
+
+/// Validates a vector projection artifact during captured cleanup closure
+/// verification without mapping/re-streaming a file this process already
+/// validated against the exact same cryptographic `ObjectReference` and
+/// manifest binding on an unmodified inode.
+pub(super) fn verify_for_cleanup(
+    root: &Path,
+    active: &SearchOutOfCoreManifestBody,
+    manifest: &SearchOutOfCoreSegmentManifest,
+    max_working_bytes: usize,
+    admission: Option<&ReadAdmission<'_>>,
+    max_artifact_read_bytes: u64,
+    captured_file: Option<hawdb_storage::file_io::File>,
+) -> Result<()> {
+    let key = build_verified_vector_artifact_key(active, manifest, max_working_bytes);
+    let file_verified = match (&key, &captured_file) {
+        (Some(key), Some(file)) => {
+            hawdb_storage::immutable_object::verified_file_unchanged(key.object, file)
+        }
+        _ => false,
+    };
+    if file_verified
+        && let (Some(key), Some(file)) = (&key, &captured_file)
+        && VERIFIED_VECTOR_ARTIFACTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(key)
+    {
+        if let Some(admission) = admission {
+            crate::build_control::checkpoint(admission.task)?;
+            if let Some(length) = manifest.rabitq_artifact_len {
+                admission.require_read_limit(length, max_artifact_read_bytes)?;
+                if file.metadata()?.len() != length {
+                    return Err(HawDBError::StorageIntegrity(
+                        "captured vector artifact length mismatch".into(),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let opened = open(
+        root,
+        active,
+        manifest,
+        max_working_bytes,
+        admission,
+        max_artifact_read_bytes,
+        captured_file,
+    )?;
+    if opened.is_some()
+        && file_verified
+        && let Some(key) = key
+    {
+        let mut cache = VERIFIED_VECTOR_ARTIFACTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !cache.contains(&key) && cache.len() >= MAX_VERIFIED_VECTOR_ARTIFACTS {
+            cache.pop_first();
+        }
+        cache.insert(key);
+    }
+    Ok(())
+}
+
 pub(super) fn open(
     root: &Path,
     active: &SearchOutOfCoreManifestBody,
@@ -256,10 +439,14 @@ pub(super) fn open(
         .expect("validated vector checksum");
     let path = OwnedPath::join(root, Path::new(name), admission.memory, admission.task)?;
     let file = match captured_file {
-        Some(file) => {
-            admission
-                .visit_file_bound(file, length, checksum, max_artifact_read_bytes, |_| Ok(()))?
-        }
+        Some(file) => validate_captured_vector_file(
+            file,
+            manifest.objects.rabitq.map(|object| object.reference()),
+            length,
+            checksum,
+            admission,
+            max_artifact_read_bytes,
+        )?,
         None => {
             admission.visit_bound(&path, length, checksum, max_artifact_read_bytes, |_| Ok(()))?
         }

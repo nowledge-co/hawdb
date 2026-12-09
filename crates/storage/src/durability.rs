@@ -274,6 +274,15 @@ pub(crate) fn durable_replace_file_retrying(source: &Path, destination: &Path) -
 /// NTFS makes the rename durable across power loss with it is not qualified on
 /// hardware (#2184).
 pub fn durable_replace_file(source: &Path, destination: &Path) -> io::Result<()> {
+    replace_file_without_dir_sync(source, destination)?;
+    sync_parent_directory(destination)
+}
+
+/// Atomically replaces `destination` with `source` without syncing the parent
+/// directory. Callers that install a batch of immutable sibling artifacts MUST
+/// call [`sync_directory`] on the parent directory before publishing the
+/// selector file that references them.
+pub fn replace_file_without_dir_sync(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(test)]
     inject_durable_replace_failure(destination)?;
     #[cfg(windows)]
@@ -283,12 +292,11 @@ pub fn durable_replace_file(source: &Path, destination: &Path) -> io::Result<()>
         // readers retain their original publication identity.
         fs::unbind_immutable_path(source)?;
         fs::unbind_immutable_path(destination)?;
-        sync_parent_directory(destination)
+        Ok(())
     }
     #[cfg(not(windows))]
     {
-        fs::rename(source, destination)?;
-        sync_parent_directory(destination)
+        fs::rename(source, destination)
     }
 }
 

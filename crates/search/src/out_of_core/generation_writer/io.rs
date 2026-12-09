@@ -23,7 +23,9 @@ use crate::{HawDBError, Result};
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::QueryMemoryLease;
 use hawdb_integrity::Crc32cHasher;
-use hawdb_storage::durability::durable_replace_file;
+use hawdb_storage::durability::{
+    durable_replace_file, replace_file_without_dir_sync, sync_directory,
+};
 use hawdb_storage::file_io::{self as fs, File, OpenOptions};
 use hawdb_storage::immutable_object::{
     record_verified_file, ObjectKind, ObjectReference, ObjectReferenceWriter, VerifiedFileStamp,
@@ -317,16 +319,42 @@ impl<'a> GenerationIo<'a> {
     /// Install `target` from `source`, preferring a hard link. Returns bytes
     /// physically copied when the filesystem requires the bounded copy path.
     pub(in crate::out_of_core) fn link(&self, source: &Path, target: &Path) -> Result<u64> {
-        self.link_with(source, target, |source, temporary| {
-            fs::hard_link(source, temporary)
-        })
+        self.link_with_replace(
+            source,
+            target,
+            |source, temporary| fs::hard_link(source, temporary),
+            durable_replace_file,
+        )
     }
 
+    /// Install `target` from `source` without syncing the parent directory.
+    /// Callers batching sibling artifact installs MUST call [`Self::sync_directory`]
+    /// on the parent directory before publishing the selector manifest.
+    pub(super) fn link_no_dir_sync(&self, source: &Path, target: &Path) -> Result<u64> {
+        self.link_with_replace(
+            source,
+            target,
+            |source, temporary| fs::hard_link(source, temporary),
+            replace_file_without_dir_sync,
+        )
+    }
+
+    #[cfg(test)]
     fn link_with(
         &self,
         source: &Path,
         target: &Path,
         hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<u64> {
+        self.link_with_replace(source, target, hard_link, durable_replace_file)
+    }
+
+    fn link_with_replace(
+        &self,
+        source: &Path,
+        target: &Path,
+        hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+        replace_fn: fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<u64> {
         let mut temporary = Temporary::new(target, self.memory, self.task)?;
         let copied = match self.native(&[source, &temporary.path], || {
@@ -336,7 +364,7 @@ impl<'a> GenerationIo<'a> {
             Err(error) if hard_link_copy_fallback(&error) => self.copy(source, &temporary.path)?,
             Err(error) => return Err(error.into()),
         };
-        self.replace(&mut temporary, target)?;
+        self.replace_using(&mut temporary, target, replace_fn)?;
         Ok(copied)
     }
 
@@ -370,6 +398,22 @@ impl<'a> GenerationIo<'a> {
     }
 
     pub(super) fn write(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+        self.write_using(target, bytes, durable_replace_file)
+    }
+
+    /// Writes `bytes` durably (file `sync_all()`) and installs `target` without
+    /// syncing the parent directory. Callers MUST invoke [`Self::sync_directory`]
+    /// before committing the selector manifest.
+    pub(super) fn write_no_dir_sync(&self, target: &Path, bytes: &[u8]) -> Result<()> {
+        self.write_using(target, bytes, replace_file_without_dir_sync)
+    }
+
+    fn write_using(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        replace_fn: fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
         let mut temporary = Temporary::new(target, self.memory, self.task)?;
         {
             let mut file = self.native(&[&temporary.path], || File::create(&temporary.path))??;
@@ -377,10 +421,22 @@ impl<'a> GenerationIo<'a> {
             checkpoint(self.task)?;
             file.sync_all()?;
         }
-        self.replace(&mut temporary, target)
+        self.replace_using(&mut temporary, target, replace_fn)
     }
 
-    fn replace(&self, temporary: &mut Temporary, target: &Path) -> Result<()> {
+    /// Flushes directory entries for `directory` once after a batch of
+    /// `*_no_dir_sync` artifact installations.
+    pub(super) fn sync_directory(&self, directory: &Path) -> Result<()> {
+        self.native(&[directory], || sync_directory(directory))??;
+        Ok(())
+    }
+
+    fn replace_using(
+        &self,
+        temporary: &mut Temporary,
+        target: &Path,
+        replace_fn: fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<()> {
         #[cfg(test)]
         if should_abort_replace() {
             std::process::abort();
@@ -391,7 +447,7 @@ impl<'a> GenerationIo<'a> {
                 "injected publication replace failure".into(),
             ));
         }
-        self.replace_with(temporary, target, durable_replace_file)
+        self.replace_with(temporary, target, replace_fn)
     }
 
     fn replace_with(

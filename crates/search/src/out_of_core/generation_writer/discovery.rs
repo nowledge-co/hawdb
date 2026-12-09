@@ -34,6 +34,12 @@ pub(super) struct ActiveIdentity {
     pub(super) resident_snapshot_absent: bool,
 }
 
+pub(super) struct ActiveManifest {
+    pub(super) identity: ActiveIdentity,
+    pub(super) body: SearchOutOfCoreManifestBody,
+    pub(super) _decode_memory: hawdb_executor::QueryMemoryLease,
+}
+
 pub(super) fn active(
     root: &Path,
     memory: &BuildMemory,
@@ -47,6 +53,14 @@ pub(super) fn active_identity(
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
 ) -> Result<Option<ActiveIdentity>> {
+    Ok(active_manifest(root, memory, task)?.map(|manifest| manifest.identity))
+}
+
+pub(super) fn active_manifest(
+    root: &Path,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<Option<ActiveManifest>> {
     let io = GenerationIo::new(memory, task);
     let manifest = io.path(root, Path::new(OUT_OF_CORE_MANIFEST_FILE))?;
     // Preserve the existing absent-path behavior; every materialized file is
@@ -56,7 +70,7 @@ pub(super) fn active_identity(
     }
     let bytes = io.read(&manifest, MAX_OUT_OF_CORE_MANIFEST_BYTES)?;
     let capacity = SearchOutOfCoreManifestBody::decode_capacity(&bytes.bytes, task)?;
-    let _decode = memory.spool.reserve(capacity)?;
+    let decode_memory = memory.spool.reserve(capacity)?;
     // A selector written for a newer reader is refused before the strict
     // decode, as on every other selector read (#1763).
     manifest_version::check_reader_version(&bytes.bytes, manifest_version::READER_VERSION)?;
@@ -74,11 +88,16 @@ pub(super) fn active_identity(
     }
     envelope.body.validate_names()?;
     checkpoint(task)?;
-    Ok(Some(ActiveIdentity {
+    let identity = ActiveIdentity {
         generation: envelope.body.generation,
         source_graph_commit_epoch: envelope.body.source_graph_commit_epoch,
         resident_snapshot: envelope.body.resident_snapshot,
         resident_snapshot_absent: envelope.body.resident_snapshot_absent,
+    };
+    Ok(Some(ActiveManifest {
+        identity,
+        body: envelope.body,
+        _decode_memory: decode_memory,
     }))
 }
 

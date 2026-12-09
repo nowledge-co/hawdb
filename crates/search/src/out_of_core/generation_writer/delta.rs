@@ -126,24 +126,29 @@ impl SearchOutOfCoreGenerationUpdate {
         // Only globally ordered new IDs use the append fast path. An arbitrary
         // new ID (including a UUID between existing IDs) publishes independent
         // content through the same target-bound mutation boundary as an edit.
-        let targets_existing_document = input
-            .upserts
-            .iter()
-            .map(|document| document.id.as_str())
-            .chain(input.deletes.iter().map(String::as_str))
-            .try_fold(false, |found, id| {
-                reader
-                    .resolve_mutation_segment(id)
-                    .map(|segment| found || segment.is_some())
-            })?;
-        let can_append = reader.visibility.is_empty()
-            && !targets_existing_document
+        // Skip target segment probes when append is already ruled out (non-empty
+        // visibility, deletes present, or empty upserts), avoiding a duplicate
+        // `segment_for_document` scan before `mutation::Prepared::prepare`.
+        let can_append = if reader.visibility.is_empty()
+            && input.deletes.is_empty()
             && reader.can_append_after(
                 input.upserts.front().map_or("", |upsert| &upsert.id),
                 &memory,
                 &task,
-            )?
-            && !input.upserts.is_empty();
+            )? {
+            let targets_existing_document = input
+                .upserts
+                .iter()
+                .map(|document| document.id.as_str())
+                .try_fold(false, |found, id| {
+                    reader
+                        .resolve_mutation_segment(id)
+                        .map(|segment| found || segment.is_some())
+                })?;
+            !targets_existing_document
+        } else {
+            false
+        };
         if !can_append || !input.deletes.is_empty() {
             writer
                 .stage

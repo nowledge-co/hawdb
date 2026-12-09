@@ -8079,6 +8079,7 @@ mod resident_snapshot_admission_tests;
 mod schema_change_log_gap_tests;
 mod schema_checkpoint_settle_tests;
 mod schema_maintenance_tests;
+mod search_burst_write_tests;
 mod search_catch_up_probe_tests;
 mod search_cleanup_ceiling_tests;
 mod search_compaction_2098_tests;

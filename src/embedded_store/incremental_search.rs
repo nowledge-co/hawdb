@@ -501,7 +501,7 @@ impl EmbeddedStore {
                     options.working_memory_bytes.get(),
                     0,
                 ));
-        let result = SearchGenerationAdmission::from_permit(permit)
+        let result = SearchGenerationAdmission::from_permit(permit.clone())
             .prepare_update_with_context(
                 &projection.reader,
                 delta,
@@ -511,7 +511,93 @@ impl EmbeddedStore {
             .finish();
         self.refresh_incremental_search_reader()?;
         let (report, _, _) = result?;
+        self.maybe_micro_compact_incremental_search(permit, caller);
         Ok(report)
+    }
+
+    /// Best-effort bounded L0/L1 micro-compaction after burst incremental
+    /// writes. Keeps live segment count, manifest size, and directory file
+    /// count bounded even when external periodic compaction (`autotick`) is
+    /// disabled, while never touching large base segments (`level_zero_target_bytes`
+    /// = 2 MiB, `max_input_bytes` = 8 MiB) and never failing an already
+    /// committed delta if compaction is cancelled, busy, or budget-limited.
+    fn maybe_micro_compact_incremental_search(
+        &mut self,
+        permit: std::sync::Arc<RuntimePermit>,
+        caller: &RuntimeTaskContext,
+    ) {
+        const BURST_LEVEL_WATERMARK: usize = 8;
+        const MICRO_COMPACT_MAX_MERGE_SEGMENTS: usize = 16;
+        const MICRO_COMPACT_LEVEL_COUNT: u32 = 3;
+        const MICRO_COMPACT_L0_TARGET_BYTES: u64 = 2 * 1024 * 1024;
+        const MICRO_COMPACT_MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+        const MICRO_COMPACT_LEVEL_SIZE_RATIO: u64 = 4;
+        const MICRO_COMPACT_CRISIS_THRESHOLD: usize = 1024;
+        const MAX_ROUNDS_PER_DELTA: usize = 2;
+
+        let Ok(policy) = crate::search::SearchOutOfCoreSegmentCompactionPolicy::new(
+            std::num::NonZeroUsize::new(BURST_LEVEL_WATERMARK).unwrap(),
+            NonZeroU64::new(MICRO_COMPACT_MAX_INPUT_BYTES).unwrap(),
+        )
+        .and_then(|policy| {
+            policy.with_level_zero_target_bytes(
+                NonZeroU64::new(MICRO_COMPACT_L0_TARGET_BYTES).unwrap(),
+            )
+        })
+        .and_then(|policy| {
+            policy.with_level_size_ratio(NonZeroU64::new(MICRO_COMPACT_LEVEL_SIZE_RATIO).unwrap())
+        })
+        .and_then(|policy| {
+            policy.with_max_merge_segments(
+                std::num::NonZeroUsize::new(MICRO_COMPACT_MAX_MERGE_SEGMENTS).unwrap(),
+            )
+        })
+        .map(|policy| {
+            policy
+                .with_level_count(std::num::NonZeroU32::new(MICRO_COMPACT_LEVEL_COUNT).unwrap())
+                .with_crisis_segment_count(
+                    std::num::NonZeroUsize::new(MICRO_COMPACT_CRISIS_THRESHOLD).unwrap(),
+                )
+        }) else {
+            return;
+        };
+
+        for _ in 0..MAX_ROUNDS_PER_DELTA {
+            if caller.checkpoint().is_err() {
+                return;
+            }
+            let Some((reader, options)) =
+                self.out_of_core_search_projection
+                    .as_ref()
+                    .and_then(|projection| {
+                        let (_, options) = projection.maintenance.as_ref()?;
+                        let counts = projection.reader.segment_counts();
+                        let l0 = counts.segments_by_level().get(&0).copied().unwrap_or(0);
+                        let l1 = counts.segments_by_level().get(&1).copied().unwrap_or(0);
+                        (l0 >= BURST_LEVEL_WATERMARK || l1 >= BURST_LEVEL_WATERMARK)
+                            .then(|| (projection.reader.clone(), options.clone()))
+                    })
+            else {
+                return;
+            };
+            let task =
+                caller
+                    .clone()
+                    .with_memory_reservation(hawdb_core::RuntimeMemoryReservation::new(
+                        options.working_memory_bytes.get(),
+                        0,
+                    ));
+            let compacted = SearchGenerationAdmission::from_permit(permit.clone())
+                .compact_segments_with_context(&reader, policy, options.build_options, task);
+            drop(reader);
+            // Publication may have committed even if an error followed; refresh
+            // best-effort so the served reader stays aligned with disk.
+            let _ = self.refresh_incremental_search_reader();
+            match compacted {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
+            }
+        }
     }
 
     pub(super) fn catch_up_incremental_search_with_batch_hydrator<F>(

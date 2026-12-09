@@ -250,9 +250,6 @@ impl Spool {
     pub(super) fn new(writer: BufWriter<File>) -> Self {
         Self(Some(writer))
     }
-    pub(super) fn get_ref(&self) -> &File {
-        self.0.as_ref().unwrap().get_ref()
-    }
     pub(super) fn into_file(mut self) -> File {
         self.0.take().unwrap().into_parts().0
     }

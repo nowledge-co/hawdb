@@ -172,6 +172,26 @@ impl SearchGenerationAdmission {
         )
     }
 
+    /// Runs one bounded segment compaction under this admission without
+    /// mutating scheduled background compaction counters.
+    pub fn compact_segments_with_context(
+        self,
+        reader: &SearchOutOfCoreReader,
+        policy: super::SearchOutOfCoreSegmentCompactionPolicy,
+        options: SearchOutOfCoreGenerationBuildOptions,
+        task: RuntimeTaskContext,
+    ) -> Result<Option<super::SearchOutOfCoreSegmentCompactionReport>> {
+        let task = self.permit.bind_task_context(task);
+        super::compaction::compact(
+            reader,
+            policy,
+            options,
+            task,
+            Some(self.permit.clone()),
+            None,
+        )
+    }
+
     /// Runs one host-scheduled segment compaction under this admission
     /// (#2098). The build memory carries the permit, so the compaction's
     /// generation cleanup verifies and reclaims superseded generations under

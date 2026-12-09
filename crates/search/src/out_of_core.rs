@@ -369,6 +369,7 @@ mod vector_qualification;
 mod vector_reader;
 mod vector_segment;
 mod vector_serving;
+pub(crate) use generation_writer::PublishedCleanupHint;
 pub use generation_writer::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, PreparedSearchPublication,
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchAdmittedConsumerDocuments,
@@ -615,6 +616,12 @@ pub(crate) struct SearchOutOfCoreMutationTargetOutput {
     pub(crate) metrics: SearchOutOfCoreMetrics,
 }
 
+/// Default LRU descriptor pool capacity shared by one ordinary
+/// [`SearchOutOfCoreReader`] across refreshes (48 FDs = 12 complete hot
+/// segments simultaneously, keeping total process FDs well below macOS's
+/// default `ulimit -n = 256` even when many uncompacted segments exist).
+pub(super) const DEFAULT_ARTIFACT_FD_POOL_CAPACITY: usize = 48;
+
 #[derive(Debug)]
 pub struct SearchOutOfCoreReader {
     reader_id: u64,
@@ -630,6 +637,13 @@ pub struct SearchOutOfCoreReader {
     runtime_capabilities: RuntimeCapabilities,
     /// Verified content blocks and indexes, shared across refreshes (#1917).
     content_cache: content_blocks::ContentCache,
+    /// Bounded LRU pool of open segment and mutation-run descriptors, shared
+    /// across refreshes so total search FDs stay capped independently of
+    /// segment count.
+    fd_pool: hawdb_storage::file_io::ReadOnlyFilePool,
+    /// Directory identity captured at open (0 persistent FDs), used to acquire
+    /// per-artifact RAII cleanup pins on demand when the LRU pool evicts a file.
+    root_identity: Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
 }
 
 /// One immutable group of search artifacts selected by an out-of-core manifest.
@@ -679,6 +693,11 @@ struct SegmentOpenContext<'a> {
     lexical_term_policy: SearchLexicalTermPolicy,
     active_manifest: &'a SearchOutOfCoreManifestBody,
     admission: Option<&'a crate::build_memory::read::ReadAdmission<'a>>,
+    fd_pool: Option<(
+        &'a hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
+    verify_vector_only: bool,
     max_artifact_read_bytes: u64,
 }
 
@@ -1621,6 +1640,8 @@ impl SearchOutOfCoreSegmentReader {
                 lexical_term_policy,
                 active_manifest,
                 admission: None,
+                fd_pool: None,
+                verify_vector_only: false,
                 max_artifact_read_bytes: u64::MAX,
             },
             manifest,
@@ -1641,8 +1662,12 @@ impl SearchOutOfCoreSegmentReader {
             lexical_term_policy,
             active_manifest,
             admission,
+            fd_pool,
+            verify_vector_only,
             max_artifact_read_bytes,
         } = context;
+        #[cfg(not(feature = "vector-search"))]
+        let _ = verify_vector_only;
         if cleanup_source.is_some()
             && (capture.is_some() || admission.is_some_and(|admission| !admission.is_synchronous()))
         {
@@ -1814,10 +1839,12 @@ impl SearchOutOfCoreSegmentReader {
             None if cleanup_source.is_some() => cleanup_source
                 .unwrap()
                 .open(&manifest.payload_file, manifest.objects.payload)?,
-            None => open_exact_length_artifact(
+            None => open_exact_length_artifact_with_pool(
                 &root.join(&manifest.payload_file),
                 manifest.payload_len,
                 "search out-of-core payload",
+                fd_pool,
+                artifact_key::ArtifactKey::Content(manifest.generation),
             )?,
         };
 
@@ -1937,7 +1964,13 @@ impl SearchOutOfCoreSegmentReader {
                     context.open_bound_length(&path, len, max_artifact_read_bytes)
                 }
                 None if cleanup_source.is_some() => cleanup_source.unwrap().open(name, object),
-                None => open_exact_length_artifact(&root.join(name), len, label),
+                None => open_exact_length_artifact_with_pool(
+                    &root.join(name),
+                    len,
+                    label,
+                    fd_pool,
+                    artifact_key::ArtifactKey::Content(manifest.generation),
+                ),
             }
         };
         let metadata_payload = open_payload(
@@ -2088,13 +2121,26 @@ impl SearchOutOfCoreSegmentReader {
                 })
                 .transpose()?
             }
-            None => LexicalProjectionReader::load_manifest_bytes(
+            None => LexicalProjectionReader::load_manifest_bytes_with_pool(
                 root,
                 &lexical_manifest_bytes,
                 manifest.source_graph_commit_epoch,
                 lexical_analyzer_digest(analyzer_lexicon),
                 manifest.documents_digest,
                 lexical_config,
+                fd_pool.map(|(pool, identity)| {
+                    (
+                        pool,
+                        identity.map(|id| {
+                            root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                                id,
+                                artifact_key::ArtifactKey::Lexical(
+                                    manifest.objects.lexical_generation,
+                                ),
+                            )
+                        }),
+                    )
+                }),
             )?
             .map(|reader| {
                 Arc::into_inner(reader).ok_or_else(|| {
@@ -2120,42 +2166,57 @@ impl SearchOutOfCoreSegmentReader {
         drop(lexical_path);
 
         #[cfg(feature = "vector-search")]
-        let rabitq_projection = vector_reader::open(
-            root,
-            active_manifest,
-            manifest,
-            config.max_vector_search_working_bytes.get(),
-            admission,
-            max_artifact_read_bytes,
-            match (
-                capture,
-                cleanup_source,
-                manifest.rabitq_artifact_file.as_deref(),
-            ) {
-                (Some(capture), _, Some(name)) => Some(
-                    capture.open_artifact(
-                        name,
-                        manifest
-                            .objects
-                            .rabitq
-                            .expect("validated vector reference")
-                            .reference(),
-                    )?,
-                ),
-                (_, Some(source), Some(name)) => Some(match admission {
-                    Some(admission) => source.open_admitted(
-                        name,
-                        manifest.objects.rabitq.expect("validated vector reference"),
-                        admission,
-                    )?,
-                    None => source.open(
-                        name,
-                        manifest.objects.rabitq.expect("validated vector reference"),
-                    )?,
-                }),
-                _ => None,
-            },
-        )?;
+        let captured_vector_file = match (
+            capture,
+            cleanup_source,
+            manifest.rabitq_artifact_file.as_deref(),
+        ) {
+            (Some(capture), _, Some(name)) => Some(
+                capture.open_artifact(
+                    name,
+                    manifest
+                        .objects
+                        .rabitq
+                        .expect("validated vector reference")
+                        .reference(),
+                )?,
+            ),
+            (_, Some(source), Some(name)) => Some(match admission {
+                Some(admission) => source.open_admitted(
+                    name,
+                    manifest.objects.rabitq.expect("validated vector reference"),
+                    admission,
+                )?,
+                None => source.open(
+                    name,
+                    manifest.objects.rabitq.expect("validated vector reference"),
+                )?,
+            }),
+            _ => None,
+        };
+        #[cfg(feature = "vector-search")]
+        let rabitq_projection = if verify_vector_only {
+            vector_reader::verify_for_cleanup(
+                root,
+                active_manifest,
+                manifest,
+                config.max_vector_search_working_bytes.get(),
+                admission,
+                max_artifact_read_bytes,
+                captured_vector_file,
+            )?;
+            None
+        } else {
+            vector_reader::open(
+                root,
+                active_manifest,
+                manifest,
+                config.max_vector_search_working_bytes.get(),
+                admission,
+                max_artifact_read_bytes,
+                captured_vector_file,
+            )?
+        };
         #[cfg(not(feature = "vector-search"))]
         if let Some(context) = admission {
             if let Some(name) = manifest.rabitq_artifact_file.as_deref() {
@@ -2404,6 +2465,13 @@ impl SearchOutOfCoreReader {
         self.content_cache.snapshot()
     }
 
+    /// Number of open OS file descriptors currently cached in this reader's
+    /// bounded artifact descriptor pool.
+    #[doc(hidden)]
+    pub fn pooled_open_file_count(&self) -> usize {
+        self.fd_pool.open_handle_count()
+    }
+
     pub fn generation(&self) -> u64 {
         self.manifest.generation
     }
@@ -2538,6 +2606,8 @@ impl SearchOutOfCoreReader {
                 lexical_term_policy: reader.lexical_term_policy,
                 runtime_capabilities: reader.runtime_capabilities,
                 content_cache: reader.content_cache.clone(),
+                fd_pool: reader.fd_pool.clone(),
+                root_identity: reader.root_identity,
             };
             *reader = Arc::new(next);
         }
@@ -2588,6 +2658,7 @@ impl SearchOutOfCoreReader {
             self.lexical_source_policy,
             manifest,
             Some(reuse::View::from_reader(self)),
+            Some((&self.fd_pool, self.root_identity)),
         )?;
         let report = closure.refresh;
         Ok((Some(closure), report))
@@ -4735,6 +4806,10 @@ struct ClosureLoadContext<'a, 'execution> {
     lexical_source_policy: SearchLexicalSourcePolicy,
     previous: Option<reuse::View<'a>>,
     admission: Option<&'a crate::build_memory::read::ReadAdmission<'execution>>,
+    fd_pool: Option<(
+        &'a hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
     max_artifact_read_bytes: u64,
 }
 
@@ -4749,6 +4824,7 @@ pub struct SearchOutOfCoreRefreshReport {
     pub reused_content_segments: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_artifact_closure_for_manifest(
     root: &Path,
     config: &SearchOutOfCoreConfig,
@@ -4757,6 +4833,10 @@ fn load_artifact_closure_for_manifest(
     lexical_source_policy: SearchLexicalSourcePolicy,
     manifest: SearchOutOfCoreManifestBody,
     previous: Option<reuse::View<'_>>,
+    fd_pool: Option<(
+        &hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
 ) -> Result<LoadedArtifactClosure> {
     load_artifact_closure_with_context(
         ClosureLoadContext {
@@ -4770,6 +4850,7 @@ fn load_artifact_closure_for_manifest(
             lexical_source_policy,
             previous,
             admission: None,
+            fd_pool,
             max_artifact_read_bytes: u64::MAX,
         },
         manifest,
@@ -4791,6 +4872,7 @@ fn load_artifact_closure_with_context(
         lexical_source_policy,
         previous,
         admission,
+        fd_pool,
         max_artifact_read_bytes,
     } = context;
     if let (Some(source), Some(capture)) = (validation_source, capture) {
@@ -4849,17 +4931,27 @@ fn load_artifact_closure_with_context(
         opened_content_segments: 0,
         reused_content_segments: 0,
     };
-    let opened_segments = manifest.segments.iter().map(|segment| {
-        checkpoint()?;
-        if let Some(previous) = previous
-            && let Some(position) = previous
+    let previous_segment_index: std::collections::HashMap<u64, usize> = previous
+        .map(|reader| {
+            reader
                 .manifest
                 .segments
                 .iter()
-                .position(|reference| reference == segment)
+                .enumerate()
+                .map(|(index, segment)| (segment.segment_id, index))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reused_segment_ids = std::collections::HashSet::new();
+    let opened_segments = manifest.segments.iter().map(|segment| {
+        checkpoint()?;
+        if let Some(previous) = previous
+            && let Some(&position) = previous_segment_index.get(&segment.segment_id)
+            && &previous.manifest.segments[position] == segment
         {
             previous.segments[position].validate_pinned_paths(root, segment)?;
             refresh.reused_content_segments += 1;
+            reused_segment_ids.insert(segment.segment_id);
             // Share immutable descriptor/layout metadata as well as file
             // handles, avoiding a corpus-sized ID-summary copy per refresh.
             return Ok(previous.segments[position].clone());
@@ -4877,6 +4969,8 @@ fn load_artifact_closure_with_context(
                     lexical_term_policy,
                     active_manifest: &manifest,
                     admission,
+                    fd_pool: None,
+                    verify_vector_only: validation_source.is_some() || cleanup_source.is_some(),
                     max_artifact_read_bytes,
                 },
                 segment,
@@ -4892,6 +4986,8 @@ fn load_artifact_closure_with_context(
                     lexical_term_policy,
                     active_manifest: &manifest,
                     admission: None,
+                    fd_pool: cleanup_source.is_none().then_some(fd_pool).flatten(),
+                    verify_vector_only: validation_source.is_some() || cleanup_source.is_some(),
                     max_artifact_read_bytes,
                 },
                 segment,
@@ -4959,8 +5055,49 @@ fn load_artifact_closure_with_context(
             None => lexical_analyzer_digest(analyzer_lexicon),
         }
     };
+    let previous_run_index: std::collections::HashMap<&str, usize> = previous
+        .map(|reader| {
+            reader
+                .manifest
+                .mutation_runs
+                .iter()
+                .enumerate()
+                .map(|(index, run)| (run.file.as_str(), index))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reused_runs = Vec::with_capacity(manifest.mutation_runs.len());
     for run in &manifest.mutation_runs {
         checkpoint()?;
+        // On ordinary refreshes (`admission.is_none() && cleanup_source.is_none()`),
+        // reuse unchanged immutable mutation runs directly from `previous` instead
+        // of re-opening, re-decoding, and re-checksumming every historical run on
+        // every incremental publish.
+        if admission.is_none()
+            && cleanup_source.is_none()
+            && let Some(previous) = previous
+            && let Some(&position) = previous_run_index.get(run.file.as_str())
+            && &previous.manifest.mutation_runs[position] == run
+            && let Some(existing) = previous.visibility.run(position)
+            && previous
+                .visibility
+                .vector_retraction_count(position)
+                .is_some()
+            && existing
+                .entries()
+                .iter()
+                .all(|entry| reused_segment_ids.contains(&entry.target_segment_id))
+        {
+            if fs::metadata(root.join(&run.file))?.len() != run.len {
+                return Err(HawDBError::Storage(
+                    "pinned mutation-run artifact length changed".into(),
+                ));
+            }
+            existing.retain_reused_in_budget(run, &mut mutation_budget)?;
+            mutation_runs.push(existing.clone());
+            reused_runs.push(true);
+            continue;
+        }
         let opened = match (admission, capture) {
             (Some(_), Some(capture)) => mutation_run::SearchMutationRun::open_for_capture(
                 root,
@@ -5005,15 +5142,27 @@ fn load_artifact_closure_with_context(
                     &mut mutation_budget,
                 )
             }
-            (None, _) => mutation_run::SearchMutationRun::open(
+            (None, _) => mutation_run::SearchMutationRun::open_pooled(
                 root,
                 run,
                 config.max_mutation_run_bytes.get(),
                 analyzer_digest,
                 &mut mutation_budget,
+                fd_pool.map(|(pool, identity)| {
+                    (
+                        pool,
+                        identity.map(|id| {
+                            root_registry::OrdinaryReaderPin::eviction_pin_factory(
+                                id,
+                                artifact_key::ArtifactKey::MutationRun(run.generation),
+                            )
+                        }),
+                    )
+                }),
             ),
         };
         mutation_runs.push(opened?);
+        reused_runs.push(false);
     }
     let _validation_memory = admission
         .map(|admission| {
@@ -5039,42 +5188,83 @@ fn load_artifact_closure_with_context(
         )?,
         None => mutation_run::validate_closure(&manifest, &mutation_runs)?,
     }
-    let targets_to_validate = mutation_runs
+    let target_cache_mode = if validation_source.is_some() || cleanup_source.is_some() {
+        mutation_run::TargetValidationCacheMode::Cleanup
+    } else if previous.is_some() {
+        mutation_run::TargetValidationCacheMode::Refresh
+    } else {
+        mutation_run::TargetValidationCacheMode::Disabled
+    };
+    let allow_verified_target_cache =
+        target_cache_mode == mutation_run::TargetValidationCacheMode::Cleanup;
+    let mut validated_runs_to_record: Vec<(
+        &mutation_run::SearchMutationRun,
+        mutation_run::VerifiedMutationTargetsKey,
+    )> = Vec::new();
+    let mut runs_to_validate: Vec<&mutation_run::SearchMutationRun> = Vec::new();
+    for ((run, reference), &was_reused) in mutation_runs
         .iter()
         .zip(&manifest.mutation_runs)
-        .filter_map(|(run, reference)| {
-            let reusable = previous
-                .and_then(|reader| {
-                    let index = reader
-                        .manifest
-                        .mutation_runs
-                        .iter()
-                        .position(|candidate| candidate == reference)?;
-                    if run.entries().iter().all(|entry| {
-                        let target = manifest
-                            .segments
-                            .iter()
-                            .find(|segment| segment.segment_id == entry.target_segment_id);
-                        target.is_some_and(|target| reader.manifest.segments.contains(target))
-                    }) {
-                        reader.visibility.vector_retraction_count(index)
-                    } else {
-                        None
-                    }
-                })
-                .is_some_and(|count| run.record_vector_retraction_count(count).is_ok());
-            if reusable {
-                refresh.reused_retractions += run.entries().len();
-                None
-            } else {
-                refresh.validated_retractions += run.entries().len();
-                Some(run)
-            }
-        });
+        .zip(&reused_runs)
+    {
+        checkpoint()?;
+        if was_reused {
+            refresh.reused_retractions += run.entries().len();
+            continue;
+        }
+        let reusable = previous
+            .and_then(|reader| {
+                let index = *previous_run_index.get(reference.file.as_str())?;
+                if &reader.manifest.mutation_runs[index] != reference {
+                    return None;
+                }
+                if run
+                    .entries()
+                    .iter()
+                    .all(|entry| reused_segment_ids.contains(&entry.target_segment_id))
+                {
+                    reader.visibility.vector_retraction_count(index)
+                } else {
+                    None
+                }
+            })
+            .is_some_and(|count| run.record_vector_retraction_count(count).is_ok());
+        if reusable {
+            refresh.reused_retractions += run.entries().len();
+            continue;
+        }
+        let verified_key = if allow_verified_target_cache {
+            mutation_run::build_verified_targets_key(
+                run,
+                reference,
+                &segments,
+                &manifest.segments,
+                analyzer_digest,
+                lexical_source_policy,
+                max_artifact_read_bytes,
+            )
+        } else {
+            None
+        };
+        if allow_verified_target_cache
+            && let Some(count) = verified_key
+                .as_ref()
+                .and_then(mutation_run::known_verified_mutation_targets)
+            && run.record_vector_retraction_count(count).is_ok()
+        {
+            refresh.reused_retractions += run.entries().len();
+            continue;
+        }
+        refresh.validated_retractions += run.entries().len();
+        if let Some(key) = verified_key {
+            validated_runs_to_record.push((run, key));
+        }
+        runs_to_validate.push(run);
+    }
     mutation_run::validate_targets_with_admission(
         root,
         &segments,
-        targets_to_validate,
+        runs_to_validate.into_iter(),
         config,
         analyzer_lexicon,
         lexical_source_policy,
@@ -5082,8 +5272,15 @@ fn load_artifact_closure_with_context(
             admission: admission.map(|admission| (admission, max_artifact_read_bytes)),
             source: validation_source.or(cleanup_source),
             capture,
+            segment_manifests: Some(&manifest.segments),
+            cache_mode: target_cache_mode,
         },
     )?;
+    for (run, key) in validated_runs_to_record {
+        if let Some(count) = run.recorded_vector_retraction_count() {
+            mutation_run::remember_verified_mutation_targets(key, count);
+        }
+    }
     checkpoint()?;
     Ok(LoadedArtifactClosure {
         manifest,
@@ -5172,6 +5369,7 @@ pub(super) fn validate_registered_artifact_closure(
             lexical_source_policy: Default::default(),
             previous: None,
             admission: None,
+            fd_pool: None,
             max_artifact_read_bytes: u64::MAX,
         },
         manifest,
@@ -5256,6 +5454,7 @@ pub(super) fn published_artifact_generations(
         Default::default(),
         Default::default(),
         manifest,
+        None,
         None,
     )?;
     Ok(Some(artifact_generations(&closure)))
@@ -5342,6 +5541,7 @@ pub(super) fn captured_artifact_generations(
                     lexical_source_policy: Default::default(),
                     previous: None,
                     admission: Some(admission),
+                    fd_pool: None,
                     // The verification ceiling bounds re-hashing, which the
                     // source enforces (and which skips files this process
                     // already verified). Opening the closure only needs each
@@ -5399,6 +5599,7 @@ pub(super) fn captured_artifact_generations(
                     lexical_source_policy: Default::default(),
                     previous: None,
                     admission: None,
+                    fd_pool: None,
                     max_artifact_read_bytes: limits.artifact_bytes,
                 },
                 manifest,
@@ -5438,7 +5639,12 @@ impl SearchOutOfCoreManifestBody {
 }
 
 fn artifact_generations(closure: &LoadedArtifactClosure) -> PublishedArtifactGenerations {
-    let manifest = &closure.manifest;
+    artifact_generations_from_manifest(&closure.manifest)
+}
+
+fn artifact_generations_from_manifest(
+    manifest: &SearchOutOfCoreManifestBody,
+) -> PublishedArtifactGenerations {
     let mut lexical_generations = BTreeSet::new();
     let mut out_of_core_generations = BTreeSet::new();
     let mut rabitq_generations = BTreeSet::new();
@@ -5461,6 +5667,21 @@ fn artifact_generations(closure: &LoadedArtifactClosure) -> PublishedArtifactGen
             .collect(),
         rabitq_generations,
     }
+}
+
+fn capture_ordinary_root_identity(
+    root: &Path,
+    context: &hawdb_storage::file_descriptors::FileOpenContext,
+) -> Result<Option<hawdb_storage::file_io::SourceDirectoryIdentity>> {
+    let directory = match hawdb_storage::file_io::SourceDirectory::capture(root, context) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = directory.identity();
+    // Release the directory handle immediately: 0 persistent FDs retained.
+    drop(directory);
+    Ok(Some(identity))
 }
 
 struct ResidentProducerReferences {
@@ -6503,6 +6724,34 @@ fn open_exact_length_artifact(path: &Path, expected_len: u64, name: &str) -> Res
     Ok(file)
 }
 
+fn open_exact_length_artifact_with_pool(
+    path: &Path,
+    expected_len: u64,
+    name: &str,
+    fd_pool: Option<(
+        &hawdb_storage::file_io::ReadOnlyFilePool,
+        Option<hawdb_storage::file_io::SourceDirectoryIdentity>,
+    )>,
+    artifact_key: artifact_key::ArtifactKey,
+) -> Result<File> {
+    match fd_pool {
+        Some((pool, identity)) => {
+            let pin_factory = identity
+                .map(|id| root_registry::OrdinaryReaderPin::eviction_pin_factory(id, artifact_key));
+            File::open_pooled_read_only_with_pin(pool, path, expected_len, pin_factory).map_err(
+                |error| {
+                    if error.kind() == std::io::ErrorKind::InvalidData {
+                        HawDBError::Storage(format!("{name}: {error}"))
+                    } else {
+                        error.into()
+                    }
+                },
+            )
+        }
+        None => open_exact_length_artifact(path, expected_len, name),
+    }
+}
+
 fn read_marker_lines_bounded(path: &Path, max_bytes: u64) -> Result<Vec<String>> {
     // Only a missing entry means no marker. Do not hide lookup errors or
     // treat an existing but unreadable symlink as proof of freshness.
@@ -6691,6 +6940,7 @@ mod tests {
             lexical_term_policy,
             lexical_source_policy,
             manifest,
+            None,
             None,
         )?;
         Ok((closure.manifest, closure.segments, closure.visibility))
