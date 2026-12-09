@@ -38,6 +38,8 @@ mod request_contract;
 mod scan_indexed;
 #[path = "tests/shortest_path.rs"]
 mod shortest_path;
+#[path = "tests/simd_filter_and_contains.rs"]
+mod simd_filter_and_contains;
 #[path = "tests/spill_descriptors.rs"]
 mod spill_descriptors;
 #[path = "tests/staged_mutations.rs"]

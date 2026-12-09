@@ -1002,9 +1002,16 @@ fn columnar_simd_filters_and_ascii_contains_preserve_float_null_and_case_semanti
     );
 }
 
+/// Isolated `ReadFixture` executor benchmark for SIMD columnar numeric filters
+/// and ASCII case-insensitive `PropertyListContainsLower` matching.
+///
+/// Because `hawdb-executor` is storage-neutral, this harness executes against an
+/// in-memory `store::ReadFixture` rather than an embedded `Database` or
+/// `GraphStore` adapter; do not conflate its timings with embedded-query
+/// benchmarks.
 #[test]
-#[ignore = "manual release complete-query SIMD filter and ASCII CONTAINS benchmark"]
-fn complete_query_simd_filter_and_contains_benchmark() {
+#[ignore = "manual release isolated ReadFixture executor SIMD filter and ASCII CONTAINS benchmark (not embedded GraphStore/Database)"]
+fn fixture_executor_simd_filter_and_contains_benchmark() {
     use hawdb_core::{PropertyType, TableKind};
     use hawdb_plan_cypher::ComparisonOp;
     use std::hint::black_box;
@@ -1276,6 +1283,6 @@ fn complete_query_simd_filter_and_contains_benchmark() {
             black_box(out);
         }
         let us = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        println!("QUERY_BENCH {name} us={us:.2} rows={rows} digest={digest:#018x}");
+        println!("FIXTURE_EXECUTOR_BENCH {name} us={us:.2} rows={rows} digest={digest:#018x}");
     }
 }
