@@ -478,17 +478,10 @@ fn contains_lowercase_needle(haystack: &str, lower_needle: &str) -> bool {
         return true;
     }
     if haystack.is_ascii() && lower_needle.is_ascii() {
-        let h = haystack.as_bytes();
-        let n = lower_needle.as_bytes();
-        if n.len() > h.len() {
-            return false;
-        }
-        return h.windows(n.len()).any(|window| {
-            window
-                .iter()
-                .zip(n)
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        });
+        return super::string_search::contains_ascii_lowercase(
+            haystack.as_bytes(),
+            lower_needle.as_bytes(),
+        );
     }
     haystack.to_lowercase().contains(lower_needle)
 }

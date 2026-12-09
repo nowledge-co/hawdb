@@ -529,6 +529,19 @@ impl SegmentCache {
         self.insert_checked(key, bytes, true)
     }
 
+    /// Admits raw segment bytes whose `key.content_digest` was already
+    /// verified against these exact bytes by the caller (#2204).
+    ///
+    /// Skips a redundant full-buffer CRC32C pass; callers must only call this
+    /// after verifying `content_digest(&bytes) == key.content_digest`.
+    pub(crate) fn insert_prehashed(
+        &self,
+        key: SegmentCacheKey,
+        bytes: Vec<u8>,
+    ) -> Result<SegmentCacheLease, SegmentCacheAdmissionError> {
+        self.insert_inner(key, bytes, None, false)
+    }
+
     /// Admits an immutable physical page whose key was derived from these
     /// exact bytes by the caller.
     ///

@@ -347,6 +347,7 @@ pub use hawdb_storage::{
         StoragePressureSignals, StoragePressureSnapshot, StoragePressureState,
         STORAGE_PRESSURE_DEFER_RATIO_PER_MILLION, STORAGE_PRESSURE_SOFT_RATIO_PER_MILLION,
     },
+    probe::{probe_storage, BranchStorageProbe, StorageCompatibility, StorageLayout, StorageProbe},
     projection::{
         ProjectedGraphDefinition, ProjectedGraphStatus, PropertyIndexProjectionRebuildAction,
         SchemaMaintenanceAction, SchemaMaintenancePlanItem, SearchProjectionChangefeedReadiness,
@@ -5136,6 +5137,10 @@ mod tests {
             path.join(format!(".checkpoint.{generation}.prepare"))
                 .join(source_scan::SOURCE_SCAN_PAYLOAD_FILE)
                 .with_extension("hawdb.tmp")
+        } else if artifact == "property-index" {
+            // In-memory builds skip temp spill runs and write the staged
+            // artifact directly (#2204).
+            path.join(format!("{artifact}.{generation}.hawdb.tmp"))
         } else {
             path.join(format!(".{artifact}.{generation}.run.0.tmp"))
         };

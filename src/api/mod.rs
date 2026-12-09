@@ -42,7 +42,7 @@ use crate::search::{
     SearchRebuildSummary, SearchResultSet, SearchRetrieverCandidateSetReport,
 };
 use crate::store::{
-    restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
+    probe_storage, restore_storage_backup, AdjacencyConsistencyReport, AdjacencyConsolidationPlan,
     AdjacencyConsolidationReport, AdjacencyDirection, AdjacencyLayout, AppendSegmentReadOutput,
     AppendTableSchema, AppendTransaction, BasicStatisticsConsistencyReport,
     DegreeStatisticsConsistencyReport, DistinctValueStatisticsConsistencyReport, DurabilityPolicy,
@@ -51,7 +51,7 @@ use crate::store::{
     KernelWriteBatch, MutationSummary, NodeId, NodeRecord, OptimizerStatisticsRefreshWork,
     PreparedCheckpoint, PropertyIndexConsistencyReport, PropertyIndexProjectionRebuildAction,
     PublishedReadView, RecoveryMode, RelId, RelRecord, SchemaMaintenanceAction,
-    SegmentCacheSnapshot, StorageBackupReport, StoragePressureSnapshot,
+    SegmentCacheSnapshot, StorageBackupReport, StoragePressureSnapshot, StorageProbe,
     StorageReclamationWatermark, StorageRecoveryReport, StorageRestoreReport, StorageScrubReport,
     StoreStableIdMapping, WalReplayConfig,
 };

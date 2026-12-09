@@ -356,24 +356,31 @@ pub(super) fn resolve_column_with_type<'a>(
     row: &'a BoundRow<'a>,
     column: &SqlColumnRef,
 ) -> Result<(&'a RelationalValue, RelationalScalarType)> {
-    let bindings =
-        row.bindings.iter().filter(|binding| {
-            column.qualifier.as_deref().is_none_or(|qualifier| {
-                qualifier == binding.qualifier || qualifier == binding.table
-            }) && binding.schema.column_position(&column.name).is_some()
-        });
-    let mut bindings = bindings.collect::<Vec<_>>();
-    if bindings.len() != 1 {
+    let mut matched: Option<(&super::Binding<'a>, usize)> = None;
+    for binding in &row.bindings {
+        if column
+            .qualifier
+            .as_deref()
+            .is_some_and(|qualifier| qualifier != binding.qualifier && qualifier != binding.table)
+        {
+            continue;
+        }
+        if let Some(position) = binding.schema.column_position(&column.name) {
+            if matched.is_some() {
+                return Err(HawDBError::Semantic(format!(
+                    "column {} is unknown or ambiguous",
+                    column.name
+                )));
+            }
+            matched = Some((binding, position));
+        }
+    }
+    let Some((binding, position)) = matched else {
         return Err(HawDBError::Semantic(format!(
             "column {} is unknown or ambiguous",
             column.name
         )));
-    }
-    let binding = bindings.pop().expect("one binding");
-    let position = binding
-        .schema
-        .column_position(&column.name)
-        .expect("filtered binding has column");
+    };
     Ok((
         binding.value(position)?,
         binding.schema.columns[position].scalar_type,

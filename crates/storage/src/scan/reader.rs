@@ -30,7 +30,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 
 mod checkpoint;
 pub(crate) use checkpoint::{CheckpointRangeReadError, CheckpointRangeReadProgress};
@@ -385,7 +387,10 @@ impl FileSegmentRangeReader {
             });
         }
         let payload = if let (Some(cache), Some(key)) = (&self.cache, cache_key) {
-            match cache.insert(key, payload) {
+            // `cache_key` is only constructed when `range.content_digest` is
+            // `Some`, so the digest check above has already verified
+            // `content_digest(&payload) == key.content_digest` (#2204).
+            match cache.insert_prehashed(key, payload) {
                 Ok(lease) => {
                     return Ok(SegmentRangeRead {
                         payload: lease.into_bytes(),

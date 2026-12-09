@@ -1021,6 +1021,7 @@ fn decode_relational_checkpoint_from_decoder<I: DecodeInput>(
             .map(|work| work.start_unit().map_err(checkpoint::work_error))
             .transpose()?;
         state.schemas.insert(schema_name, Arc::new(schema.into()));
+        state.bump_schema_epoch();
         state.segments.insert(
             name,
             Arc::new(RelationalTableSegment {

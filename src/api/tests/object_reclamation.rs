@@ -423,6 +423,8 @@ fn main_head_digest(database: &Database, path: &Path) -> String {
 #[test]
 #[cfg(unix)]
 fn legacy_bootstrap_generation_is_reclaimed_after_main_moves_on() {
+    use std::os::unix::fs::MetadataExt;
+
     let path = super::unique_test_dir("legacy_bootstrap_reclaim");
     write_legacy_root_layout(&path, LEGACY_NODES);
     let mut database = Database::open(&path).unwrap();
@@ -434,6 +436,15 @@ fn legacy_bootstrap_generation_is_reclaimed_after_main_moves_on() {
     // Main still selects its bootstrap root, which therefore stays live.
     assert_eq!(main_head_digest(&database, &path), base);
     let bootstrap_closure = closure_objects(&path, &base);
+    // Keep the original inode identities alive until the link audit. Without
+    // these handles, an unlinked inode may be reused by a later generation.
+    let bootstrap_handles = bootstrap_closure
+        .iter()
+        .map(|(kind, name)| {
+            std::fs::File::open(path.join("branches/objects/objects").join(kind).join(name))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
     let inventory = object_inventory(&path);
     let bootstrap_inodes = bootstrap_closure
         .iter()
@@ -490,6 +501,19 @@ fn legacy_bootstrap_generation_is_reclaimed_after_main_moves_on() {
         .filter(|inode| inodes.contains_key(*inode) && !live_inodes.contains(*inode))
         .collect::<Vec<_>>();
     assert!(stale.is_empty(), "{stale:?}");
+    for file in &bootstrap_handles {
+        let metadata = file.metadata().unwrap();
+        if !live_inodes.contains(&(metadata.dev(), metadata.ino())) {
+            assert_eq!(
+                metadata.nlink(),
+                0,
+                "unselected bootstrap object is still linked"
+            );
+        }
+    }
+    // Open unlinked files retain their blocks on Unix; release them before
+    // checking the project's remaining storage.
+    drop(bootstrap_handles);
     // What remains is the current generation plus the predecessor that
     // `CurrentAndPrevious` keeps in the branch data directory; the bootstrap
     // generation no longer adds a third copy.

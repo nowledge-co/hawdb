@@ -538,11 +538,10 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
 ) -> Result<RelationalQueryOutput> {
     let bind_started = Instant::now();
     let parse_nanos = prepared_sql.parse_nanos;
-    let prepared = Arc::unwrap_or_clone(prepared_sql.template);
-    if prepared.parameters.len() != parameters.len() {
+    if prepared_sql.template.parameters.len() != parameters.len() {
         return Err(HawDBError::Semantic(format!(
             "PostgreSQL statement requires {} parameters, but {} parameters were supplied",
-            prepared.parameters.len(),
+            prepared_sql.template.parameters.len(),
             parameters.len()
         )));
     }
@@ -551,6 +550,25 @@ pub fn execute_prepared_relational_query_with_resources<'a, R: RelationalQuerySt
         bind_nanos: elapsed_nanos(bind_started),
         ..RelationalSqlStageTimings::default()
     };
+    if let (SqlStatement::Select(raw_select), Some(slot)) = (
+        &prepared_sql.template.statement,
+        prepared_sql.bound_plan.as_deref(),
+    ) && preparation::is_cacheable_bound_select(raw_select, parameters)
+    {
+        let (prepared, snapshot) = preparation::prepare_cached_bound_select_with_snapshot(
+            raw_select,
+            slot,
+            parameters,
+            state,
+            read_modes,
+            resources,
+            initial_stage_timings,
+        )?;
+        let mut execution = prepared.execution.admit(state, read_modes, resources)?;
+        execution.planning_snapshot = Some(snapshot);
+        return execution::execute_borrowed_select_timed(&prepared, parameters, execution);
+    }
+    let prepared = Arc::unwrap_or_clone(prepared_sql.template);
     match prepared.statement {
         SqlStatement::Select(select) => execute_select_statement(
             select,
@@ -736,6 +754,7 @@ pub fn execute_relational_query_sql_with_runtime<'a, R: RelationalQueryStoreRead
     let prepared_sql = PreparedRelationalSql {
         template,
         parse_nanos: elapsed_nanos(started),
+        bound_plan: None,
     };
     execute_prepared_relational_query_with_resources(
         prepared_sql,

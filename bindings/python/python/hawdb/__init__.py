@@ -29,6 +29,7 @@ from hawdb._hawdb import (
     __version__,
     capabilities,
     open,
+    probe_storage,
 )
 from hawdb._hawdb import exceptions
 
@@ -69,5 +70,6 @@ __all__ = [
     "connect",
     "exceptions",
     "open",
+    "probe_storage",
     "__version__",
 ]

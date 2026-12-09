@@ -124,10 +124,12 @@ pub fn encode_durable_text_with_work_context(
     match compression {
         DurableCompression::Zstd => {
             let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;
-            let mut encoder =
-                zstd::stream::write::Encoder::new(Vec::new(), DEFAULT_COMPRESSION_LEVEL).map_err(
-                    |error| HawDBError::Storage(format!("zstd compression failed: {error}")),
-                )?;
+            let mut encoder = crate::compression::Encoder::new_with_work_context(
+                Vec::new(),
+                DEFAULT_COMPRESSION_LEVEL,
+                work,
+            )
+            .map_err(|error| HawDBError::Storage(format!("zstd compression failed: {error}")))?;
             unit.finish();
             for block in text.as_bytes().chunks(64 * 1024) {
                 let unit = work.start_unit().map_err(HawDBError::from_storage_error)?;

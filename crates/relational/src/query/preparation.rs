@@ -265,6 +265,190 @@ pub(super) fn prepare_relational_select_with_snapshot(
     ))
 }
 
+pub(super) struct CachedBoundSelect {
+    pub(super) statement: SelectStatement,
+    pub(super) output_schema: QuerySchema,
+    pub(super) field_plan: crate::field_plan::RelationalFieldPlan,
+    pub(super) ordered_field_plan: Option<crate::field_plan::RelationalFieldPlan>,
+}
+
+pub(super) struct BorrowedPreparedSelect {
+    pub(super) bound: std::sync::Arc<CachedBoundSelect>,
+    pub(super) access_plan: PreparedRelationalAccessPlan,
+    pub(super) join_planning: hawdb_optimizer::RelationalJoinPlanningOutcome,
+    pub(super) execution: PreparedRelationalExecutionDescriptor,
+    pub(super) stage_timings: RelationalSqlStageTimings,
+}
+
+pub(super) fn is_cacheable_bound_select(select: &SelectStatement, parameters: &[Value]) -> bool {
+    select.vector_index().is_none()
+        && select.text_search().is_none()
+        && select.from.is_some()
+        && select.subquery_predicate.is_none()
+        && select.joins.is_empty()
+        && select.having.is_none()
+        && !super::projection_uses_non_aggregate_scalar_function(&select.projection)
+        && parameters.len() <= hawdb_sql::BoundPlanParamShape::MAX_PARAMS
+}
+
+pub(super) fn prepare_cached_bound_select_with_snapshot(
+    raw_select: &SelectStatement,
+    slot: &hawdb_sql::BoundRelationalPlanSlot,
+    parameters: &[Value],
+    state: &RelationalState,
+    read_modes: RelationalQueryReadModes<'_, impl RelationalQueryStoreReader>,
+    resources: RelationalQueryResourceContext<'_>,
+    initial_stage_timings: RelationalSqlStageTimings,
+) -> Result<(BorrowedPreparedSelect, RelationalQueryPlanningSnapshot)> {
+    let limits = resources.limits;
+    let prepare_started = Instant::now();
+    let mut current_state_bind_nanos = 0;
+    let schema_epoch = state.schema_epoch();
+    let param_shape = hawdb_sql::BoundPlanParamShape::from_parameters(parameters);
+    let bound = if let Some(cached) = param_shape
+        .and_then(|shape| slot.get(schema_epoch, shape))
+        .and_then(|any| any.downcast::<CachedBoundSelect>().ok())
+    {
+        // Always revalidate parameter-dependent scalar expressions on a hit so
+        // value-dependent checks (such as timestamp bounds or scalar coercion
+        // validation) stay identical to uncached preparation.
+        measure_nanos(&mut current_state_bind_nanos, || -> Result<()> {
+            validate_scalar_expressions(&cached.statement, parameters, state)
+        })?;
+        cached
+    } else {
+        let mut select = raw_select.clone();
+        crate::materialized_view::prepare_select(&mut select, state)?;
+        crate::literal_coercion::coerce_select(&mut select, state, parameters)?;
+        let output_schema =
+            measure_nanos(&mut current_state_bind_nanos, || -> Result<QuerySchema> {
+                reject_non_public_schema(select.from_table().schema.as_deref())?;
+                if state.table_schema(&select.from_table().name).is_none() {
+                    return Err(HawDBError::Semantic(format!(
+                        "unknown relational table {}",
+                        select.from_table().name
+                    )));
+                }
+                join_order::bind_from_scopes(&mut select, state)?;
+                super::having::validate_having(&select, parameters, state)?;
+                validate_scalar_expressions(&select, parameters, state)?;
+                for item in &select.order_by {
+                    resolve_relational_order_target(&select, item)?;
+                }
+                select_output_schema(&select, state)
+            })?;
+        let field_plan = plan_relational_field_plan(&select, state)?;
+        let ordered_field_plan = (!select.order_by.is_empty())
+            .then(|| plan_relational_execution_field_plan(&select, state, true))
+            .transpose()?;
+        let cached = std::sync::Arc::new(CachedBoundSelect {
+            statement: select,
+            output_schema,
+            field_plan,
+            ordered_field_plan,
+        });
+        if let Some(shape) = param_shape {
+            slot.set(
+                schema_epoch,
+                shape,
+                std::sync::Arc::clone(&cached) as std::sync::Arc<dyn std::any::Any + Send + Sync>,
+            );
+        }
+        cached
+    };
+    let select = &bound.statement;
+    let default_task = RuntimeTaskContext::default();
+    let snapshot = RelationalQueryRowPlanningSnapshot::open(
+        select,
+        state,
+        read_modes.row,
+        resources.task_context.unwrap_or(&default_task),
+    )?;
+    let index_runtime = crate::index_runtime::RelationalIndexRuntime::with_context(
+        read_modes.index,
+        limits.index_read,
+        crate::index_runtime::RelationalIndexRuntimeContext::new(
+            limits.index_read,
+            resources.task_context.unwrap_or(&default_task).clone(),
+        ),
+    );
+    let read_modes = read_modes
+        .with_cost_contexts(&snapshot.cost_contexts)
+        .with_index_runtime(&index_runtime);
+    let mut access_plan =
+        prepare_syntax_access_plan(select, parameters, state, read_modes, limits)?;
+    access_plan.finalize_physical_join_plan_with_cost_contexts(
+        select,
+        state,
+        read_modes.index,
+        &snapshot.cost_contexts,
+    )?;
+    let coverage_field_plan = if let Some(ordered_fields) = bound.ordered_field_plan.as_ref() {
+        let table = &select.from_table().name;
+        let schema = state
+            .table_schema(table)
+            .ok_or_else(|| HawDBError::Semantic(format!("unknown relational table {table}")))?;
+        ordered_fields.apply_access_coverage(
+            &mut access_plan.base_access.descriptor,
+            table,
+            schema,
+        )?;
+        ordered_fields
+    } else {
+        &bound.field_plan
+    };
+    access_plan.apply_physical_index_coverage_with_cost_contexts(
+        state,
+        coverage_field_plan,
+        &snapshot.cost_contexts,
+    )?;
+    let execution = PreparedRelationalExecutionDescriptor::prepare(select, &access_plan)?;
+    crate::physical_plan::validate_prepared_select_parts(
+        select,
+        &access_plan,
+        &execution,
+        &snapshot.cost_contexts,
+    )?;
+    let prepare_nanos = elapsed_nanos(prepare_started);
+    let syntax_order = vec![select.from_table().name.clone()];
+    let join_planning = if resources.join_planning.directive
+        == super::RelationalJoinPlanningDirective::SyntaxOrder
+    {
+        hawdb_optimizer::RelationalJoinPlanningOutcome::explicit_syntax_order(
+            syntax_order,
+            resources.join_planning.enumeration,
+        )
+    } else {
+        hawdb_optimizer::RelationalJoinPlanningOutcome::not_eligible(
+            hawdb_optimizer::RelationalJoinPlanningReason::NoJoin,
+            syntax_order,
+            resources.join_planning.enumeration,
+        )
+    };
+    let prepared = BorrowedPreparedSelect {
+        bound,
+        access_plan,
+        join_planning,
+        execution,
+        stage_timings: RelationalSqlStageTimings {
+            parse_nanos: initial_stage_timings.parse_nanos,
+            bind_nanos: initial_stage_timings
+                .bind_nanos
+                .saturating_add(current_state_bind_nanos),
+            plan_nanos: prepare_nanos.saturating_sub(current_state_bind_nanos),
+            execute_nanos: 0,
+        },
+    };
+    Ok((
+        prepared,
+        RelationalQueryPlanningSnapshot {
+            reader: snapshot.reader,
+            cost_contexts: snapshot.cost_contexts,
+            index_context: index_runtime.into_context(),
+        },
+    ))
+}
+
 pub(super) fn prepare_syntax_access_plan(
     select: &SelectStatement,
     parameters: &[Value],

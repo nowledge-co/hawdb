@@ -53,6 +53,7 @@ exec 3>&1 >"$log.body"
 trap 'cat "$log.body" >>"$log"; cat "$log.body" >&3; rm -f "$log.body"' EXIT
 if [[ "$name" == go ]]; then echo '--- PASS: TestNative (0.00s)'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == incomplete ]]; then echo 'running 19 tests'; exit 0; fi
+if [[ "${FAKE_NATIVE_MODE:-}" == incomplete-node && "$name" == retained-node ]]; then echo 'running 26 tests'; exit 0; fi
 if [[ "${FAKE_NATIVE_MODE:-}" == truncated ]]; then
   printf 'running 26 tests\ntest a ... ok\ntest b ... '
   exit 0
@@ -152,6 +153,17 @@ if ! grep -q 'without a complete positive Rust test summary' "$fixture/refuse-in
    [[ ! -s "$WINDOWS_NATIVE_RESULTS/retained-ffi-diagnostic/serial.json" ]]; then
   cat "$fixture/refuse-incomplete.log" >&2
   echo 'incomplete-output diagnostic did not produce the expected evidence' >&2
+  exit 1
+fi
+export WINDOWS_NATIVE_RESULTS="$fixture/refuse-incomplete-node"
+if FAKE_NATIVE_MODE=incomplete-node bash "$root/scripts/run-windows-native-bazel.sh" bindings >"$fixture/refuse-incomplete-node.log" 2>&1; then
+  echo 'native runner accepted incomplete retained-node output' >&2; exit 1
+fi
+if ! grep -q 'retained-node: Bazel returned success without a complete positive Rust test summary' "$fixture/refuse-incomplete-node.log" ||
+   [[ ! -s "$WINDOWS_NATIVE_RESULTS/retained-node-diagnostic/parallel.json" ]] ||
+   [[ ! -s "$WINDOWS_NATIVE_RESULTS/retained-node-diagnostic/serial.json" ]]; then
+  cat "$fixture/refuse-incomplete-node.log" >&2
+  echo 'retained-node diagnostic did not produce the expected evidence' >&2
   exit 1
 fi
 diagnostic_test="$root/scripts/diagnose-retained-ffi.test.py"

@@ -1665,6 +1665,93 @@ pub fn fail_next_manifest_sync_after_rename() {
 pub const STORAGE_VERSION: &str = "hawdb-storage-v1";
 /// Only the outer manifest advances; graph/checkpoint payload codecs remain v1.
 pub const MANIFEST_STORAGE_VERSION: &str = "hawdb-storage-v3";
+/// Oldest outer manifest revision readable by this binary.
+pub(crate) const MIN_SUPPORTED_MANIFEST_REVISION: u32 = 1;
+/// Outer manifest revision written by this binary (`MANIFEST_STORAGE_VERSION`).
+pub(crate) const CURRENT_MANIFEST_REVISION: u32 = 3;
+
+/// Validates a durable manifest's envelope (checksum, header, and `version`
+/// line) and returns its numeric `hawdb-storage-v<N>` revision without mutating
+/// any files.
+///
+/// Supported revisions (`1..=CURRENT_MANIFEST_REVISION`) are additionally
+/// checked with [`DurableManifest::decode`] so damaged fields fail closed.
+/// Intact manifests declaring an unsupported `hawdb-storage-v<N>` revision
+/// (such as `v0` or a future `v4+` that may introduce unknown fields) return
+/// `Ok(N)` so the caller can classify them as unsupported rather than corrupt.
+pub(crate) fn probe_manifest_revision(text: &str) -> Result<u32> {
+    let (body, checksum) = split_manifest_checksum(text).map_err(manifest_probe_integrity)?;
+    let actual = checksum_bytes(body.as_bytes());
+    if checksum != actual {
+        return Err(HawDBError::StorageIntegrity(format!(
+            "manifest checksum mismatch: expected {checksum}, got {actual}"
+        )));
+    }
+    let mut lines = body.lines();
+    if lines.next() != Some(MANIFEST_HEADER_V1) {
+        return Err(HawDBError::StorageIntegrity(
+            "manifest is missing the V1 format header".to_string(),
+        ));
+    }
+    let mut version_value: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((field, value)) = line.split_once('\t') else {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "invalid manifest line: {line}"
+            )));
+        };
+        if field == "version" {
+            if version_value.is_some() {
+                return Err(HawDBError::StorageIntegrity(
+                    "manifest has duplicate field: version".to_string(),
+                ));
+            }
+            if value.contains('\t') {
+                return Err(HawDBError::StorageIntegrity(format!(
+                    "invalid manifest version line: {line}"
+                )));
+            }
+            version_value = Some(value);
+        }
+    }
+    let version = version_value.ok_or_else(|| {
+        HawDBError::StorageIntegrity("manifest is missing required field: version".to_string())
+    })?;
+    let revision = parse_manifest_storage_revision(version)?;
+    if (MIN_SUPPORTED_MANIFEST_REVISION..=CURRENT_MANIFEST_REVISION).contains(&revision) {
+        DurableManifest::decode(text).map_err(manifest_probe_integrity)?;
+    }
+    Ok(revision)
+}
+
+fn parse_manifest_storage_revision(version: &str) -> Result<u32> {
+    let Some(digits) = version.strip_prefix(STORAGE_VERSION_PREFIX) else {
+        return Err(HawDBError::StorageIntegrity(format!(
+            "malformed storage manifest version: {version}"
+        )));
+    };
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return Err(HawDBError::StorageIntegrity(format!(
+            "malformed storage manifest version: {version}"
+        )));
+    }
+    digits.parse::<u32>().map_err(|_| {
+        HawDBError::StorageIntegrity(format!("storage manifest version exceeds u32: {version}"))
+    })
+}
+
+fn manifest_probe_integrity(error: HawDBError) -> HawDBError {
+    match error {
+        HawDBError::Storage(message) => HawDBError::StorageIntegrity(message),
+        other => other,
+    }
+}
 
 fn validate_manifest_storage_version(version: &str) -> Result<u16> {
     if version == MANIFEST_STORAGE_VERSION {

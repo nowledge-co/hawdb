@@ -71,7 +71,6 @@ pub mod column_group;
 #[doc(hidden)]
 pub mod compression;
 pub mod config;
-#[doc(hidden)]
 pub mod consistency;
 #[doc(hidden)]
 pub mod consumer_allocation;
@@ -98,6 +97,9 @@ pub mod graph_index;
 pub mod graph_index_metrics;
 #[doc(hidden)]
 pub mod graph_overlay;
+#[doc(hidden)]
+#[cfg(test)]
+mod storage_perf_2204_tests;
 pub use hawdb_core::ids;
 pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 mod immutable_files;
@@ -122,6 +124,7 @@ pub mod power_loss;
 #[doc(hidden)]
 pub mod predicate;
 pub mod pressure;
+pub mod probe;
 pub mod projection;
 mod reader_failure;
 #[doc(hidden)]

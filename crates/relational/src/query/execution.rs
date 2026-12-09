@@ -65,7 +65,51 @@ pub(super) fn execute_select_timed<'state>(
     subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
 ) -> Result<RelationalQueryOutput> {
     let started = Instant::now();
-    let mut output = execute_select_with_filter(prepared, parameters, execution, subquery_filter)?;
+    let mut output = execute_select_parts_with_filter(
+        PreparedSelectParts {
+            select: &prepared.statement,
+            output_schema: &prepared.output_schema,
+            access_plan: &prepared.access_plan,
+            join_planning: &prepared.join_planning,
+            execution: &prepared.execution,
+            cached_field_plan: None,
+        },
+        parameters,
+        execution,
+        subquery_filter,
+    )?;
+    output.stage_timings = prepared.stage_timings;
+    output.stage_timings.execute_nanos = elapsed_nanos(started);
+    Ok(output)
+}
+
+pub(super) fn execute_borrowed_select_timed<'state>(
+    prepared: &'state super::preparation::BorrowedPreparedSelect,
+    parameters: &[Value],
+    execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
+) -> Result<RelationalQueryOutput> {
+    let started = Instant::now();
+    let cached_field_plan = if prepared.execution.mode
+        == PreparedRelationalExecutionMode::StreamingProjection
+        && !prepared.bound.statement.order_by.is_empty()
+    {
+        prepared.bound.ordered_field_plan.as_ref()
+    } else {
+        Some(&prepared.bound.field_plan)
+    };
+    let mut output = execute_select_parts_with_filter(
+        PreparedSelectParts {
+            select: &prepared.bound.statement,
+            output_schema: &prepared.bound.output_schema,
+            access_plan: &prepared.access_plan,
+            join_planning: &prepared.join_planning,
+            execution: &prepared.execution,
+            cached_field_plan,
+        },
+        parameters,
+        execution,
+        None,
+    )?;
     output.stage_timings = prepared.stage_timings;
     output.stage_timings.execute_nanos = elapsed_nanos(started);
     Ok(output)
@@ -77,25 +121,49 @@ pub(super) fn execute_select<'state>(
     parameters: &[Value],
     execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
 ) -> Result<RelationalQueryOutput> {
-    execute_select_with_filter(prepared, parameters, execution, None)
+    execute_select_parts_with_filter(
+        PreparedSelectParts {
+            select: &prepared.statement,
+            output_schema: &prepared.output_schema,
+            access_plan: &prepared.access_plan,
+            join_planning: &prepared.join_planning,
+            execution: &prepared.execution,
+            cached_field_plan: None,
+        },
+        parameters,
+        execution,
+        None,
+    )
 }
 
-fn execute_select_with_filter<'state>(
-    prepared: &'state PreparedRelationalSelect,
+struct PreparedSelectParts<'state> {
+    select: &'state hawdb_sql::SelectStatement,
+    output_schema: &'state hawdb_executor::QuerySchema,
+    access_plan: &'state crate::physical_plan::PreparedRelationalAccessPlan,
+    join_planning: &'state hawdb_optimizer::RelationalJoinPlanningOutcome,
+    execution: &'state crate::physical_plan::PreparedRelationalExecutionDescriptor,
+    cached_field_plan: Option<&'state crate::field_plan::RelationalFieldPlan>,
+}
+
+fn execute_select_parts_with_filter<'state>(
+    prepared: PreparedSelectParts<'state>,
     parameters: &[Value],
     execution: AdmittedRelationalExecution<'state, '_, impl RelationalQueryStoreReader>,
     subquery_filter: Option<&super::RelationalSubqueryFilter<'_>>,
 ) -> Result<RelationalQueryOutput> {
-    let select = &prepared.statement;
-    let output_schema = &prepared.output_schema;
-    let join_planning = &prepared.join_planning;
+    let select = prepared.select;
+    let output_schema = prepared.output_schema;
+    let join_planning = prepared.join_planning;
     let default_cost_contexts = RelationalJoinCostContexts::default();
     let cost_contexts = execution
         .planning_snapshot
         .as_ref()
         .map_or(&default_cost_contexts, |snapshot| &snapshot.cost_contexts);
     let operator_cardinality_profiles =
-        planned_operator_cardinality_profiles_with_cost_contexts(prepared, cost_contexts)?;
+        crate::physical_plan::planned_tree_operator_cardinality_profiles_with_cost_contexts(
+            prepared.access_plan.physical_join_plan()?,
+            cost_contexts,
+        )?;
     let AdmittedRelationalExecution {
         state,
         index_read_mode,
@@ -119,7 +187,7 @@ fn execute_select_with_filter<'state>(
         .clone()
         .unwrap_or_else(|| select.from_table().name.clone());
     let base_access = &prepared.access_plan.base_access;
-    let (access_path, join_access_paths) = prepared_access_descriptors(&prepared.access_plan);
+    let (access_path, join_access_paths) = prepared_access_descriptors(prepared.access_plan);
     let mut planned_joins = Vec::with_capacity(select.joins.len());
     for (index, (join, join_access)) in select
         .joins
@@ -148,12 +216,15 @@ fn execute_select_with_filter<'state>(
     }
     let default_task = hawdb_core::RuntimeTaskContext::default();
     let row_task = task_context.unwrap_or(&default_task);
-    let field_plan = plan_relational_execution_field_plan(
-        select,
-        state,
-        prepared.execution.mode == PreparedRelationalExecutionMode::StreamingProjection
-            && !select.order_by.is_empty(),
-    )?;
+    let field_plan = match prepared.cached_field_plan {
+        Some(cached) => cached.clone(),
+        None => plan_relational_execution_field_plan(
+            select,
+            state,
+            prepared.execution.mode == PreparedRelationalExecutionMode::StreamingProjection
+                && !select.order_by.is_empty(),
+        )?,
+    };
     let (row_runtime, index_context) = match planning_snapshot {
         Some(snapshot) => (
             row_read_mode.open_runtime_with_snapshot(

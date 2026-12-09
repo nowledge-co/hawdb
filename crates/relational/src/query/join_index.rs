@@ -158,6 +158,29 @@ pub(super) fn flush_batched_index_join_rows<'a>(
     let schema = state.table_schema(&right_relation.table).ok_or_else(|| {
         HawDBError::Semantic(format!("unknown relational table {}", right_relation.table))
     })?;
+    right_relation
+        .output_schema
+        .ensure_matches(std::iter::once(
+            crate::physical_plan::RelationalPhysicalOutputBindingRef {
+                binding: right_relation.binding,
+                table: right_relation.table.as_str(),
+                qualifier: right_relation.qualifier.as_str(),
+            },
+        ))?;
+    let bound_pushed = right_relation
+        .pushed_predicates
+        .iter()
+        .map(|predicate| {
+            crate::predicate::BoundStreamingPredicate::bind(
+                predicate,
+                parameters,
+                schema,
+                &right_relation.table,
+                &right_relation.qualifier,
+            )
+        })
+        .collect::<Result<Vec<_>>>()
+        .ok();
     let mut candidates = BTreeMap::<RelationalKey, Vec<BoundRow<'a>>>::new();
     for (probe_key, locators) in locators_by_probe {
         let mut rows = Vec::with_capacity(locators.len());
@@ -187,6 +210,19 @@ pub(super) fn flush_batched_index_join_rows<'a>(
                     right_relation.table, locator.primary_key
                 )));
             };
+            if let Some(pushed) = bound_pushed.as_deref() {
+                let row_ref = row.as_ref();
+                let mut keep = true;
+                for predicate in pushed {
+                    if predicate.truth_with(&|ordinal| row_ref.value(ordinal))? != Some(true) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    continue;
+                }
+            }
             let bound = BoundRow {
                 bindings: vec![Binding {
                     binding: right_relation.binding,
@@ -196,9 +232,18 @@ pub(super) fn flush_batched_index_join_rows<'a>(
                     row: Some(row),
                 }],
             };
-            right_relation
-                .output_schema
-                .ensure_matches(bound.schema_bindings())?;
+            if bound_pushed.is_none() && !right_relation.pushed_predicates.is_empty() {
+                let mut keep = true;
+                for predicate in &right_relation.pushed_predicates {
+                    if predicate_truth(predicate, &bound, parameters)? != Some(true) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if !keep {
+                    continue;
+                }
+            }
             let bytes = bound_row_resident_bytes(&bound);
             if batch_tracker.would_exceed(bytes) {
                 return Err(HawDBError::Execution(format!(

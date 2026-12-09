@@ -1070,6 +1070,10 @@ impl Database {
         restore_storage_backup(backup, destination)
     }
 
+    pub fn probe_storage(path: impl AsRef<Path>) -> Result<StorageProbe> {
+        probe_storage(path)
+    }
+
     /// Shadow write-amplification evidence of the most recent checkpoint,
     /// `None` while `graph_columnar_shadow_checkpoint` is off or before the first
     /// derived shadow checkpoint.

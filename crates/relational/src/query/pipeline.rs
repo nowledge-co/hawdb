@@ -310,38 +310,81 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
     visit: &mut dyn FnMut(BoundRow<'a>) -> Result<bool>,
 ) -> Result<bool> {
     match node {
-        RelationalPhysicalJoinNode::Relation(relation) => visit_tree_relation_entries(
-            state,
-            index_runtime,
-            row_runtime,
-            relation,
-            outer,
-            &mut |row| {
-                if relation.binding == profiled_base_binding {
-                    pipeline
-                        .borrow_mut()
-                        .account_operator_row(RelationalOperatorId::from_plan_index(0))?;
-                } else if matches!(relation.access, RelationalPhysicalAccess::Base(_)) {
-                    pipeline.borrow_mut().account_unprofiled_row()?;
-                }
-                let schema = state.table_schema(&relation.table).ok_or_else(|| {
-                    HawDBError::Semantic(format!("unknown relational table {}", relation.table))
-                })?;
-                let bound = BoundRow {
-                    bindings: vec![Binding {
-                        binding: relation.binding,
-                        table: &relation.table,
-                        qualifier: &relation.qualifier,
-                        schema,
-                        row: Some(row),
-                    }],
-                };
+        RelationalPhysicalJoinNode::Relation(relation) => {
+            let schema = state.table_schema(&relation.table).ok_or_else(|| {
+                HawDBError::Semantic(format!("unknown relational table {}", relation.table))
+            })?;
+            relation.output_schema.ensure_matches(std::iter::once(
+                crate::physical_plan::RelationalPhysicalOutputBindingRef {
+                    binding: relation.binding,
+                    table: relation.table.as_str(),
+                    qualifier: relation.qualifier.as_str(),
+                },
+            ))?;
+            let bound_pushed = if relation.pushed_predicates.is_empty() {
+                Some(Vec::new())
+            } else {
                 relation
-                    .output_schema
-                    .ensure_matches(bound.schema_bindings())?;
-                visit(bound)
-            },
-        ),
+                    .pushed_predicates
+                    .iter()
+                    .map(|predicate| {
+                        crate::predicate::BoundStreamingPredicate::bind(
+                            predicate,
+                            parameters,
+                            schema,
+                            &relation.table,
+                            &relation.qualifier,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .ok()
+            };
+            visit_tree_relation_entries(
+                state,
+                index_runtime,
+                row_runtime,
+                relation,
+                outer,
+                &mut |row| {
+                    if relation.binding == profiled_base_binding {
+                        pipeline
+                            .borrow_mut()
+                            .account_operator_row(RelationalOperatorId::from_plan_index(0))?;
+                    } else if matches!(relation.access, RelationalPhysicalAccess::Base(_)) {
+                        pipeline.borrow_mut().account_unprofiled_row()?;
+                    }
+                    if let Some(pushed) = bound_pushed.as_deref()
+                        && !pushed.is_empty()
+                    {
+                        let row_ref = row.as_ref();
+                        for predicate in pushed {
+                            if predicate.truth_with(&|ordinal| row_ref.value(ordinal))?
+                                != Some(true)
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    let bound = BoundRow {
+                        bindings: vec![Binding {
+                            binding: relation.binding,
+                            table: &relation.table,
+                            qualifier: &relation.qualifier,
+                            schema,
+                            row: Some(row),
+                        }],
+                    };
+                    if bound_pushed.is_none() {
+                        for predicate in &relation.pushed_predicates {
+                            if predicate_truth(predicate, &bound, parameters)? != Some(true) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    visit(bound)
+                },
+            )
+        }
         RelationalPhysicalJoinNode::Join {
             operator_id,
             kind,
@@ -465,6 +508,26 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     ));
             }
 
+            let expected_bindings: Vec<_> = left
+                .output_schema()
+                .bindings
+                .iter()
+                .chain(right.output_schema().bindings.iter())
+                .map(
+                    |binding| crate::physical_plan::RelationalPhysicalOutputBindingRef {
+                        binding: binding.binding,
+                        table: binding.table.as_str(),
+                        qualifier: binding.qualifier.as_str(),
+                    },
+                )
+                .collect();
+            output_schema.ensure_matches(expected_bindings.into_iter())?;
+            let bound_join_predicates = bind_multi_predicates_for_output_schema(
+                predicates,
+                parameters,
+                output_schema,
+                state,
+            );
             let null_right = (*kind == SqlJoinKind::Left)
                 .then(|| null_extended_tree_row(right, state))
                 .transpose()?;
@@ -484,12 +547,25 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                         pipeline.borrow_mut().account_candidate_work()?;
                         let mut combined = left_row.clone();
                         combined.bindings.extend(right_row.bindings);
-                        for predicate in predicates {
-                            if predicate_truth(predicate, &combined, parameters)? != Some(true) {
-                                return Ok(true);
+                        if let Some(bound_predicates) = bound_join_predicates.as_deref() {
+                            for predicate in bound_predicates {
+                                if predicate.truth_multi(&|binding_idx, ordinal| {
+                                    combined.bindings[binding_idx]
+                                        .value(ordinal)
+                                        .map(hawdb_storage::relational::RelationalValue::as_ref)
+                                })? != Some(true)
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        } else {
+                            for predicate in predicates {
+                                if predicate_truth(predicate, &combined, parameters)? != Some(true)
+                                {
+                                    return Ok(true);
+                                }
                             }
                         }
-                        output_schema.ensure_matches(combined.schema_bindings())?;
                         matched = true;
                         pipeline.borrow_mut().account_operator_row(*operator_id)?;
                         visit(combined)
@@ -524,7 +600,6 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     if !matched && let Some(null_right) = &null_right {
                         let mut combined = left_row;
                         combined.bindings.extend(null_right.bindings.clone());
-                        output_schema.ensure_matches(combined.schema_bindings())?;
                         pipeline.borrow_mut().account_operator_row(*operator_id)?;
                         return visit(combined);
                     }
@@ -557,6 +632,14 @@ pub(super) fn visit_relational_rows<'a>(
     pipeline.begin_operator_pipeline();
     if let Some(execution) = tree_execution {
         let profiled_base_binding = execution.tree.root.first_relation().binding;
+        let bound_selection = select.selection.as_ref().and_then(|selection| {
+            bind_multi_predicate_for_output_schema(
+                selection,
+                parameters,
+                execution.tree.root.output_schema(),
+                state,
+            )
+        });
         let fully_consumed = {
             let tree_pipeline = RefCell::new(&mut *pipeline);
             visit_prepared_physical_join_plan_node(
@@ -570,7 +653,16 @@ pub(super) fn visit_relational_rows<'a>(
                 index_runtime,
                 row_runtime,
                 &mut |row| {
-                    if select
+                    if let Some(bound_selection) = bound_selection.as_ref() {
+                        if bound_selection.truth_multi(&|binding_idx, ordinal| {
+                            row.bindings[binding_idx]
+                                .value(ordinal)
+                                .map(hawdb_storage::relational::RelationalValue::as_ref)
+                        })? != Some(true)
+                        {
+                            return Ok(true);
+                        }
+                    } else if select
                         .selection
                         .as_ref()
                         .map(|selection| predicate_truth(selection, &row, parameters))
@@ -732,6 +824,43 @@ pub(super) fn visit_joined_row<'a>(
         );
     }
     Ok(true)
+}
+
+fn bind_multi_predicate_for_output_schema(
+    predicate: &hawdb_sql::SqlPredicate,
+    parameters: &[Value],
+    output_schema: &crate::physical_plan::RelationalPhysicalOutputSchema,
+    state: &RelationalState,
+) -> Option<crate::predicate::BoundStreamingPredicate> {
+    let mut relations = Vec::with_capacity(output_schema.bindings.len());
+    for binding in output_schema.bindings.iter() {
+        let schema = state.table_schema(&binding.table)?;
+        relations.push((schema, binding.table.as_str(), binding.qualifier.as_str()));
+    }
+    crate::predicate::BoundStreamingPredicate::bind_multi(predicate, parameters, &relations).ok()
+}
+
+fn bind_multi_predicates_for_output_schema(
+    predicates: &[hawdb_sql::SqlPredicate],
+    parameters: &[Value],
+    output_schema: &crate::physical_plan::RelationalPhysicalOutputSchema,
+    state: &RelationalState,
+) -> Option<Vec<crate::predicate::BoundStreamingPredicate>> {
+    if predicates.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut relations = Vec::with_capacity(output_schema.bindings.len());
+    for binding in output_schema.bindings.iter() {
+        let schema = state.table_schema(&binding.table)?;
+        relations.push((schema, binding.table.as_str(), binding.qualifier.as_str()));
+    }
+    predicates
+        .iter()
+        .map(|predicate| {
+            crate::predicate::BoundStreamingPredicate::bind_multi(predicate, parameters, &relations)
+        })
+        .collect::<Result<Vec<_>>>()
+        .ok()
 }
 
 pub(super) fn typed_row_set_locator(row: &BoundRow<'_>) -> Result<RelationalRowSetLocator> {
