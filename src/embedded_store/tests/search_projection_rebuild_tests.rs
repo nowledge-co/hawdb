@@ -4,15 +4,19 @@
 //! Bounded rebuild of an incremental search projection from the graph (#1738).
 
 use super::*;
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 use crate::search::{
-    SearchDocumentSetDigest, SearchEmbeddingManifest, SearchOutOfCoreGenerationWriter,
-    SearchProjectionKind, SearchProjectionRow, SearchProjectionScanBudget, SearchRebuildOptions,
+    SearchDocumentSetDigest, SearchOutOfCoreGenerationWriter, SearchProjectionScanBudget,
+    SearchRebuildOptions,
 };
+use crate::search::{SearchEmbeddingManifest, SearchProjectionKind, SearchProjectionRow};
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+use crate::SearchProjectionCatchUpReport;
 use crate::{
     DatabaseReadTransaction, GraphOnlySearchProjectionRebuild, IncrementalSearchMaintenanceOptions,
-    Result, RuntimeCancellationToken, RuntimeTaskContext, SearchProjectionCatchUpReport,
-    SearchProjectionRebuildOptions, SearchProjectionRebuildPhase, SearchProjectionRebuildProgress,
-    SearchProjectionRebuildRefusal, SearchProjectionRebuildReport, SearchProjectionRebuildSource,
+    Result, RuntimeCancellationToken, RuntimeTaskContext, SearchProjectionRebuildOptions,
+    SearchProjectionRebuildPhase, SearchProjectionRebuildProgress, SearchProjectionRebuildRefusal,
+    SearchProjectionRebuildReport, SearchProjectionRebuildSource,
 };
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -204,6 +208,7 @@ fn old_library(name: &str, memories: usize) -> (PathBuf, EmbeddedStoreHandle, Da
     (root, handle, config)
 }
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn digest(path: &Path) -> SearchDocumentSetDigest {
     let reader = crate::SearchOutOfCoreReader::open(path).unwrap();
     let mut digest = SearchDocumentSetDigest::default();
@@ -228,6 +233,7 @@ fn digest(path: &Path) -> SearchDocumentSetDigest {
 /// rebuild's documents, given the host's embeddings except `unhydrated`
 /// (written after the rebuild epoch and maintained only by graph catch-up),
 /// pushed in ID order through the ordered out-of-core writer.
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn fresh_build(handle: &EmbeddedStoreHandle, path: &Path, unhydrated: &[&str]) {
     let resident_path = path.with_extension("resident");
     let mut index = SearchIndex::open(&resident_path).unwrap();
@@ -271,8 +277,10 @@ fn fresh_build(handle: &EmbeddedStoreHandle, path: &Path, unhydrated: &[&str]) {
     std::fs::remove_dir_all(resident_path).unwrap();
 }
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 type Ranked = Vec<(String, u64, u64)>;
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn query_results(handle: &EmbeddedStoreHandle) -> Vec<(&'static str, Ranked)> {
     let query = embedding_for("memory:m0003");
     [
@@ -328,6 +336,7 @@ fn stage_names(root: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
 fn catch_up(handle: &EmbeddedStoreHandle) -> Result<SearchProjectionCatchUpReport> {
     handle.catch_up_search_projection_with_batch_hydrator(64, 64, 64, |_, _| {
         Ok(SearchProjectionRelationalDelta::default())

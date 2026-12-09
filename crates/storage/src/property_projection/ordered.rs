@@ -704,14 +704,9 @@ fn walk_entries(
         let offset = cursor.offset;
         let length = cursor.read_u32()? as usize;
         let value = cursor.read_exact(length)?;
-        if value.len() < 5
+        if value.len() < 2
             || value[0] != 5
-            || u32::from_le_bytes(
-                value[1..5]
-                    .try_into()
-                    .expect("checked composite list header"),
-            ) as usize
-                != arity
+            || read_varint_u32_prefix(&value[1..]).is_none_or(|len| len as usize != arity)
         {
             return Err(PersistentPropertyProjectionError::Corrupt(
                 "ordered block key has invalid composite arity".into(),
@@ -726,6 +721,25 @@ fn walk_entries(
         ));
     }
     Ok(())
+}
+
+fn read_varint_u32_prefix(bytes: &[u8]) -> Option<u32> {
+    let mut value = 0u32;
+    let mut shift = 0u32;
+    for &byte in bytes {
+        if shift == 28 && byte > 0x0f {
+            return None;
+        }
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 32 {
+            return None;
+        }
+    }
+    None
 }
 
 fn block_cursor<'a>(

@@ -61,6 +61,7 @@ _CARGO_WORKSPACE_PACKAGES = [
     "crates/sql",
     "crates/sql-syntax",
     "crates/storage",
+    "crates/storage-contracts",
     "crates/system-sql",
     "crates/telemetry",
     "crates/util",
@@ -97,6 +98,26 @@ sh_test(
     size = "small",
     srcs = ["scripts/check-cargo-bazel-package-parity.test.sh"],
     data = ["scripts/check-cargo-bazel-package-parity.sh"],
+)
+
+sh_test(
+    name = "storage_neutral_deps_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.py"],
+    data = [
+        "BUILD.bazel",
+        "Cargo.lock",
+    ] + [
+        "//%s:BUILD.bazel" % package
+        for package in _CARGO_WORKSPACE_PACKAGES
+    ],
+)
+
+sh_test(
+    name = "storage_neutral_deps_script_test",
+    size = "small",
+    srcs = ["scripts/check-storage-neutral-deps.test.py"],
+    data = ["scripts/check-storage-neutral-deps.py"],
 )
 
 sh_test(
@@ -137,6 +158,7 @@ sh_test(
         "docs/query-limit-reports.json",
         "//crates/core:query_limit_inventory_sources",
         "//crates/executor:query_limit_inventory_sources",
+        "//crates/plan-cypher:query_limit_inventory_sources",
         "//crates/search:query_limit_inventory_sources",
         "//crates/relational:query_limit_inventory_sources",
         "//crates/vector-projection:query_limit_inventory_sources",
@@ -242,6 +264,8 @@ _HAWDB_COMPILE_DATA = [
     "tests/fixtures/standalone_create_index_wal_v3.bundle.zst",
     "tests/fixtures/partial_index_v4.bundle.zst",
     "tests/fixtures/covering_index_v5.bundle.zst",
+    "tests/fixtures/v9_branch_graph_and_mailbox_checkpointed.bundle.zst",
+    "tests/fixtures/v9_branch_graph_and_mailbox_mixed_wal.bundle.zst",
 ]
 
 _HAWDB_COMMON_BASE_DEPS = [
@@ -317,7 +341,7 @@ _HAWDB_DEFAULT_FEATURES = windows_native_features(
 
 rust_library(
     name = "hawdb",
-    version = "0.45.0",
+    version = "0.46.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = _HAWDB_DEFAULT_FEATURES,
@@ -334,7 +358,7 @@ rust_library(
 # Matches `--no-default-features --features full-text-search` for embedded hosts.
 rust_library(
     name = "hawdb_graph_text",
-    version = "0.45.0",
+    version = "0.46.0",
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
     crate_features = ["full-text-search"],
@@ -349,7 +373,7 @@ rust_library(
 # Matches `hawdb = { default-features = false }` for dependency-boundary checks.
 rust_library(
     name = "hawdb_minimal",
-    version = "0.45.0",
+    version = "0.46.0",
     crate_features = windows_native_features("hawdb", []),
     crate_name = "hawdb",
     crate_root = "src/lib.rs",
@@ -928,6 +952,7 @@ test_suite(
         ":hawdb_acl_capability_tests",
         ":hawdb_minimal_native_vector_boundary_test",
         ":hawdb_pgq_create_binder_tests",
+        ":hawdb_explain_public_api_compat_tests",
         ":hawdb_fallible_search_contract_tests",
         ":hawdb_fallible_search_contract_minimal_tests",
         ":hawdb_logical_dump_tests",
@@ -1031,6 +1056,21 @@ rust_test(
     srcs = ["tests/pgq_create_binder.rs"],
     edition = "2024",
     deps = [":hawdb"],
+)
+
+# Downstream compile-compatibility checks across the root facade and
+# storage-neutral/re-exported contracts.
+rust_test(
+    name = "hawdb_explain_public_api_compat_tests",
+    crate_root = "tests/explain_public_api_compat.rs",
+    srcs = ["tests/explain_public_api_compat.rs"],
+    edition = "2024",
+    deps = [
+        ":hawdb",
+        "//crates/executor:hawdb_executor",
+        "//crates/explain:hawdb_explain",
+        "//crates/storage:hawdb_storage",
+    ],
 )
 
 # External embedded-library consumer for the host-owned RSS policy contract.

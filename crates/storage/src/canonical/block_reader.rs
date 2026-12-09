@@ -94,7 +94,7 @@ impl BlockSegmentSource {
             });
         }
         let mut bytes = Vec::with_capacity(expected_len);
-        bytes.extend_from_slice(b"SKNSEG01");
+        bytes.extend_from_slice(super::SEGMENT_MAGIC);
         bytes.push(segment_tag(descriptor.kind));
         bytes.extend_from_slice(&self.generation.to_le_bytes());
         bytes.extend_from_slice(&descriptor.segment_id.to_le_bytes());

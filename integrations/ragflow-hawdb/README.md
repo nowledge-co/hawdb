@@ -279,9 +279,11 @@ it, and entity resolution is lost until it runs again.
   traversal holds three entities and two relations in one, so the store
   refuses an entity that would store more than 4 MiB (`MAX_ENTITY_BYTES`) and
   a relation above 1 MiB (`MAX_RELATION_BYTES`), counting UTF-8 bytes.
-- HawDB refuses a transaction whose WAL record exceeds 16 MiB or that takes
-  more than 100,000 version entries. A merge, a document removal, or a single
-  entity or relation edit that needs more fails without writing anything.
+- HawDB splits multi-operation transactions larger than one 16 MiB WAL record
+  across atomic WAL chunks, and refuses any single WAL operation above 16 MiB
+  or any transaction that takes more than 100,000 version entries. A merge, a
+  document removal, or a single entity or relation edit that exceeds those
+  limits fails without writing anything.
   `apply_change`, which writes entity resolution, `import_graph` and `clear`
   split a larger edit over several transactions. Calling `apply_change` again
   with the same arguments completes it. An import that stops partway is

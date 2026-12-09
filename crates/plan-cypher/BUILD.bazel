@@ -7,6 +7,11 @@ test_suite(
     name = "presubmit_tests",
 )
 
+filegroup(
+    name = "query_limit_inventory_sources",
+    srcs = glob(["src/**/*.rs"]),
+)
+
 rust_library(
     name = "hawdb_plan_cypher",
     crate_name = "hawdb_plan_cypher",

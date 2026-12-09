@@ -139,6 +139,7 @@ fn export_into(
         counts.table_rows +=
             export_table_rows(source, schema, table, ordinal, sink, options, &mut files)?;
     }
+    store.ensure_graph_data_available()?;
     let (nodes, relationships) = export_graph(catalog, store, sink, options, &mut files)?;
     counts.nodes = nodes;
     counts.relationships = relationships;

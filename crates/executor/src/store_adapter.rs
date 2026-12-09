@@ -82,6 +82,10 @@ impl GraphExecutionRead for GraphStore {
         GraphStore::is_out_of_core(self)
     }
 
+    fn ensure_graph_data_available(&self) -> Result<()> {
+        GraphStore::ensure_graph_data_available(self)
+    }
+
     fn projected_node_owned_admitted(
         &self,
         id: NodeId,

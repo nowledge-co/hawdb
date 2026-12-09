@@ -71,6 +71,10 @@ impl<'a, S: ExecutionStore> ExecutionResources<'a, S> {
             external,
         }
     }
+
+    pub(super) fn store(&self) -> &S {
+        self.access.read().1
+    }
 }
 
 fn record_process_memory(
