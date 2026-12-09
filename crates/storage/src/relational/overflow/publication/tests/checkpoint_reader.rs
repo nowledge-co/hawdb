@@ -173,10 +173,10 @@ fn checkpoint_units_overflow_encoded_reads_match_complete_bytes_and_each_unit_ca
         };
         assert_eq!(encoded.as_slice(), original.as_ref());
         let blocks = encoded.len().div_ceil(64 * 1024);
-        assert_eq!(probe.io_waves.load(Ordering::SeqCst), blocks + 3);
+        assert_eq!(probe.io_waves.load(Ordering::SeqCst), blocks + 2);
         assert_eq!(probe.peak_units.load(Ordering::SeqCst), 1);
         let units = probe.completed.load(Ordering::SeqCst);
-        assert_eq!(units, blocks * 3 + 7);
+        assert_eq!(units, blocks * 3 + 6);
         probe.assert_released(&local);
         for stop in 1..=units {
             let probe = Arc::new(CheckpointWorkProbe::default());
@@ -201,7 +201,7 @@ fn checkpoint_units_overflow_encoded_reads_match_complete_bytes_and_each_unit_ca
             );
             retry.assert_released(&local);
         }
-        for stop in 1..=blocks + 3 {
+        for stop in 1..=blocks + 2 {
             let probe = Arc::new(CheckpointWorkProbe::default());
             probe.cancel_on_io_wave.store(stop, Ordering::SeqCst);
             let error = reader

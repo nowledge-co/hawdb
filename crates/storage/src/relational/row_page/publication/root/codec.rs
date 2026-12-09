@@ -14,6 +14,7 @@
 
 use super::ROOT_DESCRIPTOR_BINDING_OFFSET;
 use crate::file_io::File;
+use crate::io::read_exact_at;
 use crate::relational::row_page::publication::{
     durability, RelationalRowPageIntegrity, RelationalRowPagePublicationConfig,
     RelationalRowPagePublicationError, RelationalRowPageRootDescriptor,
@@ -21,7 +22,6 @@ use crate::relational::row_page::publication::{
 };
 use crate::relational::RelationalRowPageId;
 use hawdb_integrity::{IntegrityHasher, Sha256Digest};
-use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU64;
 
 pub(in crate::relational::row_page::publication) const ROOT_DESCRIPTOR_BYTES: usize = 136;
@@ -29,6 +29,16 @@ pub(in crate::relational::row_page::publication) const ROOT_DESCRIPTOR_BYTES: us
 pub(in crate::relational::row_page::publication) fn read_descriptor(
     descriptors: &mut File,
     keys: &mut File,
+    ordinal: u64,
+    manifest: &RelationalRowPageRootManifest,
+    config: RelationalRowPagePublicationConfig,
+) -> Result<RelationalRowPageRootDescriptor, RelationalRowPagePublicationError> {
+    read_descriptor_at(descriptors, keys, ordinal, manifest, config)
+}
+
+pub(in crate::relational::row_page::publication) fn read_descriptor_at(
+    descriptors: &File,
+    keys: &File,
     ordinal: u64,
     manifest: &RelationalRowPageRootManifest,
     config: RelationalRowPagePublicationConfig,
@@ -46,30 +56,12 @@ pub(in crate::relational::row_page::publication) fn read_descriptor(
                 "row-page descriptor offset overflow".to_string(),
             )
         })?;
-    descriptors
-        .seek(SeekFrom::Start(descriptor_offset))
-        .map_err(durability("seek row-page root descriptor"))?;
     let mut encoded = [0u8; ROOT_DESCRIPTOR_BYTES];
-    descriptors
-        .read_exact(&mut encoded)
+    read_exact_at(descriptors, &mut encoded, descriptor_offset)
         .map_err(durability("read row-page root descriptor"))?;
     let wire = WireDescriptor::decode(&encoded);
-    let lower_bound = read_key(
-        keys,
-        wire.lower_offset,
-        wire.lower_len,
-        manifest.root_key_artifact.encoded_len,
-        config,
-        "lower",
-    )?;
-    let upper_bound = read_key(
-        keys,
-        wire.upper_offset,
-        wire.upper_len,
-        manifest.root_key_artifact.encoded_len,
-        config,
-        "upper",
-    )?;
+    let (lower_bound, upper_bound) =
+        read_key_bounds(keys, &wire, manifest.root_key_artifact.encoded_len, config)?;
     let mut hasher = IntegrityHasher::new();
     hasher.update(&manifest.generation.to_le_bytes());
     hasher.update(&ordinal.to_le_bytes());
@@ -132,14 +124,13 @@ pub(in crate::relational::row_page::publication) fn read_descriptor(
     Ok(descriptor)
 }
 
-fn read_key(
-    file: &mut File,
+fn validate_key_slice(
     offset: u64,
     len: u32,
     artifact_len: u64,
     config: RelationalRowPagePublicationConfig,
     bound: &str,
-) -> Result<Vec<u8>, RelationalRowPagePublicationError> {
+) -> Result<usize, RelationalRowPagePublicationError> {
     let len = len as usize;
     if len == 0 || len > config.page_limits.max_key_bytes.get() {
         return Err(RelationalRowPagePublicationError::Corrupt(format!(
@@ -154,12 +145,45 @@ fn read_key(
             "row-page {bound} key exceeds its artifact"
         )));
     }
-    let mut bytes = vec![0; len];
-    file.seek(SeekFrom::Start(offset))
-        .map_err(durability("seek row-page root key"))?;
-    file.read_exact(&mut bytes)
+    Ok(len)
+}
+
+fn read_key_bounds(
+    file: &File,
+    wire: &WireDescriptor,
+    artifact_len: u64,
+    config: RelationalRowPagePublicationConfig,
+) -> Result<(Vec<u8>, Vec<u8>), RelationalRowPagePublicationError> {
+    let lower_len = validate_key_slice(
+        wire.lower_offset,
+        wire.lower_len,
+        artifact_len,
+        config,
+        "lower",
+    )?;
+    let upper_len = validate_key_slice(
+        wire.upper_offset,
+        wire.upper_len,
+        artifact_len,
+        config,
+        "upper",
+    )?;
+    if wire.lower_offset.checked_add(lower_len as u64) == Some(wire.upper_offset)
+        && let Some(total_len) = lower_len.checked_add(upper_len)
+    {
+        let mut combined = vec![0; total_len];
+        read_exact_at(file, &mut combined, wire.lower_offset)
+            .map_err(durability("read row-page root key"))?;
+        let upper = combined.split_off(lower_len);
+        return Ok((combined, upper));
+    }
+    let mut lower = vec![0; lower_len];
+    read_exact_at(file, &mut lower, wire.lower_offset)
         .map_err(durability("read row-page root key"))?;
-    Ok(bytes)
+    let mut upper = vec![0; upper_len];
+    read_exact_at(file, &mut upper, wire.upper_offset)
+        .map_err(durability("read row-page root key"))?;
+    Ok((lower, upper))
 }
 
 pub(super) fn validate_descriptor(

@@ -253,7 +253,8 @@ fn exhausted_rows_allow_absent_batch_within_input_window() {
         .unwrap()
         .is_empty());
     let mut after_misses = before;
-    after_misses.demand.descriptor_reads += 2;
+    // Sorted keys past the single page's upper bound reuse the last-page descriptor and stop early.
+    after_misses.demand.descriptor_reads += 1;
     assert_eq!(reader.cumulative_read_report().unwrap(), after_misses);
     // The configured input window is still bounded, even for all misses.
     assert!(matches!(
@@ -293,7 +294,8 @@ fn partially_spent_rows_keep_absent_batch_input_window() {
         .unwrap()
         .is_empty());
     let mut after_misses = before;
-    after_misses.demand.descriptor_reads += 2;
+    // Sorted keys past the single page's upper bound reuse the last-page descriptor and stop early.
+    after_misses.demand.descriptor_reads += 1;
     assert_eq!(reader.cumulative_read_report().unwrap(), after_misses);
     let rows = runtime.read_points("docs", &[key(1), key(99)]).unwrap();
     assert_eq!(rows.keys().cloned().collect::<Vec<_>>(), vec![key(1)]);
