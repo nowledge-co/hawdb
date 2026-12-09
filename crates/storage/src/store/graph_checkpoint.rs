@@ -1973,15 +1973,19 @@ impl GraphStore {
             || durable.wal_bytes != prepared.source_wal_bytes
         {
             durable.discard_prepared_checkpoint(prepared.generation, &prepared.staging_path)?;
-            return Err(HawDBError::Storage(format!(
-                "checkpoint source changed before publication: prepared commit/checkpoint/lsn=({},{},{}), current=({},{},{}); retry checkpoint",
-                prepared.source_commit_epoch,
-                prepared.source_checkpoint_epoch,
-                prepared.source_next_lsn,
-                self.commit_epoch,
-                durable.checkpoint_epoch,
-                durable.next_lsn,
-            )));
+            return Err(HawDBError::TransactionConflict {
+                read_epoch: prepared.source_commit_epoch,
+                committed_epoch: self.commit_epoch,
+                key: format!(
+                    "checkpoint source changed before publication: prepared commit/checkpoint/lsn=({},{},{}), current=({},{},{}); retry checkpoint",
+                    prepared.source_commit_epoch,
+                    prepared.source_checkpoint_epoch,
+                    prepared.source_next_lsn,
+                    self.commit_epoch,
+                    durable.checkpoint_epoch,
+                    durable.next_lsn,
+                ),
+            });
         }
         if let Err(error) = durable.publish_checkpoint_sidecars(
             &prepared.staging_path,
