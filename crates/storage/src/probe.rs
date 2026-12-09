@@ -42,7 +42,8 @@ const MAX_DURABLE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Disk layout of a HawDB storage directory observed without mutating files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageLayout {
-    /// The path does not exist, or is an uninitialized directory without `manifest.hawdb`.
+    /// The path does not exist, or is an uninitialized directory with no `manifest.hawdb`
+    /// and no remaining HawDB storage artifacts.
     Missing,
     /// Legacy single-root layout with a durable manifest directly at `<root>/manifest.hawdb`.
     Legacy,
@@ -164,16 +165,59 @@ pub fn probe_storage(path: impl AsRef<Path>) -> Result<StorageProbe> {
             )));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(missing_probe());
+            return ensure_no_existing_storage_artifacts(root, &manifest_path);
         }
         Err(error) => return Err(error.into()),
     }
 
     match branch_project::inspect_project_manifest(root)? {
-        ProjectManifest::Missing => Ok(missing_probe()),
+        ProjectManifest::Missing => ensure_no_existing_storage_artifacts(root, &manifest_path),
         ProjectManifest::Legacy => probe_legacy_root(&manifest_path),
         ProjectManifest::Branch(selector) => probe_branch_project(root, selector),
     }
+}
+
+fn ensure_no_existing_storage_artifacts(root: &Path, manifest_path: &Path) -> Result<StorageProbe> {
+    let mut artifacts = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if is_hawdb_storage_artifact(&name) {
+            artifacts.push(name.into_owned());
+        }
+    }
+    if !artifacts.is_empty() {
+        artifacts.sort();
+        return Err(HawDBError::StorageIntegrity(format!(
+            "storage manifest {} is missing while existing storage artifacts remain in {} (found {})",
+            manifest_path.display(),
+            root.display(),
+            artifacts.join(", ")
+        )));
+    }
+    Ok(missing_probe())
+}
+
+fn is_hawdb_storage_artifact(name: &str) -> bool {
+    name == BRANCHES_DIR
+        || name == "branch-bootstrap.hawdb"
+        || name == "wal.log"
+        || name == "LOCK"
+        || name.ends_with(".hawdb")
+        || name.ends_with(".hawdb.tmp")
+        || name.ends_with(".lock")
+        || name.starts_with("wal.")
+        || name.starts_with("checkpoint.")
+        || name.starts_with(".checkpoint.")
+        || name.starts_with("canonical.")
+        || name.starts_with("relational.")
+        || name.starts_with("property-index.")
+        || name.starts_with("source-scan.")
+        || name.starts_with(".branch-")
+        || name.starts_with("branch-bootstrap.")
+        || name.starts_with("legacy-")
+        || name.starts_with("hawdb.")
 }
 
 fn missing_probe() -> StorageProbe {

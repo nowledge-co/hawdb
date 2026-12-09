@@ -484,3 +484,42 @@ fn torn_reachable_object_in_real_project_returns_typed_error_with_zero_writes() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn missing_project_selector_with_existing_branch_project_fails_closed_with_zero_writes() {
+    let dir = unique_test_dir("storage_probe_missing_selector");
+    {
+        let mut db = Database::open_with_config(&dir, no_auto_checkpoint_config()).unwrap();
+        db.query("CREATE (:Item {id: 1})").unwrap();
+        db.checkpoint().unwrap();
+    }
+    // Remove only the root project selector while leaving branches/catalog.hawdb
+    // and its heads/objects intact.
+    std::fs::remove_file(dir.join("manifest.hawdb")).unwrap();
+    assert!(dir.join("branches/catalog.hawdb").exists());
+
+    let before = snapshot_tree(&dir);
+    let err = crate::probe_storage(&dir).unwrap_err();
+    assert!(
+        matches!(err, HawDBError::StorageIntegrity(_)),
+        "expected StorageIntegrity when project selector is missing, got {err:?}"
+    );
+    assert_eq!(before, snapshot_tree(&dir));
+
+    // Interrupted bootstrap with branch-bootstrap.hawdb present also fails closed
+    // without modifying disk state.
+    std::fs::write(
+        dir.join("branch-bootstrap.hawdb"),
+        b"HAWDB_BRANCH_BOOTSTRAP_V2\n",
+    )
+    .unwrap();
+    let before_bootstrap = snapshot_tree(&dir);
+    let err = crate::probe_storage(&dir).unwrap_err();
+    assert!(
+        matches!(err, HawDBError::StorageIntegrity(_)),
+        "expected StorageIntegrity for interrupted bootstrap, got {err:?}"
+    );
+    assert_eq!(before_bootstrap, snapshot_tree(&dir));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

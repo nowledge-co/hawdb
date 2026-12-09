@@ -630,3 +630,49 @@ fn torn_corrupt_or_missing_reachable_objects_return_typed_error_without_writing(
         assert_eq!(before, directory_snapshot(dir.path()));
     }
 }
+
+#[test]
+fn missing_manifest_with_existing_artifacts_fails_closed_without_writing() {
+    // 1. Existing branch project whose root selector manifest.hawdb was removed.
+    {
+        let project = write_synthetic_branch_project("missing-selector-existing-project", 3);
+        std::fs::remove_file(project.dir.path().join("manifest.hawdb")).unwrap();
+        let before = directory_snapshot(project.dir.path());
+        let err = probe_storage(project.dir.path()).unwrap_err();
+        assert!(
+            matches!(err, HawDBError::StorageIntegrity(_)),
+            "expected StorageIntegrity when branches/ remains without manifest.hawdb, got {err:?}"
+        );
+        assert_eq!(before, directory_snapshot(project.dir.path()));
+    }
+
+    // 2. Interrupted branch bootstrap leaving branch-bootstrap.hawdb without manifest.hawdb.
+    {
+        let dir = TestDir::new("interrupted-bootstrap");
+        std::fs::write(
+            dir.path().join("branch-bootstrap.hawdb"),
+            b"HAWDB_BRANCH_BOOTSTRAP_V2\n",
+        )
+        .unwrap();
+        let before = directory_snapshot(dir.path());
+        let err = probe_storage(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, HawDBError::StorageIntegrity(_)),
+            "expected StorageIntegrity for interrupted bootstrap, got {err:?}"
+        );
+        assert_eq!(before, directory_snapshot(dir.path()));
+    }
+
+    // 3. Legacy WAL/checkpoint artifacts remaining without manifest.hawdb.
+    {
+        let dir = TestDir::new("orphaned-legacy-wal");
+        std::fs::write(dir.path().join("wal.log"), b"partial-wal").unwrap();
+        let before = directory_snapshot(dir.path());
+        let err = probe_storage(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, HawDBError::StorageIntegrity(_)),
+            "expected StorageIntegrity for orphaned wal.log, got {err:?}"
+        );
+        assert_eq!(before, directory_snapshot(dir.path()));
+    }
+}
