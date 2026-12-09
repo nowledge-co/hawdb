@@ -759,6 +759,76 @@ impl<K: Ord, V> CowSegmentedMap<K, V> {
         })
     }
 
+    /// Borrow an ordered key interval with arbitrary lower/upper `Bound`s
+    /// without cloning bounds or allocating a boxed iterator (#2204).
+    pub(crate) fn range_bounds<'a, Q: Ord + ?Sized>(
+        &'a self,
+        lower: std::ops::Bound<&Q>,
+        upper: std::ops::Bound<&Q>,
+    ) -> CowSegmentedRange<'a, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let empty_interval = match (lower, upper) {
+            (std::ops::Bound::Included(l), std::ops::Bound::Included(u)) => l > u,
+            (std::ops::Bound::Included(l), std::ops::Bound::Excluded(u))
+            | (std::ops::Bound::Excluded(l), std::ops::Bound::Included(u))
+            | (std::ops::Bound::Excluded(l), std::ops::Bound::Excluded(u)) => l >= u,
+            _ => false,
+        };
+        if empty_interval || self.segments.is_empty() {
+            return CowSegmentedRange::empty();
+        }
+        let start = match lower {
+            std::ops::Bound::Unbounded => 0,
+            std::ops::Bound::Included(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .last_key_value()
+                    .is_some_and(|(key, _)| key.borrow() < bound)
+            }),
+            std::ops::Bound::Excluded(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .last_key_value()
+                    .is_some_and(|(key, _)| key.borrow() <= bound)
+            }),
+        };
+        let end = match upper {
+            std::ops::Bound::Unbounded => self.segments.len(),
+            std::ops::Bound::Included(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .first_key_value()
+                    .is_some_and(|(key, _)| key.borrow() <= bound)
+            }),
+            std::ops::Bound::Excluded(bound) => self.segments.partition_point(|segment| {
+                segment
+                    .first_key_value()
+                    .is_some_and(|(key, _)| key.borrow() < bound)
+            }),
+        };
+        if start >= end {
+            return CowSegmentedRange::empty();
+        }
+        if start + 1 == end {
+            CowSegmentedRange {
+                first: Some(self.segments[start].range::<Q, _>((lower, upper))),
+                middle_iter: None,
+                middle_segments: &[],
+                last: None,
+            }
+        } else {
+            CowSegmentedRange {
+                first: Some(
+                    self.segments[start].range::<Q, _>((lower, std::ops::Bound::Unbounded)),
+                ),
+                middle_iter: None,
+                middle_segments: &self.segments[start + 1..end - 1],
+                last: Some(
+                    self.segments[end - 1].range::<Q, _>((std::ops::Bound::Unbounded, upper)),
+                ),
+            }
+        }
+    }
+
     /// Seek the next captured record without visiting completed pages.
     pub(crate) fn first_after<'a>(&'a self, lower: Option<&K>) -> Option<(&'a K, &'a V)> {
         let start = lower.map_or(0, |lower| {
@@ -1008,6 +1078,59 @@ impl<K, V> CowSegmentedMap<K, V> {
                     .any(|other_segment| segment.shares_storage_with(other_segment))
             })
             .count()
+    }
+}
+
+/// Ordered range iterator over a [`CowSegmentedMap`] without cloning bounds
+/// or heap-allocating a boxed iterator (#2204).
+pub(crate) struct CowSegmentedRange<'a, K, V> {
+    first: Option<std::collections::btree_map::Range<'a, K, V>>,
+    middle_iter: Option<std::collections::btree_map::Iter<'a, K, V>>,
+    middle_segments: &'a [CowSegment<CowMapPage<K, V>>],
+    last: Option<std::collections::btree_map::Range<'a, K, V>>,
+}
+
+impl<'a, K, V> CowSegmentedRange<'a, K, V> {
+    const fn empty() -> Self {
+        Self {
+            first: None,
+            middle_iter: None,
+            middle_segments: &[],
+            last: None,
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for CowSegmentedRange<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(iter) = self.first.as_mut() {
+            if let Some(item) = iter.next() {
+                return Some(item);
+            }
+            self.first = None;
+        }
+        loop {
+            if let Some(iter) = self.middle_iter.as_mut() {
+                if let Some(item) = iter.next() {
+                    return Some(item);
+                }
+                self.middle_iter = None;
+            }
+            let Some((head, tail)) = self.middle_segments.split_first() else {
+                break;
+            };
+            self.middle_segments = tail;
+            self.middle_iter = Some(head.iter());
+        }
+        if let Some(iter) = self.last.as_mut() {
+            if let Some(item) = iter.next() {
+                return Some(item);
+            }
+            self.last = None;
+        }
+        None
     }
 }
 

@@ -1984,14 +1984,14 @@ impl CanonicalSegmentReader {
         let descriptor_reader = GraphDescriptorTreeDemandReader::open(
             descriptor_root.clone(),
             descriptor_config,
-            cache,
+            Arc::clone(&cache),
             store_id,
         )?;
         let generation = manifest.generation;
         Ok(Self {
             path,
             manifest: Arc::new(manifest),
-            range_reader: FileSegmentRangeReader::new(),
+            range_reader: FileSegmentRangeReader::new().with_cache(cache, store_id, generation),
             blocks: Some(Arc::new(BlockSegmentSource::new(
                 object_store,
                 generation.0,
@@ -3225,7 +3225,11 @@ impl CanonicalSegmentReader {
         self.validate_selected_descriptor(descriptor)?;
         if let Some(blocks) = &self.blocks {
             return blocks
-                .read_segment(self.manifest.artifact_id, descriptor)
+                .read_segment_cached(
+                    self.manifest.artifact_id,
+                    descriptor,
+                    self.range_reader.cache_identity(),
+                )
                 .map_err(Into::into);
         }
         self.range_reader
@@ -5092,6 +5096,18 @@ pub(crate) fn encode_standalone_value(value: &Value) -> Result<Vec<u8>, Canonica
     let mut encoded = Vec::new();
     encode_value(value, &mut encoded, 0)?;
     Ok(encoded)
+}
+
+pub(crate) fn encode_standalone_value_into(
+    value: &Value,
+    output: &mut Vec<u8>,
+) -> Result<(), CanonicalSegmentError> {
+    output.clear();
+    encode_value(value, output, 0)
+}
+
+pub(crate) fn encoded_standalone_value_len(value: &Value) -> Result<u64, CanonicalSegmentError> {
+    encoded_value_len(value, 0)
 }
 
 fn decode_value(

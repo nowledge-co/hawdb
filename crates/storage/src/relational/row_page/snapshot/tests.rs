@@ -335,7 +335,8 @@ fn range_reads_merge_ordered_rows_and_keep_overlay_after_the_base_tail() {
     );
     assert_eq!(report.overlay_entries, 6);
     assert_eq!(report.overlay_replacements, 1);
-    assert_eq!(report.overlay_merge_sources, 5);
+    // 3 recovery-delta runs + 1 COW live overlay source (#2204).
+    assert_eq!(report.overlay_merge_sources, 4);
     assert_eq!(report.recovery.peak_open_files, 3);
     assert_eq!(report.recovery.range_file_opens, 3);
     assert_eq!(report.recovery.range_file_pool_misses, 3);
@@ -385,8 +386,9 @@ fn range_callback_starts_before_the_complete_overlay_is_consumed() {
 
     assert_eq!(rows, vec![key(0)]);
     assert_eq!(report.overlay_entries, 0);
-    assert_eq!(report.overlay_merge_sources, 5);
-    assert_eq!(report.live_entries_visited, 2);
+    // 3 recovery-delta runs + 1 COW live overlay source (#2204).
+    assert_eq!(report.overlay_merge_sources, 4);
+    assert_eq!(report.live_entries_visited, 1);
     assert!(report.recovery.stopped_early);
     assert!(report.overlay_peak_buffered_entries <= report.overlay_merge_sources + 1);
     fixture.remove();
