@@ -41,8 +41,16 @@ static NEXT_POOLED_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Callback invoked right before a pooled descriptor is evicted to acquire a
 /// caller-defined RAII guard (e.g. a generation cleanup pin) released on drop.
+///
+/// The callback receives `is_still_linked`, which verifies that `path` still
+/// refers to the pooled file's native identity. Callers synchronizing with
+/// in-process cleanup MUST execute pin acquisition and `is_still_linked()`
+/// atomically against cleanup's `protects() + unlink()` check, returning
+/// `Some(guard)` only when `is_still_linked()` returned `true` (so the guard
+/// protects `path` until [`PooledFile`] drops) and `None` when the file was
+/// already unlinked (so [`PooledFile`] retains the open descriptor directly).
 pub type PooledEvictionPinFactory =
-    Arc<dyn Fn() -> Option<Box<dyn Any + Send + Sync>> + Send + Sync>;
+    Arc<dyn Fn(&dyn Fn() -> bool) -> Option<Box<dyn Any + Send + Sync>> + Send + Sync>;
 
 struct CachedEntry {
     file: Arc<File>,
@@ -103,14 +111,15 @@ impl ReadOnlyFilePool {
     }
 
     fn insert(&self, id: u64, owner: &Arc<PooledFile>, file: Arc<File>) {
-        let victims = {
+        let (replaced_files, evicted) = {
             let mut entries = self
                 .inner
                 .entries
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let tick = self.next_tick();
-            let mut victims = Vec::new();
+            let mut replaced_files = Vec::new();
+            let mut evicted = Vec::new();
             if let Some(previous) = entries.insert(
                 id,
                 CachedEntry {
@@ -119,7 +128,9 @@ impl ReadOnlyFilePool {
                     last_used: tick,
                 },
             ) {
-                victims.push(previous);
+                // `id` remains cached in the pool with a live descriptor, so
+                // just drop the superseded handle outside the mutex.
+                replaced_files.push(previous.file);
             }
             while entries.len() > self.inner.capacity {
                 // Prefer evicting an idle handle (strong_count == 1) with the
@@ -140,16 +151,24 @@ impl ReadOnlyFilePool {
                     break;
                 };
                 if let Some(removed) = entries.remove(&victim) {
-                    victims.push(removed);
+                    if let Some(pooled) = removed.owner.upgrade() {
+                        // Install the handoff handle BEFORE releasing `entries`
+                        // so a concurrent `PooledFile::get()` never sees a gap
+                        // between pool removal and `on_evicted` completion.
+                        // Lock order is strictly `pool.entries` -> `pooled.eviction`.
+                        pooled.begin_eviction(&removed.file);
+                        evicted.push((pooled, removed.file));
+                    } else {
+                        replaced_files.push(removed.file);
+                    }
                 }
             }
-            victims
+            (replaced_files, evicted)
         };
         // Finalize evictions and drop closed descriptors outside the pool mutex.
-        for victim in victims {
-            if let Some(pooled) = victim.owner.upgrade() {
-                pooled.on_evicted(victim.file);
-            }
+        drop(replaced_files);
+        for (pooled, file) in evicted {
+            pooled.on_evicted(file);
         }
     }
 
@@ -182,6 +201,11 @@ struct EvictionState {
     pin: Option<Box<dyn Any + Send + Sync>>,
     /// Retained native handle if the file had already been unlinked before eviction.
     unlinked_handle: Option<Arc<File>>,
+    /// Short-lived handoff handle installed while holding `pool.entries` right
+    /// before pool removal and cleared once `on_evicted` commits either `pin`
+    /// or `unlinked_handle`, closing the inter-thread eviction handoff window.
+    evicting_handle: Option<Arc<File>>,
+    evicting_count: usize,
 }
 
 pub(super) struct PooledFile {
@@ -221,54 +245,110 @@ impl PooledFile {
         &self.cursor
     }
 
-    fn on_evicted(&self, evicted_file: Arc<File>) {
-        // Acquire the RAII cleanup pin BEFORE checking whether `path` is still
-        // linked. If cleanup had not yet unlinked `path`, it will observe this
-        // pin and defer unlink until `PooledFile` drops; if cleanup already
-        // unlinked `path`, keep `evicted_file` alive so snapshot reads succeed.
+    fn begin_eviction(&self, file: &Arc<File>) {
         let mut state = self
             .eviction
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if state.unlinked_handle.is_some() {
-            return;
+        state.evicting_count = state.evicting_count.saturating_add(1);
+        if state.unlinked_handle.is_none() {
+            state.evicting_handle = Some(Arc::clone(file));
         }
-        let acquired_pin = if state.pin.is_none() {
-            self.pin_factory.as_ref().and_then(|factory| factory())
-        } else {
-            None
-        };
-        let still_linked = matches!(evicted_file.matches_native_path(&self.path), Ok(true));
-        if still_linked {
-            if state.pin.is_none() {
-                state.pin = acquired_pin;
+    }
+
+    fn on_evicted(&self, evicted_file: Arc<File>) {
+        let already_pinned = {
+            let mut state = self
+                .eviction
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.unlinked_handle.is_some() {
+                state.evicting_count = state.evicting_count.saturating_sub(1);
+                if state.evicting_count == 0 {
+                    state.evicting_handle = None;
+                }
+                drop(state);
+                drop(evicted_file);
+                return;
             }
-            // Drop `evicted_file` after releasing the mutex.
-            drop(state);
-            drop(evicted_file);
+            state.pin.is_some()
+        };
+
+        // Run pin acquisition + path-link check OUTSIDE both `pool.entries` and
+        // `self.eviction` so external cleanup locks never nest with pool locks.
+        let is_still_linked = || matches!(evicted_file.matches_native_path(&self.path), Ok(true));
+        let (still_linked, acquired_pin) = if !already_pinned {
+            if let Some(factory) = &self.pin_factory {
+                let pin = factory(&is_still_linked);
+                (pin.is_some(), pin)
+            } else {
+                (is_still_linked(), None)
+            }
         } else {
-            // File was already unlinked on disk before we pinned it; retain the
-            // open descriptor directly on this reader and drop the unused pin.
-            state.unlinked_handle = Some(evicted_file);
-            drop(state);
-            drop(acquired_pin);
-        }
+            (is_still_linked(), None)
+        };
+
+        let (drop_file, drop_pin) = {
+            let mut state = self
+                .eviction
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.evicting_count = state.evicting_count.saturating_sub(1);
+            if state.evicting_count == 0 {
+                state.evicting_handle = None;
+            }
+            if state.unlinked_handle.is_some() {
+                (Some(evicted_file), acquired_pin)
+            } else if still_linked {
+                let unused_pin = if state.pin.is_none() {
+                    state.pin = acquired_pin;
+                    None
+                } else {
+                    acquired_pin
+                };
+                (Some(evicted_file), unused_pin)
+            } else {
+                // File was already unlinked on disk before we pinned it; retain
+                // the open descriptor directly on this reader and drop any pin.
+                state.unlinked_handle = Some(evicted_file);
+                (None, acquired_pin)
+            }
+        };
+        drop(drop_file);
+        drop(drop_pin);
+    }
+
+    fn retained_handle(&self) -> Option<Arc<File>> {
+        let state = self
+            .eviction
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state
+            .unlinked_handle
+            .as_ref()
+            .or(state.evicting_handle.as_ref())
+            .map(Arc::clone)
     }
 
     pub(super) fn get(self: &Arc<Self>) -> io::Result<Arc<File>> {
         if let Some(cached) = self.pool.get(self.id) {
             return Ok(cached);
         }
-        {
-            let state = self
-                .eviction
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(handle) = &state.unlinked_handle {
-                return Ok(Arc::clone(handle));
-            }
+        if let Some(handle) = self.retained_handle() {
+            return Ok(handle);
         }
-        let file = OpenOptions::new().read(true).open(&self.path)?;
+        let file = match OpenOptions::new().read(true).open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A concurrent eviction may have finished handing off an
+                // already-unlinked handle while this thread was opening `path`.
+                if let Some(handle) = self.retained_handle() {
+                    return Ok(handle);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let actual_len = file.metadata()?.len();
         if actual_len != self.expected_len {
             return Err(io::Error::new(
@@ -346,6 +426,8 @@ impl File {
             eviction: Mutex::new(EvictionState {
                 pin: None,
                 unlinked_handle: None,
+                evicting_handle: None,
+                evicting_count: 0,
             }),
         });
         pool.insert(id, &pooled, Arc::new(file));
@@ -449,9 +531,15 @@ mod tests {
             }
         }
         let make_pin = |counter: Arc<AtomicUsize>| -> PooledEvictionPinFactory {
-            Arc::new(move || {
+            Arc::new(move |is_still_linked| {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Some(Box::new(CountingPin(Arc::clone(&counter))))
+                let guard = CountingPin(Arc::clone(&counter));
+                if is_still_linked() {
+                    Some(Box::new(guard))
+                } else {
+                    drop(guard);
+                    None
+                }
             })
         };
 
@@ -503,6 +591,111 @@ mod tests {
             read_exact_at(&unlinked, &mut read_back, 0).unwrap();
             assert_eq!(&read_back, b"unlinked-ok!");
             drop(unlinked);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pooled_file_concurrent_eviction_handoff_and_synchronized_unlink_never_races() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Barrier;
+
+        let dir = TempDir::new("concurrent-evict-unlink");
+        let _project = ProjectFileDescriptors::acquire(&dir.0, 64).unwrap();
+        let pool = ReadOnlyFilePool::new(2);
+        let unlink_lock = Arc::new(Mutex::new(()));
+
+        struct PinGuard {
+            pinned: Arc<AtomicBool>,
+        }
+        impl Drop for PinGuard {
+            fn drop(&mut self) {
+                self.pinned.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // Repeat across 40 files to hammer both the eviction handoff window and
+        // the synchronized pin/unlink race under concurrent reader threads.
+        for round in 0..40usize {
+            let target_path = dir.0.join(format!("target_{round:02}.dat"));
+            let evictor_a = dir.0.join(format!("evict_a_{round:02}.dat"));
+            let evictor_b = dir.0.join(format!("evict_b_{round:02}.dat"));
+            let payload = format!("round-{round:02}-payload-0123456789");
+            std::fs::write(&target_path, payload.as_bytes()).unwrap();
+            std::fs::write(&evictor_a, b"evictor-a-00").unwrap();
+            std::fs::write(&evictor_b, b"evictor-b-00").unwrap();
+
+            let pinned = Arc::new(AtomicBool::new(false));
+            let lock_for_pin = Arc::clone(&unlink_lock);
+            let pinned_for_pin = Arc::clone(&pinned);
+            let pin_factory: PooledEvictionPinFactory = Arc::new(move |is_still_linked| {
+                let _guard = lock_for_pin.lock().unwrap();
+                pinned_for_pin.store(true, Ordering::SeqCst);
+                let pin = PinGuard {
+                    pinned: Arc::clone(&pinned_for_pin),
+                };
+                if is_still_linked() {
+                    Some(Box::new(pin))
+                } else {
+                    drop(pin);
+                    None
+                }
+            });
+
+            let target = Arc::new(
+                File::open_pooled_read_only_with_pin(
+                    &pool,
+                    &target_path,
+                    payload.len() as u64,
+                    Some(pin_factory),
+                )
+                .unwrap(),
+            );
+            let fa = File::open_pooled_read_only(&pool, &evictor_a, 12).unwrap();
+            let fb = File::open_pooled_read_only(&pool, &evictor_b, 12).unwrap();
+
+            let barrier = Arc::new(Barrier::new(3));
+            let reader_target = Arc::clone(&target);
+            let reader_payload = payload.clone();
+            let b1 = Arc::clone(&barrier);
+            let reader_thread = std::thread::spawn(move || {
+                b1.wait();
+                let mut buf = vec![0u8; reader_payload.len()];
+                for _ in 0..64 {
+                    read_exact_at(&reader_target, &mut buf, 0).unwrap();
+                    assert_eq!(buf.as_slice(), reader_payload.as_bytes());
+                }
+            });
+
+            let lock_for_cleanup = Arc::clone(&unlink_lock);
+            let pinned_for_cleanup = Arc::clone(&pinned);
+            let path_for_cleanup = target_path.clone();
+            let b2 = Arc::clone(&barrier);
+            let cleanup_thread = std::thread::spawn(move || {
+                b2.wait();
+                let _guard = lock_for_cleanup.lock().unwrap();
+                if !pinned_for_cleanup.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&path_for_cleanup);
+                }
+            });
+
+            barrier.wait();
+            // Force repeated evictions while reader & cleanup race.
+            let mut scratch = [0u8; 12];
+            for _ in 0..32 {
+                read_exact_at(&fa, &mut scratch, 0).unwrap();
+                read_exact_at(&fb, &mut scratch, 0).unwrap();
+            }
+
+            reader_thread.join().unwrap();
+            cleanup_thread.join().unwrap();
+            let mut final_buf = vec![0u8; payload.len()];
+            read_exact_at(&target, &mut final_buf, 0).unwrap();
+            assert_eq!(final_buf.as_slice(), payload.as_bytes());
+            drop(target);
+            drop(fa);
+            drop(fb);
+            assert!(!pinned.load(Ordering::SeqCst));
         }
     }
 }

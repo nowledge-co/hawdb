@@ -158,7 +158,7 @@ pub(crate) use power_loss_root::PowerLossRoot;
 /// Physical identity copied while a counted directory handle is live. A
 /// registry must retain that handle while using the key; this is not a logical
 /// incarnation token and must not be reused after all capturing handles close.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceDirectoryIdentity(crate::native_file_identity::NativeIdentity);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -130,8 +130,22 @@ impl<'a> CleanupSource<'a> {
             publication,
         })
     }
-    pub(super) fn protects<S: AsRef<str>>(&self, candidate: &CleanupCandidate<S>) -> bool {
-        self.publication.protects(candidate.artifact_key())
+    /// Atomically checks `protects(candidate)` and executes `remove()` under
+    /// the root's eviction-unlink serialization lock so a concurrent pooled
+    /// descriptor eviction cannot pin and close its FD between `protects()`
+    /// and `unlink()`. Returns `None` when `candidate` is protected.
+    pub(super) fn try_remove_if_unprotected<S: AsRef<str>>(
+        &self,
+        candidate: &CleanupCandidate<S>,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        self.publication.with_eviction_unlink_lock(|| {
+            if self.publication.protects(candidate.artifact_key()) {
+                None
+            } else {
+                Some(remove())
+            }
+        })
     }
     pub(super) fn remove(&self, name: &str) -> io::Result<()> {
         self.directory

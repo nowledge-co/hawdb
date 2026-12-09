@@ -30,6 +30,28 @@ static ROOTS: gate::Gate<Registry> = gate::Gate::new(Registry {
     publishers: LinkedList::new(),
 });
 
+/// Striped serialization lock paired per root `SourceDirectoryIdentity` to
+/// make pooled descriptor eviction (`acquire_pin + matches_native_path`) atomic
+/// with respect to in-process cleanup (`protects + unlink`). Never nested inside
+/// `ReadOnlyFilePool` or `PooledFile` mutexes.
+const EVICTION_UNLINK_STRIPE_COUNT: usize = 64;
+static EVICTION_UNLINK_STRIPES: [Mutex<()>; EVICTION_UNLINK_STRIPE_COUNT] =
+    [const { Mutex::new(()) }; EVICTION_UNLINK_STRIPE_COUNT];
+
+pub(super) fn with_eviction_unlink_lock<T>(
+    identity: SourceDirectoryIdentity,
+    action: impl FnOnce() -> T,
+) -> T {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    identity.hash(&mut hasher);
+    let stripe = (hasher.finish() as usize) % EVICTION_UNLINK_STRIPE_COUNT;
+    let _guard = EVICTION_UNLINK_STRIPES[stripe]
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    action()
+}
+
 /// Lightweight process-local pin table for ordinary `SearchOutOfCoreReader`
 /// instances backed by the bounded LRU descriptor pool. Holds zero OS file
 /// descriptors; RAII [`OrdinaryReaderPin`] guards release their keys on `Drop`,
@@ -69,7 +91,17 @@ impl OrdinaryReaderPin {
         identity: SourceDirectoryIdentity,
         key: crate::out_of_core::artifact_key::ArtifactKey,
     ) -> hawdb_storage::file_io::PooledEvictionPinFactory {
-        Arc::new(move || Some(Box::new(Self::acquire_key(identity, key))))
+        Arc::new(move |is_still_linked| {
+            with_eviction_unlink_lock(identity, || {
+                let pin = Self::acquire_key(identity, key);
+                if is_still_linked() {
+                    Some(Box::new(pin) as Box<dyn std::any::Any + Send + Sync>)
+                } else {
+                    drop(pin);
+                    None
+                }
+            })
+        })
     }
 }
 
@@ -253,6 +285,10 @@ impl PublicationRegistration {
                 .is_some_and(|entry| entry.phase != Phase::Ready || entry.pins.protects(key))
         };
         admitted_protected || ordinary_reader_protects(self._marker.identity, key)
+    }
+
+    pub(super) fn with_eviction_unlink_lock<T>(&self, action: impl FnOnce() -> T) -> T {
+        with_eviction_unlink_lock(self._marker.identity, action)
     }
 
     pub(super) fn has_readers(&self) -> bool {

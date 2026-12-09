@@ -293,16 +293,23 @@ impl PreparedCleanup {
             if !candidate.is_obsolete(&generations) {
                 return Ok(());
             }
-            if source.is_some_and(|source| source.protects(&candidate)) {
-                result.defer(options);
-                return Ok(());
-            }
             if attempts == options.max_delete_attempts.get() {
                 result.defer(options);
                 return Ok(());
             }
+            let removal = match source {
+                Some(source) => match source.try_remove_if_unprotected(&candidate, || remove(name))
+                {
+                    Some(outcome) => outcome,
+                    None => {
+                        result.defer(options);
+                        return Ok(());
+                    }
+                },
+                None => remove(name),
+            };
             attempts += 1;
-            match remove(name) {
+            match removal {
                 Ok(()) => result.deleted_files = result.deleted_files.saturating_add(1),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => result.defer(options),

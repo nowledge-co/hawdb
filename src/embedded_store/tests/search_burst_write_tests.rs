@@ -341,3 +341,109 @@ fn zero_obsolete_fast_path_reclaims_planted_obsolete_and_respects_verification_c
     drop(handle);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn concurrent_reader_eviction_and_compaction_cleanup_never_races() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    const DIM: usize = 16;
+    const SEGMENTS: usize = 20; // 20 * 4 = 80 pooled artifact files > 48 cap.
+    let root = unique_embedded_store_test_dir("search_concurrent_evict_cleanup");
+    let search_path = root.join("search");
+    {
+        let mut index = SearchIndex::open(&search_path).unwrap();
+        index.upsert_projection_row(make_row(0, 0, DIM)).unwrap();
+        index.checkpoint().unwrap();
+    }
+    let mut reader = crate::SearchOutOfCoreReader::open(&search_path).unwrap();
+    for step in 1..SEGMENTS {
+        crate::SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            SearchProjectionDelta {
+                upserts: vec![make_row(step, 1, DIM)],
+                ..Default::default()
+            },
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        reader.refresh().unwrap();
+    }
+    assert!(reader.pooled_open_file_count() <= 48);
+
+    // Clone the multi-segment snapshot shared by two concurrent reader threads
+    // hammering all 20 segments (forcing continuous LRU eviction & reopen)
+    // while the writer thread compacts and triggers generation cleanups.
+    let snapshot = Arc::new(reader);
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(3));
+
+    let mut threads = Vec::new();
+    for worker in 0..2usize {
+        let snap = Arc::clone(&snapshot);
+        let stop = Arc::clone(&stop);
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut round = 0usize;
+            while !stop.load(Ordering::Relaxed) || round < 4 {
+                for offset in 0..SEGMENTS {
+                    let step = (offset + worker * 7 + round) % SEGMENTS;
+                    let id = format!("memory:m{step:05}");
+                    let hydrated = snap.hydrate_documents(std::slice::from_ref(&id)).unwrap();
+                    assert_eq!(hydrated.documents.len(), 1);
+                    assert_eq!(hydrated.documents[0].id, id);
+                }
+                round += 1;
+            }
+        }));
+    }
+
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        NonZeroU64::new(64 * 1024 * 1024).unwrap(),
+    )
+    .unwrap()
+    .with_level_zero_target_bytes(NonZeroU64::new(64 * 1024 * 1024).unwrap())
+    .unwrap()
+    .with_max_merge_segments(std::num::NonZeroUsize::new(32).unwrap())
+    .unwrap();
+
+    barrier.wait();
+    let mut writer_reader = crate::SearchOutOfCoreReader::open(&search_path).unwrap();
+    while crate::SearchOutOfCoreGenerationWriter::compact_segments(
+        &writer_reader,
+        policy,
+        SearchOutOfCoreGenerationBuildOptions::default(),
+    )
+    .unwrap()
+    .is_some()
+    {
+        writer_reader.refresh().unwrap();
+    }
+    // Run additional delta + cleanup cycles to maximize overlap with reader eviction.
+    for extra in 0..6usize {
+        crate::SearchOutOfCoreGenerationWriter::prepare_delta(
+            &writer_reader,
+            SearchProjectionDelta {
+                upserts: vec![make_row(SEGMENTS + extra, 1, DIM)],
+                ..Default::default()
+            },
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        writer_reader.refresh().unwrap();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    drop(snapshot);
+    drop(writer_reader);
+    std::fs::remove_dir_all(root).unwrap();
+}
