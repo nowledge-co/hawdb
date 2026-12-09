@@ -17,6 +17,7 @@
 //! Allocation observations cover execution on this test thread, after fixtures
 //! and prebuilt plans have been constructed.
 
+use hawdb::executor::store_adapter::GraphStoreExecutionAdapter;
 use hawdb_core::{
     Catalog, HawDBError, PropertyType, Result, RuntimeCancellationToken, RuntimeTaskContext,
     TableKind, Value,
@@ -309,7 +310,7 @@ fn run_refused(items: Vec<Projection>, external_id: String, watched_bytes: usize
     let mut source = RuntimeSource {
         context: BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -480,7 +481,7 @@ fn run_optimized_literal_refused(numeric: bool, typed: bool) {
     };
     let context = BatchReadContext {
         catalog: &catalog,
-        store: &store,
+        store: &GraphStoreExecutionAdapter(&store),
         parameters: &parameters,
         external: &external,
         memory: &memory,
@@ -692,7 +693,7 @@ fn run_stored_property_projection_with_source(
     };
     let context = BatchReadContext {
         catalog: &catalog,
-        store: &store,
+        store: &GraphStoreExecutionAdapter(&store),
         parameters: &parameters,
         external: &external,
         memory: &memory,
@@ -816,7 +817,7 @@ fn run_pruning_budget(predicate: Predicate, count: usize, refusal: bool) {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -1084,7 +1085,7 @@ fn text_projection_shrinks_borrowed_payload_and_skips_unused_branches() {
     let mut source = RuntimeSource {
         context: BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -1180,7 +1181,7 @@ fn text_projection_batches_actual_payload_with_exact_rows_and_stop() {
         let mut source = RuntimeSource {
             context: BatchReadContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 parameters: &parameters,
                 external: &external,
                 memory: &memory,
@@ -1356,7 +1357,7 @@ fn projection_cancel_guard(optimized: bool) {
             },
             hawdb_executor::scan::NodeScanContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 execution_limit: ExecutionLimit::unlimited(),
                 memory_budget: memory.blocking_operator_bytes,
                 memory_account: &source,
@@ -1562,7 +1563,7 @@ fn run_persisted_numeric_buffer(case: NumericBufferCase) {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -1731,7 +1732,7 @@ fn owned_numeric_buffer_refuses_typed_capacity_before_allocation() {
         },
         NumericExecutionContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             memory: &memory,
             memory_ledger: &ledger,
             task_context: None,
@@ -1835,7 +1836,7 @@ fn owned_numeric_buffer_refuses_small_validity_capacity_before_allocation() {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -2004,7 +2005,7 @@ fn run_full_node_source_admission(persisted: bool, materialized: bool, source: F
             lookup_input,
             hawdb_executor::scan::NodeScanContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 execution_limit: ExecutionLimit::unlimited(),
                 memory_budget: memory.blocking_operator_bytes,
                 memory_account: &input_account,
@@ -2028,7 +2029,7 @@ fn run_full_node_source_admission(persisted: bool, materialized: bool, source: F
             },
             hawdb_executor::scan::NodeScanContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 execution_limit: ExecutionLimit::unlimited(),
                 memory_budget: memory.blocking_operator_bytes,
                 memory_account: &input_account,
@@ -2052,7 +2053,7 @@ fn run_full_node_source_admission(persisted: bool, materialized: bool, source: F
             &plan,
             BatchReadContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 parameters: &parameters,
                 external: &external,
                 memory: &memory,
@@ -2199,7 +2200,7 @@ fn run_full_node_scan_buffer(persisted: bool, case: FullNodeBufferCase) {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -2455,7 +2456,7 @@ fn run_point_read_admission(persisted: bool, case: PointReadCase) {
             &plan,
             BatchReadContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 parameters: &parameters,
                 external: &external,
                 memory: &memory,
@@ -2472,7 +2473,7 @@ fn run_point_read_admission(persisted: bool, case: PointReadCase) {
         ),
         PointReadCase::OneHop => {
             hawdb_executor::traversal::visit_one_hop_relationships_with_budget(
-                &store,
+                &GraphStoreExecutionAdapter(&store),
                 hawdb_executor::traversal::OneHopRelationshipSpec {
                     source,
                     rel_type_id: Some(rel_type_id),
@@ -2494,7 +2495,7 @@ fn run_point_read_admission(persisted: bool, case: PointReadCase) {
             .map(|_| BatchControl::Continue)
         }
         PointReadCase::Bounded => hawdb_executor::traversal::visit_bounded_expand_targets(
-            &store,
+            &GraphStoreExecutionAdapter(&store),
             hawdb_executor::traversal::BoundedExpandSpec {
                 source,
                 rel_type_id,
@@ -2729,7 +2730,7 @@ fn run_relationship_owned_read(persisted: bool, case: RelationshipReadCase) {
     let result: Result<()> = match case {
         RelationshipReadCase::PointRefusal | RelationshipReadCase::PointStop => {
             GraphExecutionRead::relationship_with_allocation(
-                &store,
+                &GraphStoreExecutionAdapter(&store),
                 relationship_id,
                 &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(&mut admit, None),
             )
@@ -2740,7 +2741,7 @@ fn run_relationship_owned_read(persisted: bool, case: RelationshipReadCase) {
             })
         }
         _ => GraphExecutionRead::visit_ordered_adjacent_relationships_with_allocation(
-            &store,
+            &GraphStoreExecutionAdapter(&store),
             source,
             None,
             AdjacencyDirection::Outgoing,
@@ -2917,7 +2918,7 @@ fn relationship_owned_read_typed_window_streams_without_degree_sized_key_buffer(
         );
         let mut selected = Vec::new();
         let control = GraphExecutionRead::visit_ordered_adjacent_relationships_with_allocation(
-            &store,
+            &GraphStoreExecutionAdapter(&store),
             source,
             Some(catalog.rel_type_id("LINKS").unwrap()),
             AdjacencyDirection::Outgoing,
@@ -3044,7 +3045,7 @@ fn relationship_owned_read_filtered_ordering_admits_before_native_or_indexed_cop
         };
         let window = AllocationWindow::start(size);
         let result = GraphExecutionRead::visit_ordered_adjacent_relationships_with_filter_owned(
-            &store,
+            &GraphStoreExecutionAdapter(&store),
             source,
             Some(catalog.rel_type_id("LINKS").unwrap()),
             AdjacencyDirection::Outgoing,
@@ -3077,7 +3078,7 @@ fn relationship_owned_read_filtered_ordering_admits_before_native_or_indexed_cop
         let mut ids = Vec::new();
         let (control, report) =
             GraphExecutionRead::visit_ordered_adjacent_relationships_with_filter_owned(
-                &store,
+                &GraphStoreExecutionAdapter(&store),
                 source,
                 Some(catalog.rel_type_id("LINKS").unwrap()),
                 AdjacencyDirection::Outgoing,
@@ -3464,7 +3465,7 @@ fn run_blocking_source_admission(persisted: bool, source: BlockingSource) {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -3725,7 +3726,7 @@ fn run_expand_output_admission(persisted: bool, owner: ExpandOutputOwner) {
         &input,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -3784,7 +3785,7 @@ fn run_expand_output_admission(persisted: bool, owner: ExpandOutputOwner) {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -3838,7 +3839,7 @@ fn run_expand_output_admission(persisted: bool, owner: ExpandOutputOwner) {
         &plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &memory,
@@ -4101,7 +4102,7 @@ fn run_union_retained_cap(projected: bool) {
         );
         let context = NodeScanContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             execution_limit: ExecutionLimit::unlimited(),
             memory_budget: nz(cap),
             memory_account: &source,
@@ -4238,7 +4239,7 @@ fn run_cold_source_retained_keys(projected: bool) {
         );
         let context = NodeScanContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             execution_limit: ExecutionLimit::unlimited(),
             memory_budget: nz(cap),
             memory_account: &source,
@@ -4382,7 +4383,7 @@ fn source_memory_cold_union_shares_one_retained_allowance() {
             );
             let context = NodeScanContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 execution_limit: ExecutionLimit::unlimited(),
                 memory_budget: nz(cap),
                 memory_account: &source,
@@ -4826,7 +4827,7 @@ fn filtered_node_projection_scan_admits_repeated_large_value_before_copying() {
                         &plan,
                         BatchReadContext {
                             catalog: &catalog,
-                            store: &store,
+                            store: &GraphStoreExecutionAdapter(&store),
                             parameters: &parameters,
                             external: &external,
                             memory: &memory,
@@ -4942,7 +4943,7 @@ fn filtered_node_projection_scan_tight_ledger_rejection_and_byte_boundary_stop()
         &probe_plan,
         BatchReadContext {
             catalog: &catalog,
-            store: &store,
+            store: &GraphStoreExecutionAdapter(&store),
             parameters: &parameters,
             external: &external,
             memory: &probe_memory,
@@ -4984,7 +4985,7 @@ fn filtered_node_projection_scan_tight_ledger_rejection_and_byte_boundary_stop()
             &plan,
             BatchReadContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 parameters: &parameters,
                 external: &external,
                 memory: &memory,
@@ -5048,7 +5049,7 @@ fn filtered_node_projection_scan_tight_ledger_rejection_and_byte_boundary_stop()
             &plan,
             BatchReadContext {
                 catalog: &catalog,
-                store: &store,
+                store: &GraphStoreExecutionAdapter(&store),
                 parameters: &parameters,
                 external: &external,
                 memory: &memory,

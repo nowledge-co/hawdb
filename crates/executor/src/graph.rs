@@ -16,7 +16,7 @@ use crate::binding::{binding_payload_bytes, Binding};
 use crate::{QueryMemoryAccount, QueryMemoryLease};
 use hawdb_core::{HawDBError, Result};
 use hawdb_plan_cypher::GraphExpansionBudget;
-use hawdb_storage::NodeId;
+use hawdb_storage_contracts::NodeId;
 use std::collections::BTreeSet;
 
 pub use hawdb_plan_cypher::execution_reports::{

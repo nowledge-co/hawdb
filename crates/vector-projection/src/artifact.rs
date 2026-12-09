@@ -33,7 +33,7 @@ use memmap2::Mmap;
 use std::fs::exists as target_exists;
 #[cfg(not(feature = "storage-io"))]
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,6 +46,8 @@ pub(crate) use admission::Unaccounted;
 
 const FOOTER_MAGIC: &[u8; 8] = b"SKRQBF01";
 const FOOTER_BYTES: u64 = 8 + 4 + FOOTER_MAGIC.len() as u64;
+const SEGMENT_WRITE_BUFFER_BYTES: usize = 64 << 10;
+const SEGMENT_PACK_CHUNK_BYTES: usize = 8 << 10;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -171,45 +173,46 @@ impl ProjectionWriter {
         let segment = self.state.take_pending();
         let offset = self.payload_bytes;
         let mut segment_hasher = Hasher::new();
-        let file = self.file.as_mut().expect("unfinished writer owns a file");
-        for id in &segment.ids {
-            write_payload(
-                file,
-                &id.to_le_bytes(),
+        {
+            let file = self.file.as_mut().expect("unfinished writer owns a file");
+            let mut writer = BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_BYTES, file);
+            let mut chunk = [0u8; SEGMENT_PACK_CHUNK_BYTES];
+            write_packed_u64s(
+                &mut writer,
+                &segment.ids,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
-        }
-        for scale in &segment.reconstruction_scales {
-            write_payload(
-                file,
-                &scale.to_bits().to_le_bytes(),
+            write_packed_f32s(
+                &mut writer,
+                &segment.reconstruction_scales,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
-        }
-        for offset in &segment.reconstruction_offsets {
-            write_payload(
-                file,
-                &offset.to_bits().to_le_bytes(),
+            write_packed_f32s(
+                &mut writer,
+                &segment.reconstruction_offsets,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
-        }
-        for norm in &segment.original_norms {
-            write_payload(
-                file,
-                &norm.to_le_bytes(),
+            write_packed_f64s(
+                &mut writer,
+                &segment.original_norms,
+                &mut chunk,
                 &mut segment_hasher,
                 &mut self.payload_hasher,
             )?;
+            write_payload(
+                &mut writer,
+                &segment.codes,
+                &mut segment_hasher,
+                &mut self.payload_hasher,
+            )?;
+            writer.flush()?;
         }
-        write_payload(
-            file,
-            &segment.codes,
-            &mut segment_hasher,
-            &mut self.payload_hasher,
-        )?;
         let payload_bytes = segment.payload_len() as u64;
         self.segments.push(SegmentDescriptor {
             index: self.segments.len(),
@@ -707,14 +710,71 @@ impl SegmentParts<'_> {
 }
 
 fn write_payload(
-    file: &mut File,
+    writer: &mut impl Write,
     bytes: &[u8],
     segment_hasher: &mut Hasher,
     payload_hasher: &mut Hasher,
 ) -> Result<()> {
-    file.write_all(bytes)?;
+    writer.write_all(bytes)?;
     segment_hasher.update(bytes);
     payload_hasher.update(bytes);
+    Ok(())
+}
+
+fn write_packed_u64s(
+    writer: &mut impl Write,
+    values: &[u64],
+    scratch: &mut [u8; SEGMENT_PACK_CHUNK_BYTES],
+    segment_hasher: &mut Hasher,
+    payload_hasher: &mut Hasher,
+) -> Result<()> {
+    let per_chunk = scratch.len() / std::mem::size_of::<u64>();
+    for slice in values.chunks(per_chunk) {
+        let mut cursor = 0;
+        for &value in slice {
+            scratch[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        }
+        write_payload(writer, &scratch[..cursor], segment_hasher, payload_hasher)?;
+    }
+    Ok(())
+}
+
+fn write_packed_f32s(
+    writer: &mut impl Write,
+    values: &[f32],
+    scratch: &mut [u8; SEGMENT_PACK_CHUNK_BYTES],
+    segment_hasher: &mut Hasher,
+    payload_hasher: &mut Hasher,
+) -> Result<()> {
+    let per_chunk = scratch.len() / std::mem::size_of::<f32>();
+    for slice in values.chunks(per_chunk) {
+        let mut cursor = 0;
+        for &value in slice {
+            scratch[cursor..cursor + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+            cursor += 4;
+        }
+        write_payload(writer, &scratch[..cursor], segment_hasher, payload_hasher)?;
+    }
+    Ok(())
+}
+
+fn write_packed_f64s(
+    writer: &mut impl Write,
+    values: &[f64],
+    scratch: &mut [u8; SEGMENT_PACK_CHUNK_BYTES],
+    segment_hasher: &mut Hasher,
+    payload_hasher: &mut Hasher,
+) -> Result<()> {
+    let per_chunk = scratch.len() / std::mem::size_of::<f64>();
+    for slice in values.chunks(per_chunk) {
+        let mut cursor = 0;
+        for &value in slice {
+            scratch[cursor..cursor + 8].copy_from_slice(&value.to_le_bytes());
+            cursor += 8;
+        }
+        write_payload(writer, &scratch[..cursor], segment_hasher, payload_hasher)?;
+    }
     Ok(())
 }
 

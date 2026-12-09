@@ -16,57 +16,7 @@ use super::{DateTimeMinMax, MembershipVerdict, NumericMinMax, ScanScalar, Segmen
 use hawdb_core::Value;
 use roaring::RoaringTreemap;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RangeBound {
-    pub value: Value,
-    pub inclusive: bool,
-}
-
-impl RangeBound {
-    pub fn inclusive(value: Value) -> Self {
-        Self {
-            value,
-            inclusive: true,
-        }
-    }
-
-    pub fn exclusive(value: Value) -> Self {
-        Self {
-            value,
-            inclusive: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ScanPredicate {
-    True,
-    False,
-    And(Vec<ScanPredicate>),
-    Or(Vec<ScanPredicate>),
-    Eq {
-        property: String,
-        value: Value,
-    },
-    In {
-        property: String,
-        values: Vec<Value>,
-    },
-    Range {
-        property: String,
-        lower: Option<RangeBound>,
-        upper: Option<RangeBound>,
-    },
-    IsNull {
-        property: String,
-    },
-    IsMissing {
-        property: String,
-    },
-    Exists {
-        property: String,
-    },
-}
+pub use hawdb_storage_contracts::scan::{RangeBound, ScanPredicate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruningReason {

@@ -26,7 +26,7 @@ use hawdb_plan_cypher::{
     PhysicalPlan, ProjectionExpression, ScalarBinaryOp, SortDirection, SortItem, SortKey,
     SCORING_RERANK_SCORE_COLUMN,
 };
-use hawdb_storage::scan::ScanPruningReport;
+use hawdb_storage_contracts::scan::ScanPruningReport;
 
 /// Scores the complete candidate stream and ranks through the shared,
 /// accounted TopN implementation, including its spill and stable-tie rules.

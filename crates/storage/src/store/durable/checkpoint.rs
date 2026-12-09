@@ -576,6 +576,7 @@ impl DurableStore {
             Arc::clone(&self.segment_cache),
             self.store_id,
             &mut graph_manifest_budget,
+            self.read_only,
         )?;
         self.canonical_adjacency = load_published_canonical_adjacency(
             &self.root_path,

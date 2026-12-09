@@ -323,6 +323,7 @@ pub struct EmbeddedStoreOpenOptions {
     /// Rewrite the ownership records at open instead of comparing them.
     /// See [`Self::with_externally_owned_search_kinds_reset`].
     pub externally_owned_search_kinds_reset: bool,
+    pub(crate) relational_only_v9_recovery: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,7 +388,28 @@ impl EmbeddedStoreOpenOptions {
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
             externally_owned_search_kinds_reset: false,
+            relational_only_v9_recovery: false,
         }
+    }
+
+    /// Opens an existing store strictly read-only for relational recovery,
+    /// tolerating planned format-v9 graph checkpoint artifacts (canonical
+    /// segments, canonical adjacency, and checkpoint blocks) while still
+    /// validating the outer manifest, relational artifacts, and WAL integrity
+    /// and replaying non-graph WAL records in memory.
+    ///
+    /// Writes, search projections, system schema registries, and graph/Cypher
+    /// reads are rejected (fail-closed), and no files in the store directory
+    /// are created or modified.
+    pub fn relational_only_v9_recovery(graph_path: impl Into<PathBuf>) -> Self {
+        Self {
+            relational_only_v9_recovery: true,
+            ..Self::graph_only(graph_path, GraphMode::ShadowReadOnly)
+        }
+    }
+
+    pub fn is_relational_only_v9_recovery(&self) -> bool {
+        self.relational_only_v9_recovery
     }
 
     pub fn with_search_projection(
@@ -409,6 +431,7 @@ impl EmbeddedStoreOpenOptions {
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
             externally_owned_search_kinds_reset: false,
+            relational_only_v9_recovery: false,
         }
     }
 
@@ -434,6 +457,7 @@ impl EmbeddedStoreOpenOptions {
             non_projection_relational_tables: Vec::new(),
             externally_owned_search_kinds: BTreeSet::new(),
             externally_owned_search_kinds_reset: false,
+            relational_only_v9_recovery: false,
         }
     }
 
@@ -612,12 +636,52 @@ impl EmbeddedStoreOpenOptions {
         if config.read_only {
             config.recovery_mode = crate::RecoveryMode::Strict;
         }
+        if self.relational_only_v9_recovery {
+            config.read_only = true;
+            config.recovery_mode = crate::RecoveryMode::Strict;
+            config.relational_only_v9_recovery = true;
+            // Read-only relational recovery never persists WAL index-delta
+            // artifacts on disk, so materialize relational indexes in memory
+            // rather than failing closed on uncheckpointed WAL under
+            // OutOfCore + Authoritative.
+            if config
+                .relational_index_mode
+                .requires_authoritative_indexes()
+            {
+                config.relational_index_mode =
+                    hawdb_storage::config::RelationalIndexMode::Materialized;
+            }
+        }
         config.compressed_vector_search_mode = self.effective_compressed_vector_search_mode();
         config.adaptive_vector_backend_policy = self.adaptive_vector_backend_policy;
         config
     }
 
     fn validate(&self) -> Result<()> {
+        if self.relational_only_v9_recovery {
+            if !matches!(self.mode, GraphMode::ShadowReadOnly) {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires GraphMode::ShadowReadOnly".into(),
+                ));
+            }
+            if self.search_projection_path.is_some() {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery does not support a search projection".into(),
+                ));
+            }
+            if !self.system_schema_registries.is_empty() {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery does not accept system schema registries".into(),
+                ));
+            }
+            if let Some(config) = &self.database_config
+                && config.recovery_mode == crate::RecoveryMode::DoctorRepairTornTail
+            {
+                return Err(HawDBError::Semantic(
+                    "relational-only v9 recovery requires RecoveryMode::Strict".into(),
+                ));
+            }
+        }
         non_projection_relational_table_set(&self.non_projection_relational_tables)?;
         match (
             self.search_projection_path.as_ref(),

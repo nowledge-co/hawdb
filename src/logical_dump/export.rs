@@ -87,6 +87,7 @@ pub(super) fn export(
             &mut files,
         )?;
     }
+    store.ensure_graph_data_available()?;
     let (nodes, relationships) = export_graph(catalog, store, stage.path(), options, &mut files)?;
     counts.nodes = nodes;
     counts.relationships = relationships;

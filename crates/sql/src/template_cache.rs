@@ -81,11 +81,10 @@ impl RelationalPlanTemplateCache {
     }
 
     pub fn prepare(&self, sql: &str) -> Result<PreparedRelationalSql> {
-        let key = sql.to_string();
         {
             let mut entries = self.entries();
-            let template = entries.queries.get(&key).or_else(|| {
-                let template = entries.mutations.get(&key)?;
+            let template = entries.queries.get(sql).or_else(|| {
+                let template = entries.mutations.get(sql)?;
                 entries.queries.record_bypass();
                 Some(template)
             });
@@ -102,6 +101,7 @@ impl RelationalPlanTemplateCache {
         let started = Instant::now();
         let template = Arc::new(prepare_postgres_sql(sql)?);
         let parse_nanos = elapsed_nanos(started);
+        let key = sql.to_string();
         let mut entries = self.entries();
         if is_cacheable_query(&template.statement) {
             entries.queries.insert(key, Arc::clone(&template));

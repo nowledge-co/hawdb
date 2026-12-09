@@ -365,8 +365,8 @@ pub(super) fn stream_source_segment_scan_batches(
         .source_account("SourceSegmentScan node ownership");
     let mut allocate_slots =
         |bytes| crate::store::admit_graph_read(&node_account, task_context, bytes);
-    let mut allocations = hawdb_storage::read_view::AdmittedVec::new(
-        &hawdb_storage::read_view::GraphReadAdmission::new(&mut allocate_slots),
+    let mut allocations = hawdb_storage_contracts::read_view::AdmittedVec::new(
+        &hawdb_storage_contracts::read_view::GraphReadAdmission::new(&mut allocate_slots),
     )?;
     let emitted = Cell::new(0usize);
     let mut emit_output = |batch: BindingBatch| {
@@ -390,7 +390,7 @@ pub(super) fn stream_source_segment_scan_batches(
             let input = store.node_with_allocation(
                 NodeId(row.node_id),
                 None,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut |bytes| {
                         let bytes = bytes.saturating_add(1024 + variable.len());
                         if !output.is_empty()
@@ -408,10 +408,13 @@ pub(super) fn stream_source_segment_scan_batches(
                     task_context,
                 ),
             )?;
-            if matches!(input, hawdb_storage::read_view::AdmittedNodeRead::Stopped) {
+            if matches!(
+                input,
+                hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped
+            ) {
                 return Ok(ScanControl::Stop);
             }
-            let hawdb_storage::read_view::AdmittedNodeRead::Node(node) = input else {
+            let hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(node) = input else {
                 return Err(HawDBError::StorageIntegrity(
                     "SourceSegmentScan sidecar candidate is absent from the canonical graph"
                         .to_string(),
@@ -462,7 +465,7 @@ pub(super) fn stream_source_segment_scan_batches(
         return stream_node_scan_batches(variable, "Source", None, context, execution_limit, emit);
     };
     observer.record_scan_pruning_report(ScanPruningReport {
-        target_kind: hawdb_storage::scan::ScanPruningTargetKind::Node,
+        target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
         label_id: source_label_id,
         rel_type_id: None,
         strategy: source_scan_pruning_strategy(&storage_predicate),
@@ -878,7 +881,7 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
         .kernel_context()
         .source_account("RelationshipSeededNodeScan");
     let seeds = relationship_property_seeds(spec, context, &source_account)?;
-    let Some(hawdb_storage::store::EndpointCandidates {
+    let Some(hawdb_storage_contracts::scan::EndpointCandidates {
         ids,
         allocation: _permit,
         ..
@@ -899,7 +902,8 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
     let mut emitted = 0usize;
     let mut batch: Vec<Binding> = Vec::new();
     let mut batch_bytes = 0usize;
-    let mut permits: Vec<Box<dyn hawdb_storage::read_view::GraphReadAllocation>> = Vec::new();
+    let mut permits: Vec<Box<dyn hawdb_storage_contracts::read_view::GraphReadAllocation>> =
+        Vec::new();
     for id in &ids {
         runtime_checkpoint(context.task_context)?;
         if execution_limit.is_reached(emitted.saturating_add(batch.len())) {
@@ -928,7 +932,7 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
                 let read = context.store.node_with_allocation(
                     *id,
                     label_ids.as_deref(),
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),
@@ -953,14 +957,14 @@ pub(super) fn stream_relationship_seeded_node_scan_batches(
             }
         };
         match read {
-            hawdb_storage::read_view::AdmittedNodeRead::Node(record) => {
+            hawdb_storage_contracts::read_view::AdmittedNodeRead::Node(record) => {
                 let (node, permit) = record.into_parts();
                 batch_bytes = batch_bytes.saturating_add(permit.bytes());
                 permits.push(permit);
                 batch.push(crate::scan::single_node_binding(spec.variable, node));
             }
-            hawdb_storage::read_view::AdmittedNodeRead::Missing => {}
-            hawdb_storage::read_view::AdmittedNodeRead::Stopped => {
+            hawdb_storage_contracts::read_view::AdmittedNodeRead::Missing => {}
+            hawdb_storage_contracts::read_view::AdmittedNodeRead::Stopped => {
                 return Ok(BatchControl::Stop);
             }
         }
@@ -977,7 +981,7 @@ fn relationship_property_seeds(
     spec: RelationshipSeededScanSpec<'_>,
     context: BatchReadContext<'_>,
     source_account: &crate::QueryMemoryAccount,
-) -> Result<Option<hawdb_storage::store::EndpointCandidates>> {
+) -> Result<Option<hawdb_storage_contracts::scan::EndpointCandidates>> {
     let Some(rel_type_id) = context.catalog.rel_type_id(spec.rel_type) else {
         return Ok(None);
     };
@@ -992,9 +996,15 @@ fn relationship_property_seeds(
         return Ok(None);
     };
     let endpoints = match spec.direction {
-        RelationshipDirection::Outgoing => hawdb_storage::store::RelationshipEndpoints::Sources,
-        RelationshipDirection::Incoming => hawdb_storage::store::RelationshipEndpoints::Targets,
-        RelationshipDirection::Undirected => hawdb_storage::store::RelationshipEndpoints::Both,
+        RelationshipDirection::Outgoing => {
+            hawdb_storage_contracts::scan::RelationshipEndpoints::Sources
+        }
+        RelationshipDirection::Incoming => {
+            hawdb_storage_contracts::scan::RelationshipEndpoints::Targets
+        }
+        RelationshipDirection::Undirected => {
+            hawdb_storage_contracts::scan::RelationshipEndpoints::Both
+        }
     };
     // Seeding pays one point read per candidate; past the label's node count
     // the scan is the cheaper access.
@@ -1009,7 +1019,7 @@ fn relationship_property_seeds(
     };
     let Some(candidates) = context.store.relationship_property_endpoint_candidates(
         rel_type_id,
-        hawdb_storage::store::RelationshipSeedConstraints {
+        hawdb_storage_contracts::scan::RelationshipSeedConstraints {
             properties: spec.rel_properties,
             property_in: spec.rel_property_in,
         },
@@ -1027,14 +1037,14 @@ fn relationship_property_seeds(
             .rel_property_in
             .is_some_and(|(probed, _)| probed == property)
     {
-        hawdb_storage::scan::ScanPruningStrategy::PropertyIn { property }
+        hawdb_storage_contracts::scan::ScanPruningStrategy::PropertyIn { property }
     } else {
-        hawdb_storage::scan::ScanPruningStrategy::PropertyEq { property }
+        hawdb_storage_contracts::scan::ScanPruningStrategy::PropertyEq { property }
     };
     context
         .observer
-        .record_scan_pruning_report(hawdb_storage::scan::ScanPruningReport {
-            target_kind: hawdb_storage::scan::ScanPruningTargetKind::Node,
+        .record_scan_pruning_report(hawdb_storage_contracts::scan::ScanPruningReport {
+            target_kind: hawdb_storage_contracts::scan::ScanPruningTargetKind::Node,
             label_id,
             rel_type_id: Some(rel_type_id),
             strategy,
@@ -1205,7 +1215,7 @@ mod expand_output_tests {
             );
             let mut lease = account.reserve(0).unwrap();
             let catalog = Catalog::default();
-            let store = hawdb_storage::store::GraphStore::default();
+            let store = crate::batch::tests::store::ReadFixture::default();
             let parameters = BTreeMap::new();
             let observer = QueryExecutionObserver::default();
             let mut external = crate::external::NoExternalReadOperator;

@@ -30,7 +30,7 @@ use hawdb_plan_cypher::{
     CoalesceDifferenceProjectionTerm, ComparisonOp, DatePart, PathFunction, Predicate, Projection,
     ProjectionExpression, SortDirection, SortItem, SortKey,
 };
-use hawdb_storage::{mutation::PropertyFilter, NodeRecord, RelRecord};
+use hawdb_storage_contracts::{mutation::PropertyFilter, NodeRecord, RelRecord};
 use std::collections::BTreeMap;
 
 type ValueRangeBound = (Value, bool);

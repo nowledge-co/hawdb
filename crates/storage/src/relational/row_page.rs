@@ -16,6 +16,7 @@ use super::ordered_key::{
     decode_ordered_relational_key, decode_ordered_relational_key_into,
     encode_ordered_relational_key, validate_ordered_relational_key,
 };
+use super::RelationalValueRefCheckpointExt;
 #[cfg(test)]
 use super::{RelationalColumnSchema, RelationalTableSchema};
 use super::{

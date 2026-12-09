@@ -7,7 +7,7 @@ use hawdb_plan_cypher::{
     AggregateFunction, AggregateTarget, Aggregation, NodeProjectionAccess, Predicate, Projection,
     ProjectionExpression,
 };
-use hawdb_storage::RelId;
+use hawdb_storage_contracts::RelId;
 
 fn nz(bytes: usize) -> NonZeroUsize {
     NonZeroUsize::new(bytes).unwrap()
@@ -488,7 +488,7 @@ fn prepared_predicate_in_set_contains_lower_and_relationship_exists_semantics() 
                 properties: BTreeMap::from([("code".into(), Value::Int(100))]),
             },
         ],
-        relationships: vec![hawdb_storage::RelRecord {
+        relationships: vec![hawdb_storage_contracts::RelRecord {
             id: RelId(0),
             source: NodeId(0),
             target: NodeId(2),
@@ -758,18 +758,17 @@ fn prepared_predicate_in_set_accounts_or_declines_variable_width_lists_with_null
 fn columnar_simd_filters_and_ascii_contains_preserve_float_null_and_case_semantics() {
     use hawdb_core::{PropertyType, TableKind};
     use hawdb_plan_cypher::ComparisonOp;
-    use hawdb_storage::store::GraphStore;
 
     let mut catalog = Catalog::default();
-    catalog.get_or_create_label("Item");
+    let label = catalog.get_or_create_label("Item");
     let item_table = catalog.get_or_create_table(TableKind::Node, "Item");
     catalog.get_or_create_property(item_table, "score", PropertyType::Int, true);
     catalog.get_or_create_property(item_table, "weight", PropertyType::Float, true);
 
-    let mut store = GraphStore::default();
     // 300 nodes (> 4 SIMD 64-row blocks + tail) covering NULLs, -0.0, +0.0,
     // ±inf, NaN, and long mixed-case ASCII + Unicode tags.
     let total_rows = 300usize;
+    let mut nodes = Vec::with_capacity(total_rows);
     for i in 0..total_rows {
         let mut props = BTreeMap::new();
         if i % 7 != 0 {
@@ -796,8 +795,17 @@ fn columnar_simd_filters_and_ascii_contains_preserve_float_null_and_case_semanti
             format!("Ordinary-Long-Document-Without-Target-Key-Row-{i:04}-Tail")
         };
         props.insert("tags".to_string(), Value::List(vec![Value::String(tag)]));
-        store.create_node(&mut catalog, "Item", props).unwrap();
+        nodes.push(NodeRecord {
+            id: NodeId(i as u64),
+            labels: [label].into_iter().collect(),
+            properties: props,
+        });
     }
+    let store = store::ReadFixture {
+        nodes,
+        allow_borrowed_scan: true,
+        ..Default::default()
+    };
 
     let memory = ExecutionMemoryConfig::default();
     let run_query = |plan: &PhysicalPlan| -> Vec<(i64, Value)> {
@@ -999,19 +1007,18 @@ fn columnar_simd_filters_and_ascii_contains_preserve_float_null_and_case_semanti
 fn complete_query_simd_filter_and_contains_benchmark() {
     use hawdb_core::{PropertyType, TableKind};
     use hawdb_plan_cypher::ComparisonOp;
-    use hawdb_storage::store::GraphStore;
     use std::hint::black_box;
     use std::time::Instant;
 
     let mut catalog = Catalog::default();
-    catalog.get_or_create_label("Item");
+    let label = catalog.get_or_create_label("Item");
     let item_table = catalog.get_or_create_table(TableKind::Node, "Item");
     catalog.get_or_create_property(item_table, "score", PropertyType::Int, true);
     catalog.get_or_create_property(item_table, "weight", PropertyType::Float, true);
 
     let total_rows = 16_384usize;
     let doc_pad = "Lorem-Ipsum-Memory-Context-Segment-".repeat(12);
-    let mut store = GraphStore::default();
+    let mut nodes = Vec::with_capacity(total_rows);
     for i in 0..total_rows {
         let mut props = BTreeMap::new();
         props.insert("score".to_string(), Value::Int((i % 1000) as i64));
@@ -1030,8 +1037,17 @@ fn complete_query_simd_filter_and_contains_benchmark() {
         };
         props.insert("tags".to_string(), Value::List(vec![Value::String(tag)]));
         props.insert("docs".to_string(), Value::List(vec![Value::String(doc)]));
-        store.create_node(&mut catalog, "Item", props).unwrap();
+        nodes.push(NodeRecord {
+            id: NodeId(i as u64),
+            labels: [label].into_iter().collect(),
+            properties: props,
+        });
     }
+    let store = store::ReadFixture {
+        nodes,
+        allow_borrowed_scan: true,
+        ..Default::default()
+    };
 
     let memory = ExecutionMemoryConfig::default();
     let project_numeric = |prop: &str, predicate: Predicate| PhysicalPlan::ProjectExec {

@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::Arc;
 
 pub const QUERY_DIGEST_PROTOCOL_VERSION: u16 = 1;
 pub const QUERY_TEXT_HASH_PROTOCOL_VERSION: u16 = 1;
@@ -23,7 +24,7 @@ pub const QUERY_TEXT_HASH_PROTOCOL_VERSION: u16 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryIdentity {
     normalized_query: String,
-    query_digest: String,
+    query_digest: Arc<str>,
     query_text_hash: String,
 }
 
@@ -64,7 +65,7 @@ impl QueryIdentity {
     }
 
     fn from_normalized(query_language: &str, query_text: &str, normalized_query: String) -> Self {
-        let query_digest = versioned_hash(
+        let query_digest = versioned_hash_arc(
             "hawdb-query-digest",
             QUERY_DIGEST_PROTOCOL_VERSION,
             "q",
@@ -91,6 +92,11 @@ impl QueryIdentity {
         &self.query_digest
     }
 
+    #[doc(hidden)]
+    pub fn query_digest_arc(&self) -> Arc<str> {
+        Arc::clone(&self.query_digest)
+    }
+
     pub fn query_text_hash(&self) -> &str {
         &self.query_text_hash
     }
@@ -104,6 +110,43 @@ pub fn normalize_query(query_language: &str, query_text: &str) -> String {
 /// value and binding name that can change the resulting physical plan.
 pub fn normalize_query_for_plan_cache(query_language: &str, query_text: &str) -> String {
     Normalizer::new(query_language, query_text, NormalizationMode::PlanCache).normalize()
+}
+
+fn versioned_hash_arc(domain: &str, version: u16, prefix: &str, fields: &[&[u8]]) -> Arc<str> {
+    let mut hasher = Sha256::new();
+    hash_field(&mut hasher, domain.as_bytes());
+    hasher.update(version.to_le_bytes());
+    for field in fields {
+        hash_field(&mut hasher, field);
+    }
+    let digest = hasher.finalize();
+    // Single-char prefix + u16 decimal (<= 5) + ':' + 64 hex bytes fits on the stack.
+    let mut stack = [0u8; 80];
+    let mut cursor = 0usize;
+    let prefix_bytes = prefix.as_bytes();
+    let version_len = decimal_len(usize::from(version));
+    let total_len = prefix_bytes.len() + version_len + 1 + digest.len() * 2;
+    if total_len <= stack.len() {
+        stack[cursor..cursor + prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        cursor += prefix_bytes.len();
+        let mut remaining = version;
+        for offset in (0..version_len).rev() {
+            stack[cursor + offset] = b'0' + (remaining % 10) as u8;
+            remaining /= 10;
+        }
+        cursor += version_len;
+        stack[cursor] = b':';
+        cursor += 1;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for byte in digest {
+            stack[cursor] = HEX[usize::from(byte >> 4)];
+            stack[cursor + 1] = HEX[usize::from(byte & 0x0f)];
+            cursor += 2;
+        }
+        let text = std::str::from_utf8(&stack[..cursor]).expect("ASCII hex digest");
+        return Arc::from(text);
+    }
+    Arc::from(versioned_hash(domain, version, prefix, fields))
 }
 
 fn versioned_hash(domain: &str, version: u16, prefix: &str, fields: &[&[u8]]) -> String {
