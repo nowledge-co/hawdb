@@ -27,7 +27,7 @@ mod handlers;
 mod operator_fast_paths;
 mod scan_permits;
 mod source_memory;
-mod store;
+pub(crate) mod store;
 
 fn with_context<T>(
     task_context: Option<&RuntimeTaskContext>,
@@ -44,18 +44,20 @@ fn with_context<T>(
                 properties: BTreeMap::from([("id".into(), Value::Int(id as i64 + 1))]),
             })
             .collect(),
-        relationships: vec![hawdb_storage::RelRecord {
-            id: hawdb_storage::RelId(0),
+        relationships: vec![hawdb_storage_contracts::RelRecord {
+            id: hawdb_storage_contracts::RelId(0),
             source: NodeId(0),
             target: NodeId(1),
             rel_type,
             properties: BTreeMap::new(),
         }],
-        definition: Some(hawdb_storage::projection::ProjectedGraphDefinition {
-            node_labels: vec!["Memory".into()],
-            rel_types: vec!["MENTIONS".into()],
-            relationship_predicates: BTreeMap::new(),
-        }),
+        definition: Some(
+            hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+                node_labels: vec!["Memory".into()],
+                rel_types: vec!["MENTIONS".into()],
+                relationship_predicates: BTreeMap::new(),
+            },
+        ),
         out_of_core: false,
         ..store::ReadFixture::default()
     };

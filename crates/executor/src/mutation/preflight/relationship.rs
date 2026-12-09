@@ -4,7 +4,7 @@
 use super::endpoints::resolved_ids;
 use super::*;
 use hawdb_plan_cypher::BatchRelationshipMerge;
-use hawdb_storage::mutation::MatchedRelationshipMerge;
+use hawdb_storage_contracts::mutation::MatchedRelationshipMerge;
 
 fn project_pair(
     merge: &BatchRelationshipMerge,

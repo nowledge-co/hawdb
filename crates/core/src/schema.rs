@@ -450,7 +450,15 @@ mod snapshot;
 #[cfg(test)]
 mod snapshot_tests;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CATALOG_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_catalog_revision() -> u64 {
+    NEXT_CATALOG_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Catalog {
     labels_by_name: snapshot::CatalogSnapshot<BTreeMap<LabelNameKey, LabelId>>,
     labels: snapshot::CatalogSnapshot<Vec<Arc<Label>>>,
@@ -470,9 +478,53 @@ pub struct Catalog {
         BTreeMap<(ConstraintSubject, String, ConstraintKind), ConstraintId>,
     >,
     constraints: snapshot::CatalogSnapshot<Vec<ConstraintDescriptor>>,
+    schema_revision: u64,
+    lifecycle_revision: u64,
 }
 
+impl PartialEq for Catalog {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels_by_name == other.labels_by_name
+            && self.labels == other.labels
+            && self.rel_types_by_name == other.rel_types_by_name
+            && self.rel_types == other.rel_types
+            && self.tables_by_key == other.tables_by_key
+            && self.tables == other.tables
+            && self.properties_by_key == other.properties_by_key
+            && self.properties == other.properties
+            && self.property_indexes_by_key == other.property_indexes_by_key
+            && self.property_indexes == other.property_indexes
+            && self.composite_property_indexes_by_key == other.composite_property_indexes_by_key
+            && self.composite_property_indexes == other.composite_property_indexes
+            && self.constraints_by_key == other.constraints_by_key
+            && self.constraints == other.constraints
+    }
+}
+
+impl Eq for Catalog {}
+
 impl Catalog {
+    /// Monotonic process-local revision incremented on structural catalog
+    /// mutations (labels, relationship types, tables, property descriptors,
+    /// indexes, and constraints). Preserved across `Clone` and unchanged by
+    /// descriptor lifecycle-state transitions.
+    pub fn schema_revision(&self) -> u64 {
+        self.schema_revision
+    }
+
+    /// Monotonic process-local revision incremented when descriptor lifecycle
+    /// states or defaults change without modifying structural schema identity.
+    pub fn lifecycle_revision(&self) -> u64 {
+        self.lifecycle_revision
+    }
+
+    fn bump_schema_revision(&mut self) {
+        self.schema_revision = next_catalog_revision();
+    }
+
+    fn bump_lifecycle_revision(&mut self) {
+        self.lifecycle_revision = next_catalog_revision();
+    }
     pub fn is_empty(&self) -> bool {
         self.labels_by_name.is_empty()
             && self.rel_types_by_name.is_empty()
@@ -495,6 +547,7 @@ impl Catalog {
         self.labels_by_name
             .insert(LabelNameKey(Arc::clone(&label)), id);
         self.labels.push(label);
+        self.bump_schema_revision();
         id
     }
 
@@ -567,6 +620,7 @@ impl Catalog {
             name: name.to_string(),
         });
         self.rel_types_by_name.insert(name.to_string(), id);
+        self.bump_schema_revision();
         id
     }
 
@@ -597,6 +651,7 @@ impl Catalog {
             state: SchemaObjectState::Public,
         });
         self.tables_by_key.insert(key, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -617,7 +672,10 @@ impl Catalog {
         if table.name.is_empty() {
             return false;
         }
-        table.state = state;
+        if table.state != state {
+            table.state = state;
+            self.bump_lifecycle_revision();
+        }
         true
     }
 
@@ -641,6 +699,7 @@ impl Catalog {
         for property_id in property_ids {
             self.remove_property_descriptor(property_id);
         }
+        self.bump_schema_revision();
         true
     }
 
@@ -668,6 +727,7 @@ impl Catalog {
             state,
         };
         self.tables_by_key.insert((kind, name), id);
+        self.bump_schema_revision();
     }
 
     pub fn table_descriptors(&self) -> impl Iterator<Item = &TableDescriptor> {
@@ -717,6 +777,7 @@ impl Catalog {
             default,
         });
         self.properties_by_key.insert(key, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -758,6 +819,7 @@ impl Catalog {
             default: None,
         };
         self.properties_by_key.insert((table_id, name), id);
+        self.bump_schema_revision();
     }
 
     pub fn property_descriptors(&self) -> impl Iterator<Item = &PropertyDescriptor> {
@@ -799,6 +861,7 @@ impl Catalog {
             return false;
         }
         property.default = default;
+        self.bump_lifecycle_revision();
         true
     }
 
@@ -878,7 +941,10 @@ impl Catalog {
         if property.name.is_empty() {
             return false;
         }
-        property.state = state;
+        if property.state != state {
+            property.state = state;
+            self.bump_lifecycle_revision();
+        }
         true
     }
 
@@ -892,6 +958,7 @@ impl Catalog {
         let key = (property.table_id, property.name.clone());
         property.name.clear();
         self.properties_by_key.remove(&key);
+        self.bump_schema_revision();
         true
     }
 
@@ -918,6 +985,7 @@ impl Catalog {
             kind,
         });
         self.property_indexes_by_key.insert(key, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -965,6 +1033,7 @@ impl Catalog {
         };
         self.property_indexes_by_key
             .insert((label_id, property, kind), id);
+        self.bump_schema_revision();
     }
 
     pub fn property_indexes(&self) -> impl Iterator<Item = &IndexDescriptor> {
@@ -994,6 +1063,7 @@ impl Catalog {
                 properties: properties.to_vec(),
             });
         self.composite_property_indexes_by_key.insert(key, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -1021,6 +1091,7 @@ impl Catalog {
             });
         self.composite_property_indexes_by_key
             .insert((label_id, properties), id);
+        self.bump_schema_revision();
     }
 
     pub fn composite_property_indexes(&self) -> impl Iterator<Item = &CompositeIndexDescriptor> {
@@ -1236,6 +1307,7 @@ impl Catalog {
             kind,
         });
         self.constraints_by_key.insert(key, id);
+        self.bump_schema_revision();
         id
     }
 
@@ -1275,6 +1347,7 @@ impl Catalog {
         };
         self.constraints_by_key
             .insert((subject, property, kind), id);
+        self.bump_schema_revision();
     }
 
     pub fn unique_constraints(&self) -> impl Iterator<Item = &ConstraintDescriptor> {
@@ -1323,6 +1396,7 @@ impl Catalog {
         self.labels_by_name
             .insert(LabelNameKey(Arc::clone(&label)), id);
         self.labels[index] = label;
+        self.bump_schema_revision();
     }
 
     pub fn import_rel_type(&mut self, id: RelTypeId, name: String) {
@@ -1339,6 +1413,7 @@ impl Catalog {
             name: name.clone(),
         };
         self.rel_types_by_name.insert(name, id);
+        self.bump_schema_revision();
     }
 }
 
@@ -1639,5 +1714,42 @@ mod tests {
         };
         assert!(!invalid.is_valid());
         assert_eq!(invalid.estimated_unique_values(), None);
+    }
+
+    #[test]
+    fn catalog_revisions_distinguish_structural_and_lifecycle_mutations() {
+        let mut catalog = Catalog::default();
+        assert_eq!(catalog.schema_revision(), 0);
+        assert_eq!(catalog.lifecycle_revision(), 0);
+
+        let label = catalog.get_or_create_label("Memory");
+        let after_label = catalog.schema_revision();
+        assert_ne!(after_label, 0);
+        assert_eq!(catalog.lifecycle_revision(), 0);
+
+        // Idempotent get_or_create does not advance revisions.
+        assert_eq!(catalog.get_or_create_label("Memory"), label);
+        assert_eq!(catalog.schema_revision(), after_label);
+
+        let table = catalog.get_or_create_table(TableKind::Node, "Memory");
+        let property = catalog.get_or_create_property(table, "body", PropertyType::String, true);
+        let after_schema = catalog.schema_revision();
+        assert_ne!(after_schema, after_label);
+
+        // Clone preserves both revisions; lifecycle transition advances only lifecycle_revision.
+        let mut cloned = catalog.clone();
+        assert_eq!(cloned.schema_revision(), after_schema);
+        assert_eq!(cloned.lifecycle_revision(), 0);
+        assert!(cloned.set_property_state(property, SchemaObjectState::Backfill));
+        assert_eq!(cloned.schema_revision(), after_schema);
+        assert_ne!(cloned.lifecycle_revision(), 0);
+
+        // Semantic PartialEq ignores revision stamps.
+        let mut independent = Catalog::default();
+        independent.get_or_create_label("Memory");
+        let t2 = independent.get_or_create_table(TableKind::Node, "Memory");
+        independent.get_or_create_property(t2, "body", PropertyType::String, true);
+        assert_eq!(catalog, independent);
+        assert_ne!(catalog.schema_revision(), independent.schema_revision());
     }
 }

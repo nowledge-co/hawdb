@@ -17,7 +17,7 @@ use super::*;
 use crate::binding::Binding;
 use hawdb_core::PropertyType;
 use hawdb_plan_cypher::ComparisonOp;
-use hawdb_storage::NodeId;
+use hawdb_storage_contracts::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug)]

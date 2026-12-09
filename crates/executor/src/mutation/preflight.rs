@@ -35,8 +35,8 @@ use hawdb_plan_cypher::{
     BatchMutationOperation, BatchMutationValue, PhysicalPlan, Predicate,
     SetNodePropertiesReturnMode,
 };
-use hawdb_storage::mutation::evaluate::evaluate_node_set_value;
-use hawdb_storage::{
+use hawdb_storage_contracts::mutation::evaluate::evaluate_node_set_value;
+use hawdb_storage_contracts::{
     mutation::{GraphMutation, MatchedRelationshipCreate, MutationLimits, NodeSetAssignment},
     NodeId,
 };
@@ -74,7 +74,7 @@ pub struct MutationExecution {
 }
 
 impl MutationExecution {
-    fn from_summary(summary: hawdb_storage::mutation::MutationSummary) -> Self {
+    fn from_summary(summary: crate::store::GraphMutationOutcome) -> Self {
         Self {
             rows: summary.rows,
             counters: summary.counters,
@@ -618,7 +618,9 @@ fn resolve_row_mutation(
                     .any(|value| matches!(value, Value::Null))
                 {
                     // Cypher equality with NULL never binds an endpoint.
-                    Some(hawdb_storage::mutation::PropertyFilter::Or(Vec::new()))
+                    Some(hawdb_storage_contracts::mutation::PropertyFilter::Or(
+                        Vec::new(),
+                    ))
                 } else {
                     property_filter_from_properties(properties)
                 }
@@ -633,7 +635,7 @@ fn resolve_row_mutation(
                 )));
             }
             Ok(Some(GraphMutation::MergeRelationshipsBetweenMatches(
-                hawdb_storage::mutation::MatchedRelationshipMerge {
+                hawdb_storage_contracts::mutation::MatchedRelationshipMerge {
                     source_label: merge.source_label.clone(),
                     source_filter: endpoint_filter(&source),
                     target_label: merge.target_label.clone(),
@@ -655,7 +657,7 @@ fn resolve_row_mutation(
             Ok(Some(GraphMutation::SetMatchedNodes(
                 nodes
                     .iter()
-                    .map(|node| hawdb_storage::mutation::MatchedNodeSet {
+                    .map(|node| hawdb_storage_contracts::mutation::MatchedNodeSet {
                         label: node.label.clone(),
                         filter: property_filter_from_properties(&node.properties),
                         assignments: node.assignments.clone(),
@@ -935,7 +937,7 @@ pub fn materialize_node_mutation(
     else {
         return Ok(None);
     };
-    let filter = Some(hawdb_storage::mutation::PropertyFilter::IdIn {
+    let filter = Some(hawdb_storage_contracts::mutation::PropertyFilter::IdIn {
         values: ids.into_iter().map(|id| Value::Int(id.0 as i64)).collect(),
     });
     Ok(Some(match action {

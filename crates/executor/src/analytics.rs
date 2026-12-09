@@ -31,7 +31,7 @@ use hawdb_core::{
     RuntimeTaskContext, Value,
 };
 use hawdb_plan_cypher::{GraphAlgorithmIdentity, GraphAlgorithmKind, Predicate};
-use hawdb_storage::{NodeId, NodeRecord, RelRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord, RelRecord};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod streaming;
@@ -61,7 +61,7 @@ pub struct ProjectedGraphFilters<'a> {
     pub node_labels: &'a [String],
     pub rel_types: &'a [String],
     pub relationship_predicates:
-        &'a BTreeMap<String, hawdb_storage::projection::ProjectedRelationshipPredicate>,
+        &'a BTreeMap<String, hawdb_storage_contracts::projection::ProjectedRelationshipPredicate>,
 }
 
 impl GraphAlgorithmSpec<'_> {
@@ -696,7 +696,7 @@ fn try_projected_graph_with_filters_admitted(
 
 pub fn bind_projected_relationship_predicates(
     predicates: &BTreeMap<String, Predicate>,
-) -> Result<BTreeMap<String, hawdb_storage::projection::ProjectedRelationshipPredicate>> {
+) -> Result<BTreeMap<String, hawdb_storage_contracts::projection::ProjectedRelationshipPredicate>> {
     predicates
         .iter()
         .map(|(rel_type, predicate)| {
@@ -708,9 +708,9 @@ pub fn bind_projected_relationship_predicates(
 
 fn bind_projected_relationship_predicate(
     predicate: &Predicate,
-) -> Result<hawdb_storage::projection::ProjectedRelationshipPredicate> {
+) -> Result<hawdb_storage_contracts::projection::ProjectedRelationshipPredicate> {
     use hawdb_plan_cypher::ComparisonOp;
-    use hawdb_storage::projection::ProjectedRelationshipPredicate;
+    use hawdb_storage_contracts::projection::ProjectedRelationshipPredicate;
 
     match predicate {
         Predicate::And(predicates) if !predicates.is_empty() => predicates
@@ -783,7 +783,7 @@ impl hawdb_analytics::ProjectionSource for GraphExecutionProjectionSource<'_> {
             Some(properties) => self.0.visit_projected_nodes_with_allocation(
                 None,
                 properties,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut admit, self.1,
                 ),
                 &mut |input| {
@@ -797,7 +797,7 @@ impl hawdb_analytics::ProjectionSource for GraphExecutionProjectionSource<'_> {
             ),
             None => self.0.visit_nodes_with_allocation(
                 None,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut admit, self.1,
                 ),
                 &mut |input| {
@@ -823,7 +823,7 @@ impl hawdb_analytics::ProjectionSource for GraphExecutionProjectionSource<'_> {
         self.0
             .visit_relationships_with_allocation(
                 None,
-                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                     &mut admit, self.1,
                 ),
                 &mut |input| {

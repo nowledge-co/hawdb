@@ -16,7 +16,6 @@ use super::*;
 use hawdb_plan_cypher::{GraphMatchStep, LogicalPlan, ProjectionExpression};
 
 mod identity_group_keys;
-mod indexed_node;
 mod ledger_accounting;
 mod pattern_identity_imports;
 mod seeded_union;
@@ -452,7 +451,7 @@ fn repeated_default_projection_names_preserve_each_result_value() {
 #[test]
 fn match_expansion_checks_cancellation_before_rejecting_target_labels() {
     use crate::traversal::{visit_one_hop_relationships_with_context, OneHopRelationshipSpec};
-    use hawdb_storage::{adjacency::AdjacencyDirection, RelRecord};
+    use hawdb_storage_contracts::{adjacency::AdjacencyDirection, RelRecord};
     with_context(None, |context| {
         let token = hawdb_core::RuntimeCancellationToken::new();
         let task = RuntimeTaskContext::without_deadline(token.clone());
@@ -513,8 +512,8 @@ fn consecutive_optional_clauses_preserve_cartesian_multiplicity() {
                 })
                 .collect(),
             relationships: (1..6)
-                .map(|id| hawdb_storage::RelRecord {
-                    id: hawdb_storage::RelId(id),
+                .map(|id| hawdb_storage_contracts::RelRecord {
+                    id: hawdb_storage_contracts::RelId(id),
                     source: NodeId(if id <= 2 { 0 } else { id }),
                     target: NodeId(if id <= 2 { id } else { 0 }),
                     rel_type: if id <= 2 { outgoing } else { incoming },
@@ -596,8 +595,8 @@ fn native_expand_preserves_bound_relationship_identity() {
                 .map(|id| context.store.node_owned(NodeId(id)).unwrap().unwrap())
                 .collect(),
             relationships: (0..2)
-                .map(|id| hawdb_storage::RelRecord {
-                    id: hawdb_storage::RelId(id),
+                .map(|id| hawdb_storage_contracts::RelRecord {
+                    id: hawdb_storage_contracts::RelId(id),
                     source: NodeId(0),
                     target: NodeId(1),
                     rel_type,
@@ -653,7 +652,7 @@ fn native_expand_preserves_bound_relationship_identity() {
             for (id, row) in rows.iter().enumerate() {
                 assert_eq!(
                     row.relationships["edge"].id,
-                    hawdb_storage::RelId(id as u64)
+                    hawdb_storage_contracts::RelId(id as u64)
                 );
                 if rel_type == "MENTIONS" && label == "Memory" {
                     assert_eq!(row.nodes["candidate"].id, NodeId(1));
@@ -745,8 +744,8 @@ fn assert_live_adjacency_cancel_before_copy(owner: usize) {
             nodes: (0..2)
                 .map(|id| context.store.node_owned(NodeId(id)).unwrap().unwrap())
                 .collect(),
-            relationships: vec![hawdb_storage::RelRecord {
-                id: hawdb_storage::RelId(0),
+            relationships: vec![hawdb_storage_contracts::RelRecord {
+                id: hawdb_storage_contracts::RelId(0),
                 source: NodeId(0),
                 target: NodeId(1),
                 rel_type: context.catalog.rel_type_id("MENTIONS").unwrap(),
@@ -806,8 +805,8 @@ fn assert_exists_source_budget_before_copy(owner: usize) {
             nodes: (0..2)
                 .map(|id| context.store.node_owned(NodeId(id)).unwrap().unwrap())
                 .collect(),
-            relationships: vec![hawdb_storage::RelRecord {
-                id: hawdb_storage::RelId(0),
+            relationships: vec![hawdb_storage_contracts::RelRecord {
+                id: hawdb_storage_contracts::RelId(0),
                 source: NodeId(0),
                 target: NodeId(1),
                 rel_type: context.catalog.rel_type_id("MENTIONS").unwrap(),

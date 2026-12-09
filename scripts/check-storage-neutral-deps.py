@@ -16,8 +16,9 @@
 """Verify transitive storage-neutral crate isolation in both Cargo and Bazel.
 
 Checks that storage-neutral crates (`hawdb-storage-contracts`, `hawdb-explain`,
-and `hawdb-plan-cypher`) do not transitively pull in the embedded filesystem
-storage engine (`hawdb-storage`) or executor (`hawdb-executor`) in either the
+`hawdb-plan-cypher`, and `hawdb-executor`) do not transitively pull in the
+embedded filesystem storage engine (`hawdb-storage`) — and that pure contract
+and explain/plan crates also do not pull in `hawdb-executor` — in either the
 resolved Cargo dependency graph (`Cargo.lock`) or the Bazel `rust_library`
 target graph (`crates/*/BUILD.bazel`).
 """
@@ -51,6 +52,11 @@ CARGO_FORBIDDEN_TRANSITIVE: dict[str, tuple[str, ...]] = {
         "hawdb-storage",
         "hawdb-executor",
     ),
+    "hawdb-executor": (
+        "hawdb-storage",
+        "memmap2",
+        "zstd",
+    ),
 }
 
 BAZEL_FORBIDDEN_TRANSITIVE: dict[str, tuple[str, ...]] = {
@@ -65,6 +71,9 @@ BAZEL_FORBIDDEN_TRANSITIVE: dict[str, tuple[str, ...]] = {
     "//crates/plan-cypher:hawdb_plan_cypher": (
         "//crates/storage:hawdb_storage",
         "//crates/executor:hawdb_executor",
+    ),
+    "//crates/executor:hawdb_executor": (
+        "//crates/storage:hawdb_storage",
     ),
 }
 

@@ -16,8 +16,7 @@ use crate::binding::Binding;
 use crate::kernel::{ensure_operator_item_fits, OperatorMemoryTracker, SpillBudgetTracker};
 use crate::QueryMemoryLease;
 use hawdb_core::{HawDBError, LabelId, RelTypeId, Result, Value};
-use hawdb_storage::file_io::{File, OpenOptions};
-use hawdb_storage::{NodeId, NodeRecord, RelId, RelRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
 use pool::{process_marker, RunLease, SPILL_FILE_PREFIX, SPILL_FILE_SUFFIX};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, ErrorKind, Read, Write};
@@ -26,7 +25,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 mod compaction;
-mod pool;
+pub(crate) mod pool;
 mod sort_keys;
 
 pub(crate) use compaction::{
@@ -97,10 +96,7 @@ impl SpillRun {
                 "{SPILL_FILE_PREFIX}{}-{safe_operator}-{id}{SPILL_FILE_SUFFIX}",
                 process_marker()
             ));
-            match pool
-                .file_descriptors()
-                .open(OpenOptions::new().create_new(true).write(true), &path)
-            {
+            match pool.file_descriptors().open_create_new_write(&path) {
                 Ok(file) => {
                     let lease = Arc::new(RunLease::new(path, pool));
                     let memory = Arc::new(RunMemory::default());
@@ -145,10 +141,10 @@ impl SpillRun {
     pub(crate) fn reader_with_context(
         &self,
         buffer_bytes: NonZeroUsize,
-        context: &hawdb_storage::file_descriptors::FileOpenContext,
+        context: &hawdb_storage_contracts::spill_io::SpillIoContext,
     ) -> Result<SpillReader> {
         let file = context
-            .open(OpenOptions::new().read(true), self.lease.path())
+            .open_read(self.lease.path())
             .map_err(|error| spill_io_error("open spill run", self.lease.path(), error))?;
         Ok(SpillReader {
             reader: BufReader::with_capacity(buffer_bytes.get(), file),
@@ -158,7 +154,7 @@ impl SpillRun {
 }
 
 pub struct SpillWriter {
-    writer: BufWriter<File>,
+    writer: BufWriter<Box<dyn Write + Send>>,
     lease: Arc<RunLease>,
     memory: Arc<RunMemory>,
 }
@@ -270,7 +266,7 @@ impl<W: Write> Write for SpillPayloadWriter<'_, W> {
 }
 
 pub struct SpillReader {
-    reader: BufReader<File>,
+    reader: BufReader<Box<dyn Read + Send>>,
     // Close the read handle before removing the run, including on Windows.
     _lease: Arc<RunLease>,
 }
@@ -1468,13 +1464,12 @@ mod tests {
 
     #[test]
     fn external_spill_descriptor_exhaustion_preserves_runs_and_retries_on_workers() {
+        use crate::spill::pool::test_descriptors::TestSpillDescriptors;
         use hawdb_core::error::FileDescriptorError;
-        use hawdb_storage::file_descriptors::ProjectFileDescriptors;
 
         let memory = test_memory("project-descriptors");
         let project_path = memory.spill_directory.with_extension("project");
-        let project =
-            ProjectFileDescriptors::acquire_with_capacity_limit(&project_path, 4, true).unwrap();
+        let project = TestSpillDescriptors::new(&project_path, 4).unwrap();
         assert!(!memory.spill_directory.starts_with(project.root()));
         let ledger = QueryMemoryLedger::new(memory.query_memory_bytes)
             .with_file_descriptors(Some(project.io_context()));
@@ -1545,15 +1540,13 @@ mod tests {
 
     #[test]
     fn shared_spill_directory_charges_each_queries_project() {
-        use hawdb_storage::file_descriptors::ProjectFileDescriptors;
+        use crate::spill::pool::test_descriptors::TestSpillDescriptors;
 
         let memory = test_memory("shared-project-descriptors");
         let first_path = memory.spill_directory.with_extension("first-project");
         let second_path = memory.spill_directory.with_extension("second-project");
-        let first =
-            ProjectFileDescriptors::acquire_with_capacity_limit(&first_path, 4, true).unwrap();
-        let second =
-            ProjectFileDescriptors::acquire_with_capacity_limit(&second_path, 4, true).unwrap();
+        let first = TestSpillDescriptors::new(&first_path, 4).unwrap();
+        let second = TestSpillDescriptors::new(&second_path, 4).unwrap();
         let first_ledger = QueryMemoryLedger::new(memory.query_memory_bytes)
             .with_file_descriptors(Some(first.io_context()));
         let second_ledger = QueryMemoryLedger::new(memory.query_memory_bytes)

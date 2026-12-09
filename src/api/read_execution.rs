@@ -22,7 +22,7 @@ impl PreparedReadExecution {
     ) -> Result<(QueryOutput, QueryExecutionTrace)> {
         let Self {
             statement,
-            optimized,
+            mut optimized,
             _planning_memory,
         } = self;
         let profiled = executor::execute_with_request(
@@ -53,7 +53,7 @@ impl PreparedReadExecution {
                 optimizer_cardinality_estimate_scope: options
                     .capture_trace
                     .then_some(optimized.cardinality_estimate_scope),
-                optimizer_trace: options.capture_trace.then_some(optimized.trace),
+                optimizer_trace: options.capture_trace.then(|| optimized.take_trace()),
                 plan_cache_lookup: Some(optimized.plan_cache_lookup),
                 execution_profile: Some(profiled.profile),
             },

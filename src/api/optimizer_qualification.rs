@@ -312,7 +312,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
         let empty = BTreeMap::new();
         let parameters = request.parameters.unwrap_or(&empty);
         let options = query_runtime::QueryExecutionOptions::for_request(request, None);
-        let optimized = plan_cache::optimized_query_plan_for(
+        let mut optimized = plan_cache::optimized_query_plan_for(
             request.cypher,
             &statement,
             parameters,
@@ -332,7 +332,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
         )?;
         if let Some(alternative) = qualification.bounded_order_alternative() {
             let applications = optimized
-                .trace
+                .materialize_trace()
                 .rule_events
                 .iter()
                 .filter(|event| {
@@ -354,7 +354,7 @@ impl<S: executor::ExecutionStore> DatabaseReadTransaction<S> {
                 "optimizer qualification cannot execute a mutation or write procedure".into(),
             ));
         }
-        let optimizer_trace = optimized.trace.clone();
+        let optimizer_trace = optimized.materialize_trace().clone();
         let selected_plan_instance_fingerprint = optimized.physical_plan.instance_fingerprint();
         let snapshot_epoch = self.commit_epoch();
         let row_limit = self.read_result_row_limit();

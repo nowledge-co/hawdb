@@ -2213,6 +2213,11 @@ pub struct PersistentPropertyProjectionScrubReport {
     pub projection_bytes_hashed: u64,
 }
 
+// Stamps 0 and 1 are reserved by GraphStore for no canonical base and canonical
+// base without a property projection.
+static NEXT_PROJECTION_CAPABILITY_STAMP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(2);
+
 #[derive(Debug, Clone)]
 pub struct PersistentPropertyProjectionReader {
     path: PathBuf,
@@ -2223,6 +2228,7 @@ pub struct PersistentPropertyProjectionReader {
     store_id: StoreId,
     max_block_bytes: NonZeroU64,
     poisoned: Arc<AtomicBool>,
+    capability_stamp: u64,
 }
 
 impl PersistentPropertyProjectionReader {
@@ -2298,7 +2304,12 @@ impl PersistentPropertyProjectionReader {
             store_id,
             max_block_bytes,
             poisoned: Arc::new(AtomicBool::new(false)),
+            capability_stamp: NEXT_PROJECTION_CAPABILITY_STAMP.fetch_add(1, Ordering::Relaxed),
         })
+    }
+
+    pub fn capability_stamp(&self) -> u64 {
+        self.capability_stamp
     }
 
     pub fn path(&self) -> &Path {

@@ -15,7 +15,7 @@
 use super::*;
 use crate::binding::value_memory_bytes;
 use hawdb_analytics::{AnalyticsEdgeSource, StreamingGraph};
-use hawdb_storage::{adjacency::AdjacencyDirection, NodeId};
+use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId};
 
 // Includes original IDs, member vectors, overlapping contraction state, dense
 // neighbor membership, algorithm scratch, and Vec capacity growth. Results are
@@ -27,7 +27,7 @@ struct EdgeSource<'a> {
     context: GraphAlgorithmContext<'a>,
     rel_types: &'a [String],
     relationship_predicates:
-        &'a BTreeMap<String, hawdb_storage::projection::ProjectedRelationshipPredicate>,
+        &'a BTreeMap<String, hawdb_storage_contracts::projection::ProjectedRelationshipPredicate>,
     record_budget: usize,
     record_account: crate::QueryMemoryAccount,
 }
@@ -64,7 +64,7 @@ impl AnalyticsEdgeSource for EdgeSource<'_> {
                         budget_bytes: self.record_budget,
                         account: Some(&self.record_account),
                     },
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         self.context.task_context,
                     ),
@@ -209,7 +209,7 @@ impl GraphAlgorithmSpec<'_> {
                 context.store.visit_projected_nodes_with_allocation(
                     None,
                     &BTreeSet::new(),
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),
@@ -225,7 +225,7 @@ impl GraphAlgorithmSpec<'_> {
             } else {
                 context.store.visit_nodes_with_allocation(
                     None,
-                    &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                         &mut admit,
                         context.task_context,
                     ),

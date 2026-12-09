@@ -62,5 +62,9 @@ name = "ooc_resident_index_probe"
 harness = false
 
 [[bench]]
+name = "relational_row_and_overflow_read"
+harness = false
+
+[[bench]]
 name = "storage_projection_overlay_cache"
 harness = false

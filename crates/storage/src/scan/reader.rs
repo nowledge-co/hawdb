@@ -433,13 +433,7 @@ pub struct SegmentReadPayload {
     pub bytes: SegmentBytes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentReadExecutionReport {
-    pub wave_count: usize,
-    pub range_count: usize,
-    pub bytes_read: u64,
-    pub max_wave_bytes_read: u64,
-}
+pub use hawdb_storage_contracts::scan::SegmentReadExecutionReport;
 
 #[derive(Clone)]
 pub struct SegmentReadPool {
@@ -487,18 +481,16 @@ impl SegmentReadPool {
     }
 
     pub fn shared_bounded(worker_limit: NonZeroUsize) -> Result<Self, SegmentReadPoolError> {
-        static SHARED: OnceLock<
-            Mutex<BTreeMap<usize, Result<SegmentReadPool, SegmentReadPoolError>>>,
-        > = OnceLock::new();
-        let worker_count = default_segment_read_worker_count().min(worker_limit);
-        let mut shared = SHARED
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        shared
-            .entry(worker_count.get())
-            .or_insert_with(|| Self::new(worker_count))
-            .clone()
+        static SHARED: OnceLock<Result<SegmentReadPool, SegmentReadPoolError>> = OnceLock::new();
+        let base = SHARED
+            .get_or_init(|| Self::new(default_segment_read_worker_count()))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(Self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            inner: Arc::clone(&base.inner),
+            worker_count: base.worker_count.min(worker_limit),
+        })
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -531,42 +523,62 @@ impl SegmentReadPool {
             .get()
             .min(max_parallelism.get())
             .min(ranges.len());
+        let read_one = |range: &SegmentReadRange| {
+            catch_unwind(AssertUnwindSafe(|| reader.read_range(range)))
+                .map(|result| {
+                    result.map(|bytes| SegmentReadPayload {
+                        range: range.clone(),
+                        bytes,
+                    })
+                })
+                .unwrap_or_else(|_| {
+                    Err(SegmentReadError::WorkerPanicked {
+                        artifact_id: range.artifact_id,
+                    })
+                })
+        };
+        if worker_count <= 1 {
+            return ranges.iter().map(read_one).collect();
+        }
         let next = AtomicUsize::new(0);
-        let results = Mutex::new(
-            (0..ranges.len())
-                .map(|_| None)
-                .collect::<Vec<Option<Result<SegmentReadPayload, SegmentReadError>>>>(),
-        );
+        let worker_results = Mutex::new(Vec::<
+            Vec<(usize, Result<SegmentReadPayload, SegmentReadError>)>,
+        >::with_capacity(worker_count));
+        let per_worker_hint = ranges.len().div_ceil(worker_count);
         self.inner.scope(|scope| {
             for _ in 0..worker_count {
-                let results = &results;
+                let worker_results = &worker_results;
                 let next = &next;
-                scope.spawn(move |_| loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(range) = ranges.get(index) else {
-                        break;
-                    };
-                    let result = catch_unwind(AssertUnwindSafe(|| reader.read_range(range)))
-                        .map(|result| {
-                            result.map(|bytes| SegmentReadPayload {
-                                range: range.clone(),
-                                bytes,
-                            })
-                        })
-                        .unwrap_or_else(|_| {
-                            Err(SegmentReadError::WorkerPanicked {
-                                artifact_id: range.artifact_id,
-                            })
-                        });
-                    results
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
+                let read_one = &read_one;
+                scope.spawn(move |_| {
+                    let mut local = Vec::with_capacity(per_worker_hint);
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(range) = ranges.get(index) else {
+                            break;
+                        };
+                        local.push((index, read_one(range)));
+                    }
+                    if !local.is_empty() {
+                        worker_results
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(local);
+                    }
                 });
             }
         });
-        results
+        let mut ordered: Vec<Option<Result<SegmentReadPayload, SegmentReadError>>> =
+            (0..ranges.len()).map(|_| None).collect();
+        for batch in worker_results
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            for (index, result) in batch {
+                ordered[index] = Some(result);
+            }
+        }
+        ordered
             .into_iter()
             .map(|result| result.expect("segment read worker always records a result"))
             .collect()
@@ -1005,6 +1017,30 @@ mod tests {
             .get();
 
         assert_eq!(bounded_workers, default_workers.min(2));
+    }
+
+    #[test]
+    fn shared_bounded_reuses_single_process_wide_segment_read_pool() {
+        let default_pool = SegmentReadPool::shared_default().unwrap();
+        let one = SegmentReadPool::shared_bounded(NonZeroUsize::MIN).unwrap();
+        let two = SegmentReadPool::shared_bounded(NonZeroUsize::new(2).unwrap()).unwrap();
+        let four = SegmentReadPool::shared_bounded(NonZeroUsize::new(4).unwrap()).unwrap();
+
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            assert!(Arc::ptr_eq(&default_pool.inner, &one.inner));
+            assert!(Arc::ptr_eq(&default_pool.inner, &two.inner));
+            assert!(Arc::ptr_eq(&default_pool.inner, &four.inner));
+        }
+        assert_eq!(one.worker_count().get(), 1);
+        assert_eq!(
+            two.worker_count().get(),
+            default_pool.worker_count().get().min(2)
+        );
+        assert_eq!(
+            four.worker_count().get(),
+            default_pool.worker_count().get().min(4)
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use super::*;
 use crate::expression::with_legacy_map_keys;
 use crate::memory_ledger::QueryMemoryLedgerSnapshot;
 use hawdb_plan_cypher::GraphGroupKeys;
-use hawdb_storage::{RelId, RelRecord};
+use hawdb_storage_contracts::{RelId, RelRecord};
 use std::collections::BTreeSet;
 
 /// A deterministic xorshift generator; the graphs only need variety.
@@ -268,11 +268,13 @@ pub(super) fn run(graph: &Graph, plan: &PhysicalPlan, memory: &ExecutionMemoryCo
     let store = store::ReadFixture {
         nodes: graph.nodes.clone(),
         relationships: graph.relationships.clone(),
-        definition: Some(hawdb_storage::projection::ProjectedGraphDefinition {
-            node_labels: vec!["A".into(), "B".into()],
-            rel_types: vec!["R".into(), "S".into()],
-            relationship_predicates: BTreeMap::new(),
-        }),
+        definition: Some(
+            hawdb_storage_contracts::projection::ProjectedGraphDefinition {
+                node_labels: vec!["A".into(), "B".into()],
+                rel_types: vec!["R".into(), "S".into()],
+                relationship_predicates: BTreeMap::new(),
+            },
+        ),
         out_of_core: false,
         ..store::ReadFixture::default()
     };

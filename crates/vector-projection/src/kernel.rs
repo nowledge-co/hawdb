@@ -52,23 +52,30 @@ pub enum KernelPreference {
 pub(crate) fn select_kernel(preference: KernelPreference) -> Result<ScanKernel> {
     match preference {
         KernelPreference::Auto | KernelPreference::Avx2 if avx2_available() => Ok(ScanKernel::Avx2),
-        // NEON remains explicit until native AArch64 performance is qualified.
+        KernelPreference::Auto if neon_available() => Ok(ScanKernel::Neon),
         KernelPreference::Auto | KernelPreference::Scalar => Ok(ScanKernel::Scalar),
         KernelPreference::Avx2 => Err(ProjectionError::UnsupportedKernel("avx2")),
         KernelPreference::Neon => select_neon(),
     }
 }
 
-fn avx2_available() -> bool {
+pub(crate) fn avx2_available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     return std::is_x86_feature_detected!("avx2");
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     false
 }
 
+pub(crate) fn neon_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("neon");
+    #[cfg(not(target_arch = "aarch64"))]
+    false
+}
+
 #[cfg(target_arch = "aarch64")]
 fn select_neon() -> Result<ScanKernel> {
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if neon_available() {
         Ok(ScanKernel::Neon)
     } else {
         Err(ProjectionError::UnsupportedKernel("neon"))
@@ -85,20 +92,124 @@ fn select_neon() -> Result<ScanKernel> {
     Err(ProjectionError::UnsupportedKernel("neon"))
 }
 
-/// Returns the integer-code inner product. RaBitQ reconstruction parameters
-/// are applied by the scan layer because they vary per vector.
+/// Returns the integer-code inner product in strict left-to-right dimension
+/// order so Scalar, AVX2, and NEON preserve legacy IEEE-754 rounding, ties,
+/// and candidate ordering/membership across platforms.
+/// RaBitQ reconstruction parameters are applied by the scan layer because they
+/// vary per vector.
+#[cfg(test)]
 pub(crate) fn score_codes(codes: &[u8], query: &[f32], bit_width: RaBitQBitWidth) -> f32 {
-    query
-        .iter()
-        .enumerate()
-        .map(|(dimension, value)| {
-            *value * f32::from(code_at(codes, query.len(), dimension, bit_width))
-        })
-        .sum()
+    match bit_width {
+        RaBitQBitWidth::One => score_scalar::<false>(codes, query),
+        RaBitQBitWidth::Four => score_scalar::<true>(codes, query),
+    }
 }
 
+#[inline]
+pub(crate) fn score_scalar<const FOUR_BIT: bool>(codes: &[u8], query: &[f32]) -> f32 {
+    let (signs, refinement) = codes.split_at(query.len().div_ceil(8));
+    // Negative zero preserves IEEE-754 additive identity for empty/negative-zero inputs.
+    let mut sum = -0.0f32;
+    let (chunks, tail) = query.as_chunks::<8>();
+    for (block, chunk) in chunks.iter().enumerate() {
+        let sign_byte = signs[block];
+        if FOUR_BIT {
+            let offset = block * 3;
+            let packed = u32::from_le_bytes([
+                refinement[offset],
+                refinement[offset + 1],
+                refinement[offset + 2],
+                0,
+            ]);
+            for (lane, &value) in chunk.iter().enumerate() {
+                let sign = ((sign_byte >> lane) & 1) << 3;
+                let extra = ((packed >> (lane * 3)) & 7) as u8;
+                sum += value * f32::from(sign | extra);
+            }
+        } else {
+            for (lane, &value) in chunk.iter().enumerate() {
+                let sign = (sign_byte >> lane) & 1;
+                sum += value * f32::from(sign);
+            }
+        }
+    }
+    let bit_width = if FOUR_BIT {
+        RaBitQBitWidth::Four
+    } else {
+        RaBitQBitWidth::One
+    };
+    for (offset, value) in tail.iter().enumerate() {
+        let dimension = query.len() - tail.len() + offset;
+        sum += *value * f32::from(code_at(codes, query.len(), dimension, bit_width));
+    }
+    sum
+}
+
+/// Dispatch the verified kernel once per segment loop, avoiding per-vector
+/// CPU feature checks and indirect function-pointer calls.
+pub(crate) fn dispatch_segment_scorer<R>(
+    kernel: ScanKernel,
+    bit_width: RaBitQBitWidth,
+    dimension: usize,
+    run: impl SegmentScorerConsumer<R>,
+) -> R {
+    let min_code_bytes = crate::model::encoded_vector_bytes(dimension, bit_width);
+    match (kernel, bit_width) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        (ScanKernel::Avx2, RaBitQBitWidth::One) => {
+            assert!(avx2_available());
+            run.consume(move |codes, query| {
+                debug_assert!(codes.len() >= min_code_bytes);
+                // SAFETY: AVX2 was verified above and caller validated `codes.len() == bytes_per_vector`.
+                unsafe { avx2::score::<false>(codes, query) }
+            })
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        (ScanKernel::Avx2, RaBitQBitWidth::Four) => {
+            assert!(avx2_available());
+            run.consume(move |codes, query| {
+                debug_assert!(codes.len() >= min_code_bytes);
+                // SAFETY: AVX2 was verified above and caller validated `codes.len() == bytes_per_vector`.
+                unsafe { avx2::score::<true>(codes, query) }
+            })
+        }
+        #[cfg(target_arch = "aarch64")]
+        (ScanKernel::Neon, RaBitQBitWidth::One) => {
+            assert!(neon_available());
+            run.consume(move |codes, query| {
+                debug_assert!(codes.len() >= min_code_bytes);
+                // SAFETY: NEON was verified above and caller validated `codes.len() == bytes_per_vector`.
+                unsafe { neon::score::<false>(codes, query) }
+            })
+        }
+        #[cfg(target_arch = "aarch64")]
+        (ScanKernel::Neon, RaBitQBitWidth::Four) => {
+            assert!(neon_available());
+            run.consume(move |codes, query| {
+                debug_assert!(codes.len() >= min_code_bytes);
+                // SAFETY: NEON was verified above and caller validated `codes.len() == bytes_per_vector`.
+                unsafe { neon::score::<true>(codes, query) }
+            })
+        }
+        (_, RaBitQBitWidth::One) => {
+            let _ = min_code_bytes;
+            run.consume(score_scalar::<false>)
+        }
+        (_, RaBitQBitWidth::Four) => {
+            let _ = min_code_bytes;
+            run.consume(score_scalar::<true>)
+        }
+    }
+}
+
+pub(crate) trait SegmentScorerConsumer<R> {
+    fn consume<F: FnMut(&[u8], &[f32]) -> f32>(self, scorer: F) -> R;
+}
+
+#[cfg(test)]
 pub(crate) type ScoreFunction = fn(&[u8], &[f32], RaBitQBitWidth) -> f32;
 
+#[cfg(test)]
 pub(crate) fn score_function(_kernel: ScanKernel) -> ScoreFunction {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if _kernel == ScanKernel::Avx2 {
@@ -172,9 +283,14 @@ mod tests {
                 select_kernel(KernelPreference::Avx2),
                 Err(ProjectionError::UnsupportedKernel("avx2"))
             ));
+            let expected_auto = if neon_available() {
+                ScanKernel::Neon
+            } else {
+                ScanKernel::Scalar
+            };
             assert_eq!(
                 select_kernel(KernelPreference::Auto).unwrap(),
-                ScanKernel::Scalar
+                expected_auto
             );
         }
     }
@@ -205,15 +321,19 @@ mod tests {
                 select_kernel(KernelPreference::Neon).unwrap(),
                 ScanKernel::Neon
             );
+            assert_eq!(
+                select_kernel(KernelPreference::Auto).unwrap(),
+                ScanKernel::Neon
+            );
         } else {
             assert!(matches!(
                 select_kernel(KernelPreference::Neon),
                 Err(ProjectionError::UnsupportedKernel("neon"))
             ));
+            assert_eq!(
+                select_kernel(KernelPreference::Auto).unwrap(),
+                ScanKernel::Scalar
+            );
         }
-        assert_eq!(
-            select_kernel(KernelPreference::Auto).unwrap(),
-            ScanKernel::Scalar
-        );
     }
 }
