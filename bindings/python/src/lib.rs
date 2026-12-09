@@ -134,7 +134,10 @@ fn storage_probe_to_py<'py>(py: Python<'py>, probe: &StorageProbe) -> PyResult<B
 ///
 /// Never creates directories, opens files for writing, takes branch or catalog
 /// leases, replays WAL files, or mutates any file on disk. Safe while another
-/// handle or process holds the writer lease on `path`.
+/// handle or process holds the writer lease on `path`. Retries when concurrent
+/// checkpoints or branch updates advance an observed head/catalog, and raises
+/// retryable `BranchError` (`code == "branch_busy"`) if a consistent
+/// observation cannot be obtained without leases.
 #[pyfunction]
 #[pyo3(signature = (path))]
 fn probe_storage(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {

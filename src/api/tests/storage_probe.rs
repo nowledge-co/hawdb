@@ -523,3 +523,70 @@ fn missing_project_selector_with_existing_branch_project_fails_closed_with_zero_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn probe_under_concurrent_checkpoints_and_branch_lifecycle_never_reports_storage_integrity() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = unique_test_dir("storage_probe_concurrent_checkpoints");
+    let mut db = Database::open_with_config(&dir, no_auto_checkpoint_config()).unwrap();
+    db.query("CREATE (:Note {id: 0})").unwrap();
+    db.checkpoint().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::clone(&stop);
+    let probe_dir = dir.clone();
+    let reader = std::thread::spawn(move || {
+        let mut ok_count = 0usize;
+        let mut busy_count = 0usize;
+        while !stop_reader.load(Ordering::Relaxed) || ok_count < 16 {
+            match crate::probe_storage(&probe_dir) {
+                Ok(probe) => {
+                    assert_eq!(probe.layout, StorageLayout::BranchProject);
+                    assert_eq!(probe.manifest_revision, Some(3));
+                    assert_eq!(probe.compatibility, StorageCompatibility::Current);
+                    assert!(probe.main_branch().is_some());
+                    ok_count += 1;
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(err, HawDBError::BranchBusy { .. }) && err.is_retryable(),
+                        "concurrent checkpoint/branch churn must return retryable BranchBusy, never StorageIntegrity: {err:?}"
+                    );
+                    busy_count += 1;
+                }
+            }
+            if ok_count + busy_count >= 500 && stop_reader.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        (ok_count, busy_count)
+    });
+
+    for round in 1..=8u64 {
+        db.query(&format!("CREATE (:Note {{id: {round}}})"))
+            .unwrap();
+        db.checkpoint().unwrap();
+        let current = db.current_branch().unwrap().unwrap();
+        let name = format!("tmp-branch-{round}");
+        db.create_branch(BranchCreateRequest {
+            name: Some(name.clone()),
+            parent: BranchSelector::Id(current.info.id),
+            expected_source_commit_epoch: current.commit_epoch,
+            owner: None,
+            idempotency_key: format!("probe-concurrent-{round}"),
+        })
+        .unwrap();
+        db.delete_branch(BranchSelector::Name(name)).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (ok_count, _busy_count) = reader.join().unwrap();
+    assert!(
+        ok_count >= 16,
+        "expected consistent probe observations during concurrent checkpoints"
+    );
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

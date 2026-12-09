@@ -143,6 +143,14 @@ fn publish_sealed_root_for_manifest(
     objects: &mut ImmutableObjectStore,
     manifest_bytes: &[u8],
 ) -> (ObjectReference, ObjectReference) {
+    publish_sealed_root_for_manifest_at_epoch(objects, manifest_bytes, 1)
+}
+
+fn publish_sealed_root_for_manifest_at_epoch(
+    objects: &mut ImmutableObjectStore,
+    manifest_bytes: &[u8],
+    epoch: u64,
+) -> (ObjectReference, ObjectReference) {
     let manifest_ref = ObjectReference::for_bytes(
         ObjectKind::DurableManifest,
         ObjectKind::DurableManifest.current_format_version(),
@@ -159,13 +167,13 @@ fn publish_sealed_root_for_manifest(
     objects.publish(checkpoint_ref, dummy_checkpoint).unwrap();
 
     let sealed_root = SealedRoot {
-        checkpoint_epoch: 1,
-        commit_epoch: 1,
-        wal_replay_start_lsn: 1,
+        checkpoint_epoch: epoch,
+        commit_epoch: epoch,
+        wal_replay_start_lsn: epoch,
         durable_manifest: manifest_ref,
         checkpoint_references: vec![checkpoint_ref],
         checkpoint_bindings: vec![CheckpointArtifactBinding {
-            relative_path: "checkpoint.1.hawdb".to_string(),
+            relative_path: format!("checkpoint.{epoch}.hawdb"),
             reference: checkpoint_ref,
         }],
         sealed_wals: Vec::new(),
@@ -674,5 +682,414 @@ fn missing_manifest_with_existing_artifacts_fails_closed_without_writing() {
             "expected StorageIntegrity for orphaned wal.log, got {err:?}"
         );
         assert_eq!(before, directory_snapshot(dir.path()));
+    }
+}
+
+fn advance_main_head_to_revision(
+    project: &SyntheticProject,
+    new_revision: u32,
+    new_epoch: u64,
+    reclaim_old_root: Option<ObjectReference>,
+    reclaim_old_manifest: Option<ObjectReference>,
+) -> (ObjectReference, ObjectReference) {
+    let mut objects =
+        ImmutableObjectStore::open(project.dir.path().join("branches/objects")).unwrap();
+    let new_manifest_text = manifest_text_for_revision(new_revision);
+    let (new_root, new_manifest) = publish_sealed_root_for_manifest_at_epoch(
+        &mut objects,
+        new_manifest_text.as_bytes(),
+        new_epoch,
+    );
+    let head_path = project
+        .dir
+        .path()
+        .join("branches")
+        .join(project.main_id.as_uuid().to_string())
+        .join("branch.head");
+    let new_head = BranchHead {
+        project_id: project.project_id.as_uuid().into_bytes(),
+        branch_id: project.main_id.as_uuid().into_bytes(),
+        physical_generation: new_epoch,
+        sealed_root: new_root,
+        logical_commit_epoch: new_epoch,
+        active_wal: ActiveWalIdentity {
+            generation: new_epoch,
+            replay_start_lsn: new_epoch,
+            byte_length: 0,
+            sha256: sha256(&[]),
+        },
+    };
+    std::fs::write(&head_path, new_head.encode().unwrap()).unwrap();
+    if let Some(old_root) = reclaim_old_root {
+        let _ = std::fs::remove_file(objects.object_path(old_root));
+    }
+    if let Some(old_manifest) = reclaim_old_manifest {
+        let _ = std::fs::remove_file(objects.object_path(old_manifest));
+    }
+    (new_root, new_manifest)
+}
+
+#[test]
+fn concurrent_head_advance_and_reclamation_retries_to_consistent_observation() {
+    // 1. Writer advances main head from v1 -> v3 and reclaims old sealed_root +
+    //    durable_manifest right after the probe reads branch.head.
+    {
+        let project = write_synthetic_branch_project("concurrent-reclaim-sealed-root", 1);
+        let main_uuid = project.main_id.as_uuid();
+        let mut after_writer_snapshot = None;
+        let mut observed_attempts = Vec::new();
+        let probe = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::BranchHead { attempt, branch_id } = point
+                && branch_id == main_uuid
+            {
+                observed_attempts.push(attempt);
+                if attempt == 0 {
+                    advance_main_head_to_revision(
+                        &project,
+                        3,
+                        2,
+                        Some(project.main_root),
+                        Some(project.main_manifest),
+                    );
+                    after_writer_snapshot = Some(directory_snapshot(project.dir.path()));
+                }
+            }
+        })
+        .expect("probe must retry after concurrent head advance and sealed_root reclamation");
+
+        assert_eq!(observed_attempts, vec![0, 1]);
+        assert_eq!(probe.layout, StorageLayout::BranchProject);
+        assert_eq!(probe.manifest_revision, Some(3));
+        assert_eq!(probe.compatibility, StorageCompatibility::Current);
+        assert_eq!(probe.main_branch().unwrap().manifest_revision, 3);
+        assert_eq!(
+            after_writer_snapshot.unwrap(),
+            directory_snapshot(project.dir.path()),
+            "probe must not mutate disk while retrying"
+        );
+    }
+
+    // 2. Writer advances main head from v1 -> v3 and reclaims old durable_manifest
+    //    after sealed_root has already been read.
+    {
+        let project = write_synthetic_branch_project("concurrent-reclaim-manifest", 1);
+        let main_uuid = project.main_id.as_uuid();
+        let mut after_writer_snapshot = None;
+        let mut retries = 0usize;
+        let probe = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::SealedRoot { attempt, branch_id } = point
+                && branch_id == main_uuid
+                && attempt == 0
+            {
+                retries += 1;
+                advance_main_head_to_revision(&project, 3, 2, None, Some(project.main_manifest));
+                after_writer_snapshot = Some(directory_snapshot(project.dir.path()));
+            }
+        })
+        .expect("probe must retry after concurrent durable_manifest reclamation");
+
+        assert_eq!(retries, 1);
+        assert_eq!(probe.manifest_revision, Some(3));
+        assert_eq!(probe.compatibility, StorageCompatibility::Current);
+        assert_eq!(
+            after_writer_snapshot.unwrap(),
+            directory_snapshot(project.dir.path())
+        );
+    }
+
+    // 3. Writer advances main head from v1 -> v3 without deleting old objects after
+    //    manifest bytes are read; stability recheck detects the change and retries.
+    {
+        let project = write_synthetic_branch_project("concurrent-advance-no-reclaim", 1);
+        let main_uuid = project.main_id.as_uuid();
+        let mut observed_attempts = Vec::new();
+        let probe = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::DurableManifest { attempt, branch_id } = point
+                && branch_id == main_uuid
+            {
+                observed_attempts.push(attempt);
+                if attempt == 0 {
+                    advance_main_head_to_revision(&project, 3, 2, None, None);
+                }
+            }
+        })
+        .expect("probe must retry when stability recheck sees an advanced head");
+
+        assert_eq!(observed_attempts, vec![0, 1]);
+        assert_eq!(probe.manifest_revision, Some(3));
+        assert_eq!(probe.compatibility, StorageCompatibility::Current);
+    }
+
+    // 4. Concurrent non-main branch deletion + directory removal after reading catalog.
+    {
+        let project = write_synthetic_branch_project("concurrent-branch-delete", 3);
+        let ephemeral_id =
+            BranchId::new(Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0005)).unwrap();
+        let mut objects =
+            ImmutableObjectStore::open(project.dir.path().join("branches/objects")).unwrap();
+        let v1_text = manifest_text_for_revision(1);
+        let (ephemeral_root, _) =
+            publish_sealed_root_for_manifest_at_epoch(&mut objects, v1_text.as_bytes(), 1);
+        let catalog_path = branch_project::catalog_path(project.dir.path());
+        let mut catalog = branch_catalog::read_catalog(&catalog_path).unwrap();
+        catalog.revision += 1;
+        catalog.branches.push(BranchRecord {
+            id: ephemeral_id,
+            name: BranchName::new("ephemeral").unwrap(),
+            parent_id: Some(project.main_id),
+            source_commit_epoch: 1,
+            base_root_digest: Some(*ephemeral_root.sha256.as_bytes()),
+            metadata_revision: 2,
+            state: BranchState::Ready,
+            owner: None,
+            create_request_key: "req-ephemeral".to_string(),
+            request_fingerprint: [9u8; 32],
+            create_outcome: CreateOutcome::Succeeded,
+        });
+        std::fs::write(&catalog_path, catalog.encode().unwrap()).unwrap();
+        let ephemeral_dir = project
+            .dir
+            .path()
+            .join("branches")
+            .join(ephemeral_id.as_uuid().to_string());
+        std::fs::create_dir_all(&ephemeral_dir).unwrap();
+        let ephemeral_head = BranchHead {
+            project_id: project.project_id.as_uuid().into_bytes(),
+            branch_id: ephemeral_id.as_uuid().into_bytes(),
+            physical_generation: 1,
+            sealed_root: ephemeral_root,
+            logical_commit_epoch: 1,
+            active_wal: ActiveWalIdentity {
+                generation: 1,
+                replay_start_lsn: 1,
+                byte_length: 0,
+                sha256: sha256(&[]),
+            },
+        };
+        std::fs::write(
+            ephemeral_dir.join("branch.head"),
+            ephemeral_head.encode().unwrap(),
+        )
+        .unwrap();
+
+        let mut catalog_reads = 0usize;
+        let probe = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::Catalog { attempt } = point {
+                catalog_reads += 1;
+                if attempt == 0 {
+                    let mut updated = branch_catalog::read_catalog(&catalog_path).unwrap();
+                    updated.revision += 1;
+                    updated
+                        .branches
+                        .iter_mut()
+                        .find(|branch| branch.id == ephemeral_id)
+                        .unwrap()
+                        .state = BranchState::Deleted;
+                    std::fs::write(&catalog_path, updated.encode().unwrap()).unwrap();
+                    std::fs::remove_dir_all(&ephemeral_dir).unwrap();
+                }
+            }
+        })
+        .expect("probe must retry after concurrent branch deletion");
+
+        assert_eq!(catalog_reads, 2);
+        assert_eq!(probe.branches.len(), 1);
+        assert!(probe.main_branch().is_some());
+        assert!(probe.branch("ephemeral").is_none());
+        assert_eq!(probe.compatibility, StorageCompatibility::Current);
+    }
+}
+
+#[test]
+fn sustained_concurrent_head_churn_returns_distinct_retryable_branch_busy() {
+    let project = write_synthetic_branch_project("concurrent-sustained-churn", 1);
+    let main_uuid = project.main_id.as_uuid();
+    let mut current_root = project.main_root;
+    let mut attempts = 0usize;
+    let mut final_writer_snapshot = None;
+
+    let err = probe_storage_with_observer(project.dir.path(), &mut |point| {
+        if let ProbeAfterRead::BranchHead { attempt, branch_id } = point
+            && branch_id == main_uuid
+        {
+            attempts += 1;
+            let (next_root, _) = advance_main_head_to_revision(
+                &project,
+                3,
+                (attempt as u64) + 2,
+                Some(current_root),
+                None,
+            );
+            current_root = next_root;
+            final_writer_snapshot = Some(directory_snapshot(project.dir.path()));
+        }
+    })
+    .unwrap_err();
+
+    assert_eq!(attempts, MAX_CONCURRENT_PROBE_ATTEMPTS);
+    assert!(
+        matches!(err, HawDBError::BranchBusy { .. }),
+        "expected distinct retryable BranchBusy error, got {err:?}"
+    );
+    assert!(err.is_retryable(), "churn error must be retryable: {err:?}");
+    assert_eq!(err.code(), "branch_busy");
+    assert_eq!(
+        final_writer_snapshot.unwrap(),
+        directory_snapshot(project.dir.path()),
+        "probe must leave directory untouched when returning BranchBusy"
+    );
+}
+
+#[test]
+fn still_current_missing_object_or_mismatched_recheck_head_still_fails_closed() {
+    // 1. Sealed root disappears while branch.head still points to it -> StorageIntegrity.
+    {
+        let project = write_synthetic_branch_project("missing-live-sealed-root", 3);
+        let main_uuid = project.main_id.as_uuid();
+        let objects = ImmutableObjectStore::open_existing(
+            project.dir.path().join("branches/objects"),
+            DEFAULT_MAX_OBJECT_BYTES,
+        );
+        let mut attempts = 0usize;
+        let err = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::BranchHead { attempt, branch_id } = point
+                && branch_id == main_uuid
+            {
+                attempts += 1;
+                if attempt == 0 {
+                    std::fs::remove_file(objects.object_path(project.main_root)).unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(attempts, 1, "must not retry when head did not advance");
+        assert!(
+            matches!(err, HawDBError::StorageIntegrity(_)),
+            "expected StorageIntegrity, got {err:?}"
+        );
+        assert!(!err.is_retryable());
+    }
+
+    // 2. Durable manifest disappears while branch.head still points to the same sealed_root.
+    {
+        let project = write_synthetic_branch_project("missing-live-manifest", 3);
+        let main_uuid = project.main_id.as_uuid();
+        let objects = ImmutableObjectStore::open_existing(
+            project.dir.path().join("branches/objects"),
+            DEFAULT_MAX_OBJECT_BYTES,
+        );
+        let mut attempts = 0usize;
+        let err = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::SealedRoot { attempt, branch_id } = point
+                && branch_id == main_uuid
+            {
+                attempts += 1;
+                if attempt == 0 {
+                    std::fs::remove_file(objects.object_path(project.main_manifest)).unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        assert!(matches!(err, HawDBError::StorageIntegrity(_)));
+        assert!(!err.is_retryable());
+    }
+
+    // 3. Only active_wal changes while sealed_root stays identical: sealed_root is still
+    //    reachable from the live head, so its absence must still fail closed.
+    {
+        let project = write_synthetic_branch_project("missing-live-root-after-wal-update", 3);
+        let main_uuid = project.main_id.as_uuid();
+        let objects = ImmutableObjectStore::open_existing(
+            project.dir.path().join("branches/objects"),
+            DEFAULT_MAX_OBJECT_BYTES,
+        );
+        let head_path = project
+            .dir
+            .path()
+            .join("branches")
+            .join(main_uuid.to_string())
+            .join("branch.head");
+        let mut attempts = 0usize;
+        let err = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::BranchHead { attempt, branch_id } = point
+                && branch_id == main_uuid
+            {
+                attempts += 1;
+                if attempt == 0 {
+                    let mut head = branch_head::read_branch_head(&head_path).unwrap();
+                    head.active_wal.generation += 1;
+                    std::fs::write(&head_path, head.encode().unwrap()).unwrap();
+                    std::fs::remove_file(objects.object_path(project.main_root)).unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        assert!(matches!(err, HawDBError::StorageIntegrity(_)));
+        assert!(!err.is_retryable());
+    }
+
+    // 4. Rechecked branch.head with mismatched project identity fails closed immediately.
+    {
+        let project = write_synthetic_branch_project("recheck-head-bad-identity", 3);
+        let main_uuid = project.main_id.as_uuid();
+        let objects = ImmutableObjectStore::open_existing(
+            project.dir.path().join("branches/objects"),
+            DEFAULT_MAX_OBJECT_BYTES,
+        );
+        let head_path = project
+            .dir
+            .path()
+            .join("branches")
+            .join(main_uuid.to_string())
+            .join("branch.head");
+        let mut attempts = 0usize;
+        let err = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::BranchHead { attempt, branch_id } = point
+                && branch_id == main_uuid
+            {
+                attempts += 1;
+                if attempt == 0 {
+                    let mut head = branch_head::read_branch_head(&head_path).unwrap();
+                    head.project_id = [0xff; 16];
+                    std::fs::write(&head_path, head.encode().unwrap()).unwrap();
+                    std::fs::remove_file(objects.object_path(project.main_root)).unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        assert!(matches!(err, HawDBError::StorageIntegrity(_)));
+        assert!(!err.is_retryable());
+    }
+
+    // 5. Ready branch head removed without deleting the branch in catalog -> StorageIntegrity.
+    {
+        let project = write_synthetic_branch_project("missing-live-head-no-catalog-delete", 3);
+        let head_path = project
+            .dir
+            .path()
+            .join("branches")
+            .join(project.main_id.as_uuid().to_string())
+            .join("branch.head");
+        let mut catalog_reads = 0usize;
+        let err = probe_storage_with_observer(project.dir.path(), &mut |point| {
+            if let ProbeAfterRead::Catalog { attempt } = point {
+                catalog_reads += 1;
+                if attempt == 0 {
+                    std::fs::remove_file(&head_path).unwrap();
+                }
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(catalog_reads, 1);
+        assert!(matches!(err, HawDBError::StorageIntegrity(_)));
+        assert!(!err.is_retryable());
     }
 }

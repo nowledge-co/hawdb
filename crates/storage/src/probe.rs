@@ -27,17 +27,28 @@ use crate::durable_manifest::{
 };
 use crate::file_io::{self as fs, File};
 use crate::immutable_object::{
-    ImmutableObjectError, ImmutableObjectStore, ObjectKind, DEFAULT_MAX_OBJECT_BYTES,
+    ImmutableObjectError, ImmutableObjectStore, ObjectKind, ObjectReference,
+    DEFAULT_MAX_OBJECT_BYTES,
 };
 use crate::sealed_root::SealedRoot;
 use hawdb_core::{HawDBError, Result, Uuid};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MANIFEST_FILE: &str = "manifest.hawdb";
 const BRANCHES_DIR: &str = "branches";
 const BRANCH_HEAD_FILE: &str = "branch.head";
 const MAX_DURABLE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_PROBE_ATTEMPTS: usize = 8;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeAfterRead {
+    Catalog { attempt: usize },
+    BranchHead { attempt: usize, branch_id: Uuid },
+    SealedRoot { attempt: usize, branch_id: Uuid },
+    DurableManifest { attempt: usize, branch_id: Uuid },
+}
 
 /// Disk layout of a HawDB storage directory observed without mutating files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,13 +121,44 @@ impl StorageProbe {
 /// Only durable manifests reachable from active (`Ready`) branch heads are
 /// inspected; unreferenced older or newer objects left in
 /// `objects/durable-manifest/` are ignored.
+///
+/// Because probing acquires no leases or pins, a concurrent checkpoint, branch
+/// deletion, or reclamation can advance a branch head or catalog while the
+/// probe is reading. When an observed reference disappears or changes, the
+/// probe re-reads and identity-checks the catalog and branch head and retries
+/// up to a bounded number of attempts. If the still-current reachable object is
+/// genuinely missing or corrupt, this returns [`HawDBError::StorageIntegrity`];
+/// if continuous concurrent updates prevent a consistent observation without
+/// writes or leases, this returns retryable [`HawDBError::BranchBusy`].
 pub fn probe_storage(path: impl AsRef<Path>) -> Result<StorageProbe> {
+    #[cfg(test)]
+    {
+        let mut noop = |_| {};
+        probe_storage_with_observer(path.as_ref(), &mut noop)
+    }
+    #[cfg(not(test))]
+    {
+        probe_storage_impl(path.as_ref())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn probe_storage_with_observer(
+    path: &Path,
+    observer: &mut dyn FnMut(ProbeAfterRead),
+) -> Result<StorageProbe> {
+    probe_storage_impl(path, observer)
+}
+
+fn probe_storage_impl(
+    root: &Path,
+    #[cfg(test)] observer: &mut dyn FnMut(ProbeAfterRead),
+) -> Result<StorageProbe> {
     if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         return Err(HawDBError::Storage(
             "persistent storage is unavailable in browser WASM".into(),
         ));
     }
-    let root = path.as_ref();
     if root.as_os_str().is_empty() {
         return Err(HawDBError::StorageIntegrity(
             "storage path must not be empty".into(),
@@ -172,8 +214,30 @@ pub fn probe_storage(path: impl AsRef<Path>) -> Result<StorageProbe> {
 
     match branch_project::inspect_project_manifest(root)? {
         ProjectManifest::Missing => ensure_no_existing_storage_artifacts(root, &manifest_path),
-        ProjectManifest::Legacy => probe_legacy_root(&manifest_path),
-        ProjectManifest::Branch(selector) => probe_branch_project(root, selector),
+        ProjectManifest::Legacy => match probe_legacy_root(&manifest_path) {
+            Ok(probe) => Ok(probe),
+            Err(error) => {
+                // If a concurrent legacy-to-branch migration atomically replaced
+                // manifest.hawdb with a branch project selector, follow it.
+                if let Ok(ProjectManifest::Branch(selector)) =
+                    branch_project::inspect_project_manifest(root)
+                {
+                    return probe_branch_project(
+                        root,
+                        selector,
+                        #[cfg(test)]
+                        observer,
+                    );
+                }
+                Err(error)
+            }
+        },
+        ProjectManifest::Branch(selector) => probe_branch_project(
+            root,
+            selector,
+            #[cfg(test)]
+            observer,
+        ),
     }
 }
 
@@ -293,7 +357,204 @@ fn probe_legacy_root(manifest_path: &Path) -> Result<StorageProbe> {
     })
 }
 
-fn probe_branch_project(root: &Path, selector: ProjectSelector) -> Result<StorageProbe> {
+enum BranchAttemptOutcome {
+    Consistent(StorageProbe),
+    Retry,
+}
+
+enum HeadReadOutcome {
+    Head(branch_head::BranchHead),
+    NotFound,
+}
+
+fn probe_branch_project(
+    root: &Path,
+    selector: ProjectSelector,
+    #[cfg(test)] observer: &mut dyn FnMut(ProbeAfterRead),
+) -> Result<StorageProbe> {
+    for attempt in 0..MAX_CONCURRENT_PROBE_ATTEMPTS {
+        let _ = attempt;
+        match probe_branch_project_once(
+            root,
+            selector,
+            #[cfg(test)]
+            attempt,
+            #[cfg(test)]
+            observer,
+        )? {
+            BranchAttemptOutcome::Consistent(probe) => return Ok(probe),
+            BranchAttemptOutcome::Retry => continue,
+        }
+    }
+    Err(HawDBError::branch_busy(
+        "storage version probe observed concurrent branch or catalog updates; retry",
+    ))
+}
+
+fn probe_branch_project_once(
+    root: &Path,
+    selector: ProjectSelector,
+    #[cfg(test)] attempt: usize,
+    #[cfg(test)] observer: &mut dyn FnMut(ProbeAfterRead),
+) -> Result<BranchAttemptOutcome> {
+    let catalog = read_and_validate_catalog(root, selector)?;
+    #[cfg(test)]
+    observer(ProbeAfterRead::Catalog { attempt });
+
+    let objects = ImmutableObjectStore::open_existing(
+        root.join(BRANCHES_DIR).join("objects"),
+        DEFAULT_MAX_OBJECT_BYTES,
+    );
+    let expected_project_bytes = selector.project_id().as_uuid().into_bytes();
+    let branches_dir = root.join(BRANCHES_DIR);
+    let mut branches = Vec::new();
+    let mut observed_heads: Vec<(&branch_catalog::BranchRecord, PathBuf, ObjectReference)> =
+        Vec::new();
+
+    for record in &catalog.branches {
+        if record.state != BranchState::Ready {
+            continue;
+        }
+        let branch_uuid = record.id.as_uuid();
+        let head_path = branches_dir
+            .join(branch_uuid.to_string())
+            .join(BRANCH_HEAD_FILE);
+        let head = match read_and_validate_branch_head(&head_path, expected_project_bytes, record)?
+        {
+            HeadReadOutcome::Head(head) => head,
+            HeadReadOutcome::NotFound => {
+                if verify_missing_branch_head_is_concurrent(root, selector, record)? {
+                    return Ok(BranchAttemptOutcome::Retry);
+                }
+                return Err(HawDBError::StorageIntegrity(format!(
+                    "branch head is missing for branch {} ({branch_uuid})",
+                    record.name.as_str()
+                )));
+            }
+        };
+        #[cfg(test)]
+        observer(ProbeAfterRead::BranchHead {
+            attempt,
+            branch_id: branch_uuid,
+        });
+
+        let sealed_root_bytes = match objects.read(head.sealed_root) {
+            Ok(bytes) => bytes,
+            Err(error) if is_not_found_immutable_object_error(&error) => {
+                if verify_missing_object_is_concurrent(
+                    root,
+                    selector,
+                    expected_project_bytes,
+                    record,
+                    &head_path,
+                    &head,
+                )? {
+                    return Ok(BranchAttemptOutcome::Retry);
+                }
+                return Err(map_immutable_object_error(error, "sealed root"));
+            }
+            Err(error) => return Err(map_immutable_object_error(error, "sealed root")),
+        };
+        #[cfg(test)]
+        observer(ProbeAfterRead::SealedRoot {
+            attempt,
+            branch_id: branch_uuid,
+        });
+
+        let sealed_root = SealedRoot::decode(&sealed_root_bytes).map_err(|error| {
+            HawDBError::StorageIntegrity(format!(
+                "corrupt sealed root for branch {} ({branch_uuid}): {error}",
+                record.name.as_str()
+            ))
+        })?;
+        if sealed_root.durable_manifest.kind != ObjectKind::DurableManifest {
+            return Err(HawDBError::StorageIntegrity(format!(
+                "sealed root does not reference a durable manifest for branch {} ({branch_uuid})",
+                record.name.as_str()
+            )));
+        }
+
+        let manifest_bytes = match objects.read(sealed_root.durable_manifest) {
+            Ok(bytes) => bytes,
+            Err(error) if is_not_found_immutable_object_error(&error) => {
+                if verify_missing_object_is_concurrent(
+                    root,
+                    selector,
+                    expected_project_bytes,
+                    record,
+                    &head_path,
+                    &head,
+                )? {
+                    return Ok(BranchAttemptOutcome::Retry);
+                }
+                return Err(map_immutable_object_error(error, "durable manifest"));
+            }
+            Err(error) => return Err(map_immutable_object_error(error, "durable manifest")),
+        };
+        #[cfg(test)]
+        observer(ProbeAfterRead::DurableManifest {
+            attempt,
+            branch_id: branch_uuid,
+        });
+
+        let revision = probe_manifest_bytes(&manifest_bytes)?;
+        branches.push(BranchStorageProbe {
+            id: branch_uuid,
+            name: record.name.as_str().to_string(),
+            is_main: record.id == selector.main_branch_id(),
+            manifest_revision: revision,
+            compatibility: classify_manifest_revision(revision),
+        });
+        observed_heads.push((record, head_path, head.sealed_root));
+    }
+
+    if branches.is_empty() {
+        return Err(HawDBError::StorageIntegrity(
+            "branch project catalog contains no ready branches".into(),
+        ));
+    }
+
+    // Re-read and identity-check the catalog and each observed branch head so
+    // the returned probe represents a consistent observation rather than a
+    // half-advanced snapshot taken across concurrent checkpoints or branch DDL.
+    let fresh_catalog = read_and_validate_catalog(root, selector)?;
+    if fresh_catalog != catalog {
+        return Ok(BranchAttemptOutcome::Retry);
+    }
+    for (record, head_path, observed_sealed_root) in observed_heads {
+        match read_and_validate_branch_head(&head_path, expected_project_bytes, record)? {
+            HeadReadOutcome::NotFound => {
+                if verify_missing_branch_head_is_concurrent(root, selector, record)? {
+                    return Ok(BranchAttemptOutcome::Retry);
+                }
+                return Err(HawDBError::StorageIntegrity(format!(
+                    "branch head is missing for branch {} ({})",
+                    record.name.as_str(),
+                    record.id.as_uuid()
+                )));
+            }
+            HeadReadOutcome::Head(fresh_head) => {
+                if fresh_head.sealed_root != observed_sealed_root {
+                    return Ok(BranchAttemptOutcome::Retry);
+                }
+            }
+        }
+    }
+
+    let manifest_revision = branches.iter().map(|branch| branch.manifest_revision).max();
+    let compatibility = aggregate_compatibility(&branches);
+    Ok(BranchAttemptOutcome::Consistent(StorageProbe {
+        layout: StorageLayout::BranchProject,
+        branches,
+        manifest_revision,
+        compatibility,
+    }))
+}
+
+fn read_and_validate_catalog(
+    root: &Path,
+    selector: ProjectSelector,
+) -> Result<branch_catalog::Catalog> {
     let catalog_path = branch_project::catalog_path(root);
     match fs::symlink_metadata(&catalog_path) {
         Ok(meta) if meta.file_type().is_file() => {}
@@ -324,98 +585,113 @@ fn probe_branch_project(root: &Path, selector: ProjectSelector) -> Result<Storag
     })?;
 
     validate_probed_catalog(selector, &catalog)?;
+    Ok(catalog)
+}
 
-    let objects = ImmutableObjectStore::open_existing(
-        root.join(BRANCHES_DIR).join("objects"),
-        DEFAULT_MAX_OBJECT_BYTES,
-    );
-    let expected_project_bytes = selector.project_id().as_uuid().into_bytes();
-    let branches_dir = root.join(BRANCHES_DIR);
-    let mut branches = Vec::new();
-
-    for record in &catalog.branches {
-        if record.state != BranchState::Ready {
-            continue;
-        }
-        let branch_uuid = record.id.as_uuid();
-        let head_path = branches_dir
-            .join(branch_uuid.to_string())
-            .join(BRANCH_HEAD_FILE);
-        match fs::symlink_metadata(&head_path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(HawDBError::StorageIntegrity(format!(
-                    "branch head is not a regular file for branch {} ({branch_uuid})",
-                    record.name.as_str()
-                )));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(HawDBError::StorageIntegrity(format!(
-                    "branch head is missing for branch {} ({branch_uuid})",
-                    record.name.as_str()
-                )));
-            }
-            Err(error) => return Err(error.into()),
-        }
-
-        let head = branch_head::read_branch_head(&head_path)
-            .map_err(|error| map_branch_head_error(error, record.name.as_str(), branch_uuid))?;
-        if head.project_id != expected_project_bytes || head.branch_id != branch_uuid.into_bytes() {
+fn read_and_validate_branch_head(
+    head_path: &Path,
+    expected_project_bytes: [u8; 16],
+    record: &branch_catalog::BranchRecord,
+) -> Result<HeadReadOutcome> {
+    let branch_uuid = record.id.as_uuid();
+    match fs::symlink_metadata(head_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
             return Err(HawDBError::StorageIntegrity(format!(
-                "branch head identity does not match catalog for branch {} ({branch_uuid})",
+                "branch head is not a regular file for branch {} ({branch_uuid})",
                 record.name.as_str()
             )));
         }
-        if head.sealed_root.kind != ObjectKind::SealedRoot {
-            return Err(HawDBError::StorageIntegrity(format!(
-                "branch head does not reference a sealed root for branch {} ({branch_uuid})",
-                record.name.as_str()
-            )));
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(HeadReadOutcome::NotFound);
         }
+        Err(error) => return Err(error.into()),
+    }
 
-        let sealed_root_bytes = objects
-            .read(head.sealed_root)
-            .map_err(|error| map_immutable_object_error(error, "sealed root"))?;
-        let sealed_root = SealedRoot::decode(&sealed_root_bytes).map_err(|error| {
-            HawDBError::StorageIntegrity(format!(
-                "corrupt sealed root for branch {} ({branch_uuid}): {error}",
-                record.name.as_str()
+    let head = match branch_head::read_branch_head(head_path) {
+        Ok(head) => head,
+        Err(BranchHeadError::Io { ref source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(HeadReadOutcome::NotFound);
+        }
+        Err(error) => {
+            return Err(map_branch_head_error(
+                error,
+                record.name.as_str(),
+                branch_uuid,
+            ));
+        }
+    };
+
+    if head.project_id != expected_project_bytes || head.branch_id != branch_uuid.into_bytes() {
+        return Err(HawDBError::StorageIntegrity(format!(
+            "branch head identity does not match catalog for branch {} ({branch_uuid})",
+            record.name.as_str()
+        )));
+    }
+    if head.sealed_root.kind != ObjectKind::SealedRoot {
+        return Err(HawDBError::StorageIntegrity(format!(
+            "branch head does not reference a sealed root for branch {} ({branch_uuid})",
+            record.name.as_str()
+        )));
+    }
+    Ok(HeadReadOutcome::Head(head))
+}
+
+fn branch_still_ready_in_catalog(
+    catalog: &branch_catalog::Catalog,
+    branch_id: branch_catalog::BranchId,
+) -> bool {
+    catalog
+        .branches
+        .iter()
+        .any(|branch| branch.id == branch_id && branch.state == BranchState::Ready)
+}
+
+fn verify_missing_branch_head_is_concurrent(
+    root: &Path,
+    selector: ProjectSelector,
+    record: &branch_catalog::BranchRecord,
+) -> Result<bool> {
+    let fresh_catalog = read_and_validate_catalog(root, selector)?;
+    Ok(!branch_still_ready_in_catalog(&fresh_catalog, record.id))
+}
+
+fn verify_missing_object_is_concurrent(
+    root: &Path,
+    selector: ProjectSelector,
+    expected_project_bytes: [u8; 16],
+    record: &branch_catalog::BranchRecord,
+    head_path: &Path,
+    observed_head: &branch_head::BranchHead,
+) -> Result<bool> {
+    let fresh_catalog = read_and_validate_catalog(root, selector)?;
+    if !branch_still_ready_in_catalog(&fresh_catalog, record.id) {
+        return Ok(true);
+    }
+    match read_and_validate_branch_head(head_path, expected_project_bytes, record)? {
+        HeadReadOutcome::NotFound => {
+            // Re-check the catalog once in case the branch was deleted between
+            // reading fresh_catalog and opening head_path.
+            let rechecked_catalog = read_and_validate_catalog(root, selector)?;
+            Ok(!branch_still_ready_in_catalog(
+                &rechecked_catalog,
+                record.id,
             ))
-        })?;
-        if sealed_root.durable_manifest.kind != ObjectKind::DurableManifest {
-            return Err(HawDBError::StorageIntegrity(format!(
-                "sealed root does not reference a durable manifest for branch {} ({branch_uuid})",
-                record.name.as_str()
-            )));
         }
-
-        let manifest_bytes = objects
-            .read(sealed_root.durable_manifest)
-            .map_err(|error| map_immutable_object_error(error, "durable manifest"))?;
-        let revision = probe_manifest_bytes(&manifest_bytes)?;
-        branches.push(BranchStorageProbe {
-            id: branch_uuid,
-            name: record.name.as_str().to_string(),
-            is_main: record.id == selector.main_branch_id(),
-            manifest_revision: revision,
-            compatibility: classify_manifest_revision(revision),
-        });
+        HeadReadOutcome::Head(fresh_head) => {
+            // Only an advanced sealed_root permits reclamation of the previously
+            // observed sealed_root or its durable_manifest; if fresh_head still
+            // points to the same sealed_root, the missing object is still live.
+            Ok(fresh_head.sealed_root != observed_head.sealed_root)
+        }
     }
+}
 
-    if branches.is_empty() {
-        return Err(HawDBError::StorageIntegrity(
-            "branch project catalog contains no ready branches".into(),
-        ));
-    }
-
-    let manifest_revision = branches.iter().map(|branch| branch.manifest_revision).max();
-    let compatibility = aggregate_compatibility(&branches);
-    Ok(StorageProbe {
-        layout: StorageLayout::BranchProject,
-        branches,
-        manifest_revision,
-        compatibility,
-    })
+fn is_not_found_immutable_object_error(error: &ImmutableObjectError) -> bool {
+    matches!(
+        error,
+        ImmutableObjectError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
+    )
 }
 
 fn validate_probed_catalog(

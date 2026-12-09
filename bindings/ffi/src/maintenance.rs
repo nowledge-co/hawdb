@@ -296,6 +296,10 @@ pub unsafe extern "C" fn hawdb_scrub(
 ///
 /// On failure (for example NULL/empty path, or a torn, corrupt or missing
 /// reachable object) returns false and fills `err_out`, still writing nothing.
+/// When concurrent checkpoints or branch updates prevent a consistent
+/// observation within the bounded retry limit without taking leases, returns
+/// false with retryable error kind `"branch_busy"` rather than
+/// `"storage_integrity"`.
 ///
 /// # Safety
 /// `path` must be readable for `path_len` bytes or NULL; `report_out` and

@@ -278,7 +278,10 @@ preserve their precision) or fills `err_out`:
   "from": <n>, "to": <n>}`, or `{"status": "unsupported", "found": <n>,
   "supported": <n>}`), and `branches` (array of `{id, name, is_main,
   manifest_revision, compatibility}` for ready branches). Torn or missing
-  reachable objects fail with `storage_integrity` without mutating disk.
+  reachable objects fail with `storage_integrity` without mutating disk; if
+  continuous concurrent checkpoints or branch updates prevent a consistent
+  observation without taking leases, probing retries and then fails with
+  retryable `branch_busy`.
 
 ## Options
 
