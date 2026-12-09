@@ -463,31 +463,57 @@ impl RelationalRowPageDemandReader {
         let mut page_groups = BTreeMap::<
             u64,
             (
-                RelationalRowPageRootDescriptor,
+                Arc<RelationalRowPageRootDescriptor>,
                 Vec<(Vec<u8>, RelationalKey)>,
             ),
         >::new();
+        let mut session = self.root.descriptor_session();
+        let mut last_page: Option<(u64, Arc<RelationalRowPageRootDescriptor>)> = None;
         for (encoded, primary_key) in encoded_keys {
             context.checkpoint()?;
+            if let Some((last_ordinal, last_descriptor)) = &last_page {
+                if encoded.as_slice() <= last_descriptor.upper_bound.as_slice() {
+                    if encoded.as_slice() >= last_descriptor.lower_bound.as_slice() {
+                        page_groups
+                            .entry(*last_ordinal)
+                            .or_insert_with(|| (Arc::clone(last_descriptor), Vec::new()))
+                            .1
+                            .push((encoded, primary_key));
+                    }
+                    continue;
+                }
+                if last_ordinal.saturating_add(1) >= table_root.page_count {
+                    break;
+                }
+            }
+            let start_ordinal = last_page
+                .as_ref()
+                .map_or(0, |(ordinal, _)| ordinal.saturating_add(1));
             let (descriptor, descriptor_reads) = self
                 .root
-                .find_table_page_descriptor_accounted_encoded(table, &encoded)
+                .find_table_page_descriptor_from_ordinal(
+                    table,
+                    &encoded,
+                    start_ordinal,
+                    &mut session,
+                )
                 .map_err(|error| context.map_row_publication_error(error))?;
             context.add_descriptor_reads(descriptor_reads)?;
             let Some((ordinal, descriptor)) = descriptor else {
                 continue;
             };
-            if encoded.as_slice() < descriptor.lower_bound.as_slice()
-                || encoded.as_slice() > descriptor.upper_bound.as_slice()
+            if encoded.as_slice() >= descriptor.lower_bound.as_slice()
+                && encoded.as_slice() <= descriptor.upper_bound.as_slice()
             {
-                continue;
+                page_groups
+                    .entry(ordinal)
+                    .or_insert_with(|| (Arc::clone(&descriptor), Vec::new()))
+                    .1
+                    .push((encoded, primary_key));
             }
-            page_groups
-                .entry(ordinal)
-                .or_insert_with(|| (descriptor, Vec::new()))
-                .1
-                .push((encoded, primary_key));
+            last_page = Some((ordinal, descriptor));
         }
+        drop(session);
 
         let mut rows = BTreeMap::new();
         for (_, (descriptor, keys)) in page_groups {
@@ -828,13 +854,23 @@ impl RelationalRowPageDemandReader {
             return Ok(context.finish());
         }
 
+        let mut descriptor_session = self.root.descriptor_session();
         let (mut ordinal, mut first_descriptor) = match lower {
             Bound::Unbounded => (0, None),
             Bound::Included(primary_key) | Bound::Excluded(primary_key) => {
                 context.admit_descriptor_search(table_root.page_count)?;
+                let encoded_lower =
+                    encode_ordered_relational_key(primary_key).map_err(|error| {
+                        RelationalRowPageDemandReadError::Admission(error.to_string())
+                    })?;
                 let (descriptor, descriptor_reads) = self
                     .root
-                    .find_table_page_descriptor_accounted(table, primary_key)
+                    .find_table_page_descriptor_from_ordinal(
+                        table,
+                        &encoded_lower,
+                        0,
+                        &mut descriptor_session,
+                    )
                     .map_err(|error| context.map_row_publication_error(error))?;
                 context.add_descriptor_reads(descriptor_reads)?;
                 let Some((ordinal, descriptor)) = descriptor else {
@@ -873,7 +909,7 @@ impl RelationalRowPageDemandReader {
                 None => {
                     let descriptor = self
                         .root
-                        .read_table_page_descriptor(table, ordinal)
+                        .read_table_page_descriptor_cached(table, ordinal, &mut descriptor_session)
                         .map_err(|error| context.map_row_publication_error(error))?;
                     context.add_descriptor_reads(1)?;
                     descriptor

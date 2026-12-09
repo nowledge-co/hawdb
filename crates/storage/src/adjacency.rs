@@ -23,11 +23,7 @@ pub const ADJACENCY_MINI_DELTA_MAX_ENTRIES: usize = 64;
 pub const ADJACENCY_DELTA_CONSOLIDATION_ENTRIES: usize = ADJACENCY_MINI_DELTA_MAX_ENTRIES * 2;
 pub const ADJACENCY_DELTA_HARD_MAX_ENTRIES: usize = ADJACENCY_MINI_DELTA_MAX_ENTRIES * 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OrderedAdjacencyEntry {
-    pub neighbor_id: NodeId,
-    pub relationship_id: RelId,
-}
+pub use hawdb_storage_contracts::adjacency::{AdjacencyDirection, OrderedAdjacencyEntry};
 
 /// A snapshot-friendly adjacency posting list with an immutable pivot and a
 /// bounded mini-delta for high-degree mutations.
@@ -475,12 +471,6 @@ fn override_presence(
             .rev()
             .find_map(|block| block.get(entry).copied())
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AdjacencyDirection {
-    Outgoing,
-    Incoming,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

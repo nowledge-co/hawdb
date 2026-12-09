@@ -25,3 +25,7 @@ hawdb-storage = { path = "../storage", version = "0.46.0", optional = true, defa
 [[bench]]
 name = "diskann_scratch_latency"
 harness = false
+
+[[bench]]
+name = "rabitq_simd_and_artifact_io"
+harness = false

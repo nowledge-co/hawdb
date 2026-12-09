@@ -184,6 +184,12 @@ pub struct WalReplayConfig {
     /// Canonical checkpoint representation for new generations. A generation
     /// already bound to a block manifest keeps the block layout on reopen.
     pub checkpoint_block_mode: CheckpointBlockMode,
+    /// Strictly read-only recovery opt-in that tolerates planned format-v9
+    /// graph checkpoint artifacts (canonical segments, canonical adjacency,
+    /// and checkpoint blocks) while still validating the outer manifest,
+    /// relational artifacts, and WAL integrity and replaying non-graph WAL
+    /// records in memory. Requires read-only open with `RecoveryMode::Strict`.
+    pub relational_only_v9_recovery: bool,
 }
 
 impl Default for WalReplayConfig {
@@ -209,6 +215,7 @@ impl Default for WalReplayConfig {
             relational_index_mode: RelationalIndexMode::default(),
             checkpoint_generation_retention: CheckpointGenerationRetention::default(),
             checkpoint_block_mode: CheckpointBlockMode::default(),
+            relational_only_v9_recovery: false,
         }
     }
 }

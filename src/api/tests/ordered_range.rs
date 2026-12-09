@@ -333,9 +333,11 @@ fn ordered_range_executor_propagates_consumer_errors() {
     db.query("CREATE RANGE INDEX ON :Item(rank)").unwrap();
     let mut calls = 0;
     let expected = HawDBError::Execution("ordered range consumer stopped".to_string());
+    let runtime = db.runtime.get().unwrap();
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&runtime.store);
     let error = hawdb_executor::store::GraphExecutionRead::visit_nodes_by_property_range_owned(
-        &db.runtime.get().unwrap().store,
-        db.runtime.get().unwrap().catalog.label_id("Item").unwrap(),
+        &read_store,
+        runtime.catalog.label_id("Item").unwrap(),
         "rank",
         Some(&(Value::Int(0), false)),
         None,

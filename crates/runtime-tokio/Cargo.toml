@@ -17,3 +17,7 @@ tokio = { version = "1.49", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 hawdb-storage = { path = "../storage", version = "0.46.0", default-features = false, features = ["test-zstd"] }
+
+[[bench]]
+name = "runtime_scheduler_hotpaths"
+harness = false

@@ -16,7 +16,7 @@ use super::{schema_value_mismatch, NumericFragment};
 use crate::columnar::{ValidityBuilder, ValidityView};
 use hawdb_core::Result;
 use hawdb_core::Value;
-use hawdb_storage::NodeRecord;
+use hawdb_storage_contracts::NodeRecord;
 
 pub(super) fn numeric_batch_scratch_bytes(
     rows: usize,
@@ -305,7 +305,7 @@ where
 mod tests {
     use super::super::NumericPredicate;
     use super::*;
-    use hawdb_storage::NodeId;
+    use hawdb_storage_contracts::NodeId;
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]

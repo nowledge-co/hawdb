@@ -616,9 +616,11 @@ fn run_exec_adapter(opts: &Opts) -> Result<(), Box<dyn std::error::Error>> {
                         format!("{:?}", rel.properties).hash(&mut h);
                         Ok(ScanControl::Continue)
                     };
+                    let read_store =
+                        hawdb::executor::store_adapter::GraphStoreExecutionAdapter(&store);
                     if filtered {
                         GraphExecutionRead::visit_adjacent_relationships_with_filter_owned(
-                            &store,
+                            &read_store,
                             *node,
                             Some(*rt),
                             *dir,
@@ -627,7 +629,7 @@ fn run_exec_adapter(opts: &Opts) -> Result<(), Box<dyn std::error::Error>> {
                         )?;
                     } else {
                         GraphExecutionRead::visit_adjacent_relationships_owned(
-                            &store,
+                            &read_store,
                             *node,
                             Some(*rt),
                             *dir,

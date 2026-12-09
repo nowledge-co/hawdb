@@ -920,7 +920,8 @@ impl<S: crate::executor::ExecutionStore> KnowledgeRetrievalPipelineContext<'_, S
         let mut input_candidate_count = 0usize;
         let mut input_filtered_out_count = 0usize;
         let mut candidate_count = 0usize;
-        self.store.visit_nodes_with_allocation(
+        use hawdb_executor::store::GraphExecutionRead;
+        self.store.as_execution_read().visit_nodes_with_allocation(
             None,
             &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
                 &mut |bytes| admit_graph_read(account, None, bytes).map(Some),

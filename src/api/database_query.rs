@@ -107,15 +107,16 @@ impl Database {
         self.runtime.get()?.store.ensure_usable()?;
         let statement = cypher::parse(cypher_text)?;
         let work_request = query_work_request_for_statement(&self.system_variables, &statement)?;
-        let optimized = self.optimized_explain_query_plan_with_access_control(
+        let mut optimized = self.optimized_explain_query_plan_with_access_control(
             cypher_text,
             &statement,
             parameters,
             access_control.as_ref(),
         )?;
+        let trace = optimized.take_trace();
         Ok(ExplainOutput {
             physical_plan: optimized.physical_plan,
-            trace: optimized.trace,
+            trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
             statement_kind: statement_kind(statement_body(&statement)),
@@ -160,7 +161,7 @@ impl Database {
         self.runtime.get()?.store.ensure_usable()?;
         let statement = cypher::parse(cypher_text)?;
         let work_request = query_work_request_for_statement(&self.system_variables, &statement)?;
-        let optimized = self.optimized_explain_query_plan_with_access_control(
+        let mut optimized = self.optimized_explain_query_plan_with_access_control(
             cypher_text,
             &statement,
             parameters,
@@ -190,11 +191,12 @@ impl Database {
         };
         self.runtime.get()?.store.poison_on_storage_error(&profiled);
         let profiled = profiled?;
+        let trace = optimized.take_trace();
         Ok(ExplainAnalyzeOutput {
             output: QueryOutput::from_query_rows(profiled.rows),
             execution_profile: profiled.profile,
             physical_plan: optimized.physical_plan,
-            trace: optimized.trace,
+            trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
             statement_kind: statement_kind(statement_body(&statement)),

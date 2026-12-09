@@ -18,13 +18,32 @@
 //!
 //! This crate is intentionally free of OS filesystem APIs, directory locks,
 //! local WAL layouts, and platform-specific I/O so upper crates (such as
-//! `hawdb-explain`) can depend on shared scan and immutable-object value types
-//! without pulling in the embedded filesystem storage engine.
+//! `hawdb-explain` and `hawdb-executor`) can depend on shared graph,
+//! relational, scan, mutation, predicate, read-admission, and immutable-object
+//! value types without pulling in the embedded filesystem storage engine.
 
+pub mod adjacency;
+pub mod mutation;
 pub mod object;
+pub mod predicate;
+pub mod projection;
+pub mod read_view;
+pub mod relational;
 pub mod scan;
+#[doc(hidden)]
+pub mod spill_io;
 
+pub use adjacency::{AdjacencyDirection, OrderedAdjacencyEntry};
+pub use hawdb_core::ids::{NodeId, NodeRecord, ProjectedNodeRecord, RelId, RelRecord};
 pub use object::{identity_digest, identity_hasher, ObjectKind, ObjectReference};
+pub use projection::{ProjectedGraphDefinition, ProjectedRelationshipPredicate};
+pub use relational::{
+    RelationalKey, RelationalOverflowRef, RelationalScalarType, RelationalValue, RelationalValueRef,
+};
 #[doc(hidden)]
 pub use scan::scan_pruning_report_value;
-pub use scan::{GraphScanControl, ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind};
+pub use scan::{
+    EndpointCandidates, GraphScanControl, RangeBound, RelationshipEndpoints,
+    RelationshipSeedConstraints, ScanPredicate, ScanPruningReport, ScanPruningStrategy,
+    ScanPruningTargetKind, ScanSegmentFallback, SegmentReadExecutionReport,
+};

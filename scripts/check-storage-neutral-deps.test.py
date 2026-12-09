@@ -85,7 +85,7 @@ name = "hawdb-executor"
 version = "0.45.0"
 dependencies = [
  "hawdb-plan-cypher",
- "hawdb-storage",
+ "hawdb-storage-contracts",
 ]
 """,
         encoding="utf-8",
@@ -132,7 +132,7 @@ rust_library(
     name = "hawdb_executor",
     deps = [
         "//crates/plan-cypher:hawdb_plan_cypher",
-        "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
     ],
 )
 """,
@@ -228,6 +228,47 @@ rust_library(
         self.assertTrue(
             any(
                 "//crates/explain:hawdb_explain -> //crates/plan-cypher:hawdb_plan_cypher -> //crates/storage:hawdb_storage"
+                in e
+                for e in errors
+            ),
+            errors,
+        )
+
+    def test_detects_executor_storage_leak_in_cargo_and_bazel(self) -> None:
+        lock = (self.root / "Cargo.lock").read_text(encoding="utf-8")
+        lock = lock.replace(
+            'name = "hawdb-executor"\nversion = "0.45.0"\ndependencies = [\n "hawdb-plan-cypher",\n "hawdb-storage-contracts",\n]',
+            'name = "hawdb-executor"\nversion = "0.45.0"\ndependencies = [\n "hawdb-plan-cypher",\n "hawdb-storage",\n "hawdb-storage-contracts",\n]',
+        )
+        (self.root / "Cargo.lock").write_text(lock, encoding="utf-8")
+
+        exec_build = self.root / "crates/executor/BUILD.bazel"
+        exec_build.write_text(
+            """
+rust_library(
+    name = "hawdb_executor",
+    deps = [
+        "//crates/plan-cypher:hawdb_plan_cypher",
+        "//crates/storage:hawdb_storage",
+        "//crates/storage-contracts:hawdb_storage_contracts",
+    ],
+)
+""",
+            encoding="utf-8",
+        )
+
+        errors = CHECK.check_workspace(self.root)
+        self.assertTrue(
+            any(
+                "Cargo: forbidden transitive dependency from `hawdb-executor`: hawdb-executor -> hawdb-storage"
+                in e
+                for e in errors
+            ),
+            errors,
+        )
+        self.assertTrue(
+            any(
+                "Bazel: forbidden transitive dependency from `//crates/executor:hawdb_executor`: //crates/executor:hawdb_executor -> //crates/storage:hawdb_storage"
                 in e
                 for e in errors
             ),

@@ -1329,13 +1329,11 @@ fn adaptive_merge_fan_in_respects_memory_and_descriptor_capacity() {
             spill_directory: directory.0.join("spill"),
             ..ExecutionMemoryConfig::default()
         };
-        let files =
-            hawdb_storage::file_descriptors::ProjectFileDescriptors::acquire_with_capacity_limit(
-                &directory.0,
-                descriptor_limit,
-                true,
-            )
-            .unwrap();
+        let files = crate::spill::pool::test_descriptors::TestSpillDescriptors::new(
+            &directory.0,
+            descriptor_limit,
+        )
+        .unwrap();
         let ledger = QueryMemoryLedger::new(memory.query_memory_bytes)
             .with_file_descriptors(Some(files.io_context()));
         let account = ledger.account(

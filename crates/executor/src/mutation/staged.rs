@@ -32,17 +32,14 @@ use crate::pipeline::runtime_checkpoint;
 use crate::store::{admit_graph_read, GraphExecutionRead, ScanControl};
 use crate::{QueryMemoryClass, QueryMemoryLease, QueryMemoryLedger};
 use hawdb_core::{Catalog, HawDBError, LabelId, Result, RuntimeTaskContext, Value};
-use hawdb_storage::mutation::{
+use hawdb_storage_contracts::mutation::{
     ensure_additional_mutation_limits, remaining_mutation_affected_rows, GraphMutation,
     MutationLimits, NodeSetAssignment, NodeSetValue, PropertyFilter,
 };
-use hawdb_storage::read_view::GraphReadAllocator;
-use hawdb_storage::{NodeId, ProjectedNodeRecord};
+use hawdb_storage_contracts::read_view::GraphReadAllocator;
+use hawdb_storage_contracts::{NodeId, ProjectedNodeRecord};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
-
-#[cfg(test)]
-mod tests;
 
 /// A statement's resolved mutations. A charged batch keeps its resident bytes
 /// on the statement's query memory ledger until it is committed or dropped.
@@ -589,7 +586,7 @@ pub(crate) fn graph_mutation_memory_bytes(mutation: &GraphMutation) -> usize {
         }
         GraphMutation::SetMatchedNodes(nodes) => nodes.iter().fold(0usize, |total, node| {
             total
-                .saturating_add(size_of::<hawdb_storage::mutation::MatchedNodeSet>())
+                .saturating_add(size_of::<hawdb_storage_contracts::mutation::MatchedNodeSet>())
                 .saturating_add(node.label.len())
                 .saturating_add(optional_filter_memory_bytes(node.filter.as_ref()))
                 .saturating_add(
@@ -705,5 +702,24 @@ fn property_filter_memory_bytes(filter: &PropertyFilter) -> usize {
             .len()
             .saturating_add(bound(lower))
             .saturating_add(bound(upper)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn create_node_copy_refusal_keeps_staged_batch_empty() {
+        let ledger = QueryMemoryLedger::new(NonZeroUsize::new(1024).unwrap());
+        let mut staged = StagedMutations::charged(&ledger).unwrap();
+        let before = staged.charged_bytes();
+        let properties =
+            BTreeMap::from([("payload".to_owned(), Value::String("x".repeat(64 * 1024)))]);
+        assert!(staged.push_create_node("Probe", &properties).is_err());
+        assert!(staged.is_empty());
+        assert_eq!(staged.mutations.capacity(), 0);
+        assert_eq!(staged.charged_bytes(), before);
     }
 }

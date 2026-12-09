@@ -73,7 +73,8 @@ pub(super) fn node(
     labels: Option<&[crate::schema::LabelId]>,
     account: &QueryMemoryAccount,
 ) -> Result<Option<KnowledgeReadNode>> {
-    match store.node_with_allocation(
+    use hawdb_executor::store::GraphExecutionRead;
+    match store.as_execution_read().node_with_allocation(
         id,
         labels,
         &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
@@ -137,26 +138,29 @@ pub(super) fn seed_by_external_id(
     let values = &values[..if numeric.is_some() { 2 } else { 1 }];
     let properties = BTreeSet::from(["id".to_string()]);
     let mut found = None;
-    store.visit_projected_nodes_by_property_admitted(
-        label_id,
-        "id",
-        values,
-        &properties,
-        &mut hawdb_storage::read_view::GraphReadAllocator::new(
-            &mut |bytes| admit_graph_read(account, None, bytes),
-            None,
-        ),
-        &mut |projected| {
-            // Keep the projected read's permit while admitting full ownership.
-            if let Some(candidate) = node(store, projected.id, Some(&[label_id]), account)?
-                && identity_matches(&candidate.node, external_id, account)?
-            {
-                found = Some(candidate);
-                return Ok(ScanControl::Stop);
-            }
-            Ok(ScanControl::Continue)
-        },
-    )?;
+    use hawdb_executor::store::GraphExecutionRead;
+    store
+        .as_execution_read()
+        .visit_projected_nodes_by_property_admitted(
+            label_id,
+            "id",
+            values,
+            &properties,
+            &mut hawdb_storage::read_view::GraphReadAllocator::new(
+                &mut |bytes| admit_graph_read(account, None, bytes),
+                None,
+            ),
+            &mut |projected| {
+                // Keep the projected read's permit while admitting full ownership.
+                if let Some(candidate) = node(store, projected.id, Some(&[label_id]), account)?
+                    && identity_matches(&candidate.node, external_id, account)?
+                {
+                    found = Some(candidate);
+                    return Ok(ScanControl::Stop);
+                }
+                Ok(ScanControl::Continue)
+            },
+        )?;
     if found.is_some() {
         return Ok(found);
     }
@@ -179,7 +183,8 @@ pub(super) fn relationship(
     id: RelId,
     account: &QueryMemoryAccount,
 ) -> Result<Option<KnowledgeReadRelationship>> {
-    match store.relationship_with_allocation(
+    use hawdb_executor::store::GraphExecutionRead;
+    match store.as_execution_read().relationship_with_allocation(
         id,
         &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
             &mut |bytes| admit_graph_read(account, None, bytes).map(Some),
@@ -216,35 +221,38 @@ pub(super) fn visit_expansion_edges(
 ) -> Result<ScanControl> {
     for direction in [AdjacencyDirection::Outgoing, AdjacencyDirection::Incoming] {
         let mut stopped = false;
-        store.visit_ordered_adjacent_relationships_with_allocation(
-            node_id,
-            None,
-            direction,
-            AdjacencyReadMemory {
-                budget_bytes,
-                account: Some(account),
-            },
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
-                &mut |bytes| admit_graph_read(account, None, bytes).map(Some),
+        use hawdb_executor::store::GraphExecutionRead;
+        store
+            .as_execution_read()
+            .visit_ordered_adjacent_relationships_with_allocation(
+                node_id,
                 None,
-            ),
-            &mut |relationship| {
-                let (relationship, allocation) = relationship.into_parts();
-                let next_node = match direction {
-                    AdjacencyDirection::Outgoing => relationship.target,
-                    AdjacencyDirection::Incoming => relationship.source,
-                };
-                // The caller applies scope and deduplication before its output limit.
-                let control = visit(KnowledgeReadEdge {
-                    direction: knowledge_path_direction_for_adjacency(direction),
-                    next_node,
-                    relationship,
-                    _allocation: allocation,
-                })?;
-                stopped = control == ScanControl::Stop;
-                Ok(control)
-            },
-        )?;
+                direction,
+                AdjacencyReadMemory {
+                    budget_bytes,
+                    account: Some(account),
+                },
+                &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+                    &mut |bytes| admit_graph_read(account, None, bytes).map(Some),
+                    None,
+                ),
+                &mut |relationship| {
+                    let (relationship, allocation) = relationship.into_parts();
+                    let next_node = match direction {
+                        AdjacencyDirection::Outgoing => relationship.target,
+                        AdjacencyDirection::Incoming => relationship.source,
+                    };
+                    // The caller applies scope and deduplication before its output limit.
+                    let control = visit(KnowledgeReadEdge {
+                        direction: knowledge_path_direction_for_adjacency(direction),
+                        next_node,
+                        relationship,
+                        _allocation: allocation,
+                    })?;
+                    stopped = control == ScanControl::Stop;
+                    Ok(control)
+                },
+            )?;
         if stopped {
             return Ok(ScanControl::Stop);
         }

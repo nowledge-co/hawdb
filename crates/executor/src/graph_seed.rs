@@ -17,7 +17,7 @@
 use crate::pipeline::runtime_checkpoint;
 use crate::{QueryMemoryAccount, QueryMemoryLease};
 use hawdb_core::{HawDBError, Result, RuntimeTaskContext, Value};
-use hawdb_storage::NodeRecord;
+use hawdb_storage_contracts::NodeRecord;
 use std::cmp::Ordering;
 use std::fmt::Write;
 

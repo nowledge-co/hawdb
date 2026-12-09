@@ -519,7 +519,7 @@ dependencies = [
  "hawdb-ddl",
  "hawdb-plan-cypher",
  "hawdb-qos",
- "hawdb-storage",
+ "hawdb-storage-contracts",
  "rayon",
  "serde_json",
 ]

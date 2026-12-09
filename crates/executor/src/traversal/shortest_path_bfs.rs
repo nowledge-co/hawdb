@@ -35,7 +35,7 @@
 
 use crate::kernel::OperatorMemoryTracker;
 use hawdb_core::{HawDBError, RelationshipDirection, Result};
-use hawdb_storage::{adjacency::AdjacencyDirection, NodeId, RelId};
+use hawdb_storage_contracts::{adjacency::AdjacencyDirection, NodeId, RelId};
 use std::collections::{BTreeSet, HashMap};
 use std::mem::size_of;
 use std::ops::Range;

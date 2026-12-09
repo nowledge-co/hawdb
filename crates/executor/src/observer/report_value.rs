@@ -19,7 +19,7 @@ pub use hawdb_plan_cypher::execution_reports::report_value::{
     grouped_evidence_report_value, pipeline_memory_report_value, text_seed_execution_report_value,
     vector_execution_report_value,
 };
-pub use hawdb_storage::scan::scan_pruning_report_value;
+pub use hawdb_storage_contracts::scan::scan_pruning_report_value;
 
 #[cfg(test)]
 use crate as report_types;
