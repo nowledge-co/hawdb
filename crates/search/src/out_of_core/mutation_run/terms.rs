@@ -94,6 +94,13 @@ impl From<Vec<String>> for Terms {
     }
 }
 impl Terms {
+    pub(super) fn stored_file(&self) -> Option<&File> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Stored { file, .. } => Some(&file.file),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Owned(terms) => terms.len(),

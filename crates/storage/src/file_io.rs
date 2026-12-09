@@ -39,6 +39,8 @@ pub use source_directory::{
 };
 
 pub(crate) mod captured_immutable;
+mod pooled;
+pub use pooled::{PooledEvictionPinFactory, ReadOnlyFilePool};
 
 mod read;
 mod wal_rollback;
@@ -92,6 +94,7 @@ enum FileBacking {
         pinned: Option<Arc<File>>,
         file: hawdb_core::SharedAllocation<ImmutableFile>,
     },
+    Pooled(Arc<pooled::PooledFile>),
 }
 
 #[derive(Debug)]
@@ -135,7 +138,7 @@ struct ImmutableFile {
 impl File {
     fn immutable(&self) -> Option<(&ImmutableFile, Option<&Arc<File>>)> {
         match &self.backing {
-            FileBacking::Native(_) => None,
+            FileBacking::Native(_) | FileBacking::Pooled(_) => None,
             FileBacking::Immutable(file) => Some((file, file.pinned.as_ref())),
             FileBacking::Captured { file, pinned } => Some((file, pinned.as_ref())),
         }
@@ -195,6 +198,7 @@ impl File {
                 file: file.clone(),
                 pinned: pinned.clone(),
             },
+            FileBacking::Pooled(file) => FileBacking::Pooled(Arc::clone(file)),
             FileBacking::Native(file) => {
                 let permit = file.permit.context.acquire(file.permit.kind())?;
                 let inner = file
@@ -220,6 +224,7 @@ impl File {
     ) -> io::Result<T> {
         match &self.backing {
             FileBacking::Native(file) => file.io(operation),
+            FileBacking::Pooled(file) => file.get()?.with_native(operation),
             _ => {
                 let (file, pinned) = self.immutable().expect("logical immutable file");
                 if let Some(lease) = pinned {
@@ -240,6 +245,7 @@ impl File {
     ) -> io::Result<(T, u64)> {
         match &self.backing {
             FileBacking::Native(file) => file.io(operation).map(|value| (value, 0)),
+            FileBacking::Pooled(file) => file.get()?.with_native(operation).map(|value| (value, 0)),
             _ => {
                 let (file, pinned) = self.immutable().expect("logical immutable file");
                 if let Some(lease) = pinned {
@@ -351,6 +357,22 @@ impl File {
     fn read_sequential(&self, buffer: &mut [u8]) -> io::Result<usize> {
         match &self.backing {
             FileBacking::Native(file) => file.io(|mut inner| inner.read(buffer)),
+            FileBacking::Pooled(file) => {
+                let mut cursor = file
+                    .cursor()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let available = file.byte_length().saturating_sub(*cursor);
+                let length = buffer
+                    .len()
+                    .min(usize::try_from(available).unwrap_or(usize::MAX));
+                if length == 0 {
+                    return Ok(0);
+                }
+                crate::io::read_exact_at(self, &mut buffer[..length], *cursor)?;
+                *cursor += length as u64;
+                Ok(length)
+            }
             _ => {
                 let (file, pinned) = self.immutable().expect("logical immutable file");
                 let mut cursor = file
@@ -393,6 +415,24 @@ impl File {
     fn seek_sequential(&self, position: SeekFrom) -> io::Result<u64> {
         match &self.backing {
             FileBacking::Native(file) => file.io(|mut inner| inner.seek(position)),
+            FileBacking::Pooled(file) => {
+                let mut cursor = file
+                    .cursor()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let next = match position {
+                    SeekFrom::Start(offset) => i128::from(offset),
+                    SeekFrom::Current(offset) => i128::from(*cursor) + i128::from(offset),
+                    SeekFrom::End(offset) => i128::from(file.byte_length()) + i128::from(offset),
+                };
+                *cursor = u64::try_from(next).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "pooled file seek is outside the representable range",
+                    )
+                })?;
+                Ok(*cursor)
+            }
             _ => {
                 let (file, _) = self.immutable().expect("logical immutable file");
                 let mut cursor = file
@@ -435,6 +475,7 @@ impl File {
                 }
                 sync()
             }
+            FileBacking::Pooled(file) => file.get()?.synchronize(data_only),
             _ => {
                 let (file, pinned) = self.immutable().expect("logical immutable file");
                 match pinned {

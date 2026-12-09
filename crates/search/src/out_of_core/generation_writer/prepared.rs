@@ -125,14 +125,14 @@ impl SearchOutOfCorePreparedGeneration {
             &self.writer.task_context,
         )?;
         lease.prepare_cleanup_resources(&self.writer.memory, &self.writer.task_context)?;
-        let actual = self.base.validate(&self.writer)?;
+        let mut actual = self.base.validate(&self.writer)?;
         self.writer.resident_snapshot = actual
             .as_ref()
-            .and_then(|identity| identity.resident_snapshot);
+            .and_then(|active| active.identity.resident_snapshot);
         let initial = actual.is_none() && self.base.damaged.is_none();
         let parent_absence = actual
             .as_ref()
-            .is_some_and(|identity| identity.resident_snapshot_absent);
+            .is_some_and(|active| active.identity.resident_snapshot_absent);
         self.writer.resident_snapshot_absent = if initial || parent_absence {
             lease.prove_resident_absence(
                 &self.writer.root,
@@ -148,10 +148,17 @@ impl SearchOutOfCorePreparedGeneration {
                 artifacts,
                 private_partition,
             } => {
-                self.writer
-                    .publish_artifacts(self.generation, private_partition, artifacts, &lease)
+                let active_manifest = actual.take();
+                self.writer.publish_artifacts(
+                    self.generation,
+                    private_partition,
+                    artifacts,
+                    &lease,
+                    active_manifest,
+                )
             }
             Content::Partitioned(report) => {
+                drop(actual);
                 initial::publish(self.writer, self.base.active, report, &lease)
             }
         }
@@ -216,7 +223,7 @@ impl CapturedBase {
     fn validate(
         &self,
         writer: &SearchOutOfCoreGenerationWriter,
-    ) -> Result<Option<discovery::ActiveIdentity>> {
+    ) -> Result<Option<discovery::ActiveManifest>> {
         if let Some(damaged) = &self.damaged {
             let io = io::GenerationIo::new(&writer.memory, &writer.task_context);
             let path = io.path(
@@ -237,10 +244,10 @@ impl CapturedBase {
             return Ok(None);
         }
         let actual =
-            discovery::active_identity(&writer.root, &writer.memory, &writer.task_context)?;
+            discovery::active_manifest(&writer.root, &writer.memory, &writer.task_context)?;
         check_active(
             self.active,
-            actual.as_ref().map(|identity| identity.generation),
+            actual.as_ref().map(|active| active.identity.generation),
         )?;
         Ok(actual)
     }

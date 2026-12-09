@@ -62,6 +62,91 @@ impl PreparedCleanup {
         })
     }
 
+    /// Fast-path for synchronous post-publication cleanup immediately after a
+    /// verified commit under `publication`. Scans the captured directory once
+    /// against `published` to check whether any candidate file is actually
+    /// obsolete before paying for full closure re-verification. If any obsolete
+    /// file (or uncertain standalone vector artifact) exists, delegates to
+    /// [`Self::run_under_publication`] so no unlink ever proceeds without
+    /// complete `VerifiedRetention::verify`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_under_publication_after_publish(
+        self,
+        root: &Path,
+        options: SearchProjectionCleanupOptions,
+        task: &RuntimeTaskContext,
+        publication: &crate::out_of_core::SearchProjectionPublishLease,
+        analyzer: &crate::SearchAnalyzerLexicon,
+        admission: Option<&crate::build_memory::read::ReadAdmission<'_>>,
+        published: &crate::out_of_core::PublishedCleanupHint,
+    ) -> CleanupResult {
+        let descriptor_operation = hawdb_storage::file_descriptors::FileOpenContext::for_path(root)
+            .and_then(|context| context.internal_operation());
+        let Ok(_descriptor_operation) = descriptor_operation else {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        };
+        if self.memory.is_none() || task.checkpoint().is_err() {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        }
+        let rabitq = published.generations.rabitq_generations.last().copied();
+        let generations = SearchProjectionGenerations {
+            lexical: published.generations.lexical_generations.last().copied(),
+            out_of_core: Some(published.generations.active_generation),
+            retained_lexical: published.generations.lexical_generations.clone(),
+            retained_out_of_core: published.generations.out_of_core_generations.clone(),
+            retained_mutation_runs: published.generations.mutation_run_generations.clone(),
+            rabitq,
+            retained_rabitq: published.generations.rabitq_generations.clone(),
+            rabitq_remove_all: published.resident_snapshot_absent,
+            out_of_core_discovery_failed: false,
+            rabitq_discovery_failed: !published.resident_snapshot_absent
+                && (!published.has_resident_snapshot || rabitq.is_none()),
+        };
+        let mut needs_full_cleanup = false;
+        let scan = publication.with_captured_directory(|directory| {
+            directory
+                .visit_children(&directory.operation_context(), usize::MAX, |name| {
+                    if needs_full_cleanup {
+                        return Ok(());
+                    }
+                    if task.checkpoint().is_err() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "cleanup cancelled",
+                        ));
+                    }
+                    let Some(candidate) = CleanupCandidate::parse(name) else {
+                        return Ok(());
+                    };
+                    if candidate.is_obsolete(&generations)
+                        || (generations.rabitq_discovery_failed
+                            && candidate.kind == super::CleanupArtifactKind::RaBitQ)
+                    {
+                        needs_full_cleanup = true;
+                    }
+                    Ok(())
+                })
+                .map_err(crate::HawDBError::from)
+        });
+        if scan.is_err() || task.checkpoint().is_err() {
+            return CleanupResult {
+                retry_required: true,
+                ..Default::default()
+            };
+        }
+        if !needs_full_cleanup {
+            return CleanupResult::default();
+        }
+        drop(_descriptor_operation);
+        self.run_under_publication(root, options, task, publication, analyzer, admission)
+    }
+
     pub(crate) fn run_under_publication(
         self,
         root: &Path,

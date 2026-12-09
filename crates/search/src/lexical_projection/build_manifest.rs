@@ -24,7 +24,7 @@ use crate::{HawDBError, Result};
 use hawdb_core::RuntimeTaskContext;
 use hawdb_executor::QueryMemoryLease;
 use hawdb_integrity::Crc32cHasher;
-use hawdb_storage::durability::durable_replace_file;
+use hawdb_storage::durability::{durable_replace_file, replace_file_without_dir_sync};
 use hawdb_storage::file_io::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
@@ -150,12 +150,14 @@ fn retained_bytes(body: &ManifestBody, task: &RuntimeTaskContext) -> Result<usiz
     Ok(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finish(
     input_body: ManifestBody,
     directory_memory: DirectoryMemory,
     paths: &Paths,
     artifact_reference: hawdb_storage::immutable_object::ObjectReference,
     config: LexicalProjectionConfig,
+    sync_parent_dir: bool,
     memory: &BuildMemory,
     task: &RuntimeTaskContext,
 ) -> Result<Arc<LexicalProjectionReader>> {
@@ -237,10 +239,15 @@ pub(super) fn finish(
         .producer_references = Some(references);
     // Both paths and platform rename scratch are admitted before publication.
     let _rename_memory = rename_memory(paths, memory)?;
+    let replace = if sync_parent_dir {
+        durable_replace_file
+    } else {
+        replace_file_without_dir_sync
+    };
     checkpoint(task)?;
-    durable_replace_file(&paths.artifact_tmp, &paths.artifact)?;
+    replace(&paths.artifact_tmp, &paths.artifact)?;
     checkpoint(task)?;
-    durable_replace_file(&paths.manifest_tmp, &paths.manifest)?;
+    replace(&paths.manifest_tmp, &paths.manifest)?;
     guard.disarm();
     // Publication has committed. A late cancellation cannot turn this into an
     // unreported failure; the outer generation checks its own commit boundary.

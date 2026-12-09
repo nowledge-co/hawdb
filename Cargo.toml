@@ -212,6 +212,10 @@ name = "search_mutation"
 harness = false
 
 [[bench]]
+name = "search_burst_write"
+harness = false
+
+[[bench]]
 name = "search_generation"
 harness = false
 

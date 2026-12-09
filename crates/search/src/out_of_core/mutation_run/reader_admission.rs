@@ -120,12 +120,12 @@ impl SearchMutationRun {
                 crate::build_memory::SET_ENTRY_BYTES,
             )?,
         )?)?;
-        Ok(Self {
+        Ok(Self::from_contents(SearchMutationRunContents {
             body: envelope.body,
             vector_retraction_count: OnceLock::new(),
             open_working_bytes: working as u64,
             _reader_memory: Some(memory),
-        })
+        }))
     }
 }
 

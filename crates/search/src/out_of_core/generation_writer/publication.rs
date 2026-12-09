@@ -67,6 +67,7 @@ pub(super) struct PublishGenerationInput<'a> {
     pub(super) document_count: usize,
     pub(super) documents_digest: u64,
     pub(super) active_manifest_update: Option<&'a ActiveManifestUpdate>,
+    pub(super) active_manifest: Option<super::discovery::ActiveManifest>,
     pub(super) mutations: Option<&'a super::delta::mutation::Prepared>,
     pub(super) source_graph_commit_epoch: Option<u64>,
     pub(super) import_source_graph_commit_epoch: Option<u64>,
@@ -84,6 +85,12 @@ pub(super) struct PublishGenerationInput<'a> {
     pub(super) max_generation_bytes: u64,
 }
 
+pub(crate) struct PublishedCleanupHint {
+    pub(crate) generations: super::super::PublishedArtifactGenerations,
+    pub(crate) has_resident_snapshot: bool,
+    pub(crate) resident_snapshot_absent: bool,
+}
+
 pub(super) struct PublishedGeneration {
     pub(super) content_published: bool,
     pub(super) lexical_generation: u64,
@@ -91,6 +98,7 @@ pub(super) struct PublishedGeneration {
     pub(super) generation_bytes: u64,
     pub(super) document_count: usize,
     pub(super) documents_digest: u64,
+    pub(super) cleanup_hint: PublishedCleanupHint,
 }
 
 // Dependency installation is separate from selecting a visible closure. This
@@ -268,6 +276,21 @@ pub(super) fn install_generation(
     // Keep decoded ownership admitted after the branch moves its vectors into
     // the final manifest. This guard precedes every payload it accounts for.
     let mut _active_decode = None;
+    let mut prefetched_active = input.active_manifest;
+    let mut load_active = |active_decode: &mut Option<hawdb_executor::QueryMemoryLease>| -> Result<SearchOutOfCoreManifestBody> {
+        if let Some(active) = prefetched_active.take() {
+            *active_decode = Some(active._decode_memory);
+            return Ok(active.body);
+        }
+        let active_bytes = io.read(
+            &io.path(input.root, Path::new(OUT_OF_CORE_MANIFEST_FILE))?,
+            MAX_OUT_OF_CORE_MANIFEST_BYTES,
+        )?;
+        *active_decode = Some(memory.spool.reserve(
+            SearchOutOfCoreManifestBody::decode_capacity(&active_bytes.bytes, task)?,
+        )?);
+        SearchOutOfCoreManifestBody::decode_with_context(&active_bytes.bytes, Some(task))
+    };
     let mut mutation_runs = Vec::new();
     let resident_snapshot = input.resident_snapshot;
     let resident_snapshot_absent = input.resident_snapshot_absent;
@@ -276,17 +299,7 @@ pub(super) fn install_generation(
             Some(ActiveManifestUpdate::Mutate {
                 expected_generation,
             }) => {
-                let active_bytes = io.read(
-                    &io.path(input.root, Path::new(OUT_OF_CORE_MANIFEST_FILE))?,
-                    MAX_OUT_OF_CORE_MANIFEST_BYTES,
-                )?;
-                _active_decode = Some(memory.spool.reserve(
-                    SearchOutOfCoreManifestBody::decode_capacity(&active_bytes.bytes, task)?,
-                )?);
-                let active = SearchOutOfCoreManifestBody::decode_with_context(
-                    &active_bytes.bytes,
-                    Some(task),
-                )?;
+                let active = load_active(&mut _active_decode)?;
                 if active.generation != *expected_generation {
                     return Err(super::generation_changed(
                         *expected_generation,
@@ -331,17 +344,7 @@ pub(super) fn install_generation(
             Some(ActiveManifestUpdate::Append {
                 expected_generation,
             }) => {
-                let active_bytes = io.read(
-                    &io.path(input.root, Path::new(OUT_OF_CORE_MANIFEST_FILE))?,
-                    MAX_OUT_OF_CORE_MANIFEST_BYTES,
-                )?;
-                _active_decode = Some(memory.spool.reserve(
-                    SearchOutOfCoreManifestBody::decode_capacity(&active_bytes.bytes, task)?,
-                )?);
-                let active = SearchOutOfCoreManifestBody::decode_with_context(
-                    &active_bytes.bytes,
-                    Some(task),
-                )?;
+                let active = load_active(&mut _active_decode)?;
                 if active.generation != *expected_generation {
                     return Err(super::generation_changed(
                         *expected_generation,
@@ -387,17 +390,7 @@ pub(super) fn install_generation(
                         "search segment compaction requires at least two source segments".into(),
                     ));
                 }
-                let active_bytes = io.read(
-                    &io.path(input.root, Path::new(OUT_OF_CORE_MANIFEST_FILE))?,
-                    MAX_OUT_OF_CORE_MANIFEST_BYTES,
-                )?;
-                _active_decode = Some(memory.spool.reserve(
-                    SearchOutOfCoreManifestBody::decode_capacity(&active_bytes.bytes, task)?,
-                )?);
-                let active = SearchOutOfCoreManifestBody::decode_with_context(
-                    &active_bytes.bytes,
-                    Some(task),
-                )?;
+                let active = load_active(&mut _active_decode)?;
                 if active.generation != *expected_generation {
                     return Err(super::generation_changed(
                         *expected_generation,
@@ -506,10 +499,13 @@ pub(super) fn install_generation(
             rabitq: input
                 .rabitq
                 .map(|artifact| -> Result<_> {
-                    super::super::ArtifactObject::from_reference(
-                        io.seal(&io.path(input.stage, artifact.file_name.as_ref())?)?
-                            .reference,
-                    )
+                    let seal = io.seal(&io.path(input.stage, artifact.file_name.as_ref())?)?;
+                    #[cfg(feature = "vector-search")]
+                    super::super::vector_reader::remember_vector_checksum(
+                        seal.reference,
+                        artifact.artifact_checksum,
+                    );
+                    super::super::ArtifactObject::from_reference(seal.reference)
                 })
                 .transpose()?,
         },
@@ -671,6 +667,11 @@ pub(super) fn install_generation(
         .map(|segment| segment.generation)
         .max()
         .ok_or_else(|| HawDBError::Storage("publication has no content closure".into()))?;
+    let cleanup_hint = PublishedCleanupHint {
+        generations: super::super::artifact_generations_from_manifest(&manifest),
+        has_resident_snapshot: manifest.resident_snapshot.is_some(),
+        resident_snapshot_absent: manifest.resident_snapshot_absent,
+    };
     let manifest = json::prepare(
         &manifest,
         u64::MAX,
@@ -717,41 +718,43 @@ pub(super) fn install_generation(
     let layout_bytes = layout.encode(memory, task)?;
     let manifest_bytes = manifest.encode(memory, task)?;
 
+    let mut installed_root_entries = false;
     if publish_content {
-        io.link(
+        io.link_no_dir_sync(
             &descriptor_source,
             &io.path(input.root, descriptor_file.as_ref())?,
         )?;
-        io.link(
+        io.link_no_dir_sync(
             &payload_source,
             &io.path(input.root, payload_file.as_ref())?,
         )?;
-        io.link(
+        io.link_no_dir_sync(
             &metadata_source,
             &io.path(input.root, metadata_payload_file.as_ref())?,
         )?;
-        io.link(
+        io.link_no_dir_sync(
             &vector_source,
             &io.path(input.root, vector_payload_file.as_ref())?,
         )?;
-        io.link(
+        io.link_no_dir_sync(
             &lexical_artifact_source,
             &io.path(input.root, Path::new(input.lexical_artifact_name))?,
         )?;
         if let Some(rabitq) = input.rabitq {
-            io.link(
+            io.link_no_dir_sync(
                 &io.path(input.stage, rabitq.file_name.as_ref())?,
                 &io.path(input.root, rabitq.file_name.as_ref())?,
             )?;
         }
-        io.link(
+        io.link_no_dir_sync(
             &lexical_manifest_source,
             &io.path(input.root, lexical_manifest_file.as_ref())?,
         )?;
-        io.write(
+        io.write_no_dir_sync(
             &io.path(input.root, layout_file.as_ref())?,
             &layout_bytes.bytes,
         )?;
+        installed_root_entries = true;
 
         #[cfg(test)]
         AFTER_CONTENT_INSTALL.with(|hook| {
@@ -818,7 +821,8 @@ pub(super) fn install_generation(
         encoded.write_to(&mut file, task)?;
         file.sync_all()?;
         drop(file);
-        io.link(&staged, &published)?;
+        io.link_no_dir_sync(&staged, &published)?;
+        installed_root_entries = true;
         io.verify_artifact(
             &published,
             encoded.len() as u64,
@@ -826,6 +830,12 @@ pub(super) fn install_generation(
             Some(encoded.checksum()),
             "mutation run",
         )?;
+    }
+    if installed_root_entries {
+        // Single batched directory sync barrier: every new artifact's data was
+        // synced above and all directory entries become durable before the
+        // manifest selector atomically switches to this generation.
+        io.sync_directory(input.root)?;
     }
 
     let publication = PublishedGeneration {
@@ -835,6 +845,7 @@ pub(super) fn install_generation(
         generation_bytes,
         document_count,
         documents_digest,
+        cleanup_hint,
     };
     Ok(InstalledGeneration {
         head: manifest_bytes,

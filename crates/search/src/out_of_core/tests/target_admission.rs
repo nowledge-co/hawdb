@@ -82,6 +82,8 @@ impl Fixture {
                 admission: Some((admission, 32 << 20)),
                 source: None,
                 capture: None,
+                segment_manifests: None,
+                cache_mode: mutation_run::TargetValidationCacheMode::Disabled,
             },
         )
     }
@@ -123,6 +125,8 @@ fn target_validation_uses_one_admission_for_probe_hydration_and_stored_terms() {
             admission: None,
             source: None,
             capture: None,
+            segment_manifests: None,
+            cache_mode: mutation_run::TargetValidationCacheMode::Disabled,
         },
     )
     .unwrap_err();

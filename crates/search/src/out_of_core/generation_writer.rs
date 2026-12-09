@@ -95,6 +95,7 @@ pub use governed::{
     GovernedSearchGenerationUpdate, GovernedSearchGenerationWriter, SearchGenerationAdmission,
 };
 pub use prepared::{PreparedSearchPublication, SearchOutOfCorePreparedGeneration};
+pub(crate) use publication::PublishedCleanupHint;
 
 const STAGE_METADATA_FILE: &str = "search_projection_metadata_payloads.stage.hawdb";
 const STAGE_VECTOR_FILE: &str = "search_projection_vector_payloads.stage.hawdb";
@@ -946,8 +947,11 @@ impl SearchOutOfCoreGenerationWriter {
         let mut spool = self.spool.take().ok_or_else(|| {
             HawDBError::Storage("search generation spool is already closed".into())
         })?;
+        // `input.spool` is a private staging scratch file that is never linked
+        // into `root` and is deleted when this publication finishes; flushing
+        // userspace buffers is sufficient without forcing scratch blocks to
+        // storage before unlinking.
         spool.flush()?;
-        spool.get_ref().sync_all()?;
         let file = spool.into_file();
         self.held_spool = Some(spool::HeldSpool::capture(
             file,
@@ -998,17 +1002,20 @@ impl SearchOutOfCoreGenerationWriter {
                 &self.task_context,
             )?;
             let base = prepared::CapturedBase::capture(&self)?;
-            let generation = generation_override.map_or_else(
-                || {
-                    discovery::next(
+            let generation = match generation_override {
+                Some(generation) => generation,
+                None => match base.active {
+                    Some(active) => active.checked_add(1).ok_or_else(|| {
+                        HawDBError::Storage("search out-of-core generation overflow".into())
+                    })?,
+                    None => discovery::next(
                         &self.root,
                         self.max_lexical_manifest_bytes.get(),
                         &self.memory,
                         &self.task_context,
-                    )
+                    )?,
                 },
-                Ok,
-            )?;
+            };
             (base, generation)
         };
         let compacting = matches!(
@@ -1063,6 +1070,7 @@ impl SearchOutOfCoreGenerationWriter {
         private_partition: bool,
         artifacts: GenerationArtifacts,
         publication: &super::SearchProjectionPublishLease,
+        active_manifest: Option<discovery::ActiveManifest>,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
         let GenerationArtifacts {
             segment: segment_output,
@@ -1092,6 +1100,7 @@ impl SearchOutOfCoreGenerationWriter {
                 document_count: self.document_count,
                 documents_digest: self.documents_digest.finish(),
                 active_manifest_update: self.active_manifest_update.as_ref(),
+                active_manifest,
                 mutations: self.mutations.as_ref(),
                 source_graph_commit_epoch: self.options.source_graph_commit_epoch,
                 import_source_graph_commit_epoch: self.options.import_source_graph_commit_epoch,
@@ -1141,13 +1150,14 @@ impl SearchOutOfCoreGenerationWriter {
             }
         });
         let cleanup = cleanup.map(|cleanup| {
-            cleanup.run_under_publication(
+            cleanup.run_under_publication_after_publish(
                 &self.root,
                 self.options.cleanup_options,
                 &self.task_context,
                 publication,
                 &self.options.analyzer_lexicon,
                 cleanup_admission.as_ref(),
+                &published.cleanup_hint,
             )
         });
 
@@ -1249,6 +1259,7 @@ impl SearchOutOfCoreGenerationWriter {
             ..LexicalProjectionConfig::default()
         };
         let lexical = LexicalProjectionWriter::new(lexical_config)
+            .without_parent_dir_sync()
             .with_context(self.memory.clone(), self.task_context.clone())
             .with_analyzer_workspace(workspace)
             .write_scanned(

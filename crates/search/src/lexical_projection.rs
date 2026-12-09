@@ -1246,6 +1246,10 @@ impl LexicalProjectionReader {
         Some((first.min_key.as_str(), last.max_key.as_str()))
     }
 
+    pub(super) fn artifact_file(&self) -> &File {
+        &self.file
+    }
+
     pub(super) fn load(
         root: &Path,
         expected_source_epoch: Option<u64>,
@@ -1334,6 +1338,29 @@ impl LexicalProjectionReader {
         expected_documents_digest: u64,
         config: LexicalProjectionConfig,
     ) -> Result<Option<Arc<Self>>> {
+        Self::load_manifest_bytes_with_pool(
+            root,
+            bytes,
+            expected_source_epoch,
+            expected_analyzer_digest,
+            expected_documents_digest,
+            config,
+            None,
+        )
+    }
+
+    pub(super) fn load_manifest_bytes_with_pool(
+        root: &Path,
+        bytes: &[u8],
+        expected_source_epoch: Option<u64>,
+        expected_analyzer_digest: u64,
+        expected_documents_digest: u64,
+        config: LexicalProjectionConfig,
+        fd_pool: Option<(
+            &hawdb_storage::file_io::ReadOnlyFilePool,
+            Option<hawdb_storage::file_io::PooledEvictionPinFactory>,
+        )>,
+    ) -> Result<Option<Arc<Self>>> {
         if bytes.len() as u64 > config.max_manifest_bytes.get() {
             return Err(HawDBError::Storage(
                 "lexical projection manifest exceeds its read budget".to_string(),
@@ -1341,8 +1368,17 @@ impl LexicalProjectionReader {
         }
         let manifest = ManifestBody::decode(bytes)?;
         let artifact_path = root.join(&manifest.artifact_file);
+        let source = match fd_pool {
+            Some((pool, pin_factory)) => ManifestFile::Held(File::open_pooled_read_only_with_pin(
+                pool,
+                &artifact_path,
+                manifest.artifact_len,
+                pin_factory,
+            )?),
+            None => ManifestFile::Path(&artifact_path),
+        };
         Self::load_decoded_manifest(
-            ManifestFile::Path(&artifact_path),
+            source,
             manifest,
             expected_source_epoch,
             expected_analyzer_digest,
@@ -3323,6 +3359,7 @@ pub(super) struct LexicalProjectionWriter<'workspace> {
     build_context: Option<(BuildMemory, RuntimeTaskContext)>,
     analyzer_workspace: Option<&'workspace crate::analyzer_workspace::Workspace>,
     generation_manifest: bool,
+    sync_parent_dir: bool,
 }
 
 impl<'workspace> LexicalProjectionWriter<'workspace> {
@@ -3332,7 +3369,16 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             build_context: None,
             analyzer_workspace: None,
             generation_manifest: false,
+            sync_parent_dir: true,
         }
+    }
+
+    /// Omit the per-file parent directory fsync when writing into a private
+    /// staging directory whose files will later be installed into the live root
+    /// before a batched directory sync and atomic selector commit.
+    pub(super) const fn without_parent_dir_sync(mut self) -> Self {
+        self.sync_parent_dir = false;
+        self
     }
 
     /// Write only the generation-named manifest. The unsuffixed current
@@ -3399,9 +3445,11 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             let (memory, task) = self.context()?;
             let config = self.config;
             let generation_manifest = self.generation_manifest;
+            let sync_parent_dir = self.sync_parent_dir;
             return crate::analyzer_workspace::run(&memory, &task, |workspace| {
                 LexicalProjectionWriter {
                     generation_manifest,
+                    sync_parent_dir,
                     ..LexicalProjectionWriter::new(config)
                 }
                 .with_context(memory.clone(), task.clone())
@@ -3567,6 +3615,7 @@ impl<'workspace> LexicalProjectionWriter<'workspace> {
             &paths,
             artifact.object,
             self.config,
+            self.sync_parent_dir,
             &memory,
             &task,
         )?;
