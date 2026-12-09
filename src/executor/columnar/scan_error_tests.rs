@@ -180,9 +180,10 @@ fn with_context<T>(
     let external = BatchExternalReadAdapter::new(&mut external);
     let parameters = BTreeMap::new();
     let observer = QueryExecutionObserver::default();
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&fixture.store);
     let context = BatchReadContext {
         catalog: &fixture.catalog,
-        store: &fixture.store,
+        store: &read_store,
         parameters: &parameters,
         external: &external,
         memory,
@@ -544,17 +545,18 @@ fn mutation_scan_predicate_errors_do_not_commit_partial_writes() {
             relationships: BTreeMap::new().into(),
         };
         let records = fixture.records();
+        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&fixture.store);
         assert!(evaluate_predicate(
             &failing_predicate(),
             &fixture.catalog,
-            &fixture.store,
+            &read_store,
             &binding(records[0].clone()),
         )
         .unwrap());
         let expected_error = evaluate_predicate(
             &failing_predicate(),
             &fixture.catalog,
-            &fixture.store,
+            &read_store,
             &binding(records[1].clone()),
         )
         .unwrap_err();
@@ -564,7 +566,7 @@ fn mutation_scan_predicate_errors_do_not_commit_partial_writes() {
         let expected_error = evaluate_predicate(
             &failing_predicate(),
             &fixture.catalog,
-            &fixture.store,
+            &read_store,
             &binding(records[1].clone()),
         )
         .unwrap_err();
@@ -602,10 +604,12 @@ fn mutation_scan_predicate_errors_do_not_commit_partial_writes() {
             }
             assert_eq!(fixture.records(), before);
             assert_eq!(fixture.durable_frontier(), durable_before);
+            let mut write_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(&mut fixture.store);
             let limited = execute_mutation_with_limits(
                 &plan,
                 &mut fixture.catalog,
-                &mut fixture.store,
+                &mut write_store,
                 MutationLimits::default(),
                 None,
             );
@@ -648,8 +652,10 @@ fn assert_mutation_rejected(
 ) {
     let records = fixture.records();
     let frontier = fixture.durable_frontier();
+    let mut write_store =
+        crate::executor::store_adapter::GraphStoreExecutionAdapter(&mut fixture.store);
     let error =
-        execute_mutation_with_limits(plan, &mut fixture.catalog, &mut fixture.store, limits, task)
+        execute_mutation_with_limits(plan, &mut fixture.catalog, &mut write_store, limits, task)
             .unwrap_err();
     assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(fixture.records(), records);
@@ -709,10 +715,12 @@ fn mutation_preflight_limits_reject_before_wal_changes() {
             );
 
             let before = fixture.durable_frontier();
+            let mut write_store =
+                crate::executor::store_adapter::GraphStoreExecutionAdapter(&mut fixture.store);
             let rows = execute_mutation_with_limits(
                 &plan,
                 &mut fixture.catalog,
-                &mut fixture.store,
+                &mut write_store,
                 MutationLimits::default(),
                 None,
             )

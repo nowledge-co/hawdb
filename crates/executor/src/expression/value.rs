@@ -470,7 +470,7 @@ mod case_tests {
                 binding.nodes.insert(
                     "n".into(),
                     NodeRecord {
-                        id: hawdb_storage::NodeId(1),
+                        id: hawdb_storage_contracts::NodeId(1),
                         labels: Default::default(),
                         properties,
                     },

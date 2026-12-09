@@ -23,12 +23,12 @@ use hawdb_plan_cypher::{
     GraphEntityKind, MatchSet, MatchSetRelationship, MatchSetReturn, MatchSetValue, PhysicalPlan,
     ProjectionExpression, SortDirection, SortKey,
 };
-use hawdb_storage::mutation::evaluate::evaluate_node_set_value;
-use hawdb_storage::mutation::{
+use hawdb_storage_contracts::mutation::evaluate::evaluate_node_set_value;
+use hawdb_storage_contracts::mutation::{
     EntityPropertyUpdate, GraphMutation, MatchedRelationshipCreate, MatchedRelationshipMerge,
     MutationEntity, MutationLimits, NodeSetAssignment, PropertyFilter,
 };
-use hawdb_storage::{NodeId, NodeRecord, RelId, RelRecord};
+use hawdb_storage_contracts::{NodeId, NodeRecord, RelId, RelRecord};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

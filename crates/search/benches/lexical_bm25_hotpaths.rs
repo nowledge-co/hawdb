@@ -190,6 +190,79 @@ fn main() {
         (out.result.hits.len(), digest_hits(&out.result.hits))
     });
 
+    // Wide queries (16 and 30 distinct words -> ~32 and ~60 analyzed terms,
+    // right up to the 64-term analyzer cap) over a monotonically rising corpus
+    // to exercise frequent heap-floor threshold updates in full search.
+    let wide_token = |t: usize| -> String {
+        let hi = (b'a' + (t / 26) as u8) as char;
+        let lo = (b'a' + (t % 26) as u8) as char;
+        format!("wterm{hi}{lo}")
+    };
+    let wide_root = temp_dir("lexical_bm25_wide_frequent_updates");
+    {
+        let mut writer = SearchOutOfCoreGenerationWriter::create(
+            &wide_root,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        for id in 0..4096usize {
+            let mut words = Vec::with_capacity(48);
+            // Rising TF with document ordinal forces repeated top-10 floor updates.
+            let reps = 1 + (id / 512);
+            for t in 0..30usize {
+                if (id + t).is_multiple_of(3) {
+                    let token = wide_token(t);
+                    for _ in 0..reps {
+                        words.push(token.clone());
+                    }
+                }
+            }
+            writer
+                .push(SearchDocument {
+                    id: format!("wdoc:{id:06}"),
+                    title: format!("wide {id}"),
+                    content: words.join(" "),
+                    embedding: None,
+                    metadata: BTreeMap::new(),
+                })
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let wide_reader = SearchOutOfCoreReader::open(&wide_root).unwrap();
+    let query_16: String = (0..16).map(wide_token).collect::<Vec<_>>().join(" ");
+    let query_30: String = (0..30).map(wide_token).collect::<Vec<_>>().join(" ");
+
+    run_case("bm25_wand_4k_top10_32analyzed_frequent_updates", 25, || {
+        let out = wide_reader
+            .search_with_hydration(
+                &query_16,
+                None,
+                SearchMode::Text,
+                top10.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::ScoresOnly,
+            )
+            .unwrap();
+        (out.result.hits.len(), digest_hits(&out.result.hits))
+    });
+
+    run_case("bm25_wand_4k_top10_60analyzed_frequent_updates", 20, || {
+        let out = wide_reader
+            .search_with_hydration(
+                &query_30,
+                None,
+                SearchMode::Text,
+                top10.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::ScoresOnly,
+            )
+            .unwrap();
+        (out.result.hits.len(), digest_hits(&out.result.hits))
+    });
+
+    drop(wide_reader);
+    let _ = std::fs::remove_dir_all(wide_root);
     drop(reader);
     let _ = std::fs::remove_dir_all(root);
 }

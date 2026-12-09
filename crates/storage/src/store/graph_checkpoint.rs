@@ -167,7 +167,7 @@ impl CheckpointPreparation {
         error: &HawDBError,
         work: &crate::background::CheckpointWorkContext,
     ) {
-        if matches!(error, HawDBError::StorageIntegrity(_))
+        if error.requires_storage_reopen()
             && let Some(durable) = &self.source.durable
         {
             // Bootstrap has detached poison flags. Preserve live readers only
@@ -437,8 +437,8 @@ impl GraphStore {
             task,
             admission,
         );
-        // Integrity poisons the handle; an unconfirmed publication or a
-        // partly replaced sidecar fences its writes (#2217).
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
         self.poison_on_storage_error(&result);
         result
     }
@@ -624,8 +624,8 @@ impl GraphStore {
             task,
             admission,
         );
-        // Integrity poisons the handle; an unconfirmed publication or a
-        // partly replaced sidecar fences its writes (#2217).
+        // Integrity and reopen-required capacity failures poison the handle; an
+        // unconfirmed publication or a partly replaced sidecar fences writes (#2217).
         self.poison_on_storage_error(&result);
         result
     }
@@ -2441,9 +2441,13 @@ impl GraphStore {
             .durable
             .as_ref()
             .and_then(|durable| available_storage_space(durable.root_path()));
-        StorageDebtController.evaluate(
-            self.storage_pressure_signals(oldest_reader_commit_epoch, available_free_space_bytes),
-        )
+        let mut signals =
+            self.storage_pressure_signals(oldest_reader_commit_epoch, available_free_space_bytes);
+        signals.disk_capacity = self
+            .durable
+            .as_ref()
+            .and_then(|durable| durable.disk_capacity_snapshot(0));
+        StorageDebtController.evaluate(signals)
     }
 
     pub(super) fn storage_pressure_signals(
@@ -2552,6 +2556,7 @@ impl GraphStore {
             obsolete_generation_bytes,
             estimated_checkpoint_temporary_bytes,
             available_free_space_bytes,
+            disk_capacity: None,
             cache_capacity_bytes: cache.capacity_bytes,
             cache_resident_bytes: cache.resident_bytes,
             cache_pinned_bytes: cache.pinned_bytes,

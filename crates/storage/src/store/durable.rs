@@ -155,6 +155,9 @@ pub(super) struct DurableStore {
     pub(super) canonical_segments: Option<CanonicalSegmentReader>,
     pub(super) canonical_adjacency: Option<CanonicalAdjacencyReader>,
     pub(super) persistent_property_projection: Option<PersistentPropertyProjectionReader>,
+    /// Populated only when opened with `relational_only_v9_recovery` and a
+    /// planned v9 graph checkpoint format error was tolerated.
+    pub(super) skipped_v9_graph_format_error: Option<hawdb_core::StorageFormatError>,
     stable_id_mapping_reader: Option<Arc<StableIdentityMappingReader>>,
     pub(super) source_scan_reader: FileSegmentRangeReader,
     durability: DurabilityPolicy,
@@ -176,6 +179,10 @@ pub(super) struct DurableStore {
     /// Persistent property projection builds refused by a budget (#2019).
     pub(super) property_projection_budget_refusals: Arc<PropertyProjectionBudgetRefusals>,
     wal_free_space_probe: WalFreeSpaceProbeState,
+    disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
+    #[cfg(test)]
+    pub(super) disk_capacity_sample_override: Option<Option<(u64, u64)>>,
+    disk_capacity_monitor: Arc<hawdb_storage::pressure::disk_capacity::DiskCapacityMonitor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,10 +352,12 @@ struct DurableStoreOpenOptions {
     max_batch_operations: Option<usize>,
     checkpoint_generation_retention: CheckpointGenerationRetention,
     automatic_tail_repair: Option<WalReplayConfig>,
+    disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     /// Immutable object namespace for a branch-backed store. Ordinary stores
     /// derive it from `artifact_path`; branch materialization keeps objects in
     /// a sibling directory instead.
     immutable_object_root: Option<PathBuf>,
+    relational_only_v9_recovery: bool,
 }
 
 pub(super) use hawdb_storage::artifact_binding::{
@@ -437,6 +446,10 @@ impl DurableStore {
         self.project_files.io_context()
     }
 
+    pub(super) fn spill_io_context(&self) -> crate::file_descriptors::SpillIoContext {
+        self.project_files.spill_io_context()
+    }
+
     pub(super) fn file_descriptor_metrics(&self) -> crate::file_descriptors::FileDescriptorMetrics {
         self.project_files.metrics()
     }
@@ -464,14 +477,17 @@ impl DurableStore {
                 max_record_bytes: replay_config.max_record_bytes,
                 max_batch_operations: replay_config.max_batch_operations,
                 checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
+                disk_capacity_policy: replay_config.disk_capacity_policy,
                 automatic_tail_repair: (replay_config.recovery_mode
                     == hawdb_storage::config::RecoveryMode::AutoRepairTornTail)
                     .then_some(replay_config),
                 immutable_object_root: None,
+                relational_only_v9_recovery: false,
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_existing_only(
         path: &Path,
         durability: DurabilityPolicy,
@@ -480,6 +496,7 @@ impl DurableStore {
         max_wal_bytes: Option<u64>,
         max_record_bytes: Option<usize>,
         max_batch_operations: Option<usize>,
+        relational_only_v9_recovery: bool,
     ) -> Result<Self> {
         Self::validate_read_only_path(path)?;
         Self::open_existing(
@@ -488,7 +505,8 @@ impl DurableStore {
             DurableStoreOpenOptions {
                 read_only: true,
                 initialize_if_empty: false,
-                load_rebuildable_artifacts: true,
+                load_rebuildable_artifacts: !relational_only_v9_recovery,
+                disk_capacity_policy: None,
                 automatic_tail_repair: None,
                 segment_cache_capacity_bytes,
                 max_graph_manifest_open_bytes,
@@ -497,6 +515,7 @@ impl DurableStore {
                 max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
+                relational_only_v9_recovery,
             },
         )
     }
@@ -539,6 +558,7 @@ impl DurableStore {
                 read_only: true,
                 initialize_if_empty: false,
                 load_rebuildable_artifacts: false,
+                disk_capacity_policy: None,
                 automatic_tail_repair: None,
                 segment_cache_capacity_bytes,
                 max_graph_manifest_open_bytes,
@@ -547,6 +567,7 @@ impl DurableStore {
                 max_batch_operations,
                 checkpoint_generation_retention: CheckpointGenerationRetention::default(),
                 immutable_object_root: None,
+                relational_only_v9_recovery: false,
             },
         )
     }
@@ -626,8 +647,10 @@ impl DurableStore {
             max_record_bytes: replay_config.max_record_bytes,
             max_batch_operations: replay_config.max_batch_operations,
             checkpoint_generation_retention: replay_config.checkpoint_generation_retention,
+            disk_capacity_policy: replay_config.disk_capacity_policy,
             automatic_tail_repair: None,
             immutable_object_root: None,
+            relational_only_v9_recovery: replay_config.relational_only_v9_recovery,
         }
     }
 
@@ -649,8 +672,15 @@ impl DurableStore {
             max_batch_operations,
             checkpoint_generation_retention,
             automatic_tail_repair,
+            disk_capacity_policy,
             immutable_object_root,
+            relational_only_v9_recovery,
         } = options;
+        if relational_only_v9_recovery && !read_only {
+            return Err(HawDBError::Semantic(
+                "relational-only v9 recovery requires a read-only store".to_string(),
+            ));
+        }
         if max_graph_manifest_open_bytes == 0 {
             return Err(HawDBError::Storage(
                 "max_graph_manifest_open_bytes must be non-zero".to_string(),
@@ -662,8 +692,12 @@ impl DurableStore {
             // An unmounted read-only runtime has no private files to inspect.
             Some(mount) => (mount.branch_lease, Some(mount.manifest)),
             None => {
-                let lease = DatabaseDirectoryLease::acquire(path)
-                    .map_err(HawDBError::from_storage_error)?;
+                let lease = if relational_only_v9_recovery {
+                    DatabaseDirectoryLease::acquire_read_only(path)
+                } else {
+                    DatabaseDirectoryLease::acquire(path)
+                }
+                .map_err(HawDBError::from_storage_error)?;
                 if load_rebuildable_artifacts {
                     derived_repair::reject_pending_derived_artifact_repair(path)?;
                 }
@@ -706,27 +740,66 @@ impl DurableStore {
         let segment_cache = Arc::new(SegmentCache::new(segment_cache_capacity_bytes));
         let store_id = store_id_for_path(artifact_path)?;
         let mut graph_manifest_budget = GraphManifestOpenBudget::new(max_graph_manifest_open_bytes);
-        let canonical_segments = load_published_canonical_segments(
+        let mut skipped_v9_graph_format_error = None;
+        let canonical_segments = match load_published_canonical_segments(
             artifact_path,
             immutable_object_root.as_deref(),
             manifest,
             Arc::clone(&segment_cache),
             store_id,
             &mut graph_manifest_budget,
-        )?;
-        let canonical_adjacency = load_rebuildable_artifacts
-            .then(|| {
-                load_published_canonical_adjacency(
-                    artifact_path,
-                    manifest,
-                    Arc::clone(&segment_cache),
-                    store_id,
-                    &mut graph_manifest_budget,
-                )
-            })
-            .transpose()?
-            .flatten();
-        let persistent_property_projection = load_rebuildable_artifacts
+            read_only,
+        ) {
+            Ok(_) if relational_only_v9_recovery => None,
+            Ok(segments) => segments,
+            Err(error) if relational_only_v9_recovery => {
+                if let Some(format_error) =
+                    artifacts::planned_v9_graph_checkpoint_format_error(&error)
+                {
+                    skipped_v9_graph_format_error = Some(format_error);
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let canonical_adjacency = if relational_only_v9_recovery {
+            match load_published_canonical_adjacency(
+                artifact_path,
+                manifest,
+                Arc::clone(&segment_cache),
+                store_id,
+                &mut graph_manifest_budget,
+            ) {
+                Ok(_) => None,
+                Err(error) => {
+                    if let Some(format_error) =
+                        artifacts::planned_v9_graph_checkpoint_format_error(&error)
+                    {
+                        skipped_v9_graph_format_error.get_or_insert(format_error);
+                        None
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        } else {
+            load_rebuildable_artifacts
+                .then(|| {
+                    load_published_canonical_adjacency(
+                        artifact_path,
+                        manifest,
+                        Arc::clone(&segment_cache),
+                        store_id,
+                        &mut graph_manifest_budget,
+                    )
+                })
+                .transpose()?
+                .flatten()
+        };
+        let persistent_property_projection = (load_rebuildable_artifacts
+            && !relational_only_v9_recovery)
             .then(|| {
                 load_published_property_projection(
                     artifact_path,
@@ -827,6 +900,7 @@ impl DurableStore {
             canonical_segments,
             canonical_adjacency,
             persistent_property_projection,
+            skipped_v9_graph_format_error,
             stable_id_mapping_reader: None,
             source_scan_reader,
             durability,
@@ -843,6 +917,10 @@ impl DurableStore {
             )),
             property_projection_budget_refusals: Arc::default(),
             wal_free_space_probe: WalFreeSpaceProbeState::default(),
+            disk_capacity_policy,
+            disk_capacity_monitor: Arc::default(),
+            #[cfg(test)]
+            disk_capacity_sample_override: None,
         })
     }
 

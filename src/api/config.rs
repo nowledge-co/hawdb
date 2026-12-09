@@ -19,6 +19,15 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub read_only: bool,
+    /// Strictly read-only recovery opt-in that tolerates planned format-v9
+    /// graph checkpoint artifacts (canonical segments, canonical adjacency,
+    /// and checkpoint blocks) while still validating the outer manifest,
+    /// relational artifacts, and WAL integrity and replaying non-graph WAL
+    /// records in memory. Requires `read_only = true` and
+    /// `recovery_mode = RecoveryMode::Strict`. Graph/Cypher operations and
+    /// writes fail closed, and no files in the database directory are created
+    /// or modified.
+    pub relational_only_v9_recovery: bool,
     /// An existing, already durable ancestor whose own name and ancestry are
     /// guaranteed by the host. Writable open synchronizes every directory from
     /// the project through this anchor, inclusive. The host must keep that
@@ -87,6 +96,9 @@ pub struct DatabaseConfig {
     /// met by evicting idle handles. Defaults to false. Internal control I/O,
     /// recovery and maintenance admission always use a non-strict policy.
     pub strict_capacity_limit: bool,
+    /// Optional volume-percentage admission policy. No disk space is allocated.
+    /// None retains only the existing operation-specific space checks.
+    pub disk_capacity_policy: Option<hawdb_storage::pressure::DiskCapacityPolicy>,
     pub max_wal_quarantine_bytes: u64,
     /// Largest encoded WAL record one commit may write (persistent
     /// databases). A larger commit is refused before anything is written with
@@ -214,6 +226,18 @@ impl SessionConfig {
 }
 
 impl DatabaseConfig {
+    /// Enables or disables strictly read-only relational recovery for format-v9
+    /// stores. When enabled, callers must also configure `read_only = true` and
+    /// `recovery_mode = RecoveryMode::Strict`.
+    pub fn with_relational_only_v9_recovery(mut self, enabled: bool) -> Self {
+        self.relational_only_v9_recovery = enabled;
+        self
+    }
+
+    pub fn relational_only_v9_recovery(&self) -> bool {
+        self.relational_only_v9_recovery
+    }
+
     /// Effective host row-count ceiling. Both zero and `None` disable it.
     pub fn read_result_row_limit(&self) -> Option<usize> {
         self.max_read_result_rows.filter(|rows| *rows != 0)
@@ -240,6 +264,7 @@ impl DatabaseConfig {
         WalReplayConfig {
             max_open_files: self.max_open_files,
             strict_capacity_limit: self.strict_capacity_limit,
+            disk_capacity_policy: self.disk_capacity_policy,
             recovery_mode: self.recovery_mode,
             max_entries: self.max_wal_replay_entries,
             max_bytes: self.max_wal_replay_bytes,
@@ -258,6 +283,7 @@ impl DatabaseConfig {
             relational_index_mode: self.relational_index_mode,
             checkpoint_generation_retention: self.checkpoint_generation_retention,
             checkpoint_block_mode: self.checkpoint_block_mode,
+            relational_only_v9_recovery: self.relational_only_v9_recovery,
         }
     }
 }
@@ -266,6 +292,7 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             read_only: false,
+            relational_only_v9_recovery: false,
             namespace_durability_anchor: None,
             automatic_checkpoint_max_age: std::time::Duration::from_secs(60),
             branch_create_recovery_limits: BranchCreateRecoveryLimits::default(),
@@ -285,6 +312,7 @@ impl Default for DatabaseConfig {
                 hawdb_storage::config::DEFAULT_MAX_BRANCH_SEALED_WAL_INTERVALS,
             max_open_files: hawdb_storage::file_descriptors::DEFAULT_MAX_OPEN_FILES,
             strict_capacity_limit: false,
+            disk_capacity_policy: None,
             max_wal_quarantine_bytes: hawdb_storage::config::DEFAULT_MAX_WAL_QUARANTINE_BYTES,
             max_wal_record_bytes: Some(hawdb_storage::config::DEFAULT_MAX_WAL_RECORD_BYTES),
             max_wal_batch_operations: Some(hawdb_storage::config::DEFAULT_MAX_WAL_BATCH_OPERATIONS),

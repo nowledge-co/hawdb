@@ -15,6 +15,8 @@
 use crate::RuntimeCapability;
 use std::fmt::{Display, Formatter};
 
+mod disk_capacity;
+pub use disk_capacity::{DiskCapacityError, DiskCapacityErrorKind, DiskCapacityRecovery};
 mod resource;
 pub use resource::{ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope};
 mod transaction;
@@ -243,6 +245,7 @@ pub enum HawDBError {
     Parse(String),
     Semantic(String),
     Storage(String),
+    DiskCapacity(DiskCapacityError),
     /// A relational constraint violation, such as a duplicate key or a NULL
     /// in a NOT NULL column. It displays as `Storage` or `Execution` would,
     /// by `surface`; `message` is the relational text after that prefix.
@@ -661,6 +664,7 @@ impl Display for HawDBError {
         match self {
             HawDBError::Parse(message) => write!(f, "parse error: {message}"),
             HawDBError::Semantic(message) => write!(f, "semantic error: {message}"),
+            HawDBError::DiskCapacity(error) => Display::fmt(error, f),
             HawDBError::Storage(message)
             | HawDBError::LiveOverlayLimitExceeded { message, .. }
             | HawDBError::CheckpointCaptureLimitExceeded { message, .. }
@@ -877,6 +881,7 @@ impl Display for HawDBError {
 impl std::error::Error for HawDBError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::DiskCapacity(error) => Some(error),
             Self::FileDescriptors(error) => Some(error),
             Self::ResourceBudgetExceeded(error) => Some(error.as_ref()),
             Self::CheckpointCaptureLimitExceeded { limit, .. } => Some(limit.as_ref()),
@@ -986,7 +991,9 @@ impl HawDBError {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
         }
-        if let Some(resource) = file_descriptor_error(&error) {
+        if let Some(capacity) = disk_capacity::find(&error) {
+            Self::DiskCapacity(capacity)
+        } else if let Some(resource) = file_descriptor_error(&error) {
             Self::FileDescriptors(resource)
         } else if let Some(resource) = resource::find_resource_budget_error(&error) {
             Self::from(resource)
@@ -1064,6 +1071,35 @@ impl HawDBError {
                 message: format!("{context}: {message}"),
             },
             error => error,
+        }
+    }
+
+    /// Integrity/capacity failures that activate the existing storage poison gates.
+    /// Other variants (such as uncertain directory publication) retain their
+    /// owner-specific recovery contract; false is not permission to retry.
+    pub fn requires_storage_reopen(&self) -> bool {
+        matches!(self, Self::StorageIntegrity(_))
+            || matches!(self, Self::DiskCapacity(error) if error.recovery == DiskCapacityRecovery::ReopenRequired)
+    }
+
+    /// Preserve a capacity cause when a storage owner knows the outcome boundary.
+    pub fn with_storage_outcome(
+        self,
+        operation: &str,
+        recovery: DiskCapacityRecovery,
+        message: String,
+    ) -> Self {
+        match self {
+            Self::DiskCapacity(mut error) => {
+                error.operation = operation.into();
+                error.recovery = recovery;
+                error.message = message;
+                Self::DiskCapacity(error)
+            }
+            _ if recovery == DiskCapacityRecovery::ReopenRequired => {
+                Self::StorageIntegrity(message)
+            }
+            _ => Self::Storage(message),
         }
     }
 
@@ -2054,6 +2090,7 @@ impl HawDBError {
             Self::Parse(..) => "parse",
             Self::Semantic(..) => "semantic",
             Self::Storage(..) => "storage",
+            Self::DiskCapacity(..) => "disk_capacity",
             Self::StoragePermissionDenied {
                 reason: StoragePermissionReason::FileInUse,
                 ..
@@ -2123,6 +2160,21 @@ impl HawDBError {
         }
     }
 
+    /// PostgreSQL-compatible SQLSTATE for disk capacity and configured storage
+    /// limits. Unmapped errors return None; this is not a complete SQLSTATE map.
+    /// The code describes the cause, not retry safety or commit outcome.
+    pub const fn sqlstate(&self) -> Option<&'static str> {
+        match self {
+            Self::DiskCapacity(error) => Some(error.sqlstate()),
+            Self::LiveOverlayLimitExceeded { .. }
+            | Self::CheckpointCaptureLimitExceeded { .. }
+            | Self::OutOfCoreDeltaLimitExceeded { .. }
+            | Self::WalLimitExceeded { .. }
+            | Self::WalRecordLimitExceeded(_) => Some("53400"),
+            _ => None,
+        }
+    }
+
     /// Whether retrying the whole statement or transaction can succeed
     /// without any change by the caller.
     ///
@@ -2182,6 +2234,13 @@ pub fn every_variant_sample() -> Vec<HawDBError> {
         HawDBError::Parse("sample".into()),
         HawDBError::Semantic("sample".into()),
         HawDBError::Storage("sample".into()),
+        HawDBError::DiskCapacity(DiskCapacityError {
+            kind: DiskCapacityErrorKind::StorageFull,
+            recovery: DiskCapacityRecovery::ReopenRequired,
+            operation: "sample".into(),
+            os_code: None,
+            message: "sample".into(),
+        }),
         HawDBError::Constraint {
             surface: RelationalErrorSurface::Storage,
             message: "sample".into(),
@@ -2427,7 +2486,7 @@ pub fn reason_code_samples() -> Vec<HawDBError> {
 }
 
 /// The number of `HawDBError` variants; see `variant_ordinal`.
-const VARIANT_COUNT: usize = 47;
+const VARIANT_COUNT: usize = 48;
 
 /// A distinct index in `0..VARIANT_COUNT` for each variant. `#[non_exhaustive]`
 /// does not relax exhaustiveness inside this crate, so this match has no
@@ -2484,6 +2543,7 @@ fn variant_ordinal(error: &HawDBError) -> usize {
         HawDBError::WalLimitExceeded { .. } => 44,
         HawDBError::SearchProjectionRebuildRequired { .. } => 45,
         HawDBError::StorageWritesFenced { .. } => 46,
+        HawDBError::DiskCapacity(..) => 47,
     }
 }
 

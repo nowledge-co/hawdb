@@ -49,7 +49,9 @@ use hawdb_plan_cache::{
 pub use hawdb_plan_cache::{PlanCacheBypassReason, PlanCacheLookup, PlanCacheStats};
 use hawdb_plan_cypher::{BatchMutationOperation, ProjectionExpression};
 use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub(crate) const DEFAULT_PLAN_CACHE_MAX_ENTRIES: usize = 128;
@@ -79,13 +81,25 @@ pub(super) struct PlanCacheContext<'a, S = GraphStore> {
     pub(super) scoring: Option<BoundScoringRequest<'a>>,
 }
 
+pub(super) enum DeferredPlanTrace {
+    Materialized(Box<OptimizerTrace>),
+    CachedHit {
+        cached: Arc<CachedPlan>,
+        query_digest: Arc<str>,
+        binding_template_hit: bool,
+        has_scoring: bool,
+        access_control_policy_epoch: Option<u64>,
+    },
+    Taken,
+}
+
 pub(super) struct OptimizedQueryPlan {
     // Request-owned, never retained in a shared plan-cache entry. The recorder
     // takes this after planning so cache hits preserve the current text hash.
     pub(super) query_identity: Option<hawdb_query::QueryIdentity>,
     pub(super) physical_plan: PhysicalPlan,
-    pub(super) output_columns: Option<Vec<String>>,
-    pub(super) trace: OptimizerTrace,
+    pub(super) output_columns: Option<Arc<[String]>>,
+    pub(super) trace: DeferredPlanTrace,
     pub(super) cardinality_estimate_scope: PlanCardinalityEstimateScope,
     pub(super) plan_cache_lookup: PlanCacheLookup,
     pub(super) optimizer_environment: OptimizerEnvironmentKey,
@@ -96,6 +110,97 @@ pub(super) struct OptimizedQueryPlan {
 }
 
 impl OptimizedQueryPlan {
+    fn materialize_cached_hit(
+        cached: &CachedPlan,
+        physical_plan: &PhysicalPlan,
+        query_digest: &str,
+        binding_template_hit: bool,
+        has_scoring: bool,
+        access_control_policy_epoch: Option<u64>,
+    ) -> OptimizerTrace {
+        let mut trace = cached.trace.clone();
+        trace.query_digest = Some(query_digest.to_owned());
+        if cached.has_parameter_slots || cached.has_source_regexes || has_scoring {
+            refresh_materialized_plan_trace(&mut trace, physical_plan);
+        }
+        trace
+            .decisions
+            .push("plan cache hit: parameterized physical plan template".to_string());
+        if binding_template_hit {
+            trace
+                .decisions
+                .push("parameter binding cache hit: proven logical template".into());
+        }
+        if let Some(policy_epoch) = access_control_policy_epoch {
+            trace.decisions.push(format!(
+                "access control policy epoch {policy_epoch} bound to plan cache key"
+            ));
+            trace
+                .decisions
+                .push("access control scope values bound for this execution".to_string());
+        }
+        trace
+    }
+
+    pub(super) fn take_trace(&mut self) -> OptimizerTrace {
+        match std::mem::replace(&mut self.trace, DeferredPlanTrace::Taken) {
+            DeferredPlanTrace::Materialized(trace) => *trace,
+            DeferredPlanTrace::CachedHit {
+                cached,
+                query_digest,
+                binding_template_hit,
+                has_scoring,
+                access_control_policy_epoch,
+            } => Self::materialize_cached_hit(
+                &cached,
+                &self.physical_plan,
+                &query_digest,
+                binding_template_hit,
+                has_scoring,
+                access_control_policy_epoch,
+            ),
+            DeferredPlanTrace::Taken => {
+                unreachable!("optimizer trace already taken from OptimizedQueryPlan")
+            }
+        }
+    }
+
+    pub(super) fn trace_cow(&self) -> Cow<'_, OptimizerTrace> {
+        match &self.trace {
+            DeferredPlanTrace::Materialized(trace) => Cow::Borrowed(trace.as_ref()),
+            DeferredPlanTrace::CachedHit {
+                cached,
+                query_digest,
+                binding_template_hit,
+                has_scoring,
+                access_control_policy_epoch,
+            } => Cow::Owned(Self::materialize_cached_hit(
+                cached,
+                &self.physical_plan,
+                query_digest,
+                *binding_template_hit,
+                *has_scoring,
+                *access_control_policy_epoch,
+            )),
+            DeferredPlanTrace::Taken => {
+                unreachable!("optimizer trace already taken from OptimizedQueryPlan")
+            }
+        }
+    }
+
+    pub(super) fn materialize_trace(&mut self) -> &OptimizerTrace {
+        if matches!(self.trace, DeferredPlanTrace::CachedHit { .. }) {
+            let materialized = self.take_trace();
+            self.trace = DeferredPlanTrace::Materialized(Box::new(materialized));
+        }
+        match &self.trace {
+            DeferredPlanTrace::Materialized(trace) => trace.as_ref(),
+            DeferredPlanTrace::CachedHit { .. } | DeferredPlanTrace::Taken => {
+                unreachable!("optimizer trace materialized above")
+            }
+        }
+    }
+
     pub(super) fn collect_named_rows(
         &self,
         rows: Vec<crate::executor::Row>,
@@ -113,6 +218,7 @@ impl OptimizedQueryPlan {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CachedPlan {
     physical_template: PhysicalPlan,
+    output_columns: Option<Arc<[String]>>,
     trace: OptimizerTrace,
     has_parameter_slots: bool,
     has_source_regexes: bool,
@@ -120,7 +226,7 @@ pub(super) struct CachedPlan {
 
 pub(super) type PlanCache = LfuCache<PlanCacheKey, Arc<CachedPlan>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PlanCacheKey {
     normalized_query: String,
     parameters: PlanParameterCacheKey,
@@ -130,6 +236,166 @@ pub(super) struct PlanCacheKey {
     scoring: Option<ScoringPlanCacheKey>,
     point_statistics: Option<PointStatisticsKey>,
     statistics_values: BTreeMap<Value, StatisticsParameterValue>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AccessControlKeyRef<'a> {
+    policy_epoch: u64,
+    visibility_property: &'a str,
+    visibility_value_count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PointStatisticsKeyRef<'a> {
+    label: &'a str,
+    property: &'a str,
+    matched_rows: u64,
+    index_seek_is_cheaper: bool,
+}
+
+trait PlanCacheKeyRef {
+    fn normalized_query(&self) -> &str;
+    fn parameters(&self) -> &PlanParameterCacheKey;
+    fn environment(&self) -> &OptimizerEnvironmentKey;
+    fn max_optimizer_groups(&self) -> Option<usize>;
+    fn access_control(&self) -> Option<AccessControlKeyRef<'_>>;
+    fn scoring(&self) -> Option<&ScoringPlanCacheKey>;
+    fn point_statistics(&self) -> Option<PointStatisticsKeyRef<'_>>;
+    fn statistics_values(&self) -> &BTreeMap<Value, StatisticsParameterValue>;
+}
+
+impl PlanCacheKeyRef for PlanCacheKey {
+    fn normalized_query(&self) -> &str {
+        &self.normalized_query
+    }
+
+    fn parameters(&self) -> &PlanParameterCacheKey {
+        &self.parameters
+    }
+
+    fn environment(&self) -> &OptimizerEnvironmentKey {
+        &self.environment
+    }
+
+    fn max_optimizer_groups(&self) -> Option<usize> {
+        self.max_optimizer_groups
+    }
+
+    fn access_control(&self) -> Option<AccessControlKeyRef<'_>> {
+        self.access_control.as_ref().map(|key| AccessControlKeyRef {
+            policy_epoch: key.policy_epoch,
+            visibility_property: &key.visibility_property,
+            visibility_value_count: key.visibility_value_count,
+        })
+    }
+
+    fn scoring(&self) -> Option<&ScoringPlanCacheKey> {
+        self.scoring.as_ref()
+    }
+
+    fn point_statistics(&self) -> Option<PointStatisticsKeyRef<'_>> {
+        self.point_statistics
+            .as_ref()
+            .map(|key| PointStatisticsKeyRef {
+                label: &key.label,
+                property: &key.property,
+                matched_rows: key.matched_rows,
+                index_seek_is_cheaper: key.index_seek_is_cheaper,
+            })
+    }
+
+    fn statistics_values(&self) -> &BTreeMap<Value, StatisticsParameterValue> {
+        &self.statistics_values
+    }
+}
+
+struct BorrowedPlanCacheKey<'a> {
+    normalized_query: &'a str,
+    parameters: &'a PlanParameterCacheKey,
+    environment: &'a OptimizerEnvironmentKey,
+    max_optimizer_groups: Option<usize>,
+    access_control: Option<AccessControlKeyRef<'a>>,
+    scoring: Option<&'a ScoringPlanCacheKey>,
+    point_statistics: Option<PointStatisticsKeyRef<'a>>,
+    statistics_values: &'a BTreeMap<Value, StatisticsParameterValue>,
+}
+
+impl PlanCacheKeyRef for BorrowedPlanCacheKey<'_> {
+    fn normalized_query(&self) -> &str {
+        self.normalized_query
+    }
+
+    fn parameters(&self) -> &PlanParameterCacheKey {
+        self.parameters
+    }
+
+    fn environment(&self) -> &OptimizerEnvironmentKey {
+        self.environment
+    }
+
+    fn max_optimizer_groups(&self) -> Option<usize> {
+        self.max_optimizer_groups
+    }
+
+    fn access_control(&self) -> Option<AccessControlKeyRef<'_>> {
+        self.access_control
+    }
+
+    fn scoring(&self) -> Option<&ScoringPlanCacheKey> {
+        self.scoring
+    }
+
+    fn point_statistics(&self) -> Option<PointStatisticsKeyRef<'_>> {
+        self.point_statistics
+    }
+
+    fn statistics_values(&self) -> &BTreeMap<Value, StatisticsParameterValue> {
+        self.statistics_values
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PlanCacheKeyRef + 'a> for PlanCacheKey {
+    fn borrow(&self) -> &(dyn PlanCacheKeyRef + 'a) {
+        self
+    }
+}
+
+fn hash_plan_cache_key_ref<H: Hasher>(key: &(impl PlanCacheKeyRef + ?Sized), state: &mut H) {
+    key.normalized_query().hash(state);
+    key.parameters().hash(state);
+    key.environment().hash(state);
+    key.max_optimizer_groups().hash(state);
+    key.access_control().hash(state);
+    key.scoring().hash(state);
+    key.point_statistics().hash(state);
+    key.statistics_values().hash(state);
+}
+
+impl Hash for PlanCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_plan_cache_key_ref(self, state);
+    }
+}
+
+impl PartialEq for dyn PlanCacheKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_optimizer_groups() == other.max_optimizer_groups()
+            && self.normalized_query() == other.normalized_query()
+            && self.environment() == other.environment()
+            && self.parameters() == other.parameters()
+            && self.access_control() == other.access_control()
+            && self.scoring() == other.scoring()
+            && self.point_statistics() == other.point_statistics()
+            && self.statistics_values() == other.statistics_values()
+    }
+}
+
+impl Eq for dyn PlanCacheKeyRef + '_ {}
+
+impl Hash for dyn PlanCacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_plan_cache_key_ref(self, state);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -273,9 +539,9 @@ fn point_statistics<'plan, S: crate::executor::ExecutionStore>(
     parameters: &BTreeMap<String, Value>,
     has_parameter_slots: bool,
 ) -> Result<Option<PointStatistics<'plan>>> {
-    if context.access_control.is_some()
-        || context.scoring.is_some()
-        || context.store.is_out_of_core()
+    use hawdb_executor::store::GraphExecutionRead;
+    let read_store = context.store.as_execution_read();
+    if context.access_control.is_some() || context.scoring.is_some() || read_store.is_out_of_core()
     {
         return Ok(None);
     }
@@ -334,10 +600,7 @@ fn point_statistics<'plan, S: crate::executor::ExecutionStore>(
     {
         return Ok(None);
     }
-    let Some(nodes) = context
-        .store
-        .scan_indexed_nodes_borrowed(label_id, property, value)
-    else {
+    let Some(nodes) = read_store.scan_indexed_nodes_borrowed(label_id, property, value) else {
         return Ok(None);
     };
     // This is a bounded candidate probe, without materializing graph payloads.
@@ -348,7 +611,7 @@ fn point_statistics<'plan, S: crate::executor::ExecutionStore>(
     if matched_rows > NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD {
         return Ok(None);
     }
-    let label_count = context.store.node_count_for_label(Some(label_id)) as u64;
+    let label_count = read_store.node_count_for_label(Some(label_id)) as u64;
     Ok(Some(PointStatistics {
         label,
         property,
@@ -404,22 +667,141 @@ impl ProofSchemaKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct OptimizerEnvironmentKey {
-    schema: OptimizerSchemaKey,
-    proof_schema: Option<ProofSchemaKey>,
+#[derive(Debug)]
+struct OptimizerEnvironmentData {
+    schema: Arc<OptimizerSchemaKey>,
+    proof_schema: Option<Arc<ProofSchemaKey>>,
     // Query-local point estimates do not depend on published advanced statistics.
     statistics_generation: Option<u64>,
-    ordered_range_indexes: Vec<(String, String)>,
+    ordered_range_indexes: Arc<Vec<(String, String)>>,
     // None is an unrelated query; Some(empty) still tracks capability gains.
     ordered_composite_indexes: Option<Arc<Vec<OrderedCompositeCapability>>>,
-    node_index_size_classes: Vec<(LabelId, bool)>,
+    node_index_size_classes: Arc<Vec<(LabelId, bool)>>,
+    // Deterministic hash of the six semantic fields above for O(1) PlanCache lookup.
+    precomputed_hash: u64,
+    // Optional process-local fast-path stamps; excluded from semantic equality/ordering/hash.
+    schema_revision: Option<u64>,
+    lifecycle_revision: Option<u64>,
+    capability_stamp: Option<u64>,
 }
 
-fn node_index_size_classes<R: hawdb_storage::graph_engine::GraphReadEngine>(
-    catalog: &Catalog,
-    store: &R,
-) -> Vec<(LabelId, bool)> {
+#[derive(Debug, Clone, Copy, Default)]
+struct OptimizerEnvironmentStamps {
+    schema_revision: Option<u64>,
+    lifecycle_revision: Option<u64>,
+    capability_stamp: Option<u64>,
+}
+
+impl OptimizerEnvironmentData {
+    fn new(
+        schema: Arc<OptimizerSchemaKey>,
+        proof_schema: Option<Arc<ProofSchemaKey>>,
+        statistics_generation: Option<u64>,
+        ordered_range_indexes: Arc<Vec<(String, String)>>,
+        ordered_composite_indexes: Option<Arc<Vec<OrderedCompositeCapability>>>,
+        node_index_size_classes: Arc<Vec<(LabelId, bool)>>,
+        stamps: OptimizerEnvironmentStamps,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        schema.hash(&mut hasher);
+        proof_schema.hash(&mut hasher);
+        statistics_generation.hash(&mut hasher);
+        ordered_range_indexes.hash(&mut hasher);
+        ordered_composite_indexes.hash(&mut hasher);
+        node_index_size_classes.hash(&mut hasher);
+        let precomputed_hash = hasher.finish();
+        Self {
+            schema,
+            proof_schema,
+            statistics_generation,
+            ordered_range_indexes,
+            ordered_composite_indexes,
+            node_index_size_classes,
+            precomputed_hash,
+            schema_revision: stamps.schema_revision,
+            lifecycle_revision: stamps.lifecycle_revision,
+            capability_stamp: stamps.capability_stamp,
+        }
+    }
+}
+
+impl PartialEq for OptimizerEnvironmentData {
+    fn eq(&self, other: &Self) -> bool {
+        self.precomputed_hash == other.precomputed_hash
+            && self.statistics_generation == other.statistics_generation
+            && (Arc::ptr_eq(&self.schema, &other.schema) || self.schema == other.schema)
+            && self.proof_schema == other.proof_schema
+            && (Arc::ptr_eq(&self.ordered_range_indexes, &other.ordered_range_indexes)
+                || self.ordered_range_indexes == other.ordered_range_indexes)
+            && self.ordered_composite_indexes == other.ordered_composite_indexes
+            && (Arc::ptr_eq(
+                &self.node_index_size_classes,
+                &other.node_index_size_classes,
+            ) || self.node_index_size_classes == other.node_index_size_classes)
+    }
+}
+
+impl Eq for OptimizerEnvironmentData {}
+
+impl PartialOrd for OptimizerEnvironmentData {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OptimizerEnvironmentData {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.schema
+            .cmp(&other.schema)
+            .then_with(|| self.proof_schema.cmp(&other.proof_schema))
+            .then_with(|| self.statistics_generation.cmp(&other.statistics_generation))
+            .then_with(|| self.ordered_range_indexes.cmp(&other.ordered_range_indexes))
+            .then_with(|| {
+                self.ordered_composite_indexes
+                    .cmp(&other.ordered_composite_indexes)
+            })
+            .then_with(|| {
+                self.node_index_size_classes
+                    .cmp(&other.node_index_size_classes)
+            })
+    }
+}
+
+/// Shared, cheaply cloneable optimizer environment identity.
+#[derive(Debug, Clone)]
+pub(super) struct OptimizerEnvironmentKey(Arc<OptimizerEnvironmentData>);
+
+impl PartialEq for OptimizerEnvironmentKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for OptimizerEnvironmentKey {}
+
+impl PartialOrd for OptimizerEnvironmentKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OptimizerEnvironmentKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            std::cmp::Ordering::Equal
+        } else {
+            self.0.cmp(&other.0)
+        }
+    }
+}
+
+impl Hash for OptimizerEnvironmentKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.precomputed_hash);
+    }
+}
+
+fn indexed_node_labels(catalog: &Catalog) -> Arc<[LabelId]> {
     let mut labels = catalog
         .property_indexes()
         .filter(|index| matches!(index.kind, IndexKind::Equality | IndexKind::Range))
@@ -432,20 +814,47 @@ fn node_index_size_classes<R: hawdb_storage::graph_engine::GraphReadEngine>(
         .collect::<Vec<_>>();
     labels.sort_unstable();
     labels.dedup();
+    Arc::from(labels)
+}
+
+#[cfg(test)]
+fn node_index_size_classes<R: hawdb_storage::graph_engine::GraphReadEngine>(
+    catalog: &Catalog,
+    store: &R,
+) -> Vec<(LabelId, bool)> {
+    let labels = indexed_node_labels(catalog);
+    node_index_size_classes_for_labels(&labels, store)
+}
+
+fn node_index_size_classes_for_labels<R: hawdb_storage::graph_engine::GraphReadEngine>(
+    labels: &[LabelId],
+    store: &R,
+) -> Vec<(LabelId, bool)> {
     if labels.is_empty() {
         return Vec::new();
     }
-    let statistics = store.basic_statistics();
     labels
-        .into_iter()
+        .iter()
+        .copied()
         .map(|label| {
-            let count = statistics.label_counts.get(&label).copied().unwrap_or(0);
+            let count = store.label_node_count(label);
             (label, count > NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD)
         })
         .collect()
 }
 
+fn size_classes_match_store<R: hawdb_storage::graph_engine::GraphReadEngine>(
+    size_classes: &[(LabelId, bool)],
+    store: &R,
+) -> bool {
+    size_classes.iter().all(|&(label, is_large)| {
+        (store.label_node_count(label) > NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD) == is_large
+    })
+}
+
+type OrderedRangeIndexes = Arc<Vec<(String, String)>>;
 type OrderedCompositeCapability = (String, Vec<(String, PropertyType)>);
+type OrderedCompositeIndexes = Arc<Vec<OrderedCompositeCapability>>;
 
 fn ordered_composite_indexes<R: hawdb_storage::graph_engine::GraphReadEngine>(
     catalog: &Catalog,
@@ -557,15 +966,52 @@ struct StatisticsCacheRefresh {
     publication_changed: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CachedSchemaSnapshot {
+    schema_revision: u64,
+    schema: Arc<OptimizerSchemaKey>,
+    indexed_labels: Arc<[LabelId]>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedProofSnapshot {
+    schema_revision: u64,
+    lifecycle_revision: u64,
+    proof_schema: Arc<ProofSchemaKey>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedOrderedCapabilities {
+    schema_revision: u64,
+    lifecycle_revision: u64,
+    capability_stamp: u64,
+    ordered_range_indexes: Arc<Vec<(String, String)>>,
+    ordered_composite_indexes: Arc<Vec<OrderedCompositeCapability>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedEnvironmentEntry {
+    schema_revision: u64,
+    lifecycle_revision: u64,
+    capability_stamp: u64,
+    statistics_generation: Option<u64>,
+    environment: OptimizerEnvironmentKey,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct OptimizerPlanningCache {
     parameter_bindings: Option<ParameterBindingCache>,
     statistics: Option<Arc<GraphStatistics>>,
-    statistics_schema: Option<OptimizerSchemaKey>,
+    statistics_schema: Option<Arc<OptimizerSchemaKey>>,
+    statistics_schema_revision: Option<u64>,
     statistics_source_graph_commit_epoch: Option<u64>,
     statistics_publication: Option<StatisticsPublicationKey>,
     statistics_generation: u64,
     catalog: Option<CachedOptimizerCatalog>,
+    cached_schema: Option<CachedSchemaSnapshot>,
+    cached_proof: Option<CachedProofSnapshot>,
+    cached_ordered_capabilities: Option<CachedOrderedCapabilities>,
+    cached_environments: [Option<CachedEnvironmentEntry>; 4],
 }
 
 struct OptimizerCatalogAccess {
@@ -575,8 +1021,20 @@ struct OptimizerCatalogAccess {
 }
 
 impl OptimizerEnvironmentKey {
+    fn ordered_range_indexes(&self) -> &[(String, String)] {
+        self.0.ordered_range_indexes.as_slice()
+    }
+
+    fn has_ordered_composite_indexes(&self) -> bool {
+        self.0
+            .ordered_composite_indexes
+            .as_ref()
+            .is_some_and(|proofs| !proofs.is_empty())
+    }
+
     fn ordered_composite_proofs(&self) -> impl Iterator<Item = OrderedCompositeCapability> + '_ {
-        self.ordered_composite_indexes
+        self.0
+            .ordered_composite_indexes
             .iter()
             .flat_map(|proofs| proofs.iter())
             .cloned()
@@ -590,13 +1048,25 @@ impl OptimizerEnvironmentKey {
         catalog: &Catalog,
         store: &R,
     ) -> bool {
-        self.schema == OptimizerSchemaKey::from_catalog(catalog)
-            && self
+        let data = &self.0;
+        let schema_matches = data.schema_revision == Some(catalog.schema_revision());
+        let lifecycle_matches = data.lifecycle_revision == Some(catalog.lifecycle_revision());
+        let capability_matches = data.capability_stamp.is_some()
+            && data.capability_stamp == store.ordered_index_capability_stamp();
+        if schema_matches
+            && capability_matches
+            && (lifecycle_matches
+                || (data.proof_schema.is_none() && data.ordered_composite_indexes.is_none()))
+        {
+            return true;
+        }
+        *data.schema == OptimizerSchemaKey::from_catalog(catalog)
+            && data
                 .proof_schema
                 .as_ref()
-                .is_none_or(|proof| proof == &ProofSchemaKey::from_catalog(catalog))
-            && self.ordered_range_indexes == ordered_range_indexes(catalog, store)
-            && self
+                .is_none_or(|proof| proof.as_ref() == &ProofSchemaKey::from_catalog(catalog))
+            && *data.ordered_range_indexes == ordered_range_indexes(catalog, store)
+            && data
                 .ordered_composite_indexes
                 .as_ref()
                 .is_none_or(|proofs| proofs.as_ref() == &ordered_composite_indexes(catalog, store))
@@ -608,11 +1078,16 @@ impl OptimizerPlanningCache {
         self.parameter_bindings = None;
         self.statistics = None;
         self.statistics_schema = None;
+        self.statistics_schema_revision = None;
         self.statistics_source_graph_commit_epoch = None;
         self.statistics_publication = None;
         // In-flight snapshots can still publish plans after invalidation. Keep
         // generations monotonic so a refreshed environment cannot reuse their key.
         self.catalog = None;
+        self.cached_schema = None;
+        self.cached_proof = None;
+        self.cached_ordered_capabilities = None;
+        self.cached_environments = [None, None, None, None];
     }
 
     fn parameterized(
@@ -627,11 +1102,11 @@ impl OptimizerPlanningCache {
             max_entries,
             max_bytes,
         };
-        let key = ParameterBindingCache::key(normalized_query, parameters);
+        let fingerprint = ParameterBindingCache::fingerprint(parameters);
         let cached = shared
             .borrow_mut()
             .parameter_binding_cache(config)
-            .lookup(&key);
+            .lookup_borrowed(normalized_query, fingerprint);
         // Template validation and planning stay outside the shared lock.
         if let Some(template) = cached
             && let Some(plan) = template.reuse(parameters)
@@ -639,6 +1114,7 @@ impl OptimizerPlanningCache {
             return Ok((plan, true));
         }
         let plan = parameterize_logical_plan(statement, parameters)?;
+        let key = (normalized_query.to_owned(), fingerprint);
         if let Some(candidate) = ParameterBindingCache::prepare_admission(key, &plan, parameters) {
             shared
                 .borrow_mut()
@@ -664,6 +1140,160 @@ impl OptimizerPlanningCache {
             .expect("binding cache initialized above")
     }
 
+    fn cached_schema_for(
+        &mut self,
+        catalog: &Catalog,
+    ) -> (Arc<OptimizerSchemaKey>, Arc<[LabelId]>) {
+        let schema_revision = catalog.schema_revision();
+        if let Some(cached) = &self.cached_schema
+            && cached.schema_revision == schema_revision
+        {
+            return (
+                Arc::clone(&cached.schema),
+                Arc::clone(&cached.indexed_labels),
+            );
+        }
+        let schema = Arc::new(OptimizerSchemaKey::from_catalog(catalog));
+        let indexed_labels = indexed_node_labels(catalog);
+        self.cached_schema = Some(CachedSchemaSnapshot {
+            schema_revision,
+            schema: Arc::clone(&schema),
+            indexed_labels: Arc::clone(&indexed_labels),
+        });
+        (schema, indexed_labels)
+    }
+
+    fn cached_proof_for(&mut self, catalog: &Catalog) -> Arc<ProofSchemaKey> {
+        let schema_revision = catalog.schema_revision();
+        let lifecycle_revision = catalog.lifecycle_revision();
+        if let Some(cached) = &self.cached_proof
+            && cached.schema_revision == schema_revision
+            && cached.lifecycle_revision == lifecycle_revision
+        {
+            return Arc::clone(&cached.proof_schema);
+        }
+        let proof_schema = Arc::new(ProofSchemaKey::from_catalog(catalog));
+        self.cached_proof = Some(CachedProofSnapshot {
+            schema_revision,
+            lifecycle_revision,
+            proof_schema: Arc::clone(&proof_schema),
+        });
+        proof_schema
+    }
+
+    fn cached_ordered_capabilities_for<R: hawdb_storage::graph_engine::GraphReadEngine>(
+        &mut self,
+        catalog: &Catalog,
+        store: &R,
+        tracks_properties: bool,
+    ) -> (OrderedRangeIndexes, Option<OrderedCompositeIndexes>) {
+        let schema_revision = catalog.schema_revision();
+        let lifecycle_revision = catalog.lifecycle_revision();
+        if let Some(capability_stamp) = store.ordered_index_capability_stamp() {
+            if let Some(cached) = &self.cached_ordered_capabilities
+                && cached.schema_revision == schema_revision
+                && cached.lifecycle_revision == lifecycle_revision
+                && cached.capability_stamp == capability_stamp
+            {
+                return (
+                    Arc::clone(&cached.ordered_range_indexes),
+                    tracks_properties.then(|| Arc::clone(&cached.ordered_composite_indexes)),
+                );
+            }
+            let range = Arc::new(ordered_range_indexes(catalog, store));
+            let composite = Arc::new(ordered_composite_indexes(catalog, store));
+            self.cached_ordered_capabilities = Some(CachedOrderedCapabilities {
+                schema_revision,
+                lifecycle_revision,
+                capability_stamp,
+                ordered_range_indexes: Arc::clone(&range),
+                ordered_composite_indexes: Arc::clone(&composite),
+            });
+            return (range, tracks_properties.then_some(composite));
+        }
+        (
+            Arc::new(ordered_range_indexes(catalog, store)),
+            tracks_properties.then(|| Arc::new(ordered_composite_indexes(catalog, store))),
+        )
+    }
+
+    fn build_environment<R: hawdb_storage::graph_engine::GraphReadEngine>(
+        &mut self,
+        catalog: &Catalog,
+        store: &R,
+        skip_advanced_statistics: bool,
+        tracks_properties: bool,
+    ) -> OptimizerEnvironmentKey {
+        let schema_revision = catalog.schema_revision();
+        let lifecycle_revision = catalog.lifecycle_revision();
+        let capability_stamp = store.ordered_index_capability_stamp();
+        let statistics_generation =
+            (!skip_advanced_statistics).then_some(self.statistics_generation);
+        let slot = usize::from(skip_advanced_statistics) * 2 + usize::from(tracks_properties);
+        if let Some(stamp) = capability_stamp
+            && let Some(entry) = &self.cached_environments[slot]
+            && entry.schema_revision == schema_revision
+            && entry.lifecycle_revision == lifecycle_revision
+            && entry.capability_stamp == stamp
+            && entry.statistics_generation == statistics_generation
+            && size_classes_match_store(&entry.environment.0.node_index_size_classes, store)
+        {
+            return entry.environment.clone();
+        }
+        let (schema, indexed_labels) = self.cached_schema_for(catalog);
+        let proof_schema = tracks_properties.then(|| self.cached_proof_for(catalog));
+        let (ordered_range_indexes, ordered_composite_indexes) =
+            self.cached_ordered_capabilities_for(catalog, store, tracks_properties);
+        let node_index_size_classes =
+            Arc::new(node_index_size_classes_for_labels(&indexed_labels, store));
+        let environment = OptimizerEnvironmentKey(Arc::new(OptimizerEnvironmentData::new(
+            schema,
+            proof_schema,
+            statistics_generation,
+            ordered_range_indexes,
+            ordered_composite_indexes,
+            node_index_size_classes,
+            OptimizerEnvironmentStamps {
+                schema_revision: Some(schema_revision),
+                lifecycle_revision: Some(lifecycle_revision),
+                capability_stamp,
+            },
+        )));
+        if let Some(stamp) = capability_stamp {
+            self.cached_environments[slot] = Some(CachedEnvironmentEntry {
+                schema_revision,
+                lifecycle_revision,
+                capability_stamp: stamp,
+                statistics_generation,
+                environment: environment.clone(),
+            });
+        }
+        environment
+    }
+
+    fn environment_without_size_classes<R: hawdb_storage::graph_engine::GraphReadEngine>(
+        &mut self,
+        catalog: &Catalog,
+        store: &R,
+    ) -> OptimizerEnvironmentKey {
+        let (schema, _) = self.cached_schema_for(catalog);
+        let (ordered_range_indexes, _) =
+            self.cached_ordered_capabilities_for(catalog, store, false);
+        OptimizerEnvironmentKey(Arc::new(OptimizerEnvironmentData::new(
+            schema,
+            None,
+            Some(self.statistics_generation),
+            ordered_range_indexes,
+            None,
+            Arc::new(Vec::new()),
+            OptimizerEnvironmentStamps {
+                schema_revision: Some(catalog.schema_revision()),
+                lifecycle_revision: Some(catalog.lifecycle_revision()),
+                capability_stamp: store.ordered_index_capability_stamp(),
+            },
+        )))
+    }
+
     pub(super) fn environment_hint<R: hawdb_storage::graph_engine::GraphReadEngine>(
         &mut self,
         catalog: &Catalog,
@@ -682,16 +1312,7 @@ impl OptimizerPlanningCache {
         if !skip_advanced_statistics {
             self.ensure_statistics(catalog, store, false, None);
         }
-        OptimizerEnvironmentKey {
-            schema: OptimizerSchemaKey::from_catalog(catalog),
-            proof_schema: tracks_properties.then(|| ProofSchemaKey::from_catalog(catalog)),
-            statistics_generation: (!skip_advanced_statistics)
-                .then_some(self.statistics_generation),
-            ordered_range_indexes: ordered_range_indexes(catalog, store),
-            ordered_composite_indexes: tracks_properties
-                .then(|| Arc::new(ordered_composite_indexes(catalog, store))),
-            node_index_size_classes: node_index_size_classes(catalog, store),
-        }
+        self.build_environment(catalog, store, skip_advanced_statistics, tracks_properties)
     }
 
     fn ensure_statistics<R: hawdb_storage::graph_engine::GraphReadEngine>(
@@ -701,7 +1322,24 @@ impl OptimizerPlanningCache {
         refresh_for_data_change: bool,
         max_commit_lag: Option<u64>,
     ) -> StatisticsCacheRefresh {
-        let schema = OptimizerSchemaKey::from_catalog(catalog);
+        let schema_revision = catalog.schema_revision();
+        if !refresh_for_data_change
+            && self.statistics.is_some()
+            && self.statistics_schema_revision == Some(schema_revision)
+        {
+            return StatisticsCacheRefresh::default();
+        }
+        let schema = if self.statistics_schema_revision == Some(schema_revision) {
+            self.statistics_schema.clone()
+        } else {
+            Some(self.cached_schema_for(catalog).0)
+        };
+        let schema_changed = match (&self.statistics_schema, &schema) {
+            (Some(current), Some(candidate)) => {
+                !Arc::ptr_eq(current, candidate) && current.as_ref() != candidate.as_ref()
+            }
+            _ => true,
+        };
         let source_graph_commit_epoch = store.commit_epoch();
         let statistics_epoch = self.statistics_source_graph_commit_epoch;
         let commit_lag = source_graph_commit_epoch.saturating_sub(statistics_epoch.unwrap_or(0));
@@ -713,18 +1351,21 @@ impl OptimizerPlanningCache {
         let epoch_regressed =
             statistics_epoch.is_some_and(|epoch| source_graph_commit_epoch < epoch);
         let refresh_statistics = self.statistics.is_none()
-            || self.statistics_schema.as_ref() != Some(&schema)
+            || schema_changed
             || (refresh_for_data_change
                 && (epoch_regressed || commit_lag > max_commit_lag.unwrap_or(0)));
         if !refresh_statistics {
+            self.statistics_schema_revision = Some(schema_revision);
             return StatisticsCacheRefresh::default();
         }
 
+        let schema = schema.unwrap_or_else(|| self.cached_schema_for(catalog).0);
         let statistics = Arc::new(store.statistics(catalog));
         let publication = StatisticsPublicationKey::from(statistics.as_ref());
         let publication_changed = self.statistics_publication != Some(publication);
         self.statistics = Some(statistics);
         self.statistics_schema = Some(schema);
+        self.statistics_schema_revision = Some(schema_revision);
         self.statistics_source_graph_commit_epoch = Some(source_graph_commit_epoch);
         self.statistics_publication = Some(publication);
         if publication_changed {
@@ -774,7 +1415,8 @@ impl OptimizerPlanningCache {
         let statistics = self
             .statistics
             .as_ref()
-            .expect("optimizer statistics exist after refresh check");
+            .expect("optimizer statistics exist after refresh check")
+            .clone();
         let freshness = statistics.advanced_statistics_freshness(store.commit_epoch());
         decisions.push(format!(
             "optimizer advanced statistics freshness: status={} statistics_epoch={} graph_commit_epoch={} commit_lag={} usable={}",
@@ -784,15 +1426,7 @@ impl OptimizerPlanningCache {
             statistics.advanced_statistics_commit_lag(store.commit_epoch()),
             statistics.advanced_statistics_complete
         ));
-        let environment = OptimizerEnvironmentKey {
-            schema: OptimizerSchemaKey::from_catalog(catalog),
-            proof_schema: tracks_properties.then(|| ProofSchemaKey::from_catalog(catalog)),
-            statistics_generation: Some(self.statistics_generation),
-            ordered_range_indexes: ordered_range_indexes(catalog, store),
-            ordered_composite_indexes: tracks_properties
-                .then(|| Arc::new(ordered_composite_indexes(catalog, store))),
-            node_index_size_classes: node_index_size_classes(catalog, store),
-        };
+        let environment = self.build_environment(catalog, store, false, tracks_properties);
         // The catalog depends on runtime capabilities as well as schema and
         // published statistics, all captured by `environment` (statistics_generation
         // bumps whenever the published snapshot changes). Comparing against
@@ -815,8 +1449,8 @@ impl OptimizerPlanningCache {
         }
 
         let optimized = Arc::new(
-            optimizer_catalog_from_graph_statistics(catalog, statistics)
-                .with_ordered_range_indexes(environment.ordered_range_indexes.clone())
+            optimizer_catalog_from_graph_statistics(catalog, &statistics)
+                .with_ordered_range_indexes(environment.ordered_range_indexes().to_vec())
                 .with_ordered_composite_indexes(environment.ordered_composite_proofs()),
         );
         decisions.push(format!(
@@ -896,12 +1530,12 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
         optimizer_config_from_database_config(context.config).max_groups;
     let (query_identity, normalized_plan_cache_query) =
         hawdb_query::QueryIdentity::new_with_plan_cache_key("cypher", cypher_text);
-    let query_optimizer =
+    let make_query_optimizer = || {
         CascadesOptimizer::with_context(context.optimizer.context().clone().with_query_identity(
             query_identity.normalized_query(),
             query_identity.query_digest(),
-        ));
-    let access_control_cache_key = context.access_control.map(AccessControlPlanCacheKey::from);
+        ))
+    };
     let execution_parameters = parameters_with_access_control(parameters, context.access_control);
     let mut binding_template_hit = false;
     let parameterized = (cache_mode == PlanCacheMode::Use)
@@ -972,24 +1606,39 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
         }
     };
     let mut statistics_parameters = collect_statistics_parameters();
-    let mut key = parameterized
-        .as_ref()
-        .filter(|_| physical_cache_mode == PlanCacheMode::Use)
-        .map(|parameterized| PlanCacheKey {
-            normalized_query: normalized_plan_cache_query,
-            parameters: parameterized.cache_key().clone(),
-            environment: environment_hint
-                .clone()
-                .expect("optimizer environment exists for a parameterized plan"),
-            max_optimizer_groups: context.config.max_optimizer_groups,
-            access_control: access_control_cache_key,
-            scoring: context.scoring.map(BoundScoringRequest::cache_key),
-            point_statistics: point_statistics.as_ref().map(PointStatisticsKey::from),
-            statistics_values: statistics_parameters.classes.clone(),
-        });
+    let scoring_cache_key = context.scoring.map(BoundScoringRequest::cache_key);
     if physical_cache_mode == PlanCacheMode::Use {
-        let key = key.as_ref().expect("cache key exists in use mode");
-        let cached = context.cache.borrow_mut().get(key);
+        let parameterized_plan = parameterized
+            .as_ref()
+            .expect("parameterized plan exists in use mode");
+        let environment = environment_hint
+            .as_ref()
+            .expect("optimizer environment exists for a parameterized plan");
+        let lookup_key = BorrowedPlanCacheKey {
+            normalized_query: &normalized_plan_cache_query,
+            parameters: parameterized_plan.cache_key(),
+            environment,
+            max_optimizer_groups: context.config.max_optimizer_groups,
+            access_control: context.access_control.map(|ac| AccessControlKeyRef {
+                policy_epoch: ac.policy_epoch(),
+                visibility_property: ac.visibility_property(),
+                visibility_value_count: ac.allowed_visibility_values().len(),
+            }),
+            scoring: scoring_cache_key.as_ref(),
+            point_statistics: point_statistics
+                .as_ref()
+                .map(|point| PointStatisticsKeyRef {
+                    label: point.label,
+                    property: point.property,
+                    matched_rows: point.matched_rows,
+                    index_seek_is_cheaper: point.index_seek_is_cheaper,
+                }),
+            statistics_values: &statistics_parameters.classes,
+        };
+        let cached = context
+            .cache
+            .borrow_mut()
+            .get(&lookup_key as &dyn PlanCacheKeyRef);
         if let Some(cached) = cached {
             let mut physical_plan = bind_physical_plan_parameters(
                 &cached.physical_template,
@@ -1002,33 +1651,42 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
             if let Some(scoring) = context.scoring {
                 scoring.rebind(&mut physical_plan)?;
             }
-            let mut trace = cached.trace.clone();
-            trace.query_digest = Some(query_identity.query_digest().to_string());
-            refresh_plan_trace(
-                &query_optimizer,
-                &mut trace,
-                &physical_plan,
-                trace_mode,
-                &context,
-            );
-            trace
-                .decisions
-                .push("plan cache hit: parameterized physical plan template".to_string());
-            if binding_template_hit {
-                trace
-                    .decisions
-                    .push("parameter binding cache hit: proven logical template".into());
-            }
-            record_access_control_plan_decision(&mut trace, context.access_control);
+            let trace = match trace_mode {
+                PlanTraceMode::Template => DeferredPlanTrace::CachedHit {
+                    cached: Arc::clone(&cached),
+                    query_digest: query_identity.query_digest_arc(),
+                    binding_template_hit,
+                    has_scoring: context.scoring.is_some(),
+                    access_control_policy_epoch: context
+                        .access_control
+                        .map(QueryAccessControlContext::policy_epoch),
+                },
+                PlanTraceMode::Bound => {
+                    let query_optimizer = make_query_optimizer();
+                    let mut trace = cached.trace.clone();
+                    trace.query_digest = Some(query_identity.query_digest().to_string());
+                    refresh_plan_trace(
+                        &query_optimizer,
+                        &mut trace,
+                        &physical_plan,
+                        trace_mode,
+                        &context,
+                    );
+                    trace
+                        .decisions
+                        .push("plan cache hit: parameterized physical plan template".to_string());
+                    if binding_template_hit {
+                        trace
+                            .decisions
+                            .push("parameter binding cache hit: proven logical template".into());
+                    }
+                    record_access_control_plan_decision(&mut trace, context.access_control);
+                    DeferredPlanTrace::Materialized(Box::new(trace))
+                }
+            };
             return Ok(OptimizedQueryPlan {
                 query_identity: Some(query_identity),
-                output_columns: output_schema::logical_output_columns(
-                    parameterized
-                        .as_ref()
-                        .expect("cached plans have a logical template")
-                        .logical(),
-                    context.scoring,
-                ),
+                output_columns: cached.output_columns.clone(),
                 physical_plan,
                 trace,
                 cardinality_estimate_scope: match trace_mode {
@@ -1036,19 +1694,22 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
                     PlanTraceMode::Bound => PlanCardinalityEstimateScope::BoundPlan,
                 },
                 plan_cache_lookup: PlanCacheLookup::Hit,
-                optimizer_environment: key.environment.clone(),
+                optimizer_environment: environment_hint
+                    .expect("optimizer environment exists for a parameterized plan"),
                 configured_max_optimizer_groups: context.config.max_optimizer_groups,
                 effective_max_optimizer_groups,
                 statement_clock: hawdb_core::temporal::statement_now(),
             });
         }
     }
+    let query_optimizer = make_query_optimizer();
     let mut logical = if let Some(parameterized) = &parameterized {
         parameterized.logical().clone()
     } else {
         planner::plan_with_params(statement_body(statement), parameters)?
     };
-    let output_columns = output_schema::logical_output_columns(&logical, context.scoring);
+    let output_columns: Option<Arc<[String]>> =
+        output_schema::logical_output_columns(&logical, context.scoring).map(Arc::from);
     if let Some(access_control) = context.access_control {
         logical = apply_access_control_to_logical_plan(
             logical,
@@ -1065,20 +1726,13 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
     // A miss can publish fresher statistics. Bind both costing and the cache
     // class to that same generation rather than the pre-lookup snapshot.
     statistics_parameters = collect_statistics_parameters();
-    if let Some(key) = key.as_mut() {
-        key.statistics_values = statistics_parameters.classes.clone();
-    }
     // Shape proofs are needed only on an ordered-query miss. Point queries and
     // all cache hits retain the shared catalog without cloning it.
     let has_parameter_slots = parameterized
         .as_ref()
         .is_some_and(|plan| plan.slot_count() > 0);
     let needs_type_proofs = has_parameter_slots
-        && catalog_access
-            .environment
-            .ordered_composite_indexes
-            .as_ref()
-            .is_some_and(|proofs| !proofs.is_empty())
+        && catalog_access.environment.has_ordered_composite_indexes()
         && ordered_query_shape(&logical);
     let query_catalog =
         (needs_type_proofs || !statistics_parameters.values.is_empty()).then(|| {
@@ -1161,10 +1815,23 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
     }
     record_access_control_plan_decision(&mut trace, context.access_control);
     if physical_cache_mode == PlanCacheMode::Use {
-        let mut key = key.take().expect("cache key exists in use mode");
-        key.environment = catalog_access.environment.clone();
+        let key = PlanCacheKey {
+            normalized_query: normalized_plan_cache_query,
+            parameters: parameterized
+                .as_ref()
+                .expect("parameterized plan exists in use mode")
+                .cache_key()
+                .clone(),
+            environment: catalog_access.environment.clone(),
+            max_optimizer_groups: context.config.max_optimizer_groups,
+            access_control: context.access_control.map(AccessControlPlanCacheKey::from),
+            scoring: scoring_cache_key,
+            point_statistics: point_statistics.as_ref().map(PointStatisticsKey::from),
+            statistics_values: statistics_parameters.classes,
+        };
         let mut cached = Arc::new(CachedPlan {
             physical_template,
+            output_columns: output_columns.clone(),
             trace: cached_trace.expect("cached trace exists in physical cache use mode"),
             has_parameter_slots,
             has_source_regexes: false,
@@ -1209,7 +1876,7 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
             query_identity: Some(query_identity),
             output_columns,
             physical_plan,
-            trace,
+            trace: DeferredPlanTrace::Materialized(Box::new(trace)),
             cardinality_estimate_scope: match trace_mode {
                 PlanTraceMode::Template => PlanCardinalityEstimateScope::TemplatePlan,
                 PlanTraceMode::Bound => PlanCardinalityEstimateScope::BoundPlan,
@@ -1229,7 +1896,7 @@ fn optimized_query_plan_for_pinned<S: crate::executor::ExecutionStore>(
             query_identity: Some(query_identity),
             output_columns,
             physical_plan,
-            trace,
+            trace: DeferredPlanTrace::Materialized(Box::new(trace)),
             cardinality_estimate_scope: PlanCardinalityEstimateScope::BoundPlan,
             plan_cache_lookup: PlanCacheLookup::Bypass(reason),
             optimizer_environment: catalog_access.environment,
@@ -1288,7 +1955,7 @@ fn optimizer_catalog_access_for_logical<S: crate::executor::ExecutionStore>(
         );
         let catalog = Arc::new(
             optimizer_catalog_from_graph_statistics(context.catalog, &statistics)
-                .with_ordered_range_indexes(environment.ordered_range_indexes.clone())
+                .with_ordered_range_indexes(environment.ordered_range_indexes().to_vec())
                 .with_ordered_composite_indexes(environment.ordered_composite_proofs())
                 .with_property_equality_row_count(
                     point.label.to_owned(),
@@ -1319,21 +1986,15 @@ fn optimizer_catalog_access_for_logical<S: crate::executor::ExecutionStore>(
         context.store.basic_statistics(),
         false,
     );
-    let environment = environment_hint
-        .cloned()
-        .unwrap_or_else(|| OptimizerEnvironmentKey {
-            schema: OptimizerSchemaKey::from_catalog(context.catalog),
-            proof_schema: None,
-            statistics_generation: Some(context.planning_cache.borrow().statistics_generation),
-            ordered_range_indexes: ordered_range_indexes(context.catalog, context.store),
-            ordered_composite_indexes: None,
-            // Cached leaves reuse their lookup environment above. Uncached
-            // leaves have no graph-index access decision to retain here.
-            node_index_size_classes: Vec::new(),
-        });
+    let environment = environment_hint.cloned().unwrap_or_else(|| {
+        context
+            .planning_cache
+            .borrow_mut()
+            .environment_without_size_classes(context.catalog, context.store)
+    });
     let catalog = Arc::new(
         optimizer_catalog_from_graph_statistics(context.catalog, &statistics)
-            .with_ordered_range_indexes(environment.ordered_range_indexes.clone())
+            .with_ordered_range_indexes(environment.ordered_range_indexes().to_vec())
             .with_ordered_composite_indexes(environment.ordered_composite_proofs()),
     );
     OptimizerCatalogAccess {
@@ -1989,7 +2650,7 @@ mod tests {
             .statistics_generation;
         let query = "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id, n.score AS score";
         let statement = cypher::parse(query).unwrap();
-        let planned = db
+        let mut planned = db
             .optimized_query_plan_with_access_control_and_trace_mode(
                 query,
                 &statement,
@@ -1998,14 +2659,14 @@ mod tests {
                 PlanTraceMode::Template,
             )
             .unwrap();
+        let planned_trace = planned.materialize_trace();
         assert!(
-            planned
-                .trace
+            planned_trace
                 .decisions
                 .iter()
                 .any(|decision| decision.contains("bounded indexed equality")),
             "{:?}",
-            planned.trace.decisions
+            planned_trace.decisions
         );
         let output = db
             .query_with_params(query, &BTreeMap::from([("id".into(), Value::Int(5))]))
@@ -3049,11 +3710,124 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&path);
     }
+
+    #[test]
+    fn cached_environment_key_reuses_arc_on_hits_and_invalidates_on_ddl_index_stats_and_size_class()
+    {
+        let mut db = crate::Database::new();
+        db.query("CREATE (:Item {id: 0, score: 10})").unwrap();
+        db.query("CREATE INDEX ON :Item(id)").unwrap();
+
+        let query = "MATCH (n:Item) WHERE n.id = $id RETURN n.id AS id, n.score AS score ORDER BY score LIMIT 5";
+        let statement = cypher::parse(query).unwrap();
+        let params_a = BTreeMap::from([("id".into(), Value::Int(0))]);
+        let params_b = BTreeMap::from([("id".into(), Value::Int(1))]);
+
+        let cold = db
+            .optimized_query_plan_with_access_control_and_trace_mode(
+                query,
+                &statement,
+                &params_a,
+                None,
+                PlanTraceMode::Template,
+            )
+            .unwrap();
+        assert_eq!(cold.plan_cache_lookup, PlanCacheLookup::Miss);
+
+        let mut hit1 = db
+            .optimized_query_plan_with_access_control_and_trace_mode(
+                query,
+                &statement,
+                &params_b,
+                None,
+                PlanTraceMode::Template,
+            )
+            .unwrap();
+        assert_eq!(hit1.plan_cache_lookup, PlanCacheLookup::Hit);
+        // Template cache hits defer OptimizerTrace cloning and explain/fingerprint formatting.
+        assert!(matches!(hit1.trace, DeferredPlanTrace::CachedHit { .. }));
+        assert!(Arc::ptr_eq(
+            &cold.optimizer_environment.0,
+            &hit1.optimizer_environment.0
+        ));
+        assert!(Arc::ptr_eq(
+            cold.output_columns.as_ref().unwrap(),
+            hit1.output_columns.as_ref().unwrap()
+        ));
+
+        let hit2 = db
+            .optimized_query_plan_with_access_control_and_trace_mode(
+                query,
+                &statement,
+                &params_a,
+                None,
+                PlanTraceMode::Template,
+            )
+            .unwrap();
+        assert_eq!(hit2.plan_cache_lookup, PlanCacheLookup::Hit);
+        assert!(Arc::ptr_eq(
+            &hit1.optimizer_environment.0,
+            &hit2.optimizer_environment.0
+        ));
+
+        // Materializing a deferred hit trace matches EXPLAIN's structural plan and query digest.
+        let explained = db.explain_query_with_params(query, &params_b).unwrap();
+        let hit1_trace = hit1.take_trace();
+        assert_eq!(hit1_trace.selected_plan, explained.trace.selected_plan);
+        assert_eq!(
+            hit1_trace.selected_plan_fingerprint,
+            explained.trace.selected_plan_fingerprint
+        );
+        assert_eq!(hit1_trace.query_digest, explained.trace.query_digest);
+        assert!(hit1_trace
+            .decisions
+            .iter()
+            .any(|decision| decision.contains("plan cache hit")));
+
+        // DDL invalidates the cached environment key and triggers a miss.
+        db.query("CREATE INDEX ON :Item(score)").unwrap();
+        let after_ddl = db
+            .optimized_query_plan_with_access_control_and_trace_mode(
+                query,
+                &statement,
+                &params_a,
+                None,
+                PlanTraceMode::Template,
+            )
+            .unwrap();
+        assert_eq!(after_ddl.plan_cache_lookup, PlanCacheLookup::Miss);
+        assert!(!Arc::ptr_eq(
+            &hit2.optimizer_environment.0,
+            &after_ddl.optimizer_environment.0
+        ));
+        assert_ne!(hit2.optimizer_environment, after_ddl.optimizer_environment);
+
+        // Growing the indexed label past NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD invalidates the size class.
+        for id in 1..=(NODE_INDEX_SMALL_LABEL_SCAN_THRESHOLD + 2) {
+            db.query(&format!("CREATE (:Item {{id: {id}, score: {id}}})"))
+                .unwrap();
+        }
+        let after_growth = db
+            .optimized_query_plan_with_access_control_and_trace_mode(
+                query,
+                &statement,
+                &params_a,
+                None,
+                PlanTraceMode::Template,
+            )
+            .unwrap();
+        assert_eq!(after_growth.plan_cache_lookup, PlanCacheLookup::Miss);
+        assert_ne!(
+            after_ddl.optimizer_environment,
+            after_growth.optimizer_environment
+        );
+    }
 }
 
 // Retained query ownership: CachedPlan.
 hawdb_core::impl_retained_heap_for_struct!(CachedPlan {
     physical_template,
+    output_columns,
     trace,
     has_parameter_slots,
     has_source_regexes
@@ -3093,11 +3867,21 @@ hawdb_core::impl_retained_heap_for_struct!(ProofSchemaKey {
     exists
 });
 
-hawdb_core::impl_retained_heap_for_struct!(OptimizerEnvironmentKey {
+hawdb_core::impl_retained_heap_for_struct!(OptimizerEnvironmentData {
     schema,
     proof_schema,
     statistics_generation,
     ordered_range_indexes,
     ordered_composite_indexes,
-    node_index_size_classes
+    node_index_size_classes,
+    precomputed_hash,
+    schema_revision,
+    lifecycle_revision,
+    capability_stamp
 });
+
+impl hawdb_core::RetainedHeapBytes for OptimizerEnvironmentKey {
+    fn retained_heap_bytes(&self) -> Option<usize> {
+        self.0.retained_heap_bytes()
+    }
+}

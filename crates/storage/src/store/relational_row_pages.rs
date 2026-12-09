@@ -14,6 +14,7 @@
 
 //! Shadow recovery state for canonical relational row-page roots.
 
+use crate::relational::RelationalKeyCheckpointExt;
 #[doc(hidden)]
 pub use hawdb_storage::relational_row_workspace::RelationalTransactionRowView;
 use hawdb_storage::relational_row_workspace::{

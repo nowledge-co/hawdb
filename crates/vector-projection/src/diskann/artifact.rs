@@ -18,7 +18,75 @@ const MAGIC: &[u8; 8] = b"HDANN002";
 const HEADER_BYTES: usize = 144;
 const FOOTER_BYTES: usize = 12;
 const VERIFY_BYTES: usize = 16 << 10;
+const WRITE_BUFFER_BYTES: usize = 64 << 10;
 const RECORD_PREFIX_BYTES: usize = 24;
+
+struct ChecksummedBufWriter<'a, W: Write> {
+    output: &'a mut W,
+    buffer: Vec<u8>,
+    checksum: Hasher,
+}
+
+impl<'a, W: Write> ChecksummedBufWriter<'a, W> {
+    fn new(output: &'a mut W) -> Self {
+        Self {
+            output,
+            buffer: Vec::with_capacity(WRITE_BUFFER_BYTES),
+            checksum: Hasher::new(),
+        }
+    }
+
+    fn flush_buffer(&mut self) -> Result<()> {
+        if !self.buffer.is_empty() {
+            self.output.write_all(&self.buffer)?;
+            self.checksum.update(&self.buffer);
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() >= self.buffer.capacity() {
+            self.flush_buffer()?;
+            self.output.write_all(bytes)?;
+            self.checksum.update(bytes);
+            return Ok(());
+        }
+        if self.buffer.len() + bytes.len() > self.buffer.capacity() {
+            self.flush_buffer()?;
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_u32_max_padding(
+        &mut self,
+        mut count: usize,
+        task: Option<&RuntimeTaskContext>,
+    ) -> Result<()> {
+        let mut written = 0usize;
+        while count != 0 {
+            if written.is_multiple_of(4096) {
+                checkpoint(task)?;
+            }
+            let free_slots = (self.buffer.capacity() - self.buffer.len()) / 4;
+            if free_slots == 0 {
+                self.flush_buffer()?;
+                continue;
+            }
+            let batch = count.min(free_slots).min(4096);
+            self.buffer.resize(self.buffer.len() + batch * 4, 0xff);
+            count -= batch;
+            written += batch;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<u32> {
+        self.flush_buffer()?;
+        Ok(self.checksum.finalize())
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -79,41 +147,36 @@ impl DiskAnnIndex {
             entry_point: self.entry_point(),
         };
         let header = metadata.encode()?;
-        let mut checksum = Hasher::new();
-        let mut write = |bytes: &[u8]| -> Result<()> {
-            output.write_all(bytes)?;
-            checksum.update(bytes);
-            Ok(())
-        };
-        write(&header)?;
+        let mut writer = ChecksummedBufWriter::new(output);
+        writer.write_bytes(&header)?;
+        let dimension_u32 = u32_value(self.dimension())?;
         for ordinal in 0..self.len() as u32 {
             checkpoint(task)?;
-            let neighbors = self.neighbors(ordinal)?;
-            let degree = neighbors.count();
-            write(&self.id(ordinal)?.to_le_bytes())?;
-            write(&self.local_radius(ordinal).unwrap_or(1.0).to_le_bytes())?;
-            write(&u32_value(degree)?.to_le_bytes())?;
+            let degree = self.neighbors(ordinal)?.count();
+            let mut prefix = [0u8; RECORD_PREFIX_BYTES];
+            prefix[0..8].copy_from_slice(&self.id(ordinal)?.to_le_bytes());
+            prefix[8..16].copy_from_slice(&self.local_radius(ordinal).unwrap_or(1.0).to_le_bytes());
+            prefix[16..20].copy_from_slice(&u32_value(degree)?.to_le_bytes());
             // This prefix makes the coordinates a canonical zero-copy VectorRef.
-            write(&u32_value(self.dimension())?.to_le_bytes())?;
+            prefix[20..24].copy_from_slice(&dimension_u32.to_le_bytes());
+            writer.write_bytes(&prefix)?;
             for (position, coordinate) in self.vector(ordinal)?.iter().enumerate() {
                 if position.is_multiple_of(4096) {
                     checkpoint(task)?;
                 }
-                write(&coordinate.to_le_bytes())?;
+                writer.write_bytes(&coordinate.to_le_bytes())?;
             }
             for neighbor in self.neighbors(ordinal)? {
-                write(&neighbor.to_le_bytes())?;
+                writer.write_bytes(&neighbor.to_le_bytes())?;
             }
-            for position in degree..self.max_degree() {
-                if position.is_multiple_of(4096) {
-                    checkpoint(task)?;
-                }
-                write(&u32::MAX.to_le_bytes())?;
-            }
+            writer.write_u32_max_padding(self.max_degree() - degree, task)?;
         }
         checkpoint(task)?;
-        output.write_all(&checksum.finalize().to_le_bytes())?;
-        output.write_all(MAGIC)?;
+        let checksum = writer.finish()?;
+        let mut footer = [0u8; FOOTER_BYTES];
+        footer[..4].copy_from_slice(&checksum.to_le_bytes());
+        footer[4..].copy_from_slice(MAGIC);
+        output.write_all(&footer)?;
         Ok(metadata)
     }
 }
@@ -166,6 +229,7 @@ impl FileDiskAnn<()> {
         artifact_checksum.update(&header);
         let mut remaining = length - HEADER_BYTES - FOOTER_BYTES;
         let mut buffer = [0u8; VERIFY_BYTES];
+        let mut validator = StreamingRecordValidator::new(&metadata);
         while remaining != 0 {
             admission.checkpoint()?;
             let count = remaining.min(buffer.len());
@@ -173,6 +237,7 @@ impl FileDiskAnn<()> {
             checksum.update(&buffer[..count]);
             #[cfg(feature = "storage-io")]
             artifact_checksum.update(&buffer[..count]);
+            validator.feed(&buffer[..count], admission)?;
             remaining -= count;
         }
         let mut footer = [0u8; FOOTER_BYTES];
@@ -180,25 +245,25 @@ impl FileDiskAnn<()> {
         if &footer[4..] != MAGIC || read_u32(&footer, 0)? != checksum.finalize() {
             return Err(corrupt("DiskANN artifact checksum or footer mismatch"));
         }
+        validator.finish()?;
         #[cfg(feature = "storage-io")]
         artifact_checksum.update(&footer);
         admission.checkpoint()?;
         // SAFETY: the caller supplies an immutable source-held handle. Its
-        // complete length/layout and checksum were validated before mapping.
+        // complete length/layout, checksum, and every record invariant were
+        // validated during the single streaming pass above before mapping.
         #[cfg(feature = "storage-io")]
         let contents = unsafe { input.map_read_only()? };
         // SAFETY: same immutable-handle contract as the storage-backed mapping.
         #[cfg(not(feature = "storage-io"))]
         let contents = unsafe { Mmap::map(&input)? };
-        let graph = FileDiskAnn {
+        Ok(FileDiskAnn {
             contents,
             metadata,
             #[cfg(feature = "storage-io")]
             artifact_checksum: artifact_checksum.finish() as u32,
             _memory: memory,
-        };
-        graph.validate(admission)?;
-        Ok(graph)
+        })
     }
 }
 
@@ -321,70 +386,281 @@ impl<R> FileDiskAnn<R> {
             |_| corrupt("DiskANN record contains an invalid vector"),
         )
     }
+}
 
-    fn validate(&self, admission: &impl ProjectionReadAdmission) -> Result<()> {
-        let mut previous = None;
-        for ordinal in 0..self.len() as u32 {
-            admission.checkpoint()?;
-            let id = self.id(ordinal)?;
-            if previous.is_some_and(|previous| previous >= id) {
-                return Err(corrupt("DiskANN IDs must be sorted and unique"));
-            }
-            previous = Some(id);
-            let record = self.record(ordinal)?;
-            let radius = read_f64(record, 8)?;
-            if !radius.is_finite() || radius <= 0.0 {
-                return Err(corrupt("DiskANN local radius must be positive and finite"));
-            }
-            if read_u32(record, 20)? as usize != self.dimension() {
-                return Err(corrupt("DiskANN record dimension mismatch"));
-            }
-            let encoded = &record[20..RECORD_PREFIX_BYTES + self.dimension() * 4];
-            let vector = hawdb_core::VectorRef::from_encoded_with_work(
-                encoded,
-                || admission.checkpoint(),
-                |_| Ok(()),
-                |_| corrupt("DiskANN record contains an invalid vector"),
-            )?;
-            if self.metric() == VectorDistance::Cosine {
-                let mut nonzero = false;
-                for (position, coordinate) in vector.coordinates().enumerate() {
-                    if position.is_multiple_of(4096) {
+enum StreamingRecordPhase {
+    Prefix {
+        bytes: [u8; RECORD_PREFIX_BYTES],
+        filled: usize,
+    },
+    Coordinates {
+        position: usize,
+        degree: usize,
+        nonzero: bool,
+        word: [u8; 4],
+        word_filled: usize,
+    },
+    Neighbors {
+        position: usize,
+        degree: usize,
+        previous_neighbor: Option<u32>,
+        word: [u8; 4],
+        word_filled: usize,
+    },
+}
+
+/// Validates every DiskANN record during the single checksum verification read
+/// pass so opening an artifact never faults the entire mmap a second time.
+///
+/// Structural errors are latched and reported after footer/checksum verification
+/// so checksum corruption retains its original diagnostic priority. Cancellation
+/// still fails immediately through `admission.checkpoint()`.
+struct StreamingRecordValidator {
+    node_count: usize,
+    dimension: usize,
+    max_degree: usize,
+    metric: VectorDistance,
+    ordinal: u32,
+    previous_id: Option<u64>,
+    phase: StreamingRecordPhase,
+    first_error: Option<ProjectionError>,
+}
+
+impl StreamingRecordValidator {
+    fn new(metadata: &DiskAnnArtifactMetadata) -> Self {
+        Self {
+            node_count: metadata.node_count,
+            dimension: metadata.dimension,
+            max_degree: metadata.max_degree,
+            metric: metadata.metric,
+            ordinal: 0,
+            previous_id: None,
+            phase: StreamingRecordPhase::Prefix {
+                bytes: [0u8; RECORD_PREFIX_BYTES],
+                filled: 0,
+            },
+            first_error: None,
+        }
+    }
+
+    fn latch_error(&mut self, error: ProjectionError) {
+        if self.first_error.is_none() {
+            self.first_error = Some(error);
+        }
+    }
+
+    fn feed(&mut self, mut input: &[u8], admission: &impl ProjectionReadAdmission) -> Result<()> {
+        if self.first_error.is_some() {
+            return Ok(());
+        }
+        while !input.is_empty() && self.first_error.is_none() {
+            match &mut self.phase {
+                StreamingRecordPhase::Prefix { bytes, filled } => {
+                    if *filled == 0 {
                         admission.checkpoint()?;
                     }
-                    nonzero |= coordinate != 0.0;
-                }
-                if !nonzero {
-                    return Err(corrupt("DiskANN cosine vector has zero norm"));
-                }
-            }
-            let degree = read_u32(record, 16)? as usize;
-            if degree > self.max_degree() || (self.len() > 1 && degree == 0) {
-                return Err(corrupt("DiskANN record degree exceeds its graph bound"));
-            }
-            let mut previous_neighbor = None;
-            for (position, chunk) in record[RECORD_PREFIX_BYTES + self.dimension() * 4..]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                if position.is_multiple_of(4096) {
-                    admission.checkpoint()?;
-                }
-                let neighbor = read_u32(chunk, 0)?;
-                if position < degree {
-                    if neighbor as usize >= self.len()
-                        || neighbor == ordinal
-                        || previous_neighbor.is_some_and(|previous| previous >= neighbor)
-                    {
-                        return Err(corrupt("DiskANN record has an invalid neighbor"));
+                    let take = input.len().min(RECORD_PREFIX_BYTES - *filled);
+                    bytes[*filled..*filled + take].copy_from_slice(&input[..take]);
+                    *filled += take;
+                    input = &input[take..];
+                    if *filled == RECORD_PREFIX_BYTES {
+                        let prefix = *bytes;
+                        let id =
+                            u64::from_le_bytes(prefix[0..8].try_into().expect("fixed u64 prefix"));
+                        if self.previous_id.is_some_and(|previous| previous >= id) {
+                            self.latch_error(corrupt("DiskANN IDs must be sorted and unique"));
+                            return Ok(());
+                        }
+                        self.previous_id = Some(id);
+                        let radius =
+                            f64::from_le_bytes(prefix[8..16].try_into().expect("fixed f64 prefix"));
+                        if !radius.is_finite() || radius <= 0.0 {
+                            self.latch_error(corrupt(
+                                "DiskANN local radius must be positive and finite",
+                            ));
+                            return Ok(());
+                        }
+                        let degree = u32::from_le_bytes(
+                            prefix[16..20].try_into().expect("fixed u32 degree"),
+                        ) as usize;
+                        let encoded_dim = u32::from_le_bytes(
+                            prefix[20..24].try_into().expect("fixed u32 dimension"),
+                        ) as usize;
+                        if encoded_dim != self.dimension {
+                            self.latch_error(corrupt("DiskANN record dimension mismatch"));
+                            return Ok(());
+                        }
+                        if degree > self.max_degree || (self.node_count > 1 && degree == 0) {
+                            self.latch_error(corrupt(
+                                "DiskANN record degree exceeds its graph bound",
+                            ));
+                            return Ok(());
+                        }
+                        self.phase = StreamingRecordPhase::Coordinates {
+                            position: 0,
+                            degree,
+                            nonzero: false,
+                            word: [0u8; 4],
+                            word_filled: 0,
+                        };
                     }
-                    previous_neighbor = Some(neighbor);
-                } else if neighbor != u32::MAX {
-                    return Err(corrupt("DiskANN neighbor padding is not canonical"));
+                }
+                StreamingRecordPhase::Coordinates {
+                    position,
+                    degree,
+                    nonzero,
+                    word,
+                    word_filled,
+                } => {
+                    let dim = self.dimension;
+                    if *word_filled != 0 {
+                        let take = input.len().min(4 - *word_filled);
+                        word[*word_filled..*word_filled + take].copy_from_slice(&input[..take]);
+                        *word_filled += take;
+                        input = &input[take..];
+                        if *word_filled < 4 {
+                            break;
+                        }
+                        if position.is_multiple_of(4096) {
+                            admission.checkpoint()?;
+                        }
+                        let coord = f32::from_le_bytes(*word);
+                        if !coord.is_finite() {
+                            self.latch_error(corrupt("DiskANN record contains an invalid vector"));
+                            return Ok(());
+                        }
+                        *nonzero |= coord != 0.0;
+                        *position += 1;
+                        *word_filled = 0;
+                    }
+                    let remaining_coords = dim - *position;
+                    let whole_coords = (input.len() / 4).min(remaining_coords);
+                    let (chunks, _) = input[..whole_coords * 4].as_chunks::<4>();
+                    for chunk in chunks {
+                        if position.is_multiple_of(4096) {
+                            admission.checkpoint()?;
+                        }
+                        let coord = f32::from_le_bytes(*chunk);
+                        if !coord.is_finite() {
+                            self.latch_error(corrupt("DiskANN record contains an invalid vector"));
+                            return Ok(());
+                        }
+                        *nonzero |= coord != 0.0;
+                        *position += 1;
+                    }
+                    input = &input[whole_coords * 4..];
+                    if *position == dim {
+                        if self.metric == VectorDistance::Cosine && !*nonzero {
+                            self.latch_error(corrupt("DiskANN cosine vector has zero norm"));
+                            return Ok(());
+                        }
+                        let degree = *degree;
+                        self.phase = StreamingRecordPhase::Neighbors {
+                            position: 0,
+                            degree,
+                            previous_neighbor: None,
+                            word: [0u8; 4],
+                            word_filled: 0,
+                        };
+                    } else if !input.is_empty() {
+                        let take = input.len().min(4);
+                        word[..take].copy_from_slice(&input[..take]);
+                        *word_filled = take;
+                        input = &input[take..];
+                    }
+                }
+                StreamingRecordPhase::Neighbors {
+                    position,
+                    degree,
+                    previous_neighbor,
+                    word,
+                    word_filled,
+                } => {
+                    let max_degree = self.max_degree;
+                    let node_count = self.node_count;
+                    let ordinal = self.ordinal;
+                    let check_neighbor =
+                        |raw: [u8; 4],
+                         pos: &mut usize,
+                         prev: &mut Option<u32>|
+                         -> std::result::Result<(), ProjectionError> {
+                            if pos.is_multiple_of(4096) {
+                                admission.checkpoint()?;
+                            }
+                            let neighbor = u32::from_le_bytes(raw);
+                            if *pos < *degree {
+                                if neighbor as usize >= node_count
+                                    || neighbor == ordinal
+                                    || prev.is_some_and(|p| p >= neighbor)
+                                {
+                                    return Err(corrupt("DiskANN record has an invalid neighbor"));
+                                }
+                                *prev = Some(neighbor);
+                            } else if neighbor != u32::MAX {
+                                return Err(corrupt("DiskANN neighbor padding is not canonical"));
+                            }
+                            *pos += 1;
+                            Ok(())
+                        };
+                    if *word_filled != 0 {
+                        let take = input.len().min(4 - *word_filled);
+                        word[*word_filled..*word_filled + take].copy_from_slice(&input[..take]);
+                        *word_filled += take;
+                        input = &input[take..];
+                        if *word_filled < 4 {
+                            break;
+                        }
+                        let raw = *word;
+                        *word_filled = 0;
+                        match check_neighbor(raw, position, previous_neighbor) {
+                            Ok(()) => {}
+                            Err(err @ ProjectionError::Cancelled(_)) => return Err(err),
+                            Err(err) => {
+                                self.latch_error(err);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let remaining_slots = max_degree - *position;
+                    let whole_slots = (input.len() / 4).min(remaining_slots);
+                    let (chunks, _) = input[..whole_slots * 4].as_chunks::<4>();
+                    for chunk in chunks {
+                        match check_neighbor(*chunk, position, previous_neighbor) {
+                            Ok(()) => {}
+                            Err(err @ ProjectionError::Cancelled(_)) => return Err(err),
+                            Err(err) => {
+                                self.latch_error(err);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    input = &input[whole_slots * 4..];
+                    if *position == max_degree {
+                        self.ordinal = self.ordinal.saturating_add(1);
+                        self.phase = StreamingRecordPhase::Prefix {
+                            bytes: [0u8; RECORD_PREFIX_BYTES],
+                            filled: 0,
+                        };
+                    } else if !input.is_empty() {
+                        let take = input.len().min(4);
+                        word[..take].copy_from_slice(&input[..take]);
+                        *word_filled = take;
+                        input = &input[take..];
+                    }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if let Some(error) = self.first_error {
+            return Err(error);
+        }
+        if self.ordinal as usize != self.node_count
+            || !matches!(self.phase, StreamingRecordPhase::Prefix { filled: 0, .. })
+        {
+            return Err(corrupt("DiskANN record stream ended mid-record"));
         }
         Ok(())
     }

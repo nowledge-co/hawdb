@@ -273,16 +273,16 @@ impl GraphStore {
     }
 }
 
-/// The relationship constraints a seed must satisfy: every entry of
-/// `properties` is equal and, with `property_in`, the property is one of
-/// the listed values (NULL elements never match).
-#[derive(Debug, Clone, Copy)]
-pub struct RelationshipSeedConstraints<'a> {
-    pub properties: &'a BTreeMap<String, Value>,
-    pub property_in: Option<(&'a str, &'a [Value])>,
+pub use hawdb_storage_contracts::scan::{
+    EndpointCandidates, RelationshipEndpoints, RelationshipSeedConstraints,
+};
+
+trait RelationshipSeedConstraintsExt {
+    fn matches(&self, record: &RelRecord, rel_type: RelTypeId) -> bool;
+    fn probes(&self) -> Vec<(&str, Vec<&Value>)>;
 }
 
-impl RelationshipSeedConstraints<'_> {
+impl RelationshipSeedConstraintsExt for RelationshipSeedConstraints<'_> {
     fn matches(&self, record: &RelRecord, rel_type: RelTypeId) -> bool {
         record.rel_type == rel_type
             && self
@@ -660,23 +660,11 @@ fn push_matching_endpoints(
     }
 }
 
-/// Sorted distinct endpoint ids, the relationship property whose posting
-/// supplied them, and the permit that admitted them.
-pub struct EndpointCandidates {
-    pub ids: Vec<NodeId>,
-    pub probed_property: String,
-    pub allocation: Box<dyn GraphReadAllocation>,
+trait RelationshipEndpointsExt {
+    fn per_relationship(self) -> usize;
 }
 
-/// Which endpoints of the matching relationships a caller seeds from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelationshipEndpoints {
-    Sources,
-    Targets,
-    Both,
-}
-
-impl RelationshipEndpoints {
+impl RelationshipEndpointsExt for RelationshipEndpoints {
     fn per_relationship(self) -> usize {
         match self {
             Self::Both => 2,
