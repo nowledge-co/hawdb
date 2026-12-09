@@ -312,7 +312,7 @@ impl Database {
         })
     }
 
-    pub(super) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
+    pub(crate) fn apply_engine_system_schema(&mut self) -> Result<SchemaMigrationReport> {
         let mut reports = self
             // The engine registry is SQL-only, so it never makes a
             // post-schema checkpoint due: nothing is admitted here.
