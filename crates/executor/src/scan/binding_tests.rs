@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use hawdb_storage::RelId;
+use hawdb_storage_contracts::RelId;
 
 #[test]
 fn expansion_inherits_graph_payload_without_copying_and_detaches_mutations() {

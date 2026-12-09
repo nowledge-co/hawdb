@@ -24,20 +24,139 @@ use crate::cache::{
     SegmentCacheKey, StoreId,
 };
 use crate::file_io::{self as fs, File};
+use crate::io::read_exact_at;
 use crate::relational::row_page::{VerifiedRowPage, VerifiedRowPageMetadata};
 use crate::relational::{
     ordered_key::encode_ordered_relational_key, ImmutableRelationalRowPage, RelationalKey,
     RelationalOverflowRootBinding, RelationalOverflowRootReader, RelationalRowPageView,
 };
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+const MAX_CACHED_ROW_DESCRIPTORS: usize = 4096;
+const MAX_CACHED_ROW_DESCRIPTOR_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct BoundedRowDescriptorCache {
+    entries: HashMap<u64, Arc<RelationalRowPageRootDescriptor>>,
+    eviction_order: VecDeque<(u64, usize)>,
+    resident_bytes: usize,
+}
+
+impl BoundedRowDescriptorCache {
+    fn get(&self, ordinal: u64) -> Option<Arc<RelationalRowPageRootDescriptor>> {
+        self.entries.get(&ordinal).cloned()
+    }
+
+    fn insert(&mut self, ordinal: u64, descriptor: Arc<RelationalRowPageRootDescriptor>) {
+        if self.entries.contains_key(&ordinal) {
+            return;
+        }
+        let approx_bytes = std::mem::size_of::<RelationalRowPageRootDescriptor>()
+            .saturating_add(descriptor.lower_bound.capacity())
+            .saturating_add(descriptor.upper_bound.capacity());
+        if approx_bytes > MAX_CACHED_ROW_DESCRIPTOR_BYTES {
+            return;
+        }
+        while (self.entries.len() >= MAX_CACHED_ROW_DESCRIPTORS
+            || self.resident_bytes.saturating_add(approx_bytes) > MAX_CACHED_ROW_DESCRIPTOR_BYTES)
+            && let Some((evicted_ordinal, evicted_bytes)) = self.eviction_order.pop_front()
+        {
+            if self.entries.remove(&evicted_ordinal).is_some() {
+                self.resident_bytes = self.resident_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.entries.insert(ordinal, descriptor);
+        self.eviction_order.push_back((ordinal, approx_bytes));
+        self.resident_bytes = self.resident_bytes.saturating_add(approx_bytes);
+    }
+}
+
+#[derive(Debug, Default)]
+struct RowPageReaderCache {
+    immutable_descriptors: OnceLock<Arc<File>>,
+    immutable_keys: OnceLock<Arc<File>>,
+    immutable_pages: Mutex<BTreeMap<u64, Arc<File>>>,
+    descriptors: RwLock<BoundedRowDescriptorCache>,
+}
+
+impl RowPageReaderCache {
+    fn open_descriptors(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<File>, RelationalRowPagePublicationError> {
+        if let Some(file) = self.immutable_descriptors.get() {
+            return Ok(Arc::clone(file));
+        }
+        let opened =
+            File::open(path).map_err(durability("open row-page root descriptor artifact"))?;
+        let handle = Arc::new(opened);
+        if handle.is_immutable() {
+            let _ = self.immutable_descriptors.set(Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
+
+    fn open_keys(&self, path: &Path) -> Result<Arc<File>, RelationalRowPagePublicationError> {
+        if let Some(file) = self.immutable_keys.get() {
+            return Ok(Arc::clone(file));
+        }
+        let opened = File::open(path).map_err(durability("open row-page root key artifact"))?;
+        let handle = Arc::new(opened);
+        if handle.is_immutable() {
+            let _ = self.immutable_keys.set(Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
+
+    fn open_page_artifact(
+        &self,
+        physical_generation: u64,
+        path: &Path,
+    ) -> Result<Arc<File>, RelationalRowPagePublicationError> {
+        if let Some(file) = self
+            .immutable_pages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&physical_generation)
+            .cloned()
+        {
+            return Ok(file);
+        }
+        let opened = File::open(path).map_err(durability("open row-page generation artifact"))?;
+        let handle = Arc::new(opened);
+        if handle.is_immutable() {
+            self.immutable_pages
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(physical_generation)
+                .or_insert_with(|| Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
+}
+
+/// Scoped lazy handle session for descriptor and key reads.
+///
+/// Reuses pooled immutable handles across calls when mounted, and keeps
+/// transient native handles open at most once across a single search, batch,
+/// or range scan so they close cleanly when the operation returns (#2200).
+#[derive(Debug, Default)]
+pub(crate) struct RowPageDescriptorSession {
+    descriptors: Option<Arc<File>>,
+    keys: Option<Arc<File>>,
+}
+
+pub(crate) type LocatedRowPageDescriptor = (u64, Arc<RelationalRowPageRootDescriptor>);
 
 #[derive(Debug, Clone)]
 pub struct RelationalRowPageRootReader {
     directory: PathBuf,
     pub(super) manifest: Arc<RelationalRowPageRootManifest>,
     config: RelationalRowPagePublicationConfig,
+    cache: Arc<RowPageReaderCache>,
 }
 
 #[derive(Debug)]
@@ -186,6 +305,7 @@ impl RelationalRowPageRootReader {
             directory: directory.to_path_buf(),
             manifest: Arc::new(manifest),
             config,
+            cache: Arc::new(RowPageReaderCache::default()),
         })
     }
 
@@ -277,23 +397,185 @@ impl RelationalRowPageRootReader {
         Ok(())
     }
 
+    pub(crate) fn descriptor_session(&self) -> RowPageDescriptorSession {
+        RowPageDescriptorSession::default()
+    }
+
     pub fn read_table_page_descriptor(
         &self,
         table: &str,
         ordinal: u64,
     ) -> Result<RelationalRowPageRootDescriptor, RelationalRowPagePublicationError> {
+        let mut session = self.descriptor_session();
+        self.read_table_page_descriptor_cached(table, ordinal, &mut session)
+            .map(|descriptor| (*descriptor).clone())
+    }
+
+    pub(crate) fn read_table_page_descriptor_cached(
+        &self,
+        table: &str,
+        ordinal: u64,
+        session: &mut RowPageDescriptorSession,
+    ) -> Result<Arc<RelationalRowPageRootDescriptor>, RelationalRowPagePublicationError> {
         let table_root = self.table_root(table)?;
-        let mut descriptors = File::open(self.descriptor_path())
-            .map_err(durability("open row-page root descriptor artifact"))?;
-        let mut keys =
-            File::open(self.key_path()).map_err(durability("open row-page root key artifact"))?;
-        self.read_table_page_descriptor_from(
-            &mut descriptors,
-            &mut keys,
-            table,
-            table_root,
-            ordinal,
-        )
+        self.read_table_page_descriptor_cached_with_root(table, table_root, ordinal, session)
+    }
+
+    fn read_table_page_descriptor_cached_with_root(
+        &self,
+        table: &str,
+        table_root: &RelationalRowPageTableRoot,
+        ordinal: u64,
+        session: &mut RowPageDescriptorSession,
+    ) -> Result<Arc<RelationalRowPageRootDescriptor>, RelationalRowPagePublicationError> {
+        if ordinal >= table_root.page_count {
+            return Err(RelationalRowPagePublicationError::Admission(format!(
+                "row-page ordinal {ordinal} exceeds table {table} page count {}",
+                table_root.page_count
+            )));
+        }
+        let descriptor_ordinal = table_root
+            .first_descriptor
+            .checked_add(ordinal)
+            .ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(
+                    "row-page descriptor ordinal overflow".to_string(),
+                )
+            })?;
+        if let Some(cached) = self
+            .cache
+            .descriptors
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(descriptor_ordinal)
+        {
+            if cached.logical_page_id.get() >= table_root.next_page_id.get() {
+                return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                    "table {table} descriptor page id {} is not below next page id {}",
+                    cached.logical_page_id.get(),
+                    table_root.next_page_id
+                )));
+            }
+            return Ok(cached);
+        }
+        let descriptors = match &session.descriptors {
+            Some(file) => Arc::clone(file),
+            None => {
+                let opened = self.cache.open_descriptors(&self.descriptor_path())?;
+                session.descriptors = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+        let keys = match &session.keys {
+            Some(file) => Arc::clone(file),
+            None => {
+                let opened = self.cache.open_keys(&self.key_path())?;
+                session.keys = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+        let descriptor = root::read_descriptor_at(
+            &descriptors,
+            &keys,
+            descriptor_ordinal,
+            &self.manifest,
+            self.config,
+        )?;
+        if descriptor.logical_page_id.get() >= table_root.next_page_id.get() {
+            return Err(RelationalRowPagePublicationError::Corrupt(format!(
+                "table {table} descriptor page id {} is not below next page id {}",
+                descriptor.logical_page_id.get(),
+                table_root.next_page_id
+            )));
+        }
+        let descriptor = Arc::new(descriptor);
+        self.cache
+            .descriptors
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(descriptor_ordinal, Arc::clone(&descriptor));
+        Ok(descriptor)
+    }
+
+    /// Searches `[start_ordinal .. table_root.page_count)` for `encoded_key`.
+    /// When `start_ordinal > 0`, checks `start_ordinal` first to exploit
+    /// sequential sorted-batch locality before binary searching the remainder.
+    pub(crate) fn find_table_page_descriptor_from_ordinal(
+        &self,
+        table: &str,
+        encoded_key: &[u8],
+        start_ordinal: u64,
+        session: &mut RowPageDescriptorSession,
+    ) -> Result<(Option<LocatedRowPageDescriptor>, usize), RelationalRowPagePublicationError> {
+        if encoded_key.len() > self.config.page_limits.max_key_bytes.get() {
+            return Err(RelationalRowPagePublicationError::Admission(format!(
+                "row-page lookup key contains {} bytes, exceeding limit {}",
+                encoded_key.len(),
+                self.config.page_limits.max_key_bytes
+            )));
+        }
+        let table_root = self.table_root(table)?;
+        if table_root.page_count == 0 || start_ordinal >= table_root.page_count {
+            return Ok((None, 0));
+        }
+
+        let mut lower = start_ordinal;
+        let mut upper = table_root.page_count;
+        let mut descriptor_reads = 0usize;
+        let mut candidate = None;
+
+        if start_ordinal > 0 {
+            let descriptor = self.read_table_page_descriptor_cached_with_root(
+                table,
+                table_root,
+                start_ordinal,
+                session,
+            )?;
+            descriptor_reads = 1;
+            if descriptor.upper_bound.as_slice() >= encoded_key {
+                return Ok((Some((start_ordinal, descriptor)), descriptor_reads));
+            }
+            lower = start_ordinal.checked_add(1).ok_or_else(|| {
+                RelationalRowPagePublicationError::Corrupt(
+                    "row-page descriptor search overflow".to_string(),
+                )
+            })?;
+            if lower == table_root.page_count {
+                return Ok((Some((start_ordinal, descriptor)), descriptor_reads));
+            }
+        }
+
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2;
+            let descriptor = self
+                .read_table_page_descriptor_cached_with_root(table, table_root, middle, session)?;
+            descriptor_reads = descriptor_reads.checked_add(1).ok_or_else(|| {
+                RelationalRowPagePublicationError::Admission(
+                    "row-page descriptor read counter overflow".to_string(),
+                )
+            })?;
+            if descriptor.upper_bound.as_slice() < encoded_key {
+                lower = middle.checked_add(1).ok_or_else(|| {
+                    RelationalRowPagePublicationError::Corrupt(
+                        "row-page descriptor search overflow".to_string(),
+                    )
+                })?;
+                if lower == table_root.page_count {
+                    candidate = Some((middle, descriptor));
+                }
+            } else if descriptor.lower_bound.as_slice() <= encoded_key {
+                return Ok((Some((middle, descriptor)), descriptor_reads));
+            } else {
+                upper = middle;
+                candidate = Some((middle, descriptor));
+            }
+        }
+        let candidate = candidate.ok_or_else(|| {
+            RelationalRowPagePublicationError::Corrupt(
+                "row-page descriptor search did not select a page".to_string(),
+            )
+        })?;
+        Ok((Some(candidate), descriptor_reads))
     }
 
     pub fn find_table_page_descriptor(
@@ -354,9 +636,25 @@ impl RelationalRowPageRootReader {
         (Option<(u64, CheckpointRootDescriptorRead)>, usize),
         RelationalRowPagePublicationError,
     > {
-        if let Some(work) = work {
-            work.checkpoint().map_err(root::checkpoint::work_error)?;
+        if work.is_none() {
+            let mut session = self.descriptor_session();
+            let (found, reads) =
+                self.find_table_page_descriptor_from_ordinal(table, encoded_key, 0, &mut session)?;
+            return Ok((
+                found.map(|(ordinal, descriptor)| {
+                    (
+                        ordinal,
+                        CheckpointRootDescriptorRead {
+                            descriptor: (*descriptor).clone(),
+                            _memory: Default::default(),
+                        },
+                    )
+                }),
+                reads,
+            ));
         }
+        let work = work.expect("checked Some above");
+        work.checkpoint().map_err(root::checkpoint::work_error)?;
         if encoded_key.len() > self.config.page_limits.max_key_bytes.get() {
             return Err(RelationalRowPagePublicationError::Admission(format!(
                 "row-page lookup key contains {} bytes, exceeding limit {}",
@@ -368,10 +666,7 @@ impl RelationalRowPageRootReader {
         if table_root.page_count == 0 {
             return Ok((None, 0));
         }
-        let open_wave = work
-            .map(|work| work.io_wave())
-            .transpose()
-            .map_err(root::checkpoint::work_error)?;
+        let open_wave = work.io_wave().map_err(root::checkpoint::work_error)?;
         let mut descriptors = File::open(self.descriptor_path())
             .map_err(durability("open row-page root descriptor artifact"))?;
         let mut keys =
@@ -384,32 +679,28 @@ impl RelationalRowPageRootReader {
         let mut candidate = None;
         while lower < upper {
             let middle = lower + (upper - lower) / 2;
-            let allocations = work.map(|work| crate::background::CheckpointDecodeContext {
+            let allocations = crate::background::CheckpointDecodeContext {
                 work: work.clone(),
                 memory: Default::default(),
-            });
+            };
             let descriptor = self.read_table_page_descriptor_from_with_allocations(
                 &mut descriptors,
                 &mut keys,
                 table,
                 table_root,
                 middle,
-                allocations.as_ref(),
+                Some(&allocations),
             )?;
             let descriptor = CheckpointRootDescriptorRead {
                 descriptor,
-                _memory: allocations
-                    .map_or_else(Default::default, |context| context.memory.into_inner()),
+                _memory: allocations.memory.into_inner(),
             };
             descriptor_reads = descriptor_reads.checked_add(1).ok_or_else(|| {
                 RelationalRowPagePublicationError::Admission(
                     "row-page descriptor read counter overflow".to_string(),
                 )
             })?;
-            let compare = |bound: &[u8]| match work {
-                Some(work) => root::checkpoint::compare(bound, encoded_key, work),
-                None => Ok(bound.cmp(encoded_key)),
-            };
+            let compare = |bound: &[u8]| root::checkpoint::compare(bound, encoded_key, work);
             if compare(&descriptor.upper_bound)? == std::cmp::Ordering::Less {
                 lower = middle.checked_add(1).ok_or_else(|| {
                     RelationalRowPagePublicationError::Corrupt(
@@ -572,16 +863,14 @@ impl RelationalRowPageRootReader {
         &self,
         descriptor: &RelationalRowPageRootDescriptor,
     ) -> Result<Vec<u8>, RelationalRowPagePublicationError> {
-        let mut artifact = File::open(self.directory.join(relational_row_page_artifact_file(
+        let path = self.directory.join(relational_row_page_artifact_file(
             descriptor.physical_generation,
-        )))
-        .map_err(durability("open row-page generation artifact"))?;
-        artifact
-            .seek(SeekFrom::Start(descriptor.physical_offset))
-            .map_err(durability("seek row-page generation page"))?;
+        ));
+        let artifact = self
+            .cache
+            .open_page_artifact(descriptor.physical_generation, &path)?;
         let mut page = vec![0u8; descriptor.page_integrity.encoded_len as usize];
-        artifact
-            .read_exact(&mut page)
+        read_exact_at(&artifact, &mut page, descriptor.physical_offset)
             .map_err(durability("read row-page generation page"))?;
         Ok(page)
     }

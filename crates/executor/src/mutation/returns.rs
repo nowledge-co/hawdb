@@ -20,8 +20,8 @@ use hawdb_plan_cypher::{
     MutationReturn, MutationReturnEntity, MutationReturnState, PhysicalPlan,
     SetNodePropertiesReturnMode,
 };
-use hawdb_storage::mutation::{GraphMutation, MutationLimits};
-use hawdb_storage::{NodeId, RelId};
+use hawdb_storage_contracts::mutation::{GraphMutation, MutationLimits};
+use hawdb_storage_contracts::{NodeId, RelId};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 

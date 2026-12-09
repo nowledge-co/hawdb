@@ -438,9 +438,12 @@ pub(super) fn execute_graph_transaction_plan(
                     // store, which already holds its earlier statements.
                     // Relationship CREATE and MERGE endpoints both resolve
                     // here.
+                    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        transaction.store(),
+                    );
                     staged.resolve_endpoints(
                         transaction.catalog(),
-                        transaction.store(),
+                        &read_store,
                         mutation_limits,
                         &runtime.config.execution_memory,
                         task_context,
@@ -464,19 +467,25 @@ pub(super) fn execute_graph_transaction_plan(
                     let command = if let PhysicalPlan::MutationReturn { mutation, .. } =
                         &optimized.physical_plan
                     {
+                        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                            transaction.store(),
+                        );
                         Some(hawdb_executor::mutation::mutation_return_command(
                             mutation,
                             transaction.catalog(),
-                            transaction.store(),
+                            &read_store,
                             mutation_limits,
                             &runtime.config.execution_memory,
                             task_context,
                         )?)
                     } else if is_mutation_return {
+                        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                            transaction.store(),
+                        );
                         hawdb_executor::mutation::materialize_node_mutation(
                             &optimized.physical_plan,
                             transaction.catalog(),
-                            transaction.store(),
+                            &read_store,
                             mutation_limits,
                             &runtime.config.execution_memory,
                             task_context,
@@ -485,10 +494,14 @@ pub(super) fn execute_graph_transaction_plan(
                         match executor::mutation_command(&optimized.physical_plan) {
                             Ok(command) => command,
                             Err(error) => {
+                                let read_store =
+                                    crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                                        transaction.store(),
+                                    );
                                 match hawdb_executor::mutation::materialize_node_mutation(
                                     &optimized.physical_plan,
                                     transaction.catalog(),
-                                    transaction.store(),
+                                    &read_store,
                                     mutation_limits,
                                     &runtime.config.execution_memory,
                                     task_context,
@@ -515,12 +528,18 @@ pub(super) fn execute_graph_transaction_plan(
             let returned_rows = match &optimized.physical_plan {
                 PhysicalPlan::CreateNodes { .. } => Some(summary.rows.clone()),
                 PhysicalPlan::MutationReturn { .. } => {
+                    let before_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        statement_savepoint.store(),
+                    );
+                    let after_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        transaction.store(),
+                    );
                     Some(hawdb_executor::mutation::project_mutation_plan_return_rows(
                         &optimized.physical_plan,
                         transaction.catalog(),
                         hawdb_executor::store::MutationReturnStores {
-                            before: statement_savepoint.store(),
-                            after: transaction.store(),
+                            before: &before_store,
+                            after: &after_store,
                         },
                         &summary.rows,
                         runtime.config.mutation_limits,
@@ -528,13 +547,18 @@ pub(super) fn execute_graph_transaction_plan(
                         task_context,
                     )?)
                 }
-                _ => executor::project_staged_mutation_return_rows(
-                    &optimized.physical_plan,
-                    transaction.catalog(),
-                    transaction.store(),
-                    &summary.rows,
-                    runtime.config.mutation_limits,
-                )?,
+                _ => {
+                    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
+                        transaction.store(),
+                    );
+                    executor::project_staged_mutation_return_rows(
+                        &optimized.physical_plan,
+                        transaction.catalog(),
+                        &read_store,
+                        &summary.rows,
+                        runtime.config.mutation_limits,
+                    )?
+                }
             };
             finish(
                 transaction,
@@ -696,12 +720,12 @@ impl<'a> PreparedGraphTransactionRequest<'a> {
         hawdb_executor::mutation::mutation_returns_rows(&self.optimized.physical_plan)
     }
 
-    pub(super) fn into_trace(self, capture_trace: bool) -> QueryExecutionTrace {
+    pub(super) fn into_trace(mut self, capture_trace: bool) -> QueryExecutionTrace {
         QueryExecutionTrace {
             statement: self.statement,
             optimizer_cardinality_estimate_scope: capture_trace
                 .then_some(self.optimized.cardinality_estimate_scope),
-            optimizer_trace: capture_trace.then_some(self.optimized.trace),
+            optimizer_trace: capture_trace.then(|| self.optimized.take_trace()),
             plan_cache_lookup: Some(self.optimized.plan_cache_lookup),
             execution_profile: None,
         }
@@ -2159,12 +2183,13 @@ impl DatabaseSession<'_> {
         }
         let statement = cypher::parse(cypher_text)?;
         let work_request = query_work_request_for_statement(&self.system_variables, &statement)?;
-        let optimized =
+        let mut optimized =
             self.db
                 .optimized_explain_query_plan(cypher_text, &statement, parameters)?;
+        let trace = optimized.take_trace();
         Ok(ExplainOutput {
             physical_plan: optimized.physical_plan,
-            trace: optimized.trace,
+            trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
             statement_kind: statement_kind(statement_body(&statement)),

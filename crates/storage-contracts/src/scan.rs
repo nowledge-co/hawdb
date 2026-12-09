@@ -14,7 +14,8 @@
 
 //! Storage-neutral scan pruning and visitor control contracts.
 
-use hawdb_core::{LabelId, RelTypeId, Value};
+use crate::read_view::GraphReadAllocation;
+use hawdb_core::{ids::NodeId, LabelId, RelTypeId, Value};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +102,100 @@ pub struct ScanPruningReport {
 pub enum GraphScanControl {
     Continue,
     Stop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeBound {
+    pub value: Value,
+    pub inclusive: bool,
+}
+
+impl RangeBound {
+    pub fn inclusive(value: Value) -> Self {
+        Self {
+            value,
+            inclusive: true,
+        }
+    }
+
+    pub fn exclusive(value: Value) -> Self {
+        Self {
+            value,
+            inclusive: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanPredicate {
+    True,
+    False,
+    And(Vec<ScanPredicate>),
+    Or(Vec<ScanPredicate>),
+    Eq {
+        property: String,
+        value: Value,
+    },
+    In {
+        property: String,
+        values: Vec<Value>,
+    },
+    Range {
+        property: String,
+        lower: Option<RangeBound>,
+        upper: Option<RangeBound>,
+    },
+    IsNull {
+        property: String,
+    },
+    IsMissing {
+        property: String,
+    },
+    Exists {
+        property: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSegmentFallback {
+    NoManifest,
+    SnapshotEpochMismatch {
+        reader_epoch: u64,
+        manifest_epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentReadExecutionReport {
+    pub wave_count: usize,
+    pub range_count: usize,
+    pub bytes_read: u64,
+    pub max_wave_bytes_read: u64,
+}
+
+/// The relationship constraints a seed must satisfy: every entry of
+/// `properties` is equal and, with `property_in`, the property is one of
+/// the listed values (NULL elements never match).
+#[derive(Debug, Clone, Copy)]
+pub struct RelationshipSeedConstraints<'a> {
+    pub properties: &'a BTreeMap<String, Value>,
+    pub property_in: Option<(&'a str, &'a [Value])>,
+}
+
+/// Sorted distinct endpoint ids, the relationship property whose posting
+/// supplied them, and the permit that admitted them.
+pub struct EndpointCandidates {
+    pub ids: Vec<NodeId>,
+    pub probed_property: String,
+    pub allocation: Box<dyn GraphReadAllocation>,
+}
+
+/// Which endpoints of the matching relationships a caller seeds from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipEndpoints {
+    Sources,
+    Targets,
+    Both,
 }
 
 #[doc(hidden)]

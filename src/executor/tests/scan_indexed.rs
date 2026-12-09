@@ -2,9 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::observer::NoopExecutionObserver;
-use crate::{QueryMemoryClass, QueryMemoryLedger};
+use crate::executor::store_adapter::GraphStoreExecutionAdapter;
 use hawdb_core::{PropertyType, TableKind};
+use hawdb_executor::observer::NoopExecutionObserver;
+use hawdb_executor::scan::{
+    stream_node_projection_scan_batches, NodeProjectionScanSpec, NodeScanContext,
+};
+use hawdb_executor::{QueryMemoryClass, QueryMemoryLedger};
+use hawdb_plan_cypher::{ExactPropertySeekBranch, NodeProjectionAccess};
+use hawdb_storage::mutation::PropertyFilter;
 use hawdb_storage::store::GraphStore;
 
 fn fixture(indexed: bool) -> (Catalog, GraphStore) {
@@ -119,6 +125,7 @@ fn run(
         },
     }];
     let mut rows = Vec::new();
+    let read_store = GraphStoreExecutionAdapter(store);
     let result = stream_node_projection_scan_batches(
         NodeProjectionScanSpec {
             variable: "n",
@@ -130,7 +137,7 @@ fn run(
         },
         NodeScanContext {
             catalog,
-            store,
+            store: &read_store,
             execution_limit: options.limit,
             memory_budget: budget,
             memory_account: &source,

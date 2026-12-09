@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -170,7 +171,7 @@ where
 
     pub fn get<Q>(&mut self, key: &Q) -> Option<V>
     where
-        K: std::borrow::Borrow<Q>,
+        K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         if self.max_entries == Some(0)
@@ -268,8 +269,9 @@ where
         }
         // `shrink_to_fit` does not necessarily free buckets: tombstones can
         // lower `capacity()` while the original allocation remains. Rebuild a
-        // compact table before using its capacity as the new high-water bound.
-        if self.over_byte_limit() {
+        // compact table only when dead/tombstoned capacity actually exceeds
+        // the live table so steady-state evictions avoid rehashing the map.
+        if self.over_byte_limit() && self.should_compact_for_byte_pressure() {
             self.rebuild_compact_table();
         }
         let mut evicted = false;
@@ -290,15 +292,29 @@ where
             if self.entries.is_empty() {
                 self.entries = HashMap::new();
                 self.table_capacity_high_water = 0;
+            } else if self.over_byte_limit() && self.has_excess_table_capacity() {
+                // Compact mid-eviction once dead capacity crosses the 2x
+                // threshold so retained table charge does not force evicting
+                // unrelated live entries.
+                self.rebuild_compact_table();
             }
         }
-        // Eviction leaves the table sized for the pre-eviction set. Rebuild
-        // once more so retained table memory and the byte charge track the
-        // entries that actually remain.
-        if evicted && !self.entries.is_empty() {
+        // Compact after eviction only when dead capacity exceeds the threshold
+        // (`high_water > 2 * len`, floored at the minimum 3-slot table). This
+        // keeps retained memory bounded while avoiding a full HashMap rebuild
+        // on every single steady-state eviction.
+        if evicted && !self.entries.is_empty() && self.has_excess_table_capacity() {
             self.rebuild_compact_table();
         }
         true
+    }
+
+    fn has_excess_table_capacity(&self) -> bool {
+        self.table_capacity_high_water > self.entries.len().saturating_mul(2).max(3)
+    }
+
+    fn should_compact_for_byte_pressure(&self) -> bool {
+        self.has_excess_table_capacity() || self.table_capacity_high_water > self.entries.capacity()
     }
 
     fn rebuild_compact_table(&mut self) {
@@ -698,6 +714,59 @@ mod tests {
         assert!(stats.hits > 0);
         assert!(stats.evictions > 0);
         assert!(stats.memory_pressure_events > 0);
+    }
+
+    #[test]
+    fn lfu_cache_borrowed_lookup_updates_frequency_without_owning_key() {
+        let mut cache: LfuCache<String, usize> = LfuCache::new(Some(2));
+        cache.insert("hot".to_owned(), 1);
+        cache.insert("cold".to_owned(), 2);
+
+        // Borrowed `&str` lookup hits, updates frequency, and protects "hot" from eviction.
+        assert_eq!(cache.get("hot"), Some(1));
+        assert_eq!(cache.get("missing"), None);
+        cache.insert("new".to_owned(), 3);
+
+        assert_eq!(cache.get("hot"), Some(1));
+        assert_eq!(cache.get("new"), Some(3));
+        assert_eq!(cache.get("cold"), None);
+        assert_eq!(cache.stats().hits, 3);
+        assert_eq!(cache.stats().misses, 2);
+    }
+
+    #[test]
+    fn lfu_cache_thresholded_compaction_skips_steady_state_rebuilds_and_reclaims_bursts() {
+        // Steady-state churn at capacity 16 keeps table_capacity_high_water bounded
+        // without rebuilding the HashMap on every single eviction.
+        let mut steady = LfuCache::with_byte_limit(Some(16), Some(1 << 20));
+        for key in 0u64..16 {
+            assert!(steady.insert_weighted(key, key, 64));
+        }
+        // Trigger one eviction so the table reaches steady-state high-water capacity.
+        assert!(steady.insert_weighted(16, 16, 64));
+        let steady_high_water = steady.table_capacity_high_water;
+        assert!(steady_high_water <= 32);
+        for key in 17u64..200 {
+            assert!(steady.insert_weighted(key, key, 64));
+            assert_eq!(steady.stats().entries, 16);
+            assert_eq!(steady.table_capacity_high_water, steady_high_water);
+            assert!(steady.entries.capacity() <= steady_high_water);
+        }
+        assert_eq!(steady.stats().evictions, 184);
+
+        // Sharp entry-count collapse under byte pressure crosses the 2x threshold
+        // and compacts the table back down to track remaining entries.
+        let mut burst = LfuCache::with_byte_limit(Some(64), Some(16_384));
+        for key in 0u64..48 {
+            assert!(burst.insert_weighted(key, vec![key as u8; 64], 64));
+        }
+        let peak_high_water = burst.table_capacity_high_water;
+        assert!(peak_high_water >= 48);
+        assert!(burst.insert_weighted(999, vec![9u8; 15_000], 15_000));
+        assert!(burst.stats().entries < 10);
+        assert!(burst.table_capacity_high_water < peak_high_water);
+        assert!(burst.table_capacity_high_water <= burst.entries.len().saturating_mul(2).max(3));
+        assert!(burst.charged_bytes().unwrap() <= 16_384);
     }
 }
 

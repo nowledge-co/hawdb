@@ -16,7 +16,9 @@ use crate::ExecutionMemoryConfig;
 use hawdb_core::{
     HawDBError, ResourceBudgetError, ResourceBudgetKind, ResourceBudgetScope, Result,
 };
-use hawdb_storage::file_descriptors::FileOpenContext;
+use hawdb_storage_contracts::spill_io::{
+    SpillDescriptorReservation, SpillDirEntry, SpillIoBackend, SpillIoContext,
+};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -133,14 +135,324 @@ impl SpillSpaceProbe for FileSystemSpillSpaceProbe {
     }
 }
 
+#[derive(Debug)]
+struct StdSpillIoBackend;
+
+impl SpillIoBackend for StdSpillIoBackend {
+    fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+
+    fn open_create_new_write(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)?;
+        Ok(Box::new(file))
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let file = std::fs::OpenOptions::new().read(true).open(path)?;
+        Ok(Box::new(file))
+    }
+
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<std::io::Result<SpillDirEntry>>> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            match entry {
+                Ok(entry) => match entry.metadata() {
+                    Ok(metadata) => entries.push(Ok(SpillDirEntry {
+                        path: entry.path(),
+                        file_name: entry.file_name(),
+                        is_file: metadata.is_file(),
+                        len: metadata.len(),
+                        modified: metadata.modified().ok(),
+                    })),
+                    Err(error) => entries.push(Err(error)),
+                },
+                Err(error) => entries.push(Err(error)),
+            }
+        }
+        Ok(entries)
+    }
+
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn reserve_descriptors(
+        &self,
+        _count: usize,
+    ) -> std::io::Result<(SpillDescriptorReservation, SpillIoContext)> {
+        Ok((
+            SpillDescriptorReservation::noop(),
+            SpillIoContext::new(StdSpillIoBackend),
+        ))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_descriptors {
+    use super::{
+        lock_unpoisoned, SpillDescriptorReservation, SpillDirEntry, SpillIoBackend, SpillIoContext,
+        StdSpillIoBackend,
+    };
+    use hawdb_core::error::FileDescriptorError;
+    use std::io::{self, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(crate) struct TestDescriptorMetrics {
+        pub(crate) open: usize,
+        pub(crate) reserved: usize,
+        pub(crate) high_water: usize,
+    }
+
+    #[derive(Debug)]
+    struct State {
+        limit: usize,
+        open: usize,
+        reserved: usize,
+        high_water: usize,
+    }
+
+    impl State {
+        fn available(&self) -> usize {
+            self.limit.saturating_sub(self.open + self.reserved)
+        }
+
+        fn bump_high_water(&mut self) {
+            self.high_water = self.high_water.max(self.open + self.reserved);
+        }
+    }
+
+    #[derive(Debug)]
+    struct InventoryState {
+        active: bool,
+        remaining: usize,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct TestSpillDescriptors {
+        root: PathBuf,
+        state: Arc<Mutex<State>>,
+        inventory: Option<Arc<Mutex<InventoryState>>>,
+    }
+
+    struct OpenGuard {
+        state: Arc<Mutex<State>>,
+        inventory: Option<Arc<Mutex<InventoryState>>>,
+    }
+
+    impl Drop for OpenGuard {
+        fn drop(&mut self) {
+            let mut state = lock_unpoisoned(&self.state);
+            state.open -= 1;
+            if let Some(inventory) = &self.inventory {
+                let mut inv = lock_unpoisoned(inventory);
+                if inv.active {
+                    inv.remaining += 1;
+                    state.reserved += 1;
+                }
+            }
+        }
+    }
+
+    struct ReserveGuard {
+        state: Arc<Mutex<State>>,
+        inventory: Arc<Mutex<InventoryState>>,
+    }
+
+    impl Drop for ReserveGuard {
+        fn drop(&mut self) {
+            let mut inv = lock_unpoisoned(&self.inventory);
+            inv.active = false;
+            let remaining = inv.remaining;
+            inv.remaining = 0;
+            let mut state = lock_unpoisoned(&self.state);
+            state.reserved -= remaining;
+        }
+    }
+
+    struct TrackedWriter {
+        inner: Box<dyn Write + Send>,
+        _guard: OpenGuard,
+    }
+
+    impl Write for TrackedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    struct TrackedReader {
+        inner: Box<dyn Read + Send>,
+        _guard: OpenGuard,
+    }
+
+    impl Read for TrackedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl TestSpillDescriptors {
+        pub(crate) fn new(root: &Path, limit: usize) -> io::Result<Self> {
+            std::fs::create_dir_all(root)?;
+            Ok(Self {
+                root: root.to_path_buf(),
+                state: Arc::new(Mutex::new(State {
+                    limit,
+                    open: 0,
+                    reserved: 0,
+                    high_water: 0,
+                })),
+                inventory: None,
+            })
+        }
+
+        pub(crate) fn root(&self) -> &Path {
+            &self.root
+        }
+
+        pub(crate) fn metrics(&self) -> TestDescriptorMetrics {
+            let state = lock_unpoisoned(&self.state);
+            TestDescriptorMetrics {
+                open: state.open,
+                reserved: state.reserved,
+                high_water: state.high_water,
+            }
+        }
+
+        pub(crate) fn reserve(&self, count: usize) -> io::Result<SpillDescriptorReservation> {
+            self.reserve_descriptors(count).map(|(guard, _)| guard)
+        }
+
+        pub(crate) fn io_context(&self) -> SpillIoContext {
+            SpillIoContext::new(self.clone())
+        }
+
+        fn acquire_open(&self) -> io::Result<OpenGuard> {
+            if let Some(inventory) = &self.inventory {
+                let mut inv = lock_unpoisoned(inventory);
+                if inv.active && inv.remaining > 0 {
+                    inv.remaining -= 1;
+                    let mut state = lock_unpoisoned(&self.state);
+                    state.reserved -= 1;
+                    state.open += 1;
+                    state.bump_high_water();
+                    return Ok(OpenGuard {
+                        state: Arc::clone(&self.state),
+                        inventory: Some(Arc::clone(inventory)),
+                    });
+                }
+            }
+            let mut state = lock_unpoisoned(&self.state);
+            if state.available() < 1 {
+                return Err(io::Error::other(FileDescriptorError::BudgetExceeded {
+                    requested: 1,
+                    available: state.available(),
+                    limit: state.limit,
+                }));
+            }
+            state.open += 1;
+            state.bump_high_water();
+            Ok(OpenGuard {
+                state: Arc::clone(&self.state),
+                inventory: None,
+            })
+        }
+    }
+
+    impl SpillIoBackend for TestSpillDescriptors {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            StdSpillIoBackend.create_dir_all(path)
+        }
+
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            StdSpillIoBackend.canonicalize(path)
+        }
+
+        fn open_create_new_write(&self, path: &Path) -> io::Result<Box<dyn Write + Send>> {
+            let guard = self.acquire_open()?;
+            let inner = StdSpillIoBackend.open_create_new_write(path)?;
+            Ok(Box::new(TrackedWriter {
+                inner,
+                _guard: guard,
+            }))
+        }
+
+        fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+            let guard = self.acquire_open()?;
+            let inner = StdSpillIoBackend.open_read(path)?;
+            Ok(Box::new(TrackedReader {
+                inner,
+                _guard: guard,
+            }))
+        }
+
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<io::Result<SpillDirEntry>>> {
+            StdSpillIoBackend.read_dir(path)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            StdSpillIoBackend.remove_file(path)
+        }
+
+        fn reserve_descriptors(
+            &self,
+            count: usize,
+        ) -> io::Result<(SpillDescriptorReservation, SpillIoContext)> {
+            let mut state = lock_unpoisoned(&self.state);
+            if state.available() < count {
+                return Err(io::Error::other(FileDescriptorError::BudgetExceeded {
+                    requested: count,
+                    available: state.available(),
+                    limit: state.limit,
+                }));
+            }
+            state.reserved += count;
+            state.bump_high_water();
+            drop(state);
+            let inventory = Arc::new(Mutex::new(InventoryState {
+                active: true,
+                remaining: count,
+            }));
+            let bound = Self {
+                root: self.root.clone(),
+                state: Arc::clone(&self.state),
+                inventory: Some(Arc::clone(&inventory)),
+            };
+            Ok((
+                SpillDescriptorReservation::new(ReserveGuard {
+                    state: Arc::clone(&self.state),
+                    inventory,
+                }),
+                SpillIoContext::new(bound),
+            ))
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SpillPool {
     shared: Arc<SharedSpillPool>,
-    file_descriptors: FileOpenContext,
+    file_descriptors: SpillIoContext,
 }
 
 impl SpillPool {
-    pub(crate) fn with_file_descriptors(mut self, context: FileOpenContext) -> Self {
+    pub(crate) fn with_file_descriptors(mut self, context: SpillIoContext) -> Self {
         self.file_descriptors = context;
         self
     }
@@ -151,7 +463,7 @@ impl SpillPool {
 
     pub(crate) fn open_with_context(
         memory: &ExecutionMemoryConfig,
-        context: Option<&FileOpenContext>,
+        context: Option<&SpillIoContext>,
     ) -> Result<Self> {
         if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             return Err(HawDBError::Execution(
@@ -172,11 +484,11 @@ impl SpillPool {
     fn open_admitted(
         memory: &ExecutionMemoryConfig,
         free_space_probe: Arc<dyn SpillSpaceProbe>,
-        context: Option<&FileOpenContext>,
+        context: Option<&SpillIoContext>,
     ) -> Result<Self> {
         let file_descriptors = match context {
             Some(context) => context.clone(),
-            None => FileOpenContext::for_path(&memory.spill_directory)?,
+            None => SpillIoContext::new(StdSpillIoBackend),
         };
         file_descriptors
             .create_dir_all(&memory.spill_directory)
@@ -235,7 +547,7 @@ impl SpillPool {
         &self.shared.directory
     }
 
-    pub(crate) fn file_descriptors(&self) -> &FileOpenContext {
+    pub(crate) fn file_descriptors(&self) -> &SpillIoContext {
         &self.file_descriptors
     }
 
@@ -467,7 +779,7 @@ impl RunLease {
         &self.path
     }
 
-    pub(super) fn file_descriptors(&self) -> &FileOpenContext {
+    pub(super) fn file_descriptors(&self) -> &SpillIoContext {
         self.pool.file_descriptors()
     }
 
@@ -522,7 +834,7 @@ fn cleanup_orphan_files(
     directory: &Path,
     grace_period: Duration,
     current_process_marker: &str,
-    file_descriptors: &FileOpenContext,
+    file_descriptors: &SpillIoContext,
 ) -> Result<OrphanCleanupStats> {
     let mut stats = OrphanCleanupStats::default();
     let current_prefix = format!("{SPILL_FILE_PREFIX}{current_process_marker}-");
@@ -537,8 +849,7 @@ fn cleanup_orphan_files(
                 continue;
             }
         };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Some(name) = entry.file_name.to_str() else {
             continue;
         };
         if !name.starts_with(SPILL_FILE_PREFIX)
@@ -547,26 +858,20 @@ fn cleanup_orphan_files(
         {
             continue;
         }
-        let metadata = match entry.metadata() {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => continue,
-            Err(_) => {
-                stats.failures = stats.failures.saturating_add(1);
-                continue;
-            }
-        };
-        let old_enough = metadata
-            .modified()
-            .ok()
+        if !entry.is_file {
+            continue;
+        }
+        let old_enough = entry
+            .modified
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age >= grace_period);
         if !old_enough {
             continue;
         }
-        match file_descriptors.remove_file(&entry.path()) {
+        match file_descriptors.remove_file(&entry.path) {
             Ok(()) => {
                 stats.files_removed = stats.files_removed.saturating_add(1);
-                stats.bytes_removed = stats.bytes_removed.saturating_add(metadata.len());
+                stats.bytes_removed = stats.bytes_removed.saturating_add(entry.len);
             }
             Err(_) => stats.failures = stats.failures.saturating_add(1),
         }

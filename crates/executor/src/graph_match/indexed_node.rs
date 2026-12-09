@@ -41,7 +41,9 @@ impl<'a> IndexedNodeStats<'a> {
     }
 
     pub(super) fn report(&self, observer: &dyn crate::observer::ExecutionObserver) {
-        use hawdb_storage::scan::{ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind};
+        use hawdb_storage_contracts::scan::{
+            ScanPruningReport, ScanPruningStrategy, ScanPruningTargetKind,
+        };
         let Some(property) = self.property.get() else {
             return;
         };

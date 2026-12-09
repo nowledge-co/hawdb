@@ -22,7 +22,8 @@ use hawdb_executor::pipeline::{
 };
 use hawdb_executor::{ExecutionLimit, ExecutionMemoryConfig, QueryMemoryLedger};
 use hawdb_plan_cypher::{PhysicalPlan, Predicate, Projection, ProjectionExpression};
-use hawdb_storage::store::GraphStore;
+mod common;
+use common::BenchGraphStore as GraphStore;
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::num::NonZeroUsize;

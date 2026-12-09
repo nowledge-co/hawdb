@@ -156,6 +156,10 @@ harness = false
 name = "property_proofs"
 harness = false
 
+[[bench]]
+name = "plan_cache_hit_hotpath"
+harness = false
+
 [[example]]
 name = "wasm_playground"
 path = "examples/wasm_playground.rs"

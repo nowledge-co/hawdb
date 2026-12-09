@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::store::GraphMutationOutcome;
 use crate::store::{
     PrunedNodeScan, PrunedRelationshipScan, SourceScanCandidateRow, SourceScanCandidateVisit,
     SourceScanReadLimits,
@@ -22,9 +23,9 @@ use hawdb_plan_cypher::{
     BatchMutationOperation, BatchMutationValue, CompositeRangeSeek, NodeProjectionAccess,
     PhysicalPlan, Projection, ProjectionExpression, SetAssignment, SetValue,
 };
-use hawdb_storage::{
+use hawdb_storage_contracts::{
     adjacency::AdjacencyDirection,
-    mutation::{GraphMutation, MutationSummary, PropertyFilter},
+    mutation::{GraphMutation, PropertyFilter},
     projection::ProjectedGraphDefinition,
     scan::{ScanPredicate, ScanPruningReport},
     NodeRecord, ProjectedNodeRecord, RelRecord,
@@ -172,7 +173,7 @@ impl RecordingStore {
         label: Option<LabelId>,
         equality: Option<(&str, &[Value])>,
         required: &BTreeSet<String>,
-        allocator: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        allocator: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         for (index, node) in self.nodes.iter().enumerate() {
@@ -219,7 +220,7 @@ impl GraphExecutionRead for RecordingStore {
         &self,
         label: Option<LabelId>,
         required: &BTreeSet<String>,
-        allocator: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        allocator: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<ScanControl> {
         self.projected_scans.set(self.projected_scans.get() + 1);
@@ -232,7 +233,7 @@ impl GraphExecutionRead for RecordingStore {
         property: &str,
         values: &[Value],
         required: &BTreeSet<String>,
-        allocator: &mut hawdb_storage::read_view::GraphReadAllocator<'_>,
+        allocator: &mut hawdb_storage_contracts::read_view::GraphReadAllocator<'_>,
         consumer: &mut dyn FnMut(ProjectedNodeRecord) -> Result<ScanControl>,
     ) -> Result<Option<ScanControl>> {
         if !self.index_available {
@@ -427,15 +428,15 @@ impl GraphExecutionWrite for RecordingStore {
         _: &mut Catalog,
         mutation: GraphMutation,
         limits: MutationLimits,
-    ) -> Result<MutationSummary> {
+    ) -> Result<GraphMutationOutcome> {
         self.writes
             .push((Write::Commit(Box::new(mutation)), limits));
         if self.write_error {
             return Err(sentinel());
         }
-        Ok(MutationSummary {
+        Ok(GraphMutationOutcome {
             rows: vec![BTreeMap::from([("committed".into(), Value::Bool(true))])],
-            ..MutationSummary::default()
+            ..GraphMutationOutcome::default()
         })
     }
 
@@ -444,14 +445,14 @@ impl GraphExecutionWrite for RecordingStore {
         _: &mut Catalog,
         mutations: Vec<GraphMutation>,
         limits: MutationLimits,
-    ) -> Result<MutationSummary> {
+    ) -> Result<GraphMutationOutcome> {
         self.writes.push((Write::CommitBatch(mutations), limits));
         if self.write_error {
             return Err(sentinel());
         }
-        Ok(MutationSummary {
+        Ok(GraphMutationOutcome {
             rows: vec![BTreeMap::from([("committed".into(), Value::Bool(true))])],
-            ..MutationSummary::default()
+            ..GraphMutationOutcome::default()
         })
     }
 
@@ -623,11 +624,11 @@ fn expected_write(kind: usize, ids: Vec<NodeId>) -> Write {
             vec![
                 NodeSetAssignment {
                     property: "score".into(),
-                    value: hawdb_storage::mutation::NodeSetValue::AddInt { amount: 3 },
+                    value: hawdb_storage_contracts::mutation::NodeSetValue::AddInt { amount: 3 },
                 },
                 NodeSetAssignment {
                     property: "score".into(),
-                    value: hawdb_storage::mutation::NodeSetValue::AddInt { amount: 7 },
+                    value: hawdb_storage_contracts::mutation::NodeSetValue::AddInt { amount: 7 },
                 },
             ],
         )
@@ -988,7 +989,7 @@ fn staged_return_rejects_invalid_or_missing_node_ids() {
 
 fn endpoint_merge(source: Option<PropertyFilter>, target: Option<PropertyFilter>) -> GraphMutation {
     GraphMutation::MergeRelationshipsBetweenMatches(
-        hawdb_storage::mutation::MatchedRelationshipMerge {
+        hawdb_storage_contracts::mutation::MatchedRelationshipMerge {
             source_label: "Item".into(),
             source_filter: source,
             target_label: "Item".into(),

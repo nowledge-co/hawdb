@@ -361,6 +361,17 @@ impl SourceDirectory {
         )
     }
 
+    pub(crate) fn open_catalog_metadata_lock_existing(
+        &self,
+        context: &FileOpenContext,
+    ) -> io::Result<File> {
+        self.open_named_lock(
+            context,
+            ChildName::new(crate::branch_catalog::METADATA_LOCK_FILE)?,
+            SourceDirectoryLockMode::ReadExisting,
+        )
+    }
+
     /// Opens a lock file. On read-only media a read-write open is refused, so
     /// an existing lock file is opened read-only instead: locking never needs
     /// write access, and a missing lock file still fails (#2029).

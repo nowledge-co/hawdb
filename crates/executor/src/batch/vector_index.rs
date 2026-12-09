@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{ExternalReadResourceContract, ExternalReadResultBudget, VectorIndexExecutionRequest};
-use hawdb_storage::read_view::{
+use hawdb_storage_contracts::read_view::{
     AdmittedNodeRead, AdmittedVec, GraphReadAdmission, GraphReadAllocation,
 };
 
@@ -192,7 +192,7 @@ pub(super) fn stream(
         let input = context.store.node_with_allocation(
             candidate.node_id,
             None,
-            &mut hawdb_storage::read_view::ControlledGraphReadAllocator::new(
+            &mut hawdb_storage_contracts::read_view::ControlledGraphReadAllocator::new(
                 &mut |bytes| {
                     let bytes = bytes
                         .saturating_add(4096)

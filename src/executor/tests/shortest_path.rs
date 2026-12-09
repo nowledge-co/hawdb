@@ -172,8 +172,11 @@ fn seeded_shortest_paths_match_full_path_bfs_including_order_and_multiplicity() 
                         nonempty_cases += usize::from(!expected.is_empty());
                         duplicate_cases +=
                             usize::from(expected.windows(2).any(|pair| pair[0] == pair[1]));
-                        let (actual, _, _) = all_shortest_paths(
+                        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(
                             &fixture.store,
+                        );
+                        let (actual, _, _) = all_shortest_paths(
+                            &read_store,
                             search,
                             NonZeroUsize::new(2 * 1024 * 1024).unwrap(),
                             limit,
@@ -209,8 +212,9 @@ fn minimum_hops_preserves_longer_simple_paths_and_rejects_cyclic_walks() {
             (4, 5, true),
         ],
     );
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&fixture.store);
     let (paths, _, _) = all_shortest_paths(
-        &fixture.store,
+        &read_store,
         ShortestPathSearch {
             source: fixture.nodes[0],
             target: fixture.nodes[5],
@@ -243,8 +247,9 @@ fn shortest_path_empty_boundaries_do_not_allocate_discovery_state() {
     for (target, min_hops, max_hops, limit) in
         [(1, 1, 1, 0), (0, 1, 10, 10), (1, 1, 0, 10), (1, 3, 2, 10)]
     {
+        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&fixture.store);
         let (paths, peak, visited) = all_shortest_paths(
-            &fixture.store,
+            &read_store,
             ShortestPathSearch {
                 source: fixture.nodes[0],
                 target: fixture.nodes[target],
@@ -293,8 +298,9 @@ fn shortest_path_failures_release_query_memory() {
         if cancelled {
             context.cancellation().cancel();
         }
+        let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&fixture.store);
         let result = hawdb_executor::traversal::all_shortest_paths(
-            &fixture.store,
+            &read_store,
             ShortestPathSearch {
                 source: fixture.nodes[0],
                 target: fixture.nodes[5],
@@ -352,8 +358,9 @@ fn layered_shortest_paths_fit_a_linear_discovery_budget() {
             .create_relationship(&mut catalog, left, target, "LINK", BTreeMap::new())
             .unwrap();
     }
+    let read_store = crate::executor::store_adapter::GraphStoreExecutionAdapter(&store);
     let (paths, peak, visited) = all_shortest_paths(
-        &store,
+        &read_store,
         ShortestPathSearch {
             source,
             target,

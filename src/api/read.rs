@@ -1185,10 +1185,12 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         self.store.ensure_usable()?;
         let statement = cypher::parse(cypher_text)?;
         let work_request = query_work_request_for_statement(&self.system_variables, &statement)?;
-        let optimized = self.optimized_explain_query_plan(cypher_text, &statement, parameters)?;
+        let mut optimized =
+            self.optimized_explain_query_plan(cypher_text, &statement, parameters)?;
+        let trace = optimized.take_trace();
         Ok(ExplainOutput {
             physical_plan: optimized.physical_plan,
-            trace: optimized.trace,
+            trace,
             work_request,
             plan_cache_lookup: optimized.plan_cache_lookup,
             statement_kind: statement_kind(statement_body(&statement)),
