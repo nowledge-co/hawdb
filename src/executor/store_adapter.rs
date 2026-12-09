@@ -119,6 +119,10 @@ impl<S: std::ops::Deref<Target = GraphStore>> GraphExecutionRead for GraphStoreE
         GraphStore::is_out_of_core(&self.0)
     }
 
+    fn ensure_graph_data_available(&self) -> Result<()> {
+        GraphStore::ensure_graph_data_available(&self.0)
+    }
+
     fn projected_node_owned_admitted(
         &self,
         id: NodeId,

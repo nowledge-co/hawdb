@@ -264,6 +264,8 @@ _HAWDB_COMPILE_DATA = [
     "tests/fixtures/standalone_create_index_wal_v3.bundle.zst",
     "tests/fixtures/partial_index_v4.bundle.zst",
     "tests/fixtures/covering_index_v5.bundle.zst",
+    "tests/fixtures/v9_branch_graph_and_mailbox_checkpointed.bundle.zst",
+    "tests/fixtures/v9_branch_graph_and_mailbox_mixed_wal.bundle.zst",
 ]
 
 _HAWDB_COMMON_BASE_DEPS = [

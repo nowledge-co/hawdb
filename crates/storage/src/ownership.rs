@@ -100,19 +100,49 @@ impl DatabaseDirectoryLease {
         Self::from_captured(directory)
     }
 
+    /// Acquires directory ownership without creating a missing lock file on
+    /// disk. If `owner.hawdb.lock` exists, it is opened read-only and locked;
+    /// if it does not exist, process-local registration is still held while
+    /// leaving the directory untouched.
+    pub fn acquire_read_only(path: &Path) -> Result<Self, DatabaseDirectoryLeaseError> {
+        let canonical_path =
+            fs::canonicalize(path).map_err(DatabaseDirectoryLeaseError::Canonicalize)?;
+        let directory = SourceDirectory::capture_for_path(&canonical_path)
+            .map_err(DatabaseDirectoryLeaseError::OpenLockFile)?;
+        Self::from_captured_read_only(directory)
+    }
+
     /// Acquire the native lock through an already admitted physical directory.
     pub(crate) fn from_captured(
         directory: SourceDirectory,
+    ) -> Result<Self, DatabaseDirectoryLeaseError> {
+        Self::from_captured_inner(directory, false)
+    }
+
+    pub(crate) fn from_captured_read_only(
+        directory: SourceDirectory,
+    ) -> Result<Self, DatabaseDirectoryLeaseError> {
+        Self::from_captured_inner(directory, true)
+    }
+
+    fn from_captured_inner(
+        directory: SourceDirectory,
+        read_only_no_create: bool,
     ) -> Result<Self, DatabaseDirectoryLeaseError> {
         #[cfg(test)]
         if let Some(hook) = AFTER_CAPTURE.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
         let registration = ProcessRegistration::acquire(directory.identity())?;
-        let lock_file =
-            open_lock_file(&directory).map_err(DatabaseDirectoryLeaseError::OpenLockFile)?;
-        if let Err(error) = lock_file.try_lock() {
-            drop(lock_file);
+        let lock_file = if read_only_no_create {
+            open_lock_file_read_only(&directory)
+                .map_err(DatabaseDirectoryLeaseError::OpenLockFile)?
+        } else {
+            Some(open_lock_file(&directory).map_err(DatabaseDirectoryLeaseError::OpenLockFile)?)
+        };
+        if let Some(lock_file) = &lock_file
+            && let Err(error) = lock_file.try_lock()
+        {
             return match error {
                 TryLockError::WouldBlock => Err(DatabaseDirectoryLeaseError::AlreadyOpen),
                 TryLockError::Error(error) => Err(DatabaseDirectoryLeaseError::Lock(error)),
@@ -120,7 +150,7 @@ impl DatabaseDirectoryLease {
         }
 
         Ok(Self {
-            lock_file: Some(lock_file),
+            lock_file,
             _registration: registration,
             directory,
         })
@@ -180,6 +210,15 @@ fn open_lock_file(directory: &SourceDirectory) -> io::Result<File> {
                 Err(error)
             }
         })
+}
+
+fn open_lock_file_read_only(directory: &SourceDirectory) -> io::Result<Option<File>> {
+    let context = directory.operation_context();
+    match directory.open_database_ownership_lock(&context, SourceDirectoryLockMode::ReadExisting) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn register_process_lease(identity: SourceDirectoryIdentity) -> bool {

@@ -1369,6 +1369,19 @@ impl GraphStore {
                 "WAL repair is not available through database open; use DatabaseDoctor to plan and explicitly apply repair before opening in strict mode".into(),
             )));
         }
+        let relational_only_v9_recovery = request.replay_config.relational_only_v9_recovery;
+        if relational_only_v9_recovery {
+            if !read_only || derived_repair {
+                return Err(BranchAdmissionError::Recovery(HawDBError::Semantic(
+                    "relational-only v9 recovery requires a read-only store".into(),
+                )));
+            }
+            if request.replay_config.recovery_mode != RecoveryMode::Strict {
+                return Err(BranchAdmissionError::Recovery(HawDBError::Semantic(
+                    "relational-only v9 recovery requires RecoveryMode::Strict".into(),
+                )));
+            }
+        }
         if read_only && request.replay_config.recovery_mode == RecoveryMode::AutoRepairTornTail {
             return Err(BranchAdmissionError::Recovery(HawDBError::ReadOnly {
                 operation: "automatic WAL tail repair (open read-only with RecoveryMode::Strict)",
@@ -1379,6 +1392,7 @@ impl GraphStore {
             request.catalog_path,
             request.branch_id,
             request.expected_metadata_revision,
+            relational_only_v9_recovery,
         )?;
         let branch_directory =
             request
@@ -1399,9 +1413,19 @@ impl GraphStore {
                     {
                         hook();
                     }
-                    DatabaseDirectoryLease::from_captured(directory)
+                    if relational_only_v9_recovery {
+                        DatabaseDirectoryLease::from_captured_read_only(directory)
+                    } else {
+                        DatabaseDirectoryLease::from_captured(directory)
+                    }
                 }
-                None => DatabaseDirectoryLease::acquire(branch_directory),
+                None => {
+                    if relational_only_v9_recovery {
+                        DatabaseDirectoryLease::acquire_read_only(branch_directory)
+                    } else {
+                        DatabaseDirectoryLease::acquire(branch_directory)
+                    }
+                }
             }
             .map_err(BranchAdmissionError::Lease)?,
         );
@@ -1643,6 +1667,7 @@ impl GraphStore {
                 request.catalog_path,
                 request.branch_id,
                 request.expected_metadata_revision,
+                relational_only_v9_recovery,
             )?;
             validate_admission_binding(&after, &head, &root, root_reference)?;
             require_captured_wal_name(&captured_active_wal, &active_wal_path)
@@ -2903,10 +2928,16 @@ fn ready_branch_record_from_project(
     catalog_path: &Path,
     branch_id: branch_catalog::BranchId,
     expected_metadata_revision: u64,
+    read_only_no_create: bool,
 ) -> std::result::Result<ReadyBranchRecord, BranchAdmissionError> {
     match project {
         Some(project) => {
-            let catalog = project.locked_catalog().map_err(|error| match error {
+            let catalog = if read_only_no_create {
+                project.locked_catalog_read_only()
+            } else {
+                project.locked_catalog()
+            }
+            .map_err(|error| match error {
                 HawDBError::BranchBusy { resource, .. } => BranchAdmissionError::Busy(resource),
                 error => BranchAdmissionError::Recovery(error),
             })?;

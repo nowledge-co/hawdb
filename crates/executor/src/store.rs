@@ -230,6 +230,12 @@ pub trait GraphExecutionRead {
 
     fn is_out_of_core(&self) -> bool;
 
+    /// Fails closed when this store was opened without graph data (for example
+    /// relational-only v9 recovery).
+    fn ensure_graph_data_available(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn node_owned(&self, id: NodeId) -> Result<Option<NodeRecord>>;
 
     /// One whole relationship by id, for projecting mutation `RETURN` rows.
