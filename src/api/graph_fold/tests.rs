@@ -1283,3 +1283,171 @@ fn graph_fold_admitted_direct_read_transaction_governed_and_ungoverned() {
     drop(governed);
     assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
 }
+
+fn checked_debug_map_upper_bound(counts: &BTreeMap<String, usize>) -> Result<usize> {
+    let mut max_bytes = 2usize; // "{}"
+    for key in counts.keys() {
+        let escaped_key = key
+            .len()
+            .checked_mul(6)
+            .ok_or_else(|| HawDBError::Execution("serialized output size overflow".into()))?;
+        max_bytes = max_bytes
+            .checked_add(escaped_key)
+            .and_then(|n| n.checked_add(32))
+            .ok_or_else(|| HawDBError::Execution("serialized output size overflow".into()))?;
+    }
+    Ok(max_bytes)
+}
+
+#[test]
+fn graph_fold_admitted_serialization_refuses_long_escaped_keys_before_buffer_growth() {
+    use hawdb_qos::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    use std::fmt::Write as _;
+
+    // Construct a long key rich in control chars, quotes, backslashes, and
+    // multi-byte UTF-8 whose `Debug` representation expands substantially.
+    let long_escaped_key = "\x01\"\\\u{0007}\u{2603}long-source-key-".repeat(200);
+    let mut db = Database::new();
+    db.query_with_params(
+        "CREATE (:Memory {source: $source})",
+        &BTreeMap::from([("source".into(), Value::String(long_escaped_key.clone()))]),
+    )
+    .unwrap();
+
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(8 * 1024 * 1024),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(8 << 30), Some(8 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(4, 1),
+    );
+    db.set_runtime_governor(governor.clone());
+
+    let params = BTreeMap::new();
+    let fold_limits = |state_bytes: usize| GraphReadFoldLimits {
+        batch_rows: NonZeroUsize::new(16).unwrap(),
+        batch_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
+        memory_bytes: NonZeroUsize::new(4 * 1024 * 1024 + state_bytes).unwrap(),
+        state_bytes: NonZeroUsize::new(state_bytes).unwrap(),
+        work_units: NonZeroUsize::new(20_000_000).unwrap(),
+    };
+
+    // Case 1: tight state_bytes admits the folded map entry but refuses the
+    // checked serialization bound *before* the output String allocates anything.
+    let map_entry_charge = long_escaped_key.len() + 64;
+    let tight_state_bytes = map_entry_charge + 1024;
+    let mut read = db.begin_read_transaction().unwrap();
+    let admitted = read
+        .fold_graph_query_admitted_context(
+            GraphReadFoldRequest {
+                cypher: "MATCH (m:Memory) RETURN m.source AS source",
+                parameters: &params,
+                limits: fold_limits(tight_state_bytes),
+            },
+            &RuntimeTaskContext::default(),
+            BTreeMap::<String, usize>::new(),
+            |counts, row, lease| {
+                if let Some(source) = row.get("source").and_then(|v| v.as_str())
+                    && !counts.contains_key(source)
+                {
+                    lease.reserve(source.len() + 64)?;
+                    counts.insert(source.to_owned(), 1);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    drop(read);
+
+    let mut buffer_capacity_on_failure = 0usize;
+    let err = admitted
+        .map_state(|counts, lease| {
+            let max_bytes = checked_debug_map_upper_bound(&counts)?;
+            let mut json = String::new();
+            let reserve_result = lease.reserve(max_bytes);
+            buffer_capacity_on_failure = json.capacity();
+            reserve_result?;
+            json.try_reserve_exact(max_bytes).map_err(|e| {
+                HawDBError::Execution(format!("serialized buffer reserve failed: {e}"))
+            })?;
+            write!(&mut json, "{counts:?}").expect("writing to String cannot fail");
+            drop(counts);
+            lease.shrink_to(json.capacity());
+            Ok(json)
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HawDBError::ResourceBudgetExceeded(ref e)
+                if e.budget_option == "GraphReadFoldLimits.state_bytes"
+        ),
+        "expected state_bytes refusal, got {err}"
+    );
+    assert_eq!(
+        buffer_capacity_on_failure, 0,
+        "refusal must happen before the serialization buffer allocates or grows"
+    );
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    // Case 2: sufficient budget admits the exact conservative upper bound up front
+    // and formats without reallocating the String buffer.
+    let mut read = db.begin_read_transaction().unwrap();
+    let admitted = read
+        .fold_graph_query_admitted_context(
+            GraphReadFoldRequest {
+                cypher: "MATCH (m:Memory) RETURN m.source AS source",
+                parameters: &params,
+                limits: fold_limits(256 * 1024),
+            },
+            &RuntimeTaskContext::default(),
+            BTreeMap::<String, usize>::new(),
+            |counts, row, lease| {
+                if let Some(source) = row.get("source").and_then(|v| v.as_str())
+                    && !counts.contains_key(source)
+                {
+                    lease.reserve(source.len() + 64)?;
+                    counts.insert(source.to_owned(), 1);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    drop(read);
+
+    let mut preallocated_cap = 0usize;
+    let serialized = admitted
+        .map_state(|counts, lease| {
+            let max_bytes = checked_debug_map_upper_bound(&counts)?;
+            let mut json = String::new();
+            lease.reserve(max_bytes)?;
+            json.try_reserve_exact(max_bytes).map_err(|e| {
+                HawDBError::Execution(format!("serialized buffer reserve failed: {e}"))
+            })?;
+            preallocated_cap = json.capacity();
+            write!(&mut json, "{counts:?}").expect("writing to String cannot fail");
+            assert_eq!(
+                json.capacity(),
+                preallocated_cap,
+                "formatting must fit within the pre-admitted buffer without reallocation"
+            );
+            assert!(json.len() <= max_bytes);
+            drop(counts);
+            lease.shrink_to(json.capacity());
+            Ok(json)
+        })
+        .unwrap();
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        serialized.state().capacity() as u64
+    );
+    drop(serialized);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+}

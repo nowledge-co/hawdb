@@ -722,12 +722,34 @@ impl crate::embedded_store::EmbeddedStoreHandle {
     ///     },
     /// )?;
     /// // Host aggregate bytes stay charged while serializing `admitted.state()`.
+    /// // Reserve a checked conservative upper bound (including key lengths and
+    /// // worst-case `Debug` escaping) before allocating the serialized buffer.
     /// let serialized = admitted.map_state(|counts, lease| {
-    ///     let estimated_json_bytes = counts.len().saturating_mul(64).max(64);
-    ///     lease.reserve(estimated_json_bytes)?;
-    ///     let json = format!("{counts:?}");
+    ///     use std::fmt::Write as _;
+    ///     let mut max_bytes = 2usize; // "{}"
+    ///     for key in counts.keys() {
+    ///         let escaped_key = key.len().checked_mul(6).ok_or_else(|| {
+    ///             hawdb::HawDBError::Execution("serialized output size overflow".into())
+    ///         })?;
+    ///         // Quotes, `": "`, up to 20 digits for `usize`, and `", "` separator.
+    ///         max_bytes = max_bytes
+    ///             .checked_add(escaped_key)
+    ///             .and_then(|n| n.checked_add(32))
+    ///             .ok_or_else(|| {
+    ///                 hawdb::HawDBError::Execution(
+    ///                     "serialized output size overflow".into(),
+    ///                 )
+    ///             })?;
+    ///     }
+    ///     let mut json = String::new();
+    ///     lease.reserve(max_bytes)?;
+    ///     json.try_reserve_exact(max_bytes).map_err(|err| {
+    ///         hawdb::HawDBError::Execution(format!(
+    ///             "serialized buffer allocation failed: {err}"
+    ///         ))
+    ///     })?;
+    ///     write!(&mut json, "{counts:?}").expect("writing to String cannot fail");
     ///     drop(counts);
-    ///     lease.reserve_to(json.capacity())?;
     ///     lease.shrink_to(json.capacity());
     ///     Ok(json)
     /// })?;
