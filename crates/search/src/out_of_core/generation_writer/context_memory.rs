@@ -84,18 +84,24 @@ impl Options {
     }
 
     /// Inherits an upgraded active storage format profile (`MetadataBlocks` or
-    /// `CompactDeduplicated`) and its minimum reader version floor so ordinary
-    /// writes, compactions, scheduled maintenance, and full replacements never
-    /// silently downgrade an upgraded projection back to `Compatible`.
+    /// `CompactDeduplicated`) and its minimum reader version floor — as well as
+    /// any explicit reader-version floor pinned above the active segments'
+    /// natural required version (such as a V4 `Compatible` migration floor) — so
+    /// subsequent ordinary writes, compactions, scheduled maintenance, and full
+    /// replacements never silently lower `min_reader_version`.
     pub(super) fn inherit_upgraded_profile(
         &mut self,
         active_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
         active_min_reader_version: u16,
+        active_required_reader_version: u16,
     ) {
         if active_format.format_rank() > self.storage_format.format_rank() {
             self.storage_format = active_format;
         }
-        if active_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible {
+        let has_pinned_floor = active_min_reader_version > active_required_reader_version;
+        if active_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible
+            || has_pinned_floor
+        {
             let floor = self
                 .min_reader_version_floor
                 .unwrap_or(0)
@@ -281,6 +287,7 @@ impl Options {
         self.inherit_upgraded_profile(
             crate::out_of_core::migration::source_storage_format(&reader.manifest),
             reader.manifest.min_reader_version,
+            reader.manifest.required_reader_version(),
         );
         Ok(())
     }

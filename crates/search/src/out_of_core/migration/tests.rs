@@ -773,13 +773,19 @@ fn migration_rejects_format_downgrades_with_and_without_mutations() {
 #[test]
 fn v4_compatible_migration_is_noop_when_clean_and_preserves_version_when_compacting_mutations() {
     let dir = TempDir::new("v4-compat-mig");
-    // Six documents with 1024-byte `content` metadata values trigger the V4
+    // Five documents with 1024-byte `content` metadata values trigger the V4
     // value-summary descriptor grammar (#1746) under the `Compatible` format,
-    // stamping selector `min_reader_version == 4`.
+    // stamping selector `min_reader_version == 4`, while `docs[0]` has a short
+    // body that requires only a V3 descriptor on its own.
     let docs: Vec<SearchDocument> = (0..6)
         .map(|i| {
-            let mut body = format!("v4 compatible memory {i} ");
-            body.extend(std::iter::repeat_n('b', 1024 - body.len()));
+            let body = if i == 0 {
+                "v4 compatible short memory 0".to_string()
+            } else {
+                let mut text = format!("v4 compatible memory {i} ");
+                text.extend(std::iter::repeat_n('b', 1024 - text.len()));
+                text
+            };
             SearchDocument {
                 id: format!("mem:{i:03}"),
                 title: format!("Title {i}"),
@@ -874,6 +880,14 @@ fn v4_compatible_migration_is_noop_when_clean_and_preserves_version_when_compact
     );
     let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
     assert!(reopened.manifest.mutation_runs.is_empty());
+    assert!(
+        reopened
+            .manifest
+            .segments
+            .iter()
+            .all(|segment| segment.descriptor_version.is_none()),
+        "remaining short document must use a V3 descriptor while selector keeps the V4 floor"
+    );
     assert_eq!(
         reopened.manifest.min_reader_version,
         manifest_version::VALUE_SUMMARY_VERSION
@@ -884,6 +898,97 @@ fn v4_compatible_migration_is_noop_when_clean_and_preserves_version_when_compact
             .unwrap()
             .documents,
         &docs[..1],
+    );
+
+    // 3. A subsequent ordinary small delta write, compaction, and standalone
+    //    full replacement over the migrated V4 projection (whose segments now
+    //    only require V3 descriptors) must all preserve the pinned V4 version
+    //    floor instead of silently lowering `min_reader_version` to 3.
+    let small_doc = SearchDocument {
+        id: "memory:0999".to_string(),
+        title: "Small Followup".to_string(),
+        content: "short body".to_string(),
+        embedding: None,
+        metadata: BTreeMap::from([
+            ("kind".into(), "memory".into()),
+            ("external_id".into(), "0999".into()),
+            ("space_id".into(), "alpha".into()),
+        ]),
+    };
+    SearchOutOfCoreGenerationWriter::prepare_delta(
+        &reopened,
+        crate::SearchProjectionDelta {
+            upserts: vec![doc_to_row(&small_doc)],
+            source_graph_commit_epoch: Some(11),
+            ..Default::default()
+        },
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: None,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    let after_delta = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        after_delta.manifest.min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION,
+        "ordinary small delta must preserve the migrated V4 version floor"
+    );
+    assert_documents_bit_exact(
+        &after_delta
+            .hydrate_documents(&[docs[0].id.clone(), small_doc.id.clone()])
+            .unwrap()
+            .documents,
+        &[docs[0].clone(), small_doc.clone()],
+    );
+
+    let policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+        std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+    )
+    .unwrap();
+    SearchOutOfCoreGenerationWriter::compact_segments(
+        &after_delta,
+        policy,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: None,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("compaction across 2 segments");
+    let after_compact = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        after_compact.manifest.min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION,
+        "compaction must preserve the migrated V4 version floor"
+    );
+
+    let mut replacement = SearchOutOfCoreGenerationWriter::create(
+        &dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: None,
+            source_graph_commit_epoch: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    replacement.push(small_doc.clone()).unwrap();
+    replacement.finish().unwrap();
+    let after_replace = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        after_replace.manifest.min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION,
+        "standalone full replacement over a migration-pinned V4 floor must not downgrade to V3"
+    );
+    assert_documents_bit_exact(
+        &after_replace
+            .hydrate_documents(std::slice::from_ref(&small_doc.id))
+            .unwrap()
+            .documents,
+        &[small_doc],
     );
 }
 

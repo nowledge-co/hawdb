@@ -34,6 +34,7 @@ pub(super) struct ActiveIdentity {
     pub(super) resident_snapshot_absent: bool,
     pub(super) storage_format: super::super::SearchOutOfCoreStorageFormat,
     pub(super) min_reader_version: u16,
+    pub(super) required_reader_version: u16,
 }
 
 pub(super) struct ActiveManifest {
@@ -97,6 +98,7 @@ pub(super) fn active_manifest(
         resident_snapshot_absent: envelope.body.resident_snapshot_absent,
         storage_format: crate::out_of_core::migration::source_storage_format(&envelope.body),
         min_reader_version: envelope.body.min_reader_version,
+        required_reader_version: envelope.body.required_reader_version(),
     };
     Ok(Some(ActiveManifest {
         identity,

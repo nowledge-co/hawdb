@@ -171,6 +171,7 @@ pub(super) struct CapturedBase {
     source_watermark: Option<u64>,
     pub(super) storage_format: Option<super::super::SearchOutOfCoreStorageFormat>,
     pub(super) min_reader_version: Option<u16>,
+    pub(super) required_reader_version: Option<u16>,
 }
 
 impl CapturedBase {
@@ -185,6 +186,9 @@ impl CapturedBase {
                 let min_reader_version = identity
                     .as_ref()
                     .map(|identity| identity.min_reader_version);
+                let required_reader_version = identity
+                    .as_ref()
+                    .map(|identity| identity.required_reader_version);
                 if let Some(expected) = writer.expected_active_generation {
                     check_active(Some(expected), active)?;
                 }
@@ -194,6 +198,7 @@ impl CapturedBase {
                     source_watermark,
                     storage_format,
                     min_reader_version,
+                    required_reader_version,
                 })
             }
             Err(error)
@@ -226,6 +231,7 @@ impl CapturedBase {
                     source_watermark: None,
                     storage_format: None,
                     min_reader_version: None,
+                    required_reader_version: None,
                 })
             }
         }

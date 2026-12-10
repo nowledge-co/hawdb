@@ -1053,11 +1053,16 @@ impl SearchOutOfCoreGenerationWriter {
             };
             (base, generation)
         };
-        if let (Some(active_format), Some(active_min_version)) =
-            (base.storage_format, base.min_reader_version)
-        {
-            self.options
-                .inherit_upgraded_profile(active_format, active_min_version);
+        if let (Some(active_format), Some(active_min_version), Some(active_required_version)) = (
+            base.storage_format,
+            base.min_reader_version,
+            base.required_reader_version,
+        ) {
+            self.options.inherit_upgraded_profile(
+                active_format,
+                active_min_version,
+                active_required_version,
+            );
         }
         let compacting = matches!(
             self.active_manifest_update,
