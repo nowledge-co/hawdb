@@ -58,11 +58,15 @@ Evidence and remaining gaps:
 
 <!-- Check applicable impacts and explain the risks and mitigations below.
 Write None with a reason if none apply. Unchecked items are not validation evidence.
+Every PR must explicitly check compatibility across affected bindings (`bindings/*`:
+C ABI, Python, Node, Bun, Go, Swift, MoonBit, compression adapters), covering both
+direct binding changes and core engine changes that surface through bindings.
 For a Mem integration change, follow the release and full-verification contract
 in AGENTS.md. Publishing HawDB crates does not authorize stable Mem activation.
 -->
 
 - [ ] Public Rust API, Cypher/SQL behavior, errors, or configuration/default changes
+- [ ] Binding compatibility (C ABI, Python, Node, Bun, Go, Swift, MoonBit, or compression adapter APIs, struct/signature contracts, ABI/wire envelopes, or runtime behavior)
 - [ ] WAL/checkpoint/on-disk format, reopen/replay, or development database recreation
 - [ ] CPU, memory, I/O, lock duration, batch scaling, or resource-budget impact
 - [ ] Cargo features, dependencies, crate ownership, or host integration changes
