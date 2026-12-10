@@ -50,23 +50,31 @@ adapter against the current local HawDB source with Cargo.
   for pre-v10 databases).
 - Typed queries & batch execution: `Database::query(statement, named_params)`
   for Cypher, `Database::query_sql(statement, positional_params)` for SQL,
-  `query_or_raise` / `query_sql_or_raise`, and `execute_many` /
-  `execute_many_sql` (single-transaction batch execution). Typed queries use a
-  compact binary wire codec directly between MoonBit `Bytes` and Rust `&[u8]`
-  (zero JSON DOM allocation, zero Base64 for binary payloads, exact IEEE-754
-  float bit preservation).
-- Materialized `QueryResult`: `columns`, `rows`, `counters` (`QueryCounters`
-  with `contains_updates()`), `affected_rows` (SQL RowPage DML count),
-  `row_count()`, `is_empty()`, `column_index(column)`, and `get(row, column)`.
+  `query_or_raise` / `query_sql_or_raise`, metadata-returning
+  `Database::execute` / `Database::execute_sql` / `execute_or_raise` /
+  `execute_sql_or_raise`, and `execute_many` / `execute_many_sql`
+  (single-transaction batch execution). Typed queries use a compact binary wire
+  codec directly between MoonBit `Bytes` and Rust `&[u8]` (zero JSON DOM
+  allocation, zero Base64 for binary payloads, exact IEEE-754 float bit
+  preservation).
+- Materialized results: `QueryResult` preserves its `{ columns, rows }` shape
+  and adds `row_count()`, `is_empty()`, `column_index(column)`, and
+  `get(row, column)`. `QueryExecution` (returned by `execute*` and
+  `Transaction::commit_execution`) exposes `result` (`QueryResult`), `counters`
+  (`QueryCounters` with `contains_updates()`), `affected_rows` (SQL RowPage DML
+  count), plus forwarding helpers `row_count()`, `is_empty()`,
+  `column_index(column)`, and `get(row, column)`.
 - `Value` types for null, bool, signed Int64, floating-point numbers (preserving
   NaN and infinities), text, bytes, exact Decimal, UUID, temporal (`date`,
   `localtime`, `localdatetime`, `datetime`, `duration`), vector, list, and map
   values.
-- Write/read transactions: `begin`, `begin_read`, `commit`, `rollback`,
-  `with_transaction`, `with_read_transaction`, `Transaction::query`,
-  `Transaction::query_sql`, `Transaction::query_or_raise`,
-  `Transaction::query_sql_or_raise`, `Transaction::execute_many`, and
-  `Transaction::execute_many_sql`.
+- Write/read transactions: `begin`, `begin_read`, `commit`, `commit_execution`,
+  `rollback`, `with_transaction`, `with_read_transaction`,
+  `Transaction::query`, `Transaction::query_sql`,
+  `Transaction::query_or_raise`, `Transaction::query_sql_or_raise`,
+  `Transaction::execute`, `Transaction::execute_sql`,
+  `Transaction::execute_or_raise`, `Transaction::execute_sql_or_raise`,
+  `Transaction::execute_many`, and `Transaction::execute_many_sql`.
 - Format versions & storage probing: `version()`, `format_version()`,
   `dump_format_version()`, and file-only `probe_storage(path)`.
 - Maintenance, durability & logical dumps: `Database::checkpoint()`,

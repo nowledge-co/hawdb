@@ -334,7 +334,7 @@ fn Database::run_bin(
   statement : String,
   params_bytes : Bytes,
   sql : Int32,
-) -> Result[QueryResult, HawdbError] {
+) -> Result[QueryExecution, HawdbError] {
   let statement_bytes = @utf8.encode(statement)
   let result = ffi_execute_bin(
     self.handle,
@@ -347,7 +347,7 @@ fn Database::run_bin(
   if result.length() == 0 {
     Err(native_error(@utf8.decode_lossy(ffi_error(self.handle))))
   } else {
-    result_from_binary(result)
+    execution_from_binary(result)
   }
 }
 

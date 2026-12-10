@@ -498,7 +498,9 @@ fn BinReader::read_value(
 }
 
 ///|
-fn result_from_binary(response : Bytes) -> Result[QueryResult, HawdbError] {
+fn execution_from_binary(
+  response : Bytes,
+) -> Result[QueryExecution, HawdbError] {
   let reader = BinReader::new(response)
   let col_count = match reader.read_len() {
     Ok(n) => n
@@ -601,5 +603,5 @@ fn result_from_binary(response : Bytes) -> Result[QueryResult, HawdbError] {
     constraints_added,
     constraints_removed,
   }
-  Ok({ columns, rows, counters, affected_rows, })
+  Ok({ result: { columns, rows, }, counters, affected_rows, })
 }

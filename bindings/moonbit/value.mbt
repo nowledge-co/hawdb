@@ -121,8 +121,43 @@ pub fn QueryCounters::contains_updates(self : QueryCounters) -> Bool {
 pub(all) struct QueryResult {
   columns : Array[String]
   rows : Array[Array[Value]]
+}
+
+///|
+/// One materialized query result paired with per-statement execution metadata
+/// (`counters` for Cypher writes and `affected_rows` for SQL DML).
+pub struct QueryExecution {
+  result : QueryResult
   counters : QueryCounters
   affected_rows : Int64?
+}
+
+///|
+pub fn QueryExecution::row_count(self : QueryExecution) -> Int32 {
+  self.result.row_count()
+}
+
+///|
+pub fn QueryExecution::is_empty(self : QueryExecution) -> Bool {
+  self.result.is_empty()
+}
+
+///|
+/// Resolve a column name to its positional index once for repeated row loops.
+pub fn QueryExecution::column_index(
+  self : QueryExecution,
+  column : String,
+) -> Int32? {
+  self.result.column_index(column)
+}
+
+///|
+pub fn QueryExecution::get(
+  self : QueryExecution,
+  row : Int32,
+  column : String,
+) -> Value? {
+  self.result.get(row, column)
 }
 
 ///|
@@ -182,12 +217,13 @@ fn native_error(response : String) -> HawdbError {
 }
 
 ///|
-/// Cypher with typed, named parameters, returning owned typed rows.
-pub fn Database::query(
+/// Cypher with typed, named parameters, returning owned typed rows and
+/// per-statement execution metadata (`counters` and `affected_rows`).
+pub fn Database::execute(
   self : Database,
   statement : String,
   params : Map[String, Value],
-) -> Result[QueryResult, HawdbError] {
+) -> Result[QueryExecution, HawdbError] {
   if !self.is_open() {
     return Err(HawdbError::Closed)
   }
@@ -199,12 +235,13 @@ pub fn Database::query(
 }
 
 ///|
-/// SQL with typed, positional parameters, returning owned typed rows.
-pub fn Database::query_sql(
+/// SQL with typed, positional parameters, returning owned typed rows and
+/// per-statement execution metadata (`counters` and `affected_rows`).
+pub fn Database::execute_sql(
   self : Database,
   statement : String,
   params : Array[Value],
-) -> Result[QueryResult, HawdbError] {
+) -> Result[QueryExecution, HawdbError] {
   if !self.is_open() {
     return Err(HawdbError::Closed)
   }
@@ -213,6 +250,58 @@ pub fn Database::query_sql(
     Err(error) => return Err(error)
   }
   self.run_bin(statement, encoded, 1)
+}
+
+///|
+/// Native MoonBit error propagation for callers preferring try/catch with
+/// execution metadata.
+pub fn Database::execute_or_raise(
+  self : Database,
+  statement : String,
+  params : Map[String, Value],
+) -> QueryExecution raise HawdbError {
+  match self.execute(statement, params) {
+    Ok(value) => value
+    Err(error) => raise error
+  }
+}
+
+///|
+pub fn Database::execute_sql_or_raise(
+  self : Database,
+  statement : String,
+  params : Array[Value],
+) -> QueryExecution raise HawdbError {
+  match self.execute_sql(statement, params) {
+    Ok(value) => value
+    Err(error) => raise error
+  }
+}
+
+///|
+/// Cypher with typed, named parameters, returning owned typed rows.
+pub fn Database::query(
+  self : Database,
+  statement : String,
+  params : Map[String, Value],
+) -> Result[QueryResult, HawdbError] {
+  match self.execute(statement, params) {
+    Ok(exec) => Ok(exec.result)
+    Err(error) => Err(error)
+  }
+}
+
+///|
+/// SQL with typed, positional parameters, returning owned typed rows.
+pub fn Database::query_sql(
+  self : Database,
+  statement : String,
+  params : Array[Value],
+) -> Result[QueryResult, HawdbError] {
+  match self.execute_sql(statement, params) {
+    Ok(exec) => Ok(exec.result)
+    Err(error) => Err(error)
+  }
 }
 
 ///|

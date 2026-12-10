@@ -70,8 +70,12 @@ pub fn Database::begin(Self) -> Result[Transaction, HawdbError]
 pub fn Database::begin_read(Self) -> Result[Transaction, HawdbError]
 pub fn Database::checkpoint(Self) -> Result[Unit, HawdbError]
 pub fn Database::close(Self) -> Unit
+pub fn Database::execute(Self, String, Map[String, Value]) -> Result[QueryExecution, HawdbError]
 pub fn Database::execute_many(Self, String, Array[Map[String, Value]]) -> Result[Unit, HawdbError]
 pub fn Database::execute_many_sql(Self, String, Array[Array[Value]]) -> Result[Unit, HawdbError]
+pub fn Database::execute_or_raise(Self, String, Map[String, Value]) -> QueryExecution raise HawdbError
+pub fn Database::execute_sql(Self, String, Array[Value]) -> Result[QueryExecution, HawdbError]
+pub fn Database::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecution raise HawdbError
 pub fn Database::explain(Self, String, Map[String, Value]) -> Result[String, HawdbError]
 pub fn Database::export_logical_dump(Self, String) -> Result[LogicalDumpExportReport, HawdbError]
 pub fn Database::is_open(Self) -> Bool
@@ -175,11 +179,19 @@ pub(all) struct QueryCounters {
 pub fn QueryCounters::contains_updates(Self) -> Bool
 pub fn QueryCounters::zero() -> Self
 
+pub struct QueryExecution {
+  result : QueryResult
+  counters : QueryCounters
+  affected_rows : Int64?
+}
+pub fn QueryExecution::column_index(Self, String) -> Int32?
+pub fn QueryExecution::get(Self, Int32, String) -> Value?
+pub fn QueryExecution::is_empty(Self) -> Bool
+pub fn QueryExecution::row_count(Self) -> Int32
+
 pub(all) struct QueryResult {
   columns : Array[String]
   rows : Array[Array[Value]]
-  counters : QueryCounters
-  affected_rows : Int64?
 }
 pub fn QueryResult::column_index(Self, String) -> Int32?
 pub fn QueryResult::get(Self, Int32, String) -> Value?
@@ -225,8 +237,13 @@ pub struct Transaction {
 }
 pub fn Transaction::close(Self) -> Unit
 pub fn Transaction::commit(Self) -> Result[QueryResult, HawdbError]
+pub fn Transaction::commit_execution(Self) -> Result[QueryExecution, HawdbError]
+pub fn Transaction::execute(Self, String, Map[String, Value]) -> Result[QueryExecution, HawdbError]
 pub fn Transaction::execute_many(Self, String, Array[Map[String, Value]]) -> Result[Unit, HawdbError]
 pub fn Transaction::execute_many_sql(Self, String, Array[Array[Value]]) -> Result[Unit, HawdbError]
+pub fn Transaction::execute_or_raise(Self, String, Map[String, Value]) -> QueryExecution raise HawdbError
+pub fn Transaction::execute_sql(Self, String, Array[Value]) -> Result[QueryExecution, HawdbError]
+pub fn Transaction::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecution raise HawdbError
 pub fn Transaction::is_open(Self) -> Bool
 pub fn Transaction::last_error_retryable(Self) -> Bool
 pub fn Transaction::query(Self, String, Map[String, Value]) -> Result[QueryResult, HawdbError]

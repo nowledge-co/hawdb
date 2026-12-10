@@ -1469,12 +1469,30 @@ fn format_and_probe_case() -> Bool {
 
 ///|
 fn counters_and_affected_rows_case() -> Bool {
+  // Downstream callers constructing or destructuring QueryResult with the
+  // legacy `{ columns, rows }` shape must continue to compile unchanged.
+  let legacy : @hawdb.QueryResult = {
+    columns: ["k"],
+    rows: [[@hawdb.Value::Text("v")]],
+  }
+  let { columns: legacy_cols, rows: legacy_rows, } = legacy
+  let legacy_ok = if legacy_cols.length() == 1 && legacy_rows.length() == 1 {
+    match legacy.get(0, "k") {
+      Some(@hawdb.Value::Text("v")) => true
+      _ => false
+    }
+  } else {
+    false
+  }
+  if !legacy_ok {
+    return failed("counters.legacy_query_result", "legacy QueryResult mismatch")
+  }
   let db = match @hawdb.open_in_memory() {
     Ok(v) => v
     Err(e) => return failed("counters.open", e.describe())
   }
   let created = match
-    db.query("CREATE (:CounterNode {name: $name})", {
+    db.execute("CREATE (:CounterNode {name: $name})", {
       "name": @hawdb.Value::Text("alpha"),
     }) {
     Ok(v) => v
@@ -1491,18 +1509,25 @@ fn counters_and_affected_rows_case() -> Bool {
       "counters.cypher", "expected nodes_created=1 properties_set=1",
     )
   }
-  let read = match db.query("MATCH (n:CounterNode) RETURN n.name AS name", {}) {
+  let read = match
+    db.execute("MATCH (n:CounterNode) RETURN n.name AS name", {}) {
     Ok(v) => v
     Err(e) => {
       db.close()
       return failed("counters.read", e.describe())
     }
   }
+  let read_val_ok = match read.get(0, "name") {
+    Some(@hawdb.Value::Text("alpha")) => true
+    _ => false
+  }
   if read.counters.contains_updates() ||
     read.row_count() != 1 ||
     read.is_empty() ||
     read.column_index("name") != Some(0) ||
-    read.column_index("missing") != None {
+    read.column_index("missing") != None ||
+    read.result.row_count() != 1 ||
+    !read_val_ok {
     db.close()
     return failed("counters.read", "read counters or result helpers mismatch")
   }
@@ -1515,7 +1540,7 @@ fn counters_and_affected_rows_case() -> Bool {
     }
   }
   let ins = match
-    db.query_sql("INSERT INTO aff_items (id, val) VALUES ($1, $2)", [
+    db.execute_sql("INSERT INTO aff_items (id, val) VALUES ($1, $2)", [
       @hawdb.Value::Int(1L),
       @hawdb.Value::Text("one"),
     ]) {
@@ -1530,7 +1555,7 @@ fn counters_and_affected_rows_case() -> Bool {
     return failed("affected.insert", "expected affected_rows=Some(1)")
   }
   let upd = match
-    db.query_sql("UPDATE aff_items SET val = $1 WHERE id = $2", [
+    db.execute_sql("UPDATE aff_items SET val = $1 WHERE id = $2", [
       @hawdb.Value::Text("updated"),
       @hawdb.Value::Int(1L),
     ]) {
@@ -1546,7 +1571,7 @@ fn counters_and_affected_rows_case() -> Bool {
   }
   let tx_ok = match
     db.with_transaction(fn(tx) {
-      let r = tx.query_sql_or_raise(
+      let r = tx.execute_sql_or_raise(
         "INSERT INTO aff_items (id, val) VALUES ($1, $2)",
         [@hawdb.Value::Int(2L), @hawdb.Value::Text("two")],
       ) catch {
@@ -1557,10 +1582,59 @@ fn counters_and_affected_rows_case() -> Bool {
     Ok(Some(1L)) => true
     _ => false
   }
-  db.close()
   if !tx_ok {
+    db.close()
     return failed(
       "affected.tx", "expected affected_rows=Some(1) inside transaction",
+    )
+  }
+  let tx = match db.begin() {
+    Ok(v) => v
+    Err(e) => {
+      db.close()
+      return failed("counters.tx.begin", e.describe())
+    }
+  }
+  let tx_created = match
+    tx.execute("CREATE (:CounterNode {name: $name})", {
+      "name": @hawdb.Value::Text("beta"),
+    }) {
+    Ok(v) => v
+    Err(e) => {
+      tx.close()
+      db.close()
+      return failed("counters.tx.write", e.describe())
+    }
+  }
+  if !tx_created.counters.contains_updates() ||
+    tx_created.counters.nodes_created != 1UL ||
+    tx_created.counters.properties_set != 1UL {
+    tx.close()
+    db.close()
+    return failed(
+      "counters.tx.write", "expected tx nodes_created=1 properties_set=1",
+    )
+  }
+  let committed = match tx.commit_execution() {
+    Ok(v) => v
+    Err(e) => {
+      db.close()
+      return failed("counters.tx.commit", e.describe())
+    }
+  }
+  let tx_visible = match
+    db.query("MATCH (n:CounterNode {name: $name}) RETURN n.name AS name", {
+      "name": @hawdb.Value::Text("beta"),
+    }) {
+    Ok(r) => r.row_count() == 1
+    Err(_) => false
+  }
+  db.close()
+  if committed.affected_rows != None ||
+    committed.row_count() != committed.result.row_count() ||
+    !tx_visible {
+    return failed(
+      "counters.tx.commit", "unexpected commit_execution metadata or visibility",
     )
   }
   println("CASE_PASS counters.and_affected_rows")
