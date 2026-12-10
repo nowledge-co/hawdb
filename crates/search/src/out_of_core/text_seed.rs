@@ -351,32 +351,36 @@ impl SearchOutOfCoreReader {
         )?;
         let mut external_ids_memory = match memory.reserve(0) {
             Ok(lease) => lease,
-            Err(HawDBError::ResourceBudgetExceeded(_)) => {
+            Err(HawDBError::ResourceBudgetExceeded(_)) if metadata.has_probers() => {
                 metadata.clear_probers();
                 memory.reserve(0)?
             }
             Err(error) => return Err(error),
         };
         for id in output.scores.keys() {
-            let external_id = metadata
+            let external_id_len = metadata
                 .get(id)?
                 .metadata
                 .get("external_id")
-                .map(String::as_str);
+                .map_or(0, String::len);
             let bytes = std::mem::size_of::<(String, Option<String>)>()
                 .checked_add(128)
                 .and_then(|bytes| bytes.checked_add(id.len()))
-                .and_then(|bytes| bytes.checked_add(external_id.map_or(0, str::len)))
+                .and_then(|bytes| bytes.checked_add(external_id_len))
                 .ok_or_else(|| HawDBError::Execution("text external ID size overflow".into()))?;
-            let owned_external_id = external_id.map(str::to_owned);
             match external_ids_memory.grow(bytes) {
                 Ok(()) => {}
-                Err(HawDBError::ResourceBudgetExceeded(_)) => {
+                Err(HawDBError::ResourceBudgetExceeded(_)) if metadata.has_probers() => {
                     metadata.clear_probers();
                     external_ids_memory.grow(bytes)?;
                 }
                 Err(error) => return Err(error),
             }
+            let owned_external_id = metadata
+                .cached_document_ref(id)
+                .metadata
+                .get("external_id")
+                .cloned();
             output.external_ids.insert(id.clone(), owned_external_id);
         }
         output._external_ids_memory = Some(external_ids_memory);
@@ -423,8 +427,24 @@ impl<'a> AdmittedMetadataLookup<'a> {
         }
     }
 
+    fn has_probers(&self) -> bool {
+        self.probers.iter().any(Option::is_some)
+    }
+
     fn clear_probers(&mut self) {
         self.probers.fill_with(|| None);
+    }
+
+    fn cached_document_ref(&self, id: &str) -> &SearchMetadataDocument {
+        let document = &self
+            .cached
+            .as_ref()
+            .expect("validated metadata is retained")
+            .documents[self
+            .last_document
+            .expect("validated document offset exists")];
+        debug_assert_eq!(document.id, id);
+        document
     }
 
     fn matches(&mut self, id: &str) -> Result<bool> {
@@ -442,21 +462,31 @@ impl<'a> AdmittedMetadataLookup<'a> {
             return Ok(matches);
         }
         let memory = self.memory;
-        let document = self.get(id)?;
-        let value_bytes = document
-            .metadata
-            .iter()
-            .try_fold(id.len(), |total, (key, value)| {
-                total
-                    .checked_add(key.len())
-                    .and_then(|total| total.checked_add(value.len()))
-                    .ok_or_else(|| HawDBError::Execution("text filter value size overflow".into()))
-            })?;
+        let value_bytes =
+            self.get(id)?
+                .metadata
+                .iter()
+                .try_fold(id.len(), |total, (key, value)| {
+                    total
+                        .checked_add(key.len())
+                        .and_then(|total| total.checked_add(value.len()))
+                        .ok_or_else(|| {
+                            HawDBError::Execution("text filter value size overflow".into())
+                        })
+                })?;
         let scratch_bytes = value_bytes
             .checked_mul(8)
             .and_then(|bytes| bytes.checked_add(predicates.predicates().len().saturating_mul(1024)))
             .ok_or_else(|| HawDBError::Execution("text filter scratch overflow".into()))?;
-        let _scratch = memory.reserve(scratch_bytes)?;
+        let _scratch = match memory.reserve(scratch_bytes) {
+            Ok(lease) => lease,
+            Err(HawDBError::ResourceBudgetExceeded(_)) if self.has_probers() => {
+                self.clear_probers();
+                memory.reserve(scratch_bytes)?
+            }
+            Err(error) => return Err(error),
+        };
+        let document = self.cached_document_ref(id);
         let matches =
             crate::search_metadata_matches_predicates(&document.id, &document.metadata, predicates);
         self.last_match = Some(matches);
