@@ -8140,3 +8140,143 @@ fn prepare_checkpoint_wal_tail_rechunks_large_suffix_transaction() {
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn untyped_live_adjacency_scans_all_rel_types_and_supports_borrowed_refs_and_early_stop() {
+    let mut catalog = Catalog::default();
+    let mut store = GraphStore::in_memory();
+
+    let n1 = store
+        .create_node(
+            &mut catalog,
+            "Item",
+            properties([("name", Value::String("n1".into()))]),
+        )
+        .unwrap();
+    let n2 = store
+        .create_node(
+            &mut catalog,
+            "Item",
+            properties([("name", Value::String("n2".into()))]),
+        )
+        .unwrap();
+    let n3 = store
+        .create_node(
+            &mut catalog,
+            "Item",
+            properties([("name", Value::String("n3".into()))]),
+        )
+        .unwrap();
+
+    let r1 = store
+        .create_relationship(
+            &mut catalog,
+            n1,
+            n2,
+            "REL_A",
+            properties([("tag", Value::String("a".into()))]),
+        )
+        .unwrap();
+    let r2 = store
+        .create_relationship(
+            &mut catalog,
+            n1,
+            n3,
+            "REL_B",
+            properties([("tag", Value::String("b".into()))]),
+        )
+        .unwrap();
+    let r3 = store
+        .create_relationship(
+            &mut catalog,
+            n2,
+            n1,
+            "REL_A",
+            properties([("tag", Value::String("in-a".into()))]),
+        )
+        .unwrap();
+    let r4 = store
+        .create_relationship(
+            &mut catalog,
+            n3,
+            n1,
+            "REL_B",
+            properties([("tag", Value::String("in-b".into()))]),
+        )
+        .unwrap();
+    // Unrelated edge that must never appear for n1.
+    let _other = store
+        .create_relationship(&mut catalog, n2, n3, "REL_A", properties([]))
+        .unwrap();
+    let rel_a = catalog.rel_type_id("REL_A").unwrap();
+    let rel_b = catalog.rel_type_id("REL_B").unwrap();
+
+    let mut outgoing = BTreeMap::new();
+    store
+        .visit_adjacent_relationship_refs(n1, None, AdjacencyDirection::Outgoing, |rel| {
+            let tag = rel.with_record(|record| record.properties.get("tag").cloned())?;
+            outgoing.insert(rel.id, (rel.source, rel.target, rel.rel_type, tag));
+            Ok(GraphScanControl::Continue)
+        })
+        .unwrap();
+    assert_eq!(outgoing.len(), 2);
+    assert_eq!(
+        outgoing.get(&r1),
+        Some(&(n1, n2, rel_a, Some(Value::String("a".into()))))
+    );
+    assert_eq!(
+        outgoing.get(&r2),
+        Some(&(n1, n3, rel_b, Some(Value::String("b".into()))))
+    );
+
+    let mut incoming_ids = BTreeSet::new();
+    store
+        .visit_adjacent_relationship_refs(n1, None, AdjacencyDirection::Incoming, |rel| {
+            let owned = rel.record()?;
+            assert_eq!(owned.id, rel.id);
+            incoming_ids.insert(rel.id);
+            Ok(GraphScanControl::Continue)
+        })
+        .unwrap();
+    assert_eq!(incoming_ids, BTreeSet::from([r3, r4]));
+
+    let mut stopped_count = 0usize;
+    let control = store
+        .visit_adjacent_relationship_refs(n1, None, AdjacencyDirection::Outgoing, |_| {
+            stopped_count += 1;
+            Ok(GraphScanControl::Stop)
+        })
+        .unwrap();
+    assert_eq!(control, GraphScanControl::Stop);
+    assert_eq!(stopped_count, 1);
+
+    // Deleting r1 removes it from untyped adjacency as well.
+    let deleted = store
+        .delete_relationships(
+            &mut catalog,
+            RelationshipDeleteRequest {
+                source_label: "Item".to_string(),
+                filter: Some(PropertyFilter::Eq {
+                    property: "name".to_string(),
+                    value: Value::String("n1".into()),
+                }),
+                rel_type: "REL_A".to_string(),
+                target_label: "Item".to_string(),
+                target_filter: Some(PropertyFilter::Eq {
+                    property: "name".to_string(),
+                    value: Value::String("n2".into()),
+                }),
+                rel_filter: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(deleted, vec![r1]);
+    let mut after_delete = Vec::new();
+    store
+        .visit_adjacent_relationship_refs(n1, None, AdjacencyDirection::Outgoing, |rel| {
+            after_delete.push(rel.id);
+            Ok(GraphScanControl::Continue)
+        })
+        .unwrap();
+    assert_eq!(after_delete, vec![r2]);
+}

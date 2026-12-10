@@ -185,7 +185,6 @@ struct Head {
     head_len: usize,
     ids_start: usize,
     crcs_start: usize,
-    id_padding: usize,
 }
 
 impl Head {
@@ -196,14 +195,8 @@ impl Head {
             u32_at(&self.bytes, FIXED_BYTES + (index - 1) * 4) as usize
         };
         let end = u32_at(&self.bytes, FIXED_BYTES + index * 4) as usize;
-        self.ids()
-            .get(start..end)
+        std::str::from_utf8(&self.bytes[self.ids_start + start..self.ids_start + end])
             .expect("ID boundaries were validated with the head")
-    }
-
-    fn ids(&self) -> &str {
-        std::str::from_utf8(&self.bytes[self.ids_start..self.crcs_start - self.id_padding])
-            .expect("the ID blob was validated with the head")
     }
 
     fn row_crc(&self, index: usize) -> u32 {
@@ -313,7 +306,6 @@ fn read_head(
         head_len: stored_head,
         ids_start,
         crcs_start,
-        id_padding: crcs_start - ids_start - id_bytes,
     })
 }
 
@@ -437,7 +429,7 @@ pub(super) fn visit_selected(
 }
 
 /// Visits every document ID of a segment without reading any vector row.
-#[cfg(feature = "vector-search")]
+#[cfg(all(test, feature = "vector-search"))]
 pub(super) fn visit_ids(
     source: &mut impl Source,
     expected: Expected<'_>,
@@ -450,6 +442,34 @@ pub(super) fn visit_ids(
             source.checkpoint()?;
         }
         visit(expected.vector_ordinal_base + index as u64, head.id(index))?;
+    }
+    Ok(stats)
+}
+
+/// Visits document IDs for only the requested ordinals in O(k) without reading
+/// any vector row or scanning unselected head entries.
+#[cfg(feature = "vector-search")]
+pub(super) fn visit_selected_ids(
+    source: &mut impl Source,
+    expected: Expected<'_>,
+    ordinals: impl IntoIterator<Item = u64>,
+    mut visit: impl FnMut(u64, &str) -> Result<()>,
+) -> Result<ReadStats> {
+    let mut stats = ReadStats::default();
+    let head = read_head(source, expected, &mut stats)?;
+    for (visited, ordinal) in ordinals.into_iter().enumerate() {
+        if visited.is_multiple_of(1024) {
+            source.checkpoint()?;
+        }
+        let Some(offset) = ordinal.checked_sub(expected.vector_ordinal_base) else {
+            continue;
+        };
+        let Ok(index) = usize::try_from(offset) else {
+            continue;
+        };
+        if index < head.count {
+            visit(ordinal, head.id(index))?;
+        }
     }
     Ok(stats)
 }

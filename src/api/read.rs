@@ -133,12 +133,13 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         task_context: &hawdb_core::RuntimeTaskContext,
     ) -> Result<QueryOutput> {
         Ok(self
-            .query_with_params_bounded_profile_internal(
+            .query_with_params_bounded_internal(
                 cypher_text,
                 parameters,
                 self.read_result_row_limit(),
                 None,
                 Some(task_context),
+                false,
             )?
             .output)
     }
@@ -214,11 +215,14 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         parameters: &BTreeMap<String, Value>,
         access_control: QueryAccessControlContext,
     ) -> Result<QueryOutput> {
-        self.query_with_params_bounded_profile_access_control(
+        let task_context = self.task_context.clone();
+        self.query_with_params_bounded_internal(
             cypher_text,
             parameters,
             self.read_result_row_limit(),
-            access_control,
+            Some(access_control),
+            task_context.as_ref(),
+            false,
         )
         .map(|output| output.output)
     }
@@ -229,8 +233,16 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         parameters: &BTreeMap<String, Value>,
         max_rows: Option<usize>,
     ) -> Result<QueryOutput> {
+        let task_context = self.task_context.clone();
         Ok(self
-            .query_with_params_bounded_profile(cypher_text, parameters, max_rows)?
+            .query_with_params_bounded_internal(
+                cypher_text,
+                parameters,
+                max_rows,
+                None,
+                task_context.as_ref(),
+                false,
+            )?
             .output)
     }
 
@@ -510,14 +522,42 @@ impl<S: crate::executor::ExecutionStore> DatabaseReadTransaction<S> {
         access_control: Option<QueryAccessControlContext>,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<BoundedReadQueryOutput> {
-        self.store.ensure_usable()?;
-        self.query_with_params_bounded_profile_prepared_internal(
+        self.query_with_params_bounded_internal(
             cypher_text,
-            query_runtime::parse_runtime_execution(cypher_text)?,
             parameters,
             max_rows,
             access_control,
             task_context,
+            true,
+        )
+    }
+
+    fn query_with_params_bounded_internal(
+        &mut self,
+        cypher_text: &str,
+        parameters: &BTreeMap<String, Value>,
+        max_rows: Option<usize>,
+        access_control: Option<QueryAccessControlContext>,
+        task_context: Option<&hawdb_core::RuntimeTaskContext>,
+        capture_process_memory: bool,
+    ) -> Result<BoundedReadQueryOutput> {
+        self.store.ensure_usable()?;
+        let mut execution_options = query_runtime::QueryExecutionOptions::for_bounded_read(
+            max_rows,
+            access_control.as_ref(),
+            task_context,
+        )
+        .with_process_memory_sampling(capture_process_memory);
+        execution_options.output_limits = QueryStreamOptions {
+            max_rows,
+            max_payload_bytes: None,
+        };
+        self.query_prepared_request_profiled(
+            cypher_text,
+            query_runtime::parse_runtime_execution(cypher_text)?,
+            parameters,
+            execution_options,
+            &mut executor::NoExternalReadOperator,
         )
     }
 

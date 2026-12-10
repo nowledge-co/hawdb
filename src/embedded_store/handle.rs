@@ -192,9 +192,10 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         parameters: &BTreeMap<String, Value>,
         max_rows: usize,
     ) -> Result<QueryOutput> {
-        Ok(self
-            .query_cypher_profiled(cypher, parameters, max_rows)?
-            .output)
+        self.query_request(
+            crate::QueryRequest::new(cypher).with_params(parameters),
+            max_rows,
+        )
     }
 
     pub fn query_cypher_profiled(
@@ -216,7 +217,15 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         request: crate::QueryRequest<'_>,
         max_rows: usize,
     ) -> Result<QueryOutput> {
-        Ok(self.query_request_profiled(request, max_rows)?.output)
+        let max_rows = self.statement_row_budget(max_rows)?;
+        let max_payload_bytes = self.remaining_payload_bytes()?;
+        self.transaction.query_request_with_external(
+            request.with_restrictive_output_limits(QueryStreamOptions {
+                max_rows: Some(max_rows),
+                max_payload_bytes: Some(max_payload_bytes),
+            }),
+            &mut self.external,
+        )
     }
 
     pub fn query_request_profiled(

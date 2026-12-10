@@ -42,7 +42,8 @@ impl PreparedReadExecution {
                 ),
             )
             .with_optional_task_context(options.task_context)
-            .with_optional_host_scorer(options.scoring.and_then(BoundScoringRequest::host_scorer)),
+            .with_optional_host_scorer(options.scoring.and_then(BoundScoringRequest::host_scorer))
+            .with_process_memory_sampling(options.capture_process_memory),
             resources,
         )?;
         query_runtime::query_runtime_checkpoint(options.task_context)?;

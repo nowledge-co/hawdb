@@ -408,7 +408,20 @@ impl<'a> BoundScoringRequest<'a> {
 
 impl<S: crate::executor::ExecutionStore> super::DatabaseReadTransaction<S> {
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<super::QueryOutput> {
-        self.query_request_profiled(request)
+        self.query_request_with_external_sampling(
+            request,
+            &mut crate::executor::NoExternalReadOperator,
+            false,
+        )
+        .map(|result| result.output)
+    }
+
+    pub(crate) fn query_request_with_external(
+        &mut self,
+        request: QueryRequest<'_>,
+        external: &mut dyn crate::executor::ExternalReadOperator,
+    ) -> Result<super::QueryOutput> {
+        self.query_request_with_external_sampling(request, external, false)
             .map(|result| result.output)
     }
 
@@ -428,12 +441,22 @@ impl<S: crate::executor::ExecutionStore> super::DatabaseReadTransaction<S> {
         request: QueryRequest<'_>,
         external: &mut dyn crate::executor::ExternalReadOperator,
     ) -> Result<super::BoundedReadQueryOutput> {
+        self.query_request_with_external_sampling(request, external, true)
+    }
+
+    fn query_request_with_external_sampling(
+        &mut self,
+        request: QueryRequest<'_>,
+        external: &mut dyn crate::executor::ExternalReadOperator,
+        capture_process_memory: bool,
+    ) -> Result<super::BoundedReadQueryOutput> {
         let task_context = bind_request_context(self.task_context.as_ref(), request.task_context)?;
         let request = QueryRequest {
             task_context: task_context.as_ref(),
             ..request
         };
-        let options = super::query_runtime::QueryExecutionOptions::for_request(request, None);
+        let options = super::query_runtime::QueryExecutionOptions::for_request(request, None)
+            .with_process_memory_sampling(capture_process_memory);
         let prepared = super::query_runtime::parse_runtime_execution(request.cypher)?;
         self.query_prepared_request_profiled(
             request.cypher,

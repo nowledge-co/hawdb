@@ -138,29 +138,32 @@ fn admitted_read<'a>(
 
 #[cfg(feature = "vector-search")]
 impl SearchOutOfCoreReader {
-    /// Maps vector ordinals to document IDs from the verified segment head
-    /// without reading any vector row.
-    pub(super) fn visit_vector_segment_ids(
+    /// Maps requested vector ordinals to document IDs from the verified segment
+    /// head in O(k) without reading any vector row.
+    pub(super) fn visit_vector_segment_selected_ids(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
         segment: &SearchSegmentDescriptorEntry,
         metrics: &mut SearchOutOfCoreMetrics,
         context: Option<QueryContext<'_>>,
+        ordinals: impl IntoIterator<Item = u64>,
         visit: impl FnMut(u64, &str) -> Result<()>,
     ) -> Result<()> {
         let (range, expected) = self.vector_expectation(artifact, segment)?;
         let stats = match context {
-            Some(context) => vector_segment::visit_ids(
+            Some(context) => vector_segment::visit_selected_ids(
                 &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
                 expected,
+                ordinals,
                 visit,
             )?,
-            None => vector_segment::visit_ids(
+            None => vector_segment::visit_selected_ids(
                 &mut PlainVectorSource {
                     file: &artifact.vector_payload,
                     offset: range.offset,
                 },
                 expected,
+                ordinals,
                 visit,
             )?,
         };

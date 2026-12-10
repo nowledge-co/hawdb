@@ -153,7 +153,7 @@ pub(super) fn choose_base_access(
 
     if !projection.force_full_scan {
         if let Some(key) = complete_key(&schema.primary_key, &bound) {
-            let estimated_rows = usize::from(state.row(table, &key).is_some()).max(1);
+            let estimated_rows = 1;
             candidates.push(RelationalAccessCandidate {
                 descriptor: RelationalAccessPathDescriptor {
                     kind: RelationalAccessPathKind::PrimaryKey,

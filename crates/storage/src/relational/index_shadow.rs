@@ -718,10 +718,17 @@ impl RelationalIndexShadowState {
     }
 
     pub fn snapshot_at_epoch(&self, commit_epoch: u64) -> Self {
-        let mut snapshot = self.clone();
-        snapshot.read_view = self.current_read_view(commit_epoch).cloned();
-        snapshot.recovery_builder = None;
-        snapshot
+        Self {
+            mode: self.mode,
+            expected_previous_generation: self.expected_previous_generation,
+            checkpoint_report: self.checkpoint_report.clone(),
+            recovery_builder: None,
+            recovery_report: self.recovery_report.clone(),
+            recovery_status: self.recovery_status.clone(),
+            read_view: self.current_read_view(commit_epoch).cloned(),
+            live_limits: self.live_limits,
+            generation_artifacts: self.generation_artifacts,
+        }
     }
 
     pub fn stage_live_publication(
@@ -3527,5 +3534,32 @@ mod lock_tests {
                 51, 12, 150, 204, 212, 161, 190, 17, 109, 5, 54, 154, 150, 61,
             ]
         );
+    }
+
+    #[test]
+    fn snapshot_at_epoch_omits_recovery_builder_and_preserves_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "hawdb-index-shadow-snapshot-test-{}",
+            std::process::id()
+        ));
+        let mut state =
+            RelationalIndexShadowState::new(crate::config::RelationalIndexMode::DemandPaged);
+        state.expected_previous_generation = Some(4);
+        state.recovery_builder = Some(
+            recovery::RelationalIndexRecoveryBuilder::new(
+                &dir,
+                4,
+                10,
+                recovery::RelationalIndexRecoveryConfig::default(),
+            )
+            .unwrap(),
+        );
+        let snapshot = state.snapshot_at_epoch(10);
+        assert!(snapshot.recovery_builder.is_none());
+        assert!(state.recovery_builder.is_some());
+        assert_eq!(snapshot.mode, state.mode);
+        assert_eq!(snapshot.expected_previous_generation, Some(4));
+        assert_eq!(snapshot.live_limits, state.live_limits);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

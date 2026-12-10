@@ -318,7 +318,6 @@ impl SearchOutOfCoreReader {
         if let Some(eligibility) = eligibility {
             eligibility.finish()?;
         }
-        file.sync_all()?;
         metrics.candidate_spill_bytes = offset.saturating_sub(CANDIDATE_FILE_HEADER.len() as u64);
         report.physical_range_read_count =
             usize::try_from(metrics.segment_range_reads).unwrap_or(usize::MAX);

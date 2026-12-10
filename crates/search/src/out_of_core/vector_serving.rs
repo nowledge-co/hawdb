@@ -1294,18 +1294,13 @@ impl SearchOutOfCoreReader {
                     raw_segment_scan_count = raw_segment_scan_count.saturating_add(1);
                     let selected_segment = &selected_layer[start_index..end_index];
                     let mut vector_bytes = 0u64;
-                    self.visit_vector_segment_ids(
+                    self.visit_vector_segment_selected_ids(
                         artifact,
                         segment,
                         metrics,
                         policy.query,
+                        selected_segment.iter().map(|candidate| candidate.ordinal),
                         |ordinal, id| {
-                            if selected_segment
-                                .binary_search_by_key(&ordinal, |candidate| candidate.ordinal)
-                                .is_err()
-                            {
-                                return Ok(());
-                            }
                             let found = projection
                                 .read_diskann_embedding(ordinal, &mut diskann_embedding, task_context)
                                 .expect("checked DiskANN projection")
@@ -1516,10 +1511,11 @@ impl SearchOutOfCoreReader {
                 continue;
             }
             let candidates = &hits[start_index..end_index];
+            let mut candidate_index = 0usize;
             let visit = |ordinal: u64, id: &str| -> Result<()> {
-                let Ok(index) = candidates.binary_search_by_key(&ordinal, |hit| hit.id) else {
-                    return Ok(());
-                };
+                let candidate = &candidates[candidate_index];
+                debug_assert_eq!(candidate.id, ordinal);
+                candidate_index += 1;
                 if previous.is_some_and(|prior| prior >= ordinal)
                     || !self.visibility.is_visible(artifact.content_segment_id, id)
                 {
@@ -1536,13 +1532,20 @@ impl SearchOutOfCoreReader {
                     .push(LayeredProjectionHit {
                         layer,
                         ordinal,
-                        score: candidates[index].score,
+                        score: candidate.score,
                         logical_id: Some(id.to_owned()),
                     })
                     .map_err(RabitqScanError::into_error)?;
                 Ok(())
             };
-            self.visit_vector_segment_ids(artifact, segment, metrics, query, visit)?;
+            self.visit_vector_segment_selected_ids(
+                artifact,
+                segment,
+                metrics,
+                query,
+                candidates.iter().map(|hit| hit.id),
+                visit,
+            )?;
         }
         if mapped != hits.len() {
             return Err(HawDBError::Storage(format!(

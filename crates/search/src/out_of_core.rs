@@ -6741,7 +6741,9 @@ fn open_exact_length_artifact_with_pool(
             File::open_pooled_read_only_with_pin(pool, path, expected_len, pin_factory).map_err(
                 |error| {
                     if error.kind() == std::io::ErrorKind::InvalidData {
-                        HawDBError::Storage(format!("{name}: {error}"))
+                        HawDBError::or_stop(&error, || {
+                            HawDBError::Storage(format!("{name}: {error}"))
+                        })
                     } else {
                         error.into()
                     }
