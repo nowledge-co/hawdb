@@ -6,10 +6,7 @@
 use crate::binding::{
     binding_memory_bytes, node_memory_bytes, relationship_memory_bytes, value_memory_bytes, Binding,
 };
-use crate::expression::{
-    evaluate_conjunction_with_context, evaluate_predicate_with_context, node_value, path_value,
-    relationship_value,
-};
+use crate::expression::{node_value, path_value, relationship_value};
 use crate::kernel::OperatorMemoryTracker;
 use crate::pipeline::{
     runtime_checkpoint, AccountedBindingBatch, BatchControl, BatchExecutionContext, BindingBatch,
@@ -194,9 +191,17 @@ pub(crate) fn stream_graph_match(
         context.memory.batch_payload_bytes,
         output_account,
     );
+    let prepared_predicate = program.predicate.as_ref().map(|predicate| {
+        crate::expression::PreparedPredicate::with_memory_account(
+            predicate,
+            context.catalog,
+            Some(&account),
+        )
+    });
     let runtime = MatchRuntime {
         program,
         placed,
+        prepared_predicate,
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -368,9 +373,17 @@ pub(crate) fn visit_correlated_matches(
     emit: &mut dyn FnMut(&Binding) -> Result<ScanControl>,
 ) -> Result<ScanControl> {
     validate_program(program)?;
+    let prepared_predicate = program.predicate.as_ref().map(|predicate| {
+        crate::expression::PreparedPredicate::with_memory_account(
+            predicate,
+            context.catalog,
+            Some(account),
+        )
+    });
     let runtime = MatchRuntime {
         program,
         placed: PlacedPredicate::new(program)?,
+        prepared_predicate,
         deferred: Cell::new(false),
         store,
         context,
@@ -424,6 +437,7 @@ struct MatchRuntime<'a> {
     indexed: indexed_node::IndexedNodeStats<'a>,
     program: &'a GraphMatchProgram,
     placed: PlacedPredicate<'a>,
+    prepared_predicate: Option<crate::expression::PreparedPredicate<'a>>,
     /// Set while the current partial candidate carries an early conjunct
     /// whose evaluation failed. Its descendants then skip early filtering
     /// and evaluate the whole predicate after the last step, so a candidate
@@ -717,8 +731,9 @@ impl MatchRuntime<'_> {
     }
 
     fn conjunct_holds(&self, conjunct: &Predicate, row: &Binding) -> Result<bool> {
-        evaluate_predicate_with_context(
+        crate::expression::evaluate_predicate_with_prepared_context(
             conjunct,
+            self.prepared_predicate.as_ref(),
             self.context.catalog,
             self.store,
             row,
@@ -742,8 +757,9 @@ impl MatchRuntime<'_> {
         if conjuncts.is_empty() {
             return Ok(true);
         }
-        evaluate_conjunction_with_context(
+        crate::expression::evaluate_conjunction_with_prepared_context(
             conjuncts,
+            self.prepared_predicate.as_ref(),
             self.context.catalog,
             self.store,
             row,

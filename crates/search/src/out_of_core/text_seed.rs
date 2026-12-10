@@ -14,7 +14,8 @@
 
 use super::*;
 use crate::lexical_projection::{
-    AccountedCorpusStatistics, QueryContext, ScoreCollector, ScoringInputs,
+    AccountedCorpusStatistics, DocumentIdProber, PostingBlockCache, QueryContext, ScoreCollector,
+    ScoringInputs,
 };
 use hawdb_executor::{QueryMemoryAccount, QueryMemoryLease};
 
@@ -154,13 +155,15 @@ impl SearchOutOfCoreReader {
                 .lexical_projection
                 .query_term_policy(),
         )?;
-        let mut statistics = AccountedCorpusStatistics::aggregate(
+        let cache = PostingBlockCache::new(context.memory.available_bytes());
+        let mut statistics = AccountedCorpusStatistics::aggregate_cached(
             self.segments
                 .iter()
                 .map(|segment| &segment.lexical_projection),
             &terms.terms,
             max_term_bytes,
             context,
+            Some(&cache),
         )?;
         statistics.statistics.retract_streamed_with_context(
             self.visibility.retractions().map(|entry| {
@@ -188,17 +191,19 @@ impl SearchOutOfCoreReader {
         )?
         .dropped();
         let delta = crate::LexicalMiniDelta::default();
-        let mut collector = ScoreCollector::new(
-            (!complete).then_some(max_candidates),
-            self.config.max_score_entries.get(),
-            Some(context),
-        )?;
+        let mut collector = PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+            ScoreCollector::new(
+                (!complete).then_some(max_candidates),
+                self.config.max_score_entries.get(),
+                Some(context),
+            )
+        })?;
         for segment in &self.segments {
             context.checkpoint()?;
             let scored = segment.lexical_projection.score_terms_accounted(
                 &terms.terms,
                 ScoringInputs {
-                    posting_cache: None,
+                    posting_cache: Some(&cache),
                     complete_candidate_limit: complete
                         .then_some(max_candidates.saturating_sub(report.matching_document_count)),
                     delta: &delta,
@@ -210,12 +215,13 @@ impl SearchOutOfCoreReader {
                 },
                 |id| {
                     if self.visibility.is_visible(segment.content_segment_id, id) {
-                        allowed(id)
+                        PostingBlockCache::reclaim_on_refusal(Some(&cache), || allowed(id))
                     } else {
                         Ok(false)
                     }
                 },
             )?;
+            cache.release_reader(&segment.lexical_projection);
             report.matching_document_count = report
                 .matching_document_count
                 .checked_add(scored.report.matching_document_count)
@@ -236,9 +242,10 @@ impl SearchOutOfCoreReader {
             for (id, score) in &scored.report.scores {
                 // The complete artifact result remains charged while the global
                 // collector admits its copy, including replacement overlap.
-                collector.push(id, *score)?;
+                PostingBlockCache::reclaim_on_refusal(Some(&cache), || collector.push(id, *score))?;
             }
         }
+        cache.clear();
         let (scores, memory) = collector.finish()?;
         report.returned_count = scores.len();
         let output = SearchTextSeedOutput {
@@ -342,22 +349,39 @@ impl SearchOutOfCoreReader {
             },
             complete,
         )?;
-        let mut external_ids_memory = memory.reserve(0)?;
+        let mut external_ids_memory = match memory.reserve(0) {
+            Ok(lease) => lease,
+            Err(HawDBError::ResourceBudgetExceeded(_)) if metadata.has_probers() => {
+                metadata.clear_probers();
+                memory.reserve(0)?
+            }
+            Err(error) => return Err(error),
+        };
         for id in output.scores.keys() {
-            let external_id = metadata
+            let external_id_len = metadata
                 .get(id)?
                 .metadata
                 .get("external_id")
-                .map(String::as_str);
+                .map_or(0, String::len);
             let bytes = std::mem::size_of::<(String, Option<String>)>()
                 .checked_add(128)
                 .and_then(|bytes| bytes.checked_add(id.len()))
-                .and_then(|bytes| bytes.checked_add(external_id.map_or(0, str::len)))
+                .and_then(|bytes| bytes.checked_add(external_id_len))
                 .ok_or_else(|| HawDBError::Execution("text external ID size overflow".into()))?;
-            external_ids_memory.grow(bytes)?;
-            output
-                .external_ids
-                .insert(id.clone(), external_id.map(str::to_owned));
+            match external_ids_memory.grow(bytes) {
+                Ok(()) => {}
+                Err(HawDBError::ResourceBudgetExceeded(_)) if metadata.has_probers() => {
+                    metadata.clear_probers();
+                    external_ids_memory.grow(bytes)?;
+                }
+                Err(error) => return Err(error),
+            }
+            let owned_external_id = metadata
+                .cached_document_ref(id)
+                .metadata
+                .get("external_id")
+                .cloned();
+            output.external_ids.insert(id.clone(), owned_external_id);
         }
         output._external_ids_memory = Some(external_ids_memory);
         crate::query_control::checkpoint(task)?;
@@ -377,6 +401,7 @@ struct AdmittedMetadataLookup<'a> {
     memory: &'a QueryMemoryAccount,
     task: &'a crate::RuntimeTaskContext,
     predicates: &'a crate::SearchPredicateSet,
+    probers: Vec<Option<DocumentIdProber<'a>>>,
     cached: Option<AdmittedMetadataSegment>,
     last_document: Option<usize>,
     last_match: Option<bool>,
@@ -389,15 +414,37 @@ impl<'a> AdmittedMetadataLookup<'a> {
         task: &'a crate::RuntimeTaskContext,
         predicates: &'a crate::SearchPredicateSet,
     ) -> Self {
+        let layer_count = reader.segments.len();
         Self {
             reader,
             memory,
             task,
             predicates,
+            probers: (0..layer_count).map(|_| None).collect(),
             cached: None,
             last_document: None,
             last_match: None,
         }
+    }
+
+    fn has_probers(&self) -> bool {
+        self.probers.iter().any(Option::is_some)
+    }
+
+    fn clear_probers(&mut self) {
+        self.probers.fill_with(|| None);
+    }
+
+    fn cached_document_ref(&self, id: &str) -> &SearchMetadataDocument {
+        let document = &self
+            .cached
+            .as_ref()
+            .expect("validated metadata is retained")
+            .documents[self
+            .last_document
+            .expect("validated document offset exists")];
+        debug_assert_eq!(document.id, id);
+        document
     }
 
     fn matches(&mut self, id: &str) -> Result<bool> {
@@ -415,21 +462,31 @@ impl<'a> AdmittedMetadataLookup<'a> {
             return Ok(matches);
         }
         let memory = self.memory;
-        let document = self.get(id)?;
-        let value_bytes = document
-            .metadata
-            .iter()
-            .try_fold(id.len(), |total, (key, value)| {
-                total
-                    .checked_add(key.len())
-                    .and_then(|total| total.checked_add(value.len()))
-                    .ok_or_else(|| HawDBError::Execution("text filter value size overflow".into()))
-            })?;
+        let value_bytes =
+            self.get(id)?
+                .metadata
+                .iter()
+                .try_fold(id.len(), |total, (key, value)| {
+                    total
+                        .checked_add(key.len())
+                        .and_then(|total| total.checked_add(value.len()))
+                        .ok_or_else(|| {
+                            HawDBError::Execution("text filter value size overflow".into())
+                        })
+                })?;
         let scratch_bytes = value_bytes
             .checked_mul(8)
             .and_then(|bytes| bytes.checked_add(predicates.predicates().len().saturating_mul(1024)))
             .ok_or_else(|| HawDBError::Execution("text filter scratch overflow".into()))?;
-        let _scratch = memory.reserve(scratch_bytes)?;
+        let _scratch = match memory.reserve(scratch_bytes) {
+            Ok(lease) => lease,
+            Err(HawDBError::ResourceBudgetExceeded(_)) if self.has_probers() => {
+                self.clear_probers();
+                memory.reserve(scratch_bytes)?
+            }
+            Err(error) => return Err(error),
+        };
+        let document = self.cached_document_ref(id);
         let matches =
             crate::search_metadata_matches_predicates(&document.id, &document.metadata, predicates);
         self.last_match = Some(matches);
@@ -458,20 +515,31 @@ impl<'a> AdmittedMetadataLookup<'a> {
         self.last_document = None;
         self.last_match = None;
         // Descriptor bounds are only a routing hint: a sparse newer artifact
-        // can span IDs that still belong to an older layer. Use the existing
-        // admitted exact-membership route before decoding any metadata.
-        let route = self
-            .reader
-            .segment_for_document_with_context(
-                id,
-                Some(QueryContext {
-                    memory: self.memory,
-                    task: self.task,
-                    execution: None,
-                    io_scope: None,
-                }),
-            )?
-            .ok_or_else(|| HawDBError::Storage(format!("text seed document {id} is missing")))?;
+        // can span IDs that still belong to an older layer. Reuse per-layer
+        // streaming `DocumentIdProber`s across ascending posting IDs so each
+        // lexical document block is read and verified once rather than per hit.
+        let query_context = Some(QueryContext {
+            memory: self.memory,
+            task: self.task,
+            execution: None,
+            io_scope: None,
+        });
+        let route = match self.reader.segment_for_document_with_probers(
+            id,
+            query_context,
+            &mut self.probers,
+        ) {
+            Ok(route) => route,
+            Err(HawDBError::ResourceBudgetExceeded(_))
+                if self.probers.iter().any(Option::is_some) =>
+            {
+                self.clear_probers();
+                self.reader
+                    .segment_for_document_with_context(id, query_context)?
+            }
+            Err(error) => return Err(error),
+        }
+        .ok_or_else(|| HawDBError::Storage(format!("text seed document {id} is missing")))?;
         let layer = route.artifact_index;
         let segment_id = route.segment.segment_id;
         if self
@@ -487,14 +555,34 @@ impl<'a> AdmittedMetadataLookup<'a> {
                 .iter()
                 .find(|segment| segment.segment_id == segment_id)
                 .expect("selected metadata segment exists");
-            let memory = self.reserve_segment(artifact, segment)?;
-            let documents = self.reader.read_metadata_segment_admitted(
-                artifact,
-                segment,
-                &mut SearchOutOfCoreMetrics::default(),
-                self.memory,
-                self.task,
-            )?;
+            let (memory, documents) = match (|| -> Result<_> {
+                let memory = self.reserve_segment(artifact, segment)?;
+                let documents = self.reader.read_metadata_segment_admitted(
+                    artifact,
+                    segment,
+                    &mut SearchOutOfCoreMetrics::default(),
+                    self.memory,
+                    self.task,
+                )?;
+                Ok((memory, documents))
+            })() {
+                Ok(loaded) => loaded,
+                Err(HawDBError::ResourceBudgetExceeded(_))
+                    if self.probers.iter().any(Option::is_some) =>
+                {
+                    self.clear_probers();
+                    let memory = self.reserve_segment(artifact, segment)?;
+                    let documents = self.reader.read_metadata_segment_admitted(
+                        artifact,
+                        segment,
+                        &mut SearchOutOfCoreMetrics::default(),
+                        self.memory,
+                        self.task,
+                    )?;
+                    (memory, documents)
+                }
+                Err(error) => return Err(error),
+            };
             self.cached = Some(AdmittedMetadataSegment {
                 layer,
                 segment_id,

@@ -16,6 +16,7 @@
 
 use super::{RelationalRowPageDemandReadError, RelationalRowPageDemandReadReport};
 use crate::relational::row_page::snapshot::RelationalRowPageSnapshotReadLimits;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,6 +45,7 @@ const RESOURCES: [&str; 5] = ["page", "byte", "row", "overlay-entry", "overlay-b
 
 #[derive(Default)]
 pub(crate) struct CumulativeReadBudget {
+    attached: AtomicBool,
     state: Mutex<Option<CumulativeReadState>>,
 }
 
@@ -110,13 +112,17 @@ impl CumulativeReadBudget {
                     limits: caps,
                     used: [0; 5],
                     report: Default::default(),
-                })
+                });
+                self.attached.store(true, Ordering::Release);
             }
         }
         Ok(())
     }
 
     pub(crate) fn report(&self) -> Option<RelationalRowPageCumulativeReadReport> {
+        if !self.attached.load(Ordering::Acquire) {
+            return None;
+        }
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -125,6 +131,9 @@ impl CumulativeReadBudget {
     }
 
     pub(crate) fn remaining(&self) -> Option<RelationalRowPageCumulativeReadRemaining> {
+        if !self.attached.load(Ordering::Acquire) {
+            return None;
+        }
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -215,6 +224,9 @@ impl CumulativeReadBudget {
         &self,
         operation: impl FnOnce(&mut CumulativeReadState) -> Result<(), RelationalRowPageDemandReadError>,
     ) -> Result<(), RelationalRowPageDemandReadError> {
+        if !self.attached.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         match guard.as_mut() {
             Some(state) => operation(state),

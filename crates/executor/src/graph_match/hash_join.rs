@@ -178,6 +178,7 @@ fn probe_key(row: &Binding, import: &GraphBindingImport) -> Result<Option<(u64, 
 
 struct JoinAdapter<'r, 'm, 'o> {
     runtime: &'r MatchRuntime<'m>,
+    prepared_join_predicate: Option<crate::expression::PreparedPredicate<'r>>,
     key: &'r str,
     import: &'r GraphBindingImport,
     all: Vec<&'r Predicate>,
@@ -214,8 +215,9 @@ impl JoinAdapter<'_, '_, '_> {
     }
 
     fn holds(&self, conjunct: &Predicate, row: &Binding) -> Result<bool> {
-        evaluate_predicate_with_context(
+        crate::expression::evaluate_predicate_with_prepared_context(
             conjunct,
+            self.prepared_join_predicate.as_ref(),
             self.runtime.context.catalog,
             self.runtime.store,
             row,
@@ -226,8 +228,9 @@ impl JoinAdapter<'_, '_, '_> {
     }
 
     fn conjunction_holds(&self, conjuncts: &[&Predicate], row: &Binding) -> Result<bool> {
-        evaluate_conjunction_with_context(
+        crate::expression::evaluate_conjunction_with_prepared_context(
             conjuncts,
+            self.prepared_join_predicate.as_ref(),
             self.runtime.context.catalog,
             self.runtime.store,
             row,
@@ -396,9 +399,17 @@ pub(super) fn stream_graph_match_hash_join(
         context.memory.batch_payload_bytes,
         output_account,
     );
+    let build_prepared_predicate = build.predicate.as_ref().map(|predicate| {
+        crate::expression::PreparedPredicate::with_memory_account(
+            predicate,
+            context.catalog,
+            Some(&account),
+        )
+    });
     let runtime = MatchRuntime {
         program: &build,
         placed,
+        prepared_predicate: build_prepared_predicate,
         deferred: Cell::new(false),
         store,
         context: context.into(),
@@ -415,8 +426,19 @@ pub(super) fn stream_graph_match_hash_join(
         context.memory_ledger,
         context.task_context,
     );
+    let mut join_predicates = all.iter().chain(&residual);
+    let prepared_join_predicate = join_predicates.next().map(|first| {
+        let mut prepared = crate::expression::PreparedPredicate::with_memory_account(
+            first,
+            context.catalog,
+            Some(&account),
+        );
+        prepared.extend_predicates(join_predicates, context.catalog, Some(&account));
+        prepared
+    });
     let mut adapter = JoinAdapter {
         runtime: &runtime,
+        prepared_join_predicate,
         key: &join.key,
         import: &program.imports[0],
         all: all.iter().collect(),

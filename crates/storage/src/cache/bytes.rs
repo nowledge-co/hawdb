@@ -22,6 +22,7 @@ use std::sync::Arc;
 const STATE_UNPINNED: usize = 0;
 const STATE_PINNED: usize = 1;
 const STATE_RELEASING: usize = 2;
+const STATE_ACQUIRING: usize = 3;
 const STATE_TAG_MASK: usize = 0b11;
 const HANDLE_COUNT_SHIFT: u32 = 2;
 const HANDLE_COUNT_ONE: usize = 1 << HANDLE_COUNT_SHIFT;
@@ -61,9 +62,10 @@ impl SegmentPayload {
         &self.bytes
     }
 
-    /// Called under the owning shard lock. Updates `shard_pinned_bytes` on the
-    /// `0 -> 1` external-handle transition without requiring `SegmentBytes::drop`
-    /// to acquire the shard mutex.
+    /// Called under the owning shard read or write lock. Updates
+    /// `shard_pinned_bytes` on the `0 -> 1` external-handle transition without
+    /// requiring `SegmentBytes::drop` to acquire any shard lock, and serializes
+    /// concurrent `UNPINNED -> PINNED` readers via `STATE_ACQUIRING`.
     pub(super) fn lease(self: &Arc<Self>) -> SegmentBytes {
         let payload = Arc::clone(self);
         let pin = self.pin.as_ref().expect("resident payload has pin state");
@@ -72,13 +74,24 @@ impl SegmentPayload {
             match cur & STATE_TAG_MASK {
                 STATE_UNPINNED => {
                     debug_assert_eq!(cur, STATE_UNPINNED);
-                    // Only callers holding the owning shard lock can transition
-                    // out of UNPINNED; charge pinned_bytes before publishing PINNED.
-                    pin.shard_pinned_bytes
-                        .fetch_add(self.bytes.len() as u64, Ordering::SeqCst);
-                    pin.state
-                        .store(HANDLE_COUNT_ONE | STATE_PINNED, Ordering::Release);
-                    return SegmentBytes { payload };
+                    // Only one reader may claim the UNPINNED -> ACQUIRING
+                    // transition; charge pinned_bytes before publishing PINNED.
+                    if pin
+                        .state
+                        .compare_exchange_weak(
+                            STATE_UNPINNED,
+                            STATE_ACQUIRING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        pin.shard_pinned_bytes
+                            .fetch_add(self.bytes.len() as u64, Ordering::SeqCst);
+                        pin.state
+                            .store(HANDLE_COUNT_ONE | STATE_PINNED, Ordering::Release);
+                        return SegmentBytes { payload };
+                    }
                 }
                 STATE_PINNED => {
                     debug_assert!(cur >= HANDLE_COUNT_ONE);
@@ -93,9 +106,9 @@ impl SegmentPayload {
                         return SegmentBytes { payload };
                     }
                 }
-                STATE_RELEASING => {
-                    // A concurrent final drop is executing two wait-free atomics
-                    // (fetch_sub + store UNPINNED) without holding any lock.
+                STATE_RELEASING | STATE_ACQUIRING => {
+                    // A concurrent final drop or initial acquire is executing
+                    // two wait-free atomics (fetch_add/sub + store).
                     std::hint::spin_loop();
                 }
                 _ => unreachable!("invalid segment pin state tag"),

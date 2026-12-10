@@ -245,6 +245,124 @@ fn filtered_out_of_core_text_seeds_charge_metadata_and_keep_external_ids() {
 }
 
 #[test]
+fn filtered_text_seed_reserves_large_external_id_before_copying_on_refusal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LARGE_EXTERNAL_ID_BYTES: usize = 1024 * 1024 + 13;
+    static LARGE_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+    fn observe_large_external_id(bytes: usize) {
+        if bytes == LARGE_EXTERNAL_ID_BYTES {
+            LARGE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::test_allocation::record_allocation(bytes);
+    }
+
+    let _serial = crate::test_allocation::serial();
+    let root = OwnedRoot::new("large-external-id-refusal");
+    let mut writer = SearchOutOfCoreGenerationWriter::create(&root.0, Default::default()).unwrap();
+    let mut large_doc = document(0, "team");
+    let large_doc_id = large_doc.id.clone();
+    large_doc.title = "graph".into();
+    let mut large_external_id =
+        format!("{} ", "e".repeat(255)).repeat(LARGE_EXTERNAL_ID_BYTES / 256);
+    large_external_id.push_str(&"x".repeat(LARGE_EXTERNAL_ID_BYTES - large_external_id.len()));
+    assert_eq!(large_external_id.len(), LARGE_EXTERNAL_ID_BYTES);
+    large_doc
+        .metadata
+        .insert("external_id".into(), large_external_id.clone());
+    let mut small_doc = document(1, "team");
+    let small_doc_id = small_doc.id.clone();
+    small_doc.title = "graph".into();
+    small_doc
+        .metadata
+        .insert("external_id".into(), "small-ext".into());
+    writer.push(large_doc).unwrap();
+    writer.push(small_doc).unwrap();
+    writer.finish().unwrap();
+    let reader = SearchOutOfCoreReader::open(&root.0).unwrap();
+    let task = crate::RuntimeTaskContext::default();
+    let filters = BTreeMap::from([("space_id".into(), "team".into())]);
+    let budget = NonZeroUsize::new(64 * 1024 * 1024).unwrap();
+
+    // Baseline succeeding run: records how many exact `LARGE_EXTERNAL_ID_BYTES`
+    // allocations happen when loading the segment and copying `external_id`.
+    let ledger = QueryMemoryLedger::new(budget);
+    let account = ledger.account(QueryMemoryClass::ExternalRead, "large ext ok", budget);
+    LARGE_ALLOCATIONS.store(0, Ordering::Relaxed);
+    // SAFETY: `observe_large_external_id` only updates an atomic counter and
+    // forwards once to `record_allocation` without allocating or unwinding.
+    let (output, _) = unsafe {
+        crate::test_allocation::measure_with_observer(observe_large_external_id, || {
+            reader
+                .text_seed_scores_with_metadata_filters("graph", &filters, 2, &account, &task)
+                .unwrap()
+        })
+    };
+    assert_eq!(
+        output.external_id(&large_doc_id).map(str::len),
+        Some(LARGE_EXTERNAL_ID_BYTES)
+    );
+    assert!(output.external_id(&large_doc_id) == Some(large_external_id.as_str()));
+    assert_eq!(output.external_id(&small_doc_id), Some("small-ext"));
+    let succeeding_large_allocs = LARGE_ALLOCATIONS.load(Ordering::Relaxed);
+    assert!(
+        succeeding_large_allocs >= 1,
+        "expected external_id copy allocation of {LARGE_EXTERNAL_ID_BYTES} bytes"
+    );
+    drop(output);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+
+    // Once `large_doc` has loaded the shared metadata segment and populated the
+    // probers, have a competing account reserve almost all remaining budget when
+    // observing `small_doc`, leaving enough headroom for `small_doc`'s filter
+    // check and score entry but strictly less than `LARGE_EXTERNAL_ID_BYTES`
+    // (even after probers are reclaimed) when reserving `large_doc`'s copy.
+    let tight_ledger = QueryMemoryLedger::new(budget);
+    let tight_account =
+        tight_ledger.account(QueryMemoryClass::ExternalRead, "large ext tight", budget);
+    let competitor = tight_ledger.account(QueryMemoryClass::PipelineBatch, "competitor", budget);
+    let mut held = None;
+    LARGE_ALLOCATIONS.store(0, Ordering::Relaxed);
+    // SAFETY: same non-allocating atomic observer as above.
+    let (result, _) = unsafe {
+        crate::test_allocation::measure_with_observer(observe_large_external_id, || {
+            reader.text_seed_scores_with_metadata_filters_and_observer(
+                "graph",
+                &filters,
+                2,
+                &tight_account,
+                &task,
+                |id| {
+                    if id == small_doc_id {
+                        let used = tight_ledger.snapshot().used_bytes;
+                        let leave = 64 * 1024;
+                        let take = budget.get().saturating_sub(used).saturating_sub(leave);
+                        held = Some(competitor.reserve(take)?);
+                    }
+                    Ok(())
+                },
+            )
+        })
+    };
+    assert!(held.is_some(), "observer must fire on the second candidate");
+    assert!(
+        matches!(result, Err(HawDBError::ResourceBudgetExceeded(_))),
+        "expected ResourceBudgetExceeded on external_id reservation, got: {result:?}"
+    );
+    let refused_large_allocs = LARGE_ALLOCATIONS.load(Ordering::Relaxed);
+    assert_eq!(
+        refused_large_allocs,
+        succeeding_large_allocs - 1,
+        "refused external_id reservation must not allocate the external_id copy \
+         (succeeding={succeeding_large_allocs}, refused={refused_large_allocs})"
+    );
+    let held_bytes = held.as_ref().unwrap().bytes();
+    assert_eq!(tight_ledger.snapshot().used_bytes, held_bytes);
+    drop(held);
+    assert_eq!(tight_ledger.snapshot().used_bytes, 0);
+}
+
+#[test]
 fn out_of_core_text_seed_scores_use_the_complete_live_corpus_and_bounded_window() {
     let mut a = document(0, "team");
     a.id = "a".into();

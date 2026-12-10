@@ -155,6 +155,7 @@ fn failed_page_attempt_retains_admission_before_retry() {
     );
     assert_eq!(fixture.reader.cumulative.report().unwrap(), report);
     assert!(!fixture.reader.is_poisoned());
+    drop(context);
     fixture.remove();
 }
 

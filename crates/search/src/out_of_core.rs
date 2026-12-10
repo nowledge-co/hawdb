@@ -4408,6 +4408,19 @@ impl SearchOutOfCoreReader {
         id: &str,
         context: Option<crate::lexical_projection::QueryContext<'_>>,
     ) -> Result<Option<SearchDocumentSegmentRoute<'_>>> {
+        let mut probers = Vec::new();
+        self.segment_for_document_with_probers(id, context, &mut probers)
+    }
+
+    fn segment_for_document_with_probers<'a, 'b>(
+        &'a self,
+        id: &str,
+        context: Option<crate::lexical_projection::QueryContext<'b>>,
+        probers: &mut [Option<crate::lexical_projection::DocumentIdProber<'b>>],
+    ) -> Result<Option<SearchDocumentSegmentRoute<'a>>>
+    where
+        'a: 'b,
+    {
         if let Some(context) = context {
             context.checkpoint()?;
         }
@@ -4436,11 +4449,17 @@ impl SearchOutOfCoreReader {
                 .segments
                 .get(index)
                 .expect("binary search returned an existing descriptor segment");
-            let probe = match context {
-                Some(context) => artifact
-                    .lexical_projection
-                    .probe_document_id_with_query(id, context)?,
-                None => artifact.lexical_projection.probe_document_id(id)?,
+            let probe = if let Some(slot) = probers.get_mut(artifact_index) {
+                let prober = slot
+                    .get_or_insert_with(|| artifact.lexical_projection.document_id_prober(context));
+                prober.probe(id)?
+            } else {
+                match context {
+                    Some(context) => artifact
+                        .lexical_projection
+                        .probe_document_id_with_query(id, context)?,
+                    None => artifact.lexical_projection.probe_document_id(id)?,
+                }
             };
             lexical_document_bytes_read =
                 lexical_document_bytes_read.saturating_add(probe.bytes_read);
@@ -4622,6 +4641,7 @@ impl SearchOutOfCoreReader {
         Ok(documents)
     }
 
+    #[cfg(any(test, feature = "vector-search"))]
     fn read_vector_segment(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -4631,6 +4651,7 @@ impl SearchOutOfCoreReader {
         self.read_vector_segment_selected(artifact, segment, metrics, usize::MAX, |_| true)
     }
 
+    #[cfg(any(test, feature = "vector-search"))]
     fn read_vector_segment_selected(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,

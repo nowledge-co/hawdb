@@ -18,8 +18,8 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 mod bytes;
 pub use bytes::SegmentBytes;
@@ -323,8 +323,10 @@ impl BuildHasher for IdentityBuildHasher {
 #[repr(align(64))]
 #[derive(Debug)]
 struct CacheShardSlot {
-    inner: Mutex<SegmentCacheShard>,
+    inner: RwLock<SegmentCacheShard>,
     pinned_bytes: Arc<AtomicU64>,
+    hit_count: AtomicU64,
+    miss_count: AtomicU64,
 }
 
 #[cfg(test)]
@@ -370,8 +372,6 @@ struct SegmentCacheAdmission {
 struct SegmentCacheShard {
     entries: HashMap<SegmentCacheIdentity, SegmentCacheEntry, IdentityBuildHasher>,
     clock: VecDeque<SegmentCacheIdentity>,
-    hit_count: u64,
-    miss_count: u64,
 }
 
 impl SegmentCacheShard {
@@ -379,8 +379,6 @@ impl SegmentCacheShard {
         Self {
             entries: HashMap::with_hasher(hasher),
             clock: VecDeque::new(),
-            hit_count: 0,
-            miss_count: 0,
         }
     }
 }
@@ -391,7 +389,7 @@ struct SegmentCacheEntry {
     payload: Arc<SegmentPayload>,
     verification_tag: Option<[u8; 32]>,
     page_integrity_verified: bool,
-    referenced: bool,
+    referenced: AtomicBool,
 }
 
 impl SegmentCacheEntry {
@@ -417,8 +415,10 @@ impl SegmentCache {
                 admission_rejection_count: 0,
             }),
             shards: std::array::from_fn(|_| CacheShardSlot {
-                inner: Mutex::new(SegmentCacheShard::new(shard_hasher)),
+                inner: RwLock::new(SegmentCacheShard::new(shard_hasher)),
                 pinned_bytes: Arc::new(AtomicU64::new(0)),
+                hit_count: AtomicU64::new(0),
+                miss_count: AtomicU64::new(0),
             }),
             shard_hasher,
             capacity_bytes,
@@ -438,21 +438,25 @@ impl SegmentCache {
     }
 
     pub fn get(&self, key: &SegmentCacheKey) -> Option<SegmentCacheLease> {
-        let mut inner = self.lock_shard(&key.identity());
-        let lease = match inner.entries.get_mut(&key.identity()) {
+        let identity = key.identity();
+        let slot = &self.shards[self.shard_index(&identity)];
+        let inner = read_unpoisoned(&slot.inner);
+        let lease = match inner.entries.get(&identity) {
             Some(entry)
                 if entry.key.content_digest == key.content_digest
                     && entry.verification_tag.is_none() =>
             {
-                entry.referenced = true;
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
                 entry.lease()
             }
             Some(_) | None => {
-                inner.miss_count = inner.miss_count.saturating_add(1);
+                slot.miss_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
-        inner.hit_count = inner.hit_count.saturating_add(1);
+        slot.hit_count.fetch_add(1, Ordering::Relaxed);
         Some(lease)
     }
 
@@ -468,21 +472,25 @@ impl SegmentCache {
         key: &SegmentCacheKey,
         verification_tag: [u8; 32],
     ) -> Option<SegmentCacheLease> {
-        let mut inner = self.lock_shard(&key.identity());
-        let lease = match inner.entries.get_mut(&key.identity()) {
+        let identity = key.identity();
+        let slot = &self.shards[self.shard_index(&identity)];
+        let inner = read_unpoisoned(&slot.inner);
+        let lease = match inner.entries.get(&identity) {
             Some(entry)
                 if entry.key.content_digest == key.content_digest
                     && entry.verification_tag == Some(verification_tag) =>
             {
-                entry.referenced = true;
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
                 entry.lease()
             }
             Some(_) | None => {
-                inner.miss_count = inner.miss_count.saturating_add(1);
+                slot.miss_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
-        inner.hit_count = inner.hit_count.saturating_add(1);
+        slot.hit_count.fetch_add(1, Ordering::Relaxed);
         Some(lease)
     }
 
@@ -492,18 +500,21 @@ impl SegmentCache {
         &self,
         identity: &SegmentCacheIdentity,
     ) -> Option<SegmentCacheLease> {
-        let mut inner = self.lock_shard(identity);
-        let lease = match inner.entries.get_mut(identity) {
+        let slot = &self.shards[self.shard_index(identity)];
+        let inner = read_unpoisoned(&slot.inner);
+        let lease = match inner.entries.get(identity) {
             Some(entry) if entry.verification_tag.is_none() => {
-                entry.referenced = true;
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
                 entry.lease()
             }
             Some(_) | None => {
-                inner.miss_count = inner.miss_count.saturating_add(1);
+                slot.miss_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
-        inner.hit_count = inner.hit_count.saturating_add(1);
+        slot.hit_count.fetch_add(1, Ordering::Relaxed);
         Some(lease)
     }
 
@@ -600,7 +611,8 @@ impl SegmentCache {
         let mut admission = self.lock_admission();
         let identity = key.identity();
         let shard_idx = self.shard_index(&identity);
-        let mut inner = lock_unpoisoned(&self.shards[shard_idx].inner);
+        let slot = &self.shards[shard_idx];
+        let mut inner = write_unpoisoned(&slot.inner);
         if let Some(entry) = inner.entries.get_mut(&identity) {
             let resident_digest = entry.key.content_digest;
             if resident_digest != key.content_digest {
@@ -622,12 +634,12 @@ impl SegmentCache {
                     bytes,
                 });
             }
-            entry.referenced = true;
+            entry.referenced.store(true, Ordering::Relaxed);
             // Promotion is safe only after the exact resident bytes matched.
             // Re-inserting raw bytes must not downgrade an existing proof.
             entry.page_integrity_verified |= page_integrity_verified;
             let lease = entry.lease();
-            inner.hit_count = inner.hit_count.saturating_add(1);
+            slot.hit_count.fetch_add(1, Ordering::Relaxed);
             return Ok(lease);
         }
 
@@ -663,7 +675,7 @@ impl SegmentCache {
         }
 
         let slot = &self.shards[shard_idx];
-        let mut inner = lock_unpoisoned(&slot.inner);
+        let mut inner = write_unpoisoned(&slot.inner);
         admission.resident_bytes = admission.resident_bytes.saturating_add(entry_bytes);
         admission.insertion_count = admission.insertion_count.saturating_add(1);
         inner.clock.push_back(identity);
@@ -672,7 +684,7 @@ impl SegmentCache {
             payload: SegmentPayload::cached(bytes, Arc::clone(&slot.pinned_bytes)),
             verification_tag,
             page_integrity_verified,
-            referenced: true,
+            referenced: AtomicBool::new(true),
         };
         let lease = entry.lease();
         inner.entries.insert(identity, entry);
@@ -692,13 +704,15 @@ impl SegmentCache {
             pinned_bytes,
             reclaimable_bytes: inner.resident_bytes.saturating_sub(pinned_bytes),
             entry_count: shards.iter().map(|shard| shard.entries.len()).sum(),
-            hit_count: shards
+            hit_count: self
+                .shards
                 .iter()
-                .map(|shard| shard.hit_count)
+                .map(|slot| slot.hit_count.load(Ordering::Relaxed))
                 .fold(0, u64::saturating_add),
-            miss_count: shards
+            miss_count: self
+                .shards
                 .iter()
-                .map(|shard| shard.miss_count)
+                .map(|slot| slot.miss_count.load(Ordering::Relaxed))
                 .fold(0, u64::saturating_add),
             insertion_count: inner.insertion_count,
             eviction_count: inner.eviction_count,
@@ -713,9 +727,9 @@ impl SegmentCache {
     }
 
     /// Computes a linearizable total of pinned bytes across all shards while
-    /// holding every shard lock.
+    /// holding every shard write lock.
     ///
-    /// With all shard locks held, no entry can transition `UNPINNED -> PINNED`
+    /// With all shard write locks held, no entry can transition `UNPINNED -> PINNED`
     /// and no entry can be inserted or evicted; per-shard pin totals are
     /// therefore monotonically non-increasing (only concurrent final
     /// `SegmentBytes::drop` decrements can occur). When two consecutive
@@ -723,7 +737,7 @@ impl SegmentCache {
     /// simultaneously between the two passes.
     fn coherent_pinned_bytes(
         &self,
-        _shards: &[MutexGuard<'_, SegmentCacheShard>; CACHE_SHARD_COUNT],
+        _shards: &[RwLockWriteGuard<'_, SegmentCacheShard>; CACHE_SHARD_COUNT],
     ) -> u64 {
         let mut prev = self.sample_shard_pins();
         loop {
@@ -757,14 +771,18 @@ impl SegmentCache {
         ((self.shard_hasher.hash_one(identity) >> 32) as usize) & (CACHE_SHARD_COUNT - 1)
     }
 
-    fn lock_shard(&self, identity: &SegmentCacheIdentity) -> MutexGuard<'_, SegmentCacheShard> {
-        lock_unpoisoned(&self.shards[self.shard_index(identity)].inner)
+    #[cfg(test)]
+    fn lock_shard(
+        &self,
+        identity: &SegmentCacheIdentity,
+    ) -> RwLockWriteGuard<'_, SegmentCacheShard> {
+        write_unpoisoned(&self.shards[self.shard_index(identity)].inner)
     }
 
-    fn lock_shards(&self) -> [MutexGuard<'_, SegmentCacheShard>; CACHE_SHARD_COUNT] {
+    fn lock_shards(&self) -> [RwLockWriteGuard<'_, SegmentCacheShard>; CACHE_SHARD_COUNT] {
         self.shards
             .each_ref()
-            .map(|slot| lock_unpoisoned(&slot.inner))
+            .map(|slot| write_unpoisoned(&slot.inner))
     }
 
     fn evict_for(
@@ -780,7 +798,7 @@ impl SegmentCache {
                 return true;
             }
             let index = (start + offset) % CACHE_SHARD_COUNT;
-            let mut shard = lock_unpoisoned(&self.shards[index].inner);
+            let mut shard = write_unpoisoned(&self.shards[index].inner);
             shard.evict_bytes(
                 admission.resident_bytes - allowed_resident,
                 admission,
@@ -795,6 +813,15 @@ impl SegmentCache {
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_unpoisoned<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -823,8 +850,8 @@ impl SegmentCacheShard {
                 self.clock.push_back(key);
                 continue;
             }
-            if entry.referenced {
-                entry.referenced = false;
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
                 self.clock.push_back(key);
                 continue;
             }
@@ -1074,5 +1101,34 @@ mod tests {
             .unwrap()
             .page_integrity_verified());
         assert_eq!(cache.snapshot().eviction_count, 2);
+    }
+
+    #[test]
+    fn concurrent_rwlock_hits_and_misses_preserve_counts_and_clock_retention() {
+        let cache = Arc::new(SegmentCache::new(16));
+        let k1 = key(1, b"abcd");
+        let k2 = key(2, b"efgh");
+        let missing = key(99, b"zzzz");
+        drop(cache.insert(k1, b"abcd".to_vec()).unwrap());
+        drop(cache.insert(k2, b"efgh".to_vec()).unwrap());
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let cache = Arc::clone(&cache);
+                scope.spawn(move || {
+                    for _ in 0..250 {
+                        assert_eq!(&*cache.get(&k1).unwrap(), b"abcd");
+                        assert_eq!(&*cache.get_by_identity(&k2.identity()).unwrap(), b"efgh");
+                        assert!(cache.get(&missing).is_none());
+                    }
+                });
+            }
+        });
+
+        let snap = cache.snapshot();
+        assert_eq!(snap.hit_count, 4 * 250 * 2);
+        assert_eq!(snap.miss_count, 4 * 250);
+        assert_eq!(snap.pinned_bytes, 0);
+        assert_eq!(snap.resident_bytes, 8);
     }
 }

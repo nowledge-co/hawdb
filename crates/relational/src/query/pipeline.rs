@@ -321,6 +321,12 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     qualifier: relation.qualifier.as_str(),
                 },
             ))?;
+            let predicate_account = execution.memory_ledger.account(
+                QueryMemoryClass::BlockingState,
+                "StreamingPredicate IN set",
+                std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
+                    .expect("query budget is non-zero"),
+            );
             let bound_pushed = if relation.pushed_predicates.is_empty() {
                 Some(Vec::new())
             } else {
@@ -328,12 +334,13 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                     .pushed_predicates
                     .iter()
                     .map(|predicate| {
-                        crate::predicate::BoundStreamingPredicate::bind(
+                        crate::predicate::BoundStreamingPredicate::bind_with_memory_account(
                             predicate,
                             parameters,
                             schema,
                             &relation.table,
                             &relation.qualifier,
+                            Some(&predicate_account),
                         )
                     })
                     .collect::<Result<Vec<_>>>()
@@ -522,11 +529,18 @@ pub(super) fn visit_prepared_physical_join_plan_node<'a>(
                 )
                 .collect();
             output_schema.ensure_matches(expected_bindings.into_iter())?;
+            let predicate_account = execution.memory_ledger.account(
+                QueryMemoryClass::BlockingState,
+                "StreamingPredicate IN set",
+                std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
+                    .expect("query budget is non-zero"),
+            );
             let bound_join_predicates = bind_multi_predicates_for_output_schema(
                 predicates,
                 parameters,
                 output_schema,
                 state,
+                Some(&predicate_account),
             );
             let null_right = (*kind == SqlJoinKind::Left)
                 .then(|| null_extended_tree_row(right, state))
@@ -632,12 +646,19 @@ pub(super) fn visit_relational_rows<'a>(
     pipeline.begin_operator_pipeline();
     if let Some(execution) = tree_execution {
         let profiled_base_binding = execution.tree.root.first_relation().binding;
+        let predicate_account = execution.memory_ledger.account(
+            QueryMemoryClass::BlockingState,
+            "StreamingPredicate IN set",
+            std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
+                .expect("query budget is non-zero"),
+        );
         let bound_selection = select.selection.as_ref().and_then(|selection| {
             bind_multi_predicate_for_output_schema(
                 selection,
                 parameters,
                 execution.tree.root.output_schema(),
                 state,
+                Some(&predicate_account),
             )
         });
         let fully_consumed = {
@@ -831,13 +852,20 @@ fn bind_multi_predicate_for_output_schema(
     parameters: &[Value],
     output_schema: &crate::physical_plan::RelationalPhysicalOutputSchema,
     state: &RelationalState,
+    memory_account: Option<&hawdb_executor::QueryMemoryAccount>,
 ) -> Option<crate::predicate::BoundStreamingPredicate> {
     let mut relations = Vec::with_capacity(output_schema.bindings.len());
     for binding in output_schema.bindings.iter() {
         let schema = state.table_schema(&binding.table)?;
         relations.push((schema, binding.table.as_str(), binding.qualifier.as_str()));
     }
-    crate::predicate::BoundStreamingPredicate::bind_multi(predicate, parameters, &relations).ok()
+    crate::predicate::BoundStreamingPredicate::bind_multi_with_memory_account(
+        predicate,
+        parameters,
+        &relations,
+        memory_account,
+    )
+    .ok()
 }
 
 fn bind_multi_predicates_for_output_schema(
@@ -845,6 +873,7 @@ fn bind_multi_predicates_for_output_schema(
     parameters: &[Value],
     output_schema: &crate::physical_plan::RelationalPhysicalOutputSchema,
     state: &RelationalState,
+    memory_account: Option<&hawdb_executor::QueryMemoryAccount>,
 ) -> Option<Vec<crate::predicate::BoundStreamingPredicate>> {
     if predicates.is_empty() {
         return Some(Vec::new());
@@ -857,7 +886,12 @@ fn bind_multi_predicates_for_output_schema(
     predicates
         .iter()
         .map(|predicate| {
-            crate::predicate::BoundStreamingPredicate::bind_multi(predicate, parameters, &relations)
+            crate::predicate::BoundStreamingPredicate::bind_multi_with_memory_account(
+                predicate,
+                parameters,
+                &relations,
+                memory_account,
+            )
         })
         .collect::<Result<Vec<_>>>()
         .ok()

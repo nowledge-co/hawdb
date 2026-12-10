@@ -2132,7 +2132,7 @@ fn failed_snapshot_publication_retains_the_last_generation_and_requires_reopen()
     assert_eq!(
         handle
             .published_read
-            .lock()
+            .read()
             .unwrap()
             .as_ref()
             .unwrap()

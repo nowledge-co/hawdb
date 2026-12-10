@@ -50,7 +50,7 @@ fn hits_do_not_acquire_admission_or_an_unrelated_shard() {
     );
     std::thread::scope(|scope| {
         let admission = cache.lock_admission();
-        let unrelated = lock_unpoisoned(&cache.shards[0].inner);
+        let unrelated = write_unpoisoned(&cache.shards[0].inner);
         let (tx, rx) = mpsc::channel();
         let cache = &cache;
         scope.spawn(move || {
