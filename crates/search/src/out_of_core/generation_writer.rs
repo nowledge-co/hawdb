@@ -166,6 +166,10 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub vector_scoring: crate::SearchVectorScoring,
     pub analyzer_lexicon: SearchAnalyzerLexicon,
     pub cleanup_options: SearchProjectionCleanupOptions,
+    /// Target on-disk storage format for newly written segments. Defaults to
+    /// [`SearchOutOfCoreStorageFormat::Compatible`] to preserve backward
+    /// compatibility with existing readers.
+    pub storage_format: super::SearchOutOfCoreStorageFormat,
 }
 
 /// Default `rabitq_build_memory_bytes`: the vector index build budget. At
@@ -216,6 +220,7 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             vector_scoring: crate::SearchVectorScoring::default(),
             analyzer_lexicon: SearchAnalyzerLexicon::default(),
             cleanup_options: SearchProjectionCleanupOptions::default(),
+            storage_format: super::SearchOutOfCoreStorageFormat::default(),
         }
     }
 }
@@ -1116,6 +1121,7 @@ impl SearchOutOfCoreGenerationWriter {
                 metadata_payload_bytes: segment_output.metadata_payload_bytes,
                 vector_payload_bytes: segment_output.vector_payload_bytes,
                 max_generation_bytes: self.options.max_generation_bytes.get(),
+                storage_format: self.options.storage_format,
             },
             &self.memory,
             &self.task_context,
@@ -1237,6 +1243,9 @@ impl SearchOutOfCoreGenerationWriter {
         workspace: Option<&crate::analyzer_workspace::Workspace>,
         scan: impl FnOnce(&mut dyn FnMut(u64, spool::SpoolRecord) -> Result<()>) -> Result<()>,
     ) -> Result<GenerationArtifacts> {
+        let mut vectors = VectorArtifactBuilder::new(self, generation)?;
+        let id_only_vectors =
+            self.options.storage_format.uses_deduplicated_vectors() && vectors.uses_diskann();
         let mut segments = SegmentArtifactBuilder::new_with_context(
             &self.stage.path,
             generation,
@@ -1244,8 +1253,8 @@ impl SearchOutOfCoreGenerationWriter {
             &self.options,
             self.memory.clone(),
             self.task_context.clone(),
-        )?;
-        let mut vectors = VectorArtifactBuilder::new(self, generation)?;
+        )?
+        .with_id_only_vectors(id_only_vectors);
         let mut completed = None;
         let lexical_config = LexicalProjectionConfig {
             max_manifest_bytes: self.max_lexical_manifest_bytes,

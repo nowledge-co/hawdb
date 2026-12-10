@@ -39,12 +39,25 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 }
 
 /// The binary length of a record with this header and `content_len` content
-/// bytes.
+/// bytes, optionally omitting raw embeddings when stored externally.
+#[cfg(test)]
 pub(in crate::out_of_core) fn record_len(
     header: DocumentHeader<'_>,
     content_len: u64,
 ) -> Result<u64> {
-    let dimension = header.embedding.map_or(0, <[f32]>::len);
+    record_len_with_embeddings(header, content_len, true)
+}
+
+pub(in crate::out_of_core) fn record_len_with_embeddings(
+    header: DocumentHeader<'_>,
+    content_len: u64,
+    include_embeddings: bool,
+) -> Result<u64> {
+    let dimension = if include_embeddings {
+        header.embedding.map_or(0, <[f32]>::len)
+    } else {
+        0
+    };
     field_len(header.id.len())?;
     field_len(header.title.len())?;
     field_len(usize::try_from(content_len).map_err(|_| invalid("record content overflow"))?)?;
@@ -67,11 +80,15 @@ pub(in crate::out_of_core) fn record_len(
     Ok(bytes)
 }
 
-/// The content length of a record source, derived from its text length.
+/// The content length of a record source, preferring a direct raw length when
+/// available and falling back to deriving it from its text encoding.
 pub(in crate::out_of_core) fn content_len(
     source: &impl RecordSource,
     task: Option<&hawdb_core::RuntimeTaskContext>,
 ) -> Result<u64> {
+    if let Some(len) = source.raw_content_len(task)? {
+        return Ok(len);
+    }
     let text = source.encoded_len(task)? as u64;
     let without = crate::document_encoding::streamed::record_len(source.header(), 0)?;
     text.checked_sub(without)
@@ -80,16 +97,29 @@ pub(in crate::out_of_core) fn content_len(
         .ok_or_else(|| invalid("record text length disagrees with its header"))
 }
 
-/// Writes one binary record. The content is taken from the source's text
-/// encoding, whose fourth field is the hex-encoded content; every other
-/// field comes from its header.
+/// Writes one binary record. The content is streamed raw when supported by the
+/// source, otherwise decoded from the fourth tab field of the text encoding.
+#[cfg(test)]
 pub(in crate::out_of_core) fn write_record(
     output: &mut impl Write,
     source: &impl RecordSource,
     content_len: u64,
 ) -> io::Result<()> {
+    write_record_with_embeddings(output, source, content_len, true)
+}
+
+pub(in crate::out_of_core) fn write_record_with_embeddings(
+    output: &mut impl Write,
+    source: &impl RecordSource,
+    content_len: u64,
+    include_embeddings: bool,
+) -> io::Result<()> {
     let header = source.header();
-    let embedding = header.embedding.unwrap_or_default();
+    let embedding = if include_embeddings {
+        header.embedding.unwrap_or_default()
+    } else {
+        &[]
+    };
     let too_long = |_| io::Error::other(invalid("record field exceeds u32"));
     for value in [
         u32::try_from(header.id.len()).map_err(too_long)?,
@@ -108,20 +138,33 @@ pub(in crate::out_of_core) fn write_record(
     let id = header.id.as_bytes();
     output.write_all(id)?;
     output.write_all(header.title.as_bytes())?;
-    let mut content = ContentField {
+    let mut counting = CountingWriter {
         output: &mut *output,
-        tabs: 0,
-        high: None,
         written: 0,
-        buffer: [0; 512],
-        buffered: 0,
     };
-    source.write_encoded(&mut content)?;
-    content.flush_buffer()?;
-    if content.tabs < 4 || content.high.is_some() || content.written != content_len {
-        return Err(io::Error::other(invalid(
-            "record content disagrees with its admitted length",
-        )));
+    if let Some(result) = source.write_raw_content(&mut counting) {
+        result?;
+        if counting.written != content_len {
+            return Err(io::Error::other(invalid(
+                "record content disagrees with its admitted length",
+            )));
+        }
+    } else {
+        let mut content = ContentField {
+            output: &mut *output,
+            tabs: 0,
+            high: None,
+            written: 0,
+            buffer: [0; 512],
+            buffered: 0,
+        };
+        source.write_encoded(&mut content)?;
+        content.flush_buffer()?;
+        if content.tabs < 4 || content.high.is_some() || content.written != content_len {
+            return Err(io::Error::other(invalid(
+                "record content disagrees with its admitted length",
+            )));
+        }
     }
     let mut buffer = [0u8; 1024];
     for values in embedding.chunks(buffer.len() / 4) {
@@ -137,6 +180,26 @@ pub(in crate::out_of_core) fn write_record(
         output.write_all(value.as_bytes())?;
     }
     Ok(())
+}
+
+struct CountingWriter<'w, W> {
+    output: &'w mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.output.write(bytes)?;
+        self.written = self
+            .written
+            .checked_add(written as u64)
+            .ok_or_else(|| io::Error::other(invalid("record content length overflow")))?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 /// Decodes the hex content field of a text record stream and discards the

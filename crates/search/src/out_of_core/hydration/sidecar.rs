@@ -98,18 +98,36 @@ pub(in crate::out_of_core) fn load(
             values.insert(hydrated.id.clone(), hydrated);
             Ok(())
         };
-        match query {
-            Some(query) => reader.visit_query_metadata_segment(
-                artifact,
-                segment,
+        if artifact.metadata_encoding == super::super::metadata_blocks::MetadataEncoding::Blocks1 {
+            let layout =
+                SearchOutOfCoreReader::artifact_layout_range(artifact, segment.segment_id)?;
+            super::super::metadata_blocks::read_documents_by_ids(
+                super::super::metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: reader.config.max_uncompressed_segment_bytes.get(),
+                },
+                ids,
                 metrics,
+                query.map(|query| query.memory),
                 query,
-                super::super::metadata_query::MetadataVisit::all(None),
                 admit,
-            )?,
-            None => {
-                for document in reader.read_metadata_segment(artifact, segment, metrics)? {
-                    admit(&document)?;
+            )?;
+        } else {
+            match query {
+                Some(query) => reader.visit_query_metadata_segment(
+                    artifact,
+                    segment,
+                    metrics,
+                    query,
+                    super::super::metadata_query::MetadataVisit::all(None),
+                    admit,
+                )?,
+                None => {
+                    for document in reader.read_metadata_segment(artifact, segment, metrics)? {
+                        admit(&document)?;
+                    }
                 }
             }
         }

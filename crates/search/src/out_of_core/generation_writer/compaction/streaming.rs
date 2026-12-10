@@ -28,6 +28,7 @@ struct Consumer<'a, 'g> {
     /// The scheduled merge's QoS slices, admitted once per copied document.
     gate: Option<&'a mut SliceGate<'g>>,
     content_segment_id: u64,
+    external_embeddings: std::collections::BTreeMap<String, Vec<f32>>,
     documents: usize,
     bytes: u64,
 }
@@ -47,11 +48,16 @@ impl selected_body::Consumer for Consumer<'_, '_> {
         self.file.write_all(bytes)?;
         Ok(())
     }
-    fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+    fn finish(&mut self, mut receipt: selected_body::Receipt) -> Result<()> {
         #[cfg(test)]
         stop_after::copied();
         if let Some(gate) = self.gate.as_deref_mut() {
             gate.admit(self.task)?;
+        }
+        if receipt.header.header.embedding.is_none()
+            && let Some(embedding) = self.external_embeddings.remove(&receipt.header.header.id)
+        {
+            receipt.header.header.embedding = Some(embedding);
         }
         self.writer.push_reader(
             receipt.header.header,
@@ -115,6 +121,7 @@ pub(super) fn copy(
         task,
         gate,
         content_segment_id: 0,
+        external_embeddings: std::collections::BTreeMap::new(),
         documents: 0,
         bytes: 0,
     };
@@ -124,6 +131,15 @@ pub(super) fn copy(
         consumer.content_segment_id = artifact.content_segment_id;
         for segment in &artifact.descriptor.segments {
             checkpoint(task)?;
+            consumer.external_embeddings.clear();
+            if artifact.vector_storage.is_deduplicated() {
+                consumer.external_embeddings = artifact.read_external_embeddings_by_ids(
+                    segment,
+                    reader.manifest.embedding_dimension,
+                    None,
+                    Some(task),
+                )?;
+            }
             if previous_last.is_some_and(|previous| previous >= segment.first_document_id.as_str())
             {
                 return Err(HawDBError::Storage(

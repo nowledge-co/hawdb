@@ -155,6 +155,38 @@ pub(crate) fn write_record(
     })
 }
 
+/// Streams raw UTF-8 body bytes directly to `output`, validating exact byte
+/// length, UTF-8 validity, and optional CRC32C checksum without hex encoding.
+pub(crate) fn write_raw_body(
+    output: &mut impl IoWrite,
+    body: &mut impl Read,
+    source: crate::SearchDocumentBody,
+    control: Control<'_>,
+) -> Result<()> {
+    if let Some(task) = control.task {
+        crate::build_control::checkpoint(task)?;
+    }
+    let mut body_checksum = Crc32cHasher::new();
+    let read = crate::analyzer_stream::reader::utf8::visit(body, control, source.bytes, |text| {
+        body_checksum.update(text.as_bytes());
+        output.write_all(text.as_bytes()).map_err(Into::into)
+    })?;
+    if read != source.bytes {
+        return Err(HawDBError::Storage(
+            "streamed source length mismatch".into(),
+        ));
+    }
+    if source
+        .expected_checksum
+        .is_some_and(|expected| expected != body_checksum.finish())
+    {
+        return Err(HawDBError::Storage(
+            "streamed source checksum mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn streamed_frame_preserves_owned_wire_bytes_and_checksum() {
     let document = SearchDocument {

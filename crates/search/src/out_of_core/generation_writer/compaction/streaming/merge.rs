@@ -31,6 +31,7 @@ struct Capture<'a> {
     memory: &'a BuildMemory,
     task: &'a RuntimeTaskContext,
     content_segment_id: u64,
+    external_embeddings: std::collections::BTreeMap<String, Vec<f32>>,
     documents: usize,
     spool_bytes: &'a mut u64,
     body_bytes: u64,
@@ -54,10 +55,15 @@ impl selected_body::Consumer for Capture<'_> {
         Ok(())
     }
 
-    fn finish(&mut self, receipt: selected_body::Receipt) -> Result<()> {
+    fn finish(&mut self, mut receipt: selected_body::Receipt) -> Result<()> {
         #[cfg(test)]
         super::stop_after::copied();
         checkpoint(self.task)?;
+        if receipt.header.header.embedding.is_none()
+            && let Some(embedding) = self.external_embeddings.remove(&receipt.header.header.id)
+        {
+            receipt.header.header.embedding = Some(embedding);
+        }
         let bytes = streamed::record_len(receipt.header.header(), receipt.body_bytes)?
             .checked_add(16)
             .ok_or_else(|| HawDBError::Storage("compaction spool size overflow".into()))?;
@@ -170,12 +176,22 @@ pub(super) fn copy(
             memory,
             task,
             content_segment_id: artifact.content_segment_id,
+            external_embeddings: std::collections::BTreeMap::new(),
             documents: 0,
             spool_bytes: &mut spool_bytes,
             body_bytes: 0,
         };
         for segment in &artifact.descriptor.segments {
             checkpoint(task)?;
+            capture.external_embeddings.clear();
+            if artifact.vector_storage.is_deduplicated() {
+                capture.external_embeddings = artifact.read_external_embeddings_by_ids(
+                    segment,
+                    reader.manifest.embedding_dimension,
+                    None,
+                    Some(task),
+                )?;
+            }
             let range = segment.payload_range.ok_or_else(|| {
                 HawDBError::Storage("compaction source has no payload range".into())
             })?;

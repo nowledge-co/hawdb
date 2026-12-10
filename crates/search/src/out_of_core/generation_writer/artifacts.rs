@@ -83,6 +83,7 @@ pub(super) struct SegmentArtifactBuilder<'a> {
     metadata_offset: u64,
     vector_offset: u64,
     next_vector_ordinal: u64,
+    id_only_vectors: bool,
     next_document_ordinal: u64,
     descriptor_working_bytes: u64,
     peak_segment_document_count: usize,
@@ -198,6 +199,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             metadata_offset: 0,
             vector_offset: 0,
             next_vector_ordinal: 0,
+            id_only_vectors: false,
             next_document_ordinal: 0,
             descriptor_working_bytes: 0,
             peak_segment_document_count: 0,
@@ -207,6 +209,11 @@ impl<'a> SegmentArtifactBuilder<'a> {
             layout_memory,
             failed: false,
         })
+    }
+
+    pub(super) fn with_id_only_vectors(mut self, id_only_vectors: bool) -> Self {
+        self.id_only_vectors = id_only_vectors;
+        self
     }
 
     #[cfg(test)]
@@ -349,6 +356,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             SegmentKind::Documents,
             Some(&self.task),
         )?;
+        let omit_embeddings = self.options.storage_format.uses_deduplicated_vectors();
         let (document_length, checksum) =
             match super::super::content_blocks::written_content_encoding() {
                 super::super::content_blocks::ContentEncoding::Blocks1 => {
@@ -357,6 +365,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
                         &document_encoding,
                         self.options.max_segment_uncompressed_bytes.get(),
                         self.options.max_segment_compressed_bytes.get(),
+                        omit_embeddings,
                         &self.memory,
                         &self.task,
                     )?
@@ -387,20 +396,41 @@ impl<'a> SegmentArtifactBuilder<'a> {
             .ok_or_else(|| HawDBError::Storage("search generation payload overflow".to_string()))?;
 
         let vector_ordinal_base = self.next_vector_ordinal;
-        let metadata_payload = self.encode_segment_payload(
-            segment_id,
-            SegmentKind::Metadata {
-                vector_ordinal_base,
-            },
-        )?;
-        let metadata = append_sidecar_payload_with_context(
-            &mut self.metadata_file,
-            &mut self.metadata_offset,
-            metadata_payload.as_ref(),
-            self.documents.len(),
-            Some(&self.task),
-        )?;
-        drop(metadata_payload);
+        let metadata = if self.options.storage_format.uses_metadata_blocks() {
+            let (metadata_payload, header_index_checksum) =
+                super::super::metadata_blocks::encode_segment(
+                    &self.documents,
+                    vector_ordinal_base,
+                    self.options.max_segment_uncompressed_bytes.get(),
+                    self.options.max_segment_compressed_bytes.get(),
+                    Some(&self.task),
+                )?;
+            let mut range = append_sidecar_payload_with_context(
+                &mut self.metadata_file,
+                &mut self.metadata_offset,
+                &metadata_payload,
+                self.documents.len(),
+                Some(&self.task),
+            )?;
+            range.checksum = header_index_checksum;
+            range
+        } else {
+            let metadata_payload = self.encode_segment_payload(
+                segment_id,
+                SegmentKind::Metadata {
+                    vector_ordinal_base,
+                },
+            )?;
+            let range = append_sidecar_payload_with_context(
+                &mut self.metadata_file,
+                &mut self.metadata_offset,
+                metadata_payload.as_ref(),
+                self.documents.len(),
+                Some(&self.task),
+            )?;
+            drop(metadata_payload);
+            range
+        };
         let postings = match self.encode_postings()? {
             Some(encoded) => Some(append_sidecar_payload_with_context(
                 &mut self.metadata_file,
@@ -500,13 +530,14 @@ impl<'a> SegmentArtifactBuilder<'a> {
             .max_segment_uncompressed_bytes
             .get()
             .min(self.options.max_segment_compressed_bytes.get());
-        postings::encode(
+        postings::encode_with_format(
             &self.documents,
             Some(postings::EncodeAdmission {
                 scratch: &self.memory.spool,
                 payload: &self.memory.retained,
             }),
             limit,
+            self.options.storage_format.uses_metadata_blocks(),
             || checkpoint(&self.task),
         )
     }
@@ -530,7 +561,11 @@ impl<'a> SegmentArtifactBuilder<'a> {
                 rows.push((header.id, embedding));
             }
         }
-        let length = super::super::vector_segment::encoded_len(rows.len(), id_bytes, dimension)?;
+        let length = if self.id_only_vectors {
+            super::super::vector_segment::encoded_len_id_only(rows.len(), id_bytes)?
+        } else {
+            super::super::vector_segment::encoded_len(rows.len(), id_bytes, dimension)?
+        };
         let limit = self
             .options
             .max_segment_uncompressed_bytes
@@ -544,7 +579,15 @@ impl<'a> SegmentArtifactBuilder<'a> {
         let mut payload_memory = self.memory.retained.reserve(0)?;
         let mut payload = Vec::new();
         reserve_capacity(&mut payload, length, &mut payload_memory)?;
-        super::super::vector_segment::encode_into(&rows, &mut payload, || checkpoint(&self.task))?;
+        if self.id_only_vectors {
+            super::super::vector_segment::encode_id_only_into(&rows, &mut payload, || {
+                checkpoint(&self.task)
+            })?;
+        } else {
+            super::super::vector_segment::encode_into(&rows, &mut payload, || {
+                checkpoint(&self.task)
+            })?;
+        }
         if payload.len() != length {
             return Err(HawDBError::Storage(
                 "search vector segment encoding did not match its admitted length".into(),

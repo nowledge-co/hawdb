@@ -1,0 +1,1065 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+//! Block-framed binary metadata sidecar segments (`HDMBLK01`, `metadata_encoding: "blocks1"`).
+//!
+//! Legacy `stream1` metadata sidecars store 2x hex-expanded TSV lines inside one
+//! monolithic `HAWDB_COMPRESSED_V1` zstd stream per segment, forcing full-segment
+//! decompression even for a single hit lookup and a 16x upfront memory reservation
+//! in BM25 text-seed filtering.
+//!
+//! `blocks1` frames each segment's metadata documents as raw UTF-8 binary records
+//! inside independently checksummed blocks behind a small binary index:
+//!
+//! ```text
+//! segment := header (64) | index (index_len) | block[0] .. block[n-1]
+//! header  := magic "HDMBLK01" (8)
+//!          | layout_version u16 = 1
+//!          | flags u8 = 0
+//!          | reserved_u8 u8 = 0
+//!          | block_count u32
+//!          | document_count u32
+//!          | index_len u32
+//!          | uncompressed_len u64
+//!          | reserved [u8; 32] = 0
+//! entry   := compressed_len u32 | uncompressed_len u32
+//!          | compressed_crc32c u32 | uncompressed_crc32c u32
+//!          | document_count u32 | first_doc_index u32
+//!          | codec u8 (0 = raw, 1 = zstd level 3) | pad [u8; 3] = 0
+//!          | first_id_len u32 | last_id_len u32 | first_id | last_id
+//! record  := id_len u32 | has_vector u8 | vector_ordinal u64 | metadata_count u32
+//!          | id | metadata_count * (key_len u32 | val_len u32 | key | val)
+//! ```
+//!
+//! All integers are little-endian. `SearchOutOfCoreRange.checksum` covers
+//! `CRC32C(header || index)`, forming a 2-level integrity tree over every
+//! block's compressed and uncompressed CRC32C. Selective lookups read and verify
+//! only the matching block(s), and per-block adaptive compression skips zstd on
+//! tiny or incompressible blocks.
+
+use super::metadata_query::MetadataVisit;
+use super::*;
+use crate::build_memory::{checked_add as add, MAP_ENTRY_BYTES};
+use crate::document_encoding::HeaderSource;
+use crate::lexical_projection::QueryContext;
+use crate::SEARCH_COMPRESSION_LEVEL;
+use hawdb_core::{RuntimeTaskContext, StorageFormatError, SEARCH_PROJECTION_MANIFEST_FORMAT};
+use hawdb_executor::QueryMemoryAccount;
+use hawdb_integrity::Crc32cHasher;
+use hawdb_storage::compression::FrameEncoder;
+use std::io::Write;
+
+pub(super) const MAGIC: &[u8; 8] = b"HDMBLK01";
+pub(super) const LAYOUT_VERSION: u16 = 1;
+const CODEC_RAW: u8 = 0;
+const CODEC_ZSTD: u8 = 1;
+const HEADER_BYTES: usize = 64;
+const ENTRY_FIXED_BYTES: usize = 36;
+const RECORD_PREFIX_BYTES: usize = 17;
+const PAIR_PREFIX_BYTES: usize = 8;
+const BLOCK_TARGET_BYTES: usize = 16 * 1024;
+/// Require a worthwhile compression win before paying zstd decode cost on reads.
+const MIN_ZSTD_SAVINGS_BYTES: usize = 64;
+const INDEX_PREFETCH_BYTES: usize = 4 * 1024;
+
+/// How a metadata sidecar artifact frames its descriptor segments and postings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MetadataEncoding {
+    /// Legacy `HAWDB_COMPRESSED_V1` hex-TSV metadata + `HDPOST02` postings.
+    #[default]
+    Stream1,
+    /// Block-framed binary `HDMBLK01` metadata + compact `HDPOST03` postings.
+    Blocks1,
+}
+
+impl MetadataEncoding {
+    pub(super) fn is_stream1(&self) -> bool {
+        *self == Self::Stream1
+    }
+}
+
+fn invalid(reason: impl std::fmt::Display) -> HawDBError {
+    HawDBError::Storage(format!("search metadata blocks {reason}"))
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut hasher = Crc32cHasher::new();
+    hasher.update(bytes);
+    hasher.finish_u32()
+}
+
+fn crc32c_u64(bytes: &[u8]) -> u64 {
+    crate::checksum_bytes(bytes)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+}
+
+fn checked_u32(value: usize) -> Result<u32> {
+    u32::try_from(value).map_err(|_| invalid("length exceeds u32"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Header {
+    block_count: u32,
+    document_count: u32,
+    index_len: u32,
+    uncompressed_len: u64,
+}
+
+impl Header {
+    fn encode(&self) -> [u8; HEADER_BYTES] {
+        let mut bytes = [0u8; HEADER_BYTES];
+        bytes[..8].copy_from_slice(MAGIC);
+        bytes[8..10].copy_from_slice(&LAYOUT_VERSION.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.block_count.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.document_count.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.index_len.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.uncompressed_len.to_le_bytes());
+        bytes
+    }
+
+    fn declared_index_len(bytes: &[u8]) -> Result<usize> {
+        if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
+            return Err(invalid("header is missing"));
+        }
+        Ok(u32_at(bytes, 20) as usize)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let refuse = |feature: &'static str, tag: u64| {
+            HawDBError::UnsupportedStorageFormat(StorageFormatError::UnsupportedFeature {
+                format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                feature,
+                tag,
+            })
+        };
+        if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
+            return Err(invalid("header is missing"));
+        }
+        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if version == 0 {
+            return Err(invalid("layout version 0 is invalid"));
+        }
+        if version > LAYOUT_VERSION {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::UnsupportedVersion {
+                    format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    found: version,
+                    supported: LAYOUT_VERSION,
+                },
+            ));
+        }
+        if bytes[10] != 0 {
+            return Err(refuse("search metadata block flags", u64::from(bytes[10])));
+        }
+        if bytes[11] != 0 {
+            return Err(refuse(
+                "search metadata block reserved byte",
+                u64::from(bytes[11]),
+            ));
+        }
+        if let Some(at) = bytes[32..HEADER_BYTES].iter().position(|byte| *byte != 0) {
+            return Err(refuse(
+                "search metadata block reserved field",
+                (32 + at) as u64,
+            ));
+        }
+        Ok(Self {
+            block_count: u32_at(bytes, 12),
+            document_count: u32_at(bytes, 16),
+            index_len: u32_at(bytes, 20),
+            uncompressed_len: u64_at(bytes, 24),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BlockEntry {
+    pub(super) offset: u64,
+    pub(super) compressed_len: u32,
+    pub(super) uncompressed_len: u32,
+    pub(super) compressed_crc: u32,
+    pub(super) uncompressed_crc: u32,
+    pub(super) document_count: u32,
+    pub(super) first_doc_index: u32,
+    pub(super) codec: u8,
+    pub(super) first_id: String,
+    pub(super) last_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MetadataIndex {
+    header: Header,
+    pub(super) entries: Vec<BlockEntry>,
+}
+
+impl MetadataIndex {
+    pub(super) fn find_block_by_id(&self, id: &str) -> Option<usize> {
+        let pos = self
+            .entries
+            .partition_point(|entry| entry.last_id.as_str() < id);
+        let entry = self.entries.get(pos)?;
+        (entry.first_id.as_str() <= id && id <= entry.last_id.as_str()).then_some(pos)
+    }
+
+    fn find_block_by_doc_index(&self, doc_index: usize) -> Option<usize> {
+        let doc_index = u32::try_from(doc_index).ok()?;
+        let pos = self
+            .entries
+            .partition_point(|entry| entry.first_doc_index + entry.document_count <= doc_index);
+        let entry = self.entries.get(pos)?;
+        (entry.first_doc_index <= doc_index
+            && doc_index < entry.first_doc_index + entry.document_count)
+            .then_some(pos)
+    }
+}
+
+fn encoded_record_len(header: crate::document_encoding::Header<'_>) -> Result<usize> {
+    let mut len = add(RECORD_PREFIX_BYTES, header.id.len())?;
+    for (key, value) in header.metadata {
+        len = add(len, add(PAIR_PREFIX_BYTES, add(key.len(), value.len())?)?)?;
+    }
+    Ok(len)
+}
+
+fn write_record(
+    output: &mut Vec<u8>,
+    header: crate::document_encoding::Header<'_>,
+    vector_ordinal: Option<u64>,
+) -> Result<()> {
+    output.extend_from_slice(&checked_u32(header.id.len())?.to_le_bytes());
+    output.push(u8::from(vector_ordinal.is_some()));
+    output.extend_from_slice(&vector_ordinal.unwrap_or(0).to_le_bytes());
+    output.extend_from_slice(&checked_u32(header.metadata.len())?.to_le_bytes());
+    output.extend_from_slice(header.id.as_bytes());
+    for (key, value) in header.metadata {
+        output.extend_from_slice(&checked_u32(key.len())?.to_le_bytes());
+        output.extend_from_slice(&checked_u32(value.len())?.to_le_bytes());
+        output.extend_from_slice(key.as_bytes());
+        output.extend_from_slice(value.as_bytes());
+    }
+    Ok(())
+}
+
+/// Encodes one segment's metadata documents into an `HDMBLK01` block-framed
+/// payload and returns `(payload, header_index_checksum)`.
+pub(super) fn encode_segment<D: HeaderSource>(
+    documents: &[D],
+    vector_ordinal_base: u64,
+    max_uncompressed_bytes: u64,
+    max_compressed_bytes: u64,
+    task: Option<&RuntimeTaskContext>,
+) -> Result<(Vec<u8>, u64)> {
+    if documents.is_empty() {
+        return Err(invalid("cannot encode an empty metadata segment"));
+    }
+    if let Some(task) = task {
+        crate::build_control::checkpoint(task)?;
+    }
+    // Plan block boundaries from exact binary record lengths.
+    let mut plan: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut block_bytes = 0usize;
+    let mut total_uncompressed = 0u64;
+    let mut previous_id: Option<&str> = None;
+    for (index, doc) in documents.iter().enumerate() {
+        if index.is_multiple_of(64)
+            && let Some(task) = task
+        {
+            crate::build_control::checkpoint(task)?;
+        }
+        let header = doc.header();
+        if previous_id.is_some_and(|prev| prev >= header.id) {
+            return Err(invalid("document IDs are not strictly increasing"));
+        }
+        previous_id = Some(header.id);
+        let len = encoded_record_len(header)?;
+        total_uncompressed = total_uncompressed
+            .checked_add(len as u64)
+            .filter(|total| *total <= max_uncompressed_bytes)
+            .ok_or_else(|| invalid("segment exceeds uncompressed metadata limit"))?;
+        if index != start && block_bytes.saturating_add(len) > BLOCK_TARGET_BYTES {
+            plan.push((start, index, block_bytes));
+            start = index;
+            block_bytes = 0;
+        }
+        block_bytes = add(block_bytes, len)?;
+    }
+    plan.push((start, documents.len(), block_bytes));
+
+    let mut index_len = 0usize;
+    for &(first, end, _) in &plan {
+        let first_id = documents[first].header().id;
+        let last_id = documents[end - 1].header().id;
+        index_len = add(
+            index_len,
+            add(ENTRY_FIXED_BYTES, add(first_id.len(), last_id.len())?)?,
+        )?;
+    }
+
+    let mut frame_encoder: Option<FrameEncoder> = None;
+    let mut raw_block = Vec::new();
+    let mut compressed_blocks = Vec::new();
+    let mut entries = Vec::with_capacity(plan.len());
+    let mut next_vector_ordinal = vector_ordinal_base;
+    let mut block_offset = (HEADER_BYTES + index_len) as u64;
+
+    for &(first, end, expected_len) in &plan {
+        if let Some(task) = task {
+            crate::build_control::checkpoint(task)?;
+        }
+        raw_block.clear();
+        raw_block.reserve(expected_len.saturating_sub(raw_block.capacity()));
+        for doc in &documents[first..end] {
+            let header = doc.header();
+            let ordinal = if header.embedding.is_some() {
+                let current = next_vector_ordinal;
+                next_vector_ordinal = next_vector_ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("vector ordinal overflow"))?;
+                Some(current)
+            } else {
+                None
+            };
+            write_record(&mut raw_block, header, ordinal)?;
+        }
+        if raw_block.len() != expected_len {
+            return Err(invalid("encoded block size disagreed with plan"));
+        }
+        let uncompressed_crc = crc32c(&raw_block);
+        let (codec, block_payload) = compress_block_if_worthwhile(&raw_block, &mut frame_encoder)?;
+        let compressed_crc = if codec == CODEC_RAW {
+            uncompressed_crc
+        } else {
+            crc32c(&block_payload)
+        };
+        let compressed_len = checked_u32(block_payload.len())?;
+        let uncompressed_len = checked_u32(raw_block.len())?;
+        let first_id = documents[first].header().id.to_owned();
+        let last_id = documents[end - 1].header().id.to_owned();
+        entries.push(BlockEntry {
+            offset: block_offset,
+            compressed_len,
+            uncompressed_len,
+            compressed_crc,
+            uncompressed_crc,
+            document_count: checked_u32(end - first)?,
+            first_doc_index: checked_u32(first)?,
+            codec,
+            first_id,
+            last_id,
+        });
+        block_offset = block_offset
+            .checked_add(u64::from(compressed_len))
+            .ok_or_else(|| invalid("segment size overflow"))?;
+        compressed_blocks.extend_from_slice(&block_payload);
+    }
+
+    let total_len = HEADER_BYTES + index_len + compressed_blocks.len();
+    if total_len as u64 > max_compressed_bytes {
+        return Err(invalid("segment exceeds compressed metadata limit"));
+    }
+
+    let header = Header {
+        block_count: checked_u32(entries.len())?,
+        document_count: checked_u32(documents.len())?,
+        index_len: checked_u32(index_len)?,
+        uncompressed_len: total_uncompressed,
+    };
+    let mut output = Vec::with_capacity(total_len);
+    output.extend_from_slice(&header.encode());
+    for entry in &entries {
+        output.extend_from_slice(&entry.compressed_len.to_le_bytes());
+        output.extend_from_slice(&entry.uncompressed_len.to_le_bytes());
+        output.extend_from_slice(&entry.compressed_crc.to_le_bytes());
+        output.extend_from_slice(&entry.uncompressed_crc.to_le_bytes());
+        output.extend_from_slice(&entry.document_count.to_le_bytes());
+        output.extend_from_slice(&entry.first_doc_index.to_le_bytes());
+        output.push(entry.codec);
+        output.extend_from_slice(&[0u8; 3]);
+        output.extend_from_slice(&checked_u32(entry.first_id.len())?.to_le_bytes());
+        output.extend_from_slice(&checked_u32(entry.last_id.len())?.to_le_bytes());
+        output.extend_from_slice(entry.first_id.as_bytes());
+        output.extend_from_slice(entry.last_id.as_bytes());
+    }
+    debug_assert_eq!(output.len(), HEADER_BYTES + index_len);
+    let checksum = crc32c_u64(&output[..HEADER_BYTES + index_len]);
+    output.extend_from_slice(&compressed_blocks);
+    debug_assert_eq!(output.len(), total_len);
+    Ok((output, checksum))
+}
+
+fn compress_block_if_worthwhile(
+    raw: &[u8],
+    encoder: &mut Option<FrameEncoder>,
+) -> Result<(u8, Vec<u8>)> {
+    if raw.len() < MIN_ZSTD_SAVINGS_BYTES * 2 {
+        return Ok((CODEC_RAW, raw.to_vec()));
+    }
+    if encoder.is_none() {
+        *encoder = Some(
+            FrameEncoder::new(SEARCH_COMPRESSION_LEVEL)
+                .map_err(|error| invalid(format!("zstd encoder init failed: {error}")))?,
+        );
+    }
+    let frame_encoder = encoder.as_mut().expect("initialized above");
+    let compressed = (|| -> std::io::Result<Vec<u8>> {
+        let mut writer = frame_encoder.frame(Some(raw.len() as u64), Vec::new())?;
+        writer.write_all(raw)?;
+        writer.finish()
+    })();
+    match compressed {
+        Ok(packed)
+            if raw.len().saturating_sub(packed.len()) >= MIN_ZSTD_SAVINGS_BYTES
+                && packed.len().saturating_mul(20) <= raw.len().saturating_mul(17) =>
+        {
+            Ok((CODEC_ZSTD, packed))
+        }
+        Ok(_) => Ok((CODEC_RAW, raw.to_vec())),
+        Err(_) => {
+            *encoder = None;
+            Ok((CODEC_RAW, raw.to_vec()))
+        }
+    }
+}
+
+fn read_range_bytes(
+    artifact: &SearchOutOfCoreSegmentReader,
+    offset: u64,
+    len: usize,
+    context: Option<QueryContext<'_>>,
+) -> Result<Vec<u8>> {
+    let mut buffer = vec![0u8; len];
+    if let Some(context) = context {
+        context.checkpoint()?;
+        crate::build_memory::read::QueryFileRange {
+            file: &artifact.metadata_payload,
+            expected_length: Some(artifact.metadata_payload_length),
+            offset,
+            remaining: len as u64,
+            context,
+            require_execution: true,
+        }
+        .read_exact_positioned(&mut buffer)?;
+    } else {
+        read_search_range(&artifact.metadata_payload, offset, &mut buffer)?;
+    }
+    Ok(buffer)
+}
+
+/// Reads and CRC-verifies the `HDMBLK01` header and index for one segment.
+pub(super) fn read_index(
+    artifact: &SearchOutOfCoreSegmentReader,
+    segment: &SearchSegmentDescriptorEntry,
+    range: SearchOutOfCoreRange,
+    metrics: &mut SearchOutOfCoreMetrics,
+    context: Option<QueryContext<'_>>,
+) -> Result<MetadataIndex> {
+    if range.length < HEADER_BYTES as u64 {
+        return Err(invalid("segment is shorter than its header"));
+    }
+    let initial_len = usize::try_from(
+        range
+            .length
+            .min((HEADER_BYTES + INDEX_PREFETCH_BYTES) as u64),
+    )
+    .map_err(|_| invalid("index prefetch overflow"))?;
+    let mut head_bytes = read_range_bytes(artifact, range.offset, initial_len, context)?;
+    let declared_index_len = Header::declared_index_len(&head_bytes)?;
+    let frame_len = HEADER_BYTES
+        .checked_add(declared_index_len)
+        .ok_or_else(|| invalid("header + index length overflow"))?;
+    if frame_len as u64 > range.length {
+        return Err(invalid("index extends beyond segment range"));
+    }
+    if frame_len > head_bytes.len() {
+        let extra_len = frame_len - head_bytes.len();
+        let extra = read_range_bytes(
+            artifact,
+            range.offset + head_bytes.len() as u64,
+            extra_len,
+            context,
+        )?;
+        head_bytes.extend_from_slice(&extra);
+    }
+    metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
+    metrics.segment_bytes_read = metrics.segment_bytes_read.saturating_add(frame_len as u64);
+    metrics.metadata_segment_bytes_read = metrics
+        .metadata_segment_bytes_read
+        .saturating_add(frame_len as u64);
+
+    let frame = &head_bytes[..frame_len];
+    if crc32c_u64(frame) != range.checksum {
+        return Err(invalid("header/index checksum mismatch"));
+    }
+    let header = Header::decode(frame)?;
+    if header.document_count as usize != segment.document_count
+        || header.document_count as usize != range.entry_count
+        || header.block_count == 0
+    {
+        return Err(invalid("header document or block count mismatch"));
+    }
+
+    let mut entries = Vec::with_capacity(header.block_count as usize);
+    let mut at = HEADER_BYTES;
+    let mut block_offset = frame_len as u64;
+    let mut doc_total = 0u32;
+    let mut uncompressed_total = 0u64;
+    let mut previous_last: Option<String> = None;
+    for _ in 0..header.block_count {
+        if at + ENTRY_FIXED_BYTES > frame_len {
+            return Err(invalid("index entry is truncated"));
+        }
+        let compressed_len = u32_at(frame, at);
+        let uncompressed_len = u32_at(frame, at + 4);
+        let compressed_crc = u32_at(frame, at + 8);
+        let uncompressed_crc = u32_at(frame, at + 12);
+        let document_count = u32_at(frame, at + 16);
+        let first_doc_index = u32_at(frame, at + 20);
+        let codec = frame[at + 24];
+        if frame[at + 25..at + 28] != [0, 0, 0] {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::UnsupportedFeature {
+                    format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    feature: "search metadata block entry flags",
+                    tag: u64::from(u32_at(frame, at + 24) >> 8),
+                },
+            ));
+        }
+        if codec != CODEC_RAW && codec != CODEC_ZSTD {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::UnsupportedFeature {
+                    format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    feature: "search metadata block codec",
+                    tag: u64::from(codec),
+                },
+            ));
+        }
+        let first_id_len = u32_at(frame, at + 28) as usize;
+        let last_id_len = u32_at(frame, at + 32) as usize;
+        at += ENTRY_FIXED_BYTES;
+        if at + first_id_len + last_id_len > frame_len {
+            return Err(invalid("index entry IDs are truncated"));
+        }
+        let first_id = std::str::from_utf8(&frame[at..at + first_id_len])
+            .map_err(|_| invalid("index first_id is not UTF-8"))?
+            .to_owned();
+        at += first_id_len;
+        let last_id = std::str::from_utf8(&frame[at..at + last_id_len])
+            .map_err(|_| invalid("index last_id is not UTF-8"))?
+            .to_owned();
+        at += last_id_len;
+        if document_count == 0
+            || first_doc_index != doc_total
+            || first_id > last_id
+            || previous_last
+                .as_deref()
+                .is_some_and(|prev| prev >= first_id.as_str())
+        {
+            return Err(invalid("index block bounds or ordering are invalid"));
+        }
+        previous_last = Some(last_id.clone());
+        doc_total = doc_total
+            .checked_add(document_count)
+            .ok_or_else(|| invalid("index document count overflow"))?;
+        uncompressed_total = uncompressed_total
+            .checked_add(u64::from(uncompressed_len))
+            .ok_or_else(|| invalid("index uncompressed length overflow"))?;
+        entries.push(BlockEntry {
+            offset: block_offset,
+            compressed_len,
+            uncompressed_len,
+            compressed_crc,
+            uncompressed_crc,
+            document_count,
+            first_doc_index,
+            codec,
+            first_id,
+            last_id,
+        });
+        block_offset = block_offset
+            .checked_add(u64::from(compressed_len))
+            .ok_or_else(|| invalid("block offset overflow"))?;
+    }
+    if at != frame_len
+        || block_offset != range.length
+        || doc_total != header.document_count
+        || uncompressed_total != header.uncompressed_len
+        || entries.first().map(|e| e.first_id.as_str()) != Some(segment.first_document_id.as_str())
+        || entries.last().map(|e| e.last_id.as_str()) != Some(segment.last_document_id.as_str())
+    {
+        return Err(invalid("index does not tile its segment bounds"));
+    }
+    Ok(MetadataIndex { header, entries })
+}
+
+/// Reads, CRC-verifies, and decodes one metadata block.
+pub(super) fn read_block(
+    artifact: &SearchOutOfCoreSegmentReader,
+    range: SearchOutOfCoreRange,
+    entry: &BlockEntry,
+    max_uncompressed_bytes: u64,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+) -> Result<Vec<u8>> {
+    if u64::from(entry.uncompressed_len) > max_uncompressed_bytes {
+        return Err(invalid("block exceeds max uncompressed metadata limit"));
+    }
+    let compressed_len = entry.compressed_len as usize;
+    let uncompressed_len = entry.uncompressed_len as usize;
+    let reserve_bytes = if entry.codec == CODEC_RAW {
+        compressed_len
+    } else {
+        add(compressed_len, uncompressed_len)?
+    };
+    let _lease = memory
+        .map(|account| account.reserve(reserve_bytes))
+        .transpose()?;
+    let payload = read_range_bytes(
+        artifact,
+        range.offset + entry.offset,
+        compressed_len,
+        context,
+    )?;
+    metrics.segment_range_reads = metrics.segment_range_reads.saturating_add(1);
+    metrics.segment_bytes_read = metrics
+        .segment_bytes_read
+        .saturating_add(compressed_len as u64);
+    metrics.metadata_segment_bytes_read = metrics
+        .metadata_segment_bytes_read
+        .saturating_add(compressed_len as u64);
+    if crc32c(&payload) != entry.compressed_crc {
+        return Err(invalid("block compressed checksum mismatch"));
+    }
+    let decoded = match entry.codec {
+        CODEC_RAW => {
+            if payload.len() != uncompressed_len {
+                return Err(invalid("raw block length mismatch"));
+            }
+            payload
+        }
+        CODEC_ZSTD => {
+            let mut decoded = Vec::with_capacity(uncompressed_len);
+            let mut decoder = hawdb_storage::compression::Decoder::new(payload.as_slice())
+                .map_err(|error| invalid(format!("block zstd decode init failed: {error}")))?;
+            std::io::Read::take(&mut decoder, u64::from(entry.uncompressed_len) + 1)
+                .read_to_end(&mut decoded)
+                .map_err(|error| invalid(format!("block zstd decode failed: {error}")))?;
+            if decoded.len() != uncompressed_len {
+                return Err(invalid("decompressed block length mismatch"));
+            }
+            decoded
+        }
+        other => {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                StorageFormatError::UnsupportedFeature {
+                    format: SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    feature: "search metadata block codec",
+                    tag: u64::from(other),
+                },
+            ));
+        }
+    };
+    if crc32c(&decoded) != entry.uncompressed_crc {
+        return Err(invalid("block uncompressed checksum mismatch"));
+    }
+    metrics.peak_metadata_segment_bytes = metrics
+        .peak_metadata_segment_bytes
+        .max(decoded.len() as u64);
+    Ok(decoded)
+}
+
+fn parse_block_records(
+    block: &[u8],
+    entry: &BlockEntry,
+    keys: Option<&crate::MetadataKeys>,
+    selected_local: Option<&[usize]>,
+    memory: Option<&QueryMemoryAccount>,
+    mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    let mut at = 0usize;
+    let mut count = 0u32;
+    let mut previous_id: Option<&str> = None;
+    let mut selected_pos = 0usize;
+    while at < block.len() {
+        if at + RECORD_PREFIX_BYTES > block.len() {
+            return Err(invalid("record header is truncated"));
+        }
+        let id_len = u32_at(block, at) as usize;
+        let has_vector = block[at + 4];
+        if has_vector > 1 {
+            return Err(invalid("record has invalid vector flag"));
+        }
+        let vector_ordinal = u64_at(block, at + 5);
+        let metadata_count = u32_at(block, at + 13) as usize;
+        at += RECORD_PREFIX_BYTES;
+        if at + id_len > block.len() {
+            return Err(invalid("record id is truncated"));
+        }
+        let id = std::str::from_utf8(&block[at..at + id_len])
+            .map_err(|_| invalid("record id is not UTF-8"))?;
+        at += id_len;
+        if (count == 0 && id != entry.first_id) || previous_id.is_some_and(|prev| prev >= id) {
+            return Err(invalid("record bounds or ordering mismatch"));
+        }
+        previous_id = Some(id);
+
+        let local_index = count as usize;
+        let include = match selected_local {
+            Some(selected) => {
+                let matched = selected.get(selected_pos) == Some(&local_index);
+                if matched {
+                    selected_pos += 1;
+                }
+                matched
+            }
+            None => true,
+        };
+
+        let pairs_start = at;
+        let mut decode_bytes = if include {
+            add(size_of::<SearchMetadataDocument>(), id.len())?
+        } else {
+            0
+        };
+        for _ in 0..metadata_count {
+            if at + PAIR_PREFIX_BYTES > block.len() {
+                return Err(invalid("metadata pair header is truncated"));
+            }
+            let key_len = u32_at(block, at) as usize;
+            let val_len = u32_at(block, at + 4) as usize;
+            at += PAIR_PREFIX_BYTES;
+            let pair_end = at
+                .checked_add(key_len)
+                .and_then(|end| end.checked_add(val_len))
+                .ok_or_else(|| invalid("metadata pair length overflow"))?;
+            if pair_end > block.len() {
+                return Err(invalid("metadata pair payload is truncated"));
+            }
+            if include {
+                let key_str = std::str::from_utf8(&block[at..at + key_len])
+                    .map_err(|_| invalid("metadata key is not UTF-8"))?;
+                if keys.is_none_or(|allowed| allowed.contains_plain(key_str)) {
+                    decode_bytes =
+                        add(decode_bytes, add(add(key_len, val_len)?, MAP_ENTRY_BYTES)?)?;
+                }
+            }
+            at = pair_end;
+        }
+
+        if include {
+            let _doc_lease = memory
+                .map(|account| account.reserve(decode_bytes))
+                .transpose()?;
+            let mut metadata = BTreeMap::new();
+            let mut cursor = pairs_start;
+            for _ in 0..metadata_count {
+                let key_len = u32_at(block, cursor) as usize;
+                let val_len = u32_at(block, cursor + 4) as usize;
+                cursor += PAIR_PREFIX_BYTES;
+                let key_bytes = &block[cursor..cursor + key_len];
+                cursor += key_len;
+                let val_bytes = &block[cursor..cursor + val_len];
+                cursor += val_len;
+                let key = std::str::from_utf8(key_bytes)
+                    .map_err(|_| invalid("metadata key is not UTF-8"))?;
+                if keys.is_none_or(|allowed| allowed.contains_plain(key)) {
+                    let value = std::str::from_utf8(val_bytes)
+                        .map_err(|_| invalid("metadata value is not UTF-8"))?;
+                    metadata.insert(key.to_owned(), value.to_owned());
+                }
+            }
+            let document = SearchMetadataDocument {
+                id: id.to_owned(),
+                vector_ordinal: (has_vector == 1).then_some(vector_ordinal),
+                metadata,
+            };
+            visit(&document)?;
+        }
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid("block document count overflow"))?;
+    }
+    if count != entry.document_count
+        || previous_id != Some(entry.last_id.as_str())
+        || selected_local.is_some_and(|selected| selected_pos != selected.len())
+    {
+        return Err(invalid("block record count or bounds mismatch"));
+    }
+    Ok(())
+}
+
+/// Segment location and decode limit bundled for `HDMBLK01` readers.
+#[derive(Clone, Copy)]
+pub(super) struct SegmentRef<'a> {
+    pub(super) artifact: &'a SearchOutOfCoreSegmentReader,
+    pub(super) segment: &'a SearchSegmentDescriptorEntry,
+    pub(super) layout: &'a SearchOutOfCoreSegmentLayout,
+    pub(super) max_uncompressed_bytes: u64,
+}
+
+/// Visits selected (or all) metadata documents in an `HDMBLK01` segment.
+/// When `plan.selected_indexes()` is `Some`, only blocks containing selected
+/// document indexes are read and decompressed.
+pub(super) fn visit_segment(
+    target: SegmentRef<'_>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    context: QueryContext<'_>,
+    plan: MetadataVisit<'_>,
+    mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    let SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes,
+    } = target;
+    let range = layout.metadata;
+    let index = read_index(artifact, segment, range, metrics, Some(context))?;
+    let _ = index.header;
+    if let Some(selected) = plan.selected_indexes() {
+        let mut cursor = 0usize;
+        let mut local = Vec::new();
+        while cursor < selected.len() {
+            context.checkpoint()?;
+            let first_doc = selected[cursor];
+            let block_idx = index
+                .find_block_by_doc_index(first_doc)
+                .ok_or_else(|| invalid("selected document index out of range"))?;
+            let entry = &index.entries[block_idx];
+            let block_start = entry.first_doc_index as usize;
+            let block_end = block_start + entry.document_count as usize;
+            local.clear();
+            while cursor < selected.len() && selected[cursor] < block_end {
+                local.push(selected[cursor] - block_start);
+                cursor += 1;
+            }
+            let block = read_block(
+                artifact,
+                range,
+                entry,
+                max_uncompressed_bytes,
+                metrics,
+                Some(context.memory),
+                Some(context),
+            )?;
+            parse_block_records(
+                &block,
+                entry,
+                plan.keys(),
+                Some(&local),
+                Some(context.memory),
+                &mut visit,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let mut vector_count = 0usize;
+    for entry in &index.entries {
+        context.checkpoint()?;
+        let block = read_block(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            Some(context.memory),
+            Some(context),
+        )?;
+        parse_block_records(
+            &block,
+            entry,
+            plan.keys(),
+            None,
+            Some(context.memory),
+            |document| {
+                if let Some(ordinal) = document.vector_ordinal {
+                    if Some(ordinal) != layout.vector_ordinal_base.checked_add(vector_count as u64)
+                    {
+                        return Err(invalid("vector ordinals differ from layout"));
+                    }
+                    vector_count = add(vector_count, 1)?;
+                }
+                visit(document)
+            },
+        )?;
+    }
+    if vector_count != layout.vectors.entry_count {
+        return Err(invalid("vector count differs from layout"));
+    }
+    Ok(())
+}
+
+/// Reads only the specific documents in `ids` from an `HDMBLK01` segment,
+/// decompressing only the blocks that cover those IDs.
+pub(super) fn read_documents_by_ids(
+    target: SegmentRef<'_>,
+    ids: &BTreeSet<&str>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    context: Option<QueryContext<'_>>,
+    mut visit: impl FnMut(&SearchMetadataDocument) -> Result<()>,
+) -> Result<()> {
+    let SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes,
+    } = target;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let range = layout.metadata;
+    let index = read_index(artifact, segment, range, metrics, context)?;
+    let mut by_block: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+    for &id in ids {
+        let block_idx = index
+            .find_block_by_id(id)
+            .ok_or_else(|| invalid("requested document id is missing from metadata index"))?;
+        by_block.entry(block_idx).or_default().insert(id);
+    }
+    for (block_idx, wanted) in by_block {
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let entry = &index.entries[block_idx];
+        let block = read_block(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            memory,
+            context,
+        )?;
+        let mut matched = 0usize;
+        parse_block_records(&block, entry, None, None, memory, |document| {
+            if wanted.contains(document.id.as_str()) {
+                matched += 1;
+                visit(document)?;
+            }
+            Ok(())
+        })?;
+        if matched != wanted.len() {
+            return Err(invalid(
+                "requested document id is missing from metadata block",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads one block of an `HDMBLK01` segment containing `id` and returns all
+/// decoded documents in that block (bounded to ~16 KiB instead of the entire
+/// 128-doc segment), eliminating the 16x upfront reservation in text-seed reads.
+pub(super) fn read_block_for_id(
+    target: SegmentRef<'_>,
+    id: &str,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: &QueryMemoryAccount,
+    task: &RuntimeTaskContext,
+) -> Result<(
+    usize,
+    Vec<SearchMetadataDocument>,
+    hawdb_executor::QueryMemoryLease,
+)> {
+    let SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes,
+    } = target;
+    crate::query_control::checkpoint(task)?;
+    let range = layout.metadata;
+    let index = read_index(artifact, segment, range, metrics, None)?;
+    let block_idx = index
+        .find_block_by_id(id)
+        .ok_or_else(|| HawDBError::Storage(format!("text seed document {id} is missing")))?;
+    let entry = &index.entries[block_idx];
+    let retained_estimate = add(
+        entry.uncompressed_len as usize,
+        (entry.document_count as usize).saturating_mul(size_of::<SearchMetadataDocument>() + 128),
+    )?;
+    let lease = memory.reserve(retained_estimate)?;
+    let block = read_block(
+        artifact,
+        range,
+        entry,
+        max_uncompressed_bytes,
+        metrics,
+        Some(memory),
+        None,
+    )?;
+    let mut docs = Vec::with_capacity(entry.document_count as usize);
+    parse_block_records(&block, entry, None, None, Some(memory), |document| {
+        docs.push(SearchMetadataDocument {
+            id: document.id.clone(),
+            vector_ordinal: document.vector_ordinal,
+            metadata: document.metadata.clone(),
+        });
+        Ok(())
+    })?;
+    Ok((block_idx, docs, lease))
+}
+
+/// Reads all metadata documents in an `HDMBLK01` segment (for compatibility with
+/// callers expecting a complete `Vec<SearchMetadataDocument>`).
+pub(super) fn read_all_documents(
+    target: SegmentRef<'_>,
+    keys: Option<&crate::MetadataKeys>,
+    metrics: &mut SearchOutOfCoreMetrics,
+    memory: Option<&QueryMemoryAccount>,
+    task: Option<&RuntimeTaskContext>,
+) -> Result<Vec<SearchMetadataDocument>> {
+    let SegmentRef {
+        artifact,
+        segment,
+        layout,
+        max_uncompressed_bytes,
+    } = target;
+    let range = layout.metadata;
+    let index = read_index(artifact, segment, range, metrics, None)?;
+    let mut documents = Vec::with_capacity(index.header.document_count as usize);
+    let mut vector_count = 0usize;
+    for entry in &index.entries {
+        if let Some(task) = task {
+            crate::query_control::checkpoint(task)?;
+        }
+        let block = read_block(
+            artifact,
+            range,
+            entry,
+            max_uncompressed_bytes,
+            metrics,
+            memory,
+            None,
+        )?;
+        parse_block_records(&block, entry, keys, None, memory, |document| {
+            if let Some(ordinal) = document.vector_ordinal {
+                if Some(ordinal) != layout.vector_ordinal_base.checked_add(vector_count as u64) {
+                    return Err(invalid("vector ordinals differ from layout"));
+                }
+                vector_count = add(vector_count, 1)?;
+            }
+            documents.push(SearchMetadataDocument {
+                id: document.id.clone(),
+                vector_ordinal: document.vector_ordinal,
+                metadata: document.metadata.clone(),
+            });
+            Ok(())
+        })?;
+    }
+    if vector_count != layout.vectors.entry_count {
+        return Err(invalid("vector count differs from layout"));
+    }
+    Ok(documents)
+}

@@ -332,6 +332,46 @@ impl SearchOutOfCoreSegmentReader {
                 bytes = bytes.saturating_add(selected.bytes);
                 documents.extend(selected.documents);
             }
+            if wanted.embeddings && self.vector_storage.is_deduplicated() && !documents.is_empty() {
+                let wanted_ids: BTreeSet<&str> =
+                    documents.iter().map(|doc| doc.id.as_str()).collect();
+                let mut external = self.read_external_embeddings_by_ids(
+                    segment,
+                    self.embedding_dimension,
+                    Some(&wanted_ids),
+                    None,
+                )?;
+                let limit = config.max_hydrated_bytes.get();
+                for document in &mut documents {
+                    if document.embedding.is_none()
+                        && let Some(embedding) = external.remove(&document.id)
+                    {
+                        let vector_bytes = (embedding.len() * std::mem::size_of::<f32>()) as u64;
+                        let previous_used = hydrated_bytes.saturating_add(bytes);
+                        let total = previous_used.saturating_add(vector_bytes);
+                        if total > limit {
+                            return Err(ResourceBudgetError {
+                                resource: ResourceBudgetKind::MemoryBytes,
+                                scope: ResourceBudgetScope::Operator,
+                                owner: "search hydration".to_string(),
+                                memory_class: None,
+                                requested: vector_bytes,
+                                used: previous_used,
+                                budget: limit,
+                                budget_option: "SearchOutOfCoreConfig.max_hydrated_bytes",
+                                message: format!(
+                                    "search hydration requires {total} bytes, exceeding {limit}"
+                                ),
+                                retryable: false,
+                            }
+                            .into());
+                        }
+                        bytes = bytes.saturating_add(vector_bytes);
+                        peak = peak.max(bytes);
+                        document.embedding = Some(embedding);
+                    }
+                }
+            }
             Ok((documents, bytes))
         })();
         reads.record(metrics);

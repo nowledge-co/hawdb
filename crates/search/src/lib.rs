@@ -258,11 +258,13 @@ pub use out_of_core::{
     SearchOutOfCoreOutput, SearchOutOfCorePreparedGeneration, SearchOutOfCorePreparedUpdate,
     SearchOutOfCoreReader, SearchOutOfCoreRefreshReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
-    SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreUnorderedMutationWriter,
-    SearchOutOfCoreUnorderedReplacementWriter, SearchProjectionEpochAdvanceReport,
-    SearchProjectionSegmentCounts, SearchQueryError, SearchQueryResult, SearchRetainedOutput,
-    SearchStagingCleanupReport, SearchTextSeedOutput, SearchTextSeedReport,
-    SearchUnorderedMutationLimits, SearchUnorderedMutationReport, SearchVerifiedBody,
+    SearchOutOfCoreSegmentCompactionStopReason, SearchOutOfCoreStorageFormat,
+    SearchOutOfCoreUnorderedMutationWriter, SearchOutOfCoreUnorderedReplacementWriter,
+    SearchProjectionEpochAdvanceReport, SearchProjectionSegmentCounts, SearchQueryError,
+    SearchQueryResult, SearchRetainedOutput, SearchStagingCleanupReport,
+    SearchStorageMigrationOptions, SearchStorageMigrationReport, SearchTextSeedOutput,
+    SearchTextSeedReport, SearchUnorderedMutationLimits, SearchUnorderedMutationReport,
+    SearchVerifiedBody,
 };
 pub use resident_text_seed::SearchResidentTextSeedOutput;
 // These are internal ownership seams. Hosts continue to use the embedded facade.
@@ -8520,11 +8522,18 @@ fn encode_metadata(metadata: &BTreeMap<String, String>) -> String {
 /// The metadata keys a candidate filter reads, hex-encoded as stored, so a
 /// record's other pairs are skipped without being decoded (#1613).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MetadataKeys(BTreeSet<String>);
+pub(crate) struct MetadataKeys {
+    encoded: BTreeSet<String>,
+    plain: BTreeSet<String>,
+}
 
 impl MetadataKeys {
     pub(crate) fn contains(&self, encoded_key: &str) -> bool {
-        self.0.contains(encoded_key)
+        self.encoded.contains(encoded_key)
+    }
+
+    pub(crate) fn contains_plain(&self, key: &str) -> bool {
+        self.plain.contains(key)
     }
 
     /// Every key `predicates` read: a predicate reads the metadata entry of
@@ -8536,12 +8545,14 @@ impl MetadataKeys {
     pub(crate) fn for_predicate_iter<'a>(
         predicates: impl IntoIterator<Item = &'a SearchPredicate>,
     ) -> Self {
-        Self(
-            predicates
-                .into_iter()
-                .map(|predicate| encode_string(predicate.field().name()))
-                .collect(),
-        )
+        let mut encoded = BTreeSet::new();
+        let mut plain = BTreeSet::new();
+        for predicate in predicates {
+            let name = predicate.field().name();
+            encoded.insert(encode_string(name));
+            plain.insert(name.to_owned());
+        }
+        Self { encoded, plain }
     }
 }
 
@@ -8564,7 +8575,7 @@ pub(crate) fn decode_metadata_keys(
                 "invalid metadata pair: {pair}"
             )));
         };
-        if keys.0.contains(key) {
+        if keys.contains(key) {
             metadata.insert(decode_string(key)?, decode_string(value)?);
         }
     }

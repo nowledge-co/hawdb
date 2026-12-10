@@ -154,7 +154,7 @@ impl SearchOutOfCoreReader {
             task: &task,
             max_header_bytes: options.max_header_bytes.get(),
         };
-        let receipt = hydration::read_validated(
+        let mut receipt = hydration::read_validated(
             hydration::RangeReader {
                 file: &artifact.payload,
                 offset: range.offset,
@@ -175,6 +175,18 @@ impl SearchOutOfCoreReader {
                 )
             },
         )?;
+        if receipt.header.embedding.is_none() && artifact.vector_storage.is_deduplicated() {
+            let wanted = BTreeSet::from([candidate.scores.id.as_str()]);
+            let mut external = artifact.read_external_embeddings_by_ids(
+                route.segment,
+                self.manifest.embedding_dimension,
+                Some(&wanted),
+                Some(&task),
+            )?;
+            if let Some(embedding) = external.remove(&candidate.scores.id) {
+                receipt.header.header.embedding = Some(embedding);
+            }
+        }
         file.seek(SeekFrom::Start(0))?;
         checkpoint(&task)?;
         Ok(SearchVerifiedBody {

@@ -353,7 +353,13 @@ mod content_blocks;
 pub use content_blocks::SearchContentVerificationReport;
 mod generation_writer;
 mod hydration;
+mod metadata_blocks;
 mod metadata_query;
+mod migration;
+use migration::VectorStorageMode;
+pub use migration::{
+    SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
+};
 mod postings;
 mod projection_scan;
 mod verified_body;
@@ -667,6 +673,13 @@ pub(super) struct SegmentReaderContents {
     payload_length: u64,
     /// Selector-declared framing of `payload` (#1917).
     content_encoding: content_blocks::ContentEncoding,
+    /// Selector-declared framing of `metadata_payload` and postings (Wave C2).
+    metadata_encoding: metadata_blocks::MetadataEncoding,
+    /// Selector-declared vector deduplication mode (Wave C3).
+    vector_storage: VectorStorageMode,
+    /// Embedding dimension recorded on the selector manifest (used when
+    /// hydrating deduplicated external vectors from `HDVSEG02` / `HDVSEG03`).
+    embedding_dimension: Option<usize>,
     /// The payload's SHA-256 and generation: its content-cache identity.
     payload_sha256: [u8; 32],
     payload_generation: u64,
@@ -833,6 +846,18 @@ struct SearchOutOfCoreSegmentManifest<S = String> {
         skip_serializing_if = "content_blocks::ContentEncoding::is_stream1"
     )]
     content_encoding: content_blocks::ContentEncoding,
+    /// How `metadata_payload_file` frames metadata sidecars and postings.
+    /// Absent means `stream1`; `blocks1` requires selector version 5.
+    #[serde(
+        default,
+        skip_serializing_if = "metadata_blocks::MetadataEncoding::is_stream1"
+    )]
+    metadata_encoding: metadata_blocks::MetadataEncoding,
+    /// How raw embeddings are stored across content blocks, vector sidecars,
+    /// and vector index artifacts. Absent means `replicated`; `deduplicated`
+    /// requires selector version 6.
+    #[serde(default, skip_serializing_if = "VectorStorageMode::is_replicated")]
+    vector_storage: VectorStorageMode,
 }
 
 /// The descriptor grammar that can omit a value set (#1746).
@@ -1022,6 +1047,18 @@ impl SearchOutOfCoreManifestBody {
     /// base reader.
     fn required_reader_version(&self) -> u16 {
         if self
+            .segments
+            .iter()
+            .any(|segment| segment.vector_storage.is_deduplicated())
+        {
+            manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+        } else if self
+            .segments
+            .iter()
+            .any(|segment| !segment.metadata_encoding.is_stream1())
+        {
+            manifest_version::METADATA_BLOCKS_VERSION
+        } else if self
             .segments
             .iter()
             .any(|segment| segment.descriptor_version.is_some())
@@ -2279,6 +2316,18 @@ impl SearchOutOfCoreSegmentReader {
             verify_rabitq_artifact(root, manifest)?;
         }
 
+        #[cfg(not(feature = "vector-search"))]
+        if manifest.vector_storage.is_deduplicated() && manifest.diskann_source_digest.is_some() {
+            return Err(HawDBError::UnsupportedStorageFormat(
+                hawdb_core::StorageFormatError::UnsupportedFeature {
+                    format: hawdb_core::SEARCH_PROJECTION_MANIFEST_FORMAT,
+                    feature:
+                        "deduplicated DiskANN vector storage requires the vector-search feature",
+                    tag: u64::from(manifest_version::COMPACT_VECTOR_STORAGE_VERSION),
+                },
+            ));
+        }
+
         Ok(Self(crate::build_memory::shared::Shared::new(
             SegmentReaderContents {
                 _source_pins: source_pins,
@@ -2287,6 +2336,9 @@ impl SearchOutOfCoreSegmentReader {
                 payload,
                 payload_length: manifest.payload_len,
                 content_encoding: manifest.content_encoding,
+                metadata_encoding: manifest.metadata_encoding,
+                vector_storage: manifest.vector_storage,
+                embedding_dimension: active_manifest.embedding_dimension,
                 payload_sha256: manifest.objects.payload.sha256(),
                 payload_generation: manifest.generation,
                 metadata_payload,
@@ -2301,6 +2353,80 @@ impl SearchOutOfCoreSegmentReader {
                 _reader_memory: reader_memory,
             },
         )))
+    }
+
+    /// Reads one raw `f32` embedding from the backing `HDANN002` DiskANN mmap
+    /// when `HDVSEG03` omits duplicate vector rows.
+    pub(super) fn read_external_embedding_by_ordinal(
+        &self,
+        ordinal: u64,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<Option<Vec<f32>>> {
+        #[cfg(feature = "vector-search")]
+        {
+            if let Some(vector_reader::Projection::DiskAnn(graph)) = &self.rabitq_projection {
+                let mut out = Vec::new();
+                let found = graph
+                    .read_embedding_by_id(ordinal, &mut out, task)
+                    .map_err(|error| {
+                        HawDBError::or_stop(&error, || {
+                            HawDBError::Storage(format!(
+                                "search DiskANN external vector read failed: {error}"
+                            ))
+                        })
+                    })?;
+                return Ok(found.then_some(out));
+            }
+        }
+        let _ = (ordinal, task);
+        Ok(None)
+    }
+
+    /// Resolves raw `f32` embeddings for the requested `ids` (or all rows when
+    /// `ids` is `None`) in `segment` from the canonical vector store
+    /// (`HDANN002` mmap when `HDVSEG03` is ID-only, or `HDVSEG02` raw rows).
+    pub(super) fn read_external_embeddings_by_ids(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        ids: Option<&BTreeSet<&str>>,
+        task: Option<&crate::RuntimeTaskContext>,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
+        let layout = self
+            .layout
+            .segments
+            .iter()
+            .find(|entry| entry.segment_id == segment.segment_id)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "search segment {} layout entry is missing",
+                    segment.segment_id
+                ))
+            })?;
+        let range = layout.vectors;
+        let expected = vector_segment::Expected {
+            segment,
+            payload_len: range.length,
+            count: range.entry_count,
+            vector_ordinal_base: layout.vector_ordinal_base,
+            dimension: dimension.or(self.embedding_dimension),
+        };
+        let mut resolved = BTreeMap::new();
+        let mut source = PlainVectorSource {
+            file: &self.vector_payload,
+            offset: range.offset,
+        };
+        vector_segment::visit_selected_by_id_with_external(
+            &mut source,
+            expected,
+            |_, id| Ok(ids.is_none_or(|wanted| wanted.contains(id))),
+            |ordinal| self.read_external_embedding_by_ordinal(ordinal, task),
+            |document| {
+                resolved.insert(document.id.clone(), document.embedding.clone());
+                Ok(())
+            },
+        )?;
+        Ok(resolved)
     }
 }
 
@@ -4608,7 +4734,22 @@ impl SearchOutOfCoreReader {
         decode: impl FnOnce(&[u8], u64) -> Result<String>,
         keys: Option<&crate::MetadataKeys>,
     ) -> Result<Vec<SearchMetadataDocument>> {
-        let range = Self::artifact_layout_range(artifact, segment.segment_id)?.metadata;
+        let layout = Self::artifact_layout_range(artifact, segment.segment_id)?;
+        if artifact.metadata_encoding == metadata_blocks::MetadataEncoding::Blocks1 {
+            return metadata_blocks::read_all_documents(
+                metadata_blocks::SegmentRef {
+                    artifact,
+                    segment,
+                    layout,
+                    max_uncompressed_bytes: self.config.max_uncompressed_segment_bytes.get(),
+                },
+                keys,
+                metrics,
+                None,
+                None,
+            );
+        }
+        let range = layout.metadata;
         let payload = read_out_of_core_payload_range(
             &artifact.metadata_payload,
             range,
@@ -6034,6 +6175,8 @@ fn publish_out_of_core_projection(
             descriptor_version: None,
             // The resident snapshot writer frames segments as envelopes.
             content_encoding: content_blocks::ContentEncoding::Stream1,
+            metadata_encoding: metadata_blocks::MetadataEncoding::Stream1,
+            vector_storage: VectorStorageMode::Replicated,
         }],
         mutation_runs: Vec::new(),
         document_count: index.documents.len(),

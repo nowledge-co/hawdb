@@ -42,7 +42,13 @@ use hawdb_executor::{QueryMemoryAccount, QueryMemoryLease};
 mod tests;
 
 pub(super) const MAGIC: &[u8; 8] = b"HDPOST02";
+/// Compact postings (Wave C2): packed vector-flag bitset plus adaptive
+/// bitset (`mode=0`), `u8` list (`mode=1`), or `u32` list (`mode=2`) per value.
+pub(super) const COMPACT_MAGIC: &[u8; 8] = b"HDPOST03";
 const LEGACY_MAGIC: &[u8; 8] = b"HDPOST01";
+const LIST_MODE_BITSET: u8 = 0;
+const LIST_MODE_U8: u8 = 1;
+const LIST_MODE_U32: u8 = 2;
 const FIXED_BYTES: usize = 16;
 /// A field with more distinct normalized values in one segment is not indexed;
 /// its filters keep the metadata scan for that segment.
@@ -251,6 +257,18 @@ pub(super) fn encode<D: HeaderSource>(
     documents: &[D],
     admission: Option<EncodeAdmission<'_>>,
     max_bytes: u64,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<Option<Encoded>> {
+    encode_with_format(documents, admission, max_bytes, false, checkpoint)
+}
+
+/// Encodes either legacy `HDPOST02` (`compact = false`) or compact `HDPOST03`
+/// (`compact = true`) postings for one segment's ordered documents.
+pub(super) fn encode_with_format<D: HeaderSource>(
+    documents: &[D],
+    admission: Option<EncodeAdmission<'_>>,
+    max_bytes: u64,
+    compact: bool,
     mut checkpoint: impl FnMut() -> Result<()>,
 ) -> Result<Option<Encoded>> {
     checkpoint()?;
@@ -322,9 +340,14 @@ pub(super) fn encode<D: HeaderSource>(
     checkpoint()?;
 
     // Size the payload, deciding per field whether it is indexed.
+    let vector_flag_bytes = if compact {
+        documents.len().div_ceil(8)
+    } else {
+        documents.len()
+    };
     let mut length = add(
         add(FIXED_BYTES, mul(documents.len(), 4)?)?,
-        add(id_bytes, documents.len())?,
+        add(id_bytes, vector_flag_bytes)?,
     )?;
     let mut field_count = 0usize;
     let mut start = 0usize;
@@ -334,20 +357,36 @@ pub(super) fn encode<D: HeaderSource>(
         field_count += 1;
         length = add(length, add(8, field.len())?)?;
         if let Some(distinct) = indexed_values(&entries[start..end], cap) {
-            let value_bytes = entries[start..end]
-                .iter()
-                .enumerate()
-                .filter(|(offset, entry)| {
-                    *offset == 0 || entries[start + offset - 1].value != entry.value
-                })
-                .try_fold(0usize, |total, (_, entry)| {
-                    total.checked_add(entry.value.len())
-                })
-                .ok_or_else(|| HawDBError::Storage("search metadata postings overflow".into()))?;
-            length = add(
-                length,
-                add(add(mul(distinct, 8)?, value_bytes)?, mul(end - start, 4)?)?,
-            )?;
+            let group = &entries[start..end];
+            if compact {
+                let mut value_start = 0usize;
+                while value_start < group.len() {
+                    let value = &group[value_start].value;
+                    let value_end = value_start
+                        + group[value_start..].partition_point(|entry| &entry.value == value);
+                    let list_bytes =
+                        compact_posting_list_bytes(documents.len(), value_end - value_start)?;
+                    length = add(length, add(add(4, value.len())?, list_bytes)?)?;
+                    value_start = value_end;
+                }
+            } else {
+                let value_bytes = group
+                    .iter()
+                    .enumerate()
+                    .filter(|(offset, entry)| {
+                        *offset == 0 || group[*offset - 1].value != entry.value
+                    })
+                    .try_fold(0usize, |total, (_, entry)| {
+                        total.checked_add(entry.value.len())
+                    })
+                    .ok_or_else(|| {
+                        HawDBError::Storage("search metadata postings overflow".into())
+                    })?;
+                length = add(
+                    length,
+                    add(add(mul(distinct, 8)?, value_bytes)?, mul(end - start, 4)?)?,
+                )?;
+            }
         }
         start = end;
     }
@@ -363,7 +402,7 @@ pub(super) fn encode<D: HeaderSource>(
         Some(lease) => reserve_capacity(&mut payload, length, lease)?,
         None => payload.reserve_exact(length),
     }
-    payload.extend_from_slice(MAGIC);
+    payload.extend_from_slice(if compact { COMPACT_MAGIC } else { MAGIC });
     payload.extend_from_slice(&count.to_le_bytes());
     payload.extend_from_slice(&checked_u32(field_count)?.to_le_bytes());
     let mut end = 0usize;
@@ -374,8 +413,18 @@ pub(super) fn encode<D: HeaderSource>(
     for document in documents {
         payload.extend_from_slice(document.header().id.as_bytes());
     }
-    for document in documents {
-        payload.push(u8::from(document.header().embedding.is_some()));
+    if compact {
+        let bitset_start = payload.len();
+        payload.resize(bitset_start + vector_flag_bytes, 0);
+        for (index, document) in documents.iter().enumerate() {
+            if document.header().embedding.is_some() {
+                payload[bitset_start + (index / 8)] |= 1u8 << (index % 8);
+            }
+        }
+    } else {
+        for document in documents {
+            payload.push(u8::from(document.header().embedding.is_some()));
+        }
     }
     let mut start = 0usize;
     while start < entries.len() {
@@ -398,9 +447,14 @@ pub(super) fn encode<D: HeaderSource>(
                 value_start + group[value_start..].partition_point(|entry| &entry.value == value);
             payload.extend_from_slice(&checked_u32(value.len())?.to_le_bytes());
             payload.extend_from_slice(value.as_bytes());
-            payload.extend_from_slice(&checked_u32(value_end - value_start)?.to_le_bytes());
-            for entry in &group[value_start..value_end] {
-                payload.extend_from_slice(&entry.document.to_le_bytes());
+            let slice = &group[value_start..value_end];
+            if compact {
+                encode_compact_posting_list(&mut payload, documents.len(), slice)?;
+            } else {
+                payload.extend_from_slice(&checked_u32(slice.len())?.to_le_bytes());
+                for entry in slice {
+                    payload.extend_from_slice(&entry.document.to_le_bytes());
+                }
             }
             value_start = value_end;
         }
@@ -576,6 +630,69 @@ pub(super) struct Segment<'a> {
     fields_at: usize,
     field_count: usize,
     semantic_fields: bool,
+    compact: bool,
+}
+
+fn compact_list_mode(doc_count: usize, entry_count: usize) -> u8 {
+    let bitset_bytes = doc_count.div_ceil(8);
+    if doc_count <= 256 {
+        // Bitset costs `1 + bitset_bytes`; u8 list costs `2 + entry_count`.
+        if bitset_bytes < 1 + entry_count {
+            LIST_MODE_BITSET
+        } else {
+            LIST_MODE_U8
+        }
+    } else if bitset_bytes < 4 + entry_count.saturating_mul(4) {
+        LIST_MODE_BITSET
+    } else {
+        LIST_MODE_U32
+    }
+}
+
+fn compact_posting_list_bytes(doc_count: usize, entry_count: usize) -> Result<usize> {
+    match compact_list_mode(doc_count, entry_count) {
+        LIST_MODE_BITSET => add(1, doc_count.div_ceil(8)),
+        LIST_MODE_U8 => add(2, entry_count),
+        _ => add(5, mul(entry_count, 4)?),
+    }
+}
+
+fn encode_compact_posting_list(
+    payload: &mut Vec<u8>,
+    doc_count: usize,
+    entries: &[Entry<'_>],
+) -> Result<()> {
+    match compact_list_mode(doc_count, entries.len()) {
+        LIST_MODE_BITSET => {
+            let bitset_bytes = doc_count.div_ceil(8);
+            payload.push(LIST_MODE_BITSET);
+            let start = payload.len();
+            payload.resize(start + bitset_bytes, 0);
+            for entry in entries {
+                let idx = entry.document as usize;
+                payload[start + (idx / 8)] |= 1u8 << (idx % 8);
+            }
+        }
+        LIST_MODE_U8 => {
+            payload.push(LIST_MODE_U8);
+            payload.push(
+                u8::try_from(entries.len()).map_err(|_| {
+                    HawDBError::Storage("compact u8 posting count exceeds u8".into())
+                })?,
+            );
+            for entry in entries {
+                payload.push(entry.document as u8);
+            }
+        }
+        _ => {
+            payload.push(LIST_MODE_U32);
+            payload.extend_from_slice(&checked_u32(entries.len())?.to_le_bytes());
+            for entry in entries {
+                payload.extend_from_slice(&entry.document.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn u32_at(bytes: &[u8], offset: usize) -> Option<usize> {
@@ -592,9 +709,10 @@ impl<'a> Segment<'a> {
     ) -> Result<Self> {
         let segment_id = segment.segment_id;
         let truncated = || invalid(segment_id, "are truncated");
-        let semantic_fields = match bytes.get(..8) {
-            Some(header) if header == MAGIC.as_slice() => true,
-            Some(header) if header == LEGACY_MAGIC.as_slice() => false,
+        let (semantic_fields, compact) = match bytes.get(..8) {
+            Some(header) if header == COMPACT_MAGIC.as_slice() => (true, true),
+            Some(header) if header == MAGIC.as_slice() => (true, false),
+            Some(header) if header == LEGACY_MAGIC.as_slice() => (false, false),
             _ => return Err(invalid(segment_id, "have an invalid header")),
         };
         let count = u32_at(bytes, 8).ok_or_else(truncated)?;
@@ -616,7 +734,8 @@ impl<'a> Segment<'a> {
             .ok_or_else(truncated)?;
         let id_bytes = u32_at(bytes, ids_at - 4).ok_or_else(truncated)?;
         let flags_at = ids_at.checked_add(id_bytes).ok_or_else(truncated)?;
-        let fields_at = flags_at.checked_add(count).ok_or_else(truncated)?;
+        let flag_bytes = if compact { count.div_ceil(8) } else { count };
+        let fields_at = flags_at.checked_add(flag_bytes).ok_or_else(truncated)?;
         if fields_at > bytes.len() {
             return Err(truncated());
         }
@@ -629,6 +748,7 @@ impl<'a> Segment<'a> {
             fields_at,
             field_count,
             semantic_fields,
+            compact,
         };
         let mut previous: Option<&str> = None;
         let mut start = 0usize;
@@ -652,17 +772,39 @@ impl<'a> Segment<'a> {
             start = end;
         }
         let mut vectors = 0usize;
-        for flag in &bytes[flags_at..fields_at] {
-            match flag {
-                0 => {}
-                1 => vectors += 1,
-                _ => return Err(invalid(segment_id, "have an invalid vector flag")),
+        if compact {
+            let bitset = &bytes[flags_at..fields_at];
+            let trailing_bits = (bitset.len() * 8) - count;
+            if trailing_bits > 0
+                && let Some(&last) = bitset.last()
+                && (last >> (8 - trailing_bits)) != 0
+            {
+                return Err(invalid(segment_id, "have trailing vector flag bits"));
+            }
+            for &byte in bitset {
+                vectors += byte.count_ones() as usize;
+            }
+        } else {
+            for flag in &bytes[flags_at..fields_at] {
+                match flag {
+                    0 => {}
+                    1 => vectors += 1,
+                    _ => return Err(invalid(segment_id, "have an invalid vector flag")),
+                }
             }
         }
         if vectors != layout.vectors.entry_count {
             return Err(invalid(segment_id, "vector count differs from its layout"));
         }
         Ok(parsed)
+    }
+
+    fn has_vector(&self, index: usize) -> bool {
+        if self.compact {
+            (self.bytes[self.flags_at + (index / 8)] & (1u8 << (index % 8))) != 0
+        } else {
+            self.bytes[self.flags_at + index] == 1
+        }
     }
 
     fn id(&self, index: usize) -> &'a str {
@@ -739,12 +881,6 @@ impl<'a> Segment<'a> {
                 let value = std::str::from_utf8(value)
                     .map_err(|_| invalid(segment_id, "have a non-UTF-8 value"))?;
                 offset += 4 + length;
-                let entries = u32_at(bytes, offset).ok_or_else(truncated)?;
-                offset += 4;
-                field_entries = field_entries.saturating_add(entries);
-                if entries == 0 || field_entries > self.count {
-                    return Err(invalid(segment_id, "have an invalid entry count"));
-                }
                 let mut matches = 0u64;
                 if readers != 0 {
                     for (bit, (_, values)) in query.predicates.iter().enumerate() {
@@ -753,17 +889,109 @@ impl<'a> Segment<'a> {
                         }
                     }
                 }
-                let mut previous_document = None;
-                for _ in 0..entries {
-                    let document = u32_at(bytes, offset).ok_or_else(truncated)?;
-                    offset += 4;
-                    if document >= self.count
-                        || previous_document.is_some_and(|previous| previous >= document)
-                    {
-                        return Err(invalid(segment_id, "have an invalid document index"));
+                if self.compact {
+                    let mode = *bytes.get(offset).ok_or_else(truncated)?;
+                    offset += 1;
+                    match mode {
+                        LIST_MODE_BITSET => {
+                            let bitset_len = self.count.div_ceil(8);
+                            let bitset = bytes
+                                .get(offset..offset + bitset_len)
+                                .ok_or_else(truncated)?;
+                            offset += bitset_len;
+                            let trailing_bits = (bitset_len * 8) - self.count;
+                            if trailing_bits > 0
+                                && let Some(&last) = bitset.last()
+                                && (last >> (8 - trailing_bits)) != 0
+                            {
+                                return Err(invalid(segment_id, "have trailing posting bits"));
+                            }
+                            let mut entries = 0usize;
+                            for (byte_index, &word) in bitset.iter().enumerate() {
+                                let mut bits = word;
+                                while bits != 0 {
+                                    let bit = bits.trailing_zeros() as usize;
+                                    let document = byte_index * 8 + bit;
+                                    masks[document] |= matches;
+                                    entries += 1;
+                                    bits &= bits - 1;
+                                }
+                            }
+                            field_entries = field_entries.saturating_add(entries);
+                            if entries == 0 || field_entries > self.count {
+                                return Err(invalid(segment_id, "have an invalid entry count"));
+                            }
+                        }
+                        LIST_MODE_U8 => {
+                            let entries = usize::from(*bytes.get(offset).ok_or_else(truncated)?);
+                            offset += 1;
+                            field_entries = field_entries.saturating_add(entries);
+                            if entries == 0 || field_entries > self.count {
+                                return Err(invalid(segment_id, "have an invalid entry count"));
+                            }
+                            let mut previous_document = None;
+                            for _ in 0..entries {
+                                let document =
+                                    usize::from(*bytes.get(offset).ok_or_else(truncated)?);
+                                offset += 1;
+                                if document >= self.count
+                                    || previous_document
+                                        .is_some_and(|previous| previous >= document)
+                                {
+                                    return Err(invalid(
+                                        segment_id,
+                                        "have an invalid document index",
+                                    ));
+                                }
+                                previous_document = Some(document);
+                                masks[document] |= matches;
+                            }
+                        }
+                        LIST_MODE_U32 => {
+                            let entries = u32_at(bytes, offset).ok_or_else(truncated)?;
+                            offset += 4;
+                            field_entries = field_entries.saturating_add(entries);
+                            if entries == 0 || field_entries > self.count {
+                                return Err(invalid(segment_id, "have an invalid entry count"));
+                            }
+                            let mut previous_document = None;
+                            for _ in 0..entries {
+                                let document = u32_at(bytes, offset).ok_or_else(truncated)?;
+                                offset += 4;
+                                if document >= self.count
+                                    || previous_document
+                                        .is_some_and(|previous| previous >= document)
+                                {
+                                    return Err(invalid(
+                                        segment_id,
+                                        "have an invalid document index",
+                                    ));
+                                }
+                                previous_document = Some(document);
+                                masks[document] |= matches;
+                            }
+                        }
+                        _ => return Err(invalid(segment_id, "have an invalid posting list mode")),
                     }
-                    previous_document = Some(document);
-                    masks[document] |= matches;
+                } else {
+                    let entries = u32_at(bytes, offset).ok_or_else(truncated)?;
+                    offset += 4;
+                    field_entries = field_entries.saturating_add(entries);
+                    if entries == 0 || field_entries > self.count {
+                        return Err(invalid(segment_id, "have an invalid entry count"));
+                    }
+                    let mut previous_document = None;
+                    for _ in 0..entries {
+                        let document = u32_at(bytes, offset).ok_or_else(truncated)?;
+                        offset += 4;
+                        if document >= self.count
+                            || previous_document.is_some_and(|previous| previous >= document)
+                        {
+                            return Err(invalid(segment_id, "have an invalid document index"));
+                        }
+                        previous_document = Some(document);
+                        masks[document] |= matches;
+                    }
                 }
             }
         }
@@ -826,17 +1054,18 @@ impl SearchOutOfCoreReader {
                     if visited.is_multiple_of(64) {
                         checkpoint()?;
                     }
-                    vectors += postings.bytes[postings.flags_at + flag..postings.flags_at + index]
-                        .iter()
-                        .map(|flag| u64::from(*flag))
-                        .sum::<u64>();
+                    for cursor in flag..index {
+                        vectors += u64::from(postings.has_vector(cursor));
+                    }
                     flag = index;
-                    let vector_ordinal = match postings.bytes[postings.flags_at + index] {
-                        1 => Some(layout.vector_ordinal_base.checked_add(vectors).ok_or_else(
-                            || invalid(segment.segment_id, "vector ordinal overflows"),
-                        )?),
-                        _ => None,
-                    };
+                    let vector_ordinal =
+                        if postings.has_vector(index) {
+                            Some(layout.vector_ordinal_base.checked_add(vectors).ok_or_else(
+                                || invalid(segment.segment_id, "vector ordinal overflows"),
+                            )?)
+                        } else {
+                            None
+                        };
                     let id = postings.id(index);
                     let _memory = context
                         .map(|context| {
