@@ -70,8 +70,21 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
         }
     }
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<QueryOutput> {
-        self.query_request_profiled(request)
-            .map(|result| result.output)
+        self.query_request_with_external(request, &mut crate::executor::NoExternalReadOperator)
+    }
+    pub(crate) fn query_request_with_external(
+        &mut self,
+        request: QueryRequest<'_>,
+        external: &mut dyn crate::executor::ExternalReadOperator,
+    ) -> Result<QueryOutput> {
+        let count = next_statement_count(self.usage.cypher_statement_count)?;
+        let request = request.with_restrictive_output_limits(self.remaining_limits());
+        let output = self
+            .transaction
+            .query_request_with_external(request, external)?;
+        self.consume_output(output.rows.len(), logical_payload_bytes(&output))?;
+        self.usage.cypher_statement_count = count;
+        Ok(output)
     }
     pub fn query_request_profiled(
         &mut self,

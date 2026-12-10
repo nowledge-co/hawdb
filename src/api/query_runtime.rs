@@ -129,13 +129,27 @@ impl PreparedRuntimeExecution {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct QueryExecutionOptions<'a> {
     pub(super) capture_trace: bool,
+    pub(super) capture_process_memory: bool,
     pub(super) access_control: Option<&'a QueryAccessControlContext>,
     pub(super) task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
     pub(super) scoring: Option<BoundScoringRequest<'a>>,
     pub(super) output_limits: QueryStreamOptions,
+}
+
+impl Default for QueryExecutionOptions<'_> {
+    fn default() -> Self {
+        Self {
+            capture_trace: false,
+            capture_process_memory: true,
+            access_control: None,
+            task_context: None,
+            scoring: None,
+            output_limits: QueryStreamOptions::default(),
+        }
+    }
 }
 
 impl<'a> QueryExecutionOptions<'a> {
@@ -145,6 +159,7 @@ impl<'a> QueryExecutionOptions<'a> {
     ) -> Self {
         Self {
             capture_trace: false,
+            capture_process_memory: true,
             access_control: request.access_control,
             task_context: request.task_context.or(fallback_context),
             scoring: request
@@ -161,6 +176,7 @@ impl<'a> QueryExecutionOptions<'a> {
     ) -> Self {
         Self {
             capture_trace: false,
+            capture_process_memory: true,
             access_control,
             task_context,
             scoring: None,
@@ -169,6 +185,11 @@ impl<'a> QueryExecutionOptions<'a> {
                 max_payload_bytes: None,
             },
         }
+    }
+
+    pub(super) fn with_process_memory_sampling(mut self, enabled: bool) -> Self {
+        self.capture_process_memory = enabled;
+        self
     }
 }
 
@@ -752,7 +773,8 @@ impl Database {
     /// [`HawDBError::ResourceBudgetExceeded`]; see
     /// `docs/CHECKPOINT_WORKING_MEMORY_FLOOR.md`.
     pub fn query_request(&mut self, request: QueryRequest<'_>) -> Result<QueryOutput> {
-        let options = QueryExecutionOptions::for_request(request, None);
+        let options = QueryExecutionOptions::for_request(request, None)
+            .with_process_memory_sampling(self.telemetry.is_some());
         let empty = BTreeMap::new();
         self.query_with_params_trace_and_external_prepared(
             request.cypher,
@@ -792,7 +814,8 @@ impl Database {
             prepared,
             request.parameters.unwrap_or(&BTreeMap::new()),
             &mut external,
-            QueryExecutionOptions::for_request(request, None),
+            QueryExecutionOptions::for_request(request, None)
+                .with_process_memory_sampling(self.telemetry.is_some()),
         )
         .map(|(output, _)| output)
     }
@@ -868,16 +891,24 @@ impl Database {
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<(QueryOutput, QueryExecutionTrace)> {
         let mut external = executor::NoExternalReadOperator;
-        self.query_with_params_trace_and_external_with_context(
+        self.runtime.get()?.store.ensure_usable()?;
+        self.query_with_params_trace_and_external_prepared(
             cypher_text,
+            parse_runtime_execution(cypher_text)?,
             parameters,
-            capture_trace,
             &mut external,
-            access_control,
-            task_context,
+            QueryExecutionOptions {
+                capture_trace,
+                capture_process_memory: capture_trace || self.telemetry.is_some(),
+                access_control: access_control.as_ref(),
+                task_context,
+                scoring: None,
+                output_limits: QueryStreamOptions::default(),
+            },
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn query_with_params_trace_and_external_with_context(
         &mut self,
         cypher_text: &str,
@@ -895,6 +926,7 @@ impl Database {
             external,
             QueryExecutionOptions {
                 capture_trace,
+                capture_process_memory: true,
                 access_control: access_control.as_ref(),
                 task_context,
                 scoring: None,
@@ -916,6 +948,7 @@ impl Database {
             prepared.take_optimized(options.access_control, options.scoring)?;
         let QueryExecutionOptions {
             capture_trace,
+            capture_process_memory,
             access_control,
             task_context,
             scoring,
@@ -1145,7 +1178,8 @@ impl Database {
                     ),
                 )
                 .with_optional_task_context(task_context)
-                .with_optional_host_scorer(scoring.and_then(BoundScoringRequest::host_scorer));
+                .with_optional_host_scorer(scoring.and_then(BoundScoringRequest::host_scorer))
+                .with_process_memory_sampling(capture_process_memory);
                 let profiled = if executor::requires_write_access(&optimized.physical_plan) {
                     // Projection registration is a procedure result, but its
                     // WAL append must use the same guard as other writes.

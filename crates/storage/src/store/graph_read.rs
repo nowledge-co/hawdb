@@ -3543,81 +3543,42 @@ impl GraphStore {
         consumer: &mut impl FnMut(AdjacentRelationship<'_>) -> Result<GraphScanControl>,
     ) -> Result<GraphScanControl> {
         if let Some(rel_type) = rel_type {
-            let mut error = None;
-            let control = self.visit_live_adjacent_relationships_owned(
-                node_id,
-                rel_type,
-                direction,
-                |relationship| match consumer(AdjacentRelationship::owned(relationship)) {
-                    Ok(control) => control,
-                    Err(failure) => {
-                        error = Some(failure);
-                        GraphScanControl::Stop
-                    }
-                },
-            )?;
-            return match error {
-                Some(error) => Err(error),
-                None => Ok(control),
+            let Some(entries) = self.adjacency_relationship_ids(node_id, rel_type, direction)
+            else {
+                return Ok(GraphScanControl::Continue);
             };
-        }
-        if self.canonical_base.is_none() {
-            let mut error = None;
-            let control = self.visit_relationships_owned(None, |relationship| {
-                let adjacent = match direction {
-                    AdjacencyDirection::Outgoing => relationship.source == node_id,
-                    AdjacencyDirection::Incoming => relationship.target == node_id,
+            for entry in entries.iter_copied() {
+                let Some(relationship) = self.relationships.get(&entry.relationship_id) else {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "live adjacency references missing relationship {}",
+                        entry.relationship_id.0
+                    )));
                 };
-                if !adjacent {
-                    return GraphScanControl::Continue;
+                if consumer(AdjacentRelationship::borrowed(relationship))? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
                 }
-                match consumer(AdjacentRelationship::owned(relationship)) {
-                    Ok(control) => control,
-                    Err(failure) => {
-                        error = Some(failure);
-                        GraphScanControl::Stop
-                    }
-                }
-            })?;
-            return match error {
-                Some(error) => Err(error),
-                None => Ok(control),
-            };
-        }
-        for relationship in self.relationships.values() {
-            let adjacent = match direction {
-                AdjacencyDirection::Outgoing => relationship.source == node_id,
-                AdjacencyDirection::Incoming => relationship.target == node_id,
-            };
-            if adjacent
-                && consumer(AdjacentRelationship::owned(relationship.clone()))?
-                    == GraphScanControl::Stop
-            {
-                return Ok(GraphScanControl::Stop);
             }
-        }
-        Ok(GraphScanControl::Continue)
-    }
-
-    fn visit_live_adjacent_relationships_owned(
-        &self,
-        node_id: NodeId,
-        rel_type: RelTypeId,
-        direction: AdjacencyDirection,
-        mut consumer: impl FnMut(RelRecord) -> GraphScanControl,
-    ) -> Result<GraphScanControl> {
-        let Some(entries) = self.adjacency_relationship_ids(node_id, rel_type, direction) else {
             return Ok(GraphScanControl::Continue);
+        }
+        let adjacency = match direction {
+            AdjacencyDirection::Outgoing => &self.outgoing,
+            AdjacencyDirection::Incoming => &self.incoming,
         };
-        for entry in entries.iter_copied() {
-            let Some(relationship) = self.relationships.get(&entry.relationship_id) else {
-                return Err(HawDBError::StorageIntegrity(format!(
-                    "live adjacency references missing relationship {}",
-                    entry.relationship_id.0
-                )));
-            };
-            if consumer(relationship.clone()) == GraphScanControl::Stop {
-                return Ok(GraphScanControl::Stop);
+        for (_, postings) in
+            adjacency.range(&(node_id, RelTypeId(0)), &(node_id, RelTypeId(u32::MAX)))
+        {
+            for entry in postings.iter_copied() {
+                let Some(relationship) = self.relationships.get(&entry.relationship_id) else {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "live adjacency references missing relationship {}",
+                        entry.relationship_id.0
+                    )));
+                };
+                if consumer(AdjacentRelationship::borrowed(relationship))? == GraphScanControl::Stop
+                {
+                    return Ok(GraphScanControl::Stop);
+                }
             }
         }
         Ok(GraphScanControl::Continue)
@@ -5398,13 +5359,14 @@ pub struct AdjacentRelationship<'a> {
 
 enum AdjacentRecord<'a> {
     Owned(RelRecord),
+    Borrowed(&'a RelRecord),
     Reference {
         reader: &'a CanonicalSegmentReader,
         resolves: &'a std::cell::RefCell<CanonicalAdjacencyReadReport>,
     },
 }
 
-impl AdjacentRelationship<'_> {
+impl<'a> AdjacentRelationship<'a> {
     fn owned(relationship: RelRecord) -> Self {
         Self {
             id: relationship.id,
@@ -5415,11 +5377,22 @@ impl AdjacentRelationship<'_> {
         }
     }
 
+    fn borrowed(relationship: &'a RelRecord) -> Self {
+        Self {
+            id: relationship.id,
+            source: relationship.source,
+            target: relationship.target,
+            rel_type: relationship.rel_type,
+            record: AdjacentRecord::Borrowed(relationship),
+        }
+    }
+
     /// The full record; a checkpointed reference entry is resolved through
     /// the snapshot's canonical generation and charged to the adjacency read.
     pub fn record(&self) -> Result<RelRecord> {
         match &self.record {
             AdjacentRecord::Owned(relationship) => Ok(relationship.clone()),
+            AdjacentRecord::Borrowed(relationship) => Ok((*relationship).clone()),
             AdjacentRecord::Reference { reader, resolves } => resolve_canonical_adjacency_entry(
                 reader,
                 CanonicalAdjacencyEntry::CanonicalReference {
@@ -5436,6 +5409,7 @@ impl AdjacentRelationship<'_> {
     pub fn with_record<T>(&self, f: impl FnOnce(&RelRecord) -> T) -> Result<T> {
         match &self.record {
             AdjacentRecord::Owned(relationship) => Ok(f(relationship)),
+            AdjacentRecord::Borrowed(relationship) => Ok(f(relationship)),
             AdjacentRecord::Reference { .. } => self.record().map(|record| f(&record)),
         }
     }
@@ -5444,6 +5418,7 @@ impl AdjacentRelationship<'_> {
     pub fn into_record(self) -> Result<RelRecord> {
         match self.record {
             AdjacentRecord::Owned(relationship) => Ok(relationship),
+            AdjacentRecord::Borrowed(relationship) => Ok(relationship.clone()),
             AdjacentRecord::Reference { .. } => self.record(),
         }
     }

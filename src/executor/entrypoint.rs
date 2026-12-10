@@ -221,7 +221,10 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
     if let Some(columns) = request.output_columns() {
         output.bind_output_schema(columns.iter().map(String::as_str))?;
     }
-    let process_memory_start = hawdb_qos::ProcessMemorySnapshot::capture().ok();
+    let capture_process_memory = request.capture_process_memory();
+    let process_memory_start = capture_process_memory
+        .then(|| hawdb_qos::ProcessMemorySnapshot::capture().ok())
+        .flatten();
     let execution_limit = ExecutionLimit::from_user_max_rows(output_limits.max_rows)?;
     let profile = ExecutionProfileBuilder::start(plan, output_limits.max_rows)?;
     let prepared_plan = PreparedPhysicalPlan::prepare(plan, &read_store, memory);
@@ -307,7 +310,9 @@ fn execute_profiled_output_pinned<S: ExecutionStore>(
 
     output.finish_delivery(task_context)?;
     let profile = profile.finish(observer, &memory_ledger, output.metrics(), |report| {
-        record_process_memory(report, process_memory_start);
+        if capture_process_memory {
+            record_process_memory(report, process_memory_start);
+        }
     });
     let rows = output.take_owned_rows();
     Ok((
@@ -390,5 +395,52 @@ mod tests {
                 .get(),
             16
         );
+    }
+
+    #[test]
+    fn process_memory_sampling_can_be_disabled_without_changing_default() {
+        let catalog = Catalog::default();
+        let store = super::GraphStore::in_memory();
+        let mut external = crate::executor::NoExternalReadOperator;
+        let parameters = std::collections::BTreeMap::new();
+        let memory = ExecutionMemoryConfig::default();
+        let plan = hawdb_plan_cypher::PhysicalPlan::EmptyExec;
+
+        let sampled = execute_profiled_rows(
+            ExecutionRequest::new(&plan, &parameters, &memory),
+            ExecutionResources::read_only(&catalog, &store, &mut external),
+        )
+        .unwrap();
+        assert!(sampled
+            .profile
+            .pipeline_memory_report
+            .steady_resident_bytes
+            .is_some());
+        assert!(sampled
+            .profile
+            .pipeline_memory_report
+            .peak_resident_bytes
+            .is_some());
+
+        let unsampled = execute_profiled_rows(
+            ExecutionRequest::new(&plan, &parameters, &memory).with_process_memory_sampling(false),
+            ExecutionResources::read_only(&catalog, &store, &mut external),
+        )
+        .unwrap();
+        assert!(unsampled
+            .profile
+            .pipeline_memory_report
+            .steady_resident_bytes
+            .is_none());
+        assert!(unsampled
+            .profile
+            .pipeline_memory_report
+            .peak_resident_bytes
+            .is_none());
+        assert!(unsampled
+            .profile
+            .pipeline_memory_report
+            .total_page_faults
+            .is_none());
     }
 }

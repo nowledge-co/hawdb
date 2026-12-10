@@ -62,7 +62,8 @@ pub(crate) fn resolve_match_set<S: ExecutionStore>(
     let mut external = NoExternalReadOperator;
     execute_with_request_consumer(
         ExecutionRequest::new(&set.input, parameters, memory)
-            .with_optional_task_context(task_context),
+            .with_optional_task_context(task_context)
+            .with_process_memory_sampling(false),
         ExecutionResources::read_only(catalog, store, &mut external),
         &mut |row| {
             if rows.len() == max_rows {

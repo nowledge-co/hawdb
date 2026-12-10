@@ -332,3 +332,32 @@ fn ids_are_visited_without_reading_rows() {
             .collect::<Vec<_>>()
     );
 }
+
+#[cfg(feature = "vector-search")]
+#[test]
+fn selected_ids_are_visited_in_direct_ordinal_order_with_multibyte_utf8() {
+    let rows = vec![
+        ("doc:α-000".to_string(), vec![1.0, 0.0]),
+        ("doc:β-001".to_string(), vec![0.0, 1.0]),
+        ("doc:γ-002".to_string(), vec![0.5, 0.5]),
+        ("doc:δ-003".to_string(), vec![0.25, 0.75]),
+    ];
+    let bytes = encode(&rows);
+    let segment = segment(&rows[0].0, &rows[3].0, rows.len());
+    let mut visited = Vec::new();
+    let stats = visit_selected_ids(
+        &mut SliceSource(&bytes),
+        expected(&segment, &bytes, rows.len(), 2),
+        [39, 40, 42, 44],
+        |ordinal, id| {
+            visited.push((ordinal, id.to_owned()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.reads, 1);
+    assert_eq!(
+        visited,
+        vec![(40, "doc:α-000".to_string()), (42, "doc:γ-002".to_string()),]
+    );
+}

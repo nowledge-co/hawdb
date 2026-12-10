@@ -283,7 +283,8 @@ fn execute_with_row_limit_internal(
     execute_profiled_consumer(
         ExecutionRequest::new(plan, &parameters, &memory)
             .with_output_limits(max_rows, None)
-            .with_optional_task_context(task_context),
+            .with_optional_task_context(task_context)
+            .with_process_memory_sampling(false),
         ExecutionResources::new(catalog, store, &mut external),
         ConsumerMemoryMode::Retained,
         &mut |row| {

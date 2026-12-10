@@ -107,6 +107,7 @@ impl<'a> SpillFile<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn sync_all(&self) -> Result<()> {
         let file = self.file.as_ref().expect("live candidate spill");
         if let Some(scope) = self.context.and_then(|context| context.io_scope) {

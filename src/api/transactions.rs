@@ -609,7 +609,8 @@ pub(super) fn execute_graph_transaction_plan(
                 execution
                     .scoring
                     .and_then(query_request::BoundScoringRequest::host_scorer),
-            ),
+            )
+            .with_process_memory_sampling(false),
             executor::ExecutionResources::new(catalog, store, &mut external),
         );
         profiled.map(|profiled| QueryOutput::from_query_rows(profiled.rows))
