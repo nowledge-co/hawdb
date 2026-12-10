@@ -83,6 +83,28 @@ impl Options {
         self.min_reader_version_floor = Some(floor);
     }
 
+    /// Inherits an upgraded active storage format profile (`MetadataBlocks` or
+    /// `CompactDeduplicated`) and its minimum reader version floor so ordinary
+    /// writes, compactions, scheduled maintenance, and full replacements never
+    /// silently downgrade an upgraded projection back to `Compatible`.
+    pub(super) fn inherit_upgraded_profile(
+        &mut self,
+        active_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
+        active_min_reader_version: u16,
+    ) {
+        if active_format.format_rank() > self.storage_format.format_rank() {
+            self.storage_format = active_format;
+        }
+        if active_format != crate::out_of_core::SearchOutOfCoreStorageFormat::Compatible {
+            let floor = self
+                .min_reader_version_floor
+                .unwrap_or(0)
+                .max(active_min_reader_version)
+                .max(self.storage_format.min_reader_version());
+            self.min_reader_version_floor = Some(floor);
+        }
+    }
+
     fn apply_backend_options(value: &mut SearchOutOfCoreGenerationBuildOptions) -> Result<()> {
         if value.vector_index_descriptor.is_none()
             && let Some(hawdb_core::VectorIndexBackend::RaBitQ {
@@ -256,6 +278,10 @@ impl Options {
         self._memory.shrink(old);
         self.value.source_graph_commit_epoch = source_graph_commit_epoch;
         self.value.import_source_graph_commit_epoch = reader.import_source_graph_commit_epoch();
+        self.inherit_upgraded_profile(
+            crate::out_of_core::migration::source_storage_format(&reader.manifest),
+            reader.manifest.min_reader_version,
+        );
         Ok(())
     }
 

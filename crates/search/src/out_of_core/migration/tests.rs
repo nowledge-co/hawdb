@@ -1138,6 +1138,412 @@ fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() 
     );
 }
 
+fn sample_memory_documents(count: usize, dim: usize) -> Vec<SearchDocument> {
+    sample_documents(count, dim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut doc)| {
+            let ext_id = format!("{i:04}");
+            doc.id = format!("memory:{ext_id}");
+            doc.metadata
+                .insert("kind".to_string(), "memory".to_string());
+            doc.metadata.insert("external_id".to_string(), ext_id);
+            doc
+        })
+        .collect()
+}
+
+fn doc_to_row(doc: &SearchDocument) -> crate::SearchProjectionRow {
+    crate::SearchProjectionRow {
+        kind: crate::SearchProjectionKind::Memory,
+        external_id: doc
+            .id
+            .strip_prefix("memory:")
+            .expect("memory document id")
+            .to_string(),
+        title: doc.title.clone(),
+        body: doc.content.clone(),
+        embedding: doc.embedding.clone(),
+        source_id: None,
+        metadata: doc.metadata.clone(),
+    }
+}
+
+fn assert_all_segments_use_format(
+    reader: &SearchOutOfCoreReader,
+    expected: SearchOutOfCoreStorageFormat,
+    context: &str,
+) {
+    assert_eq!(
+        reader.manifest.min_reader_version,
+        expected.min_reader_version(),
+        "{context}: selector min_reader_version drifted"
+    );
+    assert!(
+        !reader.manifest.segments.is_empty(),
+        "{context}: expected non-empty segment list"
+    );
+    for segment in &reader.manifest.segments {
+        assert_eq!(
+            segment.metadata_encoding,
+            expected.metadata_encoding(),
+            "{context}: segment {} metadata_encoding drifted",
+            segment.segment_id
+        );
+        assert_eq!(
+            segment.vector_storage,
+            expected.vector_storage_mode(),
+            "{context}: segment {} vector_storage drifted",
+            segment.segment_id
+        );
+    }
+}
+
+#[test]
+fn upgraded_v6_and_v5_profiles_survive_ordinary_writes_compaction_and_reopen() {
+    let all_docs = sample_memory_documents(32, 64);
+    let backend = if cfg!(feature = "vector-search") {
+        Some(hawdb_core::VectorIndexBackend::default())
+    } else {
+        None
+    };
+
+    for (label, target) in [
+        (
+            "v6-lifecycle",
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        ),
+        ("v5-lifecycle", SearchOutOfCoreStorageFormat::MetadataBlocks),
+    ] {
+        let dir = TempDir::new(label);
+        let initial_docs = all_docs[..16].to_vec();
+        build_projection(
+            &dir.0,
+            &initial_docs,
+            SearchOutOfCoreStorageFormat::Compatible,
+            backend,
+        );
+
+        // 1. Authorized migration upgrades legacy v3 -> target (v5 or v6).
+        let base_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let migrated_report = base_reader
+            .migrate_storage_format(&SearchStorageMigrationOptions::new(target, true))
+            .unwrap();
+        assert!(migrated_report.migrated);
+
+        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_all_segments_use_format(&reader, target, "after migration");
+
+        // 2. Ordinary incremental delta append (`prepare_delta` with default
+        //    options, no explicit format override) must inherit the upgraded
+        //    profile on the new segment and selector.
+        let append_docs = all_docs[16..24].to_vec();
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            crate::SearchProjectionDelta {
+                upserts: append_docs.iter().map(doc_to_row).collect(),
+                source_graph_commit_epoch: Some(11),
+                ..Default::default()
+            },
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: backend,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+
+        let after_delta = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(after_delta.manifest.segments.len(), 2);
+        assert_all_segments_use_format(&after_delta, target, "after prepare_delta");
+
+        // 3. Ordinary streamed mutation (upsert + delete + append using default
+        //    options) must also inherit the upgraded profile.
+        let mut expected_docs: Vec<SearchDocument> = all_docs[..24].to_vec();
+        let mut edited = expected_docs[2].clone();
+        edited.title = format!("Edited Title {label}");
+        edited.content = format!(
+            "HawDB embedded search edited document testing upgraded profile preservation {label}."
+        );
+        expected_docs[2] = edited.clone();
+        let deleted_id = expected_docs[5].id.clone();
+        expected_docs.remove(5);
+        let extra_doc = all_docs[24].clone();
+        expected_docs.push(extra_doc.clone());
+
+        {
+            let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+                &after_delta,
+                SearchOutOfCoreGenerationBuildOptions {
+                    vector_backend: backend,
+                    source_graph_commit_epoch: Some(12),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_document(&mut mutator, edited).unwrap();
+            mutator.delete(&deleted_id).unwrap();
+            upsert_document(&mut mutator, extra_doc).unwrap();
+            mutator.finish().unwrap();
+        }
+
+        let after_mutation = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(after_mutation.manifest.segments.len(), 3);
+        assert!(!after_mutation.manifest.mutation_runs.is_empty());
+        assert_all_segments_use_format(&after_mutation, target, "after streamed mutation");
+
+        // 4. Ordinary segment compaction (default options) rewrites all active
+        //    segments into a single compacted segment; it must keep the
+        //    upgraded profile and never silently downgrade min_reader_version.
+        let compaction_policy = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        let compacted_report = SearchOutOfCoreGenerationWriter::compact_segments(
+            &after_mutation,
+            compaction_policy,
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: backend,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("compaction must run across 3 segments");
+        assert!(compacted_report.source_segment_count() >= 2);
+
+        let after_compaction = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(after_compaction.manifest.segments.len(), 1);
+        assert!(after_compaction.manifest.mutation_runs.is_empty());
+        assert_all_segments_use_format(&after_compaction, target, "after compaction");
+
+        // Verify bit-exact hydration and query results across the compacted
+        // upgraded projection.
+        let expected_ids: Vec<String> = expected_docs.iter().map(|d| d.id.clone()).collect();
+        assert_documents_bit_exact(
+            &after_compaction
+                .hydrate_documents(&expected_ids)
+                .unwrap()
+                .documents,
+            &expected_docs,
+        );
+        #[cfg(feature = "full-text-search")]
+        {
+            let hits = after_compaction
+                .search_hits(
+                    "preservation",
+                    None,
+                    SearchMode::Text,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            assert!(hits.result.hits.iter().any(|h| h.id == all_docs[2].id));
+        }
+        #[cfg(feature = "vector-search")]
+        {
+            let query_vec = expected_docs[0].embedding.as_deref().unwrap();
+            let hits = after_compaction
+                .search_hits(
+                    "",
+                    Some(query_vec),
+                    SearchMode::Vector,
+                    query_options(5, BTreeMap::new()),
+                    exact_execution(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            assert_eq!(hits.result.hits[0].id, expected_docs[0].id);
+        }
+
+        // 5. Metadata-only epoch advance preserves min_reader_version.
+        after_compaction
+            .advance_source_graph_commit_epoch(20)
+            .unwrap();
+        let after_epoch = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_all_segments_use_format(&after_epoch, target, "after epoch advance");
+
+        // 6. Standalone full-replacement rebuild on the upgraded root without
+        //    explicit `with_storage_format` must also keep the upgraded profile.
+        let mut rebuild = SearchOutOfCoreGenerationWriter::create(
+            &dir.0,
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: backend,
+                source_graph_commit_epoch: Some(21),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for doc in &expected_docs {
+            rebuild.push(doc.clone()).unwrap();
+        }
+        rebuild.finish().unwrap();
+
+        let after_rebuild = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_all_segments_use_format(&after_rebuild, target, "after full replacement");
+        assert_documents_bit_exact(
+            &after_rebuild
+                .hydrate_documents(&expected_ids)
+                .unwrap()
+                .documents,
+            &expected_docs,
+        );
+    }
+}
+
+#[test]
+fn mixed_legacy_and_upgraded_segments_preserve_profile_through_writes_and_compaction() {
+    let all_docs = sample_memory_documents(24, 64);
+    let backend = if cfg!(feature = "vector-search") {
+        Some(hawdb_core::VectorIndexBackend::default())
+    } else {
+        None
+    };
+
+    for (label, target) in [
+        (
+            "mixed-v3-v6",
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        ),
+        ("mixed-v3-v5", SearchOutOfCoreStorageFormat::MetadataBlocks),
+    ] {
+        let dir = TempDir::new(label);
+        // Segment 0: legacy Compatible (v3).
+        build_projection(
+            &dir.0,
+            &all_docs[..8],
+            SearchOutOfCoreStorageFormat::Compatible,
+            backend,
+        );
+        let v3_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(
+            v3_reader.manifest.min_reader_version,
+            manifest_version::CONTENT_BLOCKS_VERSION
+        );
+
+        // Segment 1: upgraded (v5 or v6), forming a real mixed old+new closure.
+        {
+            let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+                &v3_reader,
+                SearchOutOfCoreGenerationBuildOptions {
+                    vector_backend: backend,
+                    source_graph_commit_epoch: Some(11),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            mutator.set_storage_format_for_tests(target);
+            for doc in &all_docs[8..16] {
+                upsert_document(&mut mutator, doc.clone()).unwrap();
+            }
+            mutator.finish().unwrap();
+        }
+
+        let mixed = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(mixed.manifest.segments.len(), 2);
+        assert_eq!(
+            mixed.manifest.segments[0].metadata_encoding,
+            metadata_blocks::MetadataEncoding::Stream1
+        );
+        assert_eq!(
+            mixed.manifest.segments[1].metadata_encoding,
+            target.metadata_encoding()
+        );
+        assert_eq!(
+            mixed.manifest.segments[1].vector_storage,
+            target.vector_storage_mode()
+        );
+        assert_eq!(
+            mixed.manifest.min_reader_version,
+            target.min_reader_version()
+        );
+
+        // Ordinary incremental write on the mixed closure inherits the highest
+        // active profile (`target`) for Segment 2.
+        SearchOutOfCoreGenerationWriter::prepare_delta(
+            &mixed,
+            crate::SearchProjectionDelta {
+                upserts: all_docs[16..24].iter().map(doc_to_row).collect(),
+                source_graph_commit_epoch: Some(12),
+                ..Default::default()
+            },
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: backend,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+
+        let after_append = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(after_append.manifest.segments.len(), 3);
+        assert_eq!(
+            after_append.manifest.segments[2].metadata_encoding,
+            target.metadata_encoding()
+        );
+        assert_eq!(
+            after_append.manifest.segments[2].vector_storage,
+            target.vector_storage_mode()
+        );
+        assert_eq!(
+            after_append.manifest.min_reader_version,
+            target.min_reader_version()
+        );
+
+        // Pairwise compaction merges legacy Segment 0 + upgraded Segment 1 into
+        // an upgraded segment, keeping Segment 2 upgraded.
+        let pairwise = crate::SearchOutOfCoreSegmentCompactionPolicy::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+        )
+        .unwrap()
+        .with_max_merge_segments(std::num::NonZeroUsize::new(2).unwrap())
+        .unwrap();
+        SearchOutOfCoreGenerationWriter::compact_segments(
+            &after_append,
+            pairwise,
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: backend,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("pairwise compaction over mixed segments");
+
+        let after_compact = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(after_compact.manifest.segments.len(), 2);
+        assert_all_segments_use_format(&after_compact, target, "after mixed-segment compaction");
+
+        let all_ids: Vec<String> = all_docs.iter().map(|d| d.id.clone()).collect();
+        assert_documents_bit_exact(
+            &after_compact.hydrate_documents(&all_ids).unwrap().documents,
+            &all_docs,
+        );
+        #[cfg(feature = "vector-search")]
+        {
+            // Query vectors originating from both the legacy segment (doc 0)
+            // and the upgraded segment (doc 12).
+            for idx in [0usize, 12usize, 20usize] {
+                let query_vec = all_docs[idx].embedding.as_deref().unwrap();
+                let hits = after_compact
+                    .search_hits(
+                        "",
+                        Some(query_vec),
+                        SearchMode::Vector,
+                        query_options(5, BTreeMap::new()),
+                        exact_execution(),
+                        SearchHitHydration::Metadata,
+                    )
+                    .unwrap();
+                assert_eq!(hits.result.hits[0].id, all_docs[idx].id);
+            }
+        }
+    }
+}
+
 /// Local reproducible paired CPU, memory, and disk comparison at embedded
 /// corpus scale (2,048 documents x 768-dim embeddings with DiskANN).
 ///

@@ -981,8 +981,12 @@ impl SearchOutOfCoreManifestBody {
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_with_min_reader_version_floor(None)
+    }
+
+    fn encode_with_min_reader_version_floor(&self, floor: Option<u16>) -> Result<Vec<u8>> {
         let mut manifest = self.clone();
-        manifest.stamp_reader_version();
+        manifest.stamp_reader_version_with_floor(floor);
         manifest.validate_names()?;
         let body = serde_json::to_vec(&manifest).map_err(|error| {
             HawDBError::or_stop(&error, || {
@@ -1077,15 +1081,10 @@ impl SearchOutOfCoreManifestBody {
         }
     }
 
-    /// Set the version fields from the fields present. Every writer stamps
-    /// the selector before it is serialized.
-    fn stamp_reader_version(&mut self) {
-        self.stamp_reader_version_with_floor(None);
-    }
-
-    /// Like [`Self::stamp_reader_version`], optionally preserving a caller-
-    /// provided minimum reader version floor so format migrations never lower
-    /// the published selector's required reader version.
+    /// Set the version fields from the fields present, optionally preserving a
+    /// caller-provided minimum reader version floor so format migrations and
+    /// upgraded-profile maintenance never lower the published selector's
+    /// required reader version.
     fn stamp_reader_version_with_floor(&mut self, floor: Option<u16>) {
         self.min_reader_version = self
             .required_reader_version()

@@ -71,7 +71,7 @@ impl SearchOutOfCoreStorageFormat {
 
     /// Monotonic rank of this storage format profile independent of orthogonal
     /// selector features such as V4 value-summary descriptors (`#1746`).
-    fn format_rank(self) -> u8 {
+    pub(in crate::out_of_core) fn format_rank(self) -> u8 {
         match self {
             Self::Compatible => 0,
             Self::MetadataBlocks => 1,
@@ -173,7 +173,9 @@ pub(super) fn set_before_publish_hook(hook: impl FnOnce() -> Result<()> + 'stati
     BEFORE_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-fn source_storage_format(manifest: &SearchOutOfCoreManifestBody) -> SearchOutOfCoreStorageFormat {
+pub(in crate::out_of_core) fn source_storage_format(
+    manifest: &SearchOutOfCoreManifestBody,
+) -> SearchOutOfCoreStorageFormat {
     if manifest.min_reader_version >= manifest_version::COMPACT_VECTOR_STORAGE_VERSION
         || manifest
             .segments

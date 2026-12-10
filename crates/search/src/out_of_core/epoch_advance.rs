@@ -112,7 +112,7 @@ fn publish(
         .ok_or_else(|| HawDBError::Storage("search out-of-core generation overflow".into()))?;
     next.source_graph_commit_epoch = Some(target);
     next.content_source_graph_commit_epoch = Some(content);
-    let bytes = next.encode()?;
+    let bytes = next.encode_with_min_reader_version_floor(Some(active.min_reader_version))?;
     super::manifest_limit::admit_publication(root, bytes.len() as u64)?;
     let manifest_path = root.join(OUT_OF_CORE_MANIFEST_FILE);
     let tmp_path = manifest_path.with_extension(format!("tmp.{}", next.generation));
