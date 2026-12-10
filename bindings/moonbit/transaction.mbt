@@ -33,19 +33,37 @@ extern "C" fn ffi_tx_is_open(tx : NativeTransaction) -> Int32 = "moonbit_hawdb_t
 extern "C" fn ffi_tx_error(tx : NativeTransaction) -> Bytes = "moonbit_hawdb_tx_error"
 
 ///|
+#borrow(tx)
+extern "C" fn ffi_tx_last_error_retryable(tx : NativeTransaction) -> Int32 = "moonbit_hawdb_tx_last_error_retryable"
+
+///|
 #borrow(tx, statement, params)
-extern "C" fn ffi_tx_query(
+extern "C" fn ffi_tx_query_bin(
   tx : NativeTransaction,
   statement : Bytes,
   statement_len : Int32,
   params : Bytes,
   params_len : Int32,
   sql : Int32,
-) -> Bytes = "moonbit_hawdb_tx_query"
+) -> Bytes = "moonbit_hawdb_tx_query_bin"
+
+///|
+#borrow(tx, statement, batches)
+extern "C" fn ffi_tx_execute_many_bin(
+  tx : NativeTransaction,
+  statement : Bytes,
+  statement_len : Int32,
+  batches : Bytes,
+  batches_len : Int32,
+  sql : Int32,
+) -> Int32 = "moonbit_hawdb_tx_execute_many_bin"
 
 ///|
 #borrow(tx)
-extern "C" fn ffi_tx_finish(tx : NativeTransaction, commit : Int32) -> Bytes = "moonbit_hawdb_tx_finish"
+extern "C" fn ffi_tx_finish_bin(
+  tx : NativeTransaction,
+  commit : Int32,
+) -> Bytes = "moonbit_hawdb_tx_finish_bin"
 
 ///|
 #borrow(tx)
@@ -89,19 +107,82 @@ pub fn Transaction::is_open(self : Transaction) -> Bool {
 }
 
 ///|
+/// Whether the most recent error reported on this transaction handle was
+/// marked retryable by the engine.
+pub fn Transaction::last_error_retryable(self : Transaction) -> Bool {
+  ffi_tx_last_error_retryable(self.native) == 1
+}
+
+///|
+/// Cypher with typed, named parameters inside this transaction, returning
+/// owned typed rows and per-statement execution metadata.
+pub fn Transaction::execute(
+  self : Transaction,
+  statement : String,
+  params : Map[String, Value],
+) -> Result[QueryExecution, HawdbError] {
+  if !self.is_open() {
+    return Err(HawdbError::Closed)
+  }
+  let encoded = match encode_bin_named_params(params) {
+    Ok(bytes) => bytes
+    Err(error) => return Err(error)
+  }
+  self.run_bin(statement, encoded, 0)
+}
+
+///|
+/// SQL with typed, positional parameters inside this transaction, returning
+/// owned typed rows and per-statement execution metadata.
+pub fn Transaction::execute_sql(
+  self : Transaction,
+  statement : String,
+  params : Array[Value],
+) -> Result[QueryExecution, HawdbError] {
+  if !self.is_open() {
+    return Err(HawdbError::Closed)
+  }
+  let encoded = match encode_bin_sql_params(params) {
+    Ok(bytes) => bytes
+    Err(error) => return Err(error)
+  }
+  self.run_bin(statement, encoded, 1)
+}
+
+///|
+pub fn Transaction::execute_or_raise(
+  self : Transaction,
+  statement : String,
+  params : Map[String, Value],
+) -> QueryExecution raise HawdbError {
+  match self.execute(statement, params) {
+    Ok(value) => value
+    Err(error) => raise error
+  }
+}
+
+///|
+pub fn Transaction::execute_sql_or_raise(
+  self : Transaction,
+  statement : String,
+  params : Array[Value],
+) -> QueryExecution raise HawdbError {
+  match self.execute_sql(statement, params) {
+    Ok(value) => value
+    Err(error) => raise error
+  }
+}
+
+///|
 pub fn Transaction::query(
   self : Transaction,
   statement : String,
   params : Map[String, Value],
 ) -> Result[QueryResult, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  match self.execute(statement, params) {
+    Ok(exec) => Ok(exec.result)
+    Err(error) => Err(error)
   }
-  let json = match encode_named_params(params) {
-    Ok(json) => json
-    Err(error) => return Err(error)
-  }
-  self.run(statement, json, 0)
 }
 
 ///|
@@ -110,37 +191,121 @@ pub fn Transaction::query_sql(
   statement : String,
   params : Array[Value],
 ) -> Result[QueryResult, HawdbError] {
-  if !self.is_open() {
-    return Err(HawdbError::Closed)
+  match self.execute_sql(statement, params) {
+    Ok(exec) => Ok(exec.result)
+    Err(error) => Err(error)
   }
-  let json = match encode_sql_params(params) {
-    Ok(json) => json
-    Err(error) => return Err(error)
-  }
-  self.run(statement, json, 1)
 }
 
 ///|
-fn Transaction::run(
+pub fn Transaction::query_or_raise(
   self : Transaction,
   statement : String,
-  json : String,
+  params : Map[String, Value],
+) -> QueryResult raise HawdbError {
+  match self.query(statement, params) {
+    Ok(value) => value
+    Err(error) => raise error
+  }
+}
+
+///|
+pub fn Transaction::query_sql_or_raise(
+  self : Transaction,
+  statement : String,
+  params : Array[Value],
+) -> QueryResult raise HawdbError {
+  match self.query_sql(statement, params) {
+    Ok(value) => value
+    Err(error) => raise error
+  }
+}
+
+///|
+/// Run one Cypher statement for each named parameter map inside this open
+/// write transaction.
+pub fn Transaction::execute_many(
+  self : Transaction,
+  statement : String,
+  batches : Array[Map[String, Value]],
+) -> Result[Unit, HawdbError] {
+  if !self.is_open() {
+    return Err(HawdbError::Closed)
+  }
+  if batches.length() == 0 {
+    return Ok(())
+  }
+  let encoded = match encode_bin_named_batches(batches) {
+    Ok(bytes) => bytes
+    Err(error) => return Err(error)
+  }
+  self.run_many_bin(statement, encoded, 0)
+}
+
+///|
+/// Run one SQL statement for each positional parameter array inside this open
+/// write transaction.
+pub fn Transaction::execute_many_sql(
+  self : Transaction,
+  statement : String,
+  batches : Array[Array[Value]],
+) -> Result[Unit, HawdbError] {
+  if !self.is_open() {
+    return Err(HawdbError::Closed)
+  }
+  if batches.length() == 0 {
+    return Ok(())
+  }
+  let encoded = match encode_bin_sql_batches(batches) {
+    Ok(bytes) => bytes
+    Err(error) => return Err(error)
+  }
+  self.run_many_bin(statement, encoded, 1)
+}
+
+///|
+fn Transaction::run_bin(
+  self : Transaction,
+  statement : String,
+  params_bytes : Bytes,
   sql : Int32,
-) -> Result[QueryResult, HawdbError] {
+) -> Result[QueryExecution, HawdbError] {
   let query_bytes = @utf8.encode(statement)
-  let json_bytes = @utf8.encode(json)
-  let bytes = ffi_tx_query(
+  let bytes = ffi_tx_query_bin(
     self.native,
     query_bytes,
     query_bytes.length(),
-    json_bytes,
-    json_bytes.length(),
+    params_bytes,
+    params_bytes.length(),
     sql,
   )
   if bytes.length() == 0 {
     Err(native_error(@utf8.decode_lossy(ffi_tx_error(self.native))))
   } else {
-    result_from_json(@utf8.decode_lossy(bytes))
+    execution_from_binary(bytes)
+  }
+}
+
+///|
+fn Transaction::run_many_bin(
+  self : Transaction,
+  statement : String,
+  batches_bytes : Bytes,
+  sql : Int32,
+) -> Result[Unit, HawdbError] {
+  let query_bytes = @utf8.encode(statement)
+  let ok = ffi_tx_execute_many_bin(
+    self.native,
+    query_bytes,
+    query_bytes.length(),
+    batches_bytes,
+    batches_bytes.length(),
+    sql,
+  )
+  if ok == 1 {
+    Ok(())
+  } else {
+    Err(native_error(@utf8.decode_lossy(ffi_tx_error(self.native))))
   }
 }
 
@@ -150,6 +315,18 @@ fn Transaction::run(
 pub fn Transaction::commit(
   self : Transaction,
 ) -> Result[QueryResult, HawdbError] {
+  match self.commit_execution() {
+    Ok(exec) => Ok(exec.result)
+    Err(err) => Err(err)
+  }
+}
+
+///|
+/// Commit staged writes as one engine transaction and return execution
+/// metadata alongside any materialized commit result.
+pub fn Transaction::commit_execution(
+  self : Transaction,
+) -> Result[QueryExecution, HawdbError] {
   self.finish(1)
 }
 
@@ -166,12 +343,12 @@ pub fn Transaction::rollback(self : Transaction) -> Result[Unit, HawdbError] {
 fn Transaction::finish(
   self : Transaction,
   commit : Int32,
-) -> Result[QueryResult, HawdbError] {
-  let result = ffi_tx_finish(self.native, commit)
+) -> Result[QueryExecution, HawdbError] {
+  let result = ffi_tx_finish_bin(self.native, commit)
   if result.length() == 0 {
     Err(native_error(@utf8.decode_lossy(ffi_tx_error(self.native))))
   } else {
-    result_from_json(@utf8.decode_lossy(result))
+    execution_from_binary(result)
   }
 }
 

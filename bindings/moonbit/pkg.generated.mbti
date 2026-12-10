@@ -6,11 +6,29 @@ import {
 }
 
 // Values
+pub fn confirm_logical_dump_publication(String) -> Result[Unit, HawdbError]
+
+pub fn dump_format_version() -> UInt32
+
+pub fn format_version() -> UInt32
+
+pub fn import_logical_dump(String, String) -> Result[LogicalDumpImportReport, HawdbError]
+
 pub fn open(String) -> Result[Database, HawdbError]
 
 pub fn open_in_memory() -> Result[Database, HawdbError]
 
+pub fn open_in_memory_with_options(OpenOptions) -> Result[Database, HawdbError]
+
 pub fn open_read_only(String) -> Result[Database, HawdbError]
+
+pub fn open_with_options(String, OpenOptions) -> Result[Database, HawdbError]
+
+pub fn probe_storage(String) -> Result[StorageProbe, HawdbError]
+
+pub fn restore_backup(String, String) -> Result[BackupReport, HawdbError]
+
+pub fn verify_logical_dump(String) -> Result[LogicalDumpVerifyReport, HawdbError]
 
 pub fn version() -> String
 
@@ -21,34 +39,196 @@ pub(all) suberror HawdbError {
   Codec(String)
   Closed
 }
+pub fn HawdbError::code(Self) -> String
 pub fn HawdbError::describe(Self) -> String
+pub fn HawdbError::is_unsupported_storage_format(Self) -> Bool
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct BackupReport {
+  generation : UInt64
+  checkpoint_commit_epoch : UInt64
+  file_count : UInt64
+  total_bytes : UInt64
+  manifest_checksum : UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BranchStorageProbe {
+  id : String
+  name : String
+  is_main : Bool
+  manifest_revision : Int32?
+  compatibility : StorageCompatibility
+}
+
 pub struct Database {
   handle : NativeHandle
 }
+pub fn Database::backup_to(Self, String) -> Result[BackupReport, HawdbError]
 pub fn Database::begin(Self) -> Result[Transaction, HawdbError]
 pub fn Database::begin_read(Self) -> Result[Transaction, HawdbError]
+pub fn Database::checkpoint(Self) -> Result[Unit, HawdbError]
 pub fn Database::close(Self) -> Unit
+pub fn Database::execute(Self, String, Map[String, Value]) -> Result[QueryExecution, HawdbError]
+pub fn Database::execute_many(Self, String, Array[Map[String, Value]]) -> Result[Unit, HawdbError]
+pub fn Database::execute_many_sql(Self, String, Array[Array[Value]]) -> Result[Unit, HawdbError]
+pub fn Database::execute_or_raise(Self, String, Map[String, Value]) -> QueryExecution raise HawdbError
+pub fn Database::execute_sql(Self, String, Array[Value]) -> Result[QueryExecution, HawdbError]
+pub fn Database::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecution raise HawdbError
+pub fn Database::explain(Self, String, Map[String, Value]) -> Result[String, HawdbError]
+pub fn Database::export_logical_dump(Self, String) -> Result[LogicalDumpExportReport, HawdbError]
 pub fn Database::is_open(Self) -> Bool
+pub fn Database::last_error_retryable(Self) -> Bool
 pub fn Database::query(Self, String, Map[String, Value]) -> Result[QueryResult, HawdbError]
 pub fn Database::query_or_raise(Self, String, Map[String, Value]) -> QueryResult raise HawdbError
 pub fn Database::query_raw(Self, String, String) -> Result[String, String]
 pub fn Database::query_sql(Self, String, Array[Value]) -> Result[QueryResult, HawdbError]
 pub fn Database::query_sql_or_raise(Self, String, Array[Value]) -> QueryResult raise HawdbError
 pub fn Database::query_sql_raw(Self, String, String) -> Result[String, String]
+pub fn Database::scrub_storage(Self) -> Result[ScrubReport, HawdbError]
+pub fn Database::settle_pending_schema_checkpoints(Self) -> Result[Bool, HawdbError]
 pub fn[T] Database::with_read_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
 pub fn[T] Database::with_transaction(Self, (Transaction) -> Result[T, HawdbError]) -> Result[T, HawdbError]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DurabilityPolicy {
+  SyncOnEveryWrite
+  SyncOnCheckpoint
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LogicalDumpExportReport {
+  dump_format_version : UInt32
+  persistent_format_version : UInt32
+  hawdb_version : String
+  branch : String
+  commit_epoch : UInt64
+  table_count : UInt64
+  table_row_count : UInt64
+  node_count : UInt64
+  relationship_count : UInt64
+  file_count : UInt64
+  total_bytes : UInt64
+  manifest_sha256 : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LogicalDumpImportReport {
+  dump_format_version : UInt32
+  source_hawdb_version : String
+  source_persistent_format_version : UInt32
+  persistent_format_version : UInt32
+  table_count : UInt64
+  table_row_count : UInt64
+  node_count : UInt64
+  relationship_count : UInt64
+  file_count : UInt64
+  total_bytes : UInt64
+  manifest_sha256 : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct LogicalDumpVerifyReport {
+  dump_format_version : UInt32
+  source_hawdb_version : String
+  source_persistent_format_version : UInt32
+  branch : String
+  commit_epoch : UInt64
+  table_count : UInt64
+  table_row_count : UInt64
+  node_count : UInt64
+  relationship_count : UInt64
+  file_count : UInt64
+  total_bytes : UInt64
+  manifest_sha256 : String
+}
 
 type NativeHandle
 
 type NativeTransaction
 
+#derive(Eq, @debug.Debug)
+pub(all) struct OpenOptions {
+  read_only : Bool
+  durability : DurabilityPolicy
+  max_read_result_rows : Int32?
+  max_read_intermediate_rows : Int32?
+  max_read_result_payload_bytes : Int32?
+  relational_monotonic_append_fast_path : Bool
+  relational_only_v9_recovery : Bool
+}
+pub fn OpenOptions::default() -> Self
+pub fn OpenOptions::read_only() -> Self
+pub fn OpenOptions::relational_only_v9_recovery() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct QueryCounters {
+  nodes_created : UInt64
+  nodes_deleted : UInt64
+  relationships_created : UInt64
+  relationships_deleted : UInt64
+  properties_set : UInt64
+  labels_added : UInt64
+  labels_removed : UInt64
+  indexes_added : UInt64
+  indexes_removed : UInt64
+  constraints_added : UInt64
+  constraints_removed : UInt64
+}
+pub fn QueryCounters::contains_updates(Self) -> Bool
+pub fn QueryCounters::zero() -> Self
+
+pub struct QueryExecution {
+  result : QueryResult
+  counters : QueryCounters
+  affected_rows : Int64?
+}
+pub fn QueryExecution::column_index(Self, String) -> Int32?
+pub fn QueryExecution::get(Self, Int32, String) -> Value?
+pub fn QueryExecution::is_empty(Self) -> Bool
+pub fn QueryExecution::row_count(Self) -> Int32
+
 pub(all) struct QueryResult {
   columns : Array[String]
   rows : Array[Array[Value]]
 }
+pub fn QueryResult::column_index(Self, String) -> Int32?
 pub fn QueryResult::get(Self, Int32, String) -> Value?
+pub fn QueryResult::is_empty(Self) -> Bool
+pub fn QueryResult::row_count(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ScrubReport {
+  generation : UInt64
+  checked_file_count : UInt64
+  checked_bytes : UInt64
+  sha256_verified_file_count : UInt64
+  wal_record_count : UInt64
+  wal_bytes : UInt64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum StorageCompatibility {
+  Current
+  WouldUpgrade(Int32, Int32)
+  Unsupported(Int32, Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum StorageLayout {
+  Missing
+  Legacy
+  BranchProject
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct StorageProbe {
+  layout : StorageLayout
+  manifest_revision : Int32?
+  compatibility : StorageCompatibility
+  branches : Array[BranchStorageProbe]
+}
 
 pub struct Transaction {
   native : NativeTransaction
@@ -57,9 +237,19 @@ pub struct Transaction {
 }
 pub fn Transaction::close(Self) -> Unit
 pub fn Transaction::commit(Self) -> Result[QueryResult, HawdbError]
+pub fn Transaction::commit_execution(Self) -> Result[QueryExecution, HawdbError]
+pub fn Transaction::execute(Self, String, Map[String, Value]) -> Result[QueryExecution, HawdbError]
+pub fn Transaction::execute_many(Self, String, Array[Map[String, Value]]) -> Result[Unit, HawdbError]
+pub fn Transaction::execute_many_sql(Self, String, Array[Array[Value]]) -> Result[Unit, HawdbError]
+pub fn Transaction::execute_or_raise(Self, String, Map[String, Value]) -> QueryExecution raise HawdbError
+pub fn Transaction::execute_sql(Self, String, Array[Value]) -> Result[QueryExecution, HawdbError]
+pub fn Transaction::execute_sql_or_raise(Self, String, Array[Value]) -> QueryExecution raise HawdbError
 pub fn Transaction::is_open(Self) -> Bool
+pub fn Transaction::last_error_retryable(Self) -> Bool
 pub fn Transaction::query(Self, String, Map[String, Value]) -> Result[QueryResult, HawdbError]
+pub fn Transaction::query_or_raise(Self, String, Map[String, Value]) -> QueryResult raise HawdbError
 pub fn Transaction::query_sql(Self, String, Array[Value]) -> Result[QueryResult, HawdbError]
+pub fn Transaction::query_sql_or_raise(Self, String, Array[Value]) -> QueryResult raise HawdbError
 pub fn Transaction::rollback(Self) -> Result[Unit, HawdbError]
 
 #derive(@debug.Debug)
