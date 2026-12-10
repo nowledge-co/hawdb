@@ -771,6 +771,123 @@ fn migration_rejects_format_downgrades_with_and_without_mutations() {
 }
 
 #[test]
+fn v4_compatible_migration_is_noop_when_clean_and_preserves_version_when_compacting_mutations() {
+    let dir = TempDir::new("v4-compat-mig");
+    // Six documents with 1024-byte `content` metadata values trigger the V4
+    // value-summary descriptor grammar (#1746) under the `Compatible` format,
+    // stamping selector `min_reader_version == 4`.
+    let docs: Vec<SearchDocument> = (0..6)
+        .map(|i| {
+            let mut body = format!("v4 compatible memory {i} ");
+            body.extend(std::iter::repeat_n('b', 1024 - body.len()));
+            SearchDocument {
+                id: format!("mem:{i:03}"),
+                title: format!("Title {i}"),
+                content: body.clone(),
+                embedding: None,
+                metadata: BTreeMap::from([
+                    ("content".into(), body),
+                    (
+                        "space_id".into(),
+                        if i < 3 { "alpha" } else { "beta" }.into(),
+                    ),
+                ]),
+            }
+        })
+        .collect();
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+
+    let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(
+        reader.manifest.min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION
+    );
+    let before_entries = root_entry_names(&dir.0);
+    let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    // 1. Clean V4 `Compatible` projection migrating to `Compatible` must be a
+    //    documented no-op (never rejected as a 4->3 downgrade).
+    let noop = reader
+        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::Compatible,
+            false,
+        ))
+        .unwrap();
+    assert!(!noop.migrated);
+    assert_eq!(
+        noop.previous_min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION
+    );
+    assert_eq!(
+        noop.new_min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION
+    );
+    assert_eq!(noop.previous_generation, noop.new_generation);
+    assert_eq!(root_entry_names(&dir.0), before_entries);
+    assert_eq!(
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
+    );
+
+    // 2. Delete 5 of the 6 documents so the remaining single document no longer
+    //    triggers V4 value-summary omission on its own. Same-format `Compatible`
+    //    migration must compact the mutation run AND never lower the selector's
+    //    actual required reader version below 4.
+    {
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &reader,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        for doc in &docs[1..] {
+            mutator.delete(&doc.id).unwrap();
+        }
+        mutator.finish().unwrap();
+    }
+    let mutated = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(!mutated.manifest.mutation_runs.is_empty());
+    assert_eq!(
+        mutated.manifest.min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION
+    );
+
+    let compacted = mutated
+        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::Compatible,
+            false,
+        ))
+        .unwrap();
+    assert!(compacted.migrated);
+    assert_eq!(compacted.document_count, 1);
+    assert_eq!(
+        compacted.previous_min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION
+    );
+    assert!(
+        compacted.new_min_reader_version >= manifest_version::VALUE_SUMMARY_VERSION,
+        "migration rewrite must not lower min_reader_version: {compacted:?}"
+    );
+    let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert!(reopened.manifest.mutation_runs.is_empty());
+    assert_eq!(
+        reopened.manifest.min_reader_version,
+        manifest_version::VALUE_SUMMARY_VERSION
+    );
+    assert_documents_bit_exact(
+        &reopened
+            .hydrate_documents(&[docs[0].id.clone()])
+            .unwrap()
+            .documents,
+        &docs[..1],
+    );
+}
+
+#[test]
 fn migration_fences_stale_reader_and_concurrent_equal_count_publication() {
     let mut docs = sample_documents(24, 32);
     let dir = TempDir::new("mig-fence");

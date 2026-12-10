@@ -359,6 +359,10 @@ impl SearchOutOfCoreGenerationWriter {
         self.expected_active_generation = Some(generation);
     }
 
+    pub(in crate::out_of_core) fn set_min_reader_version_floor(&mut self, floor: u16) {
+        self.options.set_min_reader_version_floor(floor);
+    }
+
     pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
         if let Some(expected) = self.expected_active_generation {
             let actual = discovery::active(&self.root, &self.memory, &self.task_context)?;
@@ -1148,6 +1152,7 @@ impl SearchOutOfCoreGenerationWriter {
                 vector_payload_bytes: segment_output.vector_payload_bytes,
                 max_generation_bytes: self.options.max_generation_bytes.get(),
                 storage_format: self.options.storage_format(),
+                min_reader_version_floor: self.options.min_reader_version_floor(),
             },
             &self.memory,
             &self.task_context,

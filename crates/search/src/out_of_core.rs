@@ -1080,7 +1080,16 @@ impl SearchOutOfCoreManifestBody {
     /// Set the version fields from the fields present. Every writer stamps
     /// the selector before it is serialized.
     fn stamp_reader_version(&mut self) {
-        self.min_reader_version = self.required_reader_version();
+        self.stamp_reader_version_with_floor(None);
+    }
+
+    /// Like [`Self::stamp_reader_version`], optionally preserving a caller-
+    /// provided minimum reader version floor so format migrations never lower
+    /// the published selector's required reader version.
+    fn stamp_reader_version_with_floor(&mut self, floor: Option<u16>) {
+        self.min_reader_version = self
+            .required_reader_version()
+            .max(floor.unwrap_or(manifest_version::BASE_VERSION));
         self.format_version = if self.min_reader_version == manifest_version::BASE_VERSION {
             manifest_version::BASE_VERSION
         } else {

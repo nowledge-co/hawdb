@@ -69,6 +69,16 @@ impl SearchOutOfCoreStorageFormat {
         }
     }
 
+    /// Monotonic rank of this storage format profile independent of orthogonal
+    /// selector features such as V4 value-summary descriptors (`#1746`).
+    fn format_rank(self) -> u8 {
+        match self {
+            Self::Compatible => 0,
+            Self::MetadataBlocks => 1,
+            Self::CompactDeduplicated => 2,
+        }
+    }
+
     /// Minimum selector reader version required when segments use this format.
     pub fn min_reader_version(self) -> u16 {
         match self {
@@ -163,13 +173,23 @@ pub(super) fn set_before_publish_hook(hook: impl FnOnce() -> Result<()> + 'stati
     BEFORE_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-fn segment_min_reader_version(segment: &SearchOutOfCoreSegmentManifest) -> u16 {
-    if segment.vector_storage.is_deduplicated() {
-        manifest_version::COMPACT_VECTOR_STORAGE_VERSION
-    } else if segment.metadata_encoding == metadata_blocks::MetadataEncoding::Blocks1 {
-        manifest_version::METADATA_BLOCKS_VERSION
+fn source_storage_format(manifest: &SearchOutOfCoreManifestBody) -> SearchOutOfCoreStorageFormat {
+    if manifest.min_reader_version >= manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+        || manifest
+            .segments
+            .iter()
+            .any(|segment| segment.vector_storage.is_deduplicated())
+    {
+        SearchOutOfCoreStorageFormat::CompactDeduplicated
+    } else if manifest.min_reader_version >= manifest_version::METADATA_BLOCKS_VERSION
+        || manifest
+            .segments
+            .iter()
+            .any(|segment| segment.metadata_encoding == metadata_blocks::MetadataEncoding::Blocks1)
+    {
+        SearchOutOfCoreStorageFormat::MetadataBlocks
     } else {
-        manifest_version::CONTENT_BLOCKS_VERSION
+        SearchOutOfCoreStorageFormat::Compatible
     }
 }
 
@@ -220,21 +240,16 @@ impl SearchOutOfCoreReader {
         let previous_disk_bytes = manifest_artifact_bytes(&self.manifest);
         let target = options.target_format;
         let target_min_version = target.min_reader_version();
-        let source_version = previous_min_reader_version.max(
-            self.manifest
-                .segments
-                .iter()
-                .map(segment_min_reader_version)
-                .max()
-                .unwrap_or(previous_min_reader_version),
-        );
+        let source_format = source_storage_format(&self.manifest);
 
-        // Migrations support upgrades and same-format compaction only. Refuse
-        // any format downgrade before creating a staging directory or mutating
-        // disk, even when the source contains pending mutation runs.
-        if target_min_version < source_version {
+        // Compare storage format profiles independently of orthogonal selector
+        // features (such as V4 value-summary descriptors, #1746) so an existing
+        // V4 `Compatible` projection is not misclassified as a downgrade. Refuse
+        // any format-profile downgrade before creating a stage or mutating disk,
+        // even when the source contains pending mutation runs.
+        if target.format_rank() < source_format.format_rank() {
             return Err(HawDBError::Execution(format!(
-                "cannot downgrade search storage format from selector version {source_version} to {target_min_version}; migrations support upgrades and same-format compaction only"
+                "cannot downgrade search storage format from {source_format:?} (selector version {previous_min_reader_version}) to {target:?} (version {target_min_version}); migrations support upgrades and same-format compaction only"
             )));
         }
 
@@ -296,6 +311,11 @@ impl SearchOutOfCoreReader {
         // reader's pinned generation so concurrent updates cannot be silently
         // overwritten by a stale migration.
         writer.expect_active_generation(previous_generation);
+        // Never lower the selector's actual required reader version during a
+        // migration rewrite (for example, compacting a V4 Compatible projection
+        // whose deleted documents previously triggered a V4 value-summary
+        // descriptor).
+        writer.set_min_reader_version_floor(previous_min_reader_version);
 
         // Fail fast under `writer.memory` before scanning if the active
         // selector already moved past the generation pinned by this reader.

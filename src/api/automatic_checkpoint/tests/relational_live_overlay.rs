@@ -397,9 +397,15 @@ fn pressure_drain_crash_child() {
     let mut db = Database::open_with_config(&root, config()).unwrap();
     // The only checkpoint this child can publish is the pressure-triggered
     // one; its publication failpoint terminates the process mid-drain.
+    let ack_path = acknowledged_path(&root);
+    let ack_tmp = root.with_extension("acknowledged.tmp");
     for round in 0..1_000 {
         update_round(&mut db, round).unwrap();
-        std::fs::write(acknowledged_path(&root), round.to_string()).unwrap();
+        // Publish the test-harness acknowledgment atomically so a background
+        // failpoint `exit(86)` cannot interrupt between `O_TRUNC` and `write`
+        // and leave a zero-byte file for the parent test to parse.
+        std::fs::write(&ack_tmp, round.to_string()).unwrap();
+        std::fs::rename(&ack_tmp, &ack_path).unwrap();
     }
     panic!("crash failpoint {point} was not reached by a pressure-triggered drain");
 }

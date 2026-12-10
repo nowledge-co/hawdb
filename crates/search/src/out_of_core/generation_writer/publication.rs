@@ -84,6 +84,7 @@ pub(super) struct PublishGenerationInput<'a> {
     pub(super) vector_payload_bytes: u64,
     pub(super) max_generation_bytes: u64,
     pub(super) storage_format: super::super::SearchOutOfCoreStorageFormat,
+    pub(super) min_reader_version_floor: Option<u16>,
 }
 
 pub(crate) struct PublishedCleanupHint {
@@ -662,7 +663,7 @@ pub(super) fn install_generation(
             .map(crate::vector_index::encode),
     };
     let _validation = memory.spool.reserve(3 * 128)?;
-    manifest.stamp_reader_version();
+    manifest.stamp_reader_version_with_floor(input.min_reader_version_floor);
     manifest.validate_names()?;
     let lexical_generation = manifest
         .segments

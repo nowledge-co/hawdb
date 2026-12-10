@@ -102,7 +102,12 @@ pub(super) fn install(
     // stamped the joined closure (#1763, #1746).
     debug_assert_eq!(
         manifest.min_reader_version,
-        manifest.required_reader_version()
+        manifest.required_reader_version().max(
+            writer
+                .options
+                .min_reader_version_floor()
+                .unwrap_or(crate::out_of_core::manifest_version::BASE_VERSION)
+        )
     );
     let final_head = json::prepare(
         manifest,
