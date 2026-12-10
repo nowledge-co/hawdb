@@ -127,6 +127,33 @@ impl Drop for EmbeddedStoreWriteGuard<'_> {
     }
 }
 
+/// Effective host read ceilings after [`DatabaseConfig`] defaults are applied.
+///
+/// A host that sizes its own read transactions can clamp its admission
+/// estimate to these values instead of duplicating the engine defaults.
+/// `None` means the corresponding ceiling is not configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedReadLimits {
+    /// Ceiling on the payload bytes one read may return.
+    pub max_read_result_payload_bytes: Option<usize>,
+    /// Ceiling on the result rows one read may return.
+    pub max_read_result_rows: Option<usize>,
+    /// Ceiling on the relational intermediate rows one statement may scan,
+    /// join or aggregate. Inherits the result-row ceiling unless configured
+    /// separately.
+    pub max_read_intermediate_rows: Option<usize>,
+}
+
+impl EmbeddedReadLimits {
+    fn from_config(config: &DatabaseConfig) -> Self {
+        Self {
+            max_read_result_payload_bytes: config.max_read_result_payload_bytes,
+            max_read_result_rows: config.read_result_row_limit(),
+            max_read_intermediate_rows: config.read_intermediate_row_limit(),
+        }
+    }
+}
+
 pub struct EmbeddedReadSnapshot<'a> {
     instance_identity: crate::DatabaseInstanceIdentity,
     transaction: crate::BudgetedReadSnapshot,
@@ -534,6 +561,17 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         }
     }
 
+    /// Effective ceilings for this snapshot: the caller's admitted budget for
+    /// result rows and payload bytes, and the database's intermediate-row
+    /// ceiling.
+    pub fn read_limits(&self) -> EmbeddedReadLimits {
+        EmbeddedReadLimits {
+            max_read_result_payload_bytes: Some(self.budget.max_payload_bytes),
+            max_read_result_rows: Some(self.budget.max_rows),
+            max_read_intermediate_rows: self.transaction.config().read_intermediate_row_limit(),
+        }
+    }
+
     pub(super) fn statement_row_budget(&self, requested: usize) -> Result<usize> {
         if requested == 0 {
             return Err(HawDBError::Execution(
@@ -689,6 +727,24 @@ impl EmbeddedStoreHandle {
             .graph
             .database()
             .storage_handle_poisoned()
+    }
+
+    /// Effective read ceilings this handle enforces after configuration
+    /// defaults are applied.
+    ///
+    /// Use these values to clamp a host-side read admission estimate instead
+    /// of hard-coding engine defaults: the estimate must not exceed the
+    /// configured payload ceiling. A field is `None` when the host configured
+    /// no ceiling; admitted typed reads still require a concrete payload
+    /// ceiling.
+    pub fn read_limits(&self) -> Result<EmbeddedReadLimits> {
+        let published = self.lock_published_read()?;
+        let published = published.as_ref().ok_or_else(|| {
+            HawDBError::StorageIntegrity("canonical read publication is unavailable".into())
+        })?;
+        Ok(EmbeddedReadLimits::from_config(
+            published.view.snapshot.config(),
+        ))
     }
 
     /// Reports the admitted facade contract. Production hosts must bind this
