@@ -569,6 +569,9 @@ fn canonical_preimage_refusals_do_not_poison_the_store() {
             HawDBError::Storage(_)
                 | HawDBError::FileDescriptors(_)
                 | HawDBError::ResourceBudgetExceeded(_)
+                // Structured runtime refusals preserve their typed error variants.
+                | HawDBError::RuntimeAdmissionRefused(_)
+                | HawDBError::RuntimeIoWaveReservationExceeded { .. }
                 // A refusal wrapping a cancellation is the typed task stop.
                 | HawDBError::RuntimeTaskStopped(_)
         ));
