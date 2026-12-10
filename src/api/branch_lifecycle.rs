@@ -3115,14 +3115,17 @@ impl Database {
         if let Some(governor) = &self.runtime_governor {
             candidate.set_runtime_governor(governor.clone());
         }
+        candidate.set_telemetry_sink(self.telemetry.clone());
         if !candidate.config.read_only {
             candidate
                 .complete_required_relational_row_checkpoint("branch selection")
                 .map_err(BranchLifecycleError::storage)?;
         }
-        candidate
-            .apply_engine_system_schema()
-            .map_err(BranchLifecycleError::storage)?;
+        if !candidate.config.relational_only_v9_recovery {
+            candidate
+                .apply_engine_system_schema()
+                .map_err(BranchLifecycleError::storage)?;
+        }
         {
             let mut runtime = candidate
                 .runtime
@@ -3133,10 +3136,6 @@ impl Database {
                     runtime.store.search_projection_registry_root(),
                     runtime.store.search_projection_database_identity(),
                 );
-            crate::store::StoreTelemetry::set_telemetry_sink(
-                &mut runtime.store,
-                self.telemetry.clone(),
-            );
         }
         // Replace only after complete candidate validation. Old snapshots own
         // their schema/store/pins; completed jobs remain on the host handle.

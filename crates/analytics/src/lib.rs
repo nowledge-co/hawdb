@@ -132,6 +132,7 @@ impl From<LouvainOptions> for LouvainProcedureOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectedGraph {
     nodes: Vec<NodeId>,
+    nodes_sorted: bool,
     offsets: Vec<usize>,
     targets: Vec<usize>,
     incoming_offsets: Option<Vec<usize>>,
@@ -139,6 +140,18 @@ pub struct ProjectedGraph {
     layout: ProjectionLayout,
     edge_count: usize,
     memory_estimate: ProjectionMemoryEstimate,
+}
+
+fn is_strictly_sorted_nodes(nodes: &[NodeId]) -> bool {
+    nodes.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn lookup_node_index(nodes: &[NodeId], nodes_sorted: bool, node: NodeId) -> Option<usize> {
+    if nodes_sorted {
+        nodes.binary_search(&node).ok()
+    } else {
+        nodes.iter().position(|candidate| *candidate == node)
+    }
 }
 
 enum UndirectedNeighborIndexes<'a> {
@@ -184,8 +197,10 @@ impl ProjectedGraph {
             nodes.len(),
             relationship_count,
         );
+        let nodes_sorted = is_strictly_sorted_nodes(&nodes);
         Ok(Self {
             nodes,
+            nodes_sorted,
             offsets,
             targets,
             incoming_offsets: Some(incoming_offsets),
@@ -439,8 +454,10 @@ impl ProjectedGraph {
         admit_projection(memory_estimate, budget)?;
         let offsets = vec![0; nodes.len() + 1];
         let incoming_offsets = layout.stores_incoming().then(|| offsets.clone());
+        let nodes_sorted = is_strictly_sorted_nodes(&nodes);
         Ok(Self {
             nodes,
+            nodes_sorted,
             offsets,
             targets: Vec::new(),
             incoming_offsets,
@@ -461,14 +478,32 @@ impl ProjectedGraph {
     where
         S: ProjectionSource + ?Sized,
     {
+        let nodes_sorted = is_strictly_sorted_nodes(&nodes);
         let mut relationship_count = 0usize;
+        let mut outgoing_counts = layout.stores_outgoing().then(|| vec![0usize; nodes.len()]);
+        let mut incoming_counts = layout.stores_incoming().then(|| vec![0usize; nodes.len()]);
         store
             .visit_projection_relationships(&mut |relationship| {
-                if include_relationship(&relationship)
-                    && nodes.binary_search(&relationship.source).is_ok()
-                    && nodes.binary_search(&relationship.target).is_ok()
-                {
-                    relationship_count = relationship_count.saturating_add(1);
+                if !include_relationship(&relationship) {
+                    return ProjectionScanControl::Continue;
+                }
+                let Some(source) = lookup_node_index(&nodes, nodes_sorted, relationship.source)
+                else {
+                    return ProjectionScanControl::Continue;
+                };
+                let Some(target) = lookup_node_index(&nodes, nodes_sorted, relationship.target)
+                else {
+                    return ProjectionScanControl::Continue;
+                };
+                relationship_count = relationship_count.saturating_add(1);
+                if let Some(counts) = outgoing_counts.as_mut() {
+                    counts[source] += 1;
+                    if layout == ProjectionLayout::Undirected && source != target {
+                        counts[target] += 1;
+                    }
+                }
+                if let Some(counts) = incoming_counts.as_mut() {
+                    counts[target] += 1;
                 }
                 ProjectionScanControl::Continue
             })
@@ -479,46 +514,49 @@ impl ProjectedGraph {
             .admit_projection_memory(memory_estimate.estimated_bytes)
             .map_err(ProjectionMemoryAdmissionError::storage)?;
 
-        let mut adjacency = layout
-            .stores_outgoing()
-            .then(|| vec![Vec::new(); nodes.len()]);
-        let mut incoming = layout
-            .stores_incoming()
-            .then(|| vec![Vec::new(); nodes.len()]);
+        let mut outgoing = outgoing_counts.map(prepare_csr_buffers);
+        let mut incoming = incoming_counts.map(prepare_csr_buffers);
 
         store
             .visit_projection_relationships(&mut |relationship| {
                 if !include_relationship(&relationship) {
                     return ProjectionScanControl::Continue;
                 }
-                let Ok(source) = nodes.binary_search(&relationship.source) else {
+                let Some(source) = lookup_node_index(&nodes, nodes_sorted, relationship.source)
+                else {
                     return ProjectionScanControl::Continue;
                 };
-                let Ok(target) = nodes.binary_search(&relationship.target) else {
+                let Some(target) = lookup_node_index(&nodes, nodes_sorted, relationship.target)
+                else {
                     return ProjectionScanControl::Continue;
                 };
-                if let Some(adjacency) = adjacency.as_mut() {
-                    adjacency[source].reserve_exact(1);
-                    adjacency[source].push(target);
+                if let Some((_, ref mut cursors, ref mut targets)) = outgoing {
+                    targets[cursors[source]] = target;
+                    cursors[source] += 1;
                     if layout == ProjectionLayout::Undirected && source != target {
-                        adjacency[target].reserve_exact(1);
-                        adjacency[target].push(source);
+                        targets[cursors[target]] = source;
+                        cursors[target] += 1;
                     }
                 }
-                if let Some(incoming) = incoming.as_mut() {
-                    incoming[target].reserve_exact(1);
-                    incoming[target].push(source);
+                if let Some((_, ref mut cursors, ref mut sources)) = incoming {
+                    sources[cursors[target]] = source;
+                    cursors[target] += 1;
                 }
                 ProjectionScanControl::Continue
             })
             .map_err(ProjectionMemoryAdmissionError::storage)?;
 
-        let (offsets, targets) = adjacency
-            .map(build_compressed_adjacency)
+        let (offsets, targets) = outgoing
+            .map(|(mut offsets, _, mut targets)| {
+                compact_csr_adjacency(&mut offsets, &mut targets);
+                (offsets, targets)
+            })
             .unwrap_or_else(|| (vec![0; nodes.len() + 1], Vec::new()));
         let (incoming_offsets, incoming_sources) = incoming
-            .map(build_compressed_adjacency)
-            .map(|(offsets, sources)| (Some(offsets), Some(sources)))
+            .map(|(mut offsets, _, mut sources)| {
+                compact_csr_adjacency(&mut offsets, &mut sources);
+                (Some(offsets), Some(sources))
+            })
             .unwrap_or((None, None));
         let edge_count = match layout {
             ProjectionLayout::Incoming => incoming_sources
@@ -537,6 +575,7 @@ impl ProjectedGraph {
 
         Ok(Self {
             nodes,
+            nodes_sorted,
             offsets,
             targets,
             incoming_offsets,
@@ -587,7 +626,7 @@ impl ProjectedGraph {
         if !self.layout.stores_outgoing() {
             return None;
         }
-        let index = self.nodes.iter().position(|candidate| *candidate == node)?;
+        let index = lookup_node_index(&self.nodes, self.nodes_sorted, node)?;
         Some(
             self.outgoing_target_indexes(index)
                 .map(|target| self.nodes[target]),
@@ -598,7 +637,7 @@ impl ProjectedGraph {
         if !self.layout.stores_incoming() {
             return None;
         }
-        let index = self.nodes.iter().position(|candidate| *candidate == node)?;
+        let index = lookup_node_index(&self.nodes, self.nodes_sorted, node)?;
         Some(
             self.incoming_source_indexes(index)
                 .map(|source| self.nodes[source]),
@@ -922,8 +961,10 @@ impl ProjectedGraph {
         };
         let memory_estimate = projection_memory_estimate(self.layout, nodes.len(), edge_count);
         algorithm_checkpoint(task_context)?;
+        let nodes_sorted = is_strictly_sorted_nodes(&nodes);
         Ok(Self {
             nodes,
+            nodes_sorted,
             offsets,
             targets,
             incoming_offsets,
@@ -1130,7 +1171,9 @@ where
                 admission_error = Some(ProjectionMemoryAdmissionError::storage(error));
                 return ProjectionScanControl::Stop;
             }
-            if let Err(error) = nodes.try_reserve_exact(1) {
+            if nodes.len() == nodes.capacity()
+                && let Err(error) = nodes.try_reserve(1)
+            {
                 admission_error = Some(ProjectionMemoryAdmissionError::storage(error.to_string()));
                 return ProjectionScanControl::Stop;
             }
@@ -1202,6 +1245,48 @@ fn admit_projection(
         });
     }
     Ok(())
+}
+
+fn prepare_csr_buffers(counts: Vec<usize>) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
+    let mut cursors = Vec::with_capacity(counts.len());
+    let mut total = 0usize;
+    offsets.push(0);
+    for degree in counts {
+        cursors.push(total);
+        total += degree;
+        offsets.push(total);
+    }
+    let neighbors = vec![0usize; total];
+    (offsets, cursors, neighbors)
+}
+
+fn compact_csr_adjacency(offsets: &mut [usize], neighbors: &mut Vec<usize>) {
+    let node_count = offsets.len().saturating_sub(1);
+    let mut write_pos = 0usize;
+    let mut read_start = 0usize;
+    for node in 0..node_count {
+        let read_end = offsets[node + 1];
+        let slice = &mut neighbors[read_start..read_end];
+        slice.sort_unstable();
+        let mut prev: Option<usize> = None;
+        let mut unique_len = 0usize;
+        for index in 0..slice.len() {
+            let value = slice[index];
+            if prev != Some(value) {
+                slice[unique_len] = value;
+                unique_len += 1;
+                prev = Some(value);
+            }
+        }
+        if write_pos != read_start && unique_len > 0 {
+            neighbors.copy_within(read_start..read_start + unique_len, write_pos);
+        }
+        write_pos += unique_len;
+        offsets[node + 1] = write_pos;
+        read_start = read_end;
+    }
+    neighbors.truncate(write_pos);
 }
 
 fn build_compressed_adjacency(mut adjacency: Vec<Vec<usize>>) -> (Vec<usize>, Vec<usize>) {
@@ -1797,6 +1882,137 @@ mod tests {
         assert!(louvain_error
             .to_string()
             .contains("runtime task stopped: cancelled"));
+    }
+
+    #[test]
+    fn unordered_projection_source_preserves_node_order_and_bidirectional_lookups() {
+        struct UnorderedSource {
+            nodes: Vec<NodeId>,
+            edges: Vec<(NodeId, NodeId)>,
+        }
+
+        impl ProjectionSource for UnorderedSource {
+            fn visit_projection_nodes(
+                &self,
+                visitor: &mut dyn FnMut(NodeRecord) -> ProjectionScanControl,
+            ) -> std::result::Result<ProjectionScanControl, String> {
+                for &id in &self.nodes {
+                    if visitor(NodeRecord {
+                        id,
+                        labels: BTreeSet::new(),
+                        properties: BTreeMap::new(),
+                    }) == ProjectionScanControl::Stop
+                    {
+                        return Ok(ProjectionScanControl::Stop);
+                    }
+                }
+                Ok(ProjectionScanControl::Continue)
+            }
+
+            fn visit_projection_relationships(
+                &self,
+                visitor: &mut dyn FnMut(RelRecord) -> ProjectionScanControl,
+            ) -> std::result::Result<ProjectionScanControl, String> {
+                for (index, &(source, target)) in self.edges.iter().enumerate() {
+                    if visitor(RelRecord {
+                        id: RelId(index as u64 + 1),
+                        source,
+                        target,
+                        rel_type: super::RelTypeId(1),
+                        properties: BTreeMap::new(),
+                    }) == ProjectionScanControl::Stop
+                    {
+                        return Ok(ProjectionScanControl::Stop);
+                    }
+                }
+                Ok(ProjectionScanControl::Continue)
+            }
+        }
+
+        let order = vec![NodeId(3), NodeId(1), NodeId(2)];
+
+        // 1. No-edge projection from an unordered source retains `nodes()` order
+        //    and returns `Some(empty)` for every present node in both directions.
+        let no_edges_source = UnorderedSource {
+            nodes: order.clone(),
+            edges: Vec::new(),
+        };
+        let no_edges = ProjectedGraph::from_store_without_edges(&no_edges_source);
+        assert_eq!(no_edges.nodes(), order.as_slice());
+        for &node in &order {
+            assert_eq!(
+                no_edges
+                    .outgoing_targets(node)
+                    .map(Iterator::collect::<Vec<_>>),
+                Some(Vec::new()),
+                "missing outgoing_targets for {node:?}"
+            );
+            assert_eq!(
+                no_edges
+                    .incoming_sources(node)
+                    .map(Iterator::collect::<Vec<_>>),
+                Some(Vec::new()),
+                "missing incoming_sources for {node:?}"
+            );
+        }
+        assert!(no_edges.outgoing_targets(NodeId(99)).is_none());
+        assert!(no_edges.incoming_sources(NodeId(99)).is_none());
+
+        // 2. Projection with edges from an unordered source preserves `nodes()`
+        //    order and builds accurate bidirectional adjacency.
+        let with_edges_source = UnorderedSource {
+            nodes: order.clone(),
+            edges: vec![(NodeId(3), NodeId(1)), (NodeId(2), NodeId(3))],
+        };
+        let with_edges = ProjectedGraph::from_store(&with_edges_source, None);
+        assert_eq!(with_edges.nodes(), order.as_slice());
+        assert_eq!(
+            with_edges
+                .outgoing_targets(NodeId(3))
+                .map(Iterator::collect::<Vec<_>>),
+            Some(vec![NodeId(1)])
+        );
+        assert_eq!(
+            with_edges
+                .incoming_sources(NodeId(3))
+                .map(Iterator::collect::<Vec<_>>),
+            Some(vec![NodeId(2)])
+        );
+        assert_eq!(
+            with_edges
+                .outgoing_targets(NodeId(1))
+                .map(Iterator::collect::<Vec<_>>),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            with_edges
+                .incoming_sources(NodeId(1))
+                .map(Iterator::collect::<Vec<_>>),
+            Some(vec![NodeId(3)])
+        );
+
+        // 3. `from_parts` with unordered `nodes` also resolves both directions.
+        let from_parts = ProjectedGraph::from_parts(
+            order.clone(),
+            vec![0, 1, 1, 2],
+            vec![1, 0],
+            vec![0, 1, 2, 2],
+            vec![2, 0],
+        )
+        .unwrap();
+        assert_eq!(from_parts.nodes(), order.as_slice());
+        assert_eq!(
+            from_parts
+                .outgoing_targets(NodeId(3))
+                .map(Iterator::collect::<Vec<_>>),
+            Some(vec![NodeId(1)])
+        );
+        assert_eq!(
+            from_parts
+                .incoming_sources(NodeId(3))
+                .map(Iterator::collect::<Vec<_>>),
+            Some(vec![NodeId(2)])
+        );
     }
 
     fn properties(values: &[(&str, i64)]) -> BTreeMap<String, Value> {

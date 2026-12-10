@@ -95,7 +95,7 @@ pub use limit::ExecutionLimit;
 pub use memory::ExecutionMemoryConfig;
 pub use memory_ledger::{
     QueryMemoryAccount, QueryMemoryClass, QueryMemoryClassSnapshot, QueryMemoryLease,
-    QueryMemoryLedger, QueryMemoryLedgerSnapshot,
+    QueryMemoryLedger, QueryMemoryLedgerSnapshot, QueryMemoryReclaimer, QueryMemoryReclaimerGuard,
 };
 pub use morsel::{
     admit_morsels, execute_morsels_ordered, Morsel, MorselAdmission, MorselAdmissionRequest,

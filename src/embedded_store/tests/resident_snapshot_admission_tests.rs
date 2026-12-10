@@ -84,8 +84,12 @@ fn handle(governor: RuntimeGovernor) -> EmbeddedStoreHandle {
 
 fn retained_capacity(handle: &EmbeddedStoreHandle) -> u64 {
     let published = handle.lock_published_read().unwrap();
-    let resident = published.as_ref().unwrap().resident_projection.as_ref();
-    resident.unwrap().snapshot().retained_capacity_bytes() as u64
+    let Some(crate::embedded_store::PublishedSearchProjection::Resident(resident)) =
+        published.as_ref().unwrap().search_projection.as_ref()
+    else {
+        panic!("expected resident published search projection");
+    };
+    resident.snapshot().retained_capacity_bytes() as u64
 }
 
 #[derive(Clone, Copy, Debug)]

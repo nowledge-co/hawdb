@@ -79,6 +79,7 @@ impl DatabaseTransactionRuntime {
 
     pub(super) fn ensure_writable(&self, store: &GraphStore) -> Result<()> {
         store.ensure_usable()?;
+        store.ensure_writes_allowed()?;
         if self.config.read_only {
             return Err(HawDBError::Execution(
                 "database is opened in read-only mode".to_string(),

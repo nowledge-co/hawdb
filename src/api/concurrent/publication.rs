@@ -57,6 +57,14 @@ impl PublishedConcurrentRead {
         Ok(())
     }
 
+    /// Returns this publication's reader pin id when no borrowed query or
+    /// explicit read transaction holds a clone of either the publication or
+    /// its pin.
+    pub(crate) fn idle_pin_id(view: &Arc<Self>) -> Option<u64> {
+        (Arc::strong_count(view) == 1 && Arc::strong_count(&view.snapshot.0._pin) == 1)
+            .then_some(view.snapshot.0._pin.id)
+    }
+
     pub(crate) fn begin_read_transaction(&self) -> Result<DatabaseReadTransaction> {
         let mut snapshot = self.snapshot.fork(None)?;
         // Observation tables include reads completed since the last write.

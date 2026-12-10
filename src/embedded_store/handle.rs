@@ -44,10 +44,9 @@ pub(super) struct PublishedCanonicalRead {
     pub(super) mode: GraphMode,
     // The publication funds the generation it holds: pinning it reserves
     // nothing new; leases that outlive it are charged when it is retired.
-    pub(super) resident_projection: Option<crate::search::SearchIndexPublishedSnapshot>,
+    pub(super) search_projection: Option<PublishedSearchProjection>,
     pub(super) external_seed_io_slots: usize,
     pub(super) retrieval_projection_advisor: RetrievalProjectionAdvisor,
-    pub(super) out_of_core_projection: Option<OutOfCoreSearchProjection>,
 }
 
 impl PublishedCanonicalRead {
@@ -59,16 +58,12 @@ impl PublishedCanonicalRead {
             )?),
             governor: store.graph.runtime_governor().clone(),
             mode: store.graph.mode,
-            resident_projection: store
-                .search_projection
+            search_projection: store
+                .active_search_projection
                 .as_ref()
-                .map(|projection| projection.index().read_snapshot().publish()),
+                .map(ActiveSearchProjection::publish),
             external_seed_io_slots: store.external_seed_io_slots(),
             retrieval_projection_advisor: store.retrieval_projection_advisor.clone(),
-            out_of_core_projection: store
-                .out_of_core_search_projection
-                .as_ref()
-                .map(OutOfCoreSearchProjection::read_snapshot),
         })
     }
 }
@@ -79,6 +74,7 @@ pub(super) struct EmbeddedStoreWriteGuard<'a> {
     pub(super) retired: Option<PublishedCanonicalRead>,
     pub(super) published: &'a RwLock<Option<PublishedCanonicalRead>>,
     pub(super) read_publication_failed: &'a AtomicBool,
+    pub(super) dirty: bool,
 }
 
 impl std::ops::Deref for EmbeddedStoreWriteGuard<'_> {
@@ -91,6 +87,7 @@ impl std::ops::Deref for EmbeddedStoreWriteGuard<'_> {
 
 impl std::ops::DerefMut for EmbeddedStoreWriteGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
         &mut self.store
     }
 }
@@ -103,6 +100,9 @@ impl Drop for EmbeddedStoreWriteGuard<'_> {
         // pre-write state; the committed write itself is not undone.
         if std::thread::panicking() {
             self.read_publication_failed.store(true, Ordering::Release);
+            return;
+        }
+        if !self.dirty {
             return;
         }
         if self.read_publication_failed.load(Ordering::Acquire) {
@@ -144,16 +144,11 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         transaction: crate::DatabaseReadTransaction,
         instance_identity: crate::DatabaseInstanceIdentity,
         budget: EmbeddedReadSnapshotBudget,
-        projection: Option<ResidentProjectionRef<'a>>,
-        out_of_core_projection: Option<&'a OutOfCoreSearchProjection>,
+        projection: Option<SearchProjectionRef<'a>>,
         task_context: RuntimeTaskContext,
         permit: &'a RuntimePermit,
     ) -> Self {
-        let freshness = match (projection, out_of_core_projection) {
-            (Some(projection), None) => Some(projection.freshness()),
-            (None, Some(projection)) => Some(projection.freshness()),
-            (None, None) | (Some(_), Some(_)) => None,
-        };
+        let freshness = projection.map(|projection| projection.freshness());
         Self {
             transaction: transaction.into_bounded(crate::ReadSnapshotBudget {
                 max_rows: budget.max_rows,
@@ -162,7 +157,6 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             instance_identity,
             external: SearchProjectionExternalReadOperator {
                 projection,
-                out_of_core_projection,
                 vector_seed_execution_count: 0,
             },
             search_projection_source_graph_commit_epoch: freshness
@@ -287,18 +281,14 @@ impl<'a> EmbeddedReadSnapshot<'a> {
     /// may be refused with a typed budget error; it is never truncated.
     pub fn exact_vector_search_capacity(&self, max_document_id_bytes: usize) -> Result<usize> {
         let working_bytes = self.admitted_working_bytes()?;
-        match (
-            self.external.projection,
-            self.external.out_of_core_projection,
-        ) {
-            (Some(projection), None) => {
+        match self.external.projection {
+            Some(SearchProjectionRef::Resident(projection)) => {
                 Ok(projection.exact_vector_search_capacity(working_bytes, max_document_id_bytes))
             }
-            (None, Some(projection)) => {
+            Some(SearchProjectionRef::OutOfCore(projection)) => {
                 Ok(projection.exact_vector_search_capacity(working_bytes, max_document_id_bytes))
             }
-            (None, None) => Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => Err(ambiguous_search_projection_error()),
+            None => Err(missing_search_projection_error()),
         }
     }
 
@@ -359,11 +349,9 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             .budget
             .max_payload_bytes
             .saturating_sub(usage.output_payload_bytes);
-        let (documents, missing_document_ids, out_of_core_metrics) = match (
-            self.external.projection,
-            self.external.out_of_core_projection,
-        ) {
-            (Some(projection), None) => {
+        let (documents, missing_document_ids, out_of_core_metrics) = match self.external.projection
+        {
+            Some(SearchProjectionRef::Resident(projection)) => {
                 let mut documents = Vec::new();
                 let mut missing_document_ids = Vec::new();
                 let mut payload_bytes = 0usize;
@@ -386,7 +374,7 @@ impl<'a> EmbeddedReadSnapshot<'a> {
                 }
                 (documents, missing_document_ids, None)
             }
-            (None, Some(projection)) => {
+            Some(SearchProjectionRef::OutOfCore(projection)) => {
                 let output = projection.lookup_documents(document_ids)?;
                 (
                     output.documents,
@@ -394,8 +382,7 @@ impl<'a> EmbeddedReadSnapshot<'a> {
                     Some(output.metrics),
                 )
             }
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+            None => return Err(missing_search_projection_error()),
         };
         let payload_bytes = documents
             .iter()
@@ -434,20 +421,13 @@ impl<'a> EmbeddedReadSnapshot<'a> {
         let max_working_bytes = self.admitted_working_bytes()?;
         let execution =
             VectorSearchExecutionOptions::admitted(max_working_bytes, &self.task_context);
-        let output = match (
-            self.external.projection,
-            self.external.out_of_core_projection,
-        ) {
-            (Some(projection), None) => {
+        let output = match self.external.projection {
+            Some(SearchProjectionRef::Resident(projection)) => {
                 projection.try_search_candidates_with_report_context(request, execution)?
             }
-            (None, Some(projection)) => projection.search_candidates_with_report_admitted(
-                request,
-                execution,
-                self.permit,
-            )?,
-            (None, None) => return Err(missing_search_projection_error()),
-            (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
+                .search_candidates_with_report_admitted(request, execution, self.permit)?,
+            None => return Err(missing_search_projection_error()),
         };
         let rows = output.accept_bounded().hits.len();
         let payload_bytes = output
@@ -485,19 +465,14 @@ impl<'a> EmbeddedReadSnapshot<'a> {
             max_payload_bytes: self.remaining_payload_bytes()?,
             max_encoded_record_bytes,
         };
-        let report = match (
-            self.external.projection,
-            self.external.out_of_core_projection,
-        ) {
-            (Some(projection), None) => {
+        let report = match self.external.projection {
+            Some(SearchProjectionRef::Resident(projection)) => {
                 projection.visit_projection_documents(budget, &self.task_context, &mut visitor)?
             }
-            (None, Some(projection)) => projection.reader().visit_projection_documents(
-                budget,
-                &self.task_context,
-                &mut visitor,
-            )?,
-            _ => {
+            Some(SearchProjectionRef::OutOfCore(projection)) => projection
+                .reader()
+                .visit_projection_documents(budget, &self.task_context, &mut visitor)?,
+            None => {
                 return Err(HawDBError::Execution(
                     "bounded projection scan requires exactly one pinned Search projection".into(),
                 ))
@@ -510,8 +485,7 @@ impl<'a> EmbeddedReadSnapshot<'a> {
     pub fn report(&self) -> EmbeddedReadSnapshotReport {
         EmbeddedReadSnapshotReport {
             commit_epoch: self.commit_epoch(),
-            search_projection_present: self.external.projection.is_some()
-                || self.external.out_of_core_projection.is_some(),
+            search_projection_present: self.external.projection.is_some(),
             search_projection_source_graph_commit_epoch: self
                 .search_projection_source_graph_commit_epoch,
             search_projection_durable_source_graph_commit_epoch: self
@@ -1035,7 +1009,28 @@ impl EmbeddedStoreHandle {
         limits: crate::BranchReclamationLimits,
     ) -> Result<crate::BranchReclamationReport> {
         let _permit = self.admit_typed_maintenance(RuntimeWorkPriority::Foreground, 0, 1)?;
-        self.write_store()?
+        let mut store = self.write_store()?;
+        // Retire an idle internal read publication under the writer lock so
+        // its cached ReaderPin does not block physical reclamation; active
+        // borrowed readers keep their own pins, and dropping `store` publishes
+        // a fresh view.
+        let retired = {
+            let mut published = self
+                .published_read
+                .write()
+                .map_err(|_| read_publication_poisoned())?;
+            if published
+                .as_ref()
+                .and_then(|entry| crate::api::PublishedConcurrentRead::idle_pin_id(&entry.view))
+                .is_some()
+            {
+                published.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+        store
             .graph_mut()
             .database_mut()
             .reclaim_branch_storage(limits)
@@ -1209,22 +1204,18 @@ impl EmbeddedStoreHandle {
                 .ok_or_else(|| {
                     HawDBError::Execution("search projection ID page capacity overflow".into())
                 })?;
-            let (generation, working_bytes, io_slots) = match (
-                &published.resident_projection,
-                &published.out_of_core_projection,
-            ) {
-                (Some(projection), None) => {
+            let (generation, working_bytes, io_slots) = match published.search_projection.as_ref() {
+                Some(PublishedSearchProjection::Resident(projection)) => {
                     (projection.snapshot().page_generation(), control_bytes, 0)
                 }
-                (None, Some(projection)) => (
+                Some(PublishedSearchProjection::OutOfCore(projection)) => (
                     projection.reader().page_generation(),
                     projection
                         .reader()
                         .projection_id_page_working_memory_bytes(limit)?,
                     published.external_seed_io_slots,
                 ),
-                (None, None) => return Err(missing_search_projection_error()),
-                (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+                None => return Err(missing_search_projection_error()),
             };
             let working_bytes = u64::try_from(working_bytes).unwrap_or(u64::MAX);
             (
@@ -1250,31 +1241,30 @@ impl EmbeddedStoreHandle {
                     "search projection publication changed; retry the page".into(),
                 )
             })?;
-            let generation = match (
-                &published.resident_projection,
-                &published.out_of_core_projection,
-            ) {
-                (Some(projection), None) => projection.snapshot().page_generation(),
-                (None, Some(projection)) => projection.reader().page_generation(),
-                (None, None) => return Err(missing_search_projection_error()),
-                (Some(_), Some(_)) => return Err(ambiguous_search_projection_error()),
+            let generation = match published.search_projection.as_ref() {
+                Some(PublishedSearchProjection::Resident(projection)) => {
+                    projection.snapshot().page_generation()
+                }
+                Some(PublishedSearchProjection::OutOfCore(projection)) => {
+                    projection.reader().page_generation()
+                }
+                None => return Err(missing_search_projection_error()),
             };
             if generation != expected_generation {
                 return Err(HawDBError::Execution(
                     "search projection changed while admitting an ID page; retry the page".into(),
                 ));
             }
-            match (
-                &published.resident_projection,
-                &published.out_of_core_projection,
-            ) {
-                (Some(projection), None) => Source::Resident(
+            match published.search_projection.as_ref() {
+                Some(PublishedSearchProjection::Resident(projection)) => Source::Resident(
                     projection
                         .snapshot()
                         .list_projection_ids(kinds, after, limit, &task, &permit)?,
                 ),
-                (None, Some(projection)) => Source::OutOfCore(Arc::clone(&projection.reader)),
-                _ => unreachable!("validated exactly one projection source"),
+                Some(PublishedSearchProjection::OutOfCore(projection)) => {
+                    Source::OutOfCore(Arc::clone(&projection.reader))
+                }
+                None => unreachable!("validated search projection is present"),
             }
         };
         let batch = match source {
@@ -1576,7 +1566,6 @@ impl EmbeddedStoreHandle {
                 instance_identity,
                 budget,
                 None,
-                None,
                 _permit.bind_task_context(task_context.clone()),
                 &_permit,
             );
@@ -1585,7 +1574,7 @@ impl EmbeddedStoreHandle {
         let permit = self.admit_typed_read(budget.max_payload_bytes, task_context)?;
         let task_context = permit.bind_task_context(task_context.clone());
         let _permit = permit;
-        let (view, identity, resident, projection) = {
+        let (view, identity, captured_projection) = {
             let current = self.lock_published_read()?;
             let current = current.as_ref().ok_or_else(|| {
                 HawDBError::StorageIntegrity("canonical read publication is unavailable".into())
@@ -1594,17 +1583,13 @@ impl EmbeddedStoreHandle {
                 Arc::clone(&current.view),
                 current.instance_identity.clone(),
                 current
-                    .resident_projection
+                    .search_projection
                     .as_ref()
-                    .map(|published| published.snapshot().clone()),
-                current
-                    .out_of_core_projection
-                    .as_ref()
-                    .map(OutOfCoreSearchProjection::read_snapshot),
+                    .map(PublishedSearchProjection::capture),
             )
         };
-        let resident = resident
-            .map(|snapshot| snapshot.retain_with_permit(&_permit))
+        let retained_projection = captured_projection
+            .map(|captured| captured.retain(&_permit))
             .transpose()?;
         let configured_rows = view
             .snapshot
@@ -1623,10 +1608,9 @@ impl EmbeddedStoreHandle {
             transaction,
             identity,
             budget,
-            resident
+            retained_projection
                 .as_ref()
-                .map(|lease| ResidentProjectionRef::Snapshot(lease.snapshot())),
-            projection.as_ref(),
+                .map(RetainedSearchProjection::as_external_ref),
             task_context,
             &_permit,
         );
@@ -2589,20 +2573,60 @@ impl EmbeddedStoreHandle {
         admit_runtime(&governor, request, task_context)
     }
 
-    pub(super) fn lock_published_read(
+    fn lock_published_read_raw(
         &self,
     ) -> Result<RwLockReadGuard<'_, Option<PublishedCanonicalRead>>> {
         // A failed or panicking write guard leaves the last-good value in
         // place but poisons future reads, since that value no longer proves
         // it reflects the most recent committed write.
         if self.read_publication_failed.load(Ordering::Acquire) {
-            return Err(HawDBError::Execution(
-                "nowledge mem embedded store read lock poisoned".to_string(),
-            ));
+            return Err(read_publication_poisoned());
         }
-        self.published_read.read().map_err(|_| {
-            HawDBError::Execution("embedded snapshot publication lock poisoned".to_string())
-        })
+        self.published_read
+            .read()
+            .map_err(|_| read_publication_poisoned())
+    }
+
+    fn try_adopt_read_handoff(&self) -> Result<()> {
+        let view = {
+            let published = self.lock_published_read_raw()?;
+            let Some(published) = published.as_ref() else {
+                return Ok(());
+            };
+            if !published.view.needs_checkpoint_handoff()? {
+                return Ok(());
+            }
+            Arc::clone(&published.view)
+        };
+        // Cached reads must not block behind a writer or group durability.
+        // An idle owner can adopt a completed physical generation instead
+        // of keeping the old checkpoint pinned until the next mutation.
+        let store = match self.inner.try_write() {
+            Ok(store) => store,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(read_publication_poisoned()),
+        };
+        if self.read_publication_failed.load(Ordering::Acquire) {
+            return Err(read_publication_poisoned());
+        }
+        let mut guard = EmbeddedStoreWriteGuard {
+            store,
+            _exclusive: None,
+            retired: None,
+            published: &self.published_read,
+            read_publication_failed: &self.read_publication_failed,
+            dirty: false,
+        };
+        view.adopt_checkpoint_handoff(guard.graph_mut().database_mut())?;
+        drop(guard);
+        Ok(())
+    }
+
+    pub(super) fn lock_published_read(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, Option<PublishedCanonicalRead>>> {
+        self.try_adopt_read_handoff()?;
+        self.lock_published_read_raw()
     }
 
     pub(super) fn canonical_read_transaction(
@@ -2739,9 +2763,7 @@ impl EmbeddedStoreHandle {
         // publication lock: a sink may reenter the embedded handle.
         let (governor, request) = {
             let published = self.lock_published_read()?;
-            let published = published.as_ref().ok_or_else(|| {
-                HawDBError::Execution("nowledge mem embedded store read lock poisoned".to_string())
-            })?;
+            let published = published.as_ref().ok_or_else(read_publication_poisoned)?;
             published.view.snapshot.ensure_usable()?;
             (
                 published.governor.clone(),
@@ -2753,9 +2775,7 @@ impl EmbeddedStoreHandle {
         // Snapshot construction and observation refresh run after unlocking.
         let (view, identity) = {
             let published = self.lock_published_read()?;
-            let published = published.as_ref().ok_or_else(|| {
-                HawDBError::Execution("nowledge mem embedded store read lock poisoned".to_string())
-            })?;
+            let published = published.as_ref().ok_or_else(read_publication_poisoned)?;
             (
                 Arc::clone(&published.view),
                 published.instance_identity.clone(),
@@ -2778,10 +2798,9 @@ impl EmbeddedStoreHandle {
 
     pub(super) fn finish_canonical_read<T>(&self, result: Result<T>) -> Result<T> {
         if result.is_ok() {
-            let published = self.lock_published_read()?;
-            let published = published.as_ref().ok_or_else(|| {
-                HawDBError::Execution("nowledge mem embedded store read lock poisoned".to_string())
-            })?;
+            let published = self.lock_published_read_raw()?;
+            let published = published.as_ref().ok_or_else(read_publication_poisoned)?;
+            published.view.needs_checkpoint_handoff()?;
             published.view.snapshot.ensure_usable()?;
         }
         result
@@ -2888,9 +2907,7 @@ impl EmbeddedStoreHandle {
     pub(super) fn read_store(
         &self,
     ) -> Result<crate::api::publication::DatabasePublicationReadGuard<'_, EmbeddedStore>> {
-        self.inner.read().map_err(|_| {
-            HawDBError::Execution("nowledge mem embedded store read lock poisoned".to_string())
-        })
+        self.inner.read().map_err(|_| read_publication_poisoned())
     }
 
     /// Like [`Self::write_store`], but waits no longer than `task` allows: a
@@ -2908,24 +2925,9 @@ impl EmbeddedStoreHandle {
         }
         task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         let exclusive = self.concurrent.exclusive_database_lease_with_task(task)?;
-        // A shared-owner publication can hold the store lock without the
-        // lease; poll it so the wait stays inside the task's deadline.
-        let mut pause = std::time::Duration::from_micros(100);
-        let store = loop {
-            match self.inner.try_write() {
-                Ok(store) => break store,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(std::time::Duration::from_millis(10));
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(HawDBError::Execution(
-                        "nowledge mem embedded store write lock poisoned".to_string(),
-                    ));
-                }
-            }
-        };
+        // Join the publication owner's FIFO condvar queue directly while
+        // honoring task cancellation/deadlines (no busy-sleep polling).
+        let store = self.inner.write_with_task(task)?;
         if self.read_publication_failed.load(Ordering::Acquire) {
             return Err(poisoned());
         }
@@ -2935,6 +2937,7 @@ impl EmbeddedStoreHandle {
             retired: None,
             published: &self.published_read,
             read_publication_failed: &self.read_publication_failed,
+            dirty: true,
         })
     }
 
@@ -2949,7 +2952,9 @@ impl EmbeddedStoreHandle {
             return Err(poisoned());
         }
         let store = self.inner.write().map_err(|_| {
-            HawDBError::Execution("nowledge mem embedded store write lock poisoned".to_string())
+            HawDBError::StorageIntegrity(
+                "nowledge mem embedded store write lock poisoned".to_string(),
+            )
         })?;
         if self.read_publication_failed.load(Ordering::Acquire) {
             return Err(poisoned());
@@ -2960,6 +2965,7 @@ impl EmbeddedStoreHandle {
             retired: None,
             published: &self.published_read,
             read_publication_failed: &self.read_publication_failed,
+            dirty: true,
         })
     }
 
@@ -2971,7 +2977,9 @@ impl EmbeddedStoreHandle {
         }
         let exclusive = self.concurrent.exclusive_database_lease()?;
         let store = self.inner.write().map_err(|_| {
-            HawDBError::Execution("nowledge mem embedded store write lock poisoned".to_string())
+            HawDBError::StorageIntegrity(
+                "nowledge mem embedded store write lock poisoned".to_string(),
+            )
         })?;
         if self.read_publication_failed.load(Ordering::Acquire) {
             return Err(HawDBError::StorageIntegrity(
@@ -2984,8 +2992,13 @@ impl EmbeddedStoreHandle {
             retired: None,
             published: &self.published_read,
             read_publication_failed: &self.read_publication_failed,
+            dirty: true,
         })
     }
+}
+
+fn read_publication_poisoned() -> HawDBError {
+    HawDBError::Execution("nowledge mem embedded store read lock poisoned".to_string())
 }
 
 pub(super) fn try_admit_runtime(
