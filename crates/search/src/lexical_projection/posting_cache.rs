@@ -93,8 +93,41 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
 
 impl Entries {
+    /// Evicts cached entries in FIFO order until `self.bytes <= max_bytes`.
+    ///
+    /// Pass 1 evicts only unborrowed entries (`Arc::strong_count == 1`).
+    /// Because `PostingBlockCache::get` clones under `self.entries`, a count
+    /// of 1 here cannot race with a new borrow, so dropping those entries
+    /// releases both their backing `Vec<u8>` allocations and their
+    /// `QueryMemoryLease`s while keeping actively borrowed blocks resident.
+    ///
+    /// Pass 2 runs only if unborrowed entries are insufficient (for example,
+    /// under a tight working budget where the sole active `PostingReadBuffer`
+    /// borrow is already funded by the caller's pre-admitted `_block` in
+    /// `AccountedCorpusStatistics::aggregate_cached` or `_working`
+    /// (`encoded_block_bytes * 4`) in `score_terms_with_stable_filter_and_floor`).
     fn evict_to_fit(&mut self, max_bytes: usize) -> Vec<Entry> {
         let mut evicted = Vec::new();
+        if self.bytes <= max_bytes {
+            return evicted;
+        }
+        let mut remaining = VecDeque::with_capacity(self.order.len());
+        while let Some(key) = self.order.pop_front() {
+            if self.bytes > max_bytes
+                && self
+                    .values
+                    .get(&key)
+                    .is_some_and(|entry| Arc::strong_count(&entry.dictionary) == 1)
+            {
+                if let Some(removed) = self.values.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(removed.bytes);
+                    evicted.push(removed);
+                }
+            } else if self.values.contains_key(&key) {
+                remaining.push_back(key);
+            }
+        }
+        self.order = remaining;
         while self.bytes > max_bytes {
             let Some(oldest) = self.order.pop_front() else {
                 break;
@@ -137,6 +170,30 @@ impl QueryMemoryReclaimer for PostingBlockCacheInner {
 
 /// Scoped to one query over its pinned readers. A reader address is only an
 /// identity token; it is never dereferenced or retained beyond that query.
+///
+/// # Memory ownership and admission invariant
+///
+/// `get` and `retain` are `pub(super)` and used exclusively by
+/// `PostingReadBuffer::read_cached`, which retains at most one borrowed
+/// `DictionaryStorage::Shared(Arc<Dictionary>)` at a time:
+///
+/// - **Statistics (`AccountedCorpusStatistics::aggregate_cached`)**:
+///   pre-admits `_block` (`statistics_block_bytes`, the maximum matched block
+///   length) before reading blocks, performs no mandatory ledger reservations
+///   inside `query_statistics_in_ranges_cached`, and drops its single
+///   `PostingReadBuffer` before releasing `_block`.
+/// - **Scoring (`score_terms_with_stable_filter_and_floor`)**:
+///   pre-admits `_working` (which includes `encoded_block_bytes * 4`) before
+///   opening posting streams. All `TermPostingStream`s share one
+///   `PostingReadBuffer`, so even when `reclaim` or `clear` releases every
+///   optional cache lease during `ScoreCollector` growth, the single live
+///   borrowed block remains funded by `_working`.
+///
+/// Under partial reclamation, [`Entries::evict_to_fit`] evicts unborrowed
+/// (`Arc::strong_count == 1`) entries first so reclaimed bytes drop backing
+/// dictionary allocations immediately; borrowed entries yield only in a second
+/// pass when mandatory working-set admission needs the remaining optional
+/// cache lease.
 pub(crate) struct PostingBlockCache {
     inner: Arc<PostingBlockCacheInner>,
 }

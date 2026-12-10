@@ -79,48 +79,103 @@ pub(crate) mod tests {
     use hawdb_core::{ResourceBudgetKind, ResourceBudgetScope};
     use std::io;
 
-    pub(crate) fn refusals() -> Vec<io::Error> {
-        let causes: Vec<Box<dyn Error + Send + Sync>> = vec![
-            Box::new(hawdb_core::error::FileDescriptorError::BudgetExceeded {
-                requested: 1,
-                available: 0,
-                limit: 1,
-            }),
-            Box::new(ResourceBudgetError {
-                resource: ResourceBudgetKind::MemoryBytes,
-                scope: ResourceBudgetScope::Account,
-                owner: "reader".into(),
-                memory_class: None,
-                requested: 8,
-                used: 8,
-                budget: 8,
-                budget_option: "reader budget",
-                message: "reader refused".into(),
-                retryable: false,
-            }),
-            Box::new(RuntimeCancellationReason::Cancelled),
-            Box::new(RuntimeCancellationReason::DeadlineExceeded),
-            Box::new(RuntimeMemoryError::Pressure),
-            Box::new(RuntimeIoWaveError::ReservationExceeded {
-                requested_slots: 2,
-                reserved_slots: 1,
-            }),
-            Box::new(CheckpointWorkError::Contended("reader")),
-            Box::new(GraphDescriptorTreeError::Admission("page budget".into())),
-            Box::new(GraphDescriptorPageError::Admission("page bytes".into())),
-            Box::new(SegmentCacheError::EntryTooLarge {
-                entry_bytes: 2,
-                capacity_bytes: 1,
-            }),
-            Box::new(SegmentReadError::WaveBudgetExceeded {
-                wave_index: 0,
-                scheduled_bytes: 2,
-                max_wave_bytes: 1,
-            }),
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RefusalKind {
+        FileDescriptorBudget,
+        ResourceBudget,
+        Cancelled,
+        DeadlineExceeded,
+        RuntimeMemoryPressure,
+        IoWaveReservationExceeded,
+        CheckpointWorkContended,
+        GraphDescriptorTreeAdmission,
+        GraphDescriptorPageAdmission,
+        SegmentCacheEntryTooLarge,
+        SegmentReadWaveBudgetExceeded,
+    }
+
+    pub(crate) fn classified_refusals() -> Vec<(RefusalKind, io::Error)> {
+        let causes: Vec<(RefusalKind, Box<dyn Error + Send + Sync>)> = vec![
+            (
+                RefusalKind::FileDescriptorBudget,
+                Box::new(hawdb_core::error::FileDescriptorError::BudgetExceeded {
+                    requested: 1,
+                    available: 0,
+                    limit: 1,
+                }),
+            ),
+            (
+                RefusalKind::ResourceBudget,
+                Box::new(ResourceBudgetError {
+                    resource: ResourceBudgetKind::MemoryBytes,
+                    scope: ResourceBudgetScope::Account,
+                    owner: "reader".into(),
+                    memory_class: None,
+                    requested: 8,
+                    used: 8,
+                    budget: 8,
+                    budget_option: "reader budget",
+                    message: "reader refused".into(),
+                    retryable: false,
+                }),
+            ),
+            (
+                RefusalKind::Cancelled,
+                Box::new(RuntimeCancellationReason::Cancelled),
+            ),
+            (
+                RefusalKind::DeadlineExceeded,
+                Box::new(RuntimeCancellationReason::DeadlineExceeded),
+            ),
+            (
+                RefusalKind::RuntimeMemoryPressure,
+                Box::new(RuntimeMemoryError::Pressure),
+            ),
+            (
+                RefusalKind::IoWaveReservationExceeded,
+                Box::new(RuntimeIoWaveError::ReservationExceeded {
+                    requested_slots: 2,
+                    reserved_slots: 1,
+                }),
+            ),
+            (
+                RefusalKind::CheckpointWorkContended,
+                Box::new(CheckpointWorkError::Contended("reader")),
+            ),
+            (
+                RefusalKind::GraphDescriptorTreeAdmission,
+                Box::new(GraphDescriptorTreeError::Admission("page budget".into())),
+            ),
+            (
+                RefusalKind::GraphDescriptorPageAdmission,
+                Box::new(GraphDescriptorPageError::Admission("page bytes".into())),
+            ),
+            (
+                RefusalKind::SegmentCacheEntryTooLarge,
+                Box::new(SegmentCacheError::EntryTooLarge {
+                    entry_bytes: 2,
+                    capacity_bytes: 1,
+                }),
+            ),
+            (
+                RefusalKind::SegmentReadWaveBudgetExceeded,
+                Box::new(SegmentReadError::WaveBudgetExceeded {
+                    wave_index: 0,
+                    scheduled_bytes: 2,
+                    max_wave_bytes: 1,
+                }),
+            ),
         ];
         causes
             .into_iter()
-            .map(|error| io::Error::other(io::Error::other(error)))
+            .map(|(kind, error)| (kind, io::Error::other(io::Error::other(error))))
+            .collect()
+    }
+
+    pub(crate) fn refusals() -> Vec<io::Error> {
+        classified_refusals()
+            .into_iter()
+            .map(|(_, error)| error)
             .collect()
     }
 

@@ -560,21 +560,67 @@ fn checkpoint_capture_observes_cancellation_within_one_work_group() {
 
 #[test]
 fn canonical_preimage_refusals_do_not_poison_the_store() {
+    use crate::reader_failure::tests::RefusalKind;
+    use hawdb_core::{error::FileDescriptorError, ResourceBudgetKind, RuntimeCancellationReason};
+
     let store = GraphStore::in_memory();
     let snapshot = store.snapshot();
-    for error in crate::reader_failure::tests::refusals() {
+    for (kind, error) in crate::reader_failure::tests::classified_refusals() {
         let error = canonical_segment_error(CanonicalSegmentError::Io(error));
-        assert!(matches!(
-            error,
-            HawDBError::Storage(_)
-                | HawDBError::FileDescriptors(_)
-                | HawDBError::ResourceBudgetExceeded(_)
-                // Structured runtime refusals preserve their typed error variants.
-                | HawDBError::RuntimeAdmissionRefused(_)
-                | HawDBError::RuntimeIoWaveReservationExceeded { .. }
-                // A refusal wrapping a cancellation is the typed task stop.
-                | HawDBError::RuntimeTaskStopped(_)
-        ));
+        match kind {
+            RefusalKind::FileDescriptorBudget => assert!(
+                matches!(
+                    error,
+                    HawDBError::FileDescriptors(FileDescriptorError::BudgetExceeded {
+                        requested: 1,
+                        available: 0,
+                        limit: 1,
+                    })
+                ),
+                "unexpected mapping for {kind:?}: {error:?}"
+            ),
+            RefusalKind::ResourceBudget => assert!(
+                matches!(
+                    error,
+                    HawDBError::ResourceBudgetExceeded(ref budget)
+                        if budget.resource == ResourceBudgetKind::MemoryBytes
+                ),
+                "unexpected mapping for {kind:?}: {error:?}"
+            ),
+            RefusalKind::Cancelled => assert!(
+                matches!(
+                    error,
+                    HawDBError::RuntimeTaskStopped(RuntimeCancellationReason::Cancelled)
+                ),
+                "unexpected mapping for {kind:?}: {error:?}"
+            ),
+            RefusalKind::DeadlineExceeded => assert!(
+                matches!(
+                    error,
+                    HawDBError::RuntimeTaskStopped(RuntimeCancellationReason::DeadlineExceeded)
+                ),
+                "unexpected mapping for {kind:?}: {error:?}"
+            ),
+            RefusalKind::IoWaveReservationExceeded => assert!(
+                matches!(
+                    error,
+                    HawDBError::RuntimeIoWaveReservationExceeded {
+                        requested_slots: 2,
+                        reserved_slots: 1,
+                    }
+                ),
+                "unexpected mapping for {kind:?}: {error:?}"
+            ),
+            RefusalKind::RuntimeMemoryPressure
+            | RefusalKind::CheckpointWorkContended
+            | RefusalKind::GraphDescriptorTreeAdmission
+            | RefusalKind::GraphDescriptorPageAdmission
+            | RefusalKind::SegmentCacheEntryTooLarge
+            | RefusalKind::SegmentReadWaveBudgetExceeded => assert!(
+                matches!(error, HawDBError::Storage(_)),
+                "unexpected mapping for {kind:?}: {error:?}"
+            ),
+        }
         store.poison_on_storage_error::<()>(&Err(error));
         store.ensure_usable().unwrap();
         snapshot.ensure_usable().unwrap();

@@ -194,3 +194,162 @@ fn cached_block_identity_binds_reader_and_integrity_and_still_checks_cancellatio
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(other_root).unwrap();
 }
+
+#[test]
+fn reclaim_prefers_unborrowed_blocks_before_yielding_active_borrow() {
+    let root = projection_root("query-posting-cache-reclaim-borrow");
+    fs::create_dir_all(&root).unwrap();
+    let reader = super::block_ranges::many_block_reader(&root);
+    let mut posting_blocks = reader
+        .manifest
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::Postings);
+    let block_a = posting_blocks
+        .next()
+        .expect("fixture must contain a first posting block");
+    let block_b = posting_blocks
+        .next()
+        .expect("fixture must contain a second posting block");
+
+    let budget = 16 * 1024 * 1024;
+    let grant = NonZeroUsize::new(budget).unwrap();
+    let ledger = QueryMemoryLedger::new(grant);
+    let account = ledger.account(QueryMemoryClass::ExternalRead, "reclaim borrow test", grant);
+    let task = RuntimeTaskContext::default();
+    let context = QueryContext {
+        memory: &account,
+        task: &task,
+        execution: None,
+        io_scope: None,
+    };
+    let cache = PostingBlockCache::new(budget);
+    let _reclaimer = cache.register_with_account(&account);
+
+    // Populate two blocks in FIFO order (`block_a` oldest, `block_b` newer),
+    // then drop the temporary read buffer so both sit unborrowed in cache.
+    let mut reader_buf = PostingReadBuffer::default();
+    reader_buf
+        .read_cached(&reader, block_a, None, Some(&cache), Some(context))
+        .unwrap();
+    let used_after_a = ledger.snapshot().used_bytes;
+    assert!(used_after_a > 0);
+    reader_buf
+        .read_cached(&reader, block_b, None, Some(&cache), Some(context))
+        .unwrap();
+    drop(reader_buf);
+    let used_after_ab = ledger.snapshot().used_bytes;
+    let block_b_bytes = used_after_ab - used_after_a;
+    assert!(block_b_bytes > 0);
+
+    // Hold an external shared borrow of the oldest block (`block_a`).
+    let live_a = cache.get(&reader, block_a).expect("block_a cached");
+    assert_eq!(Arc::strong_count(&live_a), 2);
+
+    // Trigger a mandatory reservation that needs only `block_b`'s bytes back.
+    // Pass 1 must reclaim the unborrowed `block_b` first and keep `block_a`
+    // cached and charged.
+    let reserve_for_b = budget - used_after_a;
+    let lease_one = account.reserve(reserve_for_b).unwrap();
+    assert!(
+        cache.get(&reader, block_b).is_none(),
+        "unborrowed block_b must be evicted first"
+    );
+    assert!(
+        cache.get(&reader, block_a).is_some(),
+        "actively borrowed block_a must stay cached when unborrowed entries suffice"
+    );
+    assert_eq!(Arc::strong_count(&live_a), 2);
+    assert_eq!(ledger.snapshot().used_bytes, budget);
+
+    // When mandatory admission needs the remaining bytes (modeling a tight
+    // pre-admitted workspace during scoring), pass 2 yields `block_a`'s
+    // optional cache lease while `live_a` remains valid until dropped.
+    let lease_two = account.reserve(used_after_a).unwrap();
+    assert!(cache.get(&reader, block_a).is_none());
+    assert_eq!(Arc::strong_count(&live_a), 1);
+    assert_eq!(ledger.snapshot().used_bytes, budget);
+
+    drop(lease_two);
+    drop(lease_one);
+    drop(live_a);
+    drop(cache);
+    assert_eq!(ledger.snapshot().used_bytes, 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn registered_reclaimer_preserves_budget_and_results_across_statistics_and_scoring() {
+    let root = projection_root("query-posting-cache-registered-reclaimer");
+    fs::create_dir_all(&root).unwrap();
+    let reader = super::block_ranges::many_block_reader(&root);
+    let baseline = observe(&reader, false, 16 * 1024 * 1024);
+
+    for budget in [baseline.peak, baseline.peak + 512, 16 * 1024 * 1024] {
+        let terms = terms();
+        let task = RuntimeTaskContext::default();
+        let grant = NonZeroUsize::new(budget).unwrap();
+        let ledger = QueryMemoryLedger::new(grant);
+        let account = ledger.account(
+            QueryMemoryClass::ExternalRead,
+            "registered reclaimer test",
+            grant,
+        );
+        let context = QueryContext {
+            memory: &account,
+            task: &task,
+            execution: None,
+            io_scope: None,
+        };
+        let cache = PostingBlockCache::new(budget);
+        let _reclaimer = cache.register_with_account(&account);
+
+        let statistics = AccountedCorpusStatistics::aggregate_cached(
+            [reader.as_ref()],
+            &terms,
+            reader.config.max_term_bytes,
+            context,
+            Some(&cache),
+        )
+        .unwrap();
+        let delta = LexicalMiniDelta::default();
+        let report = reader
+            .score_terms_with_stable_filter(
+                &terms,
+                ScoringInputs {
+                    delta: &delta,
+                    max_term_bytes: reader.config.max_term_bytes,
+                    retained_score_limit: Some(10),
+                    complete_candidate_limit: None,
+                    global_statistics: Some(&statistics.statistics),
+                    prune_blocks: false,
+                    context: Some(context),
+                    posting_cache: Some(&cache),
+                },
+                |id| Ok(!id.ends_with("0007")),
+            )
+            .unwrap();
+        let scores: Vec<(String, u64)> = report
+            .report
+            .scores
+            .iter()
+            .map(|(id, score)| (id.clone(), score.to_bits()))
+            .collect();
+        assert_eq!(scores, baseline.scores);
+        assert_eq!(report.report.matching_document_count, baseline.matches);
+        assert_eq!(report.report.postings_visited, baseline.postings);
+        assert!(
+            ledger.snapshot().peak_bytes <= budget,
+            "peak {} exceeded budget {budget}",
+            ledger.snapshot().peak_bytes
+        );
+
+        drop(report);
+        drop(statistics);
+        drop(_reclaimer);
+        drop(cache);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}

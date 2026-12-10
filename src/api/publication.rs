@@ -242,6 +242,14 @@ impl<S> DatabasePublicationOwner<S> {
                     self.available.notify_all();
                     return Err(poisoned());
                 }
+                if let Some(task) = task
+                    && let Err(reason) = task.checkpoint()
+                {
+                    gate.remove_waiter(ticket);
+                    drop(gate);
+                    self.available.notify_all();
+                    return Err(HawDBError::RuntimeTaskStopped(reason));
+                }
                 if !gate.active_writer
                     && gate.active_readers == 0
                     && gate.waiters.front() == Some(&(ticket, WaiterKind::Write))
@@ -250,12 +258,6 @@ impl<S> DatabasePublicationOwner<S> {
                     break;
                 }
                 if let Some(task) = task {
-                    if let Err(reason) = task.checkpoint() {
-                        gate.remove_waiter(ticket);
-                        drop(gate);
-                        self.available.notify_all();
-                        return Err(HawDBError::RuntimeTaskStopped(reason));
-                    }
                     let wait_for = task
                         .remaining()
                         .map_or(TASK_WAIT_SLICE, |remaining| remaining.min(TASK_WAIT_SLICE));
@@ -268,6 +270,8 @@ impl<S> DatabasePublicationOwner<S> {
                     gate = self.available.wait(gate).map_err(|_| poisoned())?;
                 }
             }
+        } else if let Some(task) = task {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
         }
         gate.active_writer = true;
         drop(gate);
@@ -862,5 +866,109 @@ mod tests {
             })
             .unwrap();
         assert_eq!(owner.with_read(|state| Ok(state.projection)).unwrap(), 1);
+    }
+
+    #[test]
+    fn queued_writer_checks_cancellation_before_grant_and_wakes_successor() {
+        let owner = Arc::new(DatabasePublicationOwner::new(0usize));
+        // Hold the admission gate as an active writer so queued writers park
+        // on `self.available` before we deterministically race cancellation
+        // with lock release under the gate mutex.
+        owner.gate.lock().unwrap().active_writer = true;
+
+        let cancel = hawdb_core::RuntimeCancellationToken::new();
+        let cancelled_task = hawdb_core::RuntimeTaskContext::without_deadline(cancel.clone());
+        let (done_tx, done_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| owner.write_with_task(&cancelled_task).map(|_| ()));
+            while owner.gate.lock().unwrap().waiters.is_empty() {
+                std::thread::yield_now();
+            }
+
+            let second = scope.spawn(|| {
+                let mut guard = owner.write().unwrap();
+                *guard += 1;
+                done_tx.send(*guard).unwrap();
+            });
+            while owner.gate.lock().unwrap().waiters.len() < 2 {
+                std::thread::yield_now();
+            }
+
+            // While holding the gate mutex, mark the head waiter's task
+            // cancelled and release the lock atomically so the head waiter
+            // wakes seeing both an available lock and a stopped task.
+            {
+                let mut gate = owner.gate.lock().unwrap();
+                cancel.cancel();
+                gate.active_writer = false;
+            }
+            owner.available.notify_all();
+
+            assert!(matches!(
+                first.join().unwrap(),
+                Err(HawDBError::RuntimeTaskStopped(
+                    hawdb_core::RuntimeCancellationReason::Cancelled
+                ))
+            ));
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            second.join().unwrap();
+        });
+
+        assert_eq!(owner.with_read(|value| Ok(*value)).unwrap(), 1);
+        assert!(owner.gate.lock().unwrap().waiters.is_empty());
+    }
+
+    #[test]
+    fn queued_writer_checks_deadline_before_grant_and_wakes_successor() {
+        let owner = Arc::new(DatabasePublicationOwner::new(0usize));
+        owner.gate.lock().unwrap().active_writer = true;
+
+        let deadline = Instant::now() + Duration::from_millis(15);
+        let expiring_task = hawdb_core::RuntimeTaskContext::new(
+            hawdb_core::RuntimeCancellationToken::new(),
+            Some(deadline),
+        );
+        let (done_tx, done_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| owner.write_with_task(&expiring_task).map(|_| ()));
+            while owner.gate.lock().unwrap().waiters.is_empty() {
+                std::thread::yield_now();
+            }
+
+            let second = scope.spawn(|| {
+                let mut guard = owner.write().unwrap();
+                *guard += 1;
+                done_tx.send(*guard).unwrap();
+            });
+            while owner.gate.lock().unwrap().waiters.len() < 2 {
+                std::thread::yield_now();
+            }
+
+            // Hold the gate mutex past the deadline before clearing
+            // `active_writer` so the head waiter cannot exit `wait_timeout`
+            // until both the deadline has elapsed and the lock is free.
+            {
+                let mut gate = owner.gate.lock().unwrap();
+                while Instant::now() <= deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                gate.active_writer = false;
+            }
+            owner.available.notify_all();
+
+            assert!(matches!(
+                first.join().unwrap(),
+                Err(HawDBError::RuntimeTaskStopped(
+                    hawdb_core::RuntimeCancellationReason::DeadlineExceeded
+                ))
+            ));
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+            second.join().unwrap();
+        });
+
+        assert_eq!(owner.with_read(|value| Ok(*value)).unwrap(), 1);
+        assert!(owner.gate.lock().unwrap().waiters.is_empty());
     }
 }
