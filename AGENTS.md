@@ -18,6 +18,17 @@
 - Preserve compatibility with existing supported behavior by default. Consider
   public APIs, query behavior, configuration, bindings, protocols, and persisted
   data when designing and reviewing changes.
+- Every PR — whether it modifies `bindings/` directly or changes core engine
+  APIs, query/error/result semantics, wire/JSON envelopes, or defaults — must
+  explicitly check compatibility across all affected language and native
+  bindings (`bindings/ffi`, `bindings/python`, `bindings/node`, `bindings/bun`,
+  `bindings/go`, `bindings/swift`, `bindings/moonbit`, and
+  `bindings/compression-zstd`). Verify public exported types, struct-literal
+  and pattern-matching contracts (for example MoonBit `pub(all) struct` fields,
+  Go/Rust struct fields, TypeScript/Python/Swift signatures), C ABI symbols and
+  layouts, error codes, and runtime behavior. Record the binding compatibility
+  assessment in the PR body, and ensure PR review prompts check binding
+  compatibility on every PR.
 - Do not introduce a breaking change without explicitly informing the
   responsible developers and obtaining their approval. Explain concisely what
   breaks, which versions or consumers are affected, and the required upgrade or

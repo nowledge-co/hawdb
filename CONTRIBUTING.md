@@ -76,7 +76,9 @@ observed impact rather than from the amount of code involved.
    replace placeholders, and follow its inline guidance. PR-body prompts should
    reference this file rather than duplicate its sections or define another format.
    Explain the problem, mechanism, important tradeoffs, tests, and compatibility
-   impact. Large public API or persistent-format proposals should be discussed
+   impact (explicitly checking all affected `bindings/*` packages and C ABI
+   surfaces, whether the PR edits bindings directly or changes core engine
+   behavior). Large public API or persistent-format proposals should be discussed
    in the issue before implementation.
 4. Use `type(scope): concise change` for PR titles and commit subjects, for
    example `fix(storage): reject duplicate keys before WAL append` or
@@ -329,6 +331,14 @@ Before approving a PR, verify that its `Issue Number:` line references an
 existing, relevant issue and that each `close` or `ref` relationship matches
 the delivered scope. Request an issue or a corrected relationship when this
 requirement is not met; documentation and maintenance PRs follow the same rule.
+
+On every PR, verify binding compatibility across all affected packages under
+`bindings/` (C ABI, Python, Node, Bun, Go, Swift, MoonBit, and compression
+adapters), including exported types, struct-literal and pattern-matching
+contracts, function/method signatures, ABI symbols, wire/error envelopes, and
+observable runtime behavior. Treat unapproved breaking changes to existing
+binding contracts as merge-blocking until preserved or explicitly approved with
+concrete compatibility/migration coverage.
 
 For a PR that changes `docs/tla/`, verify that the evidence section contains
 the TLC result described in [TLA+ model changes](#tla-model-changes) for every
