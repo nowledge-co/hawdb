@@ -9,7 +9,7 @@ use super::*;
 pub struct EmbeddedStoreHandle {
     pub(super) inner: Arc<crate::DatabasePublicationOwner<EmbeddedStore>>,
     pub(super) concurrent: crate::ConcurrentDatabase,
-    pub(super) published_read: Arc<Mutex<Option<PublishedCanonicalRead>>>,
+    pub(super) published_read: Arc<RwLock<Option<PublishedCanonicalRead>>>,
     // One-way: a failed or panicking write guard sets this and leaves the
     // last-good publication untouched, so readers fail closed instead of
     // silently serving pre-write state. Mirrors CommitGuard's poison flag.
@@ -77,7 +77,7 @@ pub(super) struct EmbeddedStoreWriteGuard<'a> {
     pub(super) store: crate::api::publication::DatabasePublicationWriteGuard<'a, EmbeddedStore>,
     pub(super) _exclusive: Option<crate::api::ExclusiveDatabaseLease>,
     pub(super) retired: Option<PublishedCanonicalRead>,
-    pub(super) published: &'a Mutex<Option<PublishedCanonicalRead>>,
+    pub(super) published: &'a RwLock<Option<PublishedCanonicalRead>>,
     pub(super) read_publication_failed: &'a AtomicBool,
 }
 
@@ -119,7 +119,7 @@ impl Drop for EmbeddedStoreWriteGuard<'_> {
         };
         self.retired = self
             .published
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner())
             .replace(next);
         // Releasing the last generation pin can acquire the pin registry lock.
@@ -578,7 +578,7 @@ impl EmbeddedStoreHandle {
     pub fn new(store: EmbeddedStore) -> Result<Self> {
         let published_read = PublishedCanonicalRead::capture(&store)?;
         let inner = Arc::new(crate::DatabasePublicationOwner::new(store));
-        let published_read = Arc::new(Mutex::new(Some(published_read)));
+        let published_read = Arc::new(RwLock::new(Some(published_read)));
         let read_publication_failed = Arc::new(AtomicBool::new(false));
         let concurrent = crate::ConcurrentDatabase::with_shared_owner(Arc::new(
             concurrent_owner::MemDatabaseOwner {
@@ -2591,7 +2591,7 @@ impl EmbeddedStoreHandle {
 
     pub(super) fn lock_published_read(
         &self,
-    ) -> Result<MutexGuard<'_, Option<PublishedCanonicalRead>>> {
+    ) -> Result<RwLockReadGuard<'_, Option<PublishedCanonicalRead>>> {
         // A failed or panicking write guard leaves the last-good value in
         // place but poisons future reads, since that value no longer proves
         // it reflects the most recent committed write.
@@ -2600,7 +2600,7 @@ impl EmbeddedStoreHandle {
                 "nowledge mem embedded store read lock poisoned".to_string(),
             ));
         }
-        self.published_read.lock().map_err(|_| {
+        self.published_read.read().map_err(|_| {
             HawDBError::Execution("embedded snapshot publication lock poisoned".to_string())
         })
     }

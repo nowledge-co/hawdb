@@ -323,13 +323,7 @@ impl SearchOutOfCoreReader {
             self.config.max_vector_search_working_bytes.get(),
             |context| context.memory.available_bytes(),
         );
-        // A spilled predicate cache can grow while scoring. Keep its original
-        // admission and single-read behavior instead of competing for memory.
-        let cache = PostingBlockCache::new(if matches!(candidates, CandidateSet::All(_)) {
-            cache_budget
-        } else {
-            0
-        });
+        let cache = PostingBlockCache::new(cache_budget);
         let statistics = self.query_statistics(terms, context, Some(&cache))?;
         let statistics = statistics.get();
         let mut output = TextScores {
@@ -376,7 +370,9 @@ impl SearchOutOfCoreReader {
             }
             let allowed = |id: &str| {
                 Ok(self.visibility.is_visible(segment.content_segment_id, id)
-                    && candidates.contains(id, metrics)?)
+                    && PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                        candidates.contains(id, metrics)
+                    })?)
             };
             let report = segment
                 .lexical_projection
@@ -407,6 +403,8 @@ impl SearchOutOfCoreReader {
             output.blocks_skipped = output
                 .blocks_skipped
                 .saturating_add(report.report.blocks_skipped);
+            let mut probers: Vec<Option<crate::lexical_projection::DocumentIdProber<'_>>> =
+                (0..self.segments.len()).map(|_| None).collect();
             for (id, score) in report.report.scores {
                 if let Some(context) = context {
                     context.checkpoint()?;
@@ -414,7 +412,8 @@ impl SearchOutOfCoreReader {
                 if let Some(retained) = &mut retained {
                     // Do not rely on dropping a losing ID to hide a duplicate
                     // live layer. Bounds only identify possible overlaps; the
-                    // existing exact routing probe validates membership.
+                    // streaming per-layer prober validates membership without
+                    // re-reading the same document block for ascending IDs.
                     if self.segments.iter().any(|other| {
                         !std::ptr::eq(other, segment)
                             && self.visibility.is_visible(other.content_segment_id, &id)
@@ -422,7 +421,19 @@ impl SearchOutOfCoreReader {
                                 range.first_document_id <= id && id <= range.last_document_id
                             })
                     }) {
-                        let route = self.segment_for_document_with_context(&id, context)?;
+                        let route = PostingBlockCache::reclaim_on_refusal(Some(&cache), || {
+                            match self.segment_for_document_with_probers(&id, context, &mut probers)
+                            {
+                                Ok(route) => Ok(route),
+                                Err(HawDBError::ResourceBudgetExceeded(_))
+                                    if probers.iter().any(Option::is_some) =>
+                                {
+                                    probers.fill_with(|| None);
+                                    self.segment_for_document_with_context(&id, context)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        })?;
                         if let Some(route) = route {
                             output.bytes_read = output
                                 .bytes_read

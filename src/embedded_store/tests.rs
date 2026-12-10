@@ -984,7 +984,7 @@ fn write_guard_panic_poisons_reads_without_discarding_last_good_snapshot() {
 
     // The last known-good snapshot must survive a panicking writer: it is
     // not replaced with None, only future reads are poisoned.
-    assert!(handle.published_read.lock().unwrap().is_some());
+    assert!(handle.published_read.read().unwrap().is_some());
     assert!(handle
         .with_read_transaction(4096, |_transaction| Ok(()))
         .is_err());

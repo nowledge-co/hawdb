@@ -1055,6 +1055,10 @@ struct DemandReadContext<'a> {
     hydration_start_decompressed: usize,
     task: &'a RuntimeTaskContext,
     report: RelationalRowPageDemandReadReport,
+    pending_rows_decoded: usize,
+    pending_rows_emitted: usize,
+    pending_owned_rows_emitted: usize,
+    pending_borrowed_rows_emitted: usize,
     owned_callback: bool,
     allocations: Option<&'a crate::background::CheckpointDecodeContext>,
 }
@@ -1082,6 +1086,10 @@ impl<'a> DemandReadContext<'a> {
             task,
             owned_callback: false,
             allocations: None,
+            pending_rows_decoded: 0,
+            pending_rows_emitted: 0,
+            pending_owned_rows_emitted: 0,
+            pending_borrowed_rows_emitted: 0,
             report: RelationalRowPageDemandReadReport {
                 generation: reader.generation(),
                 source_commit_epoch: reader.source_commit_epoch(),
@@ -1196,6 +1204,7 @@ impl<'a> DemandReadContext<'a> {
                 self.limits.max_bytes
             )));
         }
+        self.flush_pending_rows()?;
         self.reader.cumulative.admit_page(page_bytes)?;
         let read = match self.allocations {
             Some(context) => self.reader.root.read_page_slot_accounted_with_work_context(
@@ -1263,29 +1272,36 @@ impl<'a> DemandReadContext<'a> {
     }
 
     // A successful decode (or selected owned overlay row) remains observable
-    // even when hydration or resolution subsequently fails before emission.
+    // even when hydration or resolution subsequently fails before emission:
+    // buffered counts are flushed on page boundaries, `finish`, and `Drop`.
     fn record_decoded_row(&mut self) -> Result<(), RelationalRowPageDemandReadError> {
         self.report.rows_decoded += 1;
-        self.reader
-            .cumulative
-            .record(RelationalRowPageDemandReadReport {
-                rows_decoded: 1,
-                ..Default::default()
-            })
+        self.pending_rows_decoded += 1;
+        Ok(())
     }
 
     fn record_emitted_row(&mut self, owned: bool) -> Result<(), RelationalRowPageDemandReadError> {
         self.report.rows_emitted += 1;
         self.report.owned_rows_emitted += usize::from(owned);
         self.report.borrowed_rows_emitted += usize::from(!owned);
-        self.reader
-            .cumulative
-            .record(RelationalRowPageDemandReadReport {
-                rows_emitted: 1,
-                owned_rows_emitted: usize::from(owned),
-                borrowed_rows_emitted: usize::from(!owned),
-                ..Default::default()
-            })
+        self.pending_rows_emitted += 1;
+        self.pending_owned_rows_emitted += usize::from(owned);
+        self.pending_borrowed_rows_emitted += usize::from(!owned);
+        Ok(())
+    }
+
+    fn flush_pending_rows(&mut self) -> Result<(), RelationalRowPageDemandReadError> {
+        if self.pending_rows_decoded == 0 && self.pending_rows_emitted == 0 {
+            return Ok(());
+        }
+        let delta = RelationalRowPageDemandReadReport {
+            rows_decoded: std::mem::take(&mut self.pending_rows_decoded),
+            rows_emitted: std::mem::take(&mut self.pending_rows_emitted),
+            owned_rows_emitted: std::mem::take(&mut self.pending_owned_rows_emitted),
+            borrowed_rows_emitted: std::mem::take(&mut self.pending_borrowed_rows_emitted),
+            ..Default::default()
+        };
+        self.reader.cumulative.record(delta)
     }
 
     fn resolve_projected_row(
@@ -1367,6 +1383,7 @@ impl<'a> DemandReadContext<'a> {
     }
 
     fn finish(mut self) -> RelationalRowPageDemandReadReport {
+        let _ = self.flush_pending_rows();
         self.report.compressed_hydration_bytes = self
             .hydration
             .compressed_bytes
@@ -1452,6 +1469,12 @@ impl<'a> DemandReadContext<'a> {
         ) {
             self.reader.poison();
         }
+    }
+}
+
+impl Drop for DemandReadContext<'_> {
+    fn drop(&mut self) {
+        let _ = self.flush_pending_rows();
     }
 }
 

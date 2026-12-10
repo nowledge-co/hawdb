@@ -167,16 +167,23 @@ pub(super) fn flush_batched_index_join_rows<'a>(
                 qualifier: right_relation.qualifier.as_str(),
             },
         ))?;
+    let predicate_account = execution.memory_ledger.account(
+        QueryMemoryClass::BlockingState,
+        "StreamingPredicate IN set",
+        std::num::NonZeroUsize::new(execution.memory_ledger.snapshot().budget_bytes)
+            .expect("query budget is non-zero"),
+    );
     let bound_pushed = right_relation
         .pushed_predicates
         .iter()
         .map(|predicate| {
-            crate::predicate::BoundStreamingPredicate::bind(
+            crate::predicate::BoundStreamingPredicate::bind_with_memory_account(
                 predicate,
                 parameters,
                 schema,
                 &right_relation.table,
                 &right_relation.qualifier,
+                Some(&predicate_account),
             )
         })
         .collect::<Result<Vec<_>>>()

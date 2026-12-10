@@ -89,6 +89,21 @@ impl<'a> PreparedPredicate<'a> {
         prepared
     }
 
+    /// Indexes additional borrowed predicates (such as split conjuncts owned by
+    /// a join operator) into this prepared table under the same memory account.
+    pub(crate) fn extend_predicates(
+        &mut self,
+        predicates: impl IntoIterator<Item = &'a Predicate>,
+        catalog: &Catalog,
+        memory_account: Option<&QueryMemoryAccount>,
+    ) {
+        let in_set_account =
+            memory_account.map(|account| account.retained_state().unwrap_or(account));
+        for predicate in predicates {
+            self.collect(predicate, catalog, in_set_account);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn compiled_in_set_count(&self) -> usize {
         self.in_sets.len()
@@ -279,25 +294,22 @@ pub(crate) fn evaluate_predicate_with_context(
     adjacency_memory: AdjacencyReadMemory<'_>,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<bool> {
-    crate::pipeline::runtime_checkpoint(task_context)?;
-    if let Some(task) = task_context {
-        task.charge_work(1)?;
-    }
-    let context = PredicateEvaluationContext {
+    evaluate_predicate_with_prepared_context(
+        predicate,
+        None,
         catalog,
         store,
+        binding,
         observer,
         adjacency_memory,
         task_context,
-        prepared: None,
-    };
-    Ok(evaluate_predicate_truth(predicate, binding, &context)?.is_true())
+    )
 }
 
-/// Evaluates `conjuncts` exactly as `Predicate::And` over them: in order,
-/// stopping at the first false conjunct, true only when every one is true.
-pub(crate) fn evaluate_conjunction_with_context(
-    conjuncts: &[&Predicate],
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_predicate_with_prepared_context(
+    predicate: &Predicate,
+    prepared: Option<&PreparedPredicate<'_>>,
     catalog: &Catalog,
     store: &dyn GraphExecutionRead,
     binding: &Binding,
@@ -315,7 +327,35 @@ pub(crate) fn evaluate_conjunction_with_context(
         observer,
         adjacency_memory,
         task_context,
-        prepared: None,
+        prepared,
+    };
+    Ok(evaluate_predicate_truth(predicate, binding, &context)?.is_true())
+}
+
+/// Evaluates `conjuncts` exactly as `Predicate::And` over them: in order,
+/// stopping at the first false conjunct, true only when every one is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_conjunction_with_prepared_context(
+    conjuncts: &[&Predicate],
+    prepared: Option<&PreparedPredicate<'_>>,
+    catalog: &Catalog,
+    store: &dyn GraphExecutionRead,
+    binding: &Binding,
+    observer: &dyn ExecutionObserver,
+    adjacency_memory: AdjacencyReadMemory<'_>,
+    task_context: Option<&RuntimeTaskContext>,
+) -> Result<bool> {
+    crate::pipeline::runtime_checkpoint(task_context)?;
+    if let Some(task) = task_context {
+        task.charge_work(1)?;
+    }
+    let context = PredicateEvaluationContext {
+        catalog,
+        store,
+        observer,
+        adjacency_memory,
+        task_context,
+        prepared,
     };
     let mut truth = PredicateTruth::True;
     for conjunct in conjuncts {

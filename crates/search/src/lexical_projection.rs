@@ -54,6 +54,7 @@ pub(crate) mod retraction;
 pub(crate) mod source;
 pub(crate) use source::DocumentSource;
 mod documents;
+pub(crate) use documents::DocumentIdProber;
 use documents::DocumentLookup;
 mod query_context;
 pub(super) use query_context::AccountedQueryReport;

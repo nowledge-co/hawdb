@@ -759,14 +759,7 @@ impl SearchOutOfCoreReader {
                 segment_scan_count = segment_scan_count.saturating_add(1);
                 let mut vector_bytes_read = 0u64;
                 let mut candidate_metrics = SearchOutOfCoreMetrics::default();
-                let mut score = |document: &super::SearchVectorDocument| {
-                    if !self
-                        .visibility
-                        .is_visible(artifact.content_segment_id, &document.id)
-                        || !candidate_set.contains(&document.id, &mut candidate_metrics)?
-                    {
-                        return Ok(());
-                    }
+                let score = |document: &super::SearchVectorDocument| {
                     let embedding = document.embedding.as_slice();
                     if embedding.len() != query_embedding.len() || embedding.is_empty() {
                         return Ok(());
@@ -813,20 +806,17 @@ impl SearchOutOfCoreReader {
                     }
                     Ok(())
                 };
-                if let Some(context) = context {
-                    self.visit_query_vector_segment(
-                        artifact,
-                        segment,
-                        metrics,
-                        context,
-                        |_| true,
-                        score,
-                    )?;
-                } else {
-                    for document in self.read_vector_segment(artifact, segment, metrics)? {
-                        score(&document)?;
-                    }
-                }
+                self.visit_vector_segment_by_id(
+                    artifact,
+                    segment,
+                    metrics,
+                    context,
+                    |_, id| {
+                        Ok(self.visibility.is_visible(artifact.content_segment_id, id)
+                            && candidate_set.contains(id, &mut candidate_metrics)?)
+                    },
+                    score,
+                )?;
                 metrics.vector_bytes_read =
                     metrics.vector_bytes_read.saturating_add(vector_bytes_read);
                 metrics.candidate_block_reads = metrics

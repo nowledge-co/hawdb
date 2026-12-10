@@ -343,6 +343,19 @@ pub(super) fn visit_selected(
     source: &mut impl Source,
     expected: Expected<'_>,
     mut selected: impl FnMut(u64) -> bool,
+    visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
+) -> Result<ReadStats> {
+    visit_selected_by_id(source, expected, |ordinal, _| Ok(selected(ordinal)), visit)
+}
+
+/// Reads, verifies and visits only rows accepted by `selected(ordinal, id)`.
+///
+/// Unselected rows are filtered at the validated segment head before any vector
+/// payload bytes are read, checksum-verified, or decoded into `f32` lanes.
+pub(super) fn visit_selected_by_id(
+    source: &mut impl Source,
+    expected: Expected<'_>,
+    mut selected: impl FnMut(u64, &str) -> Result<bool>,
     mut visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
 ) -> Result<ReadStats> {
     let segment_id = expected.segment.segment_id;
@@ -371,7 +384,7 @@ pub(super) fn visit_selected(
             .vector_ordinal_base
             .checked_add(index as u64)
             .ok_or_else(|| invalid(segment_id, "ordinal overflows"))?;
-        if !selected(ordinal) {
+        if !selected(ordinal, head.id(index))? {
             index += 1;
             continue;
         }
@@ -380,7 +393,7 @@ pub(super) fn visit_selected(
         let mut end = index + 1;
         while end < head.count
             && end - start < rows_per_run
-            && selected(ordinal + (end - start) as u64)
+            && selected(ordinal + (end - start) as u64, head.id(end))?
         {
             end += 1;
         }

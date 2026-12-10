@@ -17,14 +17,14 @@ use crate::api::{PublishedConcurrentRead, SharedDatabaseGuard, SharedDatabaseOwn
 use crate::{Database, DatabasePublicationOwner, HawDBError, Result};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, RwLock, TryLockError};
 
 /// Contains no coordinator handle: the coordinator can retain this owner without
 /// forming a cycle. All direct and transactional publications share these fields.
 #[derive(Debug)]
 pub(super) struct MemDatabaseOwner {
     pub(super) inner: Arc<DatabasePublicationOwner<EmbeddedStore>>,
-    pub(super) published_read: Arc<Mutex<Option<PublishedCanonicalRead>>>,
+    pub(super) published_read: Arc<RwLock<Option<PublishedCanonicalRead>>>,
     pub(super) read_publication_failed: Arc<AtomicBool>,
 }
 
@@ -79,7 +79,7 @@ impl SharedDatabaseOwner for MemDatabaseOwner {
         if self.is_poisoned() {
             return Err(poisoned());
         }
-        let publication = self.published_read.lock().map_err(|_| poisoned())?;
+        let publication = self.published_read.read().map_err(|_| poisoned())?;
         let publication = publication.as_ref().ok_or_else(poisoned)?;
         publication.view.snapshot.ensure_usable()?;
         Ok(Arc::clone(&publication.view))

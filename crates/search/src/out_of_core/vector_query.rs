@@ -49,6 +49,7 @@ impl<R: FnMut(u64, &mut [u8]) -> Result<()>> vector_segment::Source for Admitted
 impl SearchOutOfCoreReader {
     /// Visits the selected vector rows of one segment. Unselected rows are not
     /// read; the segment head and each visited row are checksum-verified.
+    #[cfg(feature = "vector-search")]
     pub(super) fn visit_query_vector_segment(
         &self,
         artifact: &SearchOutOfCoreSegmentReader,
@@ -59,6 +60,39 @@ impl SearchOutOfCoreReader {
         visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
     ) -> Result<()> {
         self.visit_vector_segment(artifact, segment, metrics, Some(context), selected, visit)
+    }
+
+    /// Visits only vector rows accepted by `selected(ordinal, id)` before
+    /// reading, checksum-verifying, or decoding vector payload rows.
+    pub(super) fn visit_vector_segment_by_id(
+        &self,
+        artifact: &SearchOutOfCoreSegmentReader,
+        segment: &SearchSegmentDescriptorEntry,
+        metrics: &mut SearchOutOfCoreMetrics,
+        context: Option<QueryContext<'_>>,
+        selected: impl FnMut(u64, &str) -> Result<bool>,
+        visit: impl FnMut(&SearchVectorDocument) -> Result<()>,
+    ) -> Result<()> {
+        let (range, expected) = self.vector_expectation(artifact, segment)?;
+        let stats = match context {
+            Some(context) => vector_segment::visit_selected_by_id(
+                &mut AdmittedSource::new(admitted_read(artifact, range, context), context)?,
+                expected,
+                selected,
+                visit,
+            )?,
+            None => vector_segment::visit_selected_by_id(
+                &mut PlainVectorSource {
+                    file: &artifact.vector_payload,
+                    offset: range.offset,
+                },
+                expected,
+                selected,
+                visit,
+            )?,
+        };
+        record_vector_reads(metrics, stats);
+        Ok(())
     }
 
     /// Admitted when `context` is present; otherwise an unadmitted serving read.
