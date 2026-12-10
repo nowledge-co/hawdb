@@ -13,13 +13,19 @@ _MOONBIT_DEPS = [
     "@ffi_crates//:base64",
 ]
 
+_MOONBIT_SRCS = [
+    "src/lib.rs",
+    "src/maintenance.rs",
+    "src/wire.rs",
+]
+
 rust_static_library(
     name = "hawdb_moonbit_static",
     version = "0.47.0",
     crate_name = "hawdb_moonbit",
     crate_root = "src/lib.rs",
     edition = "2024",
-    srcs = ["src/lib.rs"],
+    srcs = _MOONBIT_SRCS,
     deps = _MOONBIT_DEPS,
 )
 
@@ -31,6 +37,6 @@ rust_test(
     crate_name = "hawdb_moonbit",
     crate_root = "src/lib.rs",
     edition = "2024",
-    srcs = ["src/lib.rs"],
+    srcs = _MOONBIT_SRCS,
     deps = _MOONBIT_DEPS,
 )

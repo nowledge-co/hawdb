@@ -1434,6 +1434,445 @@ fn typed_decimal_roundtrip() -> Bool {
 }
 
 ///|
+fn format_and_probe_case() -> Bool {
+  let fmt = @hawdb.format_version()
+  let dump_fmt = @hawdb.dump_format_version()
+  if fmt < 10U || dump_fmt < 1U {
+    return failed(
+      "meta.format_versions",
+      "unexpected versions: format=" +
+      fmt.to_string() +
+      " dump=" +
+      dump_fmt.to_string(),
+    )
+  }
+  match @hawdb.probe_storage("./tests/conformance-missing-dir") {
+    Ok(probe) =>
+      if probe.layout != @hawdb.StorageLayout::Missing ||
+        probe.compatibility != @hawdb.StorageCompatibility::Current {
+        return failed("probe.missing", "unexpected probe for missing path")
+      }
+    Err(err) => return failed("probe.missing", err.describe())
+  }
+  match @hawdb.probe_storage("./tests/conformance-db") {
+    Ok(probe) =>
+      if probe.layout != @hawdb.StorageLayout::BranchProject ||
+        probe.compatibility != @hawdb.StorageCompatibility::Current ||
+        probe.branches.length() == 0 {
+        return failed("probe.existing", "unexpected probe for conformance-db")
+      }
+    Err(err) => return failed("probe.existing", err.describe())
+  }
+  println("CASE_PASS meta.format_and_probe")
+  true
+}
+
+///|
+fn counters_and_affected_rows_case() -> Bool {
+  let db = match @hawdb.open_in_memory() {
+    Ok(v) => v
+    Err(e) => return failed("counters.open", e.describe())
+  }
+  let created = match
+    db.query("CREATE (:CounterNode {name: $name})", {
+      "name": @hawdb.Value::Text("alpha"),
+    }) {
+    Ok(v) => v
+    Err(e) => {
+      db.close()
+      return failed("counters.cypher", e.describe())
+    }
+  }
+  if created.counters.nodes_created != 1UL ||
+    created.counters.properties_set != 1UL ||
+    !created.counters.contains_updates() {
+    db.close()
+    return failed(
+      "counters.cypher", "expected nodes_created=1 properties_set=1",
+    )
+  }
+  let read = match db.query("MATCH (n:CounterNode) RETURN n.name AS name", {}) {
+    Ok(v) => v
+    Err(e) => {
+      db.close()
+      return failed("counters.read", e.describe())
+    }
+  }
+  if read.counters.contains_updates() ||
+    read.row_count() != 1 ||
+    read.is_empty() ||
+    read.column_index("name") != Some(0) ||
+    read.column_index("missing") != None {
+    db.close()
+    return failed("counters.read", "read counters or result helpers mismatch")
+  }
+  match
+    db.query_sql("CREATE TABLE aff_items (id BIGINT PRIMARY KEY, val TEXT)", []) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("affected.schema", e.describe())
+    }
+  }
+  let ins = match
+    db.query_sql("INSERT INTO aff_items (id, val) VALUES ($1, $2)", [
+      @hawdb.Value::Int(1L),
+      @hawdb.Value::Text("one"),
+    ]) {
+    Ok(v) => v
+    Err(e) => {
+      db.close()
+      return failed("affected.insert", e.describe())
+    }
+  }
+  if ins.affected_rows != Some(1L) {
+    db.close()
+    return failed("affected.insert", "expected affected_rows=Some(1)")
+  }
+  let upd = match
+    db.query_sql("UPDATE aff_items SET val = $1 WHERE id = $2", [
+      @hawdb.Value::Text("updated"),
+      @hawdb.Value::Int(1L),
+    ]) {
+    Ok(v) => v
+    Err(e) => {
+      db.close()
+      return failed("affected.update", e.describe())
+    }
+  }
+  if upd.affected_rows != Some(1L) {
+    db.close()
+    return failed("affected.update", "expected affected_rows=Some(1)")
+  }
+  let tx_ok = match
+    db.with_transaction(fn(tx) {
+      let r = tx.query_sql_or_raise(
+        "INSERT INTO aff_items (id, val) VALUES ($1, $2)",
+        [@hawdb.Value::Int(2L), @hawdb.Value::Text("two")],
+      ) catch {
+        err => return Err(err)
+      }
+      Ok(r.affected_rows)
+    }) {
+    Ok(Some(1L)) => true
+    _ => false
+  }
+  db.close()
+  if !tx_ok {
+    return failed(
+      "affected.tx", "expected affected_rows=Some(1) inside transaction",
+    )
+  }
+  println("CASE_PASS counters.and_affected_rows")
+  true
+}
+
+///|
+fn execute_many_case() -> Bool {
+  let db = match @hawdb.open_in_memory() {
+    Ok(v) => v
+    Err(e) => return failed("batch.open", e.describe())
+  }
+  match
+    db.query_sql("CREATE TABLE batch_t (id BIGINT PRIMARY KEY, name TEXT)", []) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("batch.schema", e.describe())
+    }
+  }
+  match
+    db.execute_many_sql("INSERT INTO batch_t (id, name) VALUES ($1, $2)", [
+      [@hawdb.Value::Int(1L), @hawdb.Value::Text("a")],
+      [@hawdb.Value::Int(2L), @hawdb.Value::Text("b")],
+      [@hawdb.Value::Int(3L), @hawdb.Value::Text("c")],
+    ]) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("batch.sql", e.describe())
+    }
+  }
+  match
+    db.execute_many("CREATE (:BatchNode {id: $id})", [
+      { "id": @hawdb.Value::Int(10L) },
+      { "id": @hawdb.Value::Int(20L) },
+    ]) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("batch.cypher", e.describe())
+    }
+  }
+  // Empty batch must succeed as a no-op.
+  match
+    db.execute_many_sql("INSERT INTO batch_t (id, name) VALUES ($1, $2)", []) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("batch.empty", e.describe())
+    }
+  }
+  // Transaction execute_many_sql.
+  let tx_batch = db.with_transaction(fn(tx) {
+    tx.execute_many_sql("INSERT INTO batch_t (id, name) VALUES ($1, $2)", [
+      [@hawdb.Value::Int(4L), @hawdb.Value::Text("d")],
+      [@hawdb.Value::Int(5L), @hawdb.Value::Text("e")],
+    ])
+  })
+  match tx_batch {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("batch.tx", e.describe())
+    }
+  }
+  let sql_rows = match db.query_sql("SELECT id FROM batch_t ORDER BY id", []) {
+    Ok(r) => r.row_count()
+    Err(e) => {
+      db.close()
+      return failed("batch.sql.verify", e.describe())
+    }
+  }
+  let cypher_rows = match
+    db.query("MATCH (n:BatchNode) RETURN n.id AS id", {}) {
+    Ok(r) => r.row_count()
+    Err(e) => {
+      db.close()
+      return failed("batch.cypher.verify", e.describe())
+    }
+  }
+  db.close()
+  if sql_rows != 5 || cypher_rows != 2 {
+    return failed(
+      "batch.verify",
+      "unexpected counts: sql=" +
+      sql_rows.to_string() +
+      " cypher=" +
+      cypher_rows.to_string(),
+    )
+  }
+  println("CASE_PASS batch.execute_many")
+  true
+}
+
+///|
+fn open_options_and_explain_case() -> Bool {
+  // Invalid in-memory options must be rejected.
+  match
+    @hawdb.open_in_memory_with_options(
+      @hawdb.OpenOptions::relational_only_v9_recovery(),
+    ) {
+    Err(err) =>
+      if err.code() != "invalid_argument" {
+        return failed("opts.invalid_mem", "wrong error code: " + err.code())
+      }
+    Ok(db) => {
+      db.close()
+      return failed("opts.invalid_mem", "read_only in-memory open succeeded")
+    }
+  }
+  let opts : @hawdb.OpenOptions = {
+    ..@hawdb.OpenOptions::default(),
+    max_read_result_rows: Some(2),
+    relational_monotonic_append_fast_path: true,
+  }
+  let db = match @hawdb.open_in_memory_with_options(opts) {
+    Ok(v) => v
+    Err(e) => return failed("opts.open_mem", e.describe())
+  }
+  let plan = match db.explain("UNWIND [1, 2] AS x RETURN x", {}) {
+    Ok(text) => text
+    Err(e) => {
+      db.close()
+      return failed("explain.run", e.describe())
+    }
+  }
+  if plan.length() == 0 {
+    db.close()
+    return failed("explain.run", "empty explain plan")
+  }
+  // Exceeding max_read_result_rows (2) must fail.
+  let over_limit = match db.query("UNWIND [1, 2, 3] AS x RETURN x", {}) {
+    Err(_) => true
+    Ok(_) => false
+  }
+  db.close()
+  if !over_limit {
+    return failed("opts.max_rows", "max_read_result_rows ceiling not enforced")
+  }
+  println("CASE_PASS opts.and_explain")
+  true
+}
+
+///|
+fn maintenance_and_dump_case() -> Bool {
+  let src_path = "./tests/conformance-maint-src"
+  let backup_path = "./tests/conformance-maint-backup"
+  let restored_path = "./tests/conformance-maint-restored"
+  let dump_path = "./tests/conformance-maint-dump"
+  let imported_path = "./tests/conformance-maint-imported"
+
+  let opts : @hawdb.OpenOptions = {
+    ..@hawdb.OpenOptions::default(),
+    durability: @hawdb.DurabilityPolicy::SyncOnCheckpoint,
+  }
+  let db = match @hawdb.open_with_options(src_path, opts) {
+    Ok(v) => v
+    Err(e) => return failed("maint.open", e.describe())
+  }
+  match
+    db.query_sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, title TEXT)", []) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("maint.schema", e.describe())
+    }
+  }
+  // Settle pending schema checkpoint should succeed without error.
+  match db.settle_pending_schema_checkpoints() {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("maint.settle", e.describe())
+    }
+  }
+  match
+    db.query_sql("INSERT INTO docs (id, title) VALUES ($1, $2)", [
+      @hawdb.Value::Int(1L),
+      @hawdb.Value::Text("HawDB 0.47"),
+    ]) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("maint.insert", e.describe())
+    }
+  }
+  match
+    db.query("CREATE (:Note {id: $id, body: $body})", {
+      "id": @hawdb.Value::Text("n1"),
+      "body": @hawdb.Value::Text("graph-ok"),
+    }) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("maint.graph", e.describe())
+    }
+  }
+  match db.checkpoint() {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return failed("maint.checkpoint", e.describe())
+    }
+  }
+  let scrub = match db.scrub_storage() {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("maint.scrub", e.describe())
+    }
+  }
+  if scrub.checked_file_count == 0UL {
+    db.close()
+    return failed("maint.scrub", "scrub reported 0 checked files")
+  }
+  let backup = match db.backup_to(backup_path) {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("maint.backup", e.describe())
+    }
+  }
+  let export_report = match db.export_logical_dump(dump_path) {
+    Ok(r) => r
+    Err(e) => {
+      db.close()
+      return failed("maint.export", e.describe())
+    }
+  }
+  db.close()
+
+  let restored_report = match
+    @hawdb.restore_backup(backup_path, restored_path) {
+    Ok(r) => r
+    Err(e) => return failed("maint.restore", e.describe())
+  }
+  if restored_report.manifest_checksum != backup.manifest_checksum {
+    return failed("maint.restore", "restored manifest checksum mismatch")
+  }
+  let restored_db = match @hawdb.open_read_only(restored_path) {
+    Ok(v) => v
+    Err(e) => return failed("maint.restore.open", e.describe())
+  }
+  let restored_ok = match
+    restored_db.query_sql("SELECT title FROM docs WHERE id = 1", []) {
+    Ok(r) =>
+      match r.get(0, "title") {
+        Some(@hawdb.Value::Text("HawDB 0.47")) => true
+        _ => false
+      }
+    Err(_) => false
+  }
+  restored_db.close()
+  if !restored_ok {
+    return failed("maint.restore.verify", "restored data mismatch")
+  }
+
+  let verify_report = match @hawdb.verify_logical_dump(dump_path) {
+    Ok(r) => r
+    Err(e) => return failed("maint.verify_dump", e.describe())
+  }
+  if verify_report.manifest_sha256 != export_report.manifest_sha256 ||
+    verify_report.table_row_count != export_report.table_row_count ||
+    verify_report.table_row_count < 1UL ||
+    verify_report.node_count != 1UL {
+    return failed("maint.verify_dump", "verified dump counts or hash mismatch")
+  }
+  match @hawdb.confirm_logical_dump_publication(dump_path) {
+    Ok(_) => ()
+    Err(e) => return failed("maint.confirm_dump", e.describe())
+  }
+  let import_report = match
+    @hawdb.import_logical_dump(dump_path, imported_path) {
+    Ok(r) => r
+    Err(e) => return failed("maint.import_dump", e.describe())
+  }
+  if import_report.table_row_count != export_report.table_row_count ||
+    import_report.node_count != 1UL {
+    return failed("maint.import_dump", "imported dump counts mismatch")
+  }
+  let imported_db = match @hawdb.open_read_only(imported_path) {
+    Ok(v) => v
+    Err(e) => return failed("maint.import.open", e.describe())
+  }
+  let imported_sql_ok = match
+    imported_db.query_sql("SELECT title FROM docs WHERE id = 1", []) {
+    Ok(r) =>
+      match r.get(0, "title") {
+        Some(@hawdb.Value::Text("HawDB 0.47")) => true
+        _ => false
+      }
+    Err(_) => false
+  }
+  let imported_graph_ok = match
+    imported_db.query("MATCH (n:Note {id: 'n1'}) RETURN n.body AS body", {}) {
+    Ok(r) =>
+      match r.get(0, "body") {
+        Some(@hawdb.Value::Text("graph-ok")) => true
+        _ => false
+      }
+    Err(_) => false
+  }
+  imported_db.close()
+  if !imported_sql_ok || !imported_graph_ok {
+    return failed("maint.import.verify", "imported SQL or Cypher data mismatch")
+  }
+  println("CASE_PASS maint.checkpoint_backup_scrub_dump")
+  true
+}
+
+///|
 fn main {
   if !graph_case() {
     return
@@ -1505,6 +1944,21 @@ fn main {
     return
   }
   if !nested_depth_case() {
+    return
+  }
+  if !format_and_probe_case() {
+    return
+  }
+  if !counters_and_affected_rows_case() {
+    return
+  }
+  if !execute_many_case() {
+    return
+  }
+  if !open_options_and_explain_case() {
+    return
+  }
+  if !maintenance_and_dump_case() {
     return
   }
   println("HAWDB_MOONBIT_BUSINESS_SUITE_PASS")

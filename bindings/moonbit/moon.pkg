@@ -13,9 +13,9 @@
 // limitations under the License.
 
 import {
+  "moonbitlang/core/buffer",
   "moonbitlang/core/double",
   "moonbitlang/core/encoding/utf8",
-  "moonbitlang/core/encoding/base64",
   "moonbitlang/core/string",
   "moonbitlang/core/json",
 }

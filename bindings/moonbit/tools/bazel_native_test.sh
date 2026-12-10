@@ -50,7 +50,7 @@ esac
 cd "$sdk"
 moon check --target native
 
-rm -rf tests/conformance-db
+rm -rf tests/conformance-db tests/conformance-maint-*
 moon run --target native tests/conformance 2>&1 | tee conformance.log
 ! grep -q '^CASE_FAIL ' conformance.log
 grep -Fxq 'HAWDB_MOONBIT_BUSINESS_SUITE_PASS' conformance.log
