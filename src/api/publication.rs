@@ -16,8 +16,43 @@ use std::time::Instant;
 
 use super::{Database, DatabaseReadTransaction};
 use crate::{HawDBError, Result};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{
+    Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
+use std::time::Duration;
+
+const TASK_WAIT_SLICE: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaiterKind {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Default)]
+struct PublicationGateState {
+    next_ticket: u64,
+    active_readers: usize,
+    active_writer: bool,
+    poisoned: bool,
+    waiters: VecDeque<(u64, WaiterKind)>,
+}
+
+impl PublicationGateState {
+    fn next_ticket(&mut self) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        ticket
+    }
+
+    fn remove_waiter(&mut self, ticket: u64) {
+        if let Some(pos) = self.waiters.iter().position(|(t, _)| *t == ticket) {
+            self.waiters.remove(pos);
+        }
+    }
+}
 
 /// State whose graph mutations and projection publications share one owner.
 /// The canonical database must remain the same instance throughout a validated
@@ -40,7 +75,8 @@ pub trait DatabasePublicationState {
 /// the underlying operation's existing retry and recovery semantics.
 #[derive(Debug)]
 pub struct DatabasePublicationOwner<S> {
-    admission: Mutex<()>,
+    gate: Mutex<PublicationGateState>,
+    available: Condvar,
     state: RwLock<S>,
     #[cfg(any(test, feature = "qualification"))]
     metrics: PublicationLockMetrics,
@@ -49,7 +85,8 @@ pub struct DatabasePublicationOwner<S> {
 impl<S> DatabasePublicationOwner<S> {
     pub fn new(state: S) -> Self {
         Self {
-            admission: Mutex::new(()),
+            gate: Mutex::new(PublicationGateState::default()),
+            available: Condvar::new(),
             state: RwLock::new(state),
             #[cfg(any(test, feature = "qualification"))]
             metrics: PublicationLockMetrics::default(),
@@ -75,13 +112,51 @@ impl<S> DatabasePublicationOwner<S> {
     pub(crate) fn read(&self) -> Result<DatabasePublicationReadGuard<'_, S>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();
-        // Once a reader waits on the state lock, later writers cannot repeatedly
-        // barge ahead. Admission ends before callbacks so readers stay concurrent.
-        let admission = self.admission.lock().map_err(|_| poisoned())?;
-        let state = self.state.read().map_err(|_| poisoned())?;
-        drop(admission);
+        let mut gate = self.gate.lock().map_err(|_| poisoned())?;
+        if gate.poisoned {
+            return Err(poisoned());
+        }
+        if gate.active_writer || !gate.waiters.is_empty() {
+            let ticket = gate.next_ticket();
+            gate.waiters.push_back((ticket, WaiterKind::Read));
+            loop {
+                if gate.poisoned {
+                    gate.remove_waiter(ticket);
+                    drop(gate);
+                    self.available.notify_all();
+                    return Err(poisoned());
+                }
+                if !gate.active_writer && gate.waiters.front() == Some(&(ticket, WaiterKind::Read))
+                {
+                    gate.waiters.pop_front();
+                    break;
+                }
+                gate = self.available.wait(gate).map_err(|_| poisoned())?;
+            }
+        }
+        gate.active_readers += 1;
+        let wake_more_readers = gate
+            .waiters
+            .front()
+            .is_some_and(|(_, kind)| *kind == WaiterKind::Read);
+        drop(gate);
+        if wake_more_readers {
+            self.available.notify_all();
+        }
+        let state = match self.state.read() {
+            Ok(state) => state,
+            Err(_) => {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.active_readers = gate.active_readers.saturating_sub(1);
+                gate.poisoned = true;
+                drop(gate);
+                self.available.notify_all();
+                return Err(poisoned());
+            }
+        };
         Ok(DatabasePublicationReadGuard {
-            state,
+            owner: self,
+            state: Some(state),
             #[cfg(any(test, feature = "qualification"))]
             timing: LockTiming::acquired(&self.metrics.read, started),
         })
@@ -93,32 +168,123 @@ impl<S> DatabasePublicationOwner<S> {
     pub(crate) fn try_read(&self) -> Result<Option<DatabasePublicationReadGuard<'_, S>>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();
-        let admission = match self.admission.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
-            Err(TryLockError::WouldBlock) => return Ok(None),
-        };
+        let mut gate = self.gate.lock().map_err(|_| poisoned())?;
+        if gate.poisoned {
+            return Err(poisoned());
+        }
+        if gate.active_writer || !gate.waiters.is_empty() {
+            return Ok(None);
+        }
+        gate.active_readers += 1;
+        drop(gate);
         let state = match self.state.try_read() {
             Ok(state) => state,
-            Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
-            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.active_readers = gate.active_readers.saturating_sub(1);
+                gate.poisoned = true;
+                drop(gate);
+                self.available.notify_all();
+                return Err(poisoned());
+            }
+            Err(TryLockError::WouldBlock) => {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.active_readers = gate.active_readers.saturating_sub(1);
+                let notify = gate.active_readers == 0 && !gate.waiters.is_empty();
+                drop(gate);
+                if notify {
+                    self.available.notify_all();
+                }
+                return Ok(None);
+            }
         };
-        drop(admission);
         Ok(Some(DatabasePublicationReadGuard {
-            state,
+            owner: self,
+            state: Some(state),
             #[cfg(any(test, feature = "qualification"))]
             timing: LockTiming::acquired(&self.metrics.read, started),
         }))
     }
 
     pub(crate) fn write(&self) -> Result<DatabasePublicationWriteGuard<'_, S>> {
+        self.write_inner(None)
+    }
+
+    /// Like [`Self::write`], but participates in the FIFO admission queue
+    /// while honoring `task` cancellation and deadlines without busy-polling.
+    pub(crate) fn write_with_task(
+        &self,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<DatabasePublicationWriteGuard<'_, S>> {
+        self.write_inner(Some(task))
+    }
+
+    fn write_inner(
+        &self,
+        task: Option<&hawdb_core::RuntimeTaskContext>,
+    ) -> Result<DatabasePublicationWriteGuard<'_, S>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();
-        let admission = self.admission.lock().map_err(|_| poisoned())?;
-        let state = self.state.write().map_err(|_| poisoned())?;
-        drop(admission);
+        if let Some(task) = task {
+            task.checkpoint().map_err(HawDBError::RuntimeTaskStopped)?;
+        }
+        let mut gate = self.gate.lock().map_err(|_| poisoned())?;
+        if gate.poisoned {
+            return Err(poisoned());
+        }
+        if gate.active_writer || gate.active_readers > 0 || !gate.waiters.is_empty() {
+            let ticket = gate.next_ticket();
+            gate.waiters.push_back((ticket, WaiterKind::Write));
+            loop {
+                if gate.poisoned {
+                    gate.remove_waiter(ticket);
+                    drop(gate);
+                    self.available.notify_all();
+                    return Err(poisoned());
+                }
+                if !gate.active_writer
+                    && gate.active_readers == 0
+                    && gate.waiters.front() == Some(&(ticket, WaiterKind::Write))
+                {
+                    gate.waiters.pop_front();
+                    break;
+                }
+                if let Some(task) = task {
+                    if let Err(reason) = task.checkpoint() {
+                        gate.remove_waiter(ticket);
+                        drop(gate);
+                        self.available.notify_all();
+                        return Err(HawDBError::RuntimeTaskStopped(reason));
+                    }
+                    let wait_for = task
+                        .remaining()
+                        .map_or(TASK_WAIT_SLICE, |remaining| remaining.min(TASK_WAIT_SLICE));
+                    let (next, _) = self
+                        .available
+                        .wait_timeout(gate, wait_for)
+                        .map_err(|_| poisoned())?;
+                    gate = next;
+                } else {
+                    gate = self.available.wait(gate).map_err(|_| poisoned())?;
+                }
+            }
+        }
+        gate.active_writer = true;
+        drop(gate);
+        let state = match self.state.write() {
+            Ok(state) => state,
+            Err(_) => {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.active_writer = false;
+                gate.poisoned = true;
+                drop(gate);
+                self.available.notify_all();
+                return Err(poisoned());
+            }
+        };
         Ok(DatabasePublicationWriteGuard {
-            state,
+            owner: self,
+            state: Some(state),
             #[cfg(any(test, feature = "qualification"))]
             timing: Some(LockTiming::acquired(&self.metrics.write, started)),
         })
@@ -129,7 +295,7 @@ impl<S> DatabasePublicationOwner<S> {
     ) -> std::sync::TryLockResult<DatabasePublicationWriteGuard<'_, S>> {
         #[cfg(any(test, feature = "qualification"))]
         let started = Instant::now();
-        let (admission, admission_poisoned) = match self.admission.try_lock() {
+        let (mut gate, gate_poisoned) = match self.gate.try_lock() {
             Ok(guard) => (guard, false),
             Err(TryLockError::Poisoned(error)) => (error.into_inner(), true),
             Err(TryLockError::WouldBlock) => {
@@ -138,34 +304,80 @@ impl<S> DatabasePublicationOwner<S> {
                 return Err(TryLockError::WouldBlock);
             }
         };
-        let state = match self.state.try_write() {
-            Ok(state) if admission_poisoned => Err(TryLockError::Poisoned(PoisonError::new(state))),
-            result => result,
-        };
-        drop(admission);
-        match state {
+        if gate_poisoned || gate.poisoned {
+            gate.poisoned = true;
+            drop(gate);
+            let state = match self.state.try_write() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(TryLockError::Poisoned(PoisonError::new(
+                        DatabasePublicationWriteGuard {
+                            owner: self,
+                            state: None,
+                            #[cfg(any(test, feature = "qualification"))]
+                            timing: None,
+                        },
+                    )));
+                }
+            };
+            return Err(TryLockError::Poisoned(PoisonError::new(
+                DatabasePublicationWriteGuard {
+                    owner: self,
+                    state: Some(state),
+                    #[cfg(any(test, feature = "qualification"))]
+                    timing: None,
+                },
+            )));
+        }
+        if gate.active_writer || gate.active_readers > 0 || !gate.waiters.is_empty() {
+            drop(gate);
+            #[cfg(any(test, feature = "qualification"))]
+            self.metrics.busy_try_write();
+            return Err(TryLockError::WouldBlock);
+        }
+        gate.active_writer = true;
+        drop(gate);
+        match self.state.try_write() {
             Ok(state) => Ok(DatabasePublicationWriteGuard {
-                state,
+                owner: self,
+                state: Some(state),
                 #[cfg(any(test, feature = "qualification"))]
                 timing: Some(LockTiming::acquired(&self.metrics.write, started)),
             }),
             Err(TryLockError::WouldBlock) => {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.active_writer = false;
+                drop(gate);
+                self.available.notify_all();
                 #[cfg(any(test, feature = "qualification"))]
                 self.metrics.busy_try_write();
                 Err(TryLockError::WouldBlock)
             }
-            Err(TryLockError::Poisoned(error)) => Err(TryLockError::Poisoned(PoisonError::new(
-                DatabasePublicationWriteGuard {
-                    state: error.into_inner(),
-                    #[cfg(any(test, feature = "qualification"))]
-                    timing: None,
-                },
-            ))),
+            Err(TryLockError::Poisoned(error)) => {
+                let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.active_writer = false;
+                gate.poisoned = true;
+                drop(gate);
+                self.available.notify_all();
+                Err(TryLockError::Poisoned(PoisonError::new(
+                    DatabasePublicationWriteGuard {
+                        owner: self,
+                        state: Some(error.into_inner()),
+                        #[cfg(any(test, feature = "qualification"))]
+                        timing: None,
+                    },
+                )))
+            }
         }
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
-        self.admission.is_poisoned() || self.state.is_poisoned()
+        self.state.is_poisoned()
+            || match self.gate.lock() {
+                Ok(gate) => gate.poisoned,
+                Err(_) => true,
+            }
     }
 }
 
@@ -181,9 +393,9 @@ impl<S: DatabasePublicationState> DatabasePublicationOwner<S> {
     }
 }
 
-// Fields drop in declaration order: unlock before recording histogram samples.
 pub(crate) struct DatabasePublicationReadGuard<'a, S> {
-    state: RwLockReadGuard<'a, S>,
+    owner: &'a DatabasePublicationOwner<S>,
+    state: Option<RwLockReadGuard<'a, S>>,
     #[cfg(any(test, feature = "qualification"))]
     timing: LockTiming<'a>,
 }
@@ -192,26 +404,53 @@ impl<S> Deref for DatabasePublicationReadGuard<'_, S> {
     type Target = S;
 
     fn deref(&self) -> &S {
-        &self.state
+        self.state.as_ref().expect("publication read guard active")
     }
 }
 
-#[cfg(any(test, feature = "qualification"))]
 impl<S> Drop for DatabasePublicationReadGuard<'_, S> {
     fn drop(&mut self) {
+        drop(self.state.take());
+        let mut gate = self
+            .owner
+            .gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gate.active_readers = gate.active_readers.saturating_sub(1);
+        let notify = gate.active_readers == 0 && !gate.waiters.is_empty();
+        drop(gate);
+        if notify {
+            self.owner.available.notify_all();
+        }
+        #[cfg(any(test, feature = "qualification"))]
         self.timing.stop();
     }
 }
 
 pub(crate) struct DatabasePublicationWriteGuard<'a, S> {
-    state: RwLockWriteGuard<'a, S>,
+    owner: &'a DatabasePublicationOwner<S>,
+    state: Option<RwLockWriteGuard<'a, S>>,
     #[cfg(any(test, feature = "qualification"))]
     timing: Option<LockTiming<'a>>,
 }
 
-#[cfg(any(test, feature = "qualification"))]
 impl<S> Drop for DatabasePublicationWriteGuard<'_, S> {
     fn drop(&mut self) {
+        let held = self.state.take().is_some();
+        if held {
+            let mut gate = self
+                .owner
+                .gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            gate.active_writer = false;
+            if std::thread::panicking() {
+                gate.poisoned = true;
+            }
+            drop(gate);
+            self.owner.available.notify_all();
+        }
+        #[cfg(any(test, feature = "qualification"))]
         if let Some(timing) = &mut self.timing {
             timing.stop();
         }
@@ -223,7 +462,12 @@ impl<S: DatabasePublicationState> DatabasePublicationWriteGuard<'_, S> {
         &self,
         validate: impl FnOnce(&mut DatabaseReadTransaction) -> Result<()>,
     ) -> Result<()> {
-        let mut snapshot = self.state.database().begin_read_transaction()?;
+        let mut snapshot = self
+            .state
+            .as_ref()
+            .expect("publication write guard active")
+            .database()
+            .begin_read_transaction()?;
         validate(&mut snapshot)
     }
 }
@@ -232,13 +476,13 @@ impl<S> Deref for DatabasePublicationWriteGuard<'_, S> {
     type Target = S;
 
     fn deref(&self) -> &S {
-        &self.state
+        self.state.as_ref().expect("publication write guard active")
     }
 }
 
 impl<S> DerefMut for DatabasePublicationWriteGuard<'_, S> {
     fn deref_mut(&mut self) -> &mut S {
-        &mut self.state
+        self.state.as_mut().expect("publication write guard active")
     }
 }
 
@@ -254,15 +498,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    fn wait_for_admitted_owner<S>(owner: &DatabasePublicationOwner<S>) {
+    fn wait_for_queued_waiters<S>(owner: &DatabasePublicationOwner<S>, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match owner.admission.try_lock() {
-                Err(std::sync::TryLockError::WouldBlock) => return,
-                Err(std::sync::TryLockError::Poisoned(_)) => panic!("admission poisoned"),
-                Ok(guard) => drop(guard),
+            if owner.gate.lock().unwrap().waiters.len() >= expected {
+                return;
             }
-            assert!(Instant::now() < deadline, "owner did not enter admission");
+            assert!(Instant::now() < deadline, "owner did not enter queue");
             std::thread::yield_now();
         }
     }
@@ -271,7 +513,7 @@ mod tests {
     fn admitted_reader_precedes_a_later_writer() {
         let owner = DatabasePublicationOwner::new(0);
         std::thread::scope(|scope| {
-            let initial = owner.state.write().unwrap();
+            let initial = owner.write().unwrap();
             let (events, received) = mpsc::channel();
             let (release, released) = mpsc::channel();
             let reader_events = events.clone();
@@ -285,7 +527,7 @@ mod tests {
                     })
                     .unwrap();
             });
-            wait_for_admitted_owner(&owner);
+            wait_for_queued_waiters(&owner, 1);
             let writer_owner = &owner;
             let writer = scope.spawn(move || {
                 writer_owner
@@ -296,6 +538,7 @@ mod tests {
                     })
                     .unwrap();
             });
+            wait_for_queued_waiters(&owner, 2);
             drop(initial);
             assert_eq!(
                 received.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -316,7 +559,7 @@ mod tests {
     fn admitted_writer_precedes_a_later_reader() {
         let owner = DatabasePublicationOwner::new(0);
         std::thread::scope(|scope| {
-            let initial = owner.state.read().unwrap();
+            let initial = owner.read().unwrap();
             let (events, received) = mpsc::channel();
             let (release, released) = mpsc::channel();
             let writer_events = events.clone();
@@ -331,7 +574,7 @@ mod tests {
                     })
                     .unwrap();
             });
-            wait_for_admitted_owner(&owner);
+            wait_for_queued_waiters(&owner, 1);
             let reader_owner = &owner;
             let reader = scope.spawn(move || {
                 reader_owner
@@ -341,6 +584,7 @@ mod tests {
                     })
                     .unwrap();
             });
+            wait_for_queued_waiters(&owner, 2);
             drop(initial);
             assert_eq!(
                 received.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -354,6 +598,41 @@ mod tests {
                 received.recv_timeout(Duration::from_secs(5)).unwrap(),
                 ("read", 1)
             );
+        });
+    }
+
+    #[test]
+    fn write_with_task_cancels_cleanly_and_wakes_subsequent_waiters() {
+        let owner = DatabasePublicationOwner::new(0);
+        let task = hawdb_core::RuntimeTaskContext::default();
+        let token = task.cancellation().clone();
+        std::thread::scope(|scope| {
+            let initial = owner.read().unwrap();
+            let owner_ref = &owner;
+            let waiter = scope.spawn(move || owner_ref.write_with_task(&task).map(|_| ()));
+            wait_for_queued_waiters(&owner, 1);
+            // A second reader queues behind the waiting writer.
+            let (reader_done_tx, reader_done_rx) = mpsc::channel();
+            let reader = scope.spawn(move || {
+                owner_ref
+                    .with_read(|value| {
+                        reader_done_tx.send(*value).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            wait_for_queued_waiters(&owner, 2);
+            token.cancel();
+            let result = waiter.join().unwrap();
+            assert!(matches!(result, Err(HawDBError::RuntimeTaskStopped(_))));
+            // Once the cancelled writer leaves the queue, the queued reader
+            // behind it proceeds immediately even while `initial` is still held.
+            assert_eq!(
+                reader_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                0
+            );
+            reader.join().unwrap();
+            drop(initial);
         });
     }
 
@@ -405,14 +684,14 @@ mod tests {
     #[test]
     fn try_write_respects_admission_and_retries_after_release() {
         let owner = DatabasePublicationOwner::new(0);
-        let admission = owner.admission.lock().unwrap();
+        let gate = owner.gate.lock().unwrap();
         assert!(matches!(owner.try_write(), Err(TryLockError::WouldBlock)));
         assert_eq!(owner.lock_metrics().busy_try_writes, 1);
         assert_eq!(
             owner.lock_metrics().write_hold.buckets.iter().sum::<u64>(),
             0
         );
-        drop(admission);
+        drop(gate);
         *owner.try_write().unwrap() = 1;
         assert_eq!(owner.with_read(|state| Ok(*state)).unwrap(), 1);
         assert_eq!(
@@ -425,7 +704,7 @@ mod tests {
     fn poisoned_admission_rejects_all_acquisition_paths() {
         let owner = DatabasePublicationOwner::new(0);
         let failed = std::panic::catch_unwind(|| {
-            let _admission = owner.admission.lock().unwrap();
+            let _gate = owner.gate.lock().unwrap();
             panic!("admission unwind");
         });
         assert!(failed.is_err());

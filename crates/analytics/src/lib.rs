@@ -462,13 +462,28 @@ impl ProjectedGraph {
         S: ProjectionSource + ?Sized,
     {
         let mut relationship_count = 0usize;
+        let mut outgoing_counts = layout.stores_outgoing().then(|| vec![0usize; nodes.len()]);
+        let mut incoming_counts = layout.stores_incoming().then(|| vec![0usize; nodes.len()]);
         store
             .visit_projection_relationships(&mut |relationship| {
-                if include_relationship(&relationship)
-                    && nodes.binary_search(&relationship.source).is_ok()
-                    && nodes.binary_search(&relationship.target).is_ok()
-                {
-                    relationship_count = relationship_count.saturating_add(1);
+                if !include_relationship(&relationship) {
+                    return ProjectionScanControl::Continue;
+                }
+                let Ok(source) = nodes.binary_search(&relationship.source) else {
+                    return ProjectionScanControl::Continue;
+                };
+                let Ok(target) = nodes.binary_search(&relationship.target) else {
+                    return ProjectionScanControl::Continue;
+                };
+                relationship_count = relationship_count.saturating_add(1);
+                if let Some(counts) = outgoing_counts.as_mut() {
+                    counts[source] += 1;
+                    if layout == ProjectionLayout::Undirected && source != target {
+                        counts[target] += 1;
+                    }
+                }
+                if let Some(counts) = incoming_counts.as_mut() {
+                    counts[target] += 1;
                 }
                 ProjectionScanControl::Continue
             })
@@ -479,12 +494,8 @@ impl ProjectedGraph {
             .admit_projection_memory(memory_estimate.estimated_bytes)
             .map_err(ProjectionMemoryAdmissionError::storage)?;
 
-        let mut adjacency = layout
-            .stores_outgoing()
-            .then(|| vec![Vec::new(); nodes.len()]);
-        let mut incoming = layout
-            .stores_incoming()
-            .then(|| vec![Vec::new(); nodes.len()]);
+        let mut outgoing = outgoing_counts.map(prepare_csr_buffers);
+        let mut incoming = incoming_counts.map(prepare_csr_buffers);
 
         store
             .visit_projection_relationships(&mut |relationship| {
@@ -497,28 +508,33 @@ impl ProjectedGraph {
                 let Ok(target) = nodes.binary_search(&relationship.target) else {
                     return ProjectionScanControl::Continue;
                 };
-                if let Some(adjacency) = adjacency.as_mut() {
-                    adjacency[source].reserve_exact(1);
-                    adjacency[source].push(target);
+                if let Some((_, ref mut cursors, ref mut targets)) = outgoing {
+                    targets[cursors[source]] = target;
+                    cursors[source] += 1;
                     if layout == ProjectionLayout::Undirected && source != target {
-                        adjacency[target].reserve_exact(1);
-                        adjacency[target].push(source);
+                        targets[cursors[target]] = source;
+                        cursors[target] += 1;
                     }
                 }
-                if let Some(incoming) = incoming.as_mut() {
-                    incoming[target].reserve_exact(1);
-                    incoming[target].push(source);
+                if let Some((_, ref mut cursors, ref mut sources)) = incoming {
+                    sources[cursors[target]] = source;
+                    cursors[target] += 1;
                 }
                 ProjectionScanControl::Continue
             })
             .map_err(ProjectionMemoryAdmissionError::storage)?;
 
-        let (offsets, targets) = adjacency
-            .map(build_compressed_adjacency)
+        let (offsets, targets) = outgoing
+            .map(|(mut offsets, _, mut targets)| {
+                compact_csr_adjacency(&mut offsets, &mut targets);
+                (offsets, targets)
+            })
             .unwrap_or_else(|| (vec![0; nodes.len() + 1], Vec::new()));
         let (incoming_offsets, incoming_sources) = incoming
-            .map(build_compressed_adjacency)
-            .map(|(offsets, sources)| (Some(offsets), Some(sources)))
+            .map(|(mut offsets, _, mut sources)| {
+                compact_csr_adjacency(&mut offsets, &mut sources);
+                (Some(offsets), Some(sources))
+            })
             .unwrap_or((None, None));
         let edge_count = match layout {
             ProjectionLayout::Incoming => incoming_sources
@@ -587,7 +603,7 @@ impl ProjectedGraph {
         if !self.layout.stores_outgoing() {
             return None;
         }
-        let index = self.nodes.iter().position(|candidate| *candidate == node)?;
+        let index = self.nodes.binary_search(&node).ok()?;
         Some(
             self.outgoing_target_indexes(index)
                 .map(|target| self.nodes[target]),
@@ -598,7 +614,7 @@ impl ProjectedGraph {
         if !self.layout.stores_incoming() {
             return None;
         }
-        let index = self.nodes.iter().position(|candidate| *candidate == node)?;
+        let index = self.nodes.binary_search(&node).ok()?;
         Some(
             self.incoming_source_indexes(index)
                 .map(|source| self.nodes[source]),
@@ -1130,7 +1146,9 @@ where
                 admission_error = Some(ProjectionMemoryAdmissionError::storage(error));
                 return ProjectionScanControl::Stop;
             }
-            if let Err(error) = nodes.try_reserve_exact(1) {
+            if nodes.len() == nodes.capacity()
+                && let Err(error) = nodes.try_reserve(1)
+            {
                 admission_error = Some(ProjectionMemoryAdmissionError::storage(error.to_string()));
                 return ProjectionScanControl::Stop;
             }
@@ -1202,6 +1220,48 @@ fn admit_projection(
         });
     }
     Ok(())
+}
+
+fn prepare_csr_buffers(counts: Vec<usize>) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
+    let mut cursors = Vec::with_capacity(counts.len());
+    let mut total = 0usize;
+    offsets.push(0);
+    for degree in counts {
+        cursors.push(total);
+        total += degree;
+        offsets.push(total);
+    }
+    let neighbors = vec![0usize; total];
+    (offsets, cursors, neighbors)
+}
+
+fn compact_csr_adjacency(offsets: &mut [usize], neighbors: &mut Vec<usize>) {
+    let node_count = offsets.len().saturating_sub(1);
+    let mut write_pos = 0usize;
+    let mut read_start = 0usize;
+    for node in 0..node_count {
+        let read_end = offsets[node + 1];
+        let slice = &mut neighbors[read_start..read_end];
+        slice.sort_unstable();
+        let mut prev: Option<usize> = None;
+        let mut unique_len = 0usize;
+        for index in 0..slice.len() {
+            let value = slice[index];
+            if prev != Some(value) {
+                slice[unique_len] = value;
+                unique_len += 1;
+                prev = Some(value);
+            }
+        }
+        if write_pos != read_start && unique_len > 0 {
+            neighbors.copy_within(read_start..read_start + unique_len, write_pos);
+        }
+        write_pos += unique_len;
+        offsets[node + 1] = write_pos;
+        read_start = read_end;
+    }
+    neighbors.truncate(write_pos);
 }
 
 fn build_compressed_adjacency(mut adjacency: Vec<Vec<usize>>) -> (Vec<usize>, Vec<usize>) {

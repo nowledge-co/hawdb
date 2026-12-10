@@ -991,6 +991,15 @@ impl HawDBError {
         if let Some(reason) = find_runtime_task_stop(&error) {
             return Self::RuntimeTaskStopped(reason);
         }
+        if let Some(refusal) = find_runtime_admission_refusal(&error) {
+            return Self::RuntimeAdmissionRefused(refusal);
+        }
+        if let Some((requested_slots, reserved_slots)) = find_runtime_io_wave_reservation(&error) {
+            return Self::RuntimeIoWaveReservationExceeded {
+                requested_slots,
+                reserved_slots,
+            };
+        }
         if let Some(capacity) = disk_capacity::find(&error) {
             Self::DiskCapacity(capacity)
         } else if let Some(resource) = file_descriptor_error(&error) {
@@ -1007,6 +1016,11 @@ impl HawDBError {
             }
         } else if let Some(limit) = find_live_overlay_limit(&error) {
             Self::LiveOverlayLimitExceeded {
+                limit: Box::new(limit),
+                message: error.to_string(),
+            }
+        } else if let Some(limit) = find_wal_limit_error(&error) {
+            Self::WalLimitExceeded {
                 limit: Box::new(limit),
                 message: error.to_string(),
             }
@@ -1419,17 +1433,56 @@ impl Display for LiveOverlayLimitError {
 
 impl std::error::Error for LiveOverlayLimitError {}
 
+/// Walk an error cause chain from outermost to innermost, piercing
+/// `std::io::Error::get_ref()` because `io::Error::source()` hides boxed
+/// custom causes.
+fn walk_error_chain<'a, T>(
+    error: &'a (dyn std::error::Error + 'static),
+    visit: &mut impl FnMut(&'a (dyn std::error::Error + 'static)) -> Option<T>,
+) -> Option<T> {
+    let mut current = Some(error);
+    while let Some(node) = current {
+        if let Some(found) = visit(node) {
+            return Some(found);
+        }
+        if let Some(io) = node.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+            && let Some(found) = walk_error_chain(inner, visit)
+        {
+            return Some(found);
+        }
+        current = node.source();
+    }
+    None
+}
+
 fn find_live_overlay_limit(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<LiveOverlayLimitError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(limit) = error.downcast_ref::<LiveOverlayLimitError>() {
+    walk_error_chain(error, &mut |node| {
+        if let Some(limit) = node.downcast_ref::<LiveOverlayLimitError>() {
             return Some(limit.clone());
         }
-        current = error.source();
-    }
-    None
+        if let Some(HawDBError::LiveOverlayLimitExceeded { limit, .. }) =
+            node.downcast_ref::<HawDBError>()
+        {
+            return Some((**limit).clone());
+        }
+        None
+    })
+}
+
+fn find_wal_limit_error(error: &(dyn std::error::Error + 'static)) -> Option<WalLimitError> {
+    walk_error_chain(error, &mut |node| {
+        if let Some(limit) = node.downcast_ref::<WalLimitError>() {
+            return Some(limit.clone());
+        }
+        if let Some(HawDBError::WalLimitExceeded { limit, .. }) = node.downcast_ref::<HawDBError>()
+        {
+            return Some((**limit).clone());
+        }
+        None
+    })
 }
 
 /// The path a refused (permission, read-only mount or, on Windows, file in
@@ -1505,77 +1558,52 @@ pub fn native_os_error(error: &std::io::Error) -> Option<i32> {
 fn find_permission_denied(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<(StoragePermissionReason, Option<std::path::PathBuf>)> {
-    let mut reason = None;
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<PermissionDeniedPath>()
-            && let Some(found) = StoragePermissionReason::of(&error.source)
+    let mut fallback_reason = None;
+    if let Some(labelled) = walk_error_chain(error, &mut |node| {
+        if let Some(labelled) = node.downcast_ref::<PermissionDeniedPath>()
+            && let Some(found) = StoragePermissionReason::of(&labelled.source)
         {
-            return Some((found, Some(error.path.clone())));
+            return Some((found, Some(labelled.path.clone())));
         }
-        if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            if reason.is_none() {
-                reason = StoragePermissionReason::of(io);
-            }
-            if let Some(inner) = io.get_ref()
-                && let Some(found) = find_permission_denied(inner)
-            {
-                return Some(found);
-            }
+        if fallback_reason.is_none()
+            && let Some(io) = node.downcast_ref::<std::io::Error>()
+        {
+            fallback_reason = StoragePermissionReason::of(io);
         }
-        current = error.source();
+        None
+    }) {
+        return Some(labelled);
     }
-    reason.map(|reason| (reason, None))
+    fallback_reason.map(|reason| (reason, None))
 }
 
 fn find_publish_outcome_unknown(error: &(dyn std::error::Error + 'static)) -> Option<HawDBError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(error @ HawDBError::PublishOutcomeUnknown { .. }) =
-            error.downcast_ref::<HawDBError>()
-        {
-            return Some(error.clone());
-        }
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(error) = find_publish_outcome_unknown(inner)
-        {
-            return Some(error);
-        }
-        current = error.source();
-    }
-    None
+    walk_error_chain(error, &mut |node| match node.downcast_ref::<HawDBError>() {
+        Some(error @ HawDBError::PublishOutcomeUnknown { .. }) => Some(error.clone()),
+        _ => None,
+    })
 }
 
 fn find_runtime_io_wave_reservation(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<(usize, usize)> {
-    let mut current = Some(error);
-    while let Some(error) = current {
+    walk_error_chain(error, &mut |node| {
         if let Some(crate::RuntimeIoWaveError::ReservationExceeded {
             requested_slots,
             reserved_slots,
-        }) = error.downcast_ref::<crate::RuntimeIoWaveError>()
+        }) = node.downcast_ref::<crate::RuntimeIoWaveError>()
         {
             return Some((*requested_slots, *reserved_slots));
         }
         if let Some(HawDBError::RuntimeIoWaveReservationExceeded {
             requested_slots,
             reserved_slots,
-        }) = error.downcast_ref::<HawDBError>()
+        }) = node.downcast_ref::<HawDBError>()
         {
             return Some((*requested_slots, *reserved_slots));
         }
-        // io::Error hides its boxed cause from Error::source.
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(refusal) = find_runtime_io_wave_reservation(inner)
-        {
-            return Some(refusal);
-        }
-        current = error.source();
-    }
-    None
+        None
+    })
 }
 
 /// The runtime admission refusal in `error`'s cause chain, if any.
@@ -1668,24 +1696,15 @@ fn outer_admission_context(
 fn find_runtime_task_stop(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<crate::RuntimeCancellationReason> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(reason) = error.downcast_ref::<crate::RuntimeCancellationReason>() {
+    walk_error_chain(error, &mut |node| {
+        if let Some(reason) = node.downcast_ref::<crate::RuntimeCancellationReason>() {
             return Some(*reason);
         }
-        if let Some(HawDBError::RuntimeTaskStopped(reason)) = error.downcast_ref::<HawDBError>() {
+        if let Some(HawDBError::RuntimeTaskStopped(reason)) = node.downcast_ref::<HawDBError>() {
             return Some(*reason);
         }
-        // io::Error hides its boxed cause from Error::source.
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && let Some(inner) = error.get_ref()
-            && let Some(reason) = find_runtime_task_stop(inner)
-        {
-            return Some(reason);
-        }
-        current = error.source();
-    }
-    None
+        None
+    })
 }
 
 /// A stopped runtime task is the typed `HawDBError::RuntimeTaskStopped`.
@@ -1710,36 +1729,26 @@ impl From<std::io::Error> for HawDBError {
 pub fn file_descriptor_error(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<FileDescriptorError> {
-    let mut current = Some(error);
-    while let Some(error) = current {
-        if let Some(resource) = error.downcast_ref::<FileDescriptorError>() {
+    walk_error_chain(error, &mut |node| {
+        if let Some(resource) = node.downcast_ref::<FileDescriptorError>() {
             return Some(resource.clone());
         }
-        if let Some(HawDBError::FileDescriptors(resource)) = error.downcast_ref::<HawDBError>() {
+        if let Some(HawDBError::FileDescriptors(resource)) = node.downcast_ref::<HawDBError>() {
             return Some(resource.clone());
         }
-        if let Some(error) = error.downcast_ref::<std::io::Error>() {
-            if let Some(code) = error.raw_os_error()
-                && descriptor_os_limit(code)
-            {
-                return Some(FileDescriptorError::OsLimit {
-                    requested: 1,
-                    os_code: Some(code),
-                    soft: None,
-                    hard: None,
-                });
-            }
-            // io::Error::source can skip its boxed concrete error. Inspect it
-            // explicitly so typed capacity rejections survive each IO layer.
-            if let Some(inner) = error.get_ref()
-                && let Some(resource) = file_descriptor_error(inner)
-            {
-                return Some(resource);
-            }
+        let error = node.downcast_ref::<std::io::Error>()?;
+        if let Some(code) = error.raw_os_error()
+            && descriptor_os_limit(code)
+        {
+            return Some(FileDescriptorError::OsLimit {
+                requested: 1,
+                os_code: Some(code),
+                soft: None,
+                hard: None,
+            });
         }
-        current = error.source();
-    }
-    None
+        None
+    })
 }
 
 fn descriptor_os_limit(code: i32) -> bool {
@@ -3278,5 +3287,45 @@ mod writes_fenced_tests {
             REASONS.map(StorageWritesFencedReason::as_str),
             ["publish_outcome_unknown", "sidecar_publish_failed",]
         );
+    }
+
+    #[test]
+    fn from_storage_error_preserves_wal_overlay_and_admission_causes_through_io_error() {
+        let wal = std::io::Error::other(WalLimitError::new(
+            WalLimitCause::OverLimit,
+            90,
+            30,
+            100,
+            true,
+        ));
+        let wrapped = HawDBError::from_storage_error_with_context(wal, "append wal");
+        assert!(matches!(
+            wrapped,
+            HawDBError::WalLimitExceeded { ref limit, ref message }
+                if limit.cause == WalLimitCause::OverLimit && message.starts_with("append wal: ")
+        ));
+
+        let overlay = std::io::Error::other(LiveOverlayLimitError::single_commit(
+            LiveOverlayKind::Row,
+            Some(128),
+            Some(64),
+            100,
+            100,
+        ));
+        assert!(matches!(
+            HawDBError::from_storage_error(overlay),
+            HawDBError::LiveOverlayLimitExceeded { .. }
+        ));
+
+        let admission = std::io::Error::other(RuntimeAdmissionError {
+            code: RuntimeAdmissionCode::MemorySaturated,
+            requested: 256,
+            available: 128,
+            retryable: true,
+        });
+        assert!(matches!(
+            HawDBError::from_storage_error(admission),
+            HawDBError::RuntimeAdmissionRefused(_)
+        ));
     }
 }

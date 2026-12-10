@@ -30,6 +30,7 @@ use crate::relational::{
     estimated_row_change_encoding_bytes, RelationalKey, RelationalRowChange,
     RelationalRowChangeCapture, RelationalRowChangeCaptureLimits, RelationalValue,
 };
+use crate::store::RelationalRow;
 use hawdb_integrity::Sha256Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -447,9 +448,78 @@ impl RelationalRowPageLiveOverlay {
         if changes.is_empty() {
             return Ok(self.clone());
         }
-        let entry_count = self.entry_count.checked_add(changes.len()).ok_or_else(|| {
-            RelationalRowPageLiveError::Admission("live row entry accounting overflow".to_string())
-        })?;
+        // Reject a single oversized commit up front even if it overwrites keys
+        // already resident in the overlay.
+        if changes.len() > limits.max_entries.get()
+            || capture_resident_bytes > limits.max_bytes.get()
+        {
+            let retained = self
+                .entry_count
+                .checked_add(reserved.0)
+                .zip(self.resident_bytes.checked_add(reserved.1))
+                .ok_or_else(|| {
+                    RelationalRowPageLiveError::Admission(
+                        "live row recovery-delta accounting overflow".to_string(),
+                    )
+                })?;
+            return Err(
+                match RelationalLiveOverlayShortfall::classify(
+                    RelationalLiveOverlayKind::Row,
+                    (changes.len(), capture_resident_bytes),
+                    retained,
+                    (limits.max_entries.get(), limits.max_bytes.get()),
+                ) {
+                    Ok(Some(shortfall)) => RelationalRowPageLiveError::Headroom(shortfall),
+                    Ok(None) => RelationalRowPageLiveError::Admission(format!(
+                        "live row overlay single commit of {} entries/{capture_resident_bytes} resident bytes exceeds limits {}/{}",
+                        changes.len(),
+                        limits.max_entries,
+                        limits.max_bytes
+                    )),
+                    Err(refusal) => RelationalRowPageLiveError::AdmissionLimit(Box::new(refusal)),
+                },
+            );
+        }
+        // `changes` is validated strictly ordered (unique `(table, primary_key)`).
+        // Subtract replaced entries so repeated updates to hot keys do not drift
+        // `entry_count` / `resident_bytes` and cause false headroom refusals.
+        let mut replaced_entries = 0usize;
+        let mut replaced_resident_bytes = 0usize;
+        for change in &changes {
+            if let Some(existing) = self
+                .tables
+                .get(&change.table)
+                .and_then(|table_map| table_map.get(&change.primary_key))
+            {
+                replaced_entries += 1;
+                let existing_bytes = estimated_parts_resident_bytes(
+                    &change.table,
+                    &change.primary_key,
+                    existing.row.as_ref(),
+                )
+                .ok_or_else(|| {
+                    RelationalRowPageLiveError::Admission(
+                        "live row replaced byte accounting overflow".to_string(),
+                    )
+                })?;
+                replaced_resident_bytes = replaced_resident_bytes
+                    .checked_add(existing_bytes)
+                    .ok_or_else(|| {
+                        RelationalRowPageLiveError::Admission(
+                            "live row replaced byte accounting overflow".to_string(),
+                        )
+                    })?;
+            }
+        }
+        let entry_count = self
+            .entry_count
+            .checked_add(changes.len())
+            .ok_or_else(|| {
+                RelationalRowPageLiveError::Admission(
+                    "live row entry accounting overflow".to_string(),
+                )
+            })?
+            .saturating_sub(replaced_entries);
         let encoded_bytes = self
             .encoded_bytes
             .checked_add(declared_bytes)
@@ -458,6 +528,13 @@ impl RelationalRowPageLiveOverlay {
                     "live row byte accounting overflow".to_string(),
                 )
             })?;
+        let batch_overhead = std::mem::size_of::<RelationalRowPageLiveEntry>()
+            .saturating_add(4 * std::mem::size_of::<usize>());
+        let net_batch_overhead_reduction = if replaced_entries == changes.len() {
+            batch_overhead
+        } else {
+            0
+        };
         let resident_bytes = self
             .resident_bytes
             .checked_add(capture_resident_bytes)
@@ -465,7 +542,9 @@ impl RelationalRowPageLiveOverlay {
                 RelationalRowPageLiveError::Admission(
                     "live row resident byte accounting overflow".to_string(),
                 )
-            })?;
+            })?
+            .saturating_sub(replaced_resident_bytes)
+            .saturating_sub(net_batch_overhead_reduction);
         let retained = self
             .entry_count
             .checked_add(reserved.0)
@@ -475,10 +554,9 @@ impl RelationalRowPageLiveOverlay {
                     "live row recovery-delta accounting overflow".to_string(),
                 )
             })?;
-        let (debt_entries, debt_bytes) = retained
-            .0
-            .checked_add(changes.len())
-            .zip(retained.1.checked_add(capture_resident_bytes))
+        let (debt_entries, debt_bytes) = entry_count
+            .checked_add(reserved.0)
+            .zip(resident_bytes.checked_add(reserved.1))
             .ok_or_else(|| {
                 RelationalRowPageLiveError::Admission(
                     "live row checkpoint debt accounting overflow".to_string(),
@@ -1436,15 +1514,22 @@ fn relational_key_resident_bytes(primary_key: &RelationalKey) -> Option<usize> {
 
 /// Resident bytes one change retains in a live overlay batch.
 pub(super) fn estimated_change_resident_bytes(change: &RelationalRowChange) -> Option<usize> {
-    let key_bytes = change.primary_key.0.iter().try_fold(
-        change
-            .primary_key
+    estimated_parts_resident_bytes(&change.table, &change.primary_key, change.row.as_ref())
+}
+
+fn estimated_parts_resident_bytes(
+    table: &str,
+    primary_key: &RelationalKey,
+    row: Option<&RelationalRow>,
+) -> Option<usize> {
+    let key_bytes = primary_key.0.iter().try_fold(
+        primary_key
             .0
             .len()
             .checked_mul(std::mem::size_of::<RelationalValue>())?,
         |bytes, value| bytes.checked_add(value.estimated_payload_bytes()),
     )?;
-    let row_bytes = change.row.as_ref().map_or(Some(0), |row| {
+    let row_bytes = row.map_or(Some(0), |row| {
         row.values().iter().try_fold(
             row.values()
                 .len()
@@ -1453,7 +1538,7 @@ pub(super) fn estimated_change_resident_bytes(change: &RelationalRowChange) -> O
         )
     })?;
     std::mem::size_of::<RelationalRowChange>()
-        .checked_add(change.table.len())?
+        .checked_add(table.len())?
         .checked_add(key_bytes)?
         .checked_add(row_bytes)
 }
@@ -1672,6 +1757,31 @@ mod tests {
             overlay.overlay_value("documents", &key(1)),
             Some(RelationalRowPageRecoveredValue::Present(row(1, "one")))
         );
+    }
+
+    #[test]
+    fn overwriting_existing_key_does_not_inflate_entry_count_or_resident_bytes() {
+        let limits = RelationalRowChangeCaptureLimits {
+            max_entries: NonZeroUsize::new(1).unwrap(),
+            max_bytes: NonZeroUsize::new(4096).unwrap(),
+        };
+        let mut overlay = RelationalRowPageLiveOverlay::empty()
+            .append(2, capture(vec![change(1, Some("one"))]), limits, (0, 0))
+            .unwrap();
+        let initial_bytes = overlay.resident_bytes;
+        for epoch in 3..200 {
+            overlay = overlay
+                .append(epoch, capture(vec![change(1, Some("two"))]), limits, (0, 0))
+                .unwrap();
+            assert_eq!(overlay.entry_count, 1);
+        }
+        assert_eq!(
+            overlay.overlay_value("documents", &key(1)),
+            Some(RelationalRowPageRecoveredValue::Present(row(1, "two")))
+        );
+        // Repeatedly overwriting the same key with an equal-length value keeps
+        // resident bytes completely constant (no drift).
+        assert_eq!(overlay.resident_bytes, initial_bytes);
     }
 
     #[test]

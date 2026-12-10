@@ -3,8 +3,10 @@
 
 use super::{
     admit_runtime, embedded_query_report, prioritized_request, try_admit_runtime_ranked,
-    EmbeddedQueryOutput, EmbeddedQueryReportInput, EmbeddedQueryReportOptions, EmbeddedReadOptions,
-    EmbeddedStoreHandle, GraphMode, SearchProjectionExternalReadOperator,
+    ActiveSearchProjection, CapturedSearchProjection, EmbeddedQueryOutput,
+    EmbeddedQueryReportInput, EmbeddedQueryReportOptions, EmbeddedReadOptions, EmbeddedStoreHandle,
+    GraphMode, PublishedSearchProjection, RetainedSearchProjection,
+    SearchProjectionExternalReadOperator,
 };
 use crate::api::PreparedRuntimeQuery;
 use crate::{
@@ -205,37 +207,38 @@ impl EmbeddedStoreHandle {
                 }
                 (
                     prepared.uses_read_snapshot().then(|| {
-                        (
-                            Arc::clone(&publication.view),
-                            publication.mode,
-                            uses_external_seed
-                                .then(|| {
-                                    publication
-                                        .resident_projection
-                                        .as_ref()
-                                        .map(|published| published.snapshot().clone())
-                                })
-                                .flatten(),
+                        let captured =
                             publication
-                                .out_of_core_projection
+                                .search_projection
                                 .as_ref()
-                                .map(|projection| projection.read_snapshot()),
-                        )
+                                .and_then(|projection| match projection {
+                                    PublishedSearchProjection::Resident(published) => {
+                                        uses_external_seed.then(|| {
+                                            CapturedSearchProjection::Resident(
+                                                published.snapshot().clone(),
+                                            )
+                                        })
+                                    }
+                                    PublishedSearchProjection::OutOfCore(projection) => {
+                                        Some(CapturedSearchProjection::OutOfCore(Box::new(
+                                            projection.read_snapshot(),
+                                        )))
+                                    }
+                                });
+                        (Arc::clone(&publication.view), publication.mode, captured)
                     }),
                     publication.mode,
                 )
             };
             let started = super::Instant::now();
-            let (mode, (output, trace)) = if let Some((view, mode, resident, projection)) = snapshot
-            {
-                let resident = resident
-                    .map(|snapshot| snapshot.retain_with_permit(&permit))
+            let (mode, (output, trace)) = if let Some((view, mode, captured)) = snapshot {
+                let retained = captured
+                    .map(|projection| projection.retain(&permit))
                     .transpose()?;
                 let mut external = SearchProjectionExternalReadOperator {
-                    projection: resident
+                    projection: retained
                         .as_ref()
-                        .map(|lease| super::ResidentProjectionRef::Snapshot(lease.snapshot())),
-                    out_of_core_projection: projection.as_ref(),
+                        .map(RetainedSearchProjection::as_external_ref),
                     vector_seed_execution_count: 0,
                 };
                 let result = view.query_prepared_with_trace(
@@ -272,15 +275,13 @@ impl EmbeddedStoreHandle {
                 }
                 let super::EmbeddedStore {
                     graph,
-                    search_projection,
-                    out_of_core_search_projection,
+                    active_search_projection,
                     ..
                 } = &mut *store;
                 let mut external = SearchProjectionExternalReadOperator {
-                    projection: search_projection
+                    projection: active_search_projection
                         .as_ref()
-                        .map(super::ResidentProjectionRef::Live),
-                    out_of_core_projection: out_of_core_search_projection.as_ref(),
+                        .map(ActiveSearchProjection::as_external_ref),
                     vector_seed_execution_count: 0,
                 };
                 let result = graph.db.query_prepared_request_with_trace_and_external(
@@ -444,7 +445,7 @@ mod tests {
 
     fn graph_only_handle() -> EmbeddedStoreHandle {
         let handle = app_read_handle();
-        handle.write_store().unwrap().search_projection = None;
+        handle.write_store().unwrap().active_search_projection = None;
         handle
     }
 
@@ -1093,7 +1094,7 @@ mod tests {
         let handle = app_read_handle();
         {
             let mut store = handle.write_store().unwrap();
-            let projection = store.search_projection.as_mut().unwrap();
+            let projection = store.search_projection_mut().unwrap();
             let mut config = projection.index().range_read_config();
             config.io_depth = std::num::NonZeroUsize::new(3).unwrap();
             projection.set_range_read_config(config);
@@ -1132,7 +1133,7 @@ mod tests {
     fn explain_handle() -> EmbeddedStoreHandle {
         // EXPLAIN retains plan/schema metadata in addition to its logical payload.
         let handle = app_read_handle_with_result_budget(64 * 1024);
-        handle.write_store().unwrap().search_projection = None;
+        handle.write_store().unwrap().active_search_projection = None;
         handle
     }
 
@@ -1371,7 +1372,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             if started.recv().is_ok() {
                 let result = writer_handle.write_store().map(|mut store| {
-                    let projection = store.search_projection.as_mut().unwrap();
+                    let projection = store.search_projection_mut().unwrap();
                     let mut config = projection.index().range_read_config();
                     config.io_depth =
                         std::num::NonZeroUsize::new(config.io_depth.get() + 1).unwrap();
@@ -1434,7 +1435,7 @@ mod tests {
                 if started.recv().is_ok() {
                     let result = (|| {
                         let mut store = writer_handle.write_store()?;
-                        let projection = store.search_projection.as_mut().unwrap();
+                        let projection = store.search_projection_mut().unwrap();
                         if change_io {
                             let mut config = projection.index().range_read_config();
                             config.io_depth =

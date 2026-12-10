@@ -141,7 +141,7 @@ fn burst_125_mixed_writes_with_autotick_off_bounds_fds_files_segments_and_preser
     // Check reader's pooled FD cap directly and process FD delta on Linux.
     {
         let store = handle.read_store().unwrap();
-        let reader = &store.out_of_core_search_projection.as_ref().unwrap().reader;
+        let reader = &store.out_of_core_search_projection().unwrap().reader;
         assert!(
             reader.pooled_open_file_count() <= 48,
             "search FD pool exceeded 48: {}",

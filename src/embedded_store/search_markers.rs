@@ -79,11 +79,8 @@ impl EmbeddedStore {
                 },
             });
         }
-        match (
-            self.search_projection.as_ref(),
-            self.out_of_core_search_projection.as_ref(),
-        ) {
-            (Some(projection), None) => {
+        match self.active_search_projection.as_ref() {
+            Some(ActiveSearchProjection::Resident(projection)) => {
                 let index = projection.index();
                 match marker {
                     SearchProjectionMarker::FullReindexNeeded => {
@@ -95,7 +92,7 @@ impl EmbeddedStore {
                 }
                 Ok(projection.freshness())
             }
-            (None, Some(projection)) => {
+            Some(ActiveSearchProjection::OutOfCore(projection)) => {
                 let reader = projection.reader();
                 match marker {
                     SearchProjectionMarker::FullReindexNeeded => {
@@ -107,7 +104,7 @@ impl EmbeddedStore {
                 }
                 Ok(projection.freshness())
             }
-            _ => Err(HawDBError::Semantic(
+            None => Err(HawDBError::Semantic(
                 "no search projection is configured on this handle".to_string(),
             )),
         }

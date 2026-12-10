@@ -15,7 +15,7 @@
 use super::{
     bind_bound, common_type, execute_query_typed, plan_values, relational_to_value, retained_bytes,
     select_output_types, size_of, validate_select_relations, Expr, ExprKind, HawDBError,
-    OperatorMemoryTracker, QueryMemoryClass, QueryMemoryLedger, QueryRows, RelationalQueryOutput,
+    OperatorMemoryTracker, QueryMemoryClass, QueryRows, RelationalQueryOutput,
     RelationalQueryReadModes, RelationalQueryResourceContext, RelationalQueryStoreReader,
     RelationalScalarType, RelationalSqlStageTimings, RelationalState, RelationalValue, Result,
     SelectProjection, SelectStatement, SqlBound, SqlCommonTableExpressionBody, SqlQueryBody,
@@ -485,7 +485,7 @@ pub(super) fn execute_select_with_subqueries<'a, R: RelationalQueryStoreReader>(
         .expect("subquery execution requires a subquery predicate");
     names::validate(&select, state)?;
     validate_subquery_shapes(&predicate, &select, parameters, state, &CteScope::default())?;
-    let ledger = QueryMemoryLedger::for_query(resources.execution_memory, resources.task_context)?;
+    let ledger = resources.memory_ledger()?;
     let tracker = OperatorMemoryTracker::with_account(
         resources.execution_memory.blocking_operator_bytes,
         ledger.account(

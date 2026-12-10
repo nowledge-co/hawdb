@@ -564,10 +564,14 @@ fn resident_rebuild_after_changefeed_gap_carries_host_documents_over() {
         let mut store = handle.write_store().unwrap();
         let EmbeddedStore {
             graph,
-            search_projection,
+            active_search_projection,
             ..
         } = &mut *store;
-        let index = search_projection.as_mut().unwrap().index_mut();
+        let index = active_search_projection
+            .as_mut()
+            .and_then(crate::embedded_store::ActiveSearchProjection::resident_mut)
+            .unwrap()
+            .index_mut();
         graph
             .database()
             .rebuild_search_projection(index, SearchRebuildOptions::default())

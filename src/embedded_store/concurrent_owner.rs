@@ -39,6 +39,7 @@ impl MemDatabaseOwner {
             retired: None,
             published: &self.published_read,
             read_publication_failed: &self.read_publication_failed,
+            dirty: false,
         }))
     }
 }
@@ -72,7 +73,9 @@ impl SharedDatabaseOwner for MemDatabaseOwner {
     }
 
     fn is_poisoned(&self) -> bool {
-        self.inner.is_poisoned() || self.read_publication_failed.load(Ordering::Acquire)
+        self.inner.is_poisoned()
+            || self.published_read.is_poisoned()
+            || self.read_publication_failed.load(Ordering::Acquire)
     }
 
     fn read_view(&self) -> Result<Arc<PublishedConcurrentRead>> {
@@ -83,6 +86,30 @@ impl SharedDatabaseOwner for MemDatabaseOwner {
         let publication = publication.as_ref().ok_or_else(poisoned)?;
         publication.view.snapshot.ensure_usable()?;
         Ok(Arc::clone(&publication.view))
+    }
+
+    fn idle_published_pin_id(&self) -> Result<Option<u64>> {
+        let publication = self.published_read.read().map_err(|_| poisoned())?;
+        Ok(publication
+            .as_ref()
+            .and_then(|published| PublishedConcurrentRead::idle_pin_id(&published.view)))
+    }
+
+    fn retire_idle_published_view(&self) -> Result<()> {
+        let retired = {
+            let mut publication = self.published_read.write().map_err(|_| poisoned())?;
+            if publication
+                .as_ref()
+                .and_then(|published| PublishedConcurrentRead::idle_pin_id(&published.view))
+                .is_some()
+            {
+                publication.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+        Ok(())
     }
 }
 

@@ -84,7 +84,12 @@ fn search_helpers_preserve_their_pair_while_writers_and_fresh_helpers_advance() 
         let handle = app_read_handle();
         if out_of_core {
             let mut store = handle.write_store().unwrap();
-            let resident = store.search_projection.take().unwrap();
+            let resident = match store.active_search_projection.take().unwrap() {
+                super::ActiveSearchProjection::Resident(resident) => resident,
+                super::ActiveSearchProjection::OutOfCore(_) => {
+                    panic!("expected resident search projection")
+                }
+            };
             let path = root.0.join("search");
             let mut writer =
                 crate::SearchOutOfCoreGenerationWriter::create(&path, Default::default()).unwrap();
@@ -94,10 +99,11 @@ fn search_helpers_preserve_their_pair_while_writers_and_fresh_helpers_advance() 
                     .unwrap();
             }
             writer.finish().unwrap();
-            store.out_of_core_search_projection = Some(
-                super::OutOfCoreSearchProjection::open_incremental(&path, Default::default())
-                    .unwrap(),
-            );
+            store.active_search_projection =
+                Some(super::ActiveSearchProjection::OutOfCore(Box::new(
+                    super::OutOfCoreSearchProjection::open_incremental(&path, Default::default())
+                        .unwrap(),
+                )));
         }
         let request = crate::KnowledgeRetrievalRequest::nowledge_deep(
             "App",

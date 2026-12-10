@@ -252,8 +252,7 @@ impl EmbeddedStoreHandle {
             let mut store = self.write_store_with_task(&task)?;
             store.graph.check_runtime_context(&task)?;
             let options = store
-                .out_of_core_search_projection
-                .as_ref()
+                .out_of_core_search_projection()
                 .and_then(|projection| projection.maintenance.as_ref())
                 .map(|(_, options)| options.clone())
                 .ok_or_else(|| {
@@ -266,8 +265,7 @@ impl EmbeddedStoreHandle {
             // uncharged reader over every segment.
             store.refresh_incremental_search_reader()?;
             let reader = store
-                .out_of_core_search_projection
-                .as_ref()
+                .out_of_core_search_projection()
                 .map(|projection| projection.reader.clone())
                 .ok_or_else(|| {
                     HawDBError::Semantic("incremental search maintenance is not configured".into())
@@ -327,8 +325,7 @@ impl EmbeddedStoreHandle {
     pub fn search_compaction_unfinished_rounds(&self) -> Result<u64> {
         let store = self.read_store()?;
         let root = store
-            .out_of_core_search_projection
-            .as_ref()
+            .out_of_core_search_projection()
             .and_then(|projection| projection.maintenance.as_ref())
             .map(|(root, _)| root)
             .ok_or_else(|| {
@@ -413,8 +410,7 @@ impl EmbeddedStore {
     pub fn search_projection_segment_counts(
         &self,
     ) -> Option<crate::search::SearchProjectionSegmentCounts> {
-        self.out_of_core_search_projection
-            .as_ref()
+        self.out_of_core_search_projection()
             .map(|projection| projection.reader.segment_counts())
     }
 
@@ -448,7 +444,7 @@ impl EmbeddedStore {
     }
 
     pub(super) fn refresh_incremental_search_reader(&mut self) -> Result<()> {
-        let projection = self.out_of_core_search_projection.as_mut().ok_or_else(|| {
+        let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
             HawDBError::Semantic("incremental search maintenance is not configured".into())
         })?;
         // A failed refresh leaves the old immutable reader intact, whatever
@@ -461,8 +457,7 @@ impl EmbeddedStore {
     }
 
     fn incremental_search_memory_bytes(&self) -> u64 {
-        self.out_of_core_search_projection
-            .as_ref()
+        self.out_of_core_search_projection()
             .and_then(|projection| projection.maintenance.as_ref())
             .map_or(0, |(_, options)| options.working_memory_bytes.get())
     }
@@ -482,7 +477,7 @@ impl EmbeddedStore {
         // A previous response may have been lost after publication. Re-read the
         // durable head before retrying instead of assuming that it rolled back.
         self.refresh_incremental_search_reader()?;
-        let projection = self.out_of_core_search_projection.as_mut().ok_or_else(|| {
+        let projection = self.out_of_core_search_projection_mut().ok_or_else(|| {
             HawDBError::Semantic("incremental search maintenance is not configured".into())
         })?;
         let (_, options) = projection.maintenance.as_ref().ok_or_else(|| {
@@ -567,16 +562,14 @@ impl EmbeddedStore {
                 return;
             }
             let Some((reader, options)) =
-                self.out_of_core_search_projection
-                    .as_ref()
-                    .and_then(|projection| {
-                        let (_, options) = projection.maintenance.as_ref()?;
-                        let counts = projection.reader.segment_counts();
-                        let l0 = counts.segments_by_level().get(&0).copied().unwrap_or(0);
-                        let l1 = counts.segments_by_level().get(&1).copied().unwrap_or(0);
-                        (l0 >= BURST_LEVEL_WATERMARK || l1 >= BURST_LEVEL_WATERMARK)
-                            .then(|| (projection.reader.clone(), options.clone()))
-                    })
+                self.out_of_core_search_projection().and_then(|projection| {
+                    let (_, options) = projection.maintenance.as_ref()?;
+                    let counts = projection.reader.segment_counts();
+                    let l0 = counts.segments_by_level().get(&0).copied().unwrap_or(0);
+                    let l1 = counts.segments_by_level().get(&1).copied().unwrap_or(0);
+                    (l0 >= BURST_LEVEL_WATERMARK || l1 >= BURST_LEVEL_WATERMARK)
+                        .then(|| (projection.reader.clone(), options.clone()))
+                })
             else {
                 return;
             };
@@ -621,7 +614,7 @@ impl EmbeddedStore {
             ));
         }
         self.refresh_incremental_search_reader()?;
-        let projection = self.out_of_core_search_projection.as_ref().ok_or_else(|| {
+        let projection = self.out_of_core_search_projection().ok_or_else(|| {
             HawDBError::Semantic("incremental search maintenance is not configured".into())
         })?;
         let start = projection.freshness();
@@ -691,7 +684,7 @@ impl EmbeddedStore {
         self.graph.check_runtime_context(task)?;
         // A previous response may have been lost after publication.
         self.refresh_incremental_search_reader()?;
-        let projection = self.out_of_core_search_projection.as_ref().ok_or_else(|| {
+        let projection = self.out_of_core_search_projection().ok_or_else(|| {
             HawDBError::Semantic("incremental search maintenance is not configured".into())
         })?;
         if projection.maintenance.is_none() {

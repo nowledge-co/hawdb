@@ -81,7 +81,7 @@ impl EmbeddedStore {
         if self.incremental_search_enabled() {
             // A previous response may have been lost after publication.
             self.refresh_incremental_search_reader()?;
-            let projection = self.out_of_core_search_projection.as_ref().ok_or_else(|| {
+            let projection = self.out_of_core_search_projection().ok_or_else(|| {
                 HawDBError::Semantic("incremental search maintenance is not configured".into())
             })?;
             let source = projection.reader.source_graph_commit_epoch();
@@ -94,7 +94,7 @@ impl EmbeddedStore {
             report.allowed_relational_change_count = checked.allowed_relational_change_count;
             return Ok(report);
         }
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let durable = projection
             .index()
             .projection_freshness()
@@ -122,7 +122,7 @@ impl EmbeddedStore {
             });
         }
         let checked = self.verify_search_projection_epoch_range(source, target)?;
-        let projection = require_search_projection_mut(&mut self.search_projection)?;
+        let projection = require_search_projection_mut(&mut self.active_search_projection)?;
         let mut report = projection
             .index_mut()
             .advance_source_graph_commit_epoch(target)?;

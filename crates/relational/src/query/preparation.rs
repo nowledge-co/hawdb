@@ -116,6 +116,7 @@ pub(super) fn prepare_relational_select(
             limits,
             execution_memory: &execution_memory,
             task_context: None,
+            memory_ledger: None,
         },
         initial_stage_timings,
     )?;
