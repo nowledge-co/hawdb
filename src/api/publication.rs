@@ -868,6 +868,41 @@ mod tests {
         assert_eq!(owner.with_read(|state| Ok(state.projection)).unwrap(), 1);
     }
 
+    struct GateReleaseGuard<'a, S>(&'a DatabasePublicationOwner<S>);
+
+    impl<S> Drop for GateReleaseGuard<'_, S> {
+        fn drop(&mut self) {
+            let mut gate = self
+                .0
+                .gate
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if gate.active_writer {
+                gate.active_writer = false;
+                drop(gate);
+                self.0.available.notify_all();
+            }
+        }
+    }
+
+    fn wait_for_waiters<S>(
+        owner: &DatabasePublicationOwner<S>,
+        expected: usize,
+        timeout: Duration,
+        aborted: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        let limit = Instant::now() + timeout;
+        loop {
+            if owner.gate.lock().unwrap().waiters.len() >= expected {
+                return true;
+            }
+            if aborted.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn queued_writer_checks_cancellation_before_grant_and_wakes_successor() {
         let owner = Arc::new(DatabasePublicationOwner::new(0usize));
@@ -879,27 +914,38 @@ mod tests {
         let cancel = hawdb_core::RuntimeCancellationToken::new();
         let cancelled_task = hawdb_core::RuntimeTaskContext::without_deadline(cancel.clone());
         let (done_tx, done_rx) = mpsc::channel();
+        let first_done = std::sync::atomic::AtomicBool::new(false);
 
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| owner.write_with_task(&cancelled_task).map(|_| ()));
-            while owner.gate.lock().unwrap().waiters.is_empty() {
-                std::thread::yield_now();
-            }
+            // Unconditionally release `active_writer` on unwind before `scope`
+            // joins workers so a test failure can never hang.
+            let _release = GateReleaseGuard(&owner);
+            let first = scope.spawn(|| {
+                let result = owner.write_with_task(&cancelled_task).map(|_| ());
+                first_done.store(true, std::sync::atomic::Ordering::Release);
+                result
+            });
+            assert!(
+                wait_for_waiters(&owner, 1, Duration::from_secs(5), &first_done),
+                "first queued writer did not enqueue within timeout"
+            );
 
             let second = scope.spawn(|| {
                 let mut guard = owner.write().unwrap();
                 *guard += 1;
                 done_tx.send(*guard).unwrap();
             });
-            while owner.gate.lock().unwrap().waiters.len() < 2 {
-                std::thread::yield_now();
-            }
+            assert!(
+                wait_for_waiters(&owner, 2, Duration::from_secs(5), &first_done),
+                "second queued writer did not enqueue within timeout"
+            );
 
             // While holding the gate mutex, mark the head waiter's task
             // cancelled and release the lock atomically so the head waiter
             // wakes seeing both an available lock and a stopped task.
             {
                 let mut gate = owner.gate.lock().unwrap();
+                assert_eq!(gate.waiters.len(), 2);
                 cancel.cancel();
                 gate.active_writer = false;
             }
@@ -921,54 +967,94 @@ mod tests {
 
     #[test]
     fn queued_writer_checks_deadline_before_grant_and_wakes_successor() {
-        let owner = Arc::new(DatabasePublicationOwner::new(0usize));
-        owner.gate.lock().unwrap().active_writer = true;
+        // Compute the deadline inside the first worker after it is scheduled so
+        // thread startup latency does not consume the window. Every wait is
+        // bounded and `GateReleaseGuard` unconditionally unblocks workers on
+        // unwind or retry so slow runners can never hang.
+        for window_ms in [150u64, 1_000u64] {
+            let owner = Arc::new(DatabasePublicationOwner::new(0usize));
+            owner.gate.lock().unwrap().active_writer = true;
 
-        let deadline = Instant::now() + Duration::from_millis(15);
-        let expiring_task = hawdb_core::RuntimeTaskContext::new(
-            hawdb_core::RuntimeCancellationToken::new(),
-            Some(deadline),
-        );
-        let (done_tx, done_rx) = mpsc::channel();
+            let (deadline_tx, deadline_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let first_done = std::sync::atomic::AtomicBool::new(false);
 
-        std::thread::scope(|scope| {
-            let first = scope.spawn(|| owner.write_with_task(&expiring_task).map(|_| ()));
-            while owner.gate.lock().unwrap().waiters.is_empty() {
-                std::thread::yield_now();
-            }
+            let established_race = std::thread::scope(|scope| {
+                let _release = GateReleaseGuard(&owner);
 
-            let second = scope.spawn(|| {
-                let mut guard = owner.write().unwrap();
-                *guard += 1;
-                done_tx.send(*guard).unwrap();
-            });
-            while owner.gate.lock().unwrap().waiters.len() < 2 {
-                std::thread::yield_now();
-            }
+                let first = scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_millis(window_ms);
+                    let expiring_task = hawdb_core::RuntimeTaskContext::new(
+                        hawdb_core::RuntimeCancellationToken::new(),
+                        Some(deadline),
+                    );
+                    let _ = deadline_tx.send(deadline);
+                    let result = owner.write_with_task(&expiring_task).map(|_| ());
+                    first_done.store(true, std::sync::atomic::Ordering::Release);
+                    result
+                });
 
-            // Hold the gate mutex past the deadline before clearing
-            // `active_writer` so the head waiter cannot exit `wait_timeout`
-            // until both the deadline has elapsed and the lock is free.
-            {
-                let mut gate = owner.gate.lock().unwrap();
-                while Instant::now() <= deadline {
-                    std::thread::sleep(Duration::from_millis(2));
+                let deadline = deadline_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first worker failed to publish deadline");
+                if !wait_for_waiters(&owner, 1, Duration::from_secs(5), &first_done) {
+                    drop(_release);
+                    let _ = first.join();
+                    return false;
                 }
-                gate.active_writer = false;
+
+                let second = scope.spawn(|| {
+                    let mut guard = owner.write().unwrap();
+                    *guard += 1;
+                    let _ = done_tx.send(*guard);
+                });
+                if !wait_for_waiters(&owner, 2, Duration::from_secs(5), &first_done) {
+                    drop(_release);
+                    let _ = first.join();
+                    let _ = second.join();
+                    return false;
+                }
+
+                // Hold the gate mutex while both waiters are still queued until
+                // past the deadline, then clear `active_writer` so the head
+                // waiter cannot exit `wait_timeout` until both the deadline has
+                // elapsed and the lock is free.
+                let both_queued = {
+                    let mut gate = owner.gate.lock().unwrap();
+                    if gate.waiters.len() == 2 {
+                        while Instant::now() <= deadline {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        gate.active_writer = false;
+                        true
+                    } else {
+                        gate.active_writer = false;
+                        false
+                    }
+                };
+                owner.available.notify_all();
+
+                let first_result = first.join().unwrap();
+                assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+                second.join().unwrap();
+                if !both_queued {
+                    return false;
+                }
+                assert!(matches!(
+                    first_result,
+                    Err(HawDBError::RuntimeTaskStopped(
+                        hawdb_core::RuntimeCancellationReason::DeadlineExceeded
+                    ))
+                ));
+                true
+            });
+
+            if established_race {
+                assert_eq!(owner.with_read(|value| Ok(*value)).unwrap(), 1);
+                assert!(owner.gate.lock().unwrap().waiters.is_empty());
+                return;
             }
-            owner.available.notify_all();
-
-            assert!(matches!(
-                first.join().unwrap(),
-                Err(HawDBError::RuntimeTaskStopped(
-                    hawdb_core::RuntimeCancellationReason::DeadlineExceeded
-                ))
-            ));
-            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
-            second.join().unwrap();
-        });
-
-        assert_eq!(owner.with_read(|value| Ok(*value)).unwrap(), 1);
-        assert!(owner.gate.lock().unwrap().waiters.is_empty());
+        }
+        panic!("could not establish queued deadline race within retry windows");
     }
 }
