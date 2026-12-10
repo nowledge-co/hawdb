@@ -6,6 +6,7 @@
 // MoonBit allocations use the native runtime contract in moonbit.h.
 
 mod maintenance;
+mod schema;
 mod wire;
 
 use std::collections::BTreeMap;
