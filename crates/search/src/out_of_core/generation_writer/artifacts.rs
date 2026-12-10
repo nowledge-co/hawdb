@@ -83,6 +83,7 @@ pub(super) struct SegmentArtifactBuilder<'a> {
     metadata_offset: u64,
     vector_offset: u64,
     next_vector_ordinal: u64,
+    storage_format: super::super::SearchOutOfCoreStorageFormat,
     id_only_vectors: bool,
     next_document_ordinal: u64,
     descriptor_working_bytes: u64,
@@ -187,7 +188,12 @@ impl<'a> SegmentArtifactBuilder<'a> {
                 .create(true)
                 .truncate(true)
                 .open(&paths.document)?,
-            metadata_file: File::create(&paths.metadata)?,
+            metadata_file: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&paths.metadata)?,
             vector_file: File::create(&paths.vector)?,
             documents,
             memory,
@@ -199,6 +205,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             metadata_offset: 0,
             vector_offset: 0,
             next_vector_ordinal: 0,
+            storage_format: super::super::SearchOutOfCoreStorageFormat::default(),
             id_only_vectors: false,
             next_document_ordinal: 0,
             descriptor_working_bytes: 0,
@@ -209,6 +216,14 @@ impl<'a> SegmentArtifactBuilder<'a> {
             layout_memory,
             failed: false,
         })
+    }
+
+    pub(super) fn with_storage_format(
+        mut self,
+        storage_format: super::super::SearchOutOfCoreStorageFormat,
+    ) -> Self {
+        self.storage_format = storage_format;
+        self
     }
 
     pub(super) fn with_id_only_vectors(mut self, id_only_vectors: bool) -> Self {
@@ -356,7 +371,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
             SegmentKind::Documents,
             Some(&self.task),
         )?;
-        let omit_embeddings = self.options.storage_format.uses_deduplicated_vectors();
+        let omit_embeddings = self.storage_format.uses_deduplicated_vectors();
         let (document_length, checksum) =
             match super::super::content_blocks::written_content_encoding() {
                 super::super::content_blocks::ContentEncoding::Blocks1 => {
@@ -396,24 +411,19 @@ impl<'a> SegmentArtifactBuilder<'a> {
             .ok_or_else(|| HawDBError::Storage("search generation payload overflow".to_string()))?;
 
         let vector_ordinal_base = self.next_vector_ordinal;
-        let metadata = if self.options.storage_format.uses_metadata_blocks() {
-            let (metadata_payload, header_index_checksum) =
-                super::super::metadata_blocks::encode_segment(
-                    &self.documents,
-                    vector_ordinal_base,
-                    self.options.max_segment_uncompressed_bytes.get(),
-                    self.options.max_segment_compressed_bytes.get(),
-                    Some(&self.task),
-                )?;
-            let mut range = append_sidecar_payload_with_context(
+        let metadata = if self.storage_format.uses_metadata_blocks() {
+            super::super::metadata_blocks::append_segment(
                 &mut self.metadata_file,
                 &mut self.metadata_offset,
-                &metadata_payload,
-                self.documents.len(),
-                Some(&self.task),
-            )?;
-            range.checksum = header_index_checksum;
-            range
+                &self.documents,
+                vector_ordinal_base,
+                super::super::metadata_blocks::AppendMetadataLimits {
+                    max_uncompressed_bytes: self.options.max_segment_uncompressed_bytes.get(),
+                    max_compressed_bytes: self.options.max_segment_compressed_bytes.get(),
+                },
+                &self.memory,
+                &self.task,
+            )?
         } else {
             let metadata_payload = self.encode_segment_payload(
                 segment_id,
@@ -537,7 +547,7 @@ impl<'a> SegmentArtifactBuilder<'a> {
                 payload: &self.memory.retained,
             }),
             limit,
-            self.options.storage_format.uses_metadata_blocks(),
+            self.storage_format.uses_metadata_blocks(),
             || checkpoint(&self.task),
         )
     }

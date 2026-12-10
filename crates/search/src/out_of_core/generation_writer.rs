@@ -85,6 +85,7 @@ pub use mutations::SearchOutOfCoreMutationWriter;
 mod tests;
 
 pub(super) use compaction::segment_counts;
+pub(in crate::out_of_core) use compaction::stream_all_visible_documents;
 pub use compaction::{
     ScheduledSearchOutOfCoreSegmentCompactionReport, SearchOutOfCoreSegmentCompaction,
     SearchOutOfCoreSegmentCompactionPolicy, SearchOutOfCoreSegmentCompactionReport,
@@ -166,10 +167,6 @@ pub struct SearchOutOfCoreGenerationBuildOptions {
     pub vector_scoring: crate::SearchVectorScoring,
     pub analyzer_lexicon: SearchAnalyzerLexicon,
     pub cleanup_options: SearchProjectionCleanupOptions,
-    /// Target on-disk storage format for newly written segments. Defaults to
-    /// [`SearchOutOfCoreStorageFormat::Compatible`] to preserve backward
-    /// compatibility with existing readers.
-    pub storage_format: super::SearchOutOfCoreStorageFormat,
 }
 
 /// Default `rabitq_build_memory_bytes`: the vector index build budget. At
@@ -220,7 +217,6 @@ impl Default for SearchOutOfCoreGenerationBuildOptions {
             vector_scoring: crate::SearchVectorScoring::default(),
             analyzer_lexicon: SearchAnalyzerLexicon::default(),
             cleanup_options: SearchProjectionCleanupOptions::default(),
-            storage_format: super::SearchOutOfCoreStorageFormat::default(),
         }
     }
 }
@@ -348,6 +344,36 @@ impl std::fmt::Debug for SearchOutOfCoreGenerationWriter {
 }
 
 impl SearchOutOfCoreGenerationWriter {
+    /// Configures the on-disk storage format profile for newly built segments
+    /// without altering [`SearchOutOfCoreGenerationBuildOptions`]'s public
+    /// struct-literal layout.
+    pub fn with_storage_format(
+        mut self,
+        storage_format: super::SearchOutOfCoreStorageFormat,
+    ) -> Self {
+        self.options.set_storage_format(storage_format);
+        self
+    }
+
+    pub(in crate::out_of_core) fn expect_active_generation(&mut self, generation: u64) {
+        self.expected_active_generation = Some(generation);
+    }
+
+    pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
+        if let Some(expected) = self.expected_active_generation {
+            let actual = discovery::active(&self.root, &self.memory, &self.task_context)?;
+            match actual {
+                Some(active) if active == expected => {}
+                Some(active) => return Err(generation_changed(expected, active)),
+                None => {
+                    return Err(HawDBError::StorageIntegrity(format!(
+                        "search projection active generation {expected} is missing"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
     #[cfg(all(test, target_os = "linux", feature = "full-text-search"))]
     pub(in crate::out_of_core) fn memory_for_test(&self) -> BuildMemory {
         self.memory.clone()
@@ -1121,7 +1147,7 @@ impl SearchOutOfCoreGenerationWriter {
                 metadata_payload_bytes: segment_output.metadata_payload_bytes,
                 vector_payload_bytes: segment_output.vector_payload_bytes,
                 max_generation_bytes: self.options.max_generation_bytes.get(),
-                storage_format: self.options.storage_format,
+                storage_format: self.options.storage_format(),
             },
             &self.memory,
             &self.task_context,
@@ -1244,8 +1270,8 @@ impl SearchOutOfCoreGenerationWriter {
         scan: impl FnOnce(&mut dyn FnMut(u64, spool::SpoolRecord) -> Result<()>) -> Result<()>,
     ) -> Result<GenerationArtifacts> {
         let mut vectors = VectorArtifactBuilder::new(self, generation)?;
-        let id_only_vectors =
-            self.options.storage_format.uses_deduplicated_vectors() && vectors.uses_diskann();
+        let storage_format = self.options.storage_format();
+        let id_only_vectors = storage_format.uses_deduplicated_vectors() && vectors.uses_diskann();
         let mut segments = SegmentArtifactBuilder::new_with_context(
             &self.stage.path,
             generation,
@@ -1254,6 +1280,7 @@ impl SearchOutOfCoreGenerationWriter {
             self.memory.clone(),
             self.task_context.clone(),
         )?
+        .with_storage_format(storage_format)
         .with_id_only_vectors(id_only_vectors);
         let mut completed = None;
         let lexical_config = LexicalProjectionConfig {

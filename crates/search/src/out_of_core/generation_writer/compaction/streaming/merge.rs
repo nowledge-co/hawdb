@@ -30,8 +30,9 @@ struct Capture<'a> {
     writer: &'a mut SearchOutOfCoreGenerationWriter,
     memory: &'a BuildMemory,
     task: &'a RuntimeTaskContext,
+    artifact_index: usize,
     content_segment_id: u64,
-    external_embeddings: std::collections::BTreeMap<String, Vec<f32>>,
+    external_vectors: Option<(crate::out_of_core::vector_segment::SegmentVectorIndex, u64)>,
     documents: usize,
     spool_bytes: &'a mut u64,
     body_bytes: u64,
@@ -59,10 +60,20 @@ impl selected_body::Consumer for Capture<'_> {
         #[cfg(test)]
         super::stop_after::copied();
         checkpoint(self.task)?;
+        let mut _embedding_lease = None;
         if receipt.header.header.embedding.is_none()
-            && let Some(embedding) = self.external_embeddings.remove(&receipt.header.header.id)
+            && let Some((ref index, payload_offset)) = self.external_vectors
+            && let Some((embedding, lease)) = self.reader.segments[self.artifact_index]
+                .lookup_external_embedding(
+                    index,
+                    payload_offset,
+                    &receipt.header.header.id,
+                    self.memory,
+                    self.task,
+                )?
         {
             receipt.header.header.embedding = Some(embedding);
+            _embedding_lease = Some(lease);
         }
         let bytes = streamed::record_len(receipt.header.header(), receipt.body_bytes)?
             .checked_add(16)
@@ -175,22 +186,23 @@ pub(super) fn copy(
             writer,
             memory,
             task,
+            artifact_index: selection.start + ordinal,
             content_segment_id: artifact.content_segment_id,
-            external_embeddings: std::collections::BTreeMap::new(),
+            external_vectors: None,
             documents: 0,
             spool_bytes: &mut spool_bytes,
             body_bytes: 0,
         };
         for segment in &artifact.descriptor.segments {
             checkpoint(task)?;
-            capture.external_embeddings.clear();
+            capture.external_vectors = None;
             if artifact.vector_storage.is_deduplicated() {
-                capture.external_embeddings = artifact.read_external_embeddings_by_ids(
+                capture.external_vectors = Some(artifact.open_external_vector_index(
                     segment,
                     reader.manifest.embedding_dimension,
-                    None,
-                    Some(task),
-                )?;
+                    memory,
+                    task,
+                )?);
             }
             let range = segment.payload_range.ok_or_else(|| {
                 HawDBError::Storage("compaction source has no payload range".into())

@@ -625,6 +625,134 @@ pub(super) fn visit_selected_ids(
     Ok(stats)
 }
 
+/// Validated vector-segment ID index held in bounded build memory for
+/// one-vector-at-a-time streaming compaction and format migration.
+pub(super) struct SegmentVectorIndex {
+    segment_id: u64,
+    vector_ordinal_base: u64,
+    head: Head,
+    _memory: hawdb_executor::QueryMemoryLease,
+}
+
+impl SegmentVectorIndex {
+    pub(super) fn open(
+        file: &hawdb_storage::file_io::File,
+        payload_offset: u64,
+        expected: Expected<'_>,
+        memory: &crate::build_memory::BuildMemory,
+        task: &hawdb_core::RuntimeTaskContext,
+    ) -> Result<Self> {
+        struct BuildVectorSource<'a> {
+            file: &'a hawdb_storage::file_io::File,
+            offset: u64,
+            lease: hawdb_executor::QueryMemoryLease,
+            task: &'a hawdb_core::RuntimeTaskContext,
+        }
+        impl Source for BuildVectorSource<'_> {
+            fn read_exact_at(&mut self, offset: u64, output: &mut [u8]) -> Result<()> {
+                let offset = self
+                    .offset
+                    .checked_add(offset)
+                    .ok_or_else(|| HawDBError::Storage("search vector read overflow".into()))?;
+                super::read_search_range(self.file, offset, output)
+            }
+            fn reserve(&mut self, bytes: usize) -> Result<()> {
+                self.lease.grow(bytes)
+            }
+            fn checkpoint(&mut self) -> Result<()> {
+                crate::build_control::checkpoint(self.task)
+            }
+        }
+        let mut source = BuildVectorSource {
+            file,
+            offset: payload_offset,
+            lease: memory.spool.reserve(0)?,
+            task,
+        };
+        let mut stats = ReadStats::default();
+        let head = read_head(&mut source, expected, &mut stats)?;
+        Ok(Self {
+            segment_id: expected.segment.segment_id,
+            vector_ordinal_base: expected.vector_ordinal_base,
+            head,
+            _memory: source.lease,
+        })
+    }
+
+    /// Resolves a single document's embedding on demand with bounded, admitted
+    /// scratch memory (`dimension * 4` bytes).
+    pub(super) fn lookup_embedding(
+        &self,
+        id: &str,
+        file: &hawdb_storage::file_io::File,
+        payload_offset: u64,
+        mut read_external: impl FnMut(u64) -> Result<Vec<f32>>,
+        memory: &crate::build_memory::BuildMemory,
+    ) -> Result<Option<(Vec<f32>, hawdb_executor::QueryMemoryLease)>> {
+        if self.head.count == 0 {
+            return Ok(None);
+        }
+        let mut low = 0usize;
+        let mut high = self.head.count;
+        let mut found = None;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.head.id(mid).cmp(id) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => {
+                    found = Some(mid);
+                    break;
+                }
+            }
+        }
+        let Some(row) = found else {
+            return Ok(None);
+        };
+        let row_bytes = self.head.row_bytes();
+        let lease = memory.spool.reserve(row_bytes)?;
+        if self.head.id_only {
+            let ordinal = self
+                .vector_ordinal_base
+                .checked_add(row as u64)
+                .ok_or_else(|| invalid(self.segment_id, "ordinal overflow"))?;
+            let embedding = read_external(ordinal)?;
+            if embedding.len() != self.head.dimension
+                || embedding.iter().any(|value| !value.is_finite())
+            {
+                return Err(invalid(
+                    self.segment_id,
+                    "external vector has invalid dimension or non-finite value",
+                ));
+            }
+            return Ok(Some((embedding, lease)));
+        }
+        let row_offset = self.head.row_offset(row);
+        let mut document = SearchVectorDocument {
+            id: String::new(),
+            embedding: Vec::new(),
+        };
+        if row_offset + row_bytes <= self.head.bytes.len() {
+            decode_row(
+                self.segment_id,
+                &self.head,
+                row,
+                &self.head.bytes[row_offset..row_offset + row_bytes],
+                &mut document,
+            )?;
+        } else {
+            let _raw_lease = memory.spool.reserve(row_bytes)?;
+            let mut raw = vec![0u8; row_bytes];
+            let file_offset = payload_offset
+                .checked_add(row_offset as u64)
+                .ok_or_else(|| invalid(self.segment_id, "row offset overflow"))?;
+            super::read_search_range(file, file_offset, &mut raw)?;
+            decode_row(self.segment_id, &self.head, row, &raw, &mut document)?;
+        }
+        Ok(Some((document.embedding, lease)))
+    }
+}
+
 #[cfg(test)]
 pub(super) struct SliceSource<'a>(pub(super) &'a [u8]);
 

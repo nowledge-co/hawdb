@@ -27,6 +27,7 @@ use std::ops::Deref;
 #[derive(Debug)]
 pub(super) struct Options {
     value: SearchOutOfCoreGenerationBuildOptions,
+    storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
     // All owned payload drops before its originating reservation.
     _memory: QueryMemoryLease,
 }
@@ -40,6 +41,7 @@ impl Options {
         let lease = memory.retained.reserve(options_bytes(&self.value, task)?)?;
         Ok(Self {
             value: self.value.clone(),
+            storage_format: self.storage_format,
             _memory: lease,
         })
     }
@@ -54,8 +56,20 @@ impl Options {
         let lease = memory.retained.reserve(options_bytes(&value, task)?)?;
         Ok(Self {
             value,
+            storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat::default(),
             _memory: lease,
         })
+    }
+
+    pub(super) fn storage_format(&self) -> crate::out_of_core::SearchOutOfCoreStorageFormat {
+        self.storage_format
+    }
+
+    pub(super) fn set_storage_format(
+        &mut self,
+        storage_format: crate::out_of_core::SearchOutOfCoreStorageFormat,
+    ) {
+        self.storage_format = storage_format;
     }
 
     fn apply_backend_options(value: &mut SearchOutOfCoreGenerationBuildOptions) -> Result<()> {

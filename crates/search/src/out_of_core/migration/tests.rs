@@ -5,11 +5,12 @@ use super::*;
 use crate::out_of_core::generation_writer::{
     SearchOutOfCoreGenerationBuildOptions, SearchOutOfCoreGenerationWriter,
 };
-use crate::{
-    SearchDocument, SearchHitHydration, SearchMode, SearchOutOfCoreConfig, SearchOutOfCoreReader,
-    SearchQueryOptions, VectorSearchExecutionOptions,
-};
-use hawdb_core::StorageFormatError;
+#[cfg(feature = "vector-search")]
+use crate::VectorSearchExecutionOptions;
+use crate::{SearchDocument, SearchOutOfCoreConfig, SearchOutOfCoreReader};
+#[cfg(any(feature = "full-text-search", feature = "vector-search"))]
+use crate::{SearchHitHydration, SearchMode, SearchQueryOptions};
+use hawdb_core::{RuntimeMemoryReservation, StorageFormatError};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -87,18 +88,20 @@ fn build_projection(
     backend: Option<hawdb_core::VectorIndexBackend>,
 ) {
     let mut options = SearchOutOfCoreGenerationBuildOptions {
-        storage_format: format,
         vector_backend: backend,
         ..Default::default()
     };
     options.source_graph_commit_epoch = Some(10);
-    let mut writer = SearchOutOfCoreGenerationWriter::create(root, options).unwrap();
+    let mut writer = SearchOutOfCoreGenerationWriter::create(root, options)
+        .unwrap()
+        .with_storage_format(format);
     for doc in docs {
         writer.push(doc.clone()).unwrap();
     }
     writer.finish().unwrap();
 }
 
+#[cfg(any(feature = "full-text-search", feature = "vector-search"))]
 fn query_options(limit: usize, metadata_filters: BTreeMap<String, String>) -> SearchQueryOptions {
     SearchQueryOptions {
         limit,
@@ -110,12 +113,44 @@ fn query_options(limit: usize, metadata_filters: BTreeMap<String, String>) -> Se
     }
 }
 
+#[cfg(feature = "vector-search")]
 fn exact_execution() -> SearchOutOfCoreExecutionContext<'static> {
     SearchOutOfCoreExecutionContext {
         compressed_vector_search_mode: crate::CompressedVectorSearchMode::Disabled,
         vector_execution_options: VectorSearchExecutionOptions::default().with_exact_search(),
         ..Default::default()
     }
+}
+
+fn root_entry_names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn upsert_document(
+    mutator: &mut crate::out_of_core::generation_writer::SearchOutOfCoreMutationWriter<'_>,
+    doc: SearchDocument,
+) -> Result<()> {
+    let body = doc.content.into_bytes();
+    let body_len = body.len() as u64;
+    let header = crate::SearchDocumentHeader {
+        id: doc.id,
+        title: doc.title,
+        embedding: doc.embedding,
+        metadata: doc.metadata,
+    };
+    mutator.upsert_reader(
+        header,
+        std::io::Cursor::new(body),
+        crate::SearchDocumentBody {
+            bytes: body_len,
+            expected_checksum: None,
+        },
+    )
 }
 
 fn assert_documents_bit_exact(actual: &[SearchDocument], expected: &[SearchDocument]) {
@@ -210,44 +245,47 @@ fn wave_c2_metadata_blocks_and_compact_postings_shrink_disk_and_preserve_queries
     assert_documents_bit_exact(&hydrated.documents, &docs);
 
     // Text search + metadata Eq filter + residual filter parity.
-    let mut filters = BTreeMap::new();
-    filters.insert("space_id".to_string(), "alpha".to_string());
-    filters.insert("tag".to_string(), "topic-00".to_string());
-    let query = query_options(20, filters);
-    let legacy_hits = legacy_reader
-        .search_hits(
-            "compression stability",
-            None,
-            SearchMode::Text,
-            query.clone(),
-            SearchOutOfCoreExecutionContext::default(),
-            SearchHitHydration::Metadata,
-        )
-        .unwrap();
-    let blocks_hits = blocks_reader
-        .search_hits(
-            "compression stability",
-            None,
-            SearchMode::Text,
-            query,
-            SearchOutOfCoreExecutionContext::default(),
-            SearchHitHydration::Metadata,
-        )
-        .unwrap();
-    assert!(!blocks_hits.result.hits.is_empty());
-    let legacy_ids: Vec<&str> = legacy_hits
-        .result
-        .hits
-        .iter()
-        .map(|h| h.id.as_str())
-        .collect();
-    let blocks_ids: Vec<&str> = blocks_hits
-        .result
-        .hits
-        .iter()
-        .map(|h| h.id.as_str())
-        .collect();
-    assert_eq!(blocks_ids, legacy_ids);
+    #[cfg(feature = "full-text-search")]
+    {
+        let mut filters = BTreeMap::new();
+        filters.insert("space_id".to_string(), "alpha".to_string());
+        filters.insert("tag".to_string(), "topic-00".to_string());
+        let query = query_options(20, filters);
+        let legacy_hits = legacy_reader
+            .search_hits(
+                "compression stability",
+                None,
+                SearchMode::Text,
+                query.clone(),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        let blocks_hits = blocks_reader
+            .search_hits(
+                "compression stability",
+                None,
+                SearchMode::Text,
+                query,
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        assert!(!blocks_hits.result.hits.is_empty());
+        let legacy_ids: Vec<&str> = legacy_hits
+            .result
+            .hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        let blocks_ids: Vec<&str> = blocks_hits
+            .result
+            .hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(blocks_ids, legacy_ids);
+    }
 }
 
 #[cfg(feature = "vector-search")]
@@ -360,17 +398,20 @@ fn wave_c3_compact_deduplicated_cuts_vector_disk_footprint_and_preserves_bit_exa
     }
 
     // DiskANN vector search + hybrid search parity.
-    let compact_hybrid = compact_reader
-        .search_hits(
-            "compression stability",
-            Some(query_vec),
-            SearchMode::Hybrid,
-            query_options(10, BTreeMap::new()),
-            SearchOutOfCoreExecutionContext::default(),
-            SearchHitHydration::Documents,
-        )
-        .unwrap();
-    assert!(!compact_hybrid.result.hits.is_empty());
+    #[cfg(feature = "full-text-search")]
+    {
+        let compact_hybrid = compact_reader
+            .search_hits(
+                "compression stability",
+                Some(query_vec),
+                SearchMode::Hybrid,
+                query_options(10, BTreeMap::new()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Documents,
+            )
+            .unwrap();
+        assert!(!compact_hybrid.result.hits.is_empty());
+    }
 
     // RaBitQ backend fallback: CompactDeduplicated still drops HDCBLK01 embeddings
     // while retaining HDVSEG02 raw rows as the single canonical vector copy.
@@ -547,4 +588,619 @@ fn authorized_migration_preserves_all_data_and_survives_interruption() {
         .unwrap();
     assert!(!noop.migrated);
     assert_eq!(noop.previous_generation, noop.new_generation);
+}
+
+#[test]
+fn build_options_preserves_exhaustive_struct_literal_compatibility() {
+    let defaults = SearchOutOfCoreGenerationBuildOptions::default();
+    // Compile-time guard: every pre-existing public field must construct and
+    // destructure exhaustively without `..Default::default()`.
+    let constructed = SearchOutOfCoreGenerationBuildOptions {
+        max_documents: defaults.max_documents,
+        max_logical_document_bytes: defaults.max_logical_document_bytes,
+        max_spool_bytes: defaults.max_spool_bytes,
+        max_record_bytes: defaults.max_record_bytes,
+        max_delta_operations: defaults.max_delta_operations,
+        max_delta_working_bytes: defaults.max_delta_working_bytes,
+        max_content_documents: defaults.max_content_documents,
+        max_content_artifact_bytes: defaults.max_content_artifact_bytes,
+        max_segment_uncompressed_bytes: defaults.max_segment_uncompressed_bytes,
+        max_segment_compressed_bytes: defaults.max_segment_compressed_bytes,
+        max_generation_bytes: defaults.max_generation_bytes,
+        max_descriptor_working_bytes: defaults.max_descriptor_working_bytes,
+        max_metadata_fields: defaults.max_metadata_fields,
+        max_metadata_field_bytes: defaults.max_metadata_field_bytes,
+        lexical_build_memory_bytes: defaults.lexical_build_memory_bytes,
+        lexical_max_spill_bytes: defaults.lexical_max_spill_bytes,
+        lexical_max_spill_runs: defaults.lexical_max_spill_runs,
+        lexical_max_merge_fan_in: defaults.lexical_max_merge_fan_in,
+        lexical_max_document_source_bytes: defaults.lexical_max_document_source_bytes,
+        lexical_max_document_tokens: defaults.lexical_max_document_tokens,
+        rabitq_segment_rows: defaults.rabitq_segment_rows,
+        rabitq_build_memory_bytes: defaults.rabitq_build_memory_bytes,
+        rabitq_transform_seed: defaults.rabitq_transform_seed,
+        vector_backend: defaults.vector_backend,
+        #[cfg(feature = "vector-search")]
+        rabitq_bit_width: defaults.rabitq_bit_width,
+        source_graph_commit_epoch: defaults.source_graph_commit_epoch,
+        import_source_graph_commit_epoch: defaults.import_source_graph_commit_epoch,
+        embedding_manifest: defaults.embedding_manifest.clone(),
+        vector_index_descriptor: defaults.vector_index_descriptor.clone(),
+        vector_scoring: defaults.vector_scoring,
+        analyzer_lexicon: defaults.analyzer_lexicon.clone(),
+        cleanup_options: defaults.cleanup_options,
+    };
+    let SearchOutOfCoreGenerationBuildOptions {
+        max_documents,
+        max_logical_document_bytes: _,
+        max_spool_bytes: _,
+        max_record_bytes: _,
+        max_delta_operations: _,
+        max_delta_working_bytes: _,
+        max_content_documents: _,
+        max_content_artifact_bytes: _,
+        max_segment_uncompressed_bytes: _,
+        max_segment_compressed_bytes: _,
+        max_generation_bytes: _,
+        max_descriptor_working_bytes: _,
+        max_metadata_fields: _,
+        max_metadata_field_bytes: _,
+        lexical_build_memory_bytes: _,
+        lexical_max_spill_bytes: _,
+        lexical_max_spill_runs: _,
+        lexical_max_merge_fan_in: _,
+        lexical_max_document_source_bytes: _,
+        lexical_max_document_tokens: _,
+        rabitq_segment_rows: _,
+        rabitq_build_memory_bytes: _,
+        rabitq_transform_seed: _,
+        vector_backend: _,
+        #[cfg(feature = "vector-search")]
+            rabitq_bit_width: _,
+        source_graph_commit_epoch: _,
+        import_source_graph_commit_epoch: _,
+        embedding_manifest: _,
+        vector_index_descriptor: _,
+        vector_scoring: _,
+        analyzer_lexicon: _,
+        cleanup_options: _,
+    } = constructed;
+    assert_eq!(max_documents, defaults.max_documents);
+}
+
+#[test]
+fn migration_rejects_format_downgrades_with_and_without_mutations() {
+    let docs = sample_documents(24, 32);
+
+    // Check v6 -> v5, v6 -> v4, and v5 -> v4 for both clean (no-op) projections
+    // and projections carrying pending mutation runs.
+    let cases = [
+        (
+            "v6-clean",
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            vec![
+                SearchOutOfCoreStorageFormat::MetadataBlocks,
+                SearchOutOfCoreStorageFormat::Compatible,
+            ],
+            false,
+        ),
+        (
+            "v6-mutated",
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            vec![
+                SearchOutOfCoreStorageFormat::MetadataBlocks,
+                SearchOutOfCoreStorageFormat::Compatible,
+            ],
+            true,
+        ),
+        (
+            "v5-clean",
+            SearchOutOfCoreStorageFormat::MetadataBlocks,
+            vec![SearchOutOfCoreStorageFormat::Compatible],
+            false,
+        ),
+        (
+            "v5-mutated",
+            SearchOutOfCoreStorageFormat::MetadataBlocks,
+            vec![SearchOutOfCoreStorageFormat::Compatible],
+            true,
+        ),
+    ];
+
+    for (label, source_format, lower_targets, add_mutation) in cases {
+        let dir = TempDir::new(label);
+        build_projection(&dir.0, &docs, source_format, None);
+        if add_mutation {
+            let base = SearchOutOfCoreReader::open(&dir.0).unwrap();
+            let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+                &base,
+                SearchOutOfCoreGenerationBuildOptions::default(),
+            )
+            .unwrap();
+            mutator.delete(&docs[0].id).unwrap();
+            mutator.finish().unwrap();
+        }
+        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let before_entries = root_entry_names(&dir.0);
+        let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+        for target in lower_targets {
+            let err = reader
+                .migrate_storage_format(&SearchStorageMigrationOptions::new(target, true))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("cannot downgrade"),
+                "expected downgrade refusal for {label} -> {target:?}, got: {err:?}"
+            );
+            assert_eq!(
+                root_entry_names(&dir.0),
+                before_entries,
+                "downgrade refusal must not create stages or files for {label}"
+            );
+            assert_eq!(
+                std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+                before_selector,
+                "downgrade refusal must not modify selector for {label}"
+            );
+        }
+
+        // Same-format migration with pending mutation runs must still succeed
+        // (compacting away the mutation run while keeping the format version).
+        if add_mutation {
+            let report = reader
+                .migrate_storage_format(&SearchStorageMigrationOptions::new(source_format, true))
+                .unwrap();
+            assert!(report.migrated);
+            assert_eq!(report.document_count, docs.len() - 1);
+            assert_eq!(
+                report.new_min_reader_version,
+                source_format.min_reader_version()
+            );
+            let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
+            assert!(reopened.manifest.mutation_runs.is_empty());
+            let remaining_ids: Vec<String> = docs[1..].iter().map(|d| d.id.clone()).collect();
+            assert_documents_bit_exact(
+                &reopened
+                    .hydrate_documents(&remaining_ids)
+                    .unwrap()
+                    .documents,
+                &docs[1..],
+            );
+        }
+    }
+}
+
+#[test]
+fn migration_fences_stale_reader_and_concurrent_equal_count_publication() {
+    let mut docs = sample_documents(24, 32);
+    let dir = TempDir::new("mig-fence");
+    build_projection(
+        &dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+
+    // 1. Stale reader: advance active generation N -> N+1 with an
+    //    equal-document-count update, then attempt migration from reader N.
+    let stale_reader =
+        SearchOutOfCoreReader::open_with_config(&dir.0, SearchOutOfCoreConfig::default()).unwrap();
+    let gen_n = stale_reader.manifest.generation;
+
+    let mut updated_doc_1 = docs[0].clone();
+    updated_doc_1.title = "Updated Title Gen N+1".to_string();
+    updated_doc_1.content = "Updated content committed to generation N+1".to_string();
+    {
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &stale_reader,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )
+        .unwrap();
+        upsert_document(&mut mutator, updated_doc_1.clone()).unwrap();
+        mutator.finish().unwrap();
+    }
+    docs[0] = updated_doc_1.clone();
+    let gen_n1_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(gen_n1_reader.manifest.generation, gen_n + 1);
+    assert_eq!(gen_n1_reader.manifest.document_count, docs.len());
+
+    let stale_err = stale_reader
+        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::MetadataBlocks,
+            true,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, HawDBError::TransactionConflict { .. }),
+        "stale-reader migration must fail with TransactionConflict, got: {stale_err:?}"
+    );
+    let after_stale = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(after_stale.manifest.generation, gen_n + 1);
+    assert_eq!(
+        after_stale
+            .hydrate_documents(&[docs[0].id.clone()])
+            .unwrap()
+            .documents[0]
+            .title,
+        "Updated Title Gen N+1"
+    );
+
+    // 2. Concurrent publication racing between prepare_publication() and
+    //    publish() with an equal-document-count update: must refuse under the
+    //    publication lease without losing the concurrent update.
+    let mut updated_doc_2 = docs[1].clone();
+    updated_doc_2.title = "Concurrent Update Gen N+2".to_string();
+    updated_doc_2.content = "Committed while migration was staged".to_string();
+    let concurrent_root = dir.0.clone();
+    let concurrent_doc = updated_doc_2.clone();
+    set_before_publish_hook(move || {
+        let current = SearchOutOfCoreReader::open(&concurrent_root)?;
+        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
+            &current,
+            SearchOutOfCoreGenerationBuildOptions::default(),
+        )?;
+        upsert_document(&mut mutator, concurrent_doc)?;
+        mutator.finish()?;
+        Ok(())
+    });
+
+    let race_err = after_stale
+        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(race_err, HawDBError::TransactionConflict { .. }),
+        "concurrent publication race must fail with TransactionConflict, got: {race_err:?}"
+    );
+    docs[1] = updated_doc_2;
+
+    let after_race = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_eq!(after_race.manifest.generation, gen_n + 2);
+    assert_eq!(after_race.manifest.document_count, docs.len());
+    let all_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+    assert_documents_bit_exact(
+        &after_race.hydrate_documents(&all_ids).unwrap().documents,
+        &docs,
+    );
+
+    // 3. Failure before selector swap leaves generation N+2 intact and cleans
+    //    up its private staging directory.
+    let before_interrupt_entries = root_entry_names(&dir.0);
+    inject_fail_before_publish(true);
+    let interrupt_err = after_race
+        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ))
+        .unwrap_err();
+    assert!(interrupt_err.to_string().contains("injected migration"));
+    assert_eq!(root_entry_names(&dir.0), before_interrupt_entries);
+
+    // 4. Retrying on the fresh reader at N+2 succeeds and preserves both
+    //    equal-count updates in the migrated generation.
+    let report = after_race
+        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ))
+        .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.previous_generation, gen_n + 2);
+    assert_eq!(report.new_generation, gen_n + 3);
+    assert_eq!(report.document_count, docs.len());
+    let final_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    assert_documents_bit_exact(
+        &final_reader.hydrate_documents(&all_ids).unwrap().documents,
+        &docs,
+    );
+}
+
+#[test]
+fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() {
+    let docs = sample_documents(32, 64);
+
+    // 1. Compact MetadataBlocks build under a tiny task memory reservation must
+    //    refuse via ResourceBudgetExceeded, clean up staging, and succeed on retry.
+    let build_dir = TempDir::new("compact-mem-budget");
+    let tiny_task = RuntimeTaskContext::default()
+        .with_memory_reservation(RuntimeMemoryReservation::new(64 * 1024, 0));
+    let build_result = (|| -> Result<()> {
+        let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
+            &build_dir.0,
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: None,
+                ..Default::default()
+            },
+            tiny_task,
+        )?
+        .with_storage_format(SearchOutOfCoreStorageFormat::MetadataBlocks);
+        for doc in &docs {
+            writer.push(doc.clone())?;
+        }
+        writer.finish()?;
+        Ok(())
+    })();
+    assert!(
+        matches!(
+            build_result,
+            Err(HawDBError::ResourceBudgetExceeded(_)) | Err(HawDBError::Execution(_))
+        ),
+        "tight budget compact build must refuse cleanly, got: {build_result:?}"
+    );
+    assert!(
+        !build_dir.0.join(OUT_OF_CORE_MANIFEST_FILE).exists(),
+        "failed compact build must not publish a selector"
+    );
+    assert!(
+        root_entry_names(&build_dir.0).is_empty(),
+        "failed compact build must clean up its private staging directory: {:?}",
+        root_entry_names(&build_dir.0)
+    );
+
+    // Retry with an adequate budget succeeds.
+    let ok_task = RuntimeTaskContext::default()
+        .with_memory_reservation(RuntimeMemoryReservation::new(32 * 1024 * 1024, 0));
+    let mut writer = SearchOutOfCoreGenerationWriter::create_with_context(
+        &build_dir.0,
+        SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: None,
+            ..Default::default()
+        },
+        ok_task,
+    )
+    .unwrap()
+    .with_storage_format(SearchOutOfCoreStorageFormat::MetadataBlocks);
+    for doc in &docs {
+        writer.push(doc.clone()).unwrap();
+    }
+    writer.finish().unwrap();
+    let built = SearchOutOfCoreReader::open(&build_dir.0).unwrap();
+    assert_eq!(built.manifest.document_count, docs.len());
+
+    // 2. Migration under a tight task memory reservation must refuse cleanly,
+    //    leave source generation and directory intact, and succeed on retry.
+    let mig_dir = TempDir::new("mig-mem-budget");
+    build_projection(
+        &mig_dir.0,
+        &docs,
+        SearchOutOfCoreStorageFormat::Compatible,
+        None,
+    );
+    let reader = SearchOutOfCoreReader::open(&mig_dir.0).unwrap();
+    let before_entries = root_entry_names(&mig_dir.0);
+    let before_selector = std::fs::read(mig_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+
+    let tight_mig_task = RuntimeTaskContext::default()
+        .with_memory_reservation(RuntimeMemoryReservation::new(64 * 1024, 0));
+    let mig_err = reader
+        .migrate_storage_format_with_context(
+            &SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ),
+            tight_mig_task,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            mig_err,
+            HawDBError::ResourceBudgetExceeded(_) | HawDBError::Execution(_)
+        ),
+        "tight budget migration must refuse cleanly, got: {mig_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(mig_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
+    );
+    assert_eq!(
+        root_entry_names(&mig_dir.0),
+        before_entries,
+        "failed migration must remove its private stage directory"
+    );
+
+    // Retry with an adequate budget succeeds and preserves all documents bit-for-bit.
+    let retry_task = RuntimeTaskContext::default()
+        .with_memory_reservation(RuntimeMemoryReservation::new(32 * 1024 * 1024, 0));
+    let report = reader
+        .migrate_storage_format_with_context(
+            &SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ),
+            retry_task,
+        )
+        .unwrap();
+    assert!(report.migrated);
+    let migrated = SearchOutOfCoreReader::open(&mig_dir.0).unwrap();
+    let all_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+    assert_documents_bit_exact(
+        &migrated.hydrate_documents(&all_ids).unwrap().documents,
+        &docs,
+    );
+}
+
+/// Local reproducible paired CPU, memory, and disk comparison at embedded
+/// corpus scale (2,048 documents x 768-dim embeddings with DiskANN).
+///
+/// Replay in release mode:
+/// `cargo test --release --locked -p hawdb-search --all-features --lib realistic_paired_format_measurement -- --ignored --nocapture`
+#[cfg(all(feature = "full-text-search", feature = "vector-search"))]
+#[test]
+#[ignore = "local release-profile paired measurement"]
+fn realistic_paired_format_measurement() {
+    use std::time::Instant;
+
+    let doc_count = 2_048usize;
+    let dim = 768usize;
+    let docs = sample_documents(doc_count, dim);
+    let query_vec = docs[42].embedding.as_deref().unwrap();
+    let sample_ids: Vec<String> = (0..20)
+        .map(|i| docs[i * 97 % doc_count].id.clone())
+        .collect();
+    let mut filters = BTreeMap::new();
+    filters.insert("space_id".to_string(), "alpha".to_string());
+    filters.insert("tag".to_string(), "topic-00".to_string());
+
+    for (label, format) in [
+        ("compatible_v3", SearchOutOfCoreStorageFormat::Compatible),
+        (
+            "metadata_blocks_v5",
+            SearchOutOfCoreStorageFormat::MetadataBlocks,
+        ),
+        (
+            "compact_deduplicated_v6",
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+        ),
+    ] {
+        let dir = TempDir::new(label);
+        let build_start = Instant::now();
+        let mut options = SearchOutOfCoreGenerationBuildOptions {
+            vector_backend: Some(hawdb_core::VectorIndexBackend::default()),
+            ..Default::default()
+        };
+        options.source_graph_commit_epoch = Some(10);
+        let mut writer = SearchOutOfCoreGenerationWriter::create(&dir.0, options)
+            .unwrap()
+            .with_storage_format(format);
+        for doc in &docs {
+            writer.push(doc.clone()).unwrap();
+        }
+        let build_report = writer.finish().unwrap();
+        let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+
+        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let total_bytes = manifest_artifact_bytes(&reader.manifest);
+        let content_bytes: u64 = reader.manifest.segments.iter().map(|s| s.payload_len).sum();
+        let metadata_bytes: u64 = reader
+            .manifest
+            .segments
+            .iter()
+            .map(|s| s.metadata_payload_len)
+            .sum();
+        let vector_sidecar_bytes: u64 = reader
+            .manifest
+            .segments
+            .iter()
+            .map(|s| s.vector_payload_len)
+            .sum();
+        let vector_index_bytes: u64 = reader
+            .manifest
+            .segments
+            .iter()
+            .map(|s| s.rabitq_artifact_len.unwrap_or(0))
+            .sum();
+
+        // Warmup
+        let _ = reader.hydrate_documents(&sample_ids).unwrap();
+        let _ = reader
+            .search_hits(
+                "compression stability",
+                None,
+                SearchMode::Text,
+                query_options(20, filters.clone()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+        let _ = reader
+            .search_hits(
+                "",
+                Some(query_vec),
+                SearchMode::Vector,
+                query_options(10, BTreeMap::new()),
+                SearchOutOfCoreExecutionContext::default(),
+                SearchHitHydration::Metadata,
+            )
+            .unwrap();
+
+        let hydrate_start = Instant::now();
+        let hydrate_iters = 30;
+        for _ in 0..hydrate_iters {
+            let out = reader.hydrate_documents(&sample_ids).unwrap();
+            assert_eq!(out.documents.len(), sample_ids.len());
+        }
+        let hydrate_ms = hydrate_start.elapsed().as_secs_f64() * 1000.0 / hydrate_iters as f64;
+
+        let text_start = Instant::now();
+        let text_iters = 50;
+        let mut text_meta_read = 0u64;
+        for _ in 0..text_iters {
+            let out = reader
+                .search_hits(
+                    "compression stability",
+                    None,
+                    SearchMode::Text,
+                    query_options(20, filters.clone()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            text_meta_read = out.metrics.metadata_segment_bytes_read;
+            assert!(!out.result.hits.is_empty());
+        }
+        let text_ms = text_start.elapsed().as_secs_f64() * 1000.0 / text_iters as f64;
+
+        let vec_start = Instant::now();
+        let vec_iters = 50;
+        for _ in 0..vec_iters {
+            let out = reader
+                .search_hits(
+                    "",
+                    Some(query_vec),
+                    SearchMode::Vector,
+                    query_options(10, BTreeMap::new()),
+                    SearchOutOfCoreExecutionContext::default(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            assert_eq!(out.result.hits[0].id, docs[42].id);
+        }
+        let vec_ms = vec_start.elapsed().as_secs_f64() * 1000.0 / vec_iters as f64;
+
+        let exact_start = Instant::now();
+        let exact_iters = 10;
+        for _ in 0..exact_iters {
+            let out = reader
+                .search_hits(
+                    "",
+                    Some(query_vec),
+                    SearchMode::Vector,
+                    query_options(10, BTreeMap::new()),
+                    exact_execution(),
+                    SearchHitHydration::Metadata,
+                )
+                .unwrap();
+            assert_eq!(out.result.hits[0].id, docs[42].id);
+        }
+        let exact_ms = exact_start.elapsed().as_secs_f64() * 1000.0 / exact_iters as f64;
+
+        eprintln!(
+            "PHASE_C_MEASURE format={label} docs={doc_count} dim={dim} \
+             total_bytes={total_bytes} content_bytes={content_bytes} \
+             metadata_bytes={metadata_bytes} vector_sidecar_bytes={vector_sidecar_bytes} \
+             vector_index_bytes={vector_index_bytes} build_ms={build_ms:.2} \
+             rabitq_peak_working_bytes={} hydrate20_ms={hydrate_ms:.3} \
+             text_filtered_ms={text_ms:.3} text_meta_bytes_read={text_meta_read} \
+             diskann_vec_ms={vec_ms:.3} exact_vec_ms={exact_ms:.3}",
+            build_report.rabitq_peak_build_working_bytes
+        );
+
+        if format == SearchOutOfCoreStorageFormat::Compatible {
+            let mig_start = Instant::now();
+            let mig_report = reader
+                .migrate_storage_format(&SearchStorageMigrationOptions::new(
+                    SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                    true,
+                ))
+                .unwrap();
+            let mig_ms = mig_start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "PHASE_C_MIGRATION docs={doc_count} dim={dim} \
+                 before_bytes={} after_bytes={} mig_ms={mig_ms:.2}",
+                mig_report.previous_disk_bytes, mig_report.new_disk_bytes
+            );
+        }
+    }
 }

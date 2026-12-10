@@ -145,13 +145,32 @@ pub struct SearchStorageMigrationReport {
 }
 
 #[cfg(test)]
+type BeforePublishHook = Box<dyn FnOnce() -> Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_PUBLISH_HOOK: std::cell::RefCell<Option<BeforePublishHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(super) fn inject_fail_before_publish(enabled: bool) {
     FAIL_BEFORE_PUBLISH.with(|flag| flag.set(enabled));
+}
+
+#[cfg(test)]
+pub(super) fn set_before_publish_hook(hook: impl FnOnce() -> Result<()> + 'static) {
+    BEFORE_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn segment_min_reader_version(segment: &SearchOutOfCoreSegmentManifest) -> u16 {
+    if segment.vector_storage.is_deduplicated() {
+        manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+    } else if segment.metadata_encoding == metadata_blocks::MetadataEncoding::Blocks1 {
+        manifest_version::METADATA_BLOCKS_VERSION
+    } else {
+        manifest_version::CONTENT_BLOCKS_VERSION
+    }
 }
 
 fn manifest_artifact_bytes(manifest: &SearchOutOfCoreManifestBody) -> u64 {
@@ -200,6 +219,24 @@ impl SearchOutOfCoreReader {
         let previous_generation = self.manifest.generation;
         let previous_disk_bytes = manifest_artifact_bytes(&self.manifest);
         let target = options.target_format;
+        let target_min_version = target.min_reader_version();
+        let source_version = previous_min_reader_version.max(
+            self.manifest
+                .segments
+                .iter()
+                .map(segment_min_reader_version)
+                .max()
+                .unwrap_or(previous_min_reader_version),
+        );
+
+        // Migrations support upgrades and same-format compaction only. Refuse
+        // any format downgrade before creating a staging directory or mutating
+        // disk, even when the source contains pending mutation runs.
+        if target_min_version < source_version {
+            return Err(HawDBError::Execution(format!(
+                "cannot downgrade search storage format from selector version {source_version} to {target_min_version}; migrations support upgrades and same-format compaction only"
+            )));
+        }
 
         let already_migrated = self.manifest.mutation_runs.is_empty()
             && self.manifest.segments.iter().all(|segment| {
@@ -219,7 +256,6 @@ impl SearchOutOfCoreReader {
             });
         }
 
-        let target_min_version = target.min_reader_version();
         if target_min_version > previous_min_reader_version && !options.authorize_one_way_upgrade {
             return Err(HawDBError::Execution(format!(
                 "migrating search storage format from selector version {previous_min_reader_version} to {target_min_version} is a one-way upgrade for older readers and requires authorize_one_way_upgrade=true"
@@ -227,7 +263,6 @@ impl SearchOutOfCoreReader {
         }
 
         let mut build_options = options.build_options.clone();
-        build_options.storage_format = target;
         build_options.source_graph_commit_epoch = self.manifest.source_graph_commit_epoch;
         build_options.import_source_graph_commit_epoch =
             self.manifest.import_source_graph_commit_epoch;
@@ -255,50 +290,38 @@ impl SearchOutOfCoreReader {
             &self.root,
             build_options,
             task_context.clone(),
-        )?;
+        )?
+        .with_storage_format(target);
+        // Fence both preparation and final selector publication to this
+        // reader's pinned generation so concurrent updates cannot be silently
+        // overwritten by a stale migration.
+        writer.expect_active_generation(previous_generation);
 
-        // Collect all visible documents in deterministic ID order across active
-        // segments, hydrating complete payloads (including external embeddings
-        // when migrating from or re-compacting a deduplicated generation).
-        let mut visible_ids = BTreeSet::new();
-        for artifact in &self.segments {
-            for segment in &artifact.descriptor.segments {
-                crate::build_control::checkpoint(&task_context)?;
-                let metadata_docs = self.read_metadata_segment(
-                    artifact,
-                    segment,
-                    &mut SearchOutOfCoreMetrics::default(),
-                )?;
-                for doc in metadata_docs {
-                    if self
-                        .visibility
-                        .is_visible(artifact.content_segment_id, &doc.id)
-                    {
-                        visible_ids.insert(doc.id);
-                    }
-                }
-            }
-        }
+        // Fail fast under `writer.memory` before scanning if the active
+        // selector already moved past the generation pinned by this reader.
+        writer.check_expected_active_generation()?;
 
-        let ordered_ids: Vec<String> = visible_ids.into_iter().collect();
-        const MIGRATION_BATCH_SIZE: usize = 256;
-        for chunk in ordered_ids.chunks(MIGRATION_BATCH_SIZE) {
-            crate::build_control::checkpoint(&task_context)?;
-            let hydrated = self.hydrate_documents(chunk)?;
-            for document in hydrated.documents {
-                writer.push(document)?;
-            }
+        // Stream all visible documents in deterministic ID order through the
+        // writer's admitted BuildMemory budget without materializing a corpus-
+        // wide ID inventory or uncharged hydration batch.
+        crate::out_of_core::generation_writer::stream_all_visible_documents(self, &mut writer)?;
+
+        let prepared = writer.prepare_publication()?;
+
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook()?;
         }
 
         #[cfg(test)]
         if FAIL_BEFORE_PUBLISH.with(|flag| flag.replace(false)) {
-            drop(writer);
+            drop(prepared);
             return Err(HawDBError::Storage(
                 "injected migration interruption before atomic publication".to_string(),
             ));
         }
 
-        let report = writer.finish()?;
+        let report = prepared.publish()?;
         let verified = Self::open_with_config_and_analyzer(
             &self.root,
             self.config.clone(),

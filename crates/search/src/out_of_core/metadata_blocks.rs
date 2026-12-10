@@ -39,7 +39,7 @@
 
 use super::metadata_query::MetadataVisit;
 use super::*;
-use crate::build_memory::{checked_add as add, MAP_ENTRY_BYTES};
+use crate::build_memory::{checked_add as add, reserve_capacity, BuildMemory, MAP_ENTRY_BYTES};
 use crate::document_encoding::HeaderSource;
 use crate::lexical_projection::QueryContext;
 use crate::SEARCH_COMPRESSION_LEVEL;
@@ -47,7 +47,8 @@ use hawdb_core::{RuntimeTaskContext, StorageFormatError, SEARCH_PROJECTION_MANIF
 use hawdb_executor::QueryMemoryAccount;
 use hawdb_integrity::Crc32cHasher;
 use hawdb_storage::compression::FrameEncoder;
-use std::io::Write;
+use hawdb_storage::file_io::File;
+use std::io::{Seek, SeekFrom, Write};
 
 pub(super) const MAGIC: &[u8; 8] = b"HDMBLK01";
 pub(super) const LAYOUT_VERSION: u16 = 1;
@@ -248,31 +249,42 @@ fn write_record(
     Ok(())
 }
 
-/// Encodes one segment's metadata documents into an `HDMBLK01` block-framed
-/// payload and returns `(payload, header_index_checksum)`.
-pub(super) fn encode_segment<D: HeaderSource>(
+pub(super) struct AppendMetadataLimits {
+    pub(super) max_uncompressed_bytes: u64,
+    pub(super) max_compressed_bytes: u64,
+}
+
+/// Streams one segment's metadata headers directly into `output` as an
+/// `HDMBLK01` block-framed binary segment, charging every working buffer and
+/// compression workspace to `memory`.
+///
+/// Header and index slots are sized before writing blocks so blocks stream
+/// straight to disk one at a time without buffering the compressed segment or
+/// allocating a second full-segment output `Vec`.
+pub(super) fn append_segment<D: HeaderSource>(
+    output: &mut File,
+    metadata_offset: &mut u64,
     documents: &[D],
     vector_ordinal_base: u64,
-    max_uncompressed_bytes: u64,
-    max_compressed_bytes: u64,
-    task: Option<&RuntimeTaskContext>,
-) -> Result<(Vec<u8>, u64)> {
+    limits: AppendMetadataLimits,
+    memory: &BuildMemory,
+    task: &RuntimeTaskContext,
+) -> Result<SearchOutOfCoreRange> {
     if documents.is_empty() {
         return Err(invalid("cannot encode an empty metadata segment"));
     }
-    if let Some(task) = task {
-        crate::build_control::checkpoint(task)?;
-    }
-    // Plan block boundaries from exact binary record lengths.
+    crate::build_control::checkpoint(task)?;
+    // Plan block boundaries from exact binary record lengths while charging the
+    // plan vector to the build spool account.
+    let mut plan_memory = memory.spool.reserve(0)?;
     let mut plan: Vec<(usize, usize, usize)> = Vec::new();
     let mut start = 0usize;
     let mut block_bytes = 0usize;
+    let mut max_block_bytes = 0usize;
     let mut total_uncompressed = 0u64;
     let mut previous_id: Option<&str> = None;
     for (index, doc) in documents.iter().enumerate() {
-        if index.is_multiple_of(64)
-            && let Some(task) = task
-        {
+        if index.is_multiple_of(64) {
             crate::build_control::checkpoint(task)?;
         }
         let header = doc.header();
@@ -283,16 +295,26 @@ pub(super) fn encode_segment<D: HeaderSource>(
         let len = encoded_record_len(header)?;
         total_uncompressed = total_uncompressed
             .checked_add(len as u64)
-            .filter(|total| *total <= max_uncompressed_bytes)
+            .filter(|total| *total <= limits.max_uncompressed_bytes)
             .ok_or_else(|| invalid("segment exceeds uncompressed metadata limit"))?;
         if index != start && block_bytes.saturating_add(len) > BLOCK_TARGET_BYTES {
+            if plan.len() == plan.capacity() {
+                let capacity = (plan.len() + 1).max(2 * plan.len());
+                reserve_capacity(&mut plan, capacity, &mut plan_memory)?;
+            }
             plan.push((start, index, block_bytes));
+            max_block_bytes = max_block_bytes.max(block_bytes);
             start = index;
             block_bytes = 0;
         }
         block_bytes = add(block_bytes, len)?;
     }
+    if plan.len() == plan.capacity() {
+        let capacity = plan.len() + 1;
+        reserve_capacity(&mut plan, capacity, &mut plan_memory)?;
+    }
     plan.push((start, documents.len(), block_bytes));
+    max_block_bytes = max_block_bytes.max(block_bytes);
 
     let mut index_len = 0usize;
     for &(first, end, _) in &plan {
@@ -303,20 +325,60 @@ pub(super) fn encode_segment<D: HeaderSource>(
             add(ENTRY_FIXED_BYTES, add(first_id.len(), last_id.len())?)?,
         )?;
     }
+    let frame_len = add(HEADER_BYTES, index_len)?;
+    let frame_len_u64 = frame_len as u64;
+    let compressed_limit = limits
+        .max_compressed_bytes
+        .checked_sub(frame_len_u64)
+        .ok_or_else(|| invalid("segment exceeds compressed metadata limit"))?;
+
+    let mut index_memory = memory.spool.reserve(0)?;
+    let mut index = Vec::new();
+    reserve_capacity(&mut index, frame_len, &mut index_memory)?;
+    index.resize(HEADER_BYTES, 0);
+
+    let mut raw_memory = memory.spool.reserve(0)?;
+    let mut raw_block = Vec::new();
+    reserve_capacity(&mut raw_block, max_block_bytes, &mut raw_memory)?;
+
+    let needs_zstd = max_block_bytes >= MIN_ZSTD_SAVINGS_BYTES * 2;
+    let zstd_workspace = if needs_zstd {
+        Some(
+            memory
+                .retained
+                .reserve(crate::build_memory::compression::workspace_bytes()?)?,
+        )
+    } else {
+        None
+    };
+    let zstd_staging = if needs_zstd {
+        Some(memory.spool.reserve(FrameEncoder::staging_bytes())?)
+    } else {
+        None
+    };
+    let mut compressed_memory = memory.spool.reserve(0)?;
+    let mut compressed_block = Vec::new();
+    if needs_zstd {
+        reserve_capacity(
+            &mut compressed_block,
+            max_block_bytes,
+            &mut compressed_memory,
+        )?;
+    }
+
+    let file_start = *metadata_offset;
+    let blocks_start = file_start
+        .checked_add(frame_len_u64)
+        .ok_or_else(|| invalid("metadata sidecar offset overflow"))?;
+    output.seek(SeekFrom::Start(blocks_start))?;
 
     let mut frame_encoder: Option<FrameEncoder> = None;
-    let mut raw_block = Vec::new();
-    let mut compressed_blocks = Vec::new();
-    let mut entries = Vec::with_capacity(plan.len());
     let mut next_vector_ordinal = vector_ordinal_base;
-    let mut block_offset = (HEADER_BYTES + index_len) as u64;
+    let mut compressed_total = 0u64;
 
     for &(first, end, expected_len) in &plan {
-        if let Some(task) = task {
-            crate::build_control::checkpoint(task)?;
-        }
+        crate::build_control::checkpoint(task)?;
         raw_block.clear();
-        raw_block.reserve(expected_len.saturating_sub(raw_block.capacity()));
         for doc in &documents[first..end] {
             let header = doc.header();
             let ordinal = if header.embedding.is_some() {
@@ -334,74 +396,131 @@ pub(super) fn encode_segment<D: HeaderSource>(
             return Err(invalid("encoded block size disagreed with plan"));
         }
         let uncompressed_crc = crc32c(&raw_block);
-        let (codec, block_payload) = compress_block_if_worthwhile(&raw_block, &mut frame_encoder)?;
+        let codec = compress_block_into(&raw_block, &mut frame_encoder, &mut compressed_block)?;
+        let payload: &[u8] = if codec == CODEC_ZSTD {
+            &compressed_block
+        } else {
+            &raw_block
+        };
         let compressed_crc = if codec == CODEC_RAW {
             uncompressed_crc
         } else {
-            crc32c(&block_payload)
+            crc32c(payload)
         };
-        let compressed_len = checked_u32(block_payload.len())?;
+        let payload_len = payload.len() as u64;
+        compressed_total = compressed_total
+            .checked_add(payload_len)
+            .filter(|total| *total <= compressed_limit)
+            .ok_or_else(|| invalid("segment exceeds compressed metadata limit"))?;
+        output.write_all(payload)?;
+
+        let compressed_len = checked_u32(payload.len())?;
         let uncompressed_len = checked_u32(raw_block.len())?;
-        let first_id = documents[first].header().id.to_owned();
-        let last_id = documents[end - 1].header().id.to_owned();
-        entries.push(BlockEntry {
-            offset: block_offset,
-            compressed_len,
-            uncompressed_len,
-            compressed_crc,
-            uncompressed_crc,
-            document_count: checked_u32(end - first)?,
-            first_doc_index: checked_u32(first)?,
-            codec,
-            first_id,
-            last_id,
-        });
-        block_offset = block_offset
-            .checked_add(u64::from(compressed_len))
-            .ok_or_else(|| invalid("segment size overflow"))?;
-        compressed_blocks.extend_from_slice(&block_payload);
+        let first_id = documents[first].header().id;
+        let last_id = documents[end - 1].header().id;
+        index.extend_from_slice(&compressed_len.to_le_bytes());
+        index.extend_from_slice(&uncompressed_len.to_le_bytes());
+        index.extend_from_slice(&compressed_crc.to_le_bytes());
+        index.extend_from_slice(&uncompressed_crc.to_le_bytes());
+        index.extend_from_slice(&checked_u32(end - first)?.to_le_bytes());
+        index.extend_from_slice(&checked_u32(first)?.to_le_bytes());
+        index.push(codec);
+        index.extend_from_slice(&[0u8; 3]);
+        index.extend_from_slice(&checked_u32(first_id.len())?.to_le_bytes());
+        index.extend_from_slice(&checked_u32(last_id.len())?.to_le_bytes());
+        index.extend_from_slice(first_id.as_bytes());
+        index.extend_from_slice(last_id.as_bytes());
     }
 
-    let total_len = HEADER_BYTES + index_len + compressed_blocks.len();
-    if total_len as u64 > max_compressed_bytes {
-        return Err(invalid("segment exceeds compressed metadata limit"));
+    if let Some(encoder) = frame_encoder.take() {
+        let _ = encoder.close();
     }
+    drop(zstd_workspace);
+    drop(zstd_staging);
+    drop(compressed_block);
+    drop(compressed_memory);
+    drop(raw_block);
+    drop(raw_memory);
 
+    if index.len() != frame_len {
+        return Err(invalid("index disagrees with its planned length"));
+    }
     let header = Header {
-        block_count: checked_u32(entries.len())?,
+        block_count: checked_u32(plan.len())?,
         document_count: checked_u32(documents.len())?,
         index_len: checked_u32(index_len)?,
         uncompressed_len: total_uncompressed,
     };
-    let mut output = Vec::with_capacity(total_len);
-    output.extend_from_slice(&header.encode());
-    for entry in &entries {
-        output.extend_from_slice(&entry.compressed_len.to_le_bytes());
-        output.extend_from_slice(&entry.uncompressed_len.to_le_bytes());
-        output.extend_from_slice(&entry.compressed_crc.to_le_bytes());
-        output.extend_from_slice(&entry.uncompressed_crc.to_le_bytes());
-        output.extend_from_slice(&entry.document_count.to_le_bytes());
-        output.extend_from_slice(&entry.first_doc_index.to_le_bytes());
-        output.push(entry.codec);
-        output.extend_from_slice(&[0u8; 3]);
-        output.extend_from_slice(&checked_u32(entry.first_id.len())?.to_le_bytes());
-        output.extend_from_slice(&checked_u32(entry.last_id.len())?.to_le_bytes());
-        output.extend_from_slice(entry.first_id.as_bytes());
-        output.extend_from_slice(entry.last_id.as_bytes());
-    }
-    debug_assert_eq!(output.len(), HEADER_BYTES + index_len);
-    let checksum = crc32c_u64(&output[..HEADER_BYTES + index_len]);
-    output.extend_from_slice(&compressed_blocks);
-    debug_assert_eq!(output.len(), total_len);
-    Ok((output, checksum))
+    index[..HEADER_BYTES].copy_from_slice(&header.encode());
+    let checksum = crc32c_u64(&index);
+
+    let total_len = frame_len_u64
+        .checked_add(compressed_total)
+        .filter(|total| *total <= limits.max_compressed_bytes)
+        .ok_or_else(|| invalid("segment exceeds compressed metadata limit"))?;
+    let file_end = file_start
+        .checked_add(total_len)
+        .ok_or_else(|| invalid("metadata sidecar offset overflow"))?;
+    debug_assert_eq!(output.stream_position()?, file_end);
+    output.seek(SeekFrom::Start(file_start))?;
+    output.write_all(&index)?;
+    output.seek(SeekFrom::Start(file_end))?;
+    *metadata_offset = file_end;
+    drop(index);
+    drop(index_memory);
+    drop(plan);
+    drop(plan_memory);
+
+    crate::build_control::checkpoint(task)?;
+    Ok(SearchOutOfCoreRange {
+        offset: file_start,
+        length: total_len,
+        entry_count: documents.len(),
+        checksum,
+    })
 }
 
-fn compress_block_if_worthwhile(
+struct BoundedVecWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedVecWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self
+            .buf
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|total| total > self.limit)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "compressed metadata block exceeds savings gate",
+            ));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compress_block_into(
     raw: &[u8],
     encoder: &mut Option<FrameEncoder>,
-) -> Result<(u8, Vec<u8>)> {
+    compressed: &mut Vec<u8>,
+) -> Result<u8> {
     if raw.len() < MIN_ZSTD_SAVINGS_BYTES * 2 {
-        return Ok((CODEC_RAW, raw.to_vec()));
+        return Ok(CODEC_RAW);
+    }
+    let savings_cap = raw
+        .len()
+        .saturating_sub(MIN_ZSTD_SAVINGS_BYTES)
+        .min(raw.len().saturating_mul(17) / 20);
+    if savings_cap == 0 {
+        return Ok(CODEC_RAW);
     }
     if encoder.is_none() {
         *encoder = Some(
@@ -409,23 +528,28 @@ fn compress_block_if_worthwhile(
                 .map_err(|error| invalid(format!("zstd encoder init failed: {error}")))?,
         );
     }
+    compressed.clear();
     let frame_encoder = encoder.as_mut().expect("initialized above");
-    let compressed = (|| -> std::io::Result<Vec<u8>> {
-        let mut writer = frame_encoder.frame(Some(raw.len() as u64), Vec::new())?;
+    let result = (|| -> std::io::Result<()> {
+        let mut writer = frame_encoder.frame(
+            Some(raw.len() as u64),
+            BoundedVecWriter {
+                buf: compressed,
+                limit: savings_cap,
+            },
+        )?;
         writer.write_all(raw)?;
-        writer.finish()
+        writer.finish()?;
+        Ok(())
     })();
-    match compressed {
-        Ok(packed)
-            if raw.len().saturating_sub(packed.len()) >= MIN_ZSTD_SAVINGS_BYTES
-                && packed.len().saturating_mul(20) <= raw.len().saturating_mul(17) =>
-        {
-            Ok((CODEC_ZSTD, packed))
-        }
-        Ok(_) => Ok((CODEC_RAW, raw.to_vec())),
+    match result {
+        Ok(()) if compressed.len() <= savings_cap => Ok(CODEC_ZSTD),
+        Ok(()) => Ok(CODEC_RAW),
         Err(_) => {
+            // Reset the encoder after an aborted frame so the next block starts
+            // cleanly without holding two workspaces simultaneously.
             *encoder = None;
-            Ok((CODEC_RAW, raw.to_vec()))
+            Ok(CODEC_RAW)
         }
     }
 }

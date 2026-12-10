@@ -2428,6 +2428,69 @@ impl SearchOutOfCoreSegmentReader {
         )?;
         Ok(resolved)
     }
+
+    /// Opens the validated vector-segment ID index for `segment` under
+    /// `memory`, allowing one-vector-at-a-time streaming lookup without
+    /// buffering a segment-wide embedding map.
+    pub(in crate::out_of_core) fn open_external_vector_index(
+        &self,
+        segment: &SearchSegmentDescriptorEntry,
+        dimension: Option<usize>,
+        memory: &crate::build_memory::BuildMemory,
+        task: &crate::RuntimeTaskContext,
+    ) -> Result<(vector_segment::SegmentVectorIndex, u64)> {
+        let layout = self
+            .layout
+            .segments
+            .iter()
+            .find(|entry| entry.segment_id == segment.segment_id)
+            .ok_or_else(|| {
+                HawDBError::Storage(format!(
+                    "search segment {} layout entry is missing",
+                    segment.segment_id
+                ))
+            })?;
+        let range = layout.vectors;
+        let expected = vector_segment::Expected {
+            segment,
+            payload_len: range.length,
+            count: range.entry_count,
+            vector_ordinal_base: layout.vector_ordinal_base,
+            dimension: dimension.or(self.embedding_dimension),
+        };
+        let index = vector_segment::SegmentVectorIndex::open(
+            &self.vector_payload,
+            range.offset,
+            expected,
+            memory,
+            task,
+        )?;
+        Ok((index, range.offset))
+    }
+
+    pub(in crate::out_of_core) fn lookup_external_embedding(
+        &self,
+        index: &vector_segment::SegmentVectorIndex,
+        payload_offset: u64,
+        id: &str,
+        memory: &crate::build_memory::BuildMemory,
+        task: &crate::RuntimeTaskContext,
+    ) -> Result<Option<(Vec<f32>, hawdb_executor::QueryMemoryLease)>> {
+        index.lookup_embedding(
+            id,
+            &self.vector_payload,
+            payload_offset,
+            |ordinal| {
+                self.read_external_embedding_by_ordinal(ordinal, Some(task))?
+                    .ok_or_else(|| {
+                        HawDBError::Storage(format!(
+                            "missing external embedding at ordinal {ordinal}"
+                        ))
+                    })
+            },
+            memory,
+        )
+    }
 }
 
 impl SearchOutOfCoreReader {
