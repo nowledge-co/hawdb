@@ -56,6 +56,10 @@ impl<S: crate::executor::ExecutionStore> BudgetedReadSnapshot<S> {
     pub fn commit_epoch(&self) -> u64 {
         self.transaction.commit_epoch()
     }
+    /// The host read configuration this scope was opened under.
+    pub(crate) fn config(&self) -> &crate::DatabaseConfig {
+        &self.transaction.config
+    }
     pub fn usage(&self) -> ReadSnapshotUsage {
         self.usage
     }

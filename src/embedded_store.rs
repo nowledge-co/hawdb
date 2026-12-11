@@ -78,7 +78,9 @@ use resident_read::ResidentProjectionRef;
 mod handle;
 mod registered_search;
 use handle::*;
-pub use handle::{search_projection_delta_bytes, EmbeddedReadSnapshot, EmbeddedStoreHandle};
+pub use handle::{
+    search_projection_delta_bytes, EmbeddedReadLimits, EmbeddedReadSnapshot, EmbeddedStoreHandle,
+};
 use hawdb_optimizer::AdaptiveVectorBackendPolicy;
 use hawdb_qos::{
     IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeGovernorSnapshot,
@@ -222,6 +224,8 @@ mod exact_candidate_tests;
 mod out_of_core_working_memory_tests;
 #[cfg(test)]
 mod projection_id_page_tests;
+#[cfg(test)]
+mod read_limits_tests;
 
 #[cfg(test)]
 mod runtime_status_facade_tests {
