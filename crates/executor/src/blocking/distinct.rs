@@ -98,25 +98,15 @@ struct DistinctEntry {
 
 impl DistinctEntry {
     fn from_binding(ordinal: u64, schema_id: usize, binding: Binding) -> Self {
+        let retained_bytes = compact_distinct_entry_bytes(&binding);
         let values: Vec<Value> = binding.values.into_values().collect();
-        let values_bytes = std::mem::size_of::<DistinctEntry>().saturating_add(
-            values.iter().fold(0usize, |total, v| {
-                total.saturating_add(value_memory_bytes(v))
-            }),
-        );
-        let graph_bytes = binding_memory_bytes(&Binding {
-            values: BTreeMap::new(),
-            nodes: binding.nodes.clone(),
-            relationships: binding.relationships.clone(),
-        })
-        .saturating_sub(std::mem::size_of::<Binding>());
         Self {
             ordinal,
             schema_id,
             values,
             nodes: binding.nodes,
             relationships: binding.relationships,
-            retained_bytes: values_bytes.saturating_add(graph_bytes),
+            retained_bytes,
         }
     }
 
@@ -140,13 +130,27 @@ fn compact_distinct_entry_bytes(binding: &Binding) -> usize {
             total.saturating_add(value_memory_bytes(v))
         }),
     );
-    let graph_bytes = binding_memory_bytes(&Binding {
-        values: BTreeMap::new(),
-        nodes: binding.nodes.clone(),
-        relationships: binding.relationships.clone(),
-    })
+    let graph_bytes = crate::binding::binding_memory_bytes_with_parts(
+        std::iter::empty(),
+        binding
+            .nodes
+            .iter()
+            .map(|(name, node)| (name.as_str(), node)),
+        binding
+            .relationships
+            .iter()
+            .map(|(name, rel)| (name.as_str(), rel)),
+    )
     .saturating_sub(std::mem::size_of::<Binding>());
     values_bytes.saturating_add(graph_bytes)
+}
+
+fn ordered_distinct_values_bytes(values: &BTreeMap<String, Value>) -> usize {
+    crate::binding::binding_memory_bytes_with_parts(
+        values.iter().map(|(name, value)| (name.as_str(), value)),
+        std::iter::empty(),
+        std::iter::empty(),
+    )
 }
 
 /// O(1)-memory streaming distinct when upstream rows are guaranteed ordered on
@@ -192,14 +196,15 @@ pub fn stream_ordered_distinct_batches<P>(
             {
                 continue;
             }
-            let next_bytes = binding_memory_bytes(&Binding {
-                values: binding.values.clone(),
-                nodes: crate::binding::GraphSlots::new(),
-                relationships: crate::binding::GraphSlots::new(),
-            });
+            let next_bytes = ordered_distinct_values_bytes(&binding.values);
             ensure_operator_item_fits("DistinctExec", next_bytes, &tracker)?;
+            // Drop and release the previous comparison state before charging
+            // and cloning the next row so old and new copies never overlap in
+            // memory and budget refusal never clones `binding.values`.
+            last_values = None;
             if last_bytes > 0 {
                 tracker.release(last_bytes);
+                last_bytes = 0;
             }
             tracker.try_charge(next_bytes)?;
             last_values = Some(binding.values.clone());

@@ -46,10 +46,6 @@ impl<K> HashedKey<K> {
     pub(super) fn with_hash(key: K, hash: u64) -> Self {
         Self { hash, key }
     }
-
-    pub(super) fn hash(&self) -> u64 {
-        self.hash
-    }
 }
 
 struct GroupEntry<K, V> {
@@ -149,6 +145,10 @@ impl<K: Eq, V> HashGroups<K, V> {
 
     pub(super) fn get_mut(&mut self, key: &HashedKey<K>) -> Option<&mut V> {
         self.find(key).map(|index| &mut self.entries[index].value)
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.iter_mut().map(|entry| &mut entry.value)
     }
 
     fn next_capacity(&self) -> usize {

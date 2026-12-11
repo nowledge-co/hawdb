@@ -498,12 +498,14 @@ fn aggregate_count_sum_avg_distinct_deduplicates_incrementally_under_tight_budge
             label: "Event".into(),
         }),
     };
-    // Without incremental distinct dedup, 500 rows * ~160B tag = ~80 KiB exceeds
-    // this 32 KiB blocking budget and forces spill. With dedup, only 4 * 5 = 20
-    // distinct rows are retained and spill_run_count stays 0.
+    // Without incremental distinct dedup, 500 rows * ~160B tag (+ row overhead
+    // ≈ 130 KiB) exceeds this 64 KiB blocking budget and forces spill. With
+    // pre-admitted HashSet dedup, only 4 * 5 = 20 distinct rows and 12 small
+    // HashSet tables (~12 KiB < 16 KiB cache cap) are retained and
+    // spill_run_count stays 0.
     let memory = ExecutionMemoryConfig {
         query_memory_bytes: nz(4 * 1024 * 1024),
-        blocking_operator_bytes: nz(32 * 1024),
+        blocking_operator_bytes: nz(64 * 1024),
         batch_rows: nz(32),
         ..Default::default()
     };
