@@ -117,19 +117,20 @@ impl SearchOutOfCorePreparedGeneration {
     }
 
     pub fn publish(self) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.publish_inner(false).map(|(report, _)| report)
+        self.publish_inner(None, false).map(|(report, _)| report)
     }
 
-    /// Publishes this candidate and reads back the committed selector manifest
-    /// while still holding the publication lease so callers inspect the exact
-    /// generation they committed rather than a subsequent concurrent write.
-    pub(in crate::out_of_core) fn publish_and_read_manifest(
+    /// Publishes this candidate under a caller-held publication lease and reads
+    /// back the committed selector manifest before returning, keeping exclusive
+    /// ownership intact through post-publication verification.
+    pub(in crate::out_of_core) fn publish_with_held_lease(
         self,
+        lease: &mut super::super::SearchProjectionPublishLease,
     ) -> Result<(
         SearchOutOfCoreGenerationBuildReport,
         super::super::SearchOutOfCoreManifestBody,
     )> {
-        let (report, manifest) = self.publish_inner(true)?;
+        let (report, manifest) = self.publish_inner(Some(lease), true)?;
         let manifest = manifest.ok_or_else(|| {
             HawDBError::Storage(format!(
                 "published search generation {} selector missing under publish lease",
@@ -141,6 +142,7 @@ impl SearchOutOfCorePreparedGeneration {
 
     fn publish_inner(
         mut self,
+        held_lease: Option<&mut super::super::SearchProjectionPublishLease>,
         read_published_manifest: bool,
     ) -> Result<(
         SearchOutOfCoreGenerationBuildReport,
@@ -148,11 +150,22 @@ impl SearchOutOfCorePreparedGeneration {
     )> {
         let scope = io_phase::Scope::acquire(&self.writer.task_context, &self.writer.memory)?;
         scope.install(&mut self.writer);
-        let mut lease = super::super::SearchProjectionPublishLease::acquire_with_context(
-            &self.writer.root,
-            &self.writer.memory,
-            &self.writer.task_context,
-        )?;
+        let mut acquired_lease = match held_lease {
+            Some(_) => None,
+            None => Some(
+                super::super::SearchProjectionPublishLease::acquire_with_context(
+                    &self.writer.root,
+                    &self.writer.memory,
+                    &self.writer.task_context,
+                )?,
+            ),
+        };
+        let lease: &mut super::super::SearchProjectionPublishLease = match held_lease {
+            Some(lease) => lease,
+            None => acquired_lease
+                .as_mut()
+                .expect("acquired publish lease when none was supplied"),
+        };
         lease.prepare_cleanup_resources(&self.writer.memory, &self.writer.task_context)?;
         let mut actual = self.base.validate(&self.writer)?;
         self.writer.resident_snapshot = actual
@@ -195,13 +208,13 @@ impl SearchOutOfCorePreparedGeneration {
                     self.generation,
                     private_partition,
                     artifacts,
-                    &lease,
+                    lease,
                     active_manifest,
                 )?
             }
             Content::Partitioned(report) => {
                 drop(actual);
-                initial::publish(self.writer, self.base.active, report, &lease)?
+                initial::publish(self.writer, self.base.active, report, lease)?
             }
         };
         let published_manifest = if let Some((root, memory, task_context)) = post_publish_read {

@@ -115,7 +115,7 @@ impl VectorStorageMode {
 }
 
 /// Configuration for [`SearchOutOfCoreReader::migrate_storage_format`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchStorageMigrationOptions {
     /// Desired on-disk format profile for the rewritten generation.
     pub target_format: SearchOutOfCoreStorageFormat,
@@ -154,24 +154,40 @@ pub struct SearchStorageMigrationReport {
     pub migrated: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type PublishHook = Box<dyn FnOnce() -> Result<()>>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FAIL_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     static AFTER_PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn inject_migration_fail_before_publish_for_tests(enabled: bool) {
+    FAIL_BEFORE_PUBLISH.with(|flag| flag.set(enabled));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_migration_before_publish_hook_for_tests(hook: impl FnOnce() -> Result<()> + 'static) {
+    BEFORE_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(test)]
 pub(super) fn inject_fail_before_publish(enabled: bool) {
-    FAIL_BEFORE_PUBLISH.with(|flag| flag.set(enabled));
+    inject_migration_fail_before_publish_for_tests(enabled);
 }
 
 #[cfg(test)]
 pub(super) fn set_before_publish_hook(hook: impl FnOnce() -> Result<()> + 'static) {
-    BEFORE_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    set_migration_before_publish_hook_for_tests(hook);
 }
 
 #[cfg(test)]
@@ -221,34 +237,79 @@ fn manifest_artifact_bytes(manifest: &SearchOutOfCoreManifestBody) -> u64 {
 }
 
 impl SearchOutOfCoreReader {
-    /// Rewrites an existing out-of-core search projection into
-    /// `options.target_format` via an atomic staged generation publication.
+    /// Opens an out-of-core search projection after executing an opt-in,
+    /// explicitly authorized pre-startup storage format migration under
+    /// exclusive publication ownership (`SearchProjectionPublishLease`).
     ///
-    /// Hosts are expected to stop/quiesce external serving during format
-    /// migration and resume external traffic only after migration completes.
-    /// Even if another writer advances the directory concurrently, publication
-    /// is fenced to this reader's pinned generation under
-    /// `SearchProjectionPublishLease`, and the returned report is verified and
-    /// constructed strictly from the committed migration generation captured
-    /// under that same lease.
+    /// The exclusive lease is held across format detection, downgrade and
+    /// authorization checks, streamed rewrite, atomic publication, and reopened
+    /// verification before any serving reader handle is returned:
     ///
-    /// - Refuses without mutating disk when the migration would raise
-    ///   `min_reader_version` and `options.authorize_one_way_upgrade` is false.
-    /// - Returns `migrated: false` (no-op) after validating the active selector
-    ///   under `SearchProjectionPublishLease` when every active segment already
-    ///   uses `options.target_format` and there are no pending mutation runs.
-    /// - Preserves the original generation untouched if migration is
-    ///   interrupted or fails before the atomic manifest swap.
-    pub fn migrate_storage_format(
-        &self,
+    /// - Refuses newer or unsupported selector versions before mutating disk.
+    /// - Refuses format-profile downgrades (`v6 -> v5/v4`, `v5 -> v4`) before
+    ///   creating any staging directory or mutating disk.
+    /// - Returns `migrated: false` (idempotent startup no-op) when every active
+    ///   segment already uses `options.target_format` and there are no pending
+    ///   mutation runs.
+    /// - Refuses one-way upgrades (`target_min_version > previous_min_reader_version`)
+    ///   unless `options.authorize_one_way_upgrade` is `true`.
+    /// - On interruption or failure before atomic publication, fails startup
+    ///   closed, preserves the original generation intact on disk, and returns
+    ///   no serving reader handle.
+    pub fn open_with_storage_migration(
+        path: impl AsRef<Path>,
+        config: SearchOutOfCoreConfig,
+        analyzer_lexicon: crate::SearchAnalyzerLexicon,
+        lexical_source_policy: crate::SearchLexicalSourcePolicy,
         options: &SearchStorageMigrationOptions,
-    ) -> Result<SearchStorageMigrationReport> {
-        self.migrate_storage_format_with_context(options, RuntimeTaskContext::default())
+        task_context: RuntimeTaskContext,
+    ) -> Result<(Self, SearchStorageMigrationReport)> {
+        crate::build_control::checkpoint(&task_context)?;
+        let root = path.as_ref();
+        let memory = crate::build_memory::BuildMemory::new(&task_context)?;
+        let mut lease =
+            SearchProjectionPublishLease::acquire_with_context(root, &memory, &task_context)?;
+        let reader = Self::open_with_source_policy(
+            root,
+            config.clone(),
+            analyzer_lexicon.clone(),
+            lexical_source_policy,
+        )?;
+        let report =
+            reader.migrate_storage_format_under_lease(options, &mut lease, task_context)?;
+        if !report.migrated {
+            drop(lease);
+            return Ok((reader, report));
+        }
+        drop(reader);
+        let verified =
+            Self::open_with_source_policy(root, config, analyzer_lexicon, lexical_source_policy)?;
+        if verified.manifest.generation != report.new_generation
+            || verified.manifest.document_count != report.document_count
+            || verified.manifest.min_reader_version != report.new_min_reader_version
+        {
+            return Err(HawDBError::Storage(format!(
+                "reopened migrated search generation {} (docs={}, v{}) disagrees with committed migration {} (docs={}, v{})",
+                verified.manifest.generation,
+                verified.manifest.document_count,
+                verified.manifest.min_reader_version,
+                report.new_generation,
+                report.document_count,
+                report.new_min_reader_version,
+            )));
+        }
+        drop(lease);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook()?;
+        }
+        Ok((verified, report))
     }
 
-    pub fn migrate_storage_format_with_context(
+    fn migrate_storage_format_under_lease(
         &self,
         options: &SearchStorageMigrationOptions,
+        lease: &mut SearchProjectionPublishLease,
         task_context: RuntimeTaskContext,
     ) -> Result<SearchStorageMigrationReport> {
         crate::build_control::checkpoint(&task_context)?;
@@ -276,15 +337,6 @@ impl SearchOutOfCoreReader {
                     && segment.vector_storage == target.vector_storage_mode()
             });
         if already_migrated {
-            // Fence even the no-op path to the active selector under
-            // publication authority so a stale reader (e.g. a v5 reader after a
-            // concurrent writer already advanced or upgraded to v6) never
-            // reports a spurious no-op success.
-            SearchOutOfCoreGenerationWriter::verify_active_manifest_under_publish_lease(
-                &self.root,
-                &self.manifest,
-                &task_context,
-            )?;
             return Ok(SearchStorageMigrationReport {
                 previous_min_reader_version,
                 new_min_reader_version: previous_min_reader_version,
@@ -334,8 +386,7 @@ impl SearchOutOfCoreReader {
         )?
         .with_storage_format(target);
         // Fence both preparation and final selector publication to this
-        // reader's pinned generation so concurrent updates cannot be silently
-        // overwritten by a stale migration.
+        // reader's pinned generation under the caller-held exclusive lease.
         writer.expect_active_generation(previous_generation);
         // Pin the upgraded storage profile's minimum reader version (`v5` for
         // `MetadataBlocks`, `v6` for `CompactDeduplicated`). For `Compatible`
@@ -363,14 +414,14 @@ impl SearchOutOfCoreReader {
             )));
         }
 
-        let prepared = writer.prepare_publication()?;
+        let prepared = writer.prepare_publication_with_held_lease(lease)?;
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = BEFORE_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook()?;
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if FAIL_BEFORE_PUBLISH.with(|flag| flag.replace(false)) {
             drop(prepared);
             return Err(HawDBError::Storage(
@@ -378,12 +429,7 @@ impl SearchOutOfCoreReader {
             ));
         }
 
-        let (report, published_manifest) = prepared.publish_and_read_manifest()?;
-
-        #[cfg(test)]
-        if let Some(hook) = AFTER_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
-            hook()?;
-        }
+        let (report, published_manifest) = prepared.publish_with_held_lease(lease)?;
 
         if published_manifest.generation != report.generation {
             return Err(HawDBError::Storage(format!(

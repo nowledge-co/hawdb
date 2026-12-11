@@ -108,6 +108,11 @@ mod out_of_core;
 pub use out_of_core::manifest_limit::test_override::{
     override_out_of_core_manifest_limit_for_tests, SearchManifestLimitOverride,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use out_of_core::{
+    inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
+};
 mod projection_catch_up;
 mod projection_delta_contracts;
 #[doc(hidden)]

@@ -81,6 +81,28 @@ fn sample_documents(count: usize, dim: usize) -> Vec<SearchDocument> {
         .collect()
 }
 
+fn open_migrated(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    open_migrated_with_context(root, options, RuntimeTaskContext::default())
+}
+
+fn open_migrated_with_context(
+    root: &Path,
+    options: &SearchStorageMigrationOptions,
+    task: RuntimeTaskContext,
+) -> Result<(SearchOutOfCoreReader, SearchStorageMigrationReport)> {
+    SearchOutOfCoreReader::open_with_storage_migration(
+        root,
+        SearchOutOfCoreConfig::default(),
+        crate::SearchAnalyzerLexicon::default(),
+        crate::SearchLexicalSourcePolicy::default(),
+        options,
+        task,
+    )
+}
+
 fn build_projection(
     root: &Path,
     docs: &[SearchDocument],
@@ -453,12 +475,14 @@ fn migration_refuses_without_authorization_and_refuses_future_versions() {
     let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
 
     // Unauthorized one-way upgrade must fail without touching disk.
-    let err = reader
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+    let err = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             false,
-        ))
-        .unwrap_err();
+        ),
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("authorize_one_way_upgrade"),
         "unexpected error: {err:?}"
@@ -516,10 +540,13 @@ fn authorized_migration_preserves_all_data_and_survives_interruption() {
 
     // 1. Interrupted migration must fail closed and leave original generation intact.
     inject_fail_before_publish(true);
-    let interrupted = reader.migrate_storage_format(&SearchStorageMigrationOptions::new(
-        SearchOutOfCoreStorageFormat::CompactDeduplicated,
-        true,
-    ));
+    let interrupted = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    );
     assert!(interrupted.is_err());
 
     let after_interrupt = SearchOutOfCoreReader::open(&dir.0).unwrap();
@@ -535,12 +562,14 @@ fn authorized_migration_preserves_all_data_and_survives_interruption() {
     );
 
     // 2. Retry authorized migration to CompactDeduplicated succeeds and shrinks disk.
-    let report = after_interrupt
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+    let (migrated, report) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
-        ))
-        .unwrap();
+        ),
+    )
+    .unwrap();
     assert!(report.migrated);
     assert_eq!(report.previous_min_reader_version, 3);
     assert_eq!(
@@ -556,8 +585,7 @@ fn authorized_migration_preserves_all_data_and_survives_interruption() {
         report.new_disk_bytes
     );
 
-    // 3. Reopened migrated projection preserves every document, vector, and query result.
-    let migrated = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    // 3. Returned migrated projection preserves every document, vector, and query result.
     assert_eq!(
         migrated.manifest.min_reader_version,
         manifest_version::COMPACT_VECTOR_STORAGE_VERSION
@@ -580,12 +608,14 @@ fn authorized_migration_preserves_all_data_and_survives_interruption() {
     assert_eq!(hits.result.hits[0].id, docs[5].id);
 
     // 4. Re-running migration when already at target format is a no-op.
-    let noop = migrated
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+    let (_, noop) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
-        ))
-        .unwrap();
+        ),
+    )
+    .unwrap();
     assert!(!noop.migrated);
     assert_eq!(noop.previous_generation, noop.new_generation);
 }
@@ -720,13 +750,11 @@ fn migration_rejects_format_downgrades_with_and_without_mutations() {
             mutator.delete(&docs[0].id).unwrap();
             mutator.finish().unwrap();
         }
-        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
         let before_entries = root_entry_names(&dir.0);
         let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
 
         for target in lower_targets {
-            let err = reader
-                .migrate_storage_format(&SearchStorageMigrationOptions::new(target, true))
+            let err = open_migrated(&dir.0, &SearchStorageMigrationOptions::new(target, true))
                 .unwrap_err();
             assert!(
                 err.to_string().contains("cannot downgrade"),
@@ -747,16 +775,17 @@ fn migration_rejects_format_downgrades_with_and_without_mutations() {
         // Same-format migration with pending mutation runs must still succeed
         // (compacting away the mutation run while keeping the format version).
         if add_mutation {
-            let report = reader
-                .migrate_storage_format(&SearchStorageMigrationOptions::new(source_format, true))
-                .unwrap();
+            let (reopened, report) = open_migrated(
+                &dir.0,
+                &SearchStorageMigrationOptions::new(source_format, true),
+            )
+            .unwrap();
             assert!(report.migrated);
             assert_eq!(report.document_count, docs.len() - 1);
             assert_eq!(
                 report.new_min_reader_version,
                 source_format.min_reader_version()
             );
-            let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
             assert!(reopened.manifest.mutation_runs.is_empty());
             let remaining_ids: Vec<String> = docs[1..].iter().map(|d| d.id.clone()).collect();
             assert_documents_bit_exact(
@@ -832,12 +861,11 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
     let before_entries = root_entry_names(&dir.0);
     let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
 
-    let noop = reader
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::Compatible,
-            false,
-        ))
-        .unwrap();
+    let (_, noop) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
+    )
+    .unwrap();
     assert!(!noop.migrated);
     assert_eq!(
         noop.previous_min_reader_version,
@@ -874,12 +902,11 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
     }
     let mutated = SearchOutOfCoreReader::open(&dir.0).unwrap();
     assert!(!mutated.manifest.mutation_runs.is_empty());
-    let migrated_v4 = mutated
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::Compatible,
-            false,
-        ))
-        .unwrap();
+    let (reopened, migrated_v4) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
+    )
+    .unwrap();
     assert!(migrated_v4.migrated);
     assert_eq!(migrated_v4.document_count, 2);
     assert_eq!(
@@ -897,7 +924,6 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
         v4_decoded.min_reader_version,
         manifest_version::VALUE_SUMMARY_VERSION
     );
-    let reopened = SearchOutOfCoreReader::open(&dir.0).unwrap();
     assert!(reopened.manifest.mutation_runs.is_empty());
     assert!(reopened
         .manifest
@@ -1012,12 +1038,11 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
         deleted_reader.manifest.min_reader_version,
         manifest_version::VALUE_SUMMARY_VERSION
     );
-    let compacted = deleted_reader
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::Compatible,
-            false,
-        ))
-        .unwrap();
+    let (reopened_deleted, compacted) = open_migrated(
+        &dir_deleted.0,
+        &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
+    )
+    .unwrap();
     assert!(compacted.migrated);
     assert_eq!(compacted.document_count, 1);
     assert_eq!(
@@ -1028,7 +1053,6 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
         compacted.new_min_reader_version,
         manifest_version::CONTENT_BLOCKS_VERSION
     );
-    let reopened_deleted = SearchOutOfCoreReader::open(&dir_deleted.0).unwrap();
     assert!(reopened_deleted.manifest.mutation_runs.is_empty());
     assert_eq!(
         reopened_deleted.manifest.min_reader_version,
@@ -1044,31 +1068,59 @@ fn v4_compatible_migration_follows_value_summary_contract_without_downgrade_refu
 }
 
 #[test]
-fn migration_noop_fences_stale_reader_against_ordinary_advancement_and_profile_upgrade() {
+fn startup_migration_enforces_exclusive_publish_lease_and_rejects_future_selector() {
     let docs = sample_documents(12, 16);
-    let dir = TempDir::new("mig-noop-fence");
+    let dir = TempDir::new("mig-exclusive-lease");
     build_projection(
         &dir.0,
         &docs,
-        SearchOutOfCoreStorageFormat::MetadataBlocks,
+        SearchOutOfCoreStorageFormat::Compatible,
         None,
     );
 
-    // Stale v5 reader opened at generation 1 (clean MetadataBlocks: locally
-    // satisfies `already_migrated == true` for target MetadataBlocks).
-    let stale_v5 = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    // 1. Holding `SearchProjectionPublishLease` externally must cause
+    //    `open_with_storage_migration` to fail immediately with `ProjectionBusy`
+    //    without touching disk (both for an upgrade and for a no-op target).
+    let before_entries = root_entry_names(&dir.0);
+    let before_selector = std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
+    {
+        let _held = SearchProjectionPublishLease::acquire(&dir.0).unwrap();
+        let upgrade_err = open_migrated(
+            &dir.0,
+            &SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(upgrade_err, HawDBError::ProjectionBusy),
+            "held publish lease must reject startup migration with ProjectionBusy, got {upgrade_err:?}"
+        );
+        let noop_err = open_migrated(
+            &dir.0,
+            &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::Compatible, false),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(noop_err, HawDBError::ProjectionBusy),
+            "held publish lease must reject even no-op startup migration with ProjectionBusy, got {noop_err:?}"
+        );
+    }
     assert_eq!(
-        stale_v5.manifest.min_reader_version,
-        manifest_version::METADATA_BLOCKS_VERSION
+        std::fs::read(dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap(),
+        before_selector
     );
+    assert_eq!(root_entry_names(&dir.0), before_entries);
 
-    // 1. Ordinary advancement to generation 2 (still MetadataBlocks): calling
-    //    `migrate_storage_format(MetadataBlocks)` on the stale reader must fail
-    //    with `TransactionConflict` rather than returning a spurious no-op.
+    // 2. While `open_with_storage_migration` is actively running (paused right
+    //    before atomic selector swap), concurrent writers, compactions, and a
+    //    second startup migration must all be rejected with `ProjectionBusy`.
+    let concurrent_root = dir.0.clone();
     let extra_doc = SearchDocument {
         id: "memory:9001".to_string(),
-        title: "Delta After Stale Open".to_string(),
-        content: "delta body".to_string(),
+        title: "Concurrent Delta Blocked".to_string(),
+        content: "must not publish during startup migration".to_string(),
         embedding: Some(vec![0.25; 16]),
         metadata: BTreeMap::from([
             ("kind".into(), "memory".into()),
@@ -1076,84 +1128,61 @@ fn migration_noop_fences_stale_reader_against_ordinary_advancement_and_profile_u
             ("space_id".into(), "alpha".into()),
         ]),
     };
-    SearchOutOfCoreGenerationWriter::prepare_delta(
-        &stale_v5,
-        crate::SearchProjectionDelta {
-            upserts: vec![doc_to_row(&extra_doc)],
-            source_graph_commit_epoch: Some(20),
-            ..Default::default()
-        },
-        SearchOutOfCoreGenerationBuildOptions {
-            vector_backend: None,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .finish()
-    .unwrap();
-
-    let err = stale_v5
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::MetadataBlocks,
-            false,
-        ))
+    set_before_publish_hook(move || {
+        let second_open = open_migrated(
+            &concurrent_root,
+            &SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ),
+        )
         .unwrap_err();
-    assert!(
-        matches!(err, HawDBError::TransactionConflict { .. }),
-        "stale v5 no-op reader after ordinary delta must fail with TransactionConflict, got {err:?}"
-    );
+        assert!(
+            matches!(second_open, HawDBError::ProjectionBusy),
+            "second startup migration while lease is held must return ProjectionBusy, got {second_open:?}"
+        );
 
-    // 2. Higher-profile upgrade: open a clean v5 reader at generation 2, then
-    //    upgrade the active directory to v6 (`CompactDeduplicated`) at
-    //    generation 3. Calling `migrate_storage_format(MetadataBlocks)` on the
-    //    stale v5 reader must fail with `TransactionConflict`, and reopening a
-    //    fresh v6 reader must refuse `v6 -> v5` as a downgrade.
-    let stale_v5_pre_upgrade = SearchOutOfCoreReader::open(&dir.0).unwrap();
-    assert_eq!(
-        stale_v5_pre_upgrade.manifest.min_reader_version,
-        manifest_version::METADATA_BLOCKS_VERSION
-    );
-    assert!(stale_v5_pre_upgrade.manifest.mutation_runs.is_empty());
+        let reader = SearchOutOfCoreReader::open(&concurrent_root)?;
+        let delta_err = SearchOutOfCoreGenerationWriter::prepare_delta(
+            &reader,
+            crate::SearchProjectionDelta {
+                upserts: vec![doc_to_row(&extra_doc)],
+                source_graph_commit_epoch: Some(20),
+                ..Default::default()
+            },
+            SearchOutOfCoreGenerationBuildOptions {
+                vector_backend: None,
+                ..Default::default()
+            },
+        )?
+        .finish()
+        .unwrap_err();
+        assert!(
+            matches!(delta_err, HawDBError::ProjectionBusy),
+            "concurrent delta publication during startup migration must return ProjectionBusy, got {delta_err:?}"
+        );
+        Ok(())
+    });
 
-    let upgrade_report = stale_v5_pre_upgrade
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+    let (migrated, report) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
-        ))
-        .unwrap();
-    assert!(upgrade_report.migrated);
+        ),
+    )
+    .unwrap();
+    assert!(report.migrated);
     assert_eq!(
-        upgrade_report.new_min_reader_version,
+        migrated.manifest.min_reader_version,
         manifest_version::COMPACT_VECTOR_STORAGE_VERSION
     );
 
-    let err = stale_v5_pre_upgrade
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::MetadataBlocks,
-            false,
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(err, HawDBError::TransactionConflict { .. }),
-        "stale v5 no-op reader after concurrent upgrade to v6 must fail with TransactionConflict, got {err:?}"
-    );
-
-    let fresh_v6 = SearchOutOfCoreReader::open(&dir.0).unwrap();
-    let downgrade_err = fresh_v6
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::MetadataBlocks,
-            true,
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(downgrade_err, HawDBError::Execution(ref message) if message.contains("cannot downgrade")),
-        "fresh v6 reader must refuse v6 -> v5 migration as a downgrade, got {downgrade_err:?}"
-    );
-
     // 3. Active selector upgraded by a newer HawDB binary (`min_reader_version = 99`):
-    //    stale no-op reader must surface `UnsupportedStorageFormat`.
+    //    startup migration must refuse with `UnsupportedStorageFormat` before
+    //    mutating disk.
     let selector_path = dir.0.join(OUT_OF_CORE_MANIFEST_FILE);
-    let mut future_body = fresh_v6.manifest.clone();
+    let mut future_body = migrated.manifest.clone();
     future_body.min_reader_version = 99;
     future_body.format_version = 99;
     let body_bytes = serde_json::to_vec(&future_body).unwrap();
@@ -1162,15 +1191,17 @@ fn migration_noop_fences_stale_reader_against_ordinary_advancement_and_profile_u
         checksum: checksum_bytes(&body_bytes),
     };
     std::fs::write(&selector_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
-    let future_err = stale_v5_pre_upgrade
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::MetadataBlocks,
-            false,
-        ))
-        .unwrap_err();
+    let future_err = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+    )
+    .unwrap_err();
     assert!(
         matches!(future_err, HawDBError::UnsupportedStorageFormat(_)),
-        "stale no-op reader over future selector must return UnsupportedStorageFormat, got {future_err:?}"
+        "startup migration over future selector must return UnsupportedStorageFormat, got {future_err:?}"
     );
 }
 
@@ -1231,12 +1262,14 @@ fn migration_reports_committed_generation_even_when_n_plus_2_publishes_after_com
             Ok(())
         });
 
-        let report = reader
-            .migrate_storage_format(&SearchStorageMigrationOptions::new(
+        let (_, report) = open_migrated(
+            &dir.0,
+            &SearchStorageMigrationOptions::new(
                 SearchOutOfCoreStorageFormat::CompactDeduplicated,
                 true,
-            ))
-            .expect("committed migration N+1 must succeed even when N+2 changes document count");
+            ),
+        )
+        .expect("committed migration N+1 must succeed even when N+2 changes document count");
         let (n_plus_1_gen, n_plus_1_bytes) = observed_n_plus_1
             .lock()
             .unwrap()
@@ -1285,10 +1318,13 @@ fn migration_reports_committed_generation_even_when_n_plus_2_publishes_after_com
                 committed.manifest.generation,
                 manifest_artifact_bytes(&committed.manifest),
             ));
-            let upgrade = committed.migrate_storage_format(&SearchStorageMigrationOptions::new(
-                SearchOutOfCoreStorageFormat::CompactDeduplicated,
-                true,
-            ))?;
+            let (_, upgrade) = open_migrated(
+                &root_for_hook,
+                &SearchStorageMigrationOptions::new(
+                    SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                    true,
+                ),
+            )?;
             assert!(upgrade.migrated);
             assert_eq!(
                 upgrade.new_min_reader_version,
@@ -1297,12 +1333,11 @@ fn migration_reports_committed_generation_even_when_n_plus_2_publishes_after_com
             Ok(())
         });
 
-        let report = reader
-            .migrate_storage_format(&SearchStorageMigrationOptions::new(
-                SearchOutOfCoreStorageFormat::MetadataBlocks,
-                true,
-            ))
-            .expect("committed v3 -> v5 migration N+1 must report N+1 consistently");
+        let (_, report) = open_migrated(
+            &dir.0,
+            &SearchStorageMigrationOptions::new(SearchOutOfCoreStorageFormat::MetadataBlocks, true),
+        )
+        .expect("committed v3 -> v5 migration N+1 must report N+1 consistently");
         let (n_plus_1_gen, n_plus_1_bytes) = observed_n_plus_1
             .lock()
             .unwrap()
@@ -1333,9 +1368,9 @@ fn migration_reports_committed_generation_even_when_n_plus_2_publishes_after_com
 }
 
 #[test]
-fn migration_fences_stale_reader_and_concurrent_equal_count_publication() {
+fn startup_migration_failure_before_swap_leaves_latest_generation_intact_and_retries() {
     let mut docs = sample_documents(24, 32);
-    let dir = TempDir::new("mig-fence");
+    let dir = TempDir::new("mig-interrupt-retry");
     build_projection(
         &dir.0,
         &docs,
@@ -1343,116 +1378,60 @@ fn migration_fences_stale_reader_and_concurrent_equal_count_publication() {
         None,
     );
 
-    // 1. Stale reader: advance active generation N -> N+1 with an
-    //    equal-document-count update, then attempt migration from reader N.
-    let stale_reader =
-        SearchOutOfCoreReader::open_with_config(&dir.0, SearchOutOfCoreConfig::default()).unwrap();
-    let gen_n = stale_reader.manifest.generation;
+    let initial = SearchOutOfCoreReader::open(&dir.0).unwrap();
+    let gen_n = initial.manifest.generation;
 
-    let mut updated_doc_1 = docs[0].clone();
-    updated_doc_1.title = "Updated Title Gen N+1".to_string();
-    updated_doc_1.content = "Updated content committed to generation N+1".to_string();
+    let mut updated_doc = docs[0].clone();
+    updated_doc.title = "Updated Title Gen N+1".to_string();
+    updated_doc.content = "Updated content committed to generation N+1".to_string();
     {
         let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
-            &stale_reader,
+            &initial,
             SearchOutOfCoreGenerationBuildOptions::default(),
         )
         .unwrap();
-        upsert_document(&mut mutator, updated_doc_1.clone()).unwrap();
+        upsert_document(&mut mutator, updated_doc.clone()).unwrap();
         mutator.finish().unwrap();
     }
-    docs[0] = updated_doc_1.clone();
-    let gen_n1_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
-    assert_eq!(gen_n1_reader.manifest.generation, gen_n + 1);
-    assert_eq!(gen_n1_reader.manifest.document_count, docs.len());
-
-    let stale_err = stale_reader
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::MetadataBlocks,
-            true,
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(stale_err, HawDBError::TransactionConflict { .. }),
-        "stale-reader migration must fail with TransactionConflict, got: {stale_err:?}"
-    );
-    let after_stale = SearchOutOfCoreReader::open(&dir.0).unwrap();
-    assert_eq!(after_stale.manifest.generation, gen_n + 1);
-    assert_eq!(
-        after_stale
-            .hydrate_documents(&[docs[0].id.clone()])
-            .unwrap()
-            .documents[0]
-            .title,
-        "Updated Title Gen N+1"
-    );
-
-    // 2. Concurrent publication racing between prepare_publication() and
-    //    publish() with an equal-document-count update: must refuse under the
-    //    publication lease without losing the concurrent update.
-    let mut updated_doc_2 = docs[1].clone();
-    updated_doc_2.title = "Concurrent Update Gen N+2".to_string();
-    updated_doc_2.content = "Committed while migration was staged".to_string();
-    let concurrent_root = dir.0.clone();
-    let concurrent_doc = updated_doc_2.clone();
-    set_before_publish_hook(move || {
-        let current = SearchOutOfCoreReader::open(&concurrent_root)?;
-        let mut mutator = SearchOutOfCoreGenerationWriter::prepare_streamed_delta(
-            &current,
-            SearchOutOfCoreGenerationBuildOptions::default(),
-        )?;
-        upsert_document(&mut mutator, concurrent_doc)?;
-        mutator.finish()?;
-        Ok(())
-    });
-
-    let race_err = after_stale
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
-            SearchOutOfCoreStorageFormat::CompactDeduplicated,
-            true,
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(race_err, HawDBError::TransactionConflict { .. }),
-        "concurrent publication race must fail with TransactionConflict, got: {race_err:?}"
-    );
-    docs[1] = updated_doc_2;
-
-    let after_race = SearchOutOfCoreReader::open(&dir.0).unwrap();
-    assert_eq!(after_race.manifest.generation, gen_n + 2);
-    assert_eq!(after_race.manifest.document_count, docs.len());
+    docs[0] = updated_doc;
     let all_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
-    assert_documents_bit_exact(
-        &after_race.hydrate_documents(&all_ids).unwrap().documents,
-        &docs,
-    );
 
-    // 3. Failure before selector swap leaves generation N+2 intact and cleans
+    // 1. Failure before selector swap leaves generation N+1 intact and cleans
     //    up its private staging directory.
-    let before_interrupt_entries = root_entry_names(&dir.0);
+    let before_interrupt_entries: Vec<String> = root_entry_names(&dir.0)
+        .into_iter()
+        .filter(|name| name != ".search_projection.publish.lock")
+        .collect();
     inject_fail_before_publish(true);
-    let interrupt_err = after_race
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+    let interrupt_err = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
-        ))
-        .unwrap_err();
+        ),
+    )
+    .unwrap_err();
     assert!(interrupt_err.to_string().contains("injected migration"));
-    assert_eq!(root_entry_names(&dir.0), before_interrupt_entries);
+    let after_interrupt_entries: Vec<String> = root_entry_names(&dir.0)
+        .into_iter()
+        .filter(|name| name != ".search_projection.publish.lock")
+        .collect();
+    assert_eq!(after_interrupt_entries, before_interrupt_entries);
 
-    // 4. Retrying on the fresh reader at N+2 succeeds and preserves both
-    //    equal-count updates in the migrated generation.
-    let report = after_race
-        .migrate_storage_format(&SearchStorageMigrationOptions::new(
+    // 2. Retrying startup migration succeeds and preserves the equal-count
+    //    update in the migrated generation.
+    let (final_reader, report) = open_migrated(
+        &dir.0,
+        &SearchStorageMigrationOptions::new(
             SearchOutOfCoreStorageFormat::CompactDeduplicated,
             true,
-        ))
-        .unwrap();
+        ),
+    )
+    .unwrap();
     assert!(report.migrated);
-    assert_eq!(report.previous_generation, gen_n + 2);
-    assert_eq!(report.new_generation, gen_n + 3);
+    assert_eq!(report.previous_generation, gen_n + 1);
+    assert_eq!(report.new_generation, gen_n + 2);
     assert_eq!(report.document_count, docs.len());
-    let final_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
     assert_documents_bit_exact(
         &final_reader.hydrate_documents(&all_ids).unwrap().documents,
         &docs,
@@ -1530,21 +1509,20 @@ fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() 
         SearchOutOfCoreStorageFormat::Compatible,
         None,
     );
-    let reader = SearchOutOfCoreReader::open(&mig_dir.0).unwrap();
     let before_entries = root_entry_names(&mig_dir.0);
     let before_selector = std::fs::read(mig_dir.0.join(OUT_OF_CORE_MANIFEST_FILE)).unwrap();
 
     let tight_mig_task = RuntimeTaskContext::default()
         .with_memory_reservation(RuntimeMemoryReservation::new(64 * 1024, 0));
-    let mig_err = reader
-        .migrate_storage_format_with_context(
-            &SearchStorageMigrationOptions::new(
-                SearchOutOfCoreStorageFormat::CompactDeduplicated,
-                true,
-            ),
-            tight_mig_task,
-        )
-        .unwrap_err();
+    let mig_err = open_migrated_with_context(
+        &mig_dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+        tight_mig_task,
+    )
+    .unwrap_err();
     assert!(
         matches!(
             mig_err,
@@ -1565,17 +1543,16 @@ fn compact_build_and_migration_enforce_admitted_memory_and_clean_up_for_retry() 
     // Retry with an adequate budget succeeds and preserves all documents bit-for-bit.
     let retry_task = RuntimeTaskContext::default()
         .with_memory_reservation(RuntimeMemoryReservation::new(32 * 1024 * 1024, 0));
-    let report = reader
-        .migrate_storage_format_with_context(
-            &SearchStorageMigrationOptions::new(
-                SearchOutOfCoreStorageFormat::CompactDeduplicated,
-                true,
-            ),
-            retry_task,
-        )
-        .unwrap();
+    let (migrated, report) = open_migrated_with_context(
+        &mig_dir.0,
+        &SearchStorageMigrationOptions::new(
+            SearchOutOfCoreStorageFormat::CompactDeduplicated,
+            true,
+        ),
+        retry_task,
+    )
+    .unwrap();
     assert!(report.migrated);
-    let migrated = SearchOutOfCoreReader::open(&mig_dir.0).unwrap();
     let all_ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
     assert_documents_bit_exact(
         &migrated.hydrate_documents(&all_ids).unwrap().documents,
@@ -1669,14 +1646,10 @@ fn upgraded_v6_and_v5_profiles_survive_ordinary_writes_compaction_and_reopen() {
             backend,
         );
 
-        // 1. Authorized migration upgrades legacy v3 -> target (v5 or v6).
-        let base_reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
-        let migrated_report = base_reader
-            .migrate_storage_format(&SearchStorageMigrationOptions::new(target, true))
-            .unwrap();
+        // 1. Authorized startup migration upgrades legacy v3 -> target (v5 or v6).
+        let (reader, migrated_report) =
+            open_migrated(&dir.0, &SearchStorageMigrationOptions::new(target, true)).unwrap();
         assert!(migrated_report.migrated);
-
-        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
         assert_all_segments_use_format(&reader, target, "after migration");
 
         // 2. Ordinary incremental delta append (`prepare_delta` with default
@@ -2156,13 +2129,16 @@ fn realistic_paired_format_measurement() {
         );
 
         if format == SearchOutOfCoreStorageFormat::Compatible {
+            drop(reader);
             let mig_start = Instant::now();
-            let mig_report = reader
-                .migrate_storage_format(&SearchStorageMigrationOptions::new(
+            let (_, mig_report) = open_migrated(
+                &dir.0,
+                &SearchStorageMigrationOptions::new(
                     SearchOutOfCoreStorageFormat::CompactDeduplicated,
                     true,
-                ))
-                .unwrap();
+                ),
+            )
+            .unwrap();
             let mig_ms = mig_start.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
                 "PHASE_C_MIGRATION docs={doc_count} dim={dim} \

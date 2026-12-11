@@ -691,6 +691,17 @@ impl EmbeddedStoreHandle {
             .storage_handle_poisoned()
     }
 
+    /// Outcome of an opt-in pre-ready startup search storage format migration
+    /// executed during open, if requested on [`EmbeddedStoreOpenOptions`].
+    pub fn startup_search_storage_migration_report(
+        &self,
+    ) -> Result<Option<crate::SearchStorageMigrationReport>> {
+        Ok(self
+            .read_store()?
+            .startup_search_storage_migration_report()
+            .cloned())
+    }
+
     /// Reports the admitted facade contract. Production hosts must bind this
     /// report to their long-lived runtime identity before using it as evidence.
     pub fn serving_path_readiness(&self) -> EmbeddedServingPathReadiness {

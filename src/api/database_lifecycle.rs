@@ -387,6 +387,15 @@ impl Database {
         &self.config
     }
 
+    /// Suspends automatic checkpoint background work across a pre-ready startup
+    /// maintenance boundary (such as an authorized search storage format
+    /// migration) before branch admission can arm the background worker.
+    pub(crate) fn suspend_automatic_checkpoint_for_startup(
+        &self,
+    ) -> Result<super::automatic_checkpoint::Suspension> {
+        self.runtime.suspend_automatic_checkpoint_for_startup()
+    }
+
     /// Engine-owned descriptors and reservations shared by this canonical project.
     pub fn file_descriptor_metrics(
         &self,

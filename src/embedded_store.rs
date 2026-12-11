@@ -324,6 +324,7 @@ pub struct EmbeddedStoreOpenOptions {
     /// See [`Self::with_externally_owned_search_kinds_reset`].
     pub externally_owned_search_kinds_reset: bool,
     pub(crate) relational_only_v9_recovery: bool,
+    pub(crate) search_storage_format_migration: Option<crate::SearchStorageMigrationOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +390,7 @@ impl EmbeddedStoreOpenOptions {
             externally_owned_search_kinds: BTreeSet::new(),
             externally_owned_search_kinds_reset: false,
             relational_only_v9_recovery: false,
+            search_storage_format_migration: None,
         }
     }
 
@@ -432,6 +434,7 @@ impl EmbeddedStoreOpenOptions {
             externally_owned_search_kinds: BTreeSet::new(),
             externally_owned_search_kinds_reset: false,
             relational_only_v9_recovery: false,
+            search_storage_format_migration: None,
         }
     }
 
@@ -458,7 +461,23 @@ impl EmbeddedStoreOpenOptions {
             externally_owned_search_kinds: BTreeSet::new(),
             externally_owned_search_kinds_reset: false,
             relational_only_v9_recovery: false,
+            search_storage_format_migration: None,
         }
+    }
+
+    /// Requests an opt-in, explicitly authorized out-of-core search storage
+    /// format migration during pre-ready startup before any serving handle is
+    /// exposed or background maintenance runs.
+    ///
+    /// Requires a writable `IncrementalMaintenance` search projection. Leaving
+    /// this unset (the default) preserves existing `Compatible` behavior
+    /// without rewriting the search projection at startup.
+    pub fn with_search_storage_format_migration(
+        mut self,
+        options: crate::SearchStorageMigrationOptions,
+    ) -> Self {
+        self.search_storage_format_migration = Some(options);
+        self
     }
 
     pub fn with_compressed_vector_search_mode(mut self, mode: CompressedVectorSearchMode) -> Self {
@@ -720,6 +739,27 @@ impl EmbeddedStoreOpenOptions {
             return Err(HawDBError::Semantic(
                 "search_range_read_config requires search_projection_path".to_string(),
             ));
+        }
+        if self.search_storage_format_migration.is_some() {
+            if self.search_projection_path.is_none() {
+                return Err(HawDBError::Semantic(
+                    "search storage format migration requires search_projection_path".into(),
+                ));
+            }
+            if matches!(self.mode, GraphMode::ShadowReadOnly) {
+                return Err(HawDBError::Semantic(
+                    "search storage format migration requires a writable store mode".into(),
+                ));
+            }
+            if !matches!(
+                self.search_projection_open_mode,
+                SearchProjectionOpenMode::IncrementalMaintenance(_)
+            ) {
+                return Err(HawDBError::Semantic(
+                    "search storage format migration applies only to incremental out-of-core search maintenance"
+                        .into(),
+                ));
+            }
         }
         let mut schema_owners = BTreeSet::new();
         for registry in &self.system_schema_registries {
@@ -2328,6 +2368,9 @@ pub struct EmbeddedStore {
     /// The latest failed incremental reader refresh, cleared by a successful
     /// one; the previous reader keeps serving meanwhile (#2117).
     search_projection_refresh_failure: Option<SearchProjectionRefreshFailure>,
+    /// Outcome of an opt-in pre-ready startup search storage format migration,
+    /// populated only when configured on `EmbeddedStoreOpenOptions`.
+    startup_search_storage_migration_report: Option<crate::SearchStorageMigrationReport>,
 }
 
 /// Validates the host's declared non-projection relational tables.
@@ -2391,6 +2434,7 @@ impl EmbeddedStore {
             externally_owned_search_kinds_recorded: false,
             search_projection_path: None,
             search_projection_refresh_failure: None,
+            startup_search_storage_migration_report: None,
         }
     }
 
@@ -2409,6 +2453,7 @@ impl EmbeddedStore {
             externally_owned_search_kinds_recorded: false,
             search_projection_path: None,
             search_projection_refresh_failure: None,
+            startup_search_storage_migration_report: None,
         }
     }
 
@@ -2576,6 +2621,19 @@ impl EmbeddedStore {
             graph_config,
             runtime_governor,
         )?;
+        // Suspend automatic checkpoint background work BEFORE branch admission
+        // (`commit_epoch()`) when a pre-ready startup search format migration
+        // is requested, so no background maintenance task can run until
+        // migration completes and verifies.
+        let _startup_checkpoint_suspension = if options.search_storage_format_migration.is_some() {
+            Some(
+                graph
+                    .database()
+                    .suspend_automatic_checkpoint_for_startup()?,
+            )
+        } else {
+            None
+        };
         // Project metadata can open without recovering main's data runtime.
         // Readiness requires data admission before any host schema mutation.
         graph.database().commit_epoch()?;
@@ -2624,17 +2682,30 @@ impl EmbeddedStore {
                 Ok((Self::new(graph, Some(projection)), report))
             }
             SearchProjectionOpenMode::IncrementalMaintenance(maintenance) => {
-                let projection =
-                    OutOfCoreSearchProjection::open_incremental(path, (**maintenance).clone())?;
+                let (projection, migration_report) = if let Some(migration) =
+                    &options.search_storage_format_migration
+                {
+                    let (projection, migration_report) =
+                        OutOfCoreSearchProjection::open_incremental_with_storage_migration(
+                            path,
+                            (**maintenance).clone(),
+                            migration,
+                        )?;
+                    (projection, Some(migration_report))
+                } else {
+                    (
+                        OutOfCoreSearchProjection::open_incremental(path, (**maintenance).clone())?,
+                        None,
+                    )
+                };
                 report.search_projection_opened = true;
-                Ok((
-                    Self::new_with_out_of_core_search(
-                        graph,
-                        projection,
-                        options.retrieval_projection_advisor.clone(),
-                    ),
-                    report,
-                ))
+                let mut store = Self::new_with_out_of_core_search(
+                    graph,
+                    projection,
+                    options.retrieval_projection_advisor.clone(),
+                );
+                store.startup_search_storage_migration_report = migration_report;
+                Ok((store, report))
             }
             SearchProjectionOpenMode::QualifiedOutOfCore(qualified) => {
                 let graph_commit_epoch = graph.database().commit_epoch()?;
@@ -2702,6 +2773,14 @@ impl EmbeddedStore {
 
     pub fn out_of_core_search_projection(&self) -> Option<&OutOfCoreSearchProjection> {
         self.out_of_core_search_projection.as_ref()
+    }
+
+    /// Outcome of an opt-in pre-ready startup search storage format migration
+    /// executed during open, if requested on [`EmbeddedStoreOpenOptions`].
+    pub fn startup_search_storage_migration_report(
+        &self,
+    ) -> Option<&crate::SearchStorageMigrationReport> {
+        self.startup_search_storage_migration_report.as_ref()
     }
 
     /// Applies a projection delta and checkpoints it before acknowledging

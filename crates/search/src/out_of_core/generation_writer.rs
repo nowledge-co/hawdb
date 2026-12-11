@@ -367,30 +367,6 @@ impl SearchOutOfCoreGenerationWriter {
         self.options.set_min_reader_version_floor(floor);
     }
 
-    pub(in crate::out_of_core) fn verify_active_manifest_under_publish_lease(
-        root: &Path,
-        expected: &super::SearchOutOfCoreManifestBody,
-        task: &RuntimeTaskContext,
-    ) -> Result<()> {
-        let memory = BuildMemory::new(task)?;
-        let _lease = super::publish_lease::SearchProjectionPublishLease::acquire_with_context(
-            root, &memory, task,
-        )?;
-        let Some(active) = discovery::active_manifest(root, &memory, task)? else {
-            return Err(HawDBError::StorageIntegrity(format!(
-                "search projection active generation {} is missing",
-                expected.generation
-            )));
-        };
-        if active.body != *expected {
-            return Err(generation_changed(
-                expected.generation,
-                active.identity.generation,
-            ));
-        }
-        Ok(())
-    }
-
     pub(in crate::out_of_core) fn check_expected_active_generation(&self) -> Result<()> {
         if let Some(expected) = self.expected_active_generation {
             let actual = discovery::active(&self.root, &self.memory, &self.task_context)?;
@@ -951,6 +927,23 @@ impl SearchOutOfCoreGenerationWriter {
     /// embedded owner must validate source/target dependencies while excluding
     /// relevant mutations before calling the candidate's `publish` operation.
     pub fn prepare_publication(self) -> Result<SearchOutOfCorePreparedGeneration> {
+        self.prepare_publication_inner(None)
+    }
+
+    /// Prepares a publication while the caller already holds the root's
+    /// exclusive [`super::SearchProjectionPublishLease`] (for example during
+    /// pre-startup storage format migration).
+    pub(in crate::out_of_core) fn prepare_publication_with_held_lease(
+        self,
+        lease: &super::SearchProjectionPublishLease,
+    ) -> Result<SearchOutOfCorePreparedGeneration> {
+        self.prepare_publication_inner(Some(lease))
+    }
+
+    fn prepare_publication_inner(
+        self,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
+    ) -> Result<SearchOutOfCorePreparedGeneration> {
         self.prepare_publication_with_artifacts(
             |writer, source, generation| {
                 if writer.needs_chinese_analyzer {
@@ -971,6 +964,7 @@ impl SearchOutOfCoreGenerationWriter {
             },
             None,
             false,
+            held_lease,
         )
     }
 
@@ -988,8 +982,13 @@ impl SearchOutOfCoreGenerationWriter {
         generation_override: Option<u64>,
         private_partition: bool,
     ) -> Result<SearchOutOfCoreGenerationBuildReport> {
-        self.prepare_publication_with_artifacts(build, generation_override, private_partition)?
-            .publish()
+        self.prepare_publication_with_artifacts(
+            build,
+            generation_override,
+            private_partition,
+            None,
+        )?
+        .publish()
     }
 
     fn input_source(&self) -> Result<SpoolSource<'_>> {
@@ -1030,12 +1029,17 @@ impl SearchOutOfCoreGenerationWriter {
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
         generation_override: Option<u64>,
         private_partition: bool,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
     ) -> Result<SearchOutOfCorePreparedGeneration> {
         let original = self.task_context.clone();
         let scope = io_phase::Scope::acquire(&original, &self.memory)?;
         scope.install(&mut self);
-        let mut prepared =
-            self.prepare_publication_in_wave(build, generation_override, private_partition)?;
+        let mut prepared = self.prepare_publication_in_wave(
+            build,
+            generation_override,
+            private_partition,
+            held_lease,
+        )?;
         prepared.restore_io_task(original);
         Ok(prepared)
     }
@@ -1045,6 +1049,7 @@ impl SearchOutOfCoreGenerationWriter {
         build: impl FnOnce(&Self, &SpoolSource, u64) -> Result<GenerationArtifacts>,
         generation_override: Option<u64>,
         private_partition: bool,
+        held_lease: Option<&super::SearchProjectionPublishLease>,
     ) -> Result<SearchOutOfCorePreparedGeneration> {
         checkpoint(&self.task_context)?;
         if self.poisoned {
@@ -1059,11 +1064,14 @@ impl SearchOutOfCoreGenerationWriter {
         // Concurrent candidates may use the same names only in distinct private
         // stages. Activation checks this base again before touching real files.
         let (base, generation) = {
-            let _lease = super::SearchProjectionPublishLease::acquire_with_context(
-                &self.root,
-                &self.memory,
-                &self.task_context,
-            )?;
+            let _acquired_lease = match held_lease {
+                Some(_) => None,
+                None => Some(super::SearchProjectionPublishLease::acquire_with_context(
+                    &self.root,
+                    &self.memory,
+                    &self.task_context,
+                )?),
+            };
             let base = prepared::CapturedBase::capture(&self)?;
             let generation = match generation_override {
                 Some(generation) => generation,

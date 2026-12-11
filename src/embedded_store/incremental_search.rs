@@ -151,6 +151,35 @@ impl EmbeddedStoreOpenOptions {
 }
 
 impl OutOfCoreSearchProjection {
+    pub(super) fn open_incremental_with_storage_migration(
+        path: &Path,
+        options: IncrementalSearchMaintenanceOptions,
+        migration: &crate::SearchStorageMigrationOptions,
+    ) -> Result<(Self, crate::SearchStorageMigrationReport)> {
+        options.validate()?;
+        let task = RuntimeTaskContext::default().with_memory_reservation(
+            hawdb_core::RuntimeMemoryReservation::new(options.working_memory_bytes.get(), 0),
+        );
+        let (reader, report) = SearchOutOfCoreReader::open_with_storage_migration(
+            path,
+            options.reader_config.clone(),
+            options.build_options.analyzer_lexicon.clone(),
+            SearchLexicalSourcePolicy::new(
+                options.build_options.lexical_max_document_source_bytes,
+            )?
+            .with_max_document_tokens(options.build_options.lexical_max_document_tokens),
+            migration,
+            task,
+        )?;
+        Ok((
+            Self {
+                reader: Arc::new(reader),
+                maintenance: Some((path.to_path_buf(), options)),
+            },
+            report,
+        ))
+    }
+
     pub(super) fn open_incremental(
         path: &Path,
         options: IncrementalSearchMaintenanceOptions,

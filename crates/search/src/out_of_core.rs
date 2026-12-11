@@ -357,6 +357,10 @@ mod metadata_blocks;
 mod metadata_query;
 mod migration;
 use migration::VectorStorageMode;
+#[cfg(feature = "test-support")]
+pub use migration::{
+    inject_migration_fail_before_publish_for_tests, set_migration_before_publish_hook_for_tests,
+};
 pub use migration::{
     SearchOutOfCoreStorageFormat, SearchStorageMigrationOptions, SearchStorageMigrationReport,
 };
