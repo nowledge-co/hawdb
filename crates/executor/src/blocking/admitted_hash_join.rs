@@ -122,12 +122,14 @@ struct JoinWriter {
     writer: SpillWriter,
     run: JoinRun,
     _buffer: QueryMemoryLease,
+    _phase: Option<Box<dyn hawdb_core::RuntimeMemoryPhase>>,
 }
 
 struct JoinReader {
     side: AdmittedHashJoinSide,
     reader: SpillReader,
     _buffer: QueryMemoryLease,
+    _phase: Option<Box<dyn hawdb_core::RuntimeMemoryPhase>>,
 }
 
 struct AdmittedHashJoinMemoryLayout {
@@ -394,6 +396,14 @@ impl<'a> AdmittedHashJoin<'a> {
 
     fn writer(&mut self, side: AdmittedHashJoinSide) -> Result<JoinWriter> {
         runtime_checkpoint(self.task_context)?;
+        let phase = self.account.enter_phase(
+            NonZeroUsize::new(
+                self.spill_io_buffer_bytes
+                    .get()
+                    .saturating_add(Self::writer_metadata_bytes(self.memory)),
+            )
+            .unwrap(),
+        )?;
         let buffer = self
             .account
             .reserve(self.spill_io_buffer_bytes.get())
@@ -423,11 +433,24 @@ impl<'a> AdmittedHashJoin<'a> {
             },
             writer,
             _buffer: buffer,
+            _phase: phase,
         })
     }
 
     fn reader(&self, run: &JoinRun) -> Result<JoinReader> {
         runtime_checkpoint(self.task_context)?;
+        // The next replay record may need both its encoded staging and decoded
+        // binding alive beside the existing table/other reader. Protect that
+        // minimum without charging either allocation twice.
+        let phase = self.account.enter_phase(
+            NonZeroUsize::new(
+                self.spill_io_buffer_bytes
+                    .get()
+                    .saturating_add(run.run.merge_record_bytes())
+                    .saturating_add(run.run.staging_bytes()),
+            )
+            .unwrap(),
+        )?;
         let buffer = self
             .account
             .reserve(self.spill_io_buffer_bytes.get())
@@ -446,6 +469,7 @@ impl<'a> AdmittedHashJoin<'a> {
                 .run
                 .reader_with_buffer_bytes(self.spill_io_buffer_bytes)?,
             _buffer: buffer,
+            _phase: phase,
         })
     }
 
@@ -1002,5 +1026,82 @@ mod tests {
         assert_eq!(ledger.snapshot().used_bytes, 0);
         std::fs::remove_dir_all(&memory.spill_directory)
             .expect("remove constrained hot-partition fixture");
+    }
+    #[test]
+    fn elastic_join_replay_preserves_hot_and_partitioned_results_under_contention() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let n = |bytes| std::num::NonZeroU64::new(bytes).unwrap();
+        for hot in [false, true] {
+            for elastic in [false, true] {
+                let pool =
+                    ElasticMemoryPool::new(n(256 * 1024), n(64), NonZeroUsize::new(4).unwrap())
+                        .unwrap();
+                let owner = pool
+                    .request(ElasticMemoryPolicy::new(n(64), n(64), n(128 * 1024)).unwrap())
+                    .unwrap()
+                    .try_admit()
+                    .unwrap()
+                    .unwrap();
+                let other = pool
+                    .request(
+                        ElasticMemoryPolicy::new(n(128 * 1024), n(128 * 1024), n(128 * 1024))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .try_admit()
+                    .unwrap()
+                    .unwrap();
+                let task = owner
+                    .bind_task_context(RuntimeTaskContext::default())
+                    .unwrap();
+                let mut memory = spill_memory_with_blocking_budget("elastic-replay", 40 * 1024);
+                memory.max_spill_runs = NonZeroUsize::new(128).unwrap();
+                let context = elastic.then_some(&task);
+                let ledger = QueryMemoryLedger::for_query(&memory, context).unwrap();
+                let mut join = AdmittedHashJoin::new("elastic join", &memory, &ledger, context);
+                let mut adapter = EqualityAdapter {
+                    matches: Vec::new(),
+                };
+                for index in 0..64 {
+                    let value = if hot { 0 } else { index };
+                    join.push_build(AdmittedHashJoinRecord {
+                        hash: value as u64,
+                        binding: EqualityAdapter::binding(value, 1024),
+                    })
+                    .unwrap();
+                }
+                join.finish_build().unwrap();
+                for index in 0..64 {
+                    let value = if hot { 0 } else { index };
+                    join.push_probe(
+                        AdmittedHashJoinRecord {
+                            hash: value as u64,
+                            binding: EqualityAdapter::binding(value, 0),
+                        },
+                        &mut adapter,
+                    )
+                    .unwrap();
+                }
+                join.finish(&mut adapter).unwrap();
+                adapter.matches.sort_unstable();
+                assert_eq!(
+                    adapter.matches,
+                    if hot {
+                        vec![0; 64 * 64]
+                    } else {
+                        (0..64).collect::<Vec<_>>()
+                    }
+                );
+                assert!(join.report().spilled_rows > 0);
+                assert!(owner.snapshot().peak_bytes <= 128 * 1024);
+                drop(join);
+                assert_eq!(ledger.snapshot().used_bytes, 0);
+                assert_eq!(owner.snapshot().used_bytes, 0);
+                assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+                drop((owner, other));
+                assert_eq!(pool.snapshot().granted_bytes, 0);
+                std::fs::remove_dir_all(&memory.spill_directory).unwrap();
+            }
+        }
     }
 }

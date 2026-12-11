@@ -1180,3 +1180,774 @@ fn schema_bound_vector_index_refuses_unavailable_native_backend() {
         })
     ));
 }
+
+#[test]
+fn experimental_elastic_query_memory_preserves_results_and_explicit_caps() {
+    use hawdb::experimental::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let pool =
+        ElasticMemoryPool::new(nz(8 << 20), nz(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    let policy = ElasticMemoryPolicy::new(nz(4096), nz(4096), nz(4 << 20)).unwrap();
+    let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let mut db = Database::new();
+    let statement = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
+    let expected = db.query(statement).unwrap();
+    let actual = db.query_with_context(statement, &task).unwrap();
+    assert_eq!(actual.rows, expected.rows);
+    assert_eq!(actual.rows.len(), 128);
+    assert!(owner.snapshot().peak_bytes > 4096);
+    assert!(pool.snapshot().granted_bytes <= 8 << 20);
+    drop(owner);
+    assert_eq!(pool.snapshot().retained_owners, 1);
+    assert!(pool.snapshot().granted_bytes > 0);
+    drop((actual, expected, task));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+
+    let tiny = ElasticMemoryPolicy::new(nz(1), nz(1), nz(2)).unwrap();
+    let owner = pool.request(tiny).unwrap().try_admit().unwrap().unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    assert!(db.query_with_context(statement, &task).is_err());
+    drop((owner, task));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    assert_eq!(db.query(statement).unwrap().rows.len(), 128);
+}
+
+#[test]
+fn experimental_elastic_governed_results_keep_memory_but_release_execution() {
+    use hawdb::experimental::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use hawdb::{
+        IoConcurrencyBudget, RuntimeGovernor, RuntimeGovernorConfig, RuntimeMemorySnapshot,
+        RuntimeResourceBudget, RuntimeResourceSnapshot, RuntimeWorkRequest,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(8 << 20),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    let pool = ElasticMemoryPool::new_governed(
+        governor.clone(),
+        nz(8 << 20),
+        nz(4096),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(nz(4096), nz(4096), nz(4 << 20)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let execution = governor
+        .try_admit(RuntimeWorkRequest::foreground_query(0, 0))
+        .unwrap();
+    let task = owner
+        .bind_execution_context(&execution, RuntimeTaskContext::default())
+        .unwrap();
+    let mut db = Database::new();
+    let statement = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
+    let expected = db.query(statement).unwrap();
+    let actual = db.query_with_context(statement, &task).unwrap();
+    assert_eq!(actual.rows, expected.rows);
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        pool.snapshot().granted_bytes
+    );
+    assert!(owner.snapshot().peak_bytes > 4096);
+    drop((execution, owner, task));
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    assert!(governor.snapshot().admitted_memory_bytes > 0);
+    drop(actual);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn experimental_elastic_context_constraints_preserve_domain_identity() {
+    use hawdb::experimental::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let pool = ElasticMemoryPool::new(nz(8192), nz(64), NonZeroUsize::new(4).unwrap()).unwrap();
+    let policy = ElasticMemoryPolicy::new(nz(64), nz(64), nz(8192)).unwrap();
+    let first = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+    let second = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+    let a = first
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let b = second
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    assert!(a.constrained_by(&a.child()).is_ok());
+    assert!(a.constrained_by(&b).is_err());
+    let linked = a.constrained_by(&RuntimeTaskContext::default()).unwrap();
+    assert!(linked.has_resource_controllers());
+    a.cancellation().cancel();
+    assert!(linked.checkpoint().is_err());
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_observation_preserves_terminal_cause_and_retained_ownership() {
+    use hawdb::experimental::{
+        query_elastic_observed, ElasticMemoryError, ElasticMemoryPolicy, ElasticMemoryPool,
+        ElasticQueryError, ElasticQueryObservation, ElasticQueryOptions, ElasticQueryOutcome,
+        ElasticQueryPhase,
+    };
+    use hawdb::{HawDBError, QueryRequest, RuntimeCancellationReason};
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::time::Duration;
+
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new(n(8 << 20), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::ZERO).unwrap();
+    let mut db = Database::new();
+    let query = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
+    let observation = ElasticQueryObservation::default();
+    let result = query_elastic_observed(
+        &mut db,
+        QueryRequest::new(query),
+        &pool,
+        options,
+        &observation,
+    )
+    .unwrap();
+    assert_eq!(result.output.rows, db.query(query).unwrap().rows);
+    let report = observation.report();
+    assert_eq!(report.phase, ElasticQueryPhase::Finished);
+    assert_eq!(report.outcome, Some(ElasticQueryOutcome::Succeeded));
+    let execution = report.execution.as_ref().unwrap();
+    assert!(execution.pipeline.query_memory_peak_bytes > 0);
+    assert!(execution
+        .operators
+        .iter()
+        .any(|operator| operator.input_rows == 128));
+    assert!(execution
+        .operators
+        .iter()
+        .all(|operator| operator.spilled_bytes == 0));
+    let memory = report.memory.unwrap();
+    assert!(memory.diagnostics.closed);
+    assert!(memory.retained_charge_bytes > 0);
+    assert_eq!(memory.memory.granted_bytes, pool.snapshot().granted_bytes);
+    assert!(matches!(
+        query_elastic_observed(
+            &mut db,
+            QueryRequest::new(query),
+            &pool,
+            options,
+            &observation,
+        ),
+        Err(ElasticQueryError::Memory(ElasticMemoryError::InvalidPolicy))
+    ));
+    assert_eq!(observation.report(), report);
+    assert!(std::sync::Arc::ptr_eq(
+        observation.report().execution.as_ref().unwrap(),
+        execution,
+    ));
+    drop(result);
+    assert_eq!(
+        observation.report().memory.unwrap().retained_charge_bytes,
+        0
+    );
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+
+    let stopped = ElasticQueryObservation::default();
+    let context = RuntimeTaskContext::default();
+    context.cancellation().cancel();
+    assert!(matches!(
+        query_elastic_observed(
+            &mut db,
+            QueryRequest::new(query).with_task_context(&context),
+            &pool,
+            options,
+            &stopped,
+        ),
+        Err(ElasticQueryError::Query(HawDBError::RuntimeTaskStopped(
+            RuntimeCancellationReason::Cancelled
+        )))
+    ));
+    assert_eq!(
+        stopped.report().outcome,
+        Some(ElasticQueryOutcome::Stopped(
+            RuntimeCancellationReason::Cancelled
+        ))
+    );
+    assert!(stopped.report().memory.is_none());
+    assert!(stopped.report().execution.is_none());
+
+    let blocker = pool
+        .request(ElasticMemoryPolicy::new(n(8 << 20), n(8 << 20), n(8 << 20)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let timed_out = ElasticQueryObservation::default();
+    assert!(matches!(
+        query_elastic_observed(
+            &mut db,
+            QueryRequest::new(query),
+            &pool,
+            options,
+            &timed_out,
+        ),
+        Err(ElasticQueryError::Memory(ElasticMemoryError::TimedOut))
+    ));
+    let report = timed_out.report();
+    assert!(report.execution.is_none());
+    assert_eq!(
+        report.outcome,
+        Some(ElasticQueryOutcome::Memory(ElasticMemoryError::TimedOut))
+    );
+    assert!(report.memory.unwrap().diagnostics.closed);
+    assert!(!report.memory.unwrap().queued);
+    assert_eq!(pool.snapshot().pending_queries, 0);
+    assert_eq!(pool.snapshot().granted_bytes, 8 << 20);
+    drop(blocker);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_observation_retains_actual_spill_reports_after_cleanup() {
+    use hawdb::experimental::{
+        query_elastic_observed, ElasticMemoryPool, ElasticQueryObservation, ElasticQueryOptions,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-elastic-report-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let memory = hawdb::executor::ExecutionMemoryConfig {
+        spill_directory: path.clone(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        blocking_operator_bytes: NonZeroUsize::new(64 << 10).unwrap(),
+        ..hawdb::executor::ExecutionMemoryConfig::default()
+    };
+    let mut db = Database::new_with_config(DatabaseConfig {
+        execution_memory: memory.clone(),
+        ..DatabaseConfig::default()
+    });
+    let statement = "UNWIND range(1, 512) AS n RETURN n, $payload AS payload ORDER BY n DESC";
+    let params = BTreeMap::from([("payload".into(), Value::String("x".repeat(2048)))]);
+    let expected = db.query_with_params(statement, &params).unwrap();
+    let pool = ElasticMemoryPool::new(n(32 << 20), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    let options =
+        ElasticQueryOptions::new(n(4096), n(16 << 20), std::time::Duration::ZERO).unwrap();
+    let observation = ElasticQueryObservation::default();
+    let result = query_elastic_observed(
+        &mut db,
+        hawdb::QueryRequest::new(statement).with_params(&params),
+        &pool,
+        options,
+        &observation,
+    )
+    .unwrap();
+    assert_eq!(result.output.rows, expected.rows);
+    let report = observation.report();
+    let execution = report.execution.as_ref().unwrap();
+    assert!(!execution.blocking_operator_kinds.is_empty());
+    assert!(execution
+        .operators
+        .iter()
+        .any(|operator| operator.spilled_bytes > 0 && operator.spill_run_count > 0));
+    assert!(execution.pipeline.query_memory_peak_bytes > 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_bytes, 0);
+    drop(result);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    assert_eq!(observation.report().execution.as_ref(), Some(execution));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_failed_spill_preserves_partial_counters_and_cause() {
+    use hawdb::experimental::{
+        query_elastic_observed, ElasticMemoryPool, ElasticQueryError, ElasticQueryObservation,
+        ElasticQueryOptions,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-elastic-failed-spill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let memory = hawdb::executor::ExecutionMemoryConfig {
+        spill_directory: path.clone(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        max_spill_bytes: n(32 << 10),
+        blocking_operator_bytes: NonZeroUsize::new(64 << 10).unwrap(),
+        ..hawdb::executor::ExecutionMemoryConfig::default()
+    };
+    let mut db = Database::new_with_config(DatabaseConfig {
+        execution_memory: memory.clone(),
+        ..DatabaseConfig::default()
+    });
+    let pool = ElasticMemoryPool::new(n(32 << 20), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    let options =
+        ElasticQueryOptions::new(n(4096), n(16 << 20), std::time::Duration::ZERO).unwrap();
+    let observation = ElasticQueryObservation::default();
+    let params = BTreeMap::from([("payload".into(), Value::String("x".repeat(2048)))]);
+    let error = query_elastic_observed(
+        &mut db,
+        hawdb::QueryRequest::new(
+            "UNWIND range(1, 512) AS n RETURN n, $payload AS payload ORDER BY n DESC",
+        )
+        .with_params(&params),
+        &pool,
+        options,
+        &observation,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ElasticQueryError::Query(hawdb::HawDBError::ResourceBudgetExceeded(ref error))
+        if error.resource == hawdb::ResourceBudgetKind::SpillBytes)
+    );
+    let report = observation.report();
+    assert!(matches!(
+        report.outcome,
+        Some(hawdb::experimental::ElasticQueryOutcome::ResourceBudget {
+            resource: hawdb::ResourceBudgetKind::SpillBytes,
+            ..
+        })
+    ));
+    assert!(report.execution.is_none());
+    let events = report.memory.unwrap().events;
+    assert!(events.completed_spill_trackers > 0);
+    assert!(events.logical_spill_bytes > 0);
+    assert!(events.logical_spill_bytes <= 32 << 10);
+    assert!(events.spill_runs > 0);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    let spill = memory.spill_pool_snapshot().unwrap();
+    assert_eq!(spill.active_runs, 0);
+    assert_eq!(spill.active_bytes, 0);
+    assert_eq!(spill.pending_write_bytes, 0);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_prepared_query_admits_and_releases_its_own_execution() {
+    use hawdb::experimental::{
+        query_elastic, ElasticMemoryPool, ElasticQueryError, ElasticQueryOptions,
+    };
+    use hawdb::{
+        IoConcurrencyBudget, QueryRequest, RuntimeGovernor, RuntimeGovernorConfig,
+        RuntimeMemorySnapshot, RuntimeResourceBudget, RuntimeResourceSnapshot,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::time::Duration;
+    let n = |v| NonZeroU64::new(v).unwrap();
+    let governor = RuntimeGovernor::new(
+        RuntimeGovernorConfig {
+            memory_budget_bytes: Some(8 << 20),
+            ..RuntimeGovernorConfig::shared_host()
+        },
+        RuntimeResourceSnapshot::from_parts(
+            RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            RuntimeMemorySnapshot::from_limits(Some(1 << 30), Some(1 << 30), None, None, None),
+        ),
+        IoConcurrencyBudget::new(2, 1),
+    );
+    let pool = ElasticMemoryPool::new_governed(
+        governor.clone(),
+        n(8 << 20),
+        n(4096),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(1)).unwrap();
+    let mut db = Database::new();
+    let statement = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
+    let expected = db.query(statement).unwrap();
+    let result = query_elastic(&mut db, QueryRequest::new(statement), &pool, options).unwrap();
+    assert_eq!(result.output.rows, expected.rows);
+    assert!(result.requirements.startup_bytes() < 4096);
+    assert!(result.memory.peak_bytes > 4096);
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    assert!(pool.snapshot().granted_bytes > 0);
+    assert_eq!(
+        governor.snapshot().admitted_memory_bytes,
+        pool.snapshot().granted_bytes
+    );
+    drop(result);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    db.query("CREATE (n:ElasticPrepared {id: 1})").unwrap();
+    assert!(matches!(
+        query_elastic(
+            &mut db,
+            QueryRequest::new("CREATE (n:ElasticPrepared {id: 2})"),
+            &pool,
+            options
+        ),
+        Err(ElasticQueryError::UnsupportedStatement)
+    ));
+    assert_eq!(
+        db.query("MATCH (n:ElasticPrepared) RETURN n.id")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+
+    let tiny = ElasticQueryOptions::new(n(1), n(1), Duration::ZERO).unwrap();
+    assert!(matches!(
+        query_elastic(&mut db, QueryRequest::new(statement), &pool, tiny),
+        Err(ElasticQueryError::Memory(_))
+    ));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    let cancelled = RuntimeTaskContext::default();
+    cancelled.cancellation().cancel();
+    assert!(matches!(
+        query_elastic(
+            &mut db,
+            QueryRequest::new(statement).with_task_context(&cancelled),
+            &pool,
+            options
+        ),
+        Err(ElasticQueryError::Query(
+            hawdb::HawDBError::RuntimeTaskStopped(_)
+        ))
+    ));
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_cache_attachment_preserves_persistent_query_results() {
+    use hawdb::experimental::{
+        attach_elastic_cache, query_elastic, ElasticMemoryPool, ElasticQueryOptions,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-elastic-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let config = DatabaseConfig {
+        storage_residency_mode: hawdb::StorageResidencyMode::OutOfCore,
+        segment_cache_capacity_bytes: 256 << 10,
+        ..DatabaseConfig::default()
+    };
+    let statement = "MATCH (n:ElasticCache) RETURN n.id AS id ORDER BY id";
+    let expected = {
+        let mut db = Database::open_with_config(&path, config.clone()).unwrap();
+        db.query_with_params(
+            "UNWIND $rows AS row CREATE (:ElasticCache {id: row.id})",
+            &BTreeMap::from([(
+                "rows".into(),
+                Value::List(
+                    (1..=128)
+                        .map(|id| Value::Map(BTreeMap::from([("id".into(), Value::Int(id))])))
+                        .collect(),
+                ),
+            )]),
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        db.query(statement).unwrap().rows
+    };
+    let mut db = Database::open_with_config(&path, config).unwrap();
+    assert_eq!(db.query(statement).unwrap().rows, expected);
+    let pool = ElasticMemoryPool::new(n(8 << 20), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    attach_elastic_cache(&db, &pool, n(4096), n(8192)).unwrap();
+    assert_eq!(
+        db.segment_cache_snapshot().unwrap().unwrap().resident_bytes,
+        0
+    );
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), Duration::from_secs(1)).unwrap();
+    let mut retained_grant = None;
+    for _ in 0..2 {
+        let output =
+            query_elastic(&mut db, hawdb::QueryRequest::new(statement), &pool, options).unwrap();
+        assert_eq!(output.output.rows, expected);
+        drop(output);
+        let cache = db.segment_cache_snapshot().unwrap().unwrap();
+        assert!(cache.resident_bytes > 0);
+        assert!(pool.snapshot().granted_bytes >= cache.resident_bytes);
+        // The domain also owns payload controls and retained index/clock
+        // capacities. A warm read must not accumulate a second ownership set.
+        let granted = pool.snapshot().granted_bytes;
+        if let Some(previous) = retained_grant {
+            assert_eq!(granted, previous);
+        }
+        retained_grant = Some(granted);
+        assert!(granted <= pool.snapshot().limit_bytes);
+    }
+    drop(db);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn experimental_elastic_graph_expansion_keeps_cycle_results() {
+    use hawdb::experimental::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    let pool =
+        ElasticMemoryPool::new(nz(8 << 20), nz(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    let policy = ElasticMemoryPolicy::new(nz(4096), nz(4096), nz(4 << 20)).unwrap();
+    let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    // The elastic query cap is below the default batch ceiling. Keep the
+    // database configuration unchanged for the fixed-mode differential query.
+    let mut db = Database::new();
+    db.query("CREATE (a:ElasticBudget {id: 1})-[:LINK]->(b:ElasticBudget {id: 2})")
+        .unwrap();
+    db.query("MATCH (a:ElasticBudget {id: 1}), (b:ElasticBudget {id: 2}) CREATE (b)-[:LINK]->(a)")
+        .unwrap();
+    for statement in [
+        "MATCH (a:ElasticBudget)-[:LINK]->(b:ElasticBudget) RETURN a.id, b.id ORDER BY a.id, b.id",
+        "MATCH (a:ElasticBudget)-[:LINK*1..3]->(b:ElasticBudget) RETURN a.id, b.id ORDER BY a.id, b.id",
+    ] {
+        let expected = db.query(statement).unwrap();
+        assert!(!expected.rows.is_empty());
+        assert_eq!(db.query_with_context(statement, &task).unwrap().rows, expected.rows);
+    }
+    drop((task, owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_slow_consumers_release_capacity_without_losing_rows() {
+    use hawdb::experimental::{
+        query_elastic_observed, ElasticMemoryError, ElasticMemoryPool, ElasticQueryError,
+        ElasticQueryObservation, ElasticQueryOptions, ElasticQueryOutcome,
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let mut db = Database::new();
+    let governor = hawdb::RuntimeGovernor::new(
+        hawdb::RuntimeGovernorConfig {
+            memory_budget_bytes: Some(8 << 20),
+            ..hawdb::RuntimeGovernorConfig::shared_host()
+        },
+        hawdb::RuntimeResourceSnapshot::from_parts(
+            hawdb::RuntimeResourceBudget::from_limits(NonZeroUsize::new(2).unwrap(), None, None),
+            hawdb::RuntimeMemorySnapshot::from_limits(
+                Some(1 << 30),
+                Some(1 << 30),
+                None,
+                None,
+                None,
+            ),
+        ),
+        hawdb::IoConcurrencyBudget::new(2, 1),
+    );
+    let pool = ElasticMemoryPool::new_governed(
+        governor.clone(),
+        n(8 << 20),
+        n(4096),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .unwrap();
+    let options = ElasticQueryOptions::new(n(4096), n(4 << 20), std::time::Duration::ZERO).unwrap();
+    let statement = "UNWIND range(1, 128) AS n RETURN n ORDER BY n DESC";
+    let expected = db.query(statement).unwrap().rows;
+    let first_trace = ElasticQueryObservation::default();
+    let first = query_elastic_observed(
+        &mut db,
+        hawdb::QueryRequest::new(statement),
+        &pool,
+        options,
+        &first_trace,
+    )
+    .unwrap();
+    let second_trace = ElasticQueryObservation::default();
+    let second = query_elastic_observed(
+        &mut db,
+        hawdb::QueryRequest::new(statement),
+        &pool,
+        options,
+        &second_trace,
+    )
+    .unwrap();
+    assert_eq!(first.output.rows, expected);
+    assert_eq!(second.output.rows, expected);
+    let held = pool.snapshot().granted_bytes;
+    assert!(held > 0);
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, held);
+    pool.set_growth_paused(true);
+    let refused_trace = ElasticQueryObservation::default();
+    assert!(matches!(
+        query_elastic_observed(
+            &mut db,
+            hawdb::QueryRequest::new(statement),
+            &pool,
+            options,
+            &refused_trace
+        ),
+        Err(ElasticQueryError::Memory(ElasticMemoryError::Capacity))
+    ));
+    assert_eq!(
+        refused_trace.report().outcome,
+        Some(ElasticQueryOutcome::Memory(ElasticMemoryError::Capacity))
+    );
+    assert_eq!(pool.snapshot().granted_bytes, held);
+    assert_eq!(first.output.rows, expected);
+    assert_eq!(second.output.rows, expected);
+    drop(first);
+    assert_eq!(
+        first_trace.report().memory.unwrap().retained_charge_bytes,
+        0
+    );
+    assert!(pool.snapshot().granted_bytes < held);
+    assert!(second_trace.report().memory.unwrap().retained_charge_bytes > 0);
+    let paused_trace = ElasticQueryObservation::default();
+    assert!(matches!(
+        query_elastic_observed(
+            &mut db,
+            hawdb::QueryRequest::new(statement),
+            &pool,
+            options,
+            &paused_trace,
+        ),
+        Err(ElasticQueryError::Memory(ElasticMemoryError::TimedOut))
+    ));
+    assert_eq!(pool.snapshot().pending_queries, 0);
+    assert_eq!(
+        paused_trace.report().outcome,
+        Some(ElasticQueryOutcome::Memory(ElasticMemoryError::TimedOut))
+    );
+    assert_eq!(second.output.rows, expected);
+    pool.set_growth_paused(false);
+    let replacement_trace = ElasticQueryObservation::default();
+    let replacement = query_elastic_observed(
+        &mut db,
+        hawdb::QueryRequest::new(statement),
+        &pool,
+        options,
+        &replacement_trace,
+    )
+    .unwrap();
+    assert_eq!(replacement.output.rows, expected);
+    assert_eq!(
+        first_trace.report().memory.unwrap().retained_charge_bytes,
+        0
+    );
+    assert_eq!(second.output.rows, expected);
+    drop((second, replacement));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    assert_eq!(governor.snapshot().admitted_memory_bytes, 0);
+    assert_eq!(governor.snapshot().active_cpu_slots, 0);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn experimental_elastic_external_shortest_path_preserves_public_results() {
+    use hawdb::experimental::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::num::{NonZeroU64, NonZeroUsize};
+    let n = |value| NonZeroU64::new(value).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "hawdb-external-path-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let memory = hawdb::executor::ExecutionMemoryConfig {
+        spill_directory: path.clone(),
+        min_spill_free_bytes: NonZeroU64::MIN,
+        ..hawdb::executor::ExecutionMemoryConfig::default()
+    };
+    let mut db = Database::new_with_config(DatabaseConfig {
+        execution_memory: memory.clone(),
+        ..DatabaseConfig::default()
+    });
+    let nodes = Value::List(
+        (0..=513)
+            .map(|id| Value::Map(BTreeMap::from([("id".into(), Value::Int(id))])))
+            .collect(),
+    );
+    db.query_with_params(
+        "UNWIND $rows AS row CREATE (:ExternalPath {id: row.id})",
+        &BTreeMap::from([("rows".into(), nodes)]),
+    )
+    .unwrap();
+    for id in 1..=512 {
+        for statement in [
+            "MATCH (a:ExternalPath {id: 0}), (m:ExternalPath {id: $id}) CREATE (a)-[:LINK]->(m)",
+            "MATCH (m:ExternalPath {id: $id}), (b:ExternalPath {id: 513}) CREATE (m)-[:LINK]->(b)",
+        ] {
+            db.query_with_params(statement, &BTreeMap::from([("id".into(), Value::Int(id))]))
+                .unwrap();
+        }
+    }
+    let statement = "MATCH (a:ExternalPath {id: 0}), (b:ExternalPath {id: 513}) MATCH p = shortestPath((a)-[:LINK*1..4]->(b)) RETURN properties(nodes(p), 'id') AS ids, relationships(p) AS rels";
+    let expected = db.query(statement).unwrap();
+    let pool = ElasticMemoryPool::new(n(2 << 20), n(4096), NonZeroUsize::new(4).unwrap()).unwrap();
+    pool.set_external_graph_spill(true);
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(4096), n(4096), n(1 << 20)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let actual = db.query_with_context(statement, &task).unwrap();
+    assert_eq!(actual.rows, expected.rows);
+    let mut pinned = db.begin_read_transaction_with_context(&task).unwrap();
+    db.query("MATCH (a:ExternalPath {id: 0}), (b:ExternalPath {id: 513}) CREATE (a)-[:LINK]->(b)")
+        .unwrap();
+    let old = pinned
+        .query_request(hawdb::QueryRequest::new(statement))
+        .unwrap();
+    assert_eq!(old.rows, expected.rows);
+    let current = db.query_with_context(statement, &task).unwrap();
+    assert_ne!(current.rows, old.rows);
+    assert_eq!(
+        current.rows[0]["ids"],
+        Value::List(vec![Value::Int(0), Value::Int(513)])
+    );
+    drop((old, current, pinned));
+    assert!(memory.spill_pool_snapshot().unwrap().peak_active_bytes > 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    assert_eq!(memory.spill_pool_snapshot().unwrap().active_bytes, 0);
+    drop((actual, task, owner));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    std::fs::remove_dir_all(path).unwrap();
+}

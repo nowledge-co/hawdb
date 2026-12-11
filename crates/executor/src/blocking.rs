@@ -196,7 +196,12 @@ pub fn stream_cartesian_product_batches(
             } else {
                 for run in &runs {
                     runtime_checkpoint(context.task_context)?;
-                    let mut reader = run.reader()?;
+                    let workspace = spill::workspace::MergeWorkspace::new(
+                        &spill_budget,
+                        std::iter::once(run),
+                        false,
+                    )?;
+                    let mut reader = workspace.reader(run)?;
                     while let Some(record) = reader.read_binding_record(
                         context.memory.blocking_operator_bytes.get(),
                         &spill_budget,

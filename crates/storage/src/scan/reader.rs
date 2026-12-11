@@ -372,6 +372,13 @@ impl FileSegmentRangeReader {
                 }
             }
         };
+        let mut read_memory = self
+            .cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(length))
+            .transpose()
+            .map_err(|error| range_io_error(range, std::io::Error::other(error)))?
+            .flatten();
         let mut payload = vec![0; length];
         read_exact_at(file, &mut payload, range.offset)
             .map_err(|source| range_io_error(range, source))?;
@@ -390,7 +397,7 @@ impl FileSegmentRangeReader {
             // `cache_key` is only constructed when `range.content_digest` is
             // `Some`, so the digest check above has already verified
             // `content_digest(&payload) == key.content_digest` (#2204).
-            match cache.insert_prehashed(key, payload) {
+            match cache.insert_prehashed_admitted(key, payload, &mut read_memory) {
                 Ok(lease) => {
                     return Ok(SegmentRangeRead {
                         payload: lease.into_bytes(),
@@ -416,7 +423,8 @@ impl FileSegmentRangeReader {
             payload
         };
         Ok(SegmentRangeRead {
-            payload: payload.into(),
+            payload: crate::cache::SegmentBytes::from_admitted(payload, read_memory.take())
+                .map_err(|error| range_io_error(range, std::io::Error::other(error)))?,
             cache_hit: false,
             cache_miss,
         })
@@ -1230,6 +1238,71 @@ mod tests {
             error.source().unwrap().to_string(),
             "segment range ended before the admitted length"
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn elastic_scan_reads_transfer_and_retain_buffer_admission() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        let n = |value| NonZeroU64::new(value).unwrap();
+        let path = unique_test_file("elastic_read_buffer");
+        std::fs::write(&path, b"pagenext").unwrap();
+        let pool =
+            ElasticMemoryPool::new(n(64 * 1024), n(1), NonZeroUsize::new(2).unwrap()).unwrap();
+        let cache = SegmentCache::new_elastic(&pool, n(1), n(8), n(1)).unwrap();
+        let mut reader = FileSegmentRangeReader::new().with_cache(
+            cache.clone(),
+            StoreId(9),
+            ManifestGeneration(1),
+        );
+        reader.register(7, &path);
+        let first =
+            SegmentReadRange::new(7, 1, 0, n(4)).with_content_digest(content_digest(b"page"));
+        let cached = reader.read_range_with_report(&first).unwrap();
+        let cached_grant = pool.snapshot().granted_bytes;
+        assert!(cached_grant > 4);
+        let warm = reader.read_range_with_report(&first).unwrap();
+        assert!(warm.cache_hit);
+        assert_eq!(pool.snapshot().granted_bytes, cached_grant);
+        let probe = cache.reserve_read_buffer(4).unwrap().unwrap();
+        let payload_charge = probe.bytes();
+        drop(probe);
+        let competing_bytes = n(pool.snapshot().limit_bytes - cached_grant - payload_charge);
+        let competitor = pool
+            .request(
+                ElasticMemoryPolicy::new(competing_bytes, competing_bytes, competing_bytes)
+                    .unwrap(),
+            )
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+
+        // A range without a digest cannot be cached, but still owns its bytes.
+        let raw = SegmentReadRange::new(7, 2, 4, n(4));
+        let uncached = reader.read_range_with_report(&raw).unwrap();
+        assert_eq!(uncached.payload.as_ref(), b"next");
+        assert_eq!(pool.snapshot().granted_bytes, pool.snapshot().limit_bytes);
+        assert!(reader.read_range_with_report(&raw).is_err());
+        drop(uncached);
+        // Idle grants may remain cached; the released live bytes must be
+        // immediately reusable without increasing the owner's hard limit.
+        let recovered = reader.read_range_with_report(&raw).unwrap();
+        assert_eq!(recovered.payload.as_ref(), b"next");
+        drop(recovered);
+
+        let corrupt = raw.clone().with_content_digest(content_digest(b"oops"));
+        assert!(matches!(
+            reader.read_range_with_report(&corrupt),
+            Err(SegmentReadError::DigestMismatch { .. })
+        ));
+        assert_eq!(cache.snapshot().entry_count, 1);
+        drop(reader.read_range_with_report(&raw).unwrap());
+        drop((reader, cache, cached, competitor));
+        assert_eq!(warm.payload.as_ref(), b"page");
+        assert_eq!(pool.snapshot().granted_bytes, payload_charge);
+        drop(warm);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
         std::fs::remove_file(path).unwrap();
     }
 

@@ -2235,6 +2235,13 @@ impl RelationalIndexRecoveryReader {
                 self.manifest.delta_generation,
                 descriptor.ordinal,
             ));
+        let mut read_memory = self
+            .page_cache
+            .as_ref()
+            .map(|cache| cache.reserve_read_buffer(encoded_len))
+            .transpose()
+            .map_err(|error| admission(error.to_string()))?
+            .flatten();
         let result = File::open(&path)
         .map_err(|error| {
             RelationalIndexShadowError::from_io("open relational index recovery delta page", error)
@@ -2267,7 +2274,7 @@ impl RelationalIndexRecoveryReader {
             if let Some(cache) = &self.page_cache {
                 // `digest_encoded_delta_page` already verified CRC32C+SHA-256
                 // against `descriptor.digest` (#2204).
-                match cache.insert_prehashed(cache_key, encoded) {
+                match cache.insert_prehashed_admitted(cache_key, encoded, &mut read_memory) {
                     Ok(_) => {}
                     Err(error)
                         if matches!(

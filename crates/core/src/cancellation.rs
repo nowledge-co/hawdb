@@ -310,7 +310,8 @@ pub use admission::{
     DEFAULT_MAINTENANCE_ADMISSION_WAIT,
 };
 pub use memory::{
-    RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryTarget,
+    RuntimeMemoryBenefit, RuntimeMemoryBenefitGuard, RuntimeMemoryController, RuntimeMemoryError,
+    RuntimeMemoryPermit, RuntimeMemoryPhase, RuntimeMemoryTarget,
 };
 
 #[derive(Debug, Clone)]
@@ -717,6 +718,17 @@ impl RuntimeTaskContext {
             || self.io_wave_controller.is_some()
     }
 
+    /// Experimental query-ledger admission attached by a typed memory target.
+    /// Existing static query limits remain authoritative.
+    #[doc(hidden)]
+    pub fn query_memory_controller(
+        &self,
+    ) -> Option<(&Arc<dyn RuntimeMemoryController>, NonZeroUsize)> {
+        self.memory_target
+            .as_ref()
+            .and_then(|target| target.query_memory_controller())
+    }
+
     /// Carries host-driven pressure feedback to revocable operator work areas.
     pub fn with_memory_target(mut self, target: Arc<dyn RuntimeMemoryTarget>) -> Self {
         self.memory_target = Some(target);
@@ -729,6 +741,39 @@ impl RuntimeTaskContext {
         self.memory_target.as_ref().map_or(hard_limit, |target| {
             target.target_bytes(hard_limit).min(hard_limit)
         })
+    }
+
+    /// Return unused capacity at an operator safe point, outside ledger locks.
+    /// This is not permission to release any live allocation or result.
+    #[doc(hidden)]
+    pub fn reclaim_unused_memory(&self) -> u64 {
+        self.memory_target
+            .as_ref()
+            .map_or(0, |target| target.reclaim_unused())
+    }
+
+    #[doc(hidden)]
+    pub fn memory_benefit_enabled(&self) -> bool {
+        self.memory_target
+            .as_ref()
+            .is_some_and(|target| target.memory_benefit_enabled())
+    }
+
+    #[doc(hidden)]
+    pub fn observe_memory_benefit(
+        &self,
+        benefit: RuntimeMemoryBenefit,
+    ) -> Option<Box<dyn RuntimeMemoryBenefitGuard>> {
+        self.memory_target
+            .as_ref()
+            .and_then(|target| target.observe_memory_benefit(benefit))
+    }
+
+    #[doc(hidden)]
+    pub fn external_graph_spill_enabled(&self) -> bool {
+        self.memory_target
+            .as_ref()
+            .is_some_and(|target| target.external_graph_spill_enabled())
     }
 
     /// Binds actual allocation ownership to an already admitted task.

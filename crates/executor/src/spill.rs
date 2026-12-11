@@ -27,6 +27,7 @@ use std::sync::Arc;
 mod compaction;
 pub(crate) mod pool;
 mod sort_keys;
+pub(crate) mod workspace;
 
 pub(crate) use compaction::{
     compact_runs_serial, compact_runs_with_memory, default_compaction_worker_limit,
@@ -39,6 +40,7 @@ const MAX_SPILL_RECORD_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_VALUE_DEPTH: usize = 64;
 pub(crate) const SPILL_IO_BUFFER_BYTES: usize = 8 * 1024;
 static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(0);
+const MAX_SPILL_OPERATOR_NAME_BYTES: usize = 64;
 
 fn spill_io_error(action: &str, path: &std::path::Path, error: std::io::Error) -> HawDBError {
     match hawdb_core::error::file_descriptor_error(&error) {
@@ -54,14 +56,79 @@ pub struct SpillRun {
 
 // Ephemeral bounds collected while producing a run; never persisted or inferred
 // from file lengths. Codecs without a mapped-row bound use serial admission.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RunMemory {
     record: AtomicUsize,
     staging: AtomicUsize,
     sort_key: AtomicUsize,
+    _metadata: Option<QueryMemoryLease>,
 }
 
 impl SpillRun {
+    pub(crate) fn random_reader(
+        &self,
+    ) -> Result<Box<dyn hawdb_storage_contracts::spill_io::SpillRandomRead>> {
+        let context = self.lease.file_descriptors();
+        let memory = self
+            .memory
+            ._metadata
+            .as_ref()
+            .map(|lease| {
+                let bytes = context.random_reader_heap_bytes().ok_or_else(|| {
+                    HawDBError::Execution(
+                        "random spill reader has no memory footprint contract".into(),
+                    )
+                })?;
+                lease.reserve_related(
+                    bytes.saturating_add(std::mem::size_of::<AdmittedRandomReader>()),
+                )
+            })
+            .transpose()?;
+        let file = context
+            .open_random_read(self.lease.path())
+            .map_err(|error| spill_io_error("open indexed spill run", self.lease.path(), error))?;
+        Ok(Box::new(AdmittedRandomReader {
+            file,
+            _run: Arc::clone(&self.lease),
+            _memory: memory,
+        }))
+    }
+
+    pub(crate) fn metadata_bytes(pool: &SpillPool, operator: &str) -> usize {
+        Self::metadata_bound(pool, operator.len().min(MAX_SPILL_OPERATOR_NAME_BYTES))
+    }
+
+    pub(crate) fn max_metadata_bytes(pool: &SpillPool) -> usize {
+        Self::metadata_bound(pool, MAX_SPILL_OPERATOR_NAME_BYTES)
+    }
+
+    fn metadata_bound(pool: &SpillPool, operator_bytes: usize) -> usize {
+        let name = SPILL_FILE_PREFIX
+            .len()
+            .saturating_add(process_marker().len())
+            .saturating_add(operator_bytes)
+            .saturating_add(22)
+            .saturating_add(SPILL_FILE_SUFFIX.len());
+        let path = pool
+            .directory()
+            .as_os_str()
+            .len()
+            .saturating_add(name)
+            .saturating_add(1);
+        // Include Arc headers and peak path construction, not only the retained
+        // path. Double capacity covers PathBuf's geometric growth while joining.
+        std::mem::size_of::<RunLease>()
+            .saturating_add(std::mem::size_of::<RunMemory>())
+            .saturating_add(4 * std::mem::size_of::<usize>())
+            .saturating_add(operator_bytes.saturating_mul(2).max(8))
+            .saturating_add(name.saturating_mul(2))
+            .saturating_add(path.saturating_mul(if cfg!(windows) { 4 } else { 2 }))
+    }
+
+    pub(crate) fn flushed_bytes(&self) -> u64 {
+        self.lease.flushed_bytes()
+    }
+
     pub(crate) fn merge_record_bytes(&self) -> usize {
         self.memory.record.load(Ordering::Relaxed)
     }
@@ -74,14 +141,17 @@ impl SpillRun {
         self.memory.sort_key.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn create_with_buffer_bytes(
+    pub(crate) fn create_with_admission(
         pool: SpillPool,
         operator: &str,
         buffer_bytes: NonZeroUsize,
+        memory: Option<workspace::SpillWorkspaceMemory>,
+        metadata: Option<QueryMemoryLease>,
     ) -> Result<(Self, SpillWriter)> {
         pool.begin_run(operator)?;
         let safe_operator: String = operator
             .chars()
+            .take(MAX_SPILL_OPERATOR_NAME_BYTES)
             .map(|character| {
                 if character.is_ascii_alphanumeric() || character == '-' {
                     character
@@ -98,8 +168,33 @@ impl SpillRun {
             ));
             match pool.file_descriptors().open_create_new_write(&path) {
                 Ok(file) => {
-                    let lease = Arc::new(RunLease::new(path, pool));
-                    let memory = Arc::new(RunMemory::default());
+                    drop(safe_operator);
+                    let metadata = metadata.map(|mut metadata| {
+                        let retained = std::mem::size_of::<RunLease>()
+                            .saturating_add(std::mem::size_of::<RunMemory>())
+                            .saturating_add(4 * std::mem::size_of::<usize>())
+                            .saturating_add(path.capacity().saturating_mul(if cfg!(windows) {
+                                2
+                            } else {
+                                1
+                            }));
+                        metadata.shrink(metadata.bytes().saturating_sub(retained));
+                        metadata
+                    });
+                    // The file wrapper keeps admission through BufWriter's
+                    // final flush/drop without enlarging every SpillWriter.
+                    let file: Box<dyn Write + Send> = match memory {
+                        Some(memory) => Box::new(AdmittedSpillFile {
+                            file,
+                            _memory: memory,
+                        }),
+                        None => file,
+                    };
+                    let memory = Arc::new(RunMemory {
+                        _metadata: metadata,
+                        ..RunMemory::default()
+                    });
+                    let lease = Arc::new(RunLease::new(path, pool, Arc::clone(&memory)));
                     return Ok((
                         Self {
                             lease: Arc::clone(&lease),
@@ -153,6 +248,41 @@ impl SpillRun {
     }
 }
 
+struct AdmittedSpillFile {
+    file: Box<dyn Write + Send>,
+    _memory: workspace::SpillWorkspaceMemory,
+}
+
+struct AdmittedRandomReader {
+    file: Box<dyn hawdb_storage_contracts::spill_io::SpillRandomRead>,
+    _run: Arc<RunLease>,
+    _memory: Option<QueryMemoryLease>,
+}
+
+impl Read for AdmittedRandomReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(bytes)
+    }
+}
+
+impl std::io::Seek for AdmittedRandomReader {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl Write for AdmittedSpillFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.file.write(bytes)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+    fn write_vectored(&mut self, bytes: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.file.write_vectored(bytes)
+    }
+}
+
 pub struct SpillWriter {
     writer: BufWriter<Box<dyn Write + Send>>,
     lease: Arc<RunLease>,
@@ -160,6 +290,19 @@ pub struct SpillWriter {
 }
 
 impl SpillWriter {
+    /// Fixed-width private temporary records; callers own framing and indexes.
+    pub(crate) fn write_fixed(&mut self, bytes: &[u8], spill: &SpillBudgetTracker) -> Result<()> {
+        let (reservation, budget_reservation) = spill.reserve_write(bytes.len() as u64)?;
+        self.writer.write_all(bytes)?;
+        reservation.commit(&self.lease);
+        budget_reservation.commit();
+        Ok(())
+    }
+
+    pub(crate) fn admission_metadata_bytes() -> usize {
+        std::mem::size_of::<Self>() + std::mem::size_of::<AdmittedSpillFile>()
+    }
+
     pub(crate) fn note_sort_key_bytes(&self, bytes: usize) {
         self.memory.sort_key.fetch_max(bytes, Ordering::Relaxed);
     }

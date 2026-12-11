@@ -99,6 +99,7 @@ impl<'a> NodeScanContext<'a> {
         ExpressionGraph {
             store: self.store,
             context: crate::graph_match::MatchContext {
+                spill: None,
                 catalog: self.catalog,
                 observer,
                 task_context: self.task_context,

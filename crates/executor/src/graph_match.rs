@@ -337,6 +337,10 @@ fn stream_seeded_union(
 /// What a correlated match reads besides its store and memory accounts.
 #[derive(Clone, Copy)]
 pub(crate) struct MatchContext<'a> {
+    pub(crate) spill: Option<(
+        &'a crate::ExecutionMemoryConfig,
+        &'a crate::QueryMemoryLedger,
+    )>,
     pub(crate) catalog: &'a hawdb_core::Catalog,
     pub(crate) observer: &'a dyn crate::observer::ExecutionObserver,
     pub(crate) task_context: Option<&'a hawdb_core::RuntimeTaskContext>,
@@ -349,6 +353,7 @@ pub(crate) struct MatchContext<'a> {
 impl<'a> From<BatchExecutionContext<'a>> for MatchContext<'a> {
     fn from(context: BatchExecutionContext<'a>) -> Self {
         Self {
+            spill: Some((context.memory, context.memory_ledger)),
             catalog: context.catalog,
             observer: context.observer,
             task_context: context.task_context,
@@ -1336,10 +1341,10 @@ impl MatchRuntime<'_> {
         };
         // The search excludes the relationships bound so far while each path
         // extends `used` in place.
-        let excluded = used.clone();
         let _excluded = self
             .account
-            .reserve(excluded.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
+            .reserve(used.len().saturating_mul(USED_RELATIONSHIP_BYTES))?;
+        let excluded = used.clone();
         let spec = ShortestPathBfsSpec {
             source,
             target,
@@ -1382,14 +1387,63 @@ impl MatchRuntime<'_> {
                     },
                 )
             };
-        let search =
-            match ShortestPathBfs::search(&spec, &mut adjacency, &mut tracker, &mut checkpoint)? {
-                ShortestPathBfsOutcome::NotFound => return Ok(ScanControl::Continue),
-                ShortestPathBfsOutcome::ZeroLength => {
-                    return self.visit_path(index, row, used, step, (&[source], &[]), emit)
-                }
-                ShortestPathBfsOutcome::Found(search) => search,
-            };
+        let spill = if source != target
+            && !spec.all
+            && task_context.is_some_and(|task| task.external_graph_spill_enabled())
+        {
+            self.context
+                .spill
+                .map(|(memory, ledger)| {
+                    let spill =
+                        std::sync::Arc::new(crate::kernel::SpillBudgetTracker::with_ledger(
+                            "shortestPath external state",
+                            memory,
+                            ledger,
+                        ));
+                    spill
+                        .supports_random_read()
+                        .map(|supported| supported.then_some(spill))
+                })
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let _phase = if spill.is_some() {
+            self.account.enter_phase(
+                std::num::NonZeroUsize::new(ShortestPathBfs::external_startup_bytes())
+                    .expect("external discovery state is nonempty"),
+            )?
+        } else {
+            None
+        };
+        let outcome = ShortestPathBfs::search(
+            &spec,
+            &mut adjacency,
+            &mut tracker,
+            &mut checkpoint,
+            spill.clone(),
+        )?;
+        if let Some(spill) = &spill {
+            // These are raw graph-state records, not spilled binding rows.
+            self.context.observer.record_blocking_memory_report(
+                crate::blocking::spill_backed_report(
+                    "ShortestPathExternalState",
+                    &tracker,
+                    tracker.peak_bytes,
+                    1,
+                    spill,
+                    0,
+                ),
+            );
+        }
+        let search = match outcome {
+            ShortestPathBfsOutcome::NotFound => return Ok(ScanControl::Continue),
+            ShortestPathBfsOutcome::ZeroLength => {
+                return self.visit_path(index, row, used, step, (&[source], &[]), emit)
+            }
+            ShortestPathBfsOutcome::Found(search) => search,
+        };
         let control = search.visit_paths(
             &mut tracker,
             &mut checkpoint,

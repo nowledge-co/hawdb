@@ -1097,7 +1097,9 @@ fn merge_group_run_pair(
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<spill::SpillRun> {
     runtime_checkpoint(task_context)?;
-    let mut readers = [left.reader()?, right.reader()?];
+    let workspace =
+        spill::workspace::MergeWorkspace::new(spill_budget, [left, right].into_iter(), true)?;
+    let mut readers = [workspace.reader(left)?, workspace.reader(right)?];
     let mut heap = BinaryHeap::new();
     let mut tracker = OperatorMemoryTracker::with_blocking_account(
         memory.blocking_operator_bytes,
@@ -1117,7 +1119,7 @@ fn merge_group_run_pair(
             heap.push(entry);
         }
     }
-    let (run, mut writer) = spill_budget.create_run("aggregate-merge")?;
+    let (run, mut writer) = workspace.create_run(spill_budget, "aggregate-merge")?;
     while let Some(entry) = heap.pop() {
         runtime_checkpoint(task_context)?;
         let run_index = entry.run_index;
@@ -1255,9 +1257,10 @@ fn merge_group_runs(
             memory_budget,
         ),
     );
+    let workspace = spill::workspace::MergeWorkspace::new(spill_budget, runs.iter(), false)?;
     let mut readers = runs
         .iter()
-        .map(spill::SpillRun::reader)
+        .map(|run| workspace.reader(run))
         .collect::<Result<Vec<_>>>()?;
     let mut heap = BinaryHeap::new();
     let mut merge_tracker = OperatorMemoryTracker::with_blocking_account(

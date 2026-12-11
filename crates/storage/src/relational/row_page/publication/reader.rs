@@ -775,10 +775,13 @@ impl RelationalRowPageRootReader {
                 cache_admission_rejected: false,
             });
         }
+        let mut read_memory = cache
+            .reserve_read_buffer(descriptor.page_integrity.encoded_len as usize)
+            .map_err(|error| RelationalRowPagePublicationError::Admission(error.to_string()))?;
         let slot = self.read_page_slot_bytes(descriptor)?;
         let view = self.validate_page_slot(descriptor, &slot)?;
         let metadata = VerifiedRowPageMetadata::from_view(&view);
-        match cache.insert_verified(cache_key, verification_tag, slot) {
+        match cache.insert_verified_admitted(cache_key, verification_tag, slot, &mut read_memory) {
             Ok(lease) => Ok(RelationalRowPageSlotRead {
                 page: VerifiedRowPage::new(lease.into_bytes(), metadata),
                 cache_hit: false,
@@ -790,7 +793,13 @@ impl RelationalRowPageRootReader {
                 match error {
                     SegmentCacheError::EntryTooLarge { .. }
                     | SegmentCacheError::PinnedCapacity { .. } => Ok(RelationalRowPageSlotRead {
-                        page: VerifiedRowPage::new(bytes.into(), metadata),
+                        page: VerifiedRowPage::new(
+                            crate::cache::SegmentBytes::from_admitted(bytes, read_memory.take())
+                                .map_err(|error| {
+                                    RelationalRowPagePublicationError::Admission(error.to_string())
+                                })?,
+                            metadata,
+                        ),
                         cache_hit: false,
                         cache_miss: true,
                         cache_admission_rejected: true,

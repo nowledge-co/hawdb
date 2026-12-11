@@ -371,6 +371,39 @@ fn verified_warm_pages_still_enforce_codec_limits_and_source_binding() {
 }
 
 #[test]
+fn elastic_descriptor_views_retain_uncached_bytes_and_retry_after_refusal() {
+    use hawdb_qos::unstable::ElasticMemoryPool;
+    use std::num::NonZeroUsize;
+    let directory = TestDirectory::new("elastic-view");
+    build(directory.path());
+    let pool = ElasticMemoryPool::new(
+        NonZeroU64::new(256 * 1024).unwrap(),
+        NonZeroU64::MIN,
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    // Every page is larger than this cache, but scratch may use domain space.
+    let cache = SegmentCache::new_elastic(&pool, NonZeroU64::MIN, NonZeroU64::MIN, NonZeroU64::MIN)
+        .unwrap();
+    let root_reader =
+        GraphDescriptorTreeRootReader::open(paths(directory.path()), config()).unwrap();
+    let reader =
+        GraphDescriptorTreeDemandReader::open(root_reader, config(), cache.clone(), StoreId(17))
+            .unwrap();
+    pool.set_growth_paused(true);
+    assert!(scan_group(&reader, 7, limits()).is_err());
+    assert!(!reader.is_poisoned());
+    pool.set_growth_paused(false);
+    let (values, report) = scan_group(&reader, 7, limits()).unwrap();
+    assert_eq!(values, (0..100).collect::<Vec<_>>());
+    assert_eq!(report.cache_admission_rejections, report.pages_visited);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert!(pool.snapshot().granted_bytes <= 256 * 1024);
+    drop((reader, cache));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
 fn indexed_view_rejection_preserves_uncached_reads_and_full_verification() {
     let directory = TestDirectory::new("view-rejection");
     build(directory.path());

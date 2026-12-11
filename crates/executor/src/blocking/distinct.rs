@@ -105,6 +105,7 @@ struct DistinctOperator<'a> {
     entries: Vec<DistinctEntry>,
     key_hasher: RandomState,
     runs: Vec<spill::SpillRun>,
+    run_levels: [u8; 64],
     input_rows: u64,
 }
 
@@ -149,6 +150,7 @@ impl<'a> DistinctOperator<'a> {
             entries: Vec::new(),
             key_hasher: RandomState::new(),
             runs: Vec::new(),
+            run_levels: [0; 64],
             input_rows: 0,
         }
     }
@@ -258,6 +260,41 @@ impl<'a> DistinctOperator<'a> {
                 .saturating_sub(self.schemas.memory_bytes),
         );
         debug_assert_eq!(self.tracker.used_bytes, self.schemas.memory_bytes);
+        if self.blocking_account.is_elastic() {
+            self.compact_equal_run_levels()?;
+        }
+        Ok(())
+    }
+
+    fn compact_equal_run_levels(&mut self) -> Result<()> {
+        // Binary carries bound live run metadata without repeatedly rewriting
+        // one ever-growing run for every new small input run.
+        let mut level = 0;
+        while self.runs.len() >= 2 && self.run_levels[self.runs.len() - 2] == level {
+            let right = self.runs.pop().unwrap();
+            let left = self.runs.pop().unwrap();
+            let peak = std::sync::atomic::AtomicUsize::new(self.tracker.peak_bytes);
+            let mut merged = compact_distinct_runs(
+                vec![left, right],
+                self.memory,
+                &self.spill_budget,
+                &self.blocking_account,
+                &self.schemas,
+                self.task_context,
+                &peak,
+            )?;
+            self.tracker.peak_bytes = self
+                .tracker
+                .peak_bytes
+                .max(peak.load(std::sync::atomic::Ordering::Relaxed));
+            self.runs.push(
+                merged
+                    .pop()
+                    .expect("two-run distinct compaction produces one run"),
+            );
+            level += 1;
+        }
+        self.run_levels[self.runs.len() - 1] = level;
         Ok(())
     }
 
@@ -552,8 +589,10 @@ fn merge_distinct_run_pair(
                 .to_string(),
         ));
     }
-    let mut left_reader = left.reader()?;
-    let mut right_reader = right.reader()?;
+    let workspace =
+        spill::workspace::MergeWorkspace::new(spill_budget, [left, right].into_iter(), true)?;
+    let mut left_reader = workspace.reader(left)?;
+    let mut right_reader = workspace.reader(right)?;
     let mut tracker = OperatorMemoryTracker::with_blocking_account(
         memory.blocking_operator_bytes,
         blocking_account.clone(),
@@ -572,7 +611,7 @@ fn merge_distinct_run_pair(
         &mut tracker,
         schemas,
     )?;
-    let (run, mut writer) = spill_budget.create_run("distinct-merge")?;
+    let (run, mut writer) = workspace.create_run(spill_budget, "distinct-merge")?;
     loop {
         runtime_checkpoint(task_context)?;
         peak_tracked_bytes.fetch_max(
@@ -663,7 +702,8 @@ fn emit_distinct_run(
         execution_limit,
         task_context,
     } = context;
-    let mut reader = run.reader()?;
+    let workspace = spill::workspace::MergeWorkspace::new(spill_budget, [&run].into_iter(), false)?;
+    let mut reader = workspace.reader(&run)?;
     let mut tracker =
         OperatorMemoryTracker::with_blocking_account(memory_budget, blocking_account.clone());
     let mut emitted = 0usize;

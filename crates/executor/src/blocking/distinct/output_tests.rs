@@ -406,3 +406,61 @@ fn distinct_rejects_an_oversized_transfer_row_and_releases_all_state() {
         assert_runs_released(&directory);
     }
 }
+
+#[test]
+fn elastic_distinct_spill_matches_fixed_results_with_competing_memory() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new(n(64 * 1024), n(64), NonZeroUsize::new(4).unwrap()).unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(64), n(64), n(32 * 1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let other = pool
+        .request(ElasticMemoryPolicy::new(n(32 * 1024), n(32 * 1024), n(32 * 1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(RuntimeTaskContext::default())
+        .unwrap();
+    let expected = (0..64).map(binding).collect::<Vec<_>>();
+    for context in [None, Some(&task)] {
+        let directory = Directory::new();
+        let mut memory = memory(&directory, true);
+        memory.max_spill_runs = NonZeroUsize::new(512).unwrap();
+        memory.query_memory_bytes = NonZeroUsize::new(32 * 1024).unwrap();
+        let ledger = QueryMemoryLedger::for_query(&memory, context).unwrap();
+        let reports = Reports::default();
+        let catalog = Catalog::default();
+        let mut source = Rows([expected.clone(), expected.clone()].concat());
+        let mut actual = Vec::new();
+        stream_distinct_batches(
+            &(),
+            &mut source,
+            BlockingExecutionContext {
+                catalog: &catalog,
+                memory: &memory,
+                memory_ledger: &ledger,
+                task_context: context,
+                observer: &reports,
+                graph: None,
+            },
+            ExecutionLimit::unlimited(),
+            &mut |batch| {
+                actual.extend(batch);
+                Ok(BatchControl::Continue)
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert!(reports.0.borrow()[0].spill_run_count > 0);
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    }
+    drop((owner, other));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}

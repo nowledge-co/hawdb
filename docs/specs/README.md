@@ -48,6 +48,7 @@ canonical contracts above govern supported behavior.
 
 | Proposal | Scope and adoption boundary |
 | --- | --- |
+| [`ELASTIC_QUERY_MEMORY_SPEC.md`](ELASTIC_QUERY_MEMORY_SPEC.md) | Proposed V1 elastic query grants and cooperative reclamation, followed by V2 cache cooperation and benefit-aware scheduling; fixed limits remain authoritative until explicit opt-in implementation and performance qualification |
 | [`OPTIMIZER_COST_QUALIFICATION_SPEC.md`](OPTIMIZER_COST_QUALIFICATION_SPEC.md) | Proposed same-snapshot candidate-plan measurements, cardinality diagnosis and offline coefficient calibration for #216; the [development plan](../OPTIMIZER_COST_QUALIFICATION_PLAN.md) sequences implementation, and existing cost weights/qualification APIs remain authoritative |
 | [`BLOCK_COW_CHECKPOINT_SPEC.md`](BLOCK_COW_CHECKPOINT_SPEC.md) | Immutable content-addressed canonical/adjacency/property blocks referenced by generation manifests; selected and previous generations share unchanged blocks; #2020 tracks the phased format implementation and #1385 retains the broader publication/legacy-generation scope |
 | [`SOURCE_COHERENT_SEARCH_CATCH_UP_SPEC.md`](SOURCE_COHERENT_SEARCH_CATCH_UP_SPEC.md) | Additive fixed-E private staging and complete-source verification for #1043; conservative full-source cost, all post-E writes refused, registered Consumer/host integration still unqualified |

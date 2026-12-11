@@ -298,10 +298,15 @@ impl<'runtime, R: ExternalOrderRecord> ExternalTopN<'runtime, R> {
     }
 
     fn merge_runs(&self, visit: &mut impl FnMut(R) -> Result<bool>) -> Result<usize> {
+        let workspace = crate::spill::workspace::MergeWorkspace::new(
+            &self.spill_budget,
+            self.runs.iter(),
+            false,
+        )?;
         let mut readers = self
             .runs
             .iter()
-            .map(SpillRun::reader)
+            .map(|run| workspace.reader(run))
             .collect::<Result<Vec<_>>>()?;
         let mut tracker = OperatorMemoryTracker::with_account(
             self.memory.blocking_operator_bytes,
@@ -357,7 +362,12 @@ fn merge_run_pair<R: ExternalOrderRecord>(
     spill_budget: &SpillBudgetTracker,
     task_context: Option<&RuntimeTaskContext>,
 ) -> Result<(SpillRun, usize)> {
-    let mut readers = [left.reader()?, right.reader()?];
+    let workspace = crate::spill::workspace::MergeWorkspace::new(
+        spill_budget,
+        [left, right].into_iter(),
+        true,
+    )?;
+    let mut readers = [workspace.reader(left)?, workspace.reader(right)?];
     let mut tracker =
         OperatorMemoryTracker::with_account(memory.blocking_operator_bytes, blocking_account);
     let mut heap = BinaryHeap::new();
@@ -366,7 +376,7 @@ fn merge_run_pair<R: ExternalOrderRecord>(
             heap.push(MergeEntry { row, run_index });
         }
     }
-    let (run, mut writer) = spill_budget.create_run(file_operator)?;
+    let (run, mut writer) = workspace.create_run(spill_budget, file_operator)?;
     let mut written = 0usize;
     while let Some(entry) = heap.pop() {
         runtime_checkpoint(task_context)?;

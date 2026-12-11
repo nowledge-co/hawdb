@@ -1265,6 +1265,25 @@ impl FileOpenContext {
 pub use hawdb_storage_contracts::spill_io::SpillIoContext;
 
 impl hawdb_storage_contracts::spill_io::SpillIoBackend for FileOpenContext {
+    fn random_reader_heap_bytes(&self) -> Option<usize> {
+        Some(std::mem::size_of::<crate::file_io::File>())
+    }
+
+    fn supports_random_read(&self) -> bool {
+        true
+    }
+
+    fn open_random_read(
+        &self,
+        path: &Path,
+    ) -> io::Result<Box<dyn hawdb_storage_contracts::spill_io::SpillRandomRead>> {
+        Ok(Box::new(FileOpenContext::open(
+            self,
+            crate::file_io::OpenOptions::new().read(true),
+            path,
+        )?))
+    }
+
     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         FileOpenContext::create_dir_all(self, path)
     }

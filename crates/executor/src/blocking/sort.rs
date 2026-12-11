@@ -223,8 +223,8 @@ impl<'plan, 'runtime> SortOperator<'plan, 'runtime> {
             self.rows.sort_unstable_by(SortRunRow::cmp_key);
             return emit_sorted_output(
                 self.rows.into_iter().map(|row| {
-                    let bytes = row.memory_bytes();
-                    (bytes, row.binding)
+                    let key_bytes = crate::binding::sort_values_memory_bytes(&row.sort_values);
+                    (key_bytes, row.binding)
                 }),
                 &mut self.tracker,
                 AccountedBindingBatch::with_ledger(
@@ -487,8 +487,8 @@ impl<'plan, 'runtime> TopNOperator<'plan, 'runtime> {
         selected.sort_unstable();
         emit_sorted_output(
             selected.into_iter().map(|entry| {
-                let bytes = entry.memory_bytes();
-                (bytes, entry.binding)
+                let key_bytes = crate::binding::sort_values_memory_bytes(&entry.sort_values);
+                (key_bytes, entry.binding)
             }),
             &mut self.tracker,
             AccountedBindingBatch::with_ledger(
@@ -528,8 +528,10 @@ fn emit_sorted_output(
     emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
 ) -> Result<BatchControl> {
     let mut emitted = 0usize;
-    for (ordinal, (source_bytes, binding)) in rows.into_iter().enumerate() {
+    for (ordinal, (key_bytes, binding)) in rows.into_iter().enumerate() {
         runtime_checkpoint(task_context)?;
+        let binding_bytes = binding_memory_bytes(&binding);
+        let source_bytes = binding_bytes.saturating_add(key_bytes);
         if ordinal < offset {
             drop(binding);
             tracker.release(source_bytes);
@@ -538,7 +540,9 @@ fn emit_sorted_output(
         if emitted == limit {
             break;
         }
-        if output.transfer_from(tracker, source_bytes, binding, emit)? == BatchControl::Stop {
+        if output.transfer_sized_from(tracker, source_bytes, binding_bytes, binding, emit)?
+            == BatchControl::Stop
+        {
             return Ok(BatchControl::Stop);
         }
         emitted += 1;

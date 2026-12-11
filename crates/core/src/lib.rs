@@ -46,9 +46,10 @@ pub use access_control::QueryAccessControlContext;
 pub use cancellation::{
     RuntimeAdmissionTrace, RuntimeAdmissionWait, RuntimeCancellationFuture,
     RuntimeCancellationReason, RuntimeCancellationToken, RuntimeIoWaveController,
-    RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeMemoryController,
-    RuntimeMemoryError, RuntimeMemoryPermit, RuntimeMemoryReservation, RuntimeMemoryTarget,
-    RuntimeTaskContext, RuntimeWorkPriority, DEFAULT_MAINTENANCE_ADMISSION_WAIT,
+    RuntimeIoWaveError, RuntimeIoWavePermit, RuntimeIoWaveTryAcquire, RuntimeMemoryBenefit,
+    RuntimeMemoryBenefitGuard, RuntimeMemoryController, RuntimeMemoryError, RuntimeMemoryPermit,
+    RuntimeMemoryPhase, RuntimeMemoryReservation, RuntimeMemoryTarget, RuntimeTaskContext,
+    RuntimeWorkPriority, DEFAULT_MAINTENANCE_ADMISSION_WAIT,
 };
 pub use capability::{RuntimeCapabilities, RuntimeCapability};
 pub use conversion_function::ConversionFunction;

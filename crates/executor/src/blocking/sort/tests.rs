@@ -703,6 +703,52 @@ fn spilled_sort_and_top_n_preserve_wide_rows() {
 }
 
 #[test]
+fn resident_nested_rows_preserve_order_payload_limits_and_cleanup() {
+    let mut rows = tied_rows(47);
+    for (index, row) in rows.iter_mut().enumerate() {
+        row.values.insert(
+            "payload".into(),
+            Value::List(vec![Value::Map(BTreeMap::from([
+                ("text".into(), Value::String("x".repeat(512 + index))),
+                ("bytes".into(), Value::Binary(vec![index as u8; 128])),
+                ("null".into(), Value::Null),
+            ]))]),
+        );
+    }
+    let output_bytes = rows.iter().map(binding_memory_bytes).max().unwrap();
+    for top_n in [None, Some((2, 12))] {
+        for exit in [Exit::Complete, Exit::Stop, Exit::Error, Exit::Cancel] {
+            let case = Case {
+                top_n,
+                exit,
+                output_bytes,
+                blocking_bytes: Some(1 << 20),
+                root_bytes: 2 << 20,
+                ..Case::default()
+            };
+            let (result, output, snapshot) = run_case(&rows, case);
+            match exit {
+                Exit::Complete => assert_eq!(result.unwrap(), BatchControl::Continue),
+                Exit::Stop => assert_eq!(result.unwrap(), BatchControl::Stop),
+                Exit::Error => assert!(result.unwrap_err().to_string().contains("callback error")),
+                Exit::Cancel => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("runtime task stopped")),
+            }
+            let mut expected = expected_rows(&rows, case);
+            if !matches!(exit, Exit::Complete) {
+                expected.truncate(1);
+            }
+            assert_eq!(output, expected);
+            assert!(snapshot.classes.iter().all(|class| {
+                class.class != QueryMemoryClass::SpillStaging || class.peak_bytes == 0
+            }));
+        }
+    }
+}
+
+#[test]
 fn spilled_merges_enforce_pipeline_payload_and_cleanup_on_early_exit() {
     let rows = tied_rows(7);
     let row_bytes = binding_memory_bytes(&rows[0]);
@@ -1469,5 +1515,166 @@ fn top_n_keeps_its_cutoff_under_sustained_pressure() {
         assert_eq!(actual, (3..48).map(binding).collect::<Vec<_>>());
         assert_eq!(ledger.snapshot().used_bytes, 0);
         assert_eq!(memory.spill_pool_snapshot().unwrap().active_runs, 0);
+    }
+}
+
+#[test]
+fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
+    use hawdb_qos::unstable::{ElasticBenefitPolicy, ElasticMemoryPolicy, ElasticMemoryPool};
+    for (run_count, pool_kib, blocking_kib, benefit_aware) in [
+        (2, 128, 32, false),
+        (32, 128, 32, false),
+        (32, 256, 128, false),
+        (32, 128, 32, true),
+        (32, 256, 128, true),
+    ] {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let pool = ElasticMemoryPool::new(n(pool_kib * 1024), n(1), NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        if benefit_aware {
+            pool.set_benefit_policy(Some(
+                ElasticBenefitPolicy::new(
+                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(60),
+                    std::num::NonZeroU8::new(4).unwrap(),
+                )
+                .unwrap(),
+            ));
+        }
+        let policy = ElasticMemoryPolicy::new(n(1024), n(1024), n(128 * 1024)).unwrap();
+        let owner = pool.request(policy).unwrap().try_admit().unwrap().unwrap();
+        let other = pool
+            .request(ElasticMemoryPolicy::new(n(64 * 1024), n(64 * 1024), n(128 * 1024)).unwrap())
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+        let task = owner
+            .bind_task_context(RuntimeTaskContext::default())
+            .unwrap();
+        let directory = Directory::new();
+        let memory = ExecutionMemoryConfig {
+            query_memory_bytes: NonZeroUsize::new(128 * 1024).unwrap(),
+            blocking_operator_bytes: NonZeroUsize::new(blocking_kib * 1024).unwrap(),
+            min_spill_free_bytes: NonZeroU64::MIN,
+            spill_directory: directory.0.clone(),
+            ..ExecutionMemoryConfig::default()
+        };
+        let ledger = QueryMemoryLedger::for_query(&memory, Some(&task)).unwrap();
+        let account = ledger.account(
+            QueryMemoryClass::BlockingState,
+            "elastic merge",
+            memory.blocking_operator_bytes,
+        );
+        let spill = SpillBudgetTracker::with_ledger("elastic merge", &memory, &ledger);
+        let items = [SortItem {
+            key: SortKey::Column("key".into()),
+            direction: SortDirection::Asc,
+        }];
+        let binding = |key| {
+            Binding::values(BTreeMap::from([
+                ("key".into(), Value::Int(key)),
+                ("payload".into(), Value::String("x".repeat(4096))),
+            ]))
+        };
+        let mut runs = Vec::new();
+        for key in (0..run_count).rev() {
+            let (run, mut writer) = spill.create_run("elastic").unwrap();
+            if benefit_aware {
+                writer.note_sort_key_bytes(crate::binding::sort_values_memory_bytes(&vec![(
+                    Value::Int(key),
+                    SortDirection::Asc,
+                )]));
+            }
+            writer.write(key as u64, &binding(key), &spill).unwrap();
+            writer.finish().unwrap();
+            runs.push(run);
+        }
+        if benefit_aware {
+            owner.reclaim_to_floor();
+        }
+        // Preserve 16 KiB of actual merge workspace after charging the input
+        // run inventory; live metadata is no longer invisible to this fixture.
+        let competing_lease = (benefit_aware && pool_kib == 128).then(|| {
+            other
+                .reserve(128 * 1024 - owner.snapshot().used_bytes - 16 * 1024)
+                .unwrap()
+        });
+        let merged = if run_count == 2 {
+            let output = encoded::Merge::new(&items, &spill, Some(&task))
+                .compact(
+                    &[&runs[0], &runs[1]],
+                    OperatorMemoryTracker::with_account(
+                        memory.blocking_operator_bytes,
+                        account.clone(),
+                    ),
+                )
+                .unwrap();
+            drop(runs);
+            vec![output]
+        } else {
+            compact_sort_runs(
+                runs,
+                &items,
+                &Catalog::default(),
+                &memory,
+                &spill,
+                &account,
+                Some(&task),
+            )
+            .unwrap()
+        };
+        let retained_metadata = ledger.snapshot().used_bytes;
+        assert!(retained_metadata > 0);
+        assert_eq!(owner.snapshot().used_bytes, retained_metadata as u64);
+        let benefit = owner.benefit_snapshot().unwrap();
+        assert!(!benefit.active);
+        assert_eq!(benefit.weight, 1);
+        if benefit_aware && pool_kib == 128 {
+            assert!(benefit.observations > 0);
+        } else {
+            assert_eq!(benefit.observations, 0);
+        }
+        let mut actual = Vec::new();
+        for run in &merged {
+            let mut reader = run.reader().unwrap();
+            let mut previous = None;
+            while let Some((ordinal, row)) = reader.read(usize::MAX).unwrap() {
+                if let Some(previous) = previous {
+                    assert!(previous < ordinal);
+                }
+                previous = Some(ordinal);
+                assert_eq!(row, binding(ordinal as i64));
+                actual.push(ordinal);
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(actual, (0..run_count as u64).collect::<Vec<_>>());
+        task.cancellation().cancel();
+        let before = memory.spill_pool_snapshot().unwrap();
+        let error = encoded::Merge::new(&items, &spill, Some(&task))
+            .compact(
+                &[&merged[0], &merged[0]],
+                OperatorMemoryTracker::with_account(
+                    memory.blocking_operator_bytes,
+                    account.clone(),
+                ),
+            )
+            .err()
+            .expect("cancelled merge must fail");
+        assert!(matches!(error, HawDBError::RuntimeTaskStopped(_)));
+        assert_eq!(ledger.snapshot().used_bytes, retained_metadata);
+        assert_eq!(owner.snapshot().used_bytes, retained_metadata as u64);
+        assert_eq!(
+            memory.spill_pool_snapshot().unwrap().active_bytes,
+            before.active_bytes
+        );
+        assert_eq!(
+            memory.spill_pool_snapshot().unwrap().active_runs,
+            before.active_runs
+        );
+        drop((merged, owner, competing_lease, other));
+        assert_eq!(ledger.snapshot().used_bytes, 0);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
     }
 }

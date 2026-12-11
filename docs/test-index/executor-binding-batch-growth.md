@@ -21,3 +21,15 @@ headroom admission, variable-size row flushing, and the lease/prepaid helpers.
 Production latency is measured separately by the non-`cfg(test)` benchmark
 `cargo bench --locked -p hawdb-executor --bench binding_batch_growth`. No lane,
 profile, or persistent format changes.
+
+Elastic query transforms additionally admit known row payloads and spare slots
+before allocation, using bounded local credit. A refused speculative refill
+retries exact capacity; a full live batch may emit and retry the next row. Tests
+compare all 33 rows under a two-row query cap in exact and cached-credit modes,
+retain fixed-mode upfront-refusal coverage, and exercise consumer stop/error,
+oversized rows, unknown-footprint refusal and owner closure while batch credit
+is cached. No successful partial result is
+substituted for a terminal error. Public portable cyclic-graph coverage compares
+fixed and elastic results with unchanged default batch configuration and a
+smaller elastic hard cap. Performance qualification remains a separate final
+campaign; these tests make no timing assertion.

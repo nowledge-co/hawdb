@@ -154,6 +154,26 @@ fn descriptor_cap_covers_clones_failures_and_reservation_reuse() {
 }
 
 #[test]
+fn random_spill_reader_retains_descriptor_custody_through_seek_and_drop() {
+    let fixture = Fixture::new(1);
+    let path = fixture.root.join("random-spill");
+    std::fs::write(&path, b"0123456789").unwrap();
+    let context = fixture.project.spill_io_context();
+    assert!(context.supports_random_read());
+    let mut reader = context.open_random_read(&path).unwrap();
+    assert_eq!(fixture.project.metrics().open, 1);
+    assert!(context.open_random_read(&path).is_err());
+    reader.seek(SeekFrom::Start(7)).unwrap();
+    let mut bytes = [0; 3];
+    reader.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"789");
+    drop(reader);
+    assert_eq!(fixture.project.metrics().open, 0);
+    drop(context.open_random_read(&path).unwrap());
+    assert_eq!(fixture.project.metrics().open, 0);
+}
+
+#[test]
 fn descriptor_exhaustion_preserves_relational_checkpoint_for_retry() {
     use crate::relational::{
         decode_relational_checkpoint_file, encode_relational_checkpoint, RelationalDecodeLimits,

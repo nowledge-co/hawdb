@@ -49,6 +49,7 @@ pub(crate) fn compact_runs_with_memory(
         ) -> Result<SpillRun>
         + Sync,
 ) -> Result<Vec<SpillRun>> {
+    let io_account = memory.spill.elastic_io_account();
     compact_levels(runs, final_run_count, task_context, |pairs| {
         // Existing retained state (e.g. DISTINCT schemas) keeps its parent
         // charge. Bounds exceeding a whole serial allowance retain that
@@ -59,6 +60,7 @@ pub(crate) fn compact_runs_with_memory(
         while offset < pairs.len() {
             runtime_checkpoint(task_context)?;
             let mut wave = Vec::new();
+            let mut descriptors = Vec::new();
             for (index, (left, right)) in pairs
                 .iter()
                 .enumerate()
@@ -89,11 +91,28 @@ pub(crate) fn compact_runs_with_memory(
                         .sub_account(NonZeroUsize::new(record_bytes.max(1)).unwrap())?;
                     let spill = memory
                         .spill
-                        .for_merge(NonZeroUsize::new(staging_bytes).unwrap())?;
-                    Ok::<_, HawDBError>((index, blocking, spill))
+                        .for_merge(NonZeroUsize::new(staging_bytes).unwrap())?
+                        .with_elastic_io_account(io_account.clone());
+                    // Complete I/O and phase admission before any worker is
+                    // dispatched. Descriptor custody stays on this thread.
+                    let workspace = super::workspace::MergeWorkspace::new(
+                        &spill,
+                        [left, right].into_iter(),
+                        true,
+                    )?;
+                    let (buffers, descriptors) = workspace.into_parts();
+                    Ok::<_, HawDBError>((
+                        index,
+                        blocking,
+                        spill.with_merge_buffers(buffers),
+                        descriptors,
+                    ))
                 })();
                 match admitted {
-                    Ok(merge) => wave.push(merge),
+                    Ok((index, blocking, spill, guard)) => {
+                        wave.push((index, blocking, spill));
+                        descriptors.push(guard);
+                    }
                     Err(_) => break, // Release this wave before retrying admission.
                 }
             }
@@ -124,6 +143,8 @@ pub(crate) fn compact_runs_with_memory(
             };
             offset += wave.len();
             outputs.extend(results.into_iter().collect::<Result<Vec<_>>>()?);
+            drop(wave);
+            drop(descriptors);
         }
         Ok(outputs)
     })

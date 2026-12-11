@@ -45,6 +45,22 @@ impl RuntimeRetainedMemory {
         self.bytes
     }
 
+    /// Transfer refund custody without notifying while a caller holds its own
+    /// ledger lock. Dropping the returned owner delivers notifications later.
+    pub(crate) fn split_refund(&mut self, bytes: u64) -> Self {
+        assert!(bytes <= self.bytes);
+        let process_memory = self
+            .process_memory
+            .as_mut()
+            .map(|owner| owner.split_excess(self.bytes - bytes));
+        self.bytes -= bytes;
+        Self {
+            governor: self.governor.clone(),
+            bytes,
+            process_memory,
+        }
+    }
+
     /// Check whether new work belongs to the governor paying for this state.
     /// This is an identity check only; it grants no execution or memory capacity.
     pub fn shares_governor_with(&self, permit: &RuntimePermit) -> bool {
@@ -169,6 +185,12 @@ impl RuntimeRetainedMemory {
 }
 
 impl RuntimeGovernor {
+    pub(crate) fn elastic_memory_target(
+        &self,
+    ) -> Arc<dyn hawdb_core::RuntimeMemoryTarget + std::panic::RefUnwindSafe> {
+        Arc::new(super::memory_target::GovernorMemoryTarget::new(&self.inner))
+    }
+
     /// Admits retained memory without reserving CPU, task or I/O execution slots.
     ///
     /// Reserve before allocating state that may outlive or run alongside an

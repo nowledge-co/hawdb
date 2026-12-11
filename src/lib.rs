@@ -29,6 +29,35 @@ pub use hawdb_storage::pressure::{
     DiskCapacityPolicy, DiskCapacitySnapshot, DiskCapacityState, DiskCapacityThresholds,
 };
 
+/// Opt-in prototypes awaiting full production and performance qualification.
+/// Existing default query policies remain unchanged.
+pub mod experimental {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub use crate::elastic_query::{
+        attach_elastic_cache, query_elastic, query_elastic_observed, ElasticQueryError,
+        ElasticQueryExecutionReport, ElasticQueryObservation, ElasticQueryOptions,
+        ElasticQueryOutcome, ElasticQueryOutput, ElasticQueryPhase, ElasticQueryReport,
+    };
+    #[cfg(feature = "tokio-runtime")]
+    pub use crate::embedded_tokio::elastic::{
+        query_elastic_tokio, query_elastic_tokio_observed, ElasticTokioQueryError,
+    };
+    pub use hawdb_core::RuntimeMemoryBenefit;
+    pub use hawdb_executor::memory::ExecutionMemoryRequirements;
+    pub use hawdb_qos::unstable::{
+        ElasticBenefitPolicy, ElasticMemoryBenefit, ElasticMemoryBenefitSnapshot,
+        ElasticMemoryError, ElasticMemoryEvents, ElasticMemoryLease, ElasticMemoryObservation,
+        ElasticMemoryOwnershipReport, ElasticMemoryPhase, ElasticMemoryPolicy, ElasticMemoryPool,
+        ElasticMemoryPoolSnapshot, ElasticMemoryRequest, ElasticQueryMemory,
+        ElasticQueryMemoryDiagnostics, ElasticQueryMemorySnapshot,
+    };
+    #[cfg(feature = "tokio-runtime")]
+    pub use hawdb_runtime_tokio::admit_elastic_memory;
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod elastic_query;
+
 pub mod analytics;
 pub mod api;
 pub mod compat;

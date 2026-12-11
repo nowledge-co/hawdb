@@ -1,0 +1,18 @@
+{
+    "setup": [
+        "CREATE (:Probe {position: 0, value: 1}), (:Probe {position: 1, value: 1}), (:Probe {position: 2})"
+    ],
+    "queries": [
+        "MATCH (n:Probe) RETURN n.value AS value ORDER BY n.position"
+    ],
+    "concurrency": 1,
+    "iterations": 2,
+    "timeout_ms": 5000,
+    "blocking_bytes": 1048576,
+    "pool_bytes": 268435456,
+    "initial_bytes": 4096,
+    "hard_bytes": 67108864,
+    "expected_sha256": [
+        "87bc1e0690623e0b03ad8a9c100355eb61af58a2627ac4b15737822872c2e394"
+    ]
+}

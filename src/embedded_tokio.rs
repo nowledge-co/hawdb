@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(test)]
 mod concurrency_tests;
+pub(crate) mod elastic;
 use crate::embedded_concurrent::owner::{ConcurrentRuntime, EmbeddedOwner};
 
 const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;

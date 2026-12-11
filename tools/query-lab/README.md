@@ -346,3 +346,99 @@ two cached); final-source confirmation reused those results. Shiro's actual
 and strict Clippy passed, as did the root formatting check and package/dependency
 exclusion checks. The separate MVCC local habit completed 1,612 cases in 30.007
 seconds after its compilation.
+
+## Elastic query latency probe
+
+`elastic-query-probe` is a manual fresh-process driver over the embedded Tokio
+query path. The default binary and features of this workspace are unchanged.
+Build with `--features bench-runtime` for the fixed-only baseline, or with
+`--features elastic-memory` for candidate fixed/elastic comparisons. The former
+contains no references to experimental APIs and can be copied onto the baseline.
+Use identical lockfiles, compiler, profile and workload inputs for comparisons.
+
+```console
+cargo run --locked --release --manifest-path tools/query-lab/Cargo.toml --features elastic-memory --bin elastic-query-probe -- manifest.json /tmp/new-probe-db fixed
+```
+
+The manifest has `setup` and `queries` arrays of Cypher strings, positive
+`concurrency`, `iterations`, `timeout_ms`, `blocking_bytes`, `pool_bytes`,
+`initial_bytes`, `hard_bytes`, and one independently established
+`expected_sha256` per query. Digests cover compact JSON with `columns` and ordered
+`rows`; each row maps column names to `query_workloads::typed_value_json` values.
+Use deterministic ORDER BY clauses. Duplicate rows, types and NULLs are retained.
+A mismatch emits its complete actual typed result and fails the process. Errors
+remain samples and never count as successful queries. Setup errors fail before
+sampling. The new database directory and failure artifacts are retained.
+
+Workers synchronize once before sampling, then rotate through the query list.
+Each latency includes runtime dispatch, preparation, admission and full query
+execution. Typed result hashing and fixture setup are outside that timer.
+Hashing between requests affects offered load. The phase wall/CPU counters include
+result normalization and sample construction; they are not engine-exclusive
+throughput or CPU. These samples alone do not establish a complete qualification.
+The report records source/manifest digests and all per-query samples. A campaign
+controller must retain stdout, stderr, exit status, binary hash and environment,
+including on failure. No CI job invokes this tool.
+
+Candidate modes additionally accept `v2-benefit`, `v2-graph`, `v2-cache` and
+`v2-full`. Benefit mode uses one-second freshness, five-second aging and maximum
+weight four. Cache attachment uses a 4 KiB floor and 64 KiB reclaim batch; graph
+mode enables only the existing exact external-state capability. Setup ends with
+a checkpoint in every mode. Both fixed and elastic use `hard_bytes` as the
+configured query ceiling and `pool_bytes` as the governor memory limit; elastic
+adds its bounded pool within that same governor. Host pressure may further
+restrict admission. Tuned-fixed comparisons use an explicitly identified input
+manifest with the chosen blocking budget, preserving the same hard/global limits.
+
+`docs/benchmarks/elastic-query-memory/generate_query_probe.py` generates a new
+manifest directory for scan/filter, full sort, TopN, distinct, aggregate,
+equality join and a cyclic graph with one exact directed shortest path. Expected
+results are derived directly from integer fixture construction, not from an
+engine execution. Width, row count, concurrency and iterations are explicit.
+This initial corpus does not yet cover every pressure/storage/data axis in the
+specification. The three-row CLI contract fixture checks all six execution modes
+and negative error/mismatch/path-refusal receipts via `check_query_probe.py`.
+
+Optional `warmup_iterations` defaults to zero; generated manifests use two.
+Warmup samples and failures remain in the receipt with `warmup: true`. All workers
+finish warmup before the measured phase starts. Analysis must exclude warmup
+samples from latency percentiles while still checking their result/error status.
+
+
+Resource counters start after all workers finish warmup and stop before worker
+teardown. The report retains raw before/after POSIX process CPU, block-operation
+and context-switch counters on macOS/Linux; other platforms report null. Subtract
+CPU counters for phase CPU. Divide successful non-warmup sample count by phase
+wall time for throughput **including validation and receipt construction**.
+Failures remain in the denominator and must be reported separately. OS block
+operations do not establish physical byte counts or completed durability barriers.
+`peak_rss_bytes` is the process lifetime high-water mark, including fixture setup,
+not a resettable query-phase peak. Raw counters are retained for independent audit.
+
+Build `--features elastic-memory,bench-allocations` in a separate diagnostic pass
+for requested live allocation sizes, phase peak, allocation count and bytes.
+Counters span all Rust worker allocations, including benchmark receipts; they
+exclude allocator metadata and native allocations outside Rust's global allocator.
+Keep these instrumented timings separate from ordinary latency gates. The root
+library allocator and all production binaries remain unchanged. Heap and RSS are
+not query-ledger memory. The report identifies whether instrumentation is enabled.
+
+Optional `diagnostics: true` selects the existing observed elastic API, retaining
+queue/reclaim durations, grant/ledger peaks, refusal/recovery counters and logical
+spill summaries, including failed-query summaries. Use it in a separate diagnostic
+pass; fixed mode refuses this option because it has no equivalent observed API.
+Missing completed execution profiles remain null. Operator replay/repartition
+counts are not merge-pass counts, and logical spill bytes are not physical IO.
+
+`worker_queries` optionally assigns one query index to each worker, with its
+length equal to concurrency. The generated `mixed` workload uses one persistent
+large-sort worker plus short scan/filter workers; it does not accidentally rotate
+all workers into the large query. Empty/omitted mapping retains round-robin query
+selection. All samples retain their actual query index for per-query tail analysis.
+
+Resource snapshots also retain OS-attributed disk bytes from macOS
+`proc_pid_rusage(RUSAGE_INFO_V2)` or Linux `/proc/self/io`, including Linux cancelled
+writes as a separate counter. These process counters can include background work
+and deferred writes; they do not prove device durability or isolate spill files.
+Unavailable counters retain an explicit error and null data. macOS additionally
+reports resident bytes at each boundary, distinct from lifetime peak RSS.

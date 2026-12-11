@@ -35,8 +35,9 @@ pub struct SegmentBytes {
 
 #[derive(Debug)]
 pub(super) struct SegmentPayload {
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
     pin: Option<ResidentPin>,
+    _memory: Option<hawdb_qos::unstable::ElasticMemoryLease>,
 }
 
 #[derive(Debug)]
@@ -45,16 +46,49 @@ struct ResidentPin {
     state: AtomicUsize,
 }
 
+pub(super) const fn payload_control_bytes() -> usize {
+    std::mem::size_of::<SegmentPayload>() + 2 * std::mem::size_of::<usize>()
+}
+
+fn payload_bytes(bytes: Vec<u8>, elastic: bool) -> Vec<u8> {
+    if elastic {
+        bytes
+    } else {
+        bytes.into_boxed_slice().into_vec()
+    }
+}
+
+pub(super) fn admit_payload_capacity(
+    capacity: usize,
+    memory: &mut Option<hawdb_qos::unstable::ElasticMemoryLease>,
+) -> Result<(), hawdb_qos::unstable::ElasticMemoryError> {
+    if let Some(memory) = memory {
+        let required = capacity
+            .checked_add(payload_control_bytes())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(hawdb_qos::unstable::ElasticMemoryError::Capacity)?;
+        if required > memory.bytes() {
+            memory.grow(required - memory.bytes())?;
+        }
+    }
+    Ok(())
+}
+
 impl SegmentPayload {
-    pub(super) fn cached(bytes: Vec<u8>, shard_pinned_bytes: Arc<AtomicU64>) -> Arc<Self> {
+    pub(super) fn cached(
+        bytes: Vec<u8>,
+        shard_pinned_bytes: Arc<AtomicU64>,
+        memory: Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            // Discard spare Vec capacity only after admission has succeeded;
-            // the resident payload budget accounts for this exact byte extent.
-            bytes: bytes.into_boxed_slice(),
+            // Elastic custody covers capacity, avoiding a shrinking reallocation.
+            // Fixed caches retain their existing exact-extent backing behavior.
+            bytes: payload_bytes(bytes, memory.is_some()),
             pin: Some(ResidentPin {
                 shard_pinned_bytes,
                 state: AtomicUsize::new(STATE_UNPINNED),
             }),
+            _memory: memory,
         })
     }
 
@@ -209,17 +243,41 @@ impl From<Vec<u8>> for SegmentBytes {
     fn from(bytes: Vec<u8>) -> Self {
         Self {
             payload: Arc::new(SegmentPayload {
-                bytes: bytes.into_boxed_slice(),
+                bytes: payload_bytes(bytes, false),
                 pin: None,
+                _memory: None,
             }),
         }
+    }
+}
+
+impl SegmentBytes {
+    pub(crate) fn from_admitted(
+        bytes: Vec<u8>,
+        mut memory: Option<hawdb_qos::unstable::ElasticMemoryLease>,
+    ) -> Result<Self, hawdb_qos::unstable::ElasticMemoryError> {
+        if let Err(error) = admit_payload_capacity(bytes.capacity(), &mut memory) {
+            drop(bytes);
+            return Err(error);
+        }
+        Ok(Self {
+            payload: Arc::new(SegmentPayload {
+                bytes: payload_bytes(bytes, memory.is_some()),
+                pin: None,
+                _memory: memory,
+            }),
+        })
     }
 }
 
 impl From<Box<[u8]>> for SegmentBytes {
     fn from(bytes: Box<[u8]>) -> Self {
         Self {
-            payload: Arc::new(SegmentPayload { bytes, pin: None }),
+            payload: Arc::new(SegmentPayload {
+                bytes: bytes.into_vec(),
+                pin: None,
+                _memory: None,
+            }),
         }
     }
 }

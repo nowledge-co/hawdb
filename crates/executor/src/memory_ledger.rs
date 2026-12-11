@@ -118,6 +118,8 @@ pub struct QueryMemoryLedger {
 struct QueryMemoryLedgerInner {
     budget_bytes: usize,
     budget_option: &'static str,
+    elastic_quantum: usize,
+    elastic_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
     state: Mutex<QueryMemoryLedgerState>,
     next_reclaimer_id: AtomicU64,
     reclaimers: Mutex<Vec<(u64, Weak<dyn QueryMemoryReclaimer>)>>,
@@ -138,6 +140,33 @@ impl std::fmt::Debug for QueryMemoryLedgerInner {
 /// reallocating the table under the ledger lock.
 const INITIAL_ACCOUNT_CAPACITY: usize = 16;
 
+#[derive(Debug)]
+struct ElasticLedgerAdmission {
+    controller: Arc<dyn hawdb_core::RuntimeMemoryController>,
+    quantum: usize,
+    closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    admitted: Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+    admitted_bytes: usize,
+}
+
+impl ElasticLedgerAdmission {
+    fn reserve_credit(
+        &mut self,
+        bytes: u64,
+        ceiling: u64,
+    ) -> std::result::Result<
+        Option<Box<dyn hawdb_core::RuntimeMemoryPermit>>,
+        hawdb_core::RuntimeMemoryError,
+    > {
+        if let Some(lease) = &mut self.admitted
+            && let Some(result) = lease.try_grow(bytes, ceiling)
+        {
+            return result.map(|()| None);
+        }
+        self.controller.reserve(bytes, ceiling).map(Some)
+    }
+}
+
 // Accounts are never deregistered, so an account id is its dense index.
 // Classes are a closed enum indexed by discriminant; a class appears in
 // snapshots once it has been charged, exactly as an ordered map would show it.
@@ -146,8 +175,51 @@ const INITIAL_ACCOUNT_CAPACITY: usize = 16;
 struct QueryMemoryLedgerState {
     used_bytes: usize,
     peak_bytes: usize,
+    elastic: Option<Box<ElasticLedgerAdmission>>,
     accounts: Vec<QueryMemoryAccountState>,
     classes: [Option<QueryMemoryClassState>; QueryMemoryClass::ALL.len()],
+}
+
+fn elastic_admission_error(
+    error: hawdb_core::RuntimeMemoryError,
+    requested: usize,
+    used: usize,
+) -> HawDBError {
+    match error {
+        hawdb_core::RuntimeMemoryError::Stopped(reason) => {
+            return HawDBError::RuntimeTaskStopped(reason)
+        }
+        hawdb_core::RuntimeMemoryError::Closed => {
+            return HawDBError::Execution("elastic query memory owner is closed".into())
+        }
+        _ => {}
+    }
+    HawDBError::from(ResourceBudgetError {
+        scope: ResourceBudgetScope::SharedPool,
+        resource: ResourceBudgetKind::MemoryBytes,
+        owner: "elastic query memory".into(),
+        memory_class: None,
+        requested: requested as u64,
+        used: used as u64,
+        budget: (used as u64).saturating_add(match error {
+            hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                available_bytes, ..
+            }
+            | hawdb_core::RuntimeMemoryError::ReservationExceeded {
+                available_bytes, ..
+            } => available_bytes,
+            _ => 0,
+        }),
+        budget_option: "ElasticMemoryPool.available_query_capacity",
+        message: error.to_string(),
+        retryable: matches!(
+            error,
+            hawdb_core::RuntimeMemoryError::AdmissionDenied {
+                retryable: true,
+                ..
+            }
+        ),
+    })
 }
 
 impl QueryMemoryLedgerState {
@@ -234,23 +306,76 @@ impl QueryMemoryAccountState {
 }
 
 impl QueryMemoryLedger {
+    pub(crate) fn spill_observer(&self) -> Option<Arc<dyn hawdb_core::RuntimeMemoryController>> {
+        if self.inner.elastic_quantum == 0 {
+            return None;
+        }
+        lock_recover(&self.inner.state)
+            .elastic
+            .as_ref()
+            .map(|elastic| elastic.controller.clone())
+    }
+
+    pub(crate) fn elastic_batch_policy(
+        &self,
+    ) -> Option<(usize, Arc<std::sync::atomic::AtomicBool>)> {
+        self.inner
+            .elastic_closed
+            .as_ref()
+            .map(|closed| (self.inner.elastic_quantum, closed.clone()))
+    }
+
     /// Creates a query root with the effective host or runtime-granted limit.
     #[doc(hidden)]
     pub fn for_query(
         memory: &crate::ExecutionMemoryConfig,
         task_context: Option<&hawdb_core::RuntimeTaskContext>,
     ) -> Result<Self> {
-        Ok(Self::new_with_budget_option(
+        let mut ledger = Self::new_with_budget_option(
             crate::memory::enforced_query_memory_budget(memory, task_context)?,
             if task_context
                 .and_then(hawdb_core::RuntimeTaskContext::memory_reservation)
                 .is_some()
             {
                 "RuntimeTaskContext.memory_reservation.memory_bytes"
+            } else if task_context
+                .and_then(hawdb_core::RuntimeTaskContext::query_memory_controller)
+                .and_then(|(controller, _)| controller.query_memory_hard_limit())
+                .is_some_and(|hard| hard < memory.query_memory_bytes.get() as u64)
+            {
+                "ElasticMemoryPolicy.hard_limit"
             } else {
                 "ExecutionMemoryConfig.query_memory_bytes"
             },
-        ))
+        );
+        if let Some((controller, quantum)) =
+            task_context.and_then(hawdb_core::RuntimeTaskContext::query_memory_controller)
+        {
+            if task_context.is_some_and(|task| {
+                task.memory_controller()
+                    .is_some_and(|other| !Arc::ptr_eq(other, controller))
+                    || task.memory_reservation().is_some()
+            }) {
+                return Err(HawDBError::Execution(
+                    "elastic query memory cannot replace a governor admission".into(),
+                ));
+            }
+            let inner = Arc::get_mut(&mut ledger.inner).expect("new ledger is unique");
+            inner.elastic_quantum = quantum.get();
+            inner.elastic_closed = controller.query_memory_closed_signal();
+            inner
+                .state
+                .get_mut()
+                .expect("new ledger is not poisoned")
+                .elastic = Some(Box::new(ElasticLedgerAdmission {
+                controller: controller.clone(),
+                quantum: quantum.get(),
+                closed: inner.elastic_closed.clone(),
+                admitted: None,
+                admitted_bytes: 0,
+            }));
+        }
+        Ok(ledger)
     }
 
     pub(crate) fn budget_bytes(&self) -> NonZeroUsize {
@@ -290,6 +415,8 @@ impl QueryMemoryLedger {
             inner: Arc::new(QueryMemoryLedgerInner {
                 budget_bytes: budget_bytes.get(),
                 budget_option,
+                elastic_quantum: 0,
+                elastic_closed: None,
                 state: Mutex::new(QueryMemoryLedgerState {
                     accounts: Vec::with_capacity(INITIAL_ACCOUNT_CAPACITY),
                     ..QueryMemoryLedgerState::default()
@@ -444,6 +571,91 @@ impl QueryMemoryLedgerInner {
         reclaimed
     }
 
+    #[inline]
+    fn admit_elastic(&self, state: &mut QueryMemoryLedgerState, next: usize) -> Result<()> {
+        if next > state.used_bytes
+            && self
+                .elastic_closed
+                .as_ref()
+                .is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(HawDBError::Execution(
+                "elastic query memory owner is closed".into(),
+            ));
+        }
+        let Some(elastic) = &state.elastic else {
+            return Ok(());
+        };
+        if next > state.used_bytes
+            && elastic.closed.is_none()
+            && elastic.controller.pooled_admission().is_none()
+        {
+            return Err(HawDBError::Execution(
+                "elastic query memory owner is closed".into(),
+            ));
+        }
+        if next <= elastic.admitted_bytes {
+            return Ok(());
+        }
+        self.refill_elastic(state, next)
+    }
+
+    #[cold]
+    fn refill_elastic(&self, state: &mut QueryMemoryLedgerState, next: usize) -> Result<()> {
+        let elastic = state
+            .elastic
+            .as_mut()
+            .expect("elastic refill requires a controller");
+        let held = elastic.admitted_bytes;
+        let desired = next.saturating_add(elastic.quantum - 1) / elastic.quantum * elastic.quantum;
+        let desired = desired.max(next).min(self.budget_bytes);
+        // A speculative refill must not reject an otherwise viable exact draw.
+        let reservation = elastic
+            .reserve_credit((desired - held) as u64, self.budget_bytes as u64)
+            .or_else(|error| {
+                if desired > next {
+                    elastic.reserve_credit((next - held) as u64, self.budget_bytes as u64)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| elastic_admission_error(error, next - held, held))?;
+        if let Some(reservation) = reservation {
+            if let Some(lease) = &mut elastic.admitted {
+                lease.merge(reservation).map_err(|_| {
+                    HawDBError::Execution(
+                        "query memory controller does not support compatible credit merging".into(),
+                    )
+                })?;
+            } else {
+                elastic.admitted = Some(reservation);
+            }
+        }
+        elastic.admitted_bytes = elastic
+            .admitted
+            .as_ref()
+            .expect("admitted credit exists")
+            .bytes() as usize;
+        Ok(())
+    }
+
+    #[inline]
+    fn trim_elastic(&self, state: &mut QueryMemoryLedgerState) {
+        let Some(elastic) = &mut state.elastic else {
+            return;
+        };
+        let Some(lease) = &mut elastic.admitted else {
+            return;
+        };
+        let held = elastic.admitted_bytes;
+        if state.used_bytes == 0 || held.saturating_sub(state.used_bytes) >= elastic.quantum {
+            // Keep live bytes charged even if the backend cannot shrink.
+            if lease.shrink_to(state.used_bytes as u64) {
+                elastic.admitted_bytes = state.used_bytes;
+            }
+        }
+    }
+
     fn reserve(&self, account_id: u64, bytes: usize) -> Result<()> {
         match self.reserve_once(account_id, bytes) {
             Ok(()) => Ok(()),
@@ -533,6 +745,20 @@ impl QueryMemoryLedgerInner {
             ));
         }
 
+        self.admit_elastic(&mut state, root_next).map_err(|error| {
+            let shortfall = match &error {
+                HawDBError::ResourceBudgetExceeded(cause)
+                    if cause.resource == ResourceBudgetKind::MemoryBytes =>
+                {
+                    usize::try_from(cause.requested)
+                        .ok()
+                        .filter(|bytes| *bytes > 0)
+                }
+                _ => None,
+            };
+            (error, shortfall)
+        })?;
+
         // All checks precede the hierarchical counter updates.
         let account = state
             .account_mut(account_id)
@@ -580,14 +806,23 @@ impl QueryMemoryLedgerInner {
             .budget_bytes
             .saturating_sub(state.used_bytes)
             .saturating_sub(reserve_headroom_bytes);
-        let granted_units = max_units.min(account_avail.min(root_avail) / unit_bytes);
-        if granted_units == 0 {
-            return 0;
-        }
-        let bytes = granted_units.saturating_mul(unit_bytes);
+        let mut granted_units = max_units.min(account_avail.min(root_avail) / unit_bytes);
         let class = account.class;
-        let account_next = account.used_bytes.saturating_add(bytes);
-        let root_next = state.used_bytes.saturating_add(bytes);
+        let account_used = account.used_bytes;
+        // Under contention, a smaller batch can still make progress. Every
+        // failed attempt leaves live counters unchanged; bound retries by halving.
+        let (bytes, root_next) = loop {
+            if granted_units == 0 {
+                return 0;
+            }
+            let bytes = granted_units * unit_bytes;
+            let root_next = state.used_bytes + bytes;
+            if self.admit_elastic(&mut state, root_next).is_ok() {
+                break (bytes, root_next);
+            }
+            granted_units /= 2;
+        };
+        let account_next = account_used + bytes;
         let account = state
             .account_mut(account_id)
             .expect("validated query memory account remains registered");
@@ -616,6 +851,7 @@ impl QueryMemoryLedgerInner {
         if let Some(class_state) = &mut state.classes[class.index()] {
             class_state.used_bytes = class_state.used_bytes.saturating_sub(released);
         }
+        self.trim_elastic(&mut state);
     }
 
     fn transfer(
@@ -695,6 +931,8 @@ impl QueryMemoryLedgerInner {
             )));
         }
 
+        self.admit_elastic(&mut state, root_next)?;
+
         let source = state
             .account_mut(source_account_id)
             .expect("validated source query memory account remains registered");
@@ -712,6 +950,7 @@ impl QueryMemoryLedgerInner {
         let class_state = state.class_mut(target_class);
         class_state.used_bytes = class_state.used_bytes.saturating_add(target_bytes);
         class_state.peak_bytes = class_state.peak_bytes.max(class_state.used_bytes);
+        self.trim_elastic(&mut state);
         Ok(())
     }
 }
@@ -727,6 +966,36 @@ pub struct QueryMemoryAccount {
 }
 
 impl QueryMemoryAccount {
+    pub(crate) fn is_prepaid(&self) -> bool {
+        self.backing.is_some()
+    }
+
+    pub(crate) fn is_elastic(&self) -> bool {
+        self.ledger.inner.elastic_quantum != 0
+    }
+
+    /// Protect phase capacity without charging the workspace twice. The
+    /// controller is called after releasing the root ledger lock.
+    pub(crate) fn enter_phase(
+        &self,
+        bytes: NonZeroUsize,
+    ) -> Result<Option<Box<dyn hawdb_core::RuntimeMemoryPhase>>> {
+        let controller = {
+            let state = lock_recover(&self.ledger.inner.state);
+            state
+                .elastic
+                .as_ref()
+                .map(|elastic| elastic.controller.clone())
+        };
+        let Some(controller) = controller else {
+            return Ok(None);
+        };
+        controller
+            .enter_query_phase(bytes)
+            .transpose()
+            .map_err(|error| elastic_admission_error(error, bytes.get(), 0))
+    }
+
     pub(crate) fn query_budget_bytes(&self) -> NonZeroUsize {
         self.ledger.budget_bytes()
     }
@@ -756,8 +1025,13 @@ impl QueryMemoryAccount {
             (account.class, Arc::clone(&account.owner))
         };
         let origin = "QueryMemoryAccount::sub_account(budget)";
-        let mut child = QueryMemoryLedger::new_with_budget_option(budget, origin)
-            .account_with_budget_option(class, owner, budget, origin);
+        let mut child_ledger = QueryMemoryLedger::new_with_budget_option(budget, origin);
+        // Prepayment replaces admission, not task lifetime. Propagate only the
+        // close signal; injecting the parent's controller would charge twice.
+        Arc::get_mut(&mut child_ledger.inner)
+            .expect("new child ledger is unique")
+            .elastic_closed = self.ledger.inner.elastic_closed.clone();
+        let mut child = child_ledger.account_with_budget_option(class, owner, budget, origin);
         child.backing = Some(backing);
         Ok(child)
     }
@@ -901,6 +1175,14 @@ pub struct QueryMemoryLease {
 }
 
 impl QueryMemoryLease {
+    pub(crate) fn reserve_related(&self, bytes: usize) -> Result<Self> {
+        self.owner.ledger.reserve(self.owner.account_id, bytes)?;
+        Ok(Self {
+            owner: self.owner.clone(),
+            bytes,
+        })
+    }
+
     pub(crate) fn operator_budget_error(
         &self,
         requested: usize,
@@ -1376,3 +1658,7 @@ mod tests {
         assert_eq!(ledger.snapshot().used_bytes, 0);
     }
 }
+
+#[cfg(test)]
+#[path = "memory_ledger_elastic_tests.rs"]
+mod elastic_tests;

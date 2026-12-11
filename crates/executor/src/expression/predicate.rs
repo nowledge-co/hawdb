@@ -384,6 +384,7 @@ impl<'a> PredicateEvaluationContext<'a> {
         ExpressionGraph {
             store: self.store,
             context: crate::graph_match::MatchContext {
+                spill: None,
                 catalog: self.catalog,
                 observer: self.observer,
                 task_context: self.task_context,

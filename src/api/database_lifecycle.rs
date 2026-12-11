@@ -644,6 +644,25 @@ impl Database {
         Ok(self.runtime.get()?.store.segment_cache_snapshot())
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn attach_elastic_segment_cache(
+        &self,
+        pool: &hawdb_qos::unstable::ElasticMemoryPool,
+        floor: std::num::NonZeroU64,
+        reclaim_batch: std::num::NonZeroU64,
+    ) -> std::result::Result<(), crate::elastic_query::ElasticQueryError> {
+        use crate::elastic_query::ElasticQueryError;
+        let runtime = self.runtime.get().map_err(ElasticQueryError::Query)?;
+        runtime
+            .store
+            .ensure_usable()
+            .map_err(ElasticQueryError::Query)?;
+        runtime
+            .store
+            .attach_elastic_segment_cache(pool, floor, reclaim_batch)
+            .map_err(ElasticQueryError::Memory)
+    }
+
     pub fn export_canonical_graph_snapshot(&self) -> Result<CanonicalGraphSnapshotExport> {
         Ok({
             export_canonical_graph_snapshot_for(

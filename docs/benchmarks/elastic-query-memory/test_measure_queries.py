@@ -1,0 +1,88 @@
+# Copyright 2026 Nowledge
+# SPDX-License-Identifier: Apache-2.0
+"""Receipt rejection and interrupted-campaign controls; no engine workloads."""
+import copy
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import measure_queries
+
+
+class QueryReceiptTests(unittest.TestCase):
+    def fixture(self, root):
+        manifest = root / "manifest.json"
+        manifest.write_text(json.dumps({
+            "queries": ["RETURN 1"], "concurrency": 1, "iterations": 2,
+            "warmup_iterations": 1, "expected_sha256": ["a" * 64],
+        }))
+        report = {
+            "protocol": "elastic-query-probe-v1", "mode": "fixed",
+            "manifest_sha256": measure_queries.sha256(manifest),
+            "all_results_match": True, "resource_error": None,
+            "allocator_instrumented": False,
+            "resources": {"wall_ns": 1000, "usage_before": {"user_us": 1, "system_us": 1},
+                          "usage_after": {"user_us": 11, "system_us": 11, "peak_rss_bytes": 100}},
+            "samples": [{"worker": 0, "iteration": i, "query": 0, "status": "completed",
+                         "sha256": "a" * 64, "warmup": i == 0, "elapsed_ns": 999 if i == 0 else i * 10}
+                        for i in range(3)],
+        }
+        return manifest, report
+
+    def test_complete_inventory_and_warmup_exclusion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest, report = self.fixture(Path(directory))
+            summary = measure_queries.summarize(report, manifest, "fixed")
+            self.assertEqual(summary["queries"], 2)
+            self.assertEqual(summary["phase_cpu_us_per_query"], 10)
+            self.assertEqual(summary["per_query"]["0"]["p99_ns"], 20)
+            self.assertFalse(summary["per_query"]["0"]["p99_sample_floor_met"])
+            for mutate in (
+                lambda r: r["samples"].pop(),
+                lambda r: r["samples"].append(r["samples"][0]),
+                lambda r: r["samples"][0].update(warmup=False),
+                lambda r: r["samples"][1].update(sha256="b" * 64),
+                lambda r: r["samples"][1].update(status="error"),
+                lambda r: r.update(manifest_sha256="b" * 64),
+            ):
+                malformed = copy.deepcopy(report)
+                mutate(malformed)
+                with self.assertRaises(ValueError):
+                    measure_queries.summarize(malformed, manifest, "fixed")
+
+    def test_timeout_retains_completed_and_partial_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest, report = self.fixture(root)
+            binary = root / "binary"
+            binary.write_bytes(b"source identity fixture")
+            output = root / "output"
+            args = ["measure_queries.py", "--baseline", str(binary), "--candidate", str(binary),
+                    "--manifest", str(manifest), "--output", str(output), "--mode", "fixed"]
+            success = subprocess.CompletedProcess([], 0, json.dumps(report), "first warning")
+            failure = subprocess.TimeoutExpired([], 60, output=b"partial JSON", stderr=b"partial error")
+            with patch("sys.argv", args), patch("measure_queries.subprocess.run", side_effect=[success, failure]), patch(
+                "measure_queries.platform.platform", return_value="test-platform"
+            ), self.assertRaises(subprocess.TimeoutExpired):
+                measure_queries.main()
+            receipt = json.loads((output / "receipt.json").read_text())
+            self.assertFalse(receipt["complete"])
+            self.assertEqual(len(receipt["records"]), 2)
+            self.assertIn("summary", receipt["records"][0])
+            self.assertEqual(receipt["records"][1]["stdout"], "partial JSON")
+            self.assertEqual(receipt["records"][1]["stderr"], "partial error")
+            self.assertEqual(receipt["records"][1]["error"], "timeout")
+            self.assertEqual(receipt["comparisons"], [])
+
+    def test_instrumented_runs_never_become_timing_comparisons(self):
+        records = [{"manifest": "fixture", "label": label, "round": i,
+                    "summary": {"allocator_instrumented": True}}
+                   for label in ("baseline", "fixed") for i in range(10)]
+        self.assertEqual(measure_queries.comparisons(records, ["baseline", "fixed"]), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

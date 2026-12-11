@@ -1,0 +1,147 @@
+// Copyright 2026 Nowledge
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+
+/// Allocation attempts, distinct from the statement's terminal outcome.
+/// A rejected draw can be recovered by spilling or by releasing another owner.
+/// Counters saturate; no successful draw needs additional global coordination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElasticMemoryEvents {
+    pub hard_limit_refusals: u64,
+    pub capacity_refusals: u64,
+    pub governor_refusals: u64,
+    pub closed_refusals: u64,
+    pub phase_refusals: u64,
+    pub last_refusal: Option<ElasticMemoryError>,
+    /// Calls into bounded donor discovery, including attempts finding no donor.
+    pub reclaim_attempts: u64,
+    /// Attempts that invoked at least one callback, not bytes recovered.
+    pub reclaim_callback_passes: u64,
+    pub reclaim_duration: Duration,
+    /// A draw, phase entry or queued admission that succeeded after callbacks.
+    pub recovered_retries: u64,
+    pub completed_spill_trackers: u64,
+    /// Logical bytes accepted by writers, including buffers whose flush failed.
+    pub logical_spill_bytes: u64,
+    /// Cumulative successfully created runs, including failed/removed outputs.
+    pub spill_runs: u64,
+}
+
+/// Query-local ownership sample; the advisory target is sampled independently.
+/// Charges include ledger credit caches, not RSS or exclusively live heap bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticMemoryOwnershipReport {
+    pub memory: ElasticQueryMemorySnapshot,
+    pub diagnostics: ElasticQueryMemoryDiagnostics,
+    pub events: ElasticMemoryEvents,
+    pub protected_floor_bytes: u64,
+    pub unused_grant_bytes: u64,
+    pub retained_charge_bytes: u64,
+    pub queued: bool,
+}
+
+/// Read-only diagnostic custody. This retains coordinator metadata, but does
+/// not retain execution slots, grant ownership or allocation leases. Hosts
+/// should drop observations after collecting their final diagnostic sample.
+#[derive(Debug, Clone)]
+pub struct ElasticMemoryObservation {
+    query: Arc<Query>,
+}
+
+impl ElasticMemoryObservation {
+    pub fn report(&self) -> ElasticMemoryOwnershipReport {
+        let state = lock(&self.query.state);
+        ElasticMemoryOwnershipReport {
+            memory: ElasticQueryMemorySnapshot {
+                granted_bytes: state.granted,
+                used_bytes: state.used,
+                peak_bytes: state.peak,
+                target_bytes: self.query.target.load(Ordering::Acquire),
+                hard_limit_bytes: self.query.policy.hard,
+            },
+            diagnostics: ElasticQueryMemoryDiagnostics {
+                closed: state.closed,
+                ..state.diagnostics
+            },
+            events: state.events,
+            protected_floor_bytes: if state.closed {
+                0
+            } else {
+                self.query.policy.floor + state.phase_floor_bytes
+            },
+            unused_grant_bytes: state.granted - state.used,
+            retained_charge_bytes: if state.closed { state.used } else { 0 },
+            queued: !state.closed && state.diagnostics.initial_grant_bytes == 0,
+        }
+    }
+}
+
+impl ElasticMemoryRequest {
+    /// Observe a pending request without keeping it in the admission queue.
+    pub fn observation(&self) -> Option<ElasticMemoryObservation> {
+        self.query.as_ref().map(|query| ElasticMemoryObservation {
+            query: query.clone(),
+        })
+    }
+}
+
+impl Query {
+    pub(super) fn record_refusal(&self, error: ElasticMemoryError, phase: bool) {
+        let mut state = lock(&self.state);
+        let events = &mut state.events;
+        events.last_refusal = Some(error);
+        let counter = match error {
+            ElasticMemoryError::HardLimit => &mut events.hard_limit_refusals,
+            ElasticMemoryError::Capacity => &mut events.capacity_refusals,
+            ElasticMemoryError::Governor(_) => &mut events.governor_refusals,
+            ElasticMemoryError::Closed => &mut events.closed_refusals,
+            _ => return,
+        };
+        *counter = counter.saturating_add(1);
+        if phase {
+            events.phase_refusals = events.phase_refusals.saturating_add(1);
+        }
+    }
+
+    pub(super) fn reclaim_donors(&self, bytes: u64) -> bool {
+        let started = Instant::now();
+        // Callbacks can release this or another owner's allocations. Hold no
+        // query-state lock until the entire callback pass has returned.
+        let called = self.pool.reclaim(self.slot, bytes);
+        let elapsed = started.elapsed();
+        let mut state = lock(&self.state);
+        let events = &mut state.events;
+        events.reclaim_attempts = events.reclaim_attempts.saturating_add(1);
+        events.reclaim_callback_passes = events
+            .reclaim_callback_passes
+            .saturating_add(u64::from(called));
+        events.reclaim_duration = events.reclaim_duration.saturating_add(elapsed);
+        called
+    }
+
+    pub(super) fn record_recovered_retry(&self) {
+        let mut state = lock(&self.state);
+        state.events.recovered_retries = state.events.recovered_retries.saturating_add(1);
+    }
+}
+
+impl ElasticQueryMemory {
+    pub fn observation(&self) -> ElasticMemoryObservation {
+        ElasticMemoryObservation {
+            query: self.inner.clone(),
+        }
+    }
+
+    /// Historical allocation events; this is not a query success/failure report.
+    pub fn memory_events(&self) -> ElasticMemoryEvents {
+        lock(&self.inner.state).events
+    }
+}
+
+impl ElasticMemoryLease {
+    /// Events remain observable while retained allocation custody survives.
+    pub fn memory_events(&self) -> ElasticMemoryEvents {
+        lock(&self.query.state).events
+    }
+}

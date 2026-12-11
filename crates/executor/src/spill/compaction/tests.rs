@@ -656,3 +656,376 @@ fn compaction_differential_campaign() {
         "Spill compaction differential: 512 successful and {failures} failing real-file fixtures, both final fan-ins and worker limits"
     );
 }
+
+#[test]
+fn elastic_parallel_compaction_preowns_io_before_dispatch() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new(n(128 * 1024), n(1), NonZeroUsize::new(4).unwrap()).unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(1), n(1), n(128 * 1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+        .unwrap();
+    let mut fixture = Fixture::new();
+    fixture.memory.query_memory_bytes = NonZeroUsize::new(128 * 1024).unwrap();
+    fixture.memory.blocking_operator_bytes = NonZeroUsize::new(16 * 1024).unwrap();
+    fixture.ledger = QueryMemoryLedger::for_query(&fixture.memory, Some(&task)).unwrap();
+    let spill = fixture.budget();
+    let runs = (0..8)
+        .map(|value| {
+            let (run, mut writer) = spill.create_run("preowned").unwrap();
+            writer
+                .write(
+                    value,
+                    &Binding::scalar("value", Value::Int(value as i64)),
+                    &spill,
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            run
+        })
+        .collect();
+    let blocking = fixture.ledger.account(
+        crate::QueryMemoryClass::BlockingState,
+        "preowned",
+        fixture.memory.blocking_operator_bytes,
+    );
+    let output = compact_runs_with_memory(
+        runs,
+        NonZeroUsize::MIN,
+        CompactionMemory {
+            blocking: &blocking,
+            spill: &spill,
+            worker_limit: NonZeroUsize::new(4).unwrap(),
+        },
+        Some(&task),
+        |left, right, child, spill| {
+            assert!(child.is_prepaid());
+            assert!(
+                spill.merge_buffers().is_some(),
+                "I/O must be admitted before dispatch"
+            );
+            let workspace = super::super::workspace::MergeWorkspace::new(
+                spill,
+                [left, right].into_iter(),
+                true,
+            )?;
+            let (run, mut writer) = workspace.create_run(spill, "preowned-merge")?;
+            for input in [left, right] {
+                writer.note_merge_record_bytes(input.merge_record_bytes());
+                let mut reader = workspace.reader(input)?;
+                while let Some((ordinal, binding)) = reader.read(usize::MAX)? {
+                    writer.write(ordinal, &binding, spill)?;
+                }
+            }
+            writer.finish()?;
+            Ok(run)
+        },
+    )
+    .unwrap();
+    assert_eq!(read_run(&output[0]).unwrap(), (0..8).collect::<Vec<_>>());
+    drop(output);
+    fixture.assert_released();
+    assert_eq!(owner.snapshot().used_bytes, 0);
+    drop(owner);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn elastic_aggregate_spill_preserves_partial_and_distinct_counts() {
+    use crate::pipeline::{BatchControl, BindingBatch, BindingBatchSource};
+    use hawdb_plan_cypher::{
+        AggregateFunction, AggregateTarget, Aggregation, PhysicalPlan, Projection,
+        ProjectionExpression,
+    };
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    struct Rows(Vec<Binding>);
+    impl BindingBatchSource for Rows {
+        fn execute(
+            &mut self,
+            _: &PhysicalPlan,
+            _: crate::ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            emit(std::mem::take(&mut self.0))
+        }
+    }
+    #[derive(Default)]
+    struct Report(std::sync::atomic::AtomicBool);
+    impl crate::observer::ExecutionObserver for Report {
+        fn record_blocking_memory_report(&self, report: crate::BlockingOperatorMemoryReport) {
+            if report.spill_run_count > 0 {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new(n(256 * 1024), n(64), NonZeroUsize::new(4).unwrap()).unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(64), n(64), n(128 * 1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let other = pool
+        .request(ElasticMemoryPolicy::new(n(128 * 1024), n(128 * 1024), n(128 * 1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+        .unwrap();
+    for distinct in [false, true] {
+        for context in [None, Some(&task)] {
+            let mut fixture = Fixture::new();
+            fixture.memory.query_memory_bytes = NonZeroUsize::new(128 * 1024).unwrap();
+            fixture.memory.blocking_operator_bytes = NonZeroUsize::new(2048).unwrap();
+            fixture.memory.batch_payload_bytes = NonZeroUsize::new(2048).unwrap();
+            fixture.memory.batch_rows = NonZeroUsize::new(4).unwrap();
+            fixture.memory.max_spill_runs = NonZeroUsize::new(512).unwrap();
+            fixture.ledger = QueryMemoryLedger::for_query(&fixture.memory, context).unwrap();
+            let group = [Projection {
+                expression: ProjectionExpression::Column("key".into()),
+                name: "key".into(),
+            }];
+            let items = [Aggregation {
+                function: AggregateFunction::Count,
+                target: AggregateTarget::Expression(ProjectionExpression::Column("key".into())),
+                distinct,
+                name: "count".into(),
+            }];
+            let mut source = Rows(
+                (0..128)
+                    .map(|value| Binding::scalar("key", Value::Int(value % 64)))
+                    .collect(),
+            );
+            let report = Report::default();
+            let mut output = Vec::new();
+            crate::blocking::stream_aggregate_batches(
+                &PhysicalPlan::EmptyExec,
+                &group,
+                &items,
+                &mut source,
+                crate::blocking::BlockingExecutionContext {
+                    catalog: &hawdb_core::Catalog::default(),
+                    memory: &fixture.memory,
+                    memory_ledger: &fixture.ledger,
+                    task_context: context,
+                    observer: &report,
+                    graph: None,
+                },
+                crate::ExecutionLimit::unlimited(),
+                &mut |batch| {
+                    output.extend(batch);
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            let mut actual = output
+                .iter()
+                .map(|row| (row.values["key"].clone(), row.values["count"].clone()))
+                .collect::<Vec<_>>();
+            actual.sort();
+            assert_eq!(
+                actual,
+                (0..64)
+                    .map(|key| (Value::Int(key), Value::Int(if distinct { 1 } else { 2 })))
+                    .collect::<Vec<_>>()
+            );
+            assert!(report.0.load(Ordering::Relaxed));
+            fixture.assert_released();
+        }
+    }
+    drop((owner, other));
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+}
+
+#[test]
+fn elastic_initial_writer_retains_admission_through_finish_failure_and_close() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    for fail_write in [false, true] {
+        let n = |bytes| NonZeroU64::new(bytes).unwrap();
+        let pool =
+            ElasticMemoryPool::new(n(64 * 1024), n(1), NonZeroUsize::new(4).unwrap()).unwrap();
+        let owner = pool
+            .request(ElasticMemoryPolicy::new(n(1), n(1), n(64 * 1024)).unwrap())
+            .unwrap()
+            .try_admit()
+            .unwrap()
+            .unwrap();
+        let task = owner
+            .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+            .unwrap();
+        let mut fixture = Fixture::new();
+        fixture.memory.max_spill_runs = NonZeroUsize::MIN;
+        if fail_write {
+            fixture.memory.max_spill_bytes = NonZeroU64::MIN;
+        }
+        fixture.ledger = QueryMemoryLedger::for_query(&fixture.memory, Some(&task)).unwrap();
+        let spill = fixture.budget();
+        let (run, mut writer) = spill.create_run("initial").unwrap();
+        let held = fixture.ledger.snapshot().used_bytes;
+        assert!(held > 0);
+        assert_eq!(owner.snapshot().used_bytes, held as u64);
+        let accounts = fixture.ledger.snapshot().account_count;
+        assert!(spill.create_run("run-quota").is_err());
+        assert_eq!(fixture.ledger.snapshot().account_count, accounts);
+        assert_eq!(fixture.ledger.snapshot().used_bytes, held);
+        assert_eq!(spill.run_count(), 1);
+        let result = writer.write(7, &Binding::scalar("value", Value::Int(7)), &spill);
+        assert_eq!(result.is_err(), fail_write);
+        drop(owner);
+        assert_eq!(pool.snapshot().granted_bytes, held as u64);
+        if fail_write {
+            drop(writer);
+        } else {
+            writer.finish().unwrap();
+        }
+        let retained_metadata = fixture.ledger.snapshot().used_bytes;
+        assert!(retained_metadata > 0 && retained_metadata < held);
+        assert_eq!(pool.snapshot().granted_bytes, retained_metadata as u64);
+        drop(run);
+        assert_eq!(pool.snapshot().granted_bytes, 0);
+        fixture.assert_released();
+    }
+}
+
+#[test]
+fn elastic_random_reader_retains_run_and_metadata_after_owner_close() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    use std::io::SeekFrom;
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    let pool = ElasticMemoryPool::new(n(64 * 1024), n(1), NonZeroUsize::new(2).unwrap()).unwrap();
+    let owner = pool
+        .request(ElasticMemoryPolicy::new(n(1), n(1), n(64 * 1024)).unwrap())
+        .unwrap()
+        .try_admit()
+        .unwrap()
+        .unwrap();
+    let task = owner
+        .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+        .unwrap();
+    let mut fixture = Fixture::new();
+    fixture.ledger = QueryMemoryLedger::for_query(&fixture.memory, Some(&task)).unwrap();
+    let spill = fixture.budget();
+    let (run, mut writer) = spill.create_run("random-custody").unwrap();
+    writer.write_fixed(b"0123456789", &spill).unwrap();
+    writer.finish().unwrap();
+    let run_bytes = fixture.ledger.snapshot().used_bytes;
+    assert!(run_bytes > 0 && run_bytes < crate::spill::SPILL_IO_BUFFER_BYTES);
+    let mut reader = run.random_reader().unwrap();
+    let reader_bytes = fixture.ledger.snapshot().used_bytes;
+    assert!(reader_bytes > run_bytes);
+    drop(owner);
+    assert!(run.random_reader().is_err());
+    assert_eq!(fixture.ledger.snapshot().used_bytes, reader_bytes);
+    drop(run);
+    assert_eq!(fixture.memory.spill_pool_snapshot().unwrap().active_runs, 1);
+    assert_eq!(pool.snapshot().granted_bytes, reader_bytes as u64);
+    reader.seek(SeekFrom::Start(7)).unwrap();
+    let mut tail = [0u8; 3];
+    reader.read_exact(&mut tail).unwrap();
+    assert_eq!(&tail, b"789");
+    drop(reader);
+    assert_eq!(pool.snapshot().granted_bytes, 0);
+    fixture.assert_released();
+}
+
+#[test]
+fn elastic_cartesian_replay_preserves_products_limits_and_cleanup() {
+    use crate::pipeline::{BatchControl, BindingBatch, BindingBatchSource};
+    use hawdb_plan_cypher::PhysicalPlan;
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    struct Inputs(std::collections::VecDeque<Vec<Binding>>);
+    impl BindingBatchSource for Inputs {
+        fn execute(
+            &mut self,
+            _: &PhysicalPlan,
+            _: crate::ExecutionLimit,
+            emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+        ) -> Result<BatchControl> {
+            emit(self.0.pop_front().unwrap())
+        }
+    }
+    let n = |bytes| NonZeroU64::new(bytes).unwrap();
+    for elastic in [false, true] {
+        for limit in [None, Some(3)] {
+            let pool = ElasticMemoryPool::new(n(256 * 1024), n(64), NonZeroUsize::new(4).unwrap())
+                .unwrap();
+            let owner = pool
+                .request(ElasticMemoryPolicy::new(n(64), n(64), n(128 * 1024)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let other = pool
+                .request(
+                    ElasticMemoryPolicy::new(n(128 * 1024), n(128 * 1024), n(128 * 1024)).unwrap(),
+                )
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let task = owner
+                .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+                .unwrap();
+            let context = elastic.then_some(&task);
+            let mut fixture = Fixture::new();
+            fixture.memory.query_memory_bytes = NonZeroUsize::new(128 * 1024).unwrap();
+            fixture.memory.blocking_operator_bytes = NonZeroUsize::new(2048).unwrap();
+            fixture.memory.batch_payload_bytes = NonZeroUsize::new(2048).unwrap();
+            fixture.memory.batch_rows = NonZeroUsize::new(4).unwrap();
+            fixture.ledger = QueryMemoryLedger::for_query(&fixture.memory, context).unwrap();
+            let mut inputs = Inputs(std::collections::VecDeque::from([
+                (0..64)
+                    .map(|i| Binding::scalar("right", Value::Int(i)))
+                    .collect(),
+                (0..3)
+                    .map(|i| Binding::scalar("left", Value::Int(i)))
+                    .collect(),
+            ]));
+            let mut actual = Vec::new();
+            crate::blocking::stream_cartesian_product_batches(
+                &PhysicalPlan::EmptyExec,
+                &PhysicalPlan::EmptyExec,
+                &mut inputs,
+                crate::blocking::BlockingExecutionContext {
+                    catalog: &hawdb_core::Catalog::default(),
+                    memory: &fixture.memory,
+                    memory_ledger: &fixture.ledger,
+                    task_context: context,
+                    observer: &crate::observer::NoopExecutionObserver,
+                    graph: None,
+                },
+                crate::ExecutionLimit { output_rows: limit },
+                &mut |batch| {
+                    // Runs must really exist: otherwise this would only test
+                    // the in-memory Cartesian path.
+                    assert!(fixture.memory.spill_pool_snapshot().unwrap().active_runs > 0);
+                    actual.extend(
+                        batch
+                            .into_iter()
+                            .map(|row| (row.values["left"].clone(), row.values["right"].clone())),
+                    );
+                    Ok(BatchControl::Continue)
+                },
+            )
+            .unwrap();
+            let expected = (0..3)
+                .flat_map(|left| (0..64).map(move |right| (Value::Int(left), Value::Int(right))))
+                .take(limit.unwrap_or(192))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            fixture.assert_released();
+            assert_eq!(owner.snapshot().used_bytes, 0);
+            drop((owner, other));
+            assert_eq!(pool.snapshot().granted_bytes, 0);
+        }
+    }
+}

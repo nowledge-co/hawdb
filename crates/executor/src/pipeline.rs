@@ -283,15 +283,22 @@ pub struct AccountedBindingBatch {
     spare_slot_bytes: usize,
 }
 
-/// A transform output batch that reserves its complete configured payload
-/// budget before allocating output rows. This makes allocation failure an
-/// admission failure rather than an after-the-fact ledger observation.
+/// Fixed queries pre-admit the configured payload budget. Elastic queries
+/// admit known row footprints incrementally, including spare slots; unknown
+/// footprints still require the complete configured budget before allocation.
 pub struct TransformBatchBuilder {
     bindings: BindingBatch,
     batch_rows: usize,
     payload_bytes: usize,
     used_payload_bytes: usize,
     reservation: QueryMemoryLease,
+    elastic_quantum: usize,
+    elastic_closed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+fn is_batch_memory_refusal(error: &HawDBError) -> bool {
+    matches!(error, HawDBError::ResourceBudgetExceeded(cause)
+        if cause.resource == hawdb_core::ResourceBudgetKind::MemoryBytes)
 }
 
 impl TransformBatchBuilder {
@@ -306,7 +313,14 @@ impl TransformBatchBuilder {
             format!("{operator} output batch"),
             memory_budget,
         );
-        let reservation = account.reserve(memory_budget.get())?;
+        let (elastic_quantum, elastic_closed) = memory_ledger
+            .elastic_batch_policy()
+            .map_or((0, None), |(quantum, closed)| (quantum, Some(closed)));
+        let reservation = account.reserve(if elastic_quantum != 0 {
+            0
+        } else {
+            memory_budget.get()
+        })?;
         Ok(Self {
             bindings: Vec::new(),
             batch_rows: batch_rows
@@ -315,6 +329,8 @@ impl TransformBatchBuilder {
             payload_bytes: memory_budget.get(),
             used_payload_bytes: 0,
             reservation,
+            elastic_quantum,
+            elastic_closed,
         })
     }
 
@@ -340,8 +356,23 @@ impl TransformBatchBuilder {
     }
 
     fn reserve_before_allocation_with_hint(&mut self, next_row_bytes: Option<usize>) -> Result<()> {
-        if self.reservation.bytes() == 0 {
-            self.reservation.grow(self.payload_bytes)?;
+        if self
+            .elastic_closed
+            .as_ref()
+            .is_some_and(|closed| closed.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(HawDBError::Execution(
+                "elastic query memory owner is closed".into(),
+            ));
+        }
+        if self.elastic_quantum != 0
+            && let Some(bytes) = next_row_bytes
+        {
+            return self.reserve_elastic_row(bytes);
+        }
+        if self.reservation.bytes() < self.payload_bytes {
+            self.reservation
+                .grow(self.payload_bytes - self.reservation.bytes())?;
         }
         let len = self.bindings.len();
         let next_len = len
@@ -377,6 +408,66 @@ impl TransformBatchBuilder {
         Ok(())
     }
 
+    fn reserve_elastic_row(&mut self, bytes: usize) -> Result<()> {
+        let len = self.bindings.len();
+        let next_len = len
+            .checked_add(1)
+            .ok_or_else(|| batch_row_budget_error(usize::MAX, self.payload_bytes))?;
+        let used = self
+            .used_payload_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| batch_row_budget_error(usize::MAX, self.payload_bytes))?;
+        let minimum_capacity = self.bindings.capacity().max(next_len);
+        let required = |capacity: usize| {
+            used.saturating_add(
+                capacity
+                    .saturating_sub(next_len)
+                    .saturating_mul(BINDING_SLOT_BYTES),
+            )
+        };
+        let minimum = required(minimum_capacity);
+        if minimum > self.payload_bytes {
+            return Err(batch_row_budget_error(minimum, self.payload_bytes));
+        }
+        let desired_capacity = if len == self.bindings.capacity() {
+            target_binding_batch_capacity(len, self.batch_rows, used, self.payload_bytes)
+                .max(next_len)
+        } else {
+            minimum_capacity
+        };
+        let required_capacity = required(desired_capacity);
+        // Batch-local credit avoids a ledger lock for every small row. The
+        // quantum is the same bounded credit already used by the query root.
+        let desired = required_capacity
+            .saturating_add(self.elastic_quantum - 1)
+            .checked_div(self.elastic_quantum)
+            .unwrap_or(0)
+            .saturating_mul(self.elastic_quantum)
+            .max(required_capacity)
+            .min(self.payload_bytes);
+        let held = self.reservation.bytes();
+        // Geometric spare slots are optional. On refusal admit the exact next
+        // row before allocating either slots or owned values.
+        let capacity = if desired <= held {
+            desired_capacity
+        } else {
+            match self.reservation.grow(desired - held) {
+                Ok(()) => desired_capacity,
+                Err(error) if is_batch_memory_refusal(&error) && desired > minimum => {
+                    if minimum > held {
+                        self.reservation.grow(minimum - held)?;
+                    }
+                    minimum_capacity
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if capacity > self.bindings.capacity() {
+            self.bindings.reserve_exact(capacity - len);
+        }
+        Ok(())
+    }
+
     /// Admit the complete row before cloning or constructing its owned values.
     /// A byte boundary completes the existing batch before allocating the next
     /// row, so downstream Stop prevents that row's payload copies.
@@ -394,7 +485,18 @@ impl TransformBatchBuilder {
         {
             return Ok(BatchControl::Stop);
         }
-        self.reserve_before_allocation_for_row(bytes)?;
+        if let Err(error) = self.reserve_before_allocation_for_row(bytes) {
+            if self.elastic_quantum == 0
+                || self.bindings.is_empty()
+                || !is_batch_memory_refusal(&error)
+            {
+                return Err(error);
+            }
+            if self.emit(emit)? == BatchControl::Stop {
+                return Ok(BatchControl::Stop);
+            }
+            self.reserve_before_allocation_for_row(bytes)?;
+        }
         Ok(BatchControl::Continue)
     }
 
@@ -409,7 +511,16 @@ impl TransformBatchBuilder {
     /// for its admission, without walking the row again (#1615).
     pub(crate) fn push_admitted(&mut self, binding: Binding, bytes: usize) {
         debug_assert_eq!(binding_memory_bytes(&binding), bytes);
-        debug_assert!(self.reservation.bytes() >= self.payload_bytes);
+        debug_assert!(
+            self.reservation.bytes()
+                >= if self.elastic_quantum != 0 {
+                    self.used_payload_bytes
+                        .saturating_add(bytes)
+                        .saturating_add(self.spare_slot_bytes_after_next_row())
+                } else {
+                    self.payload_bytes
+                }
+        );
         self.used_payload_bytes = self.used_payload_bytes.saturating_add(bytes);
         self.bindings.push(binding);
         let spare_slot_bytes = self
@@ -423,7 +534,16 @@ impl TransformBatchBuilder {
     }
 
     pub fn push(&mut self, binding: Binding) {
-        debug_assert!(self.reservation.bytes() >= self.payload_bytes);
+        debug_assert!(
+            self.reservation.bytes()
+                >= if self.elastic_quantum != 0 {
+                    self.used_payload_bytes
+                        .saturating_add(binding_memory_bytes(&binding))
+                        .saturating_add(self.spare_slot_bytes_after_next_row())
+                } else {
+                    self.payload_bytes
+                }
+        );
         self.used_payload_bytes = self
             .used_payload_bytes
             .saturating_add(binding_memory_bytes(&binding));
@@ -517,6 +637,20 @@ impl AccountedBindingBatch {
         emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
     ) -> Result<BatchControl> {
         let target_bytes = binding_memory_bytes(&binding);
+        self.transfer_sized_from(source, source_bytes, target_bytes, binding, emit)
+    }
+
+    /// Reuse a size computed from this owned, unchanged binding. Sorting already
+    /// needs it to release the source charge; do not traverse nested values twice.
+    pub(crate) fn transfer_sized_from(
+        &mut self,
+        source: &mut OperatorMemoryTracker,
+        source_bytes: usize,
+        target_bytes: usize,
+        binding: Binding,
+        emit: &mut dyn FnMut(BindingBatch) -> Result<BatchControl>,
+    ) -> Result<BatchControl> {
+        debug_assert_eq!(target_bytes, binding_memory_bytes(&binding));
         self.check_row_size(target_bytes)?;
         let net_target_bytes = net_binding_row_bytes(target_bytes, self.spare_slot_bytes);
         if self.tracker.would_exceed(net_target_bytes)
@@ -925,6 +1059,141 @@ mod tests {
 
         assert_eq!(control, BatchControl::Continue);
         assert_eq!(ledger.snapshot().used_bytes, 0);
+    }
+
+    #[test]
+    fn elastic_transform_batches_preserve_rows_under_a_smaller_query_cap() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        use std::num::NonZeroU64;
+        let row_bytes = binding_memory_bytes(&binding(0));
+        let hard = row_bytes * 2;
+        for quantum in [1, hard] {
+            let n = |v| NonZeroU64::new(v).unwrap();
+            let pool = ElasticMemoryPool::new(
+                n(hard as u64),
+                n(quantum as u64),
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap();
+            let owner = pool
+                .request(ElasticMemoryPolicy::new(n(1), n(1), n(hard as u64)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let task = owner
+                .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+                .unwrap();
+            let ledger =
+                QueryMemoryLedger::for_query(&ExecutionMemoryConfig::default(), Some(&task))
+                    .unwrap();
+            let budget = NonZeroUsize::new(hard * 16).unwrap();
+            let mut builder = TransformBatchBuilder::new("elastic", 256, budget, &ledger).unwrap();
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            let mut received = Vec::new();
+            for value in 0..33 {
+                let row = binding(value);
+                let bytes = binding_memory_bytes(&row);
+                assert_eq!(
+                    builder
+                        .reserve_row_before_allocation(bytes, &mut |rows| {
+                            received.extend(rows);
+                            Ok(BatchControl::Continue)
+                        })
+                        .unwrap(),
+                    BatchControl::Continue
+                );
+                builder.push_admitted(row, bytes);
+                let live = builder.used_payload_bytes
+                    + (builder.bindings.capacity() - builder.len()) * BINDING_SLOT_BYTES;
+                assert!(ledger.snapshot().used_bytes >= live);
+                assert!(pool.snapshot().granted_bytes <= hard as u64);
+            }
+            builder
+                .emit(&mut |rows| {
+                    received.extend(rows);
+                    Ok(BatchControl::Continue)
+                })
+                .unwrap();
+            assert_eq!(received, (0..33).map(binding).collect::<Vec<_>>());
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            // Unknown sizes retain preflight refusal; a wide row cannot evade the
+            // query hard cap just because the batch configuration is larger.
+            assert!(builder.reserve_before_allocation().is_err());
+            assert!(builder.reserve_before_allocation_for_row(hard + 1).is_err());
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(builder.bindings.capacity(), 0);
+            builder
+                .reserve_before_allocation_for_row(row_bytes)
+                .unwrap();
+            builder.push_admitted(binding(0), row_bytes);
+            let held = ledger.snapshot().used_bytes;
+            drop(owner);
+            assert!(builder
+                .reserve_before_allocation_for_row(row_bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("owner is closed"));
+            assert_eq!(ledger.snapshot().used_bytes, held);
+            drop((builder, ledger, task));
+            assert_eq!(pool.snapshot().granted_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn elastic_transform_refill_honors_consumer_stop_and_error() {
+        use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+        use std::num::NonZeroU64;
+        for fail in [false, true] {
+            let bytes = binding_memory_bytes(&binding(0));
+            let n = |v| NonZeroU64::new(v).unwrap();
+            let pool = ElasticMemoryPool::new(n(bytes as u64), n(1), NonZeroUsize::new(1).unwrap())
+                .unwrap();
+            let owner = pool
+                .request(ElasticMemoryPolicy::new(n(1), n(1), n(bytes as u64)).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let task = owner
+                .bind_task_context(hawdb_core::RuntimeTaskContext::default())
+                .unwrap();
+            let ledger =
+                QueryMemoryLedger::for_query(&ExecutionMemoryConfig::default(), Some(&task))
+                    .unwrap();
+            let mut builder = TransformBatchBuilder::new(
+                "elastic_stop",
+                16,
+                NonZeroUsize::new(bytes * 16).unwrap(),
+                &ledger,
+            )
+            .unwrap();
+            builder.reserve_before_allocation_for_row(bytes).unwrap();
+            builder.push_admitted(binding(0), bytes);
+            let mut emitted = 0;
+            let outcome = builder.reserve_row_before_allocation(bytes, &mut |rows| {
+                assert_eq!(rows, vec![binding(0)]);
+                emitted += 1;
+                if fail {
+                    Err(HawDBError::Execution("consumer failure".into()))
+                } else {
+                    Ok(BatchControl::Stop)
+                }
+            });
+            if fail {
+                assert!(outcome
+                    .unwrap_err()
+                    .to_string()
+                    .contains("consumer failure"));
+            } else {
+                assert_eq!(outcome.unwrap(), BatchControl::Stop);
+            }
+            assert_eq!(emitted, 1);
+            assert_eq!(ledger.snapshot().used_bytes, 0);
+            assert_eq!(builder.bindings.capacity(), 0);
+            drop((builder, ledger, task, owner));
+            assert_eq!(pool.snapshot().granted_bytes, 0);
+        }
     }
 
     #[test]
