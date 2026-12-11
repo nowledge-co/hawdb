@@ -366,6 +366,8 @@ impl SearchOutOfCoreGenerationWriter {
     /// Retry retained private stages using fresh caller memory and I/O capacity.
     /// Captured tickets keep their original native source and metadata funding;
     /// a governed ticket refuses an ungoverned retry instead of bypassing it.
+    /// Pre-effect memory/I/O refusals increment `admission_refusals` without
+    /// replacing the pending disposition. Stopped tasks return a typed error.
     pub fn retry_staging_cleanup_with_context(
         root: impl AsRef<Path>,
         max_attempts: usize,
