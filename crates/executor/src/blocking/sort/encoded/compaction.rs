@@ -21,6 +21,7 @@ pub(super) fn compact(
 ) -> Result<Vec<spill::SpillRun>> {
     let workers = spill::default_compaction_worker_limit();
     while runs.len() > 2 {
+        let pass = merge.spill.begin_compaction_pass();
         let _benefit = merge.task.and_then(|task| {
             if !task.memory_benefit_enabled() {
                 return None;
@@ -173,6 +174,7 @@ pub(super) fn compact(
         }
         merged.extend(pending);
         runs = merged;
+        pass.complete();
     }
     Ok(runs)
 }

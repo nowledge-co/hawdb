@@ -26,6 +26,11 @@ pub struct ElasticMemoryEvents {
     pub logical_spill_bytes: u64,
     /// Cumulative successfully created runs, including failed/removed outputs.
     pub spill_runs: u64,
+    /// Fully published intermediate compaction levels, excluding final replay
+    /// and graph-index maintenance. Parallel waves within one level count once.
+    pub completed_compaction_passes: u64,
+    /// Entered levels interrupted by an error, cancellation or unwind.
+    pub interrupted_compaction_passes: u64,
 }
 
 /// Query-local ownership sample; the advisory target is sampled independently.

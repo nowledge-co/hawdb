@@ -685,3 +685,14 @@ not a new database persistence format.
 This is source-level evidence only. Record final-revision native binding tests,
 WASM checks and any unavailable platforms separately in the PR; do not turn
 unchanged declarations into a claim that every binding has been exercised.
+
+### Intermediate compaction diagnostics
+
+Observed elastic execution now counts completed and interrupted intermediate
+compaction levels for shared pairwise compaction, expression sort and encoded
+sort. Parallel waves within one level count once. Error, cancellation and unwind
+settle entered scopes as interrupted; diagnostic callback panics never replace
+the original failure. Fixed execution creates no diagnostic allocation. These
+counters exclude final output replay and graph-index maintenance, and do not
+represent physical I/O or total query passes. Per-operator failure attribution
+and complete I/O amplification qualification remain outstanding.

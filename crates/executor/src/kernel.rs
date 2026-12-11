@@ -300,6 +300,41 @@ impl Drop for SpillCompletion {
     }
 }
 
+/// Stack-only diagnostic scope; fixed execution has no observer or allocation.
+pub(crate) struct SpillPass<'a> {
+    observer: Option<&'a dyn hawdb_core::RuntimeMemoryController>,
+    completed: bool,
+}
+
+impl SpillPass<'_> {
+    pub(crate) fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for SpillPass<'_> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.record_query_spill_pass(self.completed);
+            }));
+        }
+    }
+}
+
+impl SpillBudgetTracker {
+    pub(crate) fn begin_compaction_pass(&self) -> SpillPass<'_> {
+        SpillPass {
+            observer: self
+                .pool
+                .completion
+                .as_ref()
+                .map(|value| value.observer.as_ref()),
+            completed: false,
+        }
+    }
+}
+
 impl SpillPoolAdmission {
     fn get(&self) -> Result<SpillPool> {
         let mut admitted = self
@@ -840,6 +875,46 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn spill_pass_reports_success_and_unwind_without_allocating_a_run() {
+        #[derive(Debug, Default)]
+        struct Observer(Mutex<Vec<bool>>);
+        impl hawdb_core::RuntimeMemoryController for Observer {
+            fn reserve(
+                &self,
+                _: u64,
+                _: u64,
+            ) -> std::result::Result<
+                Box<dyn hawdb_core::RuntimeMemoryPermit>,
+                hawdb_core::RuntimeMemoryError,
+            > {
+                Err(hawdb_core::RuntimeMemoryError::Closed)
+            }
+            fn record_query_spill_pass(&self, completed: bool) {
+                self.0.lock().unwrap().push(completed);
+            }
+        }
+        let observer = Observer::default();
+        SpillPass {
+            observer: Some(&observer),
+            completed: false,
+        }
+        .complete();
+        drop(SpillPass {
+            observer: Some(&observer),
+            completed: false,
+        });
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pass = SpillPass {
+                observer: Some(&observer),
+                completed: false,
+            };
+            panic!("merge failed");
+        }));
+        assert!(failure.is_err());
+        assert_eq!(*observer.0.lock().unwrap(), [true, false, false]);
+    }
+
+    #[test]
     fn spill_summary_callback_panic_does_not_replace_worker_unwind() {
         #[derive(Debug)]
         struct Observer;
@@ -858,12 +933,19 @@ mod tests {
             fn record_query_spill(&self, _: u64, _: u64) {
                 panic!("observer panic");
             }
+            fn record_query_spill_pass(&self, _: bool) {
+                panic!("pass observer panic");
+            }
         }
         let failure = std::panic::catch_unwind(|| {
             let _completion = SpillCompletion {
                 observer: Arc::new(Observer),
                 bytes: Arc::new(AtomicU64::new(1)),
                 runs: Arc::new(AtomicUsize::new(1)),
+            };
+            let _pass = SpillPass {
+                observer: Some(_completion.observer.as_ref()),
+                completed: false,
             };
             panic!("original worker panic");
         });

@@ -1029,3 +1029,85 @@ fn elastic_cartesian_replay_preserves_products_limits_and_cleanup() {
         }
     }
 }
+
+#[test]
+fn observed_compaction_counts_levels_not_pairs_and_retains_failed_progress() {
+    use hawdb_qos::unstable::{ElasticMemoryPolicy, ElasticMemoryPool};
+    for serial in [false, true] {
+        for fail in [false, true] {
+            let mut fixture = Fixture::new();
+            let limit = NonZeroU64::new(fixture.memory.query_memory_bytes.get() as u64).unwrap();
+            let pool = ElasticMemoryPool::new(limit, NonZeroU64::MIN, NonZeroUsize::MIN).unwrap();
+            let query = pool
+                .request(ElasticMemoryPolicy::new(NonZeroU64::MIN, limit, limit).unwrap())
+                .unwrap()
+                .try_admit()
+                .unwrap()
+                .unwrap();
+            let task = query
+                .bind_task_context(RuntimeTaskContext::default())
+                .unwrap();
+            fixture.ledger = QueryMemoryLedger::for_query(&fixture.memory, Some(&task)).unwrap();
+            let mut budget = fixture.budget();
+            let runs = (0..8)
+                .map(|value| write_run(&[value], &mut budget).unwrap())
+                .collect();
+            let calls = AtomicU64::new(0);
+            let merge = |left: &SpillRun, right: &SpillRun, budget: &SpillBudgetTracker| {
+                if fail && calls.fetch_add(1, Ordering::Relaxed) == 4 {
+                    return Err(HawDBError::Execution("second level failed".into()));
+                }
+                let (run, mut writer) = budget.create_run("observed-pass")?;
+                for value in read_run(left)?.into_iter().chain(read_run(right)?) {
+                    writer.write(
+                        value,
+                        &Binding::scalar("value", Value::Int(value as i64)),
+                        budget,
+                    )?;
+                }
+                writer.finish()?;
+                Ok(run)
+            };
+            let blocking = fixture.ledger.account(
+                crate::QueryMemoryClass::BlockingState,
+                "observed compaction",
+                fixture.memory.blocking_operator_bytes,
+            );
+            let result = if serial {
+                compact_runs_serial(
+                    runs,
+                    &budget,
+                    NonZeroUsize::new(2).unwrap(),
+                    Some(&task),
+                    |left, right| merge(left, right, &budget),
+                )
+            } else {
+                compact_runs_with_memory(
+                    runs,
+                    NonZeroUsize::new(2).unwrap(),
+                    CompactionMemory {
+                        blocking: &blocking,
+                        spill: &budget,
+                        worker_limit: NonZeroUsize::MIN,
+                    },
+                    Some(&task),
+                    |left, right, _, budget| merge(left, right, budget),
+                )
+            };
+            assert_eq!(result.is_err(), fail);
+            if let Ok(runs) = &result {
+                assert_eq!(
+                    runs.iter()
+                        .flat_map(|run| read_run(run).unwrap())
+                        .collect::<Vec<_>>(),
+                    (0..8).collect::<Vec<_>>()
+                );
+            }
+            let events = query.memory_events();
+            assert_eq!(events.completed_compaction_passes, if fail { 1 } else { 2 });
+            assert_eq!(events.interrupted_compaction_passes, u64::from(fail));
+            drop((result, budget, blocking));
+            fixture.assert_released();
+        }
+    }
+}

@@ -1233,6 +1233,16 @@ mod tests;
 struct QueryController(Arc<Query>);
 
 impl RuntimeMemoryController for QueryController {
+    fn record_query_spill_pass(&self, completed: bool) {
+        let mut state = lock(&self.0.state);
+        let counter = if completed {
+            &mut state.events.completed_compaction_passes
+        } else {
+            &mut state.events.interrupted_compaction_passes
+        };
+        *counter = counter.saturating_add(1);
+    }
+
     fn record_query_spill(&self, logical_bytes: u64, runs: u64) {
         let mut state = lock(&self.0.state);
         let events = &mut state.events;

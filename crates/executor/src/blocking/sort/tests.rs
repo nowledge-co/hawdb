@@ -1624,6 +1624,16 @@ fn elastic_encoded_merge_preserves_wide_rows_under_competing_grants() {
             )
             .unwrap()
         };
+        let passes = owner.memory_events();
+        assert_eq!(passes.interrupted_compaction_passes, 0);
+        if run_count == 2 {
+            // A direct pair merge is not an intermediate compaction level.
+            assert_eq!(passes.completed_compaction_passes, 0);
+        } else {
+            // Fan-in is bounded to 2..=8. Even initially opaque runs gain key
+            // bounds after their first merge, so later levels may widen.
+            assert!((2..=4).contains(&passes.completed_compaction_passes));
+        }
         let retained_metadata = ledger.snapshot().used_bytes;
         assert!(retained_metadata > 0);
         assert_eq!(owner.snapshot().used_bytes, retained_metadata as u64);

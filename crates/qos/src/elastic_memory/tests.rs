@@ -812,3 +812,20 @@ fn donor_recovery_is_distinct_from_terminal_failure_for_draws_and_phases() {
         assert_eq!(pool.snapshot().granted_bytes, 0);
     }
 }
+
+#[test]
+fn compaction_events_are_separate_from_created_runs_and_saturate() {
+    let pool = pool(64, 8);
+    let query = admit(&pool, policy(8, 16, 64));
+    let controller = QueryController(query.inner.clone());
+    controller.record_query_spill_pass(true);
+    controller.record_query_spill_pass(false);
+    controller.record_query_spill(1024, 8);
+    let events = query.memory_events();
+    assert_eq!(events.completed_compaction_passes, 1);
+    assert_eq!(events.interrupted_compaction_passes, 1);
+    assert_eq!(events.spill_runs, 8);
+    lock(&query.inner.state).events.completed_compaction_passes = u64::MAX;
+    controller.record_query_spill_pass(true);
+    assert_eq!(query.memory_events().completed_compaction_passes, u64::MAX);
+}

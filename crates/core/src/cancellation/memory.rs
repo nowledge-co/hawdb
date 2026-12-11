@@ -153,6 +153,12 @@ pub trait RuntimeMemoryController: std::fmt::Debug + Send + Sync {
     #[doc(hidden)]
     fn record_query_spill(&self, _logical_bytes: u64, _runs: u64) {}
 
+    /// One intermediate compaction level settled. An incomplete level may have
+    /// flushed sibling outputs, but did not publish its complete replacement.
+    /// Excludes final output replay and graph-index maintenance merges.
+    #[doc(hidden)]
+    fn record_query_spill_pass(&self, _completed: bool) {}
+
     /// Protect an additional simultaneous workspace minimum. Fixed controllers
     /// return None; elastic controllers must admit it before returning a guard.
     /// Call outside allocation-ledger locks, before allocating the workspace.

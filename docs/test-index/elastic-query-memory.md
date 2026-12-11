@@ -396,3 +396,11 @@ Directed probe manifests additionally cover a three-way equality join, skewed
 groups/tied keys, nested list/NULL payloads and fanout graphs with cycles and
 parallel relationships. Exact expectations are computed independently in Python;
 small fixture checks are harness controls, not large-graph or performance evidence.
+
+Compaction diagnostics distinguish completed intermediate levels from interrupted
+levels and created runs. Executor kernel controls cover normal exit, early drop,
+worker unwind and observer panic isolation; QoS controls cover separate counters
+and saturation. These use existing executor/QoS unit lanes. Final output replay
+and graph-index maintenance are explicitly outside these counters.
+Replay: `cargo test --locked -p hawdb-executor spill_pass -- --test-threads=1`
+Replay: `cargo test --locked -p hawdb-qos compaction_events -- --test-threads=1`

@@ -258,3 +258,10 @@ but are excluded from timing comparisons. Analyze representative cells against
 the specification's thresholds; no global average or automatic default enablement.
 Refusals, errors and unavailable resource metrics never become successful samples.
 The initial directed corpus is not the full pressure/storage/data matrix.
+
+Observed query receipts additionally distinguish `completed_compaction_passes`
+from `interrupted_compaction_passes`. These count intermediate levels in shared
+pairwise and encoded-sort compaction; parallel waves within a level count once.
+They exclude final output replay and graph-index maintenance. Do not interpret
+created runs, interrupted levels or these limited counters as total physical I/O
+passes. They are available only when the observed elastic path is selected.

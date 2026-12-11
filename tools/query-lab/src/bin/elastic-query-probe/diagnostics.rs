@@ -19,6 +19,8 @@ pub fn report(report: ElasticQueryReport) -> Value {
             "recovered_retries":memory.events.recovered_retries,
             "logical_spill_bytes":memory.events.logical_spill_bytes,
             "spill_runs":memory.events.spill_runs,
+            "completed_compaction_passes":memory.events.completed_compaction_passes,
+            "interrupted_compaction_passes":memory.events.interrupted_compaction_passes,
             "hard_refusals":memory.events.hard_limit_refusals,
             "capacity_refusals":memory.events.capacity_refusals,
             "governor_refusals":memory.events.governor_refusals,

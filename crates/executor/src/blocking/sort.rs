@@ -615,6 +615,7 @@ pub fn compact_sort_runs(
         // Share the query root serially until merges can reserve both separately.
         return spill::compact_runs_serial(
             runs,
+            spill_budget,
             NonZeroUsize::new(2).unwrap(),
             task_context,
             |left, right| {
