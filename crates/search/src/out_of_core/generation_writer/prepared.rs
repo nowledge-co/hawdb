@@ -116,7 +116,36 @@ impl SearchOutOfCorePreparedGeneration {
         self.writer.set_io_task(task);
     }
 
-    pub fn publish(mut self) -> Result<SearchOutOfCoreGenerationBuildReport> {
+    pub fn publish(self) -> Result<SearchOutOfCoreGenerationBuildReport> {
+        self.publish_inner(false).map(|(report, _)| report)
+    }
+
+    /// Publishes this candidate and reads back the committed selector manifest
+    /// while still holding the publication lease so callers inspect the exact
+    /// generation they committed rather than a subsequent concurrent write.
+    pub(in crate::out_of_core) fn publish_and_read_manifest(
+        self,
+    ) -> Result<(
+        SearchOutOfCoreGenerationBuildReport,
+        super::super::SearchOutOfCoreManifestBody,
+    )> {
+        let (report, manifest) = self.publish_inner(true)?;
+        let manifest = manifest.ok_or_else(|| {
+            HawDBError::Storage(format!(
+                "published search generation {} selector missing under publish lease",
+                report.generation
+            ))
+        })?;
+        Ok((report, manifest))
+    }
+
+    fn publish_inner(
+        mut self,
+        read_published_manifest: bool,
+    ) -> Result<(
+        SearchOutOfCoreGenerationBuildReport,
+        Option<super::super::SearchOutOfCoreManifestBody>,
+    )> {
         let scope = io_phase::Scope::acquire(&self.writer.task_context, &self.writer.memory)?;
         scope.install(&mut self.writer);
         let mut lease = super::super::SearchProjectionPublishLease::acquire_with_context(
@@ -143,7 +172,20 @@ impl SearchOutOfCorePreparedGeneration {
         } else {
             false
         };
-        match self.content {
+        let post_publish_read = if read_published_manifest {
+            Some((
+                context_memory::OwnedPath::copy(
+                    &self.writer.root,
+                    &self.writer.memory,
+                    &self.writer.task_context,
+                )?,
+                self.writer.memory.clone(),
+                self.writer.task_context.clone(),
+            ))
+        } else {
+            None
+        };
+        let report = match self.content {
             Content::Single {
                 artifacts,
                 private_partition,
@@ -155,13 +197,32 @@ impl SearchOutOfCorePreparedGeneration {
                     artifacts,
                     &lease,
                     active_manifest,
-                )
+                )?
             }
             Content::Partitioned(report) => {
                 drop(actual);
-                initial::publish(self.writer, self.base.active, report, &lease)
+                initial::publish(self.writer, self.base.active, report, &lease)?
             }
-        }
+        };
+        let published_manifest = if let Some((root, memory, task_context)) = post_publish_read {
+            let active =
+                discovery::active_manifest(&root, &memory, &task_context)?.ok_or_else(|| {
+                    HawDBError::Storage(format!(
+                        "published search generation {} selector disappeared under publish lease",
+                        report.generation
+                    ))
+                })?;
+            if active.body.generation != report.generation {
+                return Err(HawDBError::Storage(format!(
+                    "published search generation {} disagreed with active selector generation {} under publish lease",
+                    report.generation, active.body.generation
+                )));
+            }
+            Some(active.body)
+        } else {
+            None
+        };
+        Ok((report, published_manifest))
     }
 }
 

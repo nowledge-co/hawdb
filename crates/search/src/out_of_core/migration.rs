@@ -155,12 +155,13 @@ pub struct SearchStorageMigrationReport {
 }
 
 #[cfg(test)]
-type BeforePublishHook = Box<dyn FnOnce() -> Result<()>>;
+type PublishHook = Box<dyn FnOnce() -> Result<()>>;
 
 #[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BEFORE_PUBLISH_HOOK: std::cell::RefCell<Option<BeforePublishHook>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
+    static AFTER_PUBLISH_HOOK: std::cell::RefCell<Option<PublishHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -171,6 +172,11 @@ pub(super) fn inject_fail_before_publish(enabled: bool) {
 #[cfg(test)]
 pub(super) fn set_before_publish_hook(hook: impl FnOnce() -> Result<()> + 'static) {
     BEFORE_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn set_after_publish_hook(hook: impl FnOnce() -> Result<()> + 'static) {
+    AFTER_PUBLISH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 pub(in crate::out_of_core) fn source_storage_format(
@@ -218,9 +224,18 @@ impl SearchOutOfCoreReader {
     /// Rewrites an existing out-of-core search projection into
     /// `options.target_format` via an atomic staged generation publication.
     ///
+    /// Hosts are expected to stop/quiesce external serving during format
+    /// migration and resume external traffic only after migration completes.
+    /// Even if another writer advances the directory concurrently, publication
+    /// is fenced to this reader's pinned generation under
+    /// `SearchProjectionPublishLease`, and the returned report is verified and
+    /// constructed strictly from the committed migration generation captured
+    /// under that same lease.
+    ///
     /// - Refuses without mutating disk when the migration would raise
     ///   `min_reader_version` and `options.authorize_one_way_upgrade` is false.
-    /// - Returns `migrated: false` (no-op) when every active segment already
+    /// - Returns `migrated: false` (no-op) after validating the active selector
+    ///   under `SearchProjectionPublishLease` when every active segment already
     ///   uses `options.target_format` and there are no pending mutation runs.
     /// - Preserves the original generation untouched if migration is
     ///   interrupted or fails before the atomic manifest swap.
@@ -340,6 +355,13 @@ impl SearchOutOfCoreReader {
         // writer's admitted BuildMemory budget without materializing a corpus-
         // wide ID inventory or uncharged hydration batch.
         crate::out_of_core::generation_writer::stream_all_visible_documents(self, &mut writer)?;
+        if writer.document_count() != self.manifest.document_count {
+            return Err(HawDBError::Storage(format!(
+                "staged migration document count {} disagrees with source {}",
+                writer.document_count(),
+                self.manifest.document_count
+            )));
+        }
 
         let prepared = writer.prepare_publication()?;
 
@@ -356,27 +378,34 @@ impl SearchOutOfCoreReader {
             ));
         }
 
-        let report = prepared.publish()?;
-        let verified = Self::open_with_config_and_analyzer(
-            &self.root,
-            self.config.clone(),
-            self.analyzer_lexicon.clone(),
-        )?;
-        if verified.manifest.document_count != self.manifest.document_count {
+        let (report, published_manifest) = prepared.publish_and_read_manifest()?;
+
+        #[cfg(test)]
+        if let Some(hook) = AFTER_PUBLISH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook()?;
+        }
+
+        if published_manifest.generation != report.generation {
             return Err(HawDBError::Storage(format!(
-                "migrated search generation document count {} disagrees with source {}",
-                verified.manifest.document_count, self.manifest.document_count
+                "published search generation {} disagrees with reported generation {}",
+                published_manifest.generation, report.generation
             )));
         }
-        let new_disk_bytes = manifest_artifact_bytes(&verified.manifest);
+        if published_manifest.document_count != self.manifest.document_count {
+            return Err(HawDBError::Storage(format!(
+                "migrated search generation document count {} disagrees with source {}",
+                published_manifest.document_count, self.manifest.document_count
+            )));
+        }
+        let new_disk_bytes = manifest_artifact_bytes(&published_manifest);
         Ok(SearchStorageMigrationReport {
             previous_min_reader_version,
-            new_min_reader_version: verified.manifest.min_reader_version,
+            new_min_reader_version: published_manifest.min_reader_version,
             previous_generation,
-            new_generation: report.generation,
+            new_generation: published_manifest.generation,
             previous_disk_bytes,
             new_disk_bytes,
-            document_count: verified.manifest.document_count,
+            document_count: published_manifest.document_count,
             migrated: true,
         })
     }

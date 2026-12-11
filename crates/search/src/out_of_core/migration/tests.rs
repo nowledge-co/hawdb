@@ -1175,6 +1175,164 @@ fn migration_noop_fences_stale_reader_against_ordinary_advancement_and_profile_u
 }
 
 #[test]
+fn migration_reports_committed_generation_even_when_n_plus_2_publishes_after_commit() {
+    let docs = sample_documents(12, 16);
+
+    // Case 1: Count-changing write publishes N+2 immediately after migration
+    // commits N+1 and releases the publication lease. Migration must succeed
+    // and report all fields strictly from committed generation N+1 (never fail
+    // with a spurious Storage count mismatch against N+2).
+    {
+        let dir = TempDir::new("mig-post-commit-count-change");
+        build_projection(
+            &dir.0,
+            &docs,
+            SearchOutOfCoreStorageFormat::Compatible,
+            None,
+        );
+        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let gen_n = reader.manifest.generation;
+
+        let root_for_hook = dir.0.clone();
+        let observed_n_plus_1 = std::sync::Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
+        let observed_n_plus_1_hook = std::sync::Arc::clone(&observed_n_plus_1);
+        set_after_publish_hook(move || {
+            let committed = SearchOutOfCoreReader::open(&root_for_hook)?;
+            *observed_n_plus_1_hook.lock().unwrap() = Some((
+                committed.manifest.generation,
+                manifest_artifact_bytes(&committed.manifest),
+            ));
+            let extra_docs: Vec<SearchDocument> = (0..2)
+                .map(|i| SearchDocument {
+                    id: format!("memory:910{i}"),
+                    title: format!("Concurrent Extra {i}"),
+                    content: format!("concurrent post-migration document {i}"),
+                    embedding: Some(vec![0.125; 16]),
+                    metadata: BTreeMap::from([
+                        ("kind".into(), "memory".into()),
+                        ("external_id".into(), format!("910{i}")),
+                        ("space_id".into(), "alpha".into()),
+                    ]),
+                })
+                .collect();
+            SearchOutOfCoreGenerationWriter::prepare_delta(
+                &committed,
+                crate::SearchProjectionDelta {
+                    upserts: extra_docs.iter().map(doc_to_row).collect(),
+                    source_graph_commit_epoch: Some(30),
+                    ..Default::default()
+                },
+                SearchOutOfCoreGenerationBuildOptions {
+                    vector_backend: None,
+                    ..Default::default()
+                },
+            )?
+            .finish()?;
+            Ok(())
+        });
+
+        let report = reader
+            .migrate_storage_format(&SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ))
+            .expect("committed migration N+1 must succeed even when N+2 changes document count");
+        let (n_plus_1_gen, n_plus_1_bytes) = observed_n_plus_1
+            .lock()
+            .unwrap()
+            .expect("after-publish hook must have observed N+1");
+        assert_eq!(n_plus_1_gen, gen_n + 1);
+        assert!(report.migrated);
+        assert_eq!(report.previous_generation, gen_n);
+        assert_eq!(report.new_generation, n_plus_1_gen);
+        assert_eq!(report.document_count, docs.len());
+        assert_eq!(
+            report.new_min_reader_version,
+            manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+        );
+        assert_eq!(report.new_disk_bytes, n_plus_1_bytes);
+
+        let latest = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(latest.manifest.generation, gen_n + 2);
+        assert_eq!(latest.manifest.document_count, docs.len() + 2);
+        assert_ne!(
+            manifest_artifact_bytes(&latest.manifest),
+            report.new_disk_bytes
+        );
+    }
+
+    // Case 2: Equal-count write publishes N+2 (with a higher format version v6
+    // and different disk footprint) immediately after v3 -> v5 migration
+    // commits N+1. Report must keep N+1's generation, v5 min_reader_version,
+    // and N+1's disk bytes instead of mixing N+1 and N+2 fields.
+    {
+        let dir = TempDir::new("mig-post-commit-equal-count");
+        build_projection(
+            &dir.0,
+            &docs,
+            SearchOutOfCoreStorageFormat::Compatible,
+            None,
+        );
+        let reader = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        let gen_n = reader.manifest.generation;
+
+        let root_for_hook = dir.0.clone();
+        let observed_n_plus_1 = std::sync::Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
+        let observed_n_plus_1_hook = std::sync::Arc::clone(&observed_n_plus_1);
+        set_after_publish_hook(move || {
+            let committed = SearchOutOfCoreReader::open(&root_for_hook)?;
+            *observed_n_plus_1_hook.lock().unwrap() = Some((
+                committed.manifest.generation,
+                manifest_artifact_bytes(&committed.manifest),
+            ));
+            let upgrade = committed.migrate_storage_format(&SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::CompactDeduplicated,
+                true,
+            ))?;
+            assert!(upgrade.migrated);
+            assert_eq!(
+                upgrade.new_min_reader_version,
+                manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+            );
+            Ok(())
+        });
+
+        let report = reader
+            .migrate_storage_format(&SearchStorageMigrationOptions::new(
+                SearchOutOfCoreStorageFormat::MetadataBlocks,
+                true,
+            ))
+            .expect("committed v3 -> v5 migration N+1 must report N+1 consistently");
+        let (n_plus_1_gen, n_plus_1_bytes) = observed_n_plus_1
+            .lock()
+            .unwrap()
+            .expect("after-publish hook must have observed N+1");
+        assert_eq!(n_plus_1_gen, gen_n + 1);
+        assert!(report.migrated);
+        assert_eq!(report.previous_generation, gen_n);
+        assert_eq!(report.new_generation, n_plus_1_gen);
+        assert_eq!(report.document_count, docs.len());
+        assert_eq!(
+            report.new_min_reader_version,
+            manifest_version::METADATA_BLOCKS_VERSION,
+            "report must keep N+1's v5 min_reader_version rather than N+2's v6"
+        );
+        assert_eq!(
+            report.new_disk_bytes, n_plus_1_bytes,
+            "report must keep N+1's disk bytes rather than N+2's disk bytes"
+        );
+
+        let latest = SearchOutOfCoreReader::open(&dir.0).unwrap();
+        assert_eq!(latest.manifest.generation, gen_n + 2);
+        assert_eq!(latest.manifest.document_count, docs.len());
+        assert_eq!(
+            latest.manifest.min_reader_version,
+            manifest_version::COMPACT_VECTOR_STORAGE_VERSION
+        );
+    }
+}
+
+#[test]
 fn migration_fences_stale_reader_and_concurrent_equal_count_publication() {
     let mut docs = sample_documents(24, 32);
     let dir = TempDir::new("mig-fence");

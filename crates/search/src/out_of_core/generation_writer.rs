@@ -359,6 +359,10 @@ impl SearchOutOfCoreGenerationWriter {
         self.expected_active_generation = Some(generation);
     }
 
+    pub(in crate::out_of_core) fn document_count(&self) -> usize {
+        self.document_count
+    }
+
     pub(in crate::out_of_core) fn set_min_reader_version_floor(&mut self, floor: u16) {
         self.options.set_min_reader_version_floor(floor);
     }
