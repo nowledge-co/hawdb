@@ -465,3 +465,11 @@ parallel relationship with a deterministic first path; `cycle` remains the deep
 path case. Graph setup uses an ID index for fixture/end-point lookup. Other query
 families retain their unindexed scan paths. These generators do not widen engine
 hard limits or claim that arbitrary deep paths must complete.
+
+For actual segment-cache qualification, set the manual manifest's
+`storage_residency` to `out_of_core` and optionally set positive
+`segment_cache_capacity_bytes`. Defaults remain unchanged. `storage_before_warmup`,
+`storage_before`, and `storage_after` contain actual residency and cache counters;
+these snapshots run outside the measured interval while workers are parked.
+Use counter deltas to establish cache access. Do not infer out-of-core execution
+from a `v2-cache` label or interpret these counters as physical disk bytes.

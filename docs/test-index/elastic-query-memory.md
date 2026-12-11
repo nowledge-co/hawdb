@@ -413,3 +413,13 @@ unwind and distinguish settled summaries from live compaction progress. Existing
 kernel panic tests also protect default forwarding for legacy controllers.
 Replay: `cargo test --locked -p hawdb-qos spill_attribution -- --test-threads=1`
 Replay: `cargo test --locked -p hawdb-executor spill_summary -- --test-threads=1`
+
+Manual probe manifests accept `storage_residency` (`auto`, `materialized`, or
+`out_of_core`) and a positive `segment_cache_capacity_bytes`. Omitted fields
+preserve database defaults. Storage snapshots before warmup, before measurement,
+and after measurement record actual residency, cache capacity/resident/pinned
+bytes, hits, misses, evictions and admission/integrity failures. Snapshots run
+while query workers are parked, outside the resource measurement interval.
+A cache-labelled mode alone does not prove cache activity; require out-of-core
+residency and counter deltas. CLI controls compare exact results in forced
+materialized/out-of-core fixed/cache modes, including warmup boundaries.

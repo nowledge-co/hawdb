@@ -4,7 +4,7 @@
 //! Manual, fresh-process query samples. Never registered in CI.
 use hawdb::{
     DatabaseConfig, HawDBEmbeddedOpenOptions, HawDBTokioEmbedded, OwnedQueryRequest, QueryOutput,
-    RuntimeTaskContext,
+    RuntimeTaskContext, StorageResidencyMode,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,9 +26,22 @@ mod metrics;
 #[path = "elastic-query-probe/receipt.rs"]
 mod receipt;
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Residency {
+    #[default]
+    Auto,
+    Materialized,
+    OutOfCore,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
+    #[serde(default)]
+    storage_residency: Residency,
+    #[serde(default)]
+    segment_cache_capacity_bytes: Option<u64>,
     setup: Vec<String>,
     queries: Vec<String>,
     #[serde(default)]
@@ -46,6 +59,25 @@ struct Manifest {
     hard_bytes: u64,
     /// Compare ordered typed rows; unordered fixtures must explicitly ORDER BY.
     expected_sha256: Vec<String>,
+}
+
+fn storage_snapshot(engine: &HawDBTokioEmbedded) -> Result<Value, hawdb::HawDBError> {
+    engine.with_embedded(|embedded| {
+        let report = embedded.database().storage_residency_report()?;
+        Ok(json!({
+            "out_of_core": report.out_of_core,
+            "canonical_generation": report.canonical_generation,
+            "canonical_node_count": report.canonical_node_count,
+            "cache_capacity_bytes": report.segment_cache_capacity_bytes,
+            "cache_resident_bytes": report.segment_cache_resident_bytes,
+            "cache_pinned_bytes": report.segment_cache_pinned_bytes,
+            "cache_hits": report.segment_cache_hit_count,
+            "cache_misses": report.segment_cache_miss_count,
+            "cache_evictions": report.segment_cache_eviction_count,
+            "cache_admission_rejections": report.segment_cache_admission_rejection_count,
+            "cache_digest_mismatches": report.segment_cache_digest_mismatch_count,
+        }))
+    })
 }
 
 fn canonical(output: &QueryOutput) -> Value {
@@ -94,6 +126,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         || manifest.concurrency > 64
         || manifest.iterations == 0
         || manifest.timeout_ms == 0
+        || manifest.segment_cache_capacity_bytes == Some(0)
         || manifest.blocking_bytes == 0
         || manifest.pool_bytes == 0
         || manifest.initial_bytes == 0
@@ -131,7 +164,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let path = PathBuf::from(&args[2]);
     // Keep the fixture and all failure artifacts; never adopt or delete user data.
     fs::create_dir(&path)?;
-    let mut config = DatabaseConfig::default();
+    let mut config = DatabaseConfig {
+        storage_residency_mode: match manifest.storage_residency {
+            Residency::Auto => StorageResidencyMode::Auto,
+            Residency::Materialized => StorageResidencyMode::Materialized,
+            Residency::OutOfCore => StorageResidencyMode::OutOfCore,
+        },
+        ..DatabaseConfig::default()
+    };
+    if let Some(capacity) = manifest.segment_cache_capacity_bytes {
+        config.segment_cache_capacity_bytes = capacity;
+    }
     config.execution_memory.blocking_operator_bytes = manifest.blocking_bytes.try_into()?;
     config.execution_memory.query_memory_bytes =
         usize::try_from(manifest.hard_bytes)?.try_into()?;
@@ -191,8 +234,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             })?;
         }
     }
+    let storage_before_warmup = storage_snapshot(&engine)?;
     let barrier = Barrier::new(manifest.concurrency + 1);
-    let (samples, resources) = std::thread::scope(|scope| {
+    let (samples, resources, storage_before, storage_after) = std::thread::scope(|scope| {
         let mut workers = Vec::new();
         for worker in 0..manifest.concurrency {
             let (engine, manifest, barrier) = (&engine, &manifest, &barrier);
@@ -255,17 +299,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             }));
         }
         barrier.wait();
+        // Workers are parked: snapshots cannot enter the measured interval.
+        let storage_before = storage_snapshot(&engine);
         let resources = metrics::Start::new();
         barrier.wait();
         barrier.wait();
         let resources = resources.and_then(metrics::Start::finish);
+        let storage_after = storage_snapshot(&engine);
         barrier.wait();
         let samples = workers
             .into_iter()
             .flat_map(|worker| worker.join().expect("probe worker panicked"))
             .collect::<Vec<_>>();
-        (samples, resources)
+        (samples, resources, storage_before, storage_after)
     });
+    let storage_before = storage_before?;
+    let storage_after = storage_after?;
     let resources_valid = resources.is_ok();
     let (resources, resource_error) = match resources {
         Ok(report) => (Some(report), None),
@@ -279,6 +328,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "revision":env!("QUERY_LAB_BUILD_REVISION"), "source_sha256":env!("QUERY_LAB_BUILD_SOURCE_SHA256"),
             "fixture_setup_ns":setup_ns, "samples":samples, "all_results_match":valid,
             "runtime_after":format!("{:?}",engine.runtime_snapshot()),
+            "storage_before_warmup":storage_before_warmup,
+            "storage_before":storage_before, "storage_after":storage_after,
             "resources":resources, "resource_error":resource_error,
             "allocator_instrumented":cfg!(feature = "bench-allocations"),
             "qualification":"latency excludes normalization; phase CPU/wall/heap include normalization and receipts; RSS is lifetime peak; OS block counts are not physical bytes"

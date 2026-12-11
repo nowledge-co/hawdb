@@ -271,3 +271,13 @@ passes. They are available only when the observed elastic path is selected.
 its children settle; pass counters can appear earlier. Compare final bucket sums
 with aggregate events, preserving overflow. Labels aggregate categories rather
 than plan-node IDs and do not identify the cause of terminal query failure.
+
+Manual probe manifests accept `storage_residency` (`auto`, `materialized`, or
+`out_of_core`) and a positive `segment_cache_capacity_bytes`. Omitted fields
+preserve database defaults. Storage snapshots before warmup, before measurement,
+and after measurement record actual residency, cache capacity/resident/pinned
+bytes, hits, misses, evictions and admission/integrity failures. Snapshots run
+while query workers are parked, outside the resource measurement interval.
+A cache-labelled mode alone does not prove cache activity; require out-of-core
+residency and counter deltas. CLI controls compare exact results in forced
+materialized/out-of-core fixed/cache modes, including warmup boundaries.

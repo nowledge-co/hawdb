@@ -48,6 +48,30 @@ def main():
             if sys.platform in ("darwin", "linux"):
                 assert all(isinstance(sample["validation_cpu_ns"], int)
                            and sample["validation_cpu_ns"] >= 0 for sample in report["samples"]), report
+        for residency in ("materialized", "out_of_core"):
+            for mode in ("fixed", "v2-cache"):
+                manifest = json.loads(source.read_text())
+                manifest.update(storage_residency=residency,
+                                segment_cache_capacity_bytes=1048576,
+                                warmup_iterations=2)
+                fixture = root / f"{residency}-{mode}.json"
+                fixture.write_text(json.dumps(manifest))
+                result = run(binary, fixture, root / f"{residency}-{mode}", mode)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                report = json.loads(result.stdout)
+                assert report["all_results_match"] is True, report
+                snapshots = [report[key] for key in (
+                    "storage_before_warmup", "storage_before", "storage_after")]
+                for snapshot in snapshots:
+                    assert snapshot["out_of_core"] == (residency == "out_of_core"), report
+                    assert snapshot["cache_digest_mismatches"] == 0, report
+                    assert snapshot["cache_pinned_bytes"] == 0, report
+                for before, after in zip(snapshots, snapshots[1:]):
+                    for counter in ("cache_hits", "cache_misses", "cache_evictions"):
+                        assert after[counter] >= before[counter], report
+                if residency == "out_of_core":
+                    before, after = snapshots[1:]
+                    assert after["cache_hits"] + after["cache_misses"] > before["cache_hits"] + before["cache_misses"], report
         manifest = json.loads(source.read_text())
         manifest.update(warmup_iterations=2, concurrency=4, diagnostics=True)
         diagnostic = root / "diagnostic.json"
@@ -75,6 +99,15 @@ def main():
                 ("interrupted_compaction_passes", "interrupted_compaction_passes"),
             ):
                 assert sum(counter[bucket] for counter in counters) == memory[aggregate], observation
+        for capacity in (0, -1):
+            manifest = json.loads(source.read_text())
+            manifest["segment_cache_capacity_bytes"] = capacity
+            invalid = root / "invalid-cache.json"
+            invalid.write_text(json.dumps(manifest))
+            destination = root / f"invalid-cache-{capacity}"
+            result = run(binary, invalid, destination, "fixed")
+            assert result.returncode != 0, result
+            assert not destination.exists(), destination
         # Existing paths must refuse without adopting an earlier fixture.
         result = run(binary, source, root / "fixed", "fixed")
         assert result.returncode != 0, result
