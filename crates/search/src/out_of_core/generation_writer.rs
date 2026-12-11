@@ -1058,7 +1058,7 @@ impl SearchOutOfCoreGenerationWriter {
             base.min_reader_version,
             base.required_reader_version,
         ) {
-            self.options.inherit_upgraded_profile(
+            self.options.inherit_standalone_profile(
                 active_format,
                 active_min_version,
                 active_required_version,
