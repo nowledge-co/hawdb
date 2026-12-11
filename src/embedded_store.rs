@@ -2801,18 +2801,6 @@ impl EmbeddedStore {
             ),
             _ => None,
         };
-        if let Some(path) = options.search_projection_path.as_deref()
-            && !options.externally_owned_search_kinds_reset
-        {
-            // Read-only preflight (`may_record = false`): catches ownership
-            // mismatches and corrupt markers before durable schema commits or
-            // one-way search format upgrades.
-            crate::search::projection_ownership::reconcile(
-                path,
-                &options.externally_owned_search_kinds,
-                false,
-            )?;
-        }
         enum PreflightedIncrementalSearch {
             None,
             Opened(Box<OutOfCoreSearchProjection>),
@@ -2842,6 +2830,19 @@ impl EmbeddedStore {
             }
             _ => PreflightedIncrementalSearch::None,
         };
+        if let Some(path) = options.search_projection_path.as_deref()
+            && !options.externally_owned_search_kinds_reset
+        {
+            // Read-only preflight (`may_record = false`) under the captured
+            // startup migration ownership: catches ownership mismatches and
+            // corrupt markers before durable schema commits or one-way search
+            // format upgrades.
+            crate::search::projection_ownership::reconcile(
+                path,
+                &options.externally_owned_search_kinds,
+                false,
+            )?;
+        }
 
         // One commit for every registered owner: each schema commit forces a
         // canonical row checkpoint, so per-owner commits would pay N (#1942).
